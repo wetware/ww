@@ -103,15 +103,20 @@ interface Executor {
     args :List(Text),
     env :List(Text),
     membrane :Membrane,
-    fuelPolicy :FuelPolicy
+    fuelPolicy :FuelPolicy,
+    pipeStderr :Bool = false
   ) -> (process :Process);
   # Spawn one child with the supplied Membrane as its bootstrap capability.
   # Retain the returned owning Process capability for continued execution.
+  # Set pipeStderr to route untrusted guest bytes to Process.stderr instead of
+  # the Host metadata drain. In this mode spawn waits for executable instantiation
+  # before returning Process. The caller must drain the bounded pipe concurrently.
   # There is no detach or daemon mode.
 
-  bytecodeCid @1 () -> (cid :Text);
+  bytecodeCid @1 () -> (cid :Text, supportsPipedStderr :Bool);
   # Return the canonical CIDv1/raw/BLAKE3-256 identity of this Executor's WASM bytecode.
   # This does not identify a deployment/image root, execution environment, or Process instance.
+  # Check supportsPipedStderr before requesting pipeStderr on an unknown Executor.
 }
 
 interface StreamListener {

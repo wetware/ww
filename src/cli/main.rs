@@ -15,6 +15,7 @@ mod image_cmd;
 mod installation;
 mod ns_cmd;
 mod p3_toolchain;
+mod run_cmd;
 mod upgrade_cmd;
 
 use ww::cell::image;
@@ -223,6 +224,9 @@ enum Commands {
     ///   ww boot ./kernel.wasm:/boot/kernel.wasm
     ///   ww boot /ipfs/<directory-cid>
     Boot(BootArgs),
+
+    /// Run a command Cell using a provisioned Executor on a running Host.
+    Run(run_cmd::RunArgs),
 
     /// Probe a running node's localhost admin endpoint.
     ///
@@ -669,6 +673,7 @@ impl Commands {
             Commands::Image { action } => action.run().await,
             Commands::Init { name } => Self::init(name).await,
             Commands::Build { path } => Self::build(path).await,
+            Commands::Run(_) => unreachable!("run uses the command client entrypoint"),
             Commands::Boot(BootArgs {
                 mounts: mount_args,
                 mut namespace_root,
@@ -2161,10 +2166,16 @@ system::export!({iface_name}Guest);
     }
 }
 
+fn main() -> Result<std::process::ExitCode> {
+    match Cli::parse().command {
+        Commands::Run(args) => args.execute(),
+        command => host_cli(command).map(|()| std::process::ExitCode::SUCCESS),
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
-    cli.command.run().await
+async fn host_cli(command: Commands) -> Result<()> {
+    command.run().await
 }
 
 /// Convert a kebab-case or snake_case name to PascalCase.
@@ -2352,14 +2363,14 @@ mod tests {
     }
 
     #[test]
-    fn reserved_run_is_an_unknown_subcommand() {
-        let cid = "bafkreibm6jg3ux5quy7flfgn5gmxk5ubm6yur3apcu3to3d6tmjzptm2ye";
-        for args in [&[][..], &[cid][..], &["--fhs-root", "/opt/ww", "."][..]] {
-            let error = Cli::try_parse_from(["ww", "run"].into_iter().chain(args.iter().copied()))
-                .err()
-                .expect("run is reserved for the Cell launcher");
-            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
-        }
+    fn run_requires_source_and_preserves_guest_arguments() {
+        assert!(Cli::try_parse_from(["ww", "run"]).is_err());
+        assert!(Cli::try_parse_from(["ww", "run", "--fhs-root", "/opt/ww", "."]).is_err());
+        let cli = Cli::try_parse_from(["ww", "run", "./tool", "--help", "--", "", "-v"]).unwrap();
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run")
+        };
+        assert_eq!(args.argv, ["./tool", "--help", "--", "", "-v"]);
     }
 
     #[test]

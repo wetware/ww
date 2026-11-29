@@ -148,14 +148,7 @@ pub async fn resolve_frozen_mounts_with_cancel(
                         MountSource::Named { name, components } => {
                             let resolved =
                                 await_or_cancel(cancel, client.name_resolve(&name)).await?;
-                            let (root, mut resolved_components) =
-                                crate::mount::parse_immutable_path(&resolved)?;
-                            ensure!(
-                                resolved_components.len() + components.len() <= 128,
-                                "resolved IPNS source depth limit exceeded"
-                            );
-                            resolved_components.extend(components);
-                            (root, resolved_components)
+                            crate::mount::resolved_named_path(&resolved, components)?
                         }
                         MountSource::Local => unreachable!(),
                     };

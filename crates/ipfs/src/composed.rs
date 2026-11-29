@@ -35,6 +35,22 @@ impl std::fmt::Display for KuboResponseLimit {
 impl std::error::Error for KuboResponseLimit {}
 
 impl BootClient {
+    /// Read one UnixFS file with bounded success and error response bodies.
+    pub async fn cat_bounded(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.retry("IPFS file retrieval", || async {
+            let response = self
+                .client
+                .http_client
+                .post(format!("{}/api/v0/cat", self.client.base_url))
+                .query(&[("arg", path)])
+                .send()
+                .await
+                .with_context(|| format!("fetching IPFS file {path}"))?;
+            read_response(response, max_bytes, "IPFS file retrieval").await
+        })
+        .await
+    }
+
     /// Read an immutable block under the existing boot retry policy.
     pub async fn block_get(&self, cid: &Cid, max_bytes: usize) -> Result<Vec<u8>> {
         self.retry("IPFS block retrieval", || {

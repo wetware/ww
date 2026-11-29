@@ -207,13 +207,17 @@ The audit started at fetched `origin/master` commit
 
 ## Ordinary child stderr
 
-The Host consumes ordinary child stderr as untrusted bytes. It retains no raw
+By default, the Host consumes ordinary child stderr as untrusted bytes. It retains no raw
 messages, parses no guest levels or context, and emits no per-line events.
 Structured-looking guest JSON has no authority to create Host events. This is
-the metadata-only slice of #155; an authorized raw-output channel is separate work.
-`Process.stderr` retains its existing empty stream behavior.
+the metadata-only path from #155. `Process.stderr` returns EOF in this mode.
 
-Each child has a 64 KiB duplex and an 8 KiB reader buffer. Newlines, partial
+An Executor holder can set `pipeStderr` during spawn. The Host routes the
+original 64 KiB pipe to the returned `Process.stderr` capability. In this
+mode the caller must drain stderr concurrently with stdout. The Host neither
+logs guest bytes nor starts a metadata reader.
+
+The default metadata path uses a 64 KiB duplex and an 8 KiB reader buffer. Newlines, partial
 lines, and invalid UTF-8 have no special meaning: every received byte contributes
 to `bytes`. There is no text decoder and therefore no encoding-error outcome.
 The reader retains constant memory and yields after each chunk. It discards raw

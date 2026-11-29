@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [workspace]
+members = ["command-root"]
 
 [features]
 gate2b-root = []

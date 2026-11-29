@@ -1,0 +1,354 @@
+//! Native clients call a running Host executor using an explicitly delegated
+//! Membrane. The test process holds Runtime and models the trusted provisioner.
+#![cfg(unix)]
+
+mod support;
+
+#[path = "support/booted_command.rs"]
+mod booted_command;
+
+#[path = "support/ticked_executor.rs"]
+mod ticked_executor;
+
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+use tokio::sync::watch;
+use tokio::time::timeout;
+use tokio_util::compat::TokioAsyncReadCompatExt;
+use ww::system_capnp::{executor, membrane, runtime};
+
+const DEADLINE: Duration = Duration::from_secs(45);
+
+struct Grant(Option<executor::Client>);
+
+impl authority::GraftBuilder for Grant {
+    fn build(
+        &self,
+        _: &authority::EpochGuard,
+        mut graft: membrane::graft_results::Builder<'_>,
+    ) -> capnp::Result<()> {
+        graft.set_peer_id(b"fixture-host");
+        if let Some(executor) = &self.0 {
+            let mut extra = graft.init_extras(1).get(0);
+            extra.set_name("command.executor");
+            extra
+                .init_cap()
+                .set_as_capability(executor.client.clone().hook);
+        }
+        Ok(())
+    }
+}
+
+fn launch_grant(
+    dir: &Path,
+    source: &str,
+    args: &[&str],
+    grant: membrane::Client,
+) -> (Child, tokio::task::JoinHandle<()>) {
+    let (server, client) = UnixStream::pair().unwrap();
+    let fd = client.as_raw_fd();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ww"));
+    command
+        .current_dir(dir)
+        .arg("run")
+        .arg(source)
+        .args(args)
+        .env("WW_EXECUTOR_FD", fd.to_string())
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // Only this child inherits the connected socket. Both ends remain CLOEXEC
+    // in the test runner and any other concurrently executing child.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    drop(client);
+    server.set_nonblocking(true).unwrap();
+    let stream = tokio::net::UnixStream::from_std(server).unwrap();
+    let peer = tokio::task::spawn_local(async move {
+        ww::rpc::vat_listener::handle_vat_connection_serve(
+            grant.client,
+            stream.compat(),
+            "command-test",
+        )
+        .await
+        .unwrap();
+    });
+    (child, peer)
+}
+
+fn provision(executor: Option<executor::Client>) -> membrane::Client {
+    let (_, epoch) = watch::channel(authority::Epoch::zero());
+    capnp_rpc::new_client(authority::MembraneServer::new(epoch, Grant(executor)))
+}
+
+async fn invoke_grant(
+    dir: &Path,
+    source: &str,
+    args: &[&str],
+    grant: membrane::Client,
+    input: &[u8],
+) -> Output {
+    let (mut child, peer) = launch_grant(dir, source, args, grant);
+    let mut stdin = child.stdin.take().unwrap();
+    timeout(DEADLINE, async {
+        let (written, output) = tokio::join!(
+            async move {
+                stdin.write_all(input).await?;
+                stdin.shutdown().await
+            },
+            child.wait_with_output()
+        );
+        written.unwrap();
+        peer.await.unwrap();
+        output.unwrap()
+    })
+    .await
+    .expect("CLI I/O and disconnect deadline")
+}
+
+async fn invoke(
+    dir: &Path,
+    source: &str,
+    args: &[&str],
+    executor: Option<executor::Client>,
+    input: &[u8],
+) -> Output {
+    invoke_grant(dir, source, args, provision(executor), input).await
+}
+
+fn host_runtime(
+    pool: &ticked_executor::TickedExecutor,
+    resources: Arc<cache::HostResources>,
+) -> runtime::Client {
+    ww::launcher::create_runtime_client(
+        false,
+        authority::EpochGuard::fixed(authority::Epoch::zero()),
+        pool.runtime_engine(),
+        None,
+        ww::rpc::CachePolicy::Shared,
+        resources,
+    )
+}
+
+async fn load(runtime: &runtime::Client, bytes: &[u8]) -> executor::Client {
+    let mut request = runtime.load_request();
+    request.get().set_wasm(bytes);
+    request
+        .send()
+        .promise
+        .await
+        .unwrap()
+        .get()
+        .unwrap()
+        .get_executor()
+        .unwrap()
+}
+
+fn assert_refused(output: Output, diagnostic: &str) {
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(diagnostic), "{stderr}");
+}
+
+#[tokio::test]
+async fn run_requires_a_matching_live_grant() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = ticked_executor::TickedExecutor::new();
+            let runtime = host_runtime(&pool, support::filesystem_resources());
+            let bytes = wat::parse_str(include_str!("fixtures/spinning-component.wat")).unwrap();
+            std::fs::write(dir.path().join("spin.wasm"), &bytes).unwrap();
+            std::fs::write(dir.path().join("other.wasm"), b"invalid wasm").unwrap();
+            let executor = load(&runtime, &bytes).await;
+            let invalid = load(&runtime, b"invalid wasm").await;
+            for (path, grant, diagnostic) in [
+                ("./spin.wasm", None, "launch denied"),
+                ("./other.wasm", Some(executor.clone()), "does not match"),
+                ("./other.wasm", Some(invalid), "spawn"),
+                ("./missing", Some(executor), "resolve command source"),
+            ] {
+                assert_refused(invoke(dir.path(), path, &[], grant, b"").await, diagnostic);
+            }
+            let missing = Command::new(env!("CARGO_BIN_EXE_ww"))
+                .current_dir(dir.path())
+                .args(["run", "./spin.wasm"])
+                .env_remove("WW_EXECUTOR_FD")
+                .output()
+                .await
+                .unwrap();
+            assert_refused(missing, "WW_EXECUTOR_FD");
+        })
+        .await;
+}
+
+/// Run through tests/test_cli_run.py with WASI SDK 34 and an isolated Kubo.
+#[tokio::test]
+#[ignore = "uses a disposable Kubo and a WASI SDK command component"]
+async fn command_streams_and_lifecycle() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let wasm = std::fs::read(std::env::var_os("WW_COMMAND_FIXTURE").unwrap()).unwrap();
+            let path = dir.path().join("program.wasm");
+            std::fs::write(&path, &wasm).unwrap();
+            std::fs::write(dir.path().join("other.wasm"), b"wrong component").unwrap();
+            let kubo = ww::ipfs::HttpClient::new(std::env::var("IPFS_API").unwrap());
+            let cid = kubo.add_bytes(&wasm).await.unwrap();
+            let root = kubo.add_dir(dir.path()).await.unwrap();
+            let input = vec![0xab; 300_000];
+            let stderr: Vec<_> = (0u8..=255).cycle().take(262_144).collect();
+            let mut stdout = stderr.clone();
+            stdout.extend_from_slice(&input);
+
+            let pool = ticked_executor::TickedExecutor::new();
+            // A single cleanup root makes leaked children observable: a second
+            // process cannot start while the first owns its filesystem scope.
+            let (owner, resources) = cache::HostFsOwner::start(
+                tokio::runtime::Handle::current(),
+                cache::HostLimits::new(64, 8, 1).unwrap(),
+            )
+            .unwrap();
+            let runtime = host_runtime(&pool, resources.clone());
+            let executor = load(&runtime, &wasm).await;
+
+            for source in [
+                "./program.wasm".to_string(),
+                path.to_str().unwrap().to_string(),
+                cid,
+                format!("/ipfs/{root}/program.wasm"),
+            ] {
+                let output = invoke(
+                    dir.path(),
+                    &source,
+                    &["--flag", "two words", &source],
+                    Some(executor.clone()),
+                    &input,
+                )
+                .await;
+                assert_eq!(
+                    output.status.code(),
+                    Some(37),
+                    "{source}: {}",
+                    String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(240)])
+                );
+                assert_eq!(output.stdout.len(), stdout.len());
+                assert!(output.stdout == stdout, "{source}: corrupted stdout");
+                assert_eq!(output.stderr.len(), stderr.len());
+                assert!(output.stderr == stderr, "{source}: corrupted stderr");
+            }
+            assert_refused(
+                invoke(dir.path(), &root, &[], Some(executor.clone()), b"").await,
+                "directory",
+            );
+            for interruption in [Some(libc::SIGINT), Some(libc::SIGKILL), None] {
+                let (mut child, peer) = launch_grant(
+                    dir.path(),
+                    "./program.wasm",
+                    &["wait"],
+                    provision(Some(executor.clone())),
+                );
+                // Keep stdin open while waiting for process termination.
+                let _stdin = child.stdin.take().unwrap();
+                let mut ready = [0u8; 5];
+                timeout(
+                    DEADLINE,
+                    child.stdout.as_mut().unwrap().read_exact(&mut ready),
+                )
+                .await
+                .expect("child readiness deadline")
+                .unwrap();
+                assert_eq!(&ready, b"ready");
+                assert!(
+                    resources.try_filesystem_scope().is_err(),
+                    "live process owns the only cleanup root"
+                );
+                if let Some(signal) = interruption {
+                    // SAFETY: the child is waiting on stdin and has not been reaped.
+                    assert_eq!(unsafe { libc::kill(child.id().unwrap() as _, signal) }, 0);
+                } else {
+                    peer.abort();
+                }
+                assert!(!timeout(DEADLINE, child.wait())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .success());
+                let result = timeout(DEADLINE, peer).await.unwrap();
+                if interruption.is_some() {
+                    result.unwrap();
+                } else {
+                    assert!(result.unwrap_err().is_cancelled());
+                }
+                timeout(DEADLINE, async {
+                    loop {
+                        if let Ok((scope, owner, finalizer, _)) = resources.try_filesystem_scope() {
+                            drop((scope, owner));
+                            finalizer.run().await.unwrap();
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("command disconnect leaked its filesystem scope");
+            }
+            // Inspect the bootstrap from inside a command that uses Wetware RPC.
+            let probe = std::fs::read(std::env::var_os("WW_COMMAND_PROBE").unwrap()).unwrap();
+            std::fs::write(dir.path().join("probe.wasm"), &probe).unwrap();
+            let probe = load(&runtime, &probe).await;
+            for mode in ["inspect-authority", "enumerate"] {
+                let output = invoke(
+                    dir.path(),
+                    "./probe.wasm",
+                    &[mode],
+                    Some(probe.clone()),
+                    b"",
+                )
+                .await;
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                if mode == "enumerate" {
+                    assert_eq!(report["first"], serde_json::json!([]));
+                    assert_eq!(report["second"], serde_json::json!([]));
+                } else {
+                    assert_eq!(report["ok"], true);
+                    assert_eq!(
+                        report["detail"],
+                        serde_json::json!({
+                            "stat": false, "runtime": false, "authority": false, "identity": false,
+                            "network": {
+                                "stream": {"listener": false, "dialer": false},
+                                "vat": {"listener": false, "dialer": false},
+                                "http": {"listener": false, "dialer": false}
+                            },
+                            "routing": {"finder": false, "announcer": false}
+                        })
+                    );
+                }
+            }
+            owner.shutdown().await.unwrap();
+        })
+        .await;
+}

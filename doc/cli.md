@@ -54,11 +54,70 @@ export WASM_TOOLS=/path/to/wasm-tools
 `rustup target add wasm32-wasip3`. The build compiles the Tier 3 standard
 library from `rust-src`.
 
+## ww run
+
+```sh
+ww run SOURCE [ARG...]
+```
+
+Run one WASI P3 command Cell on an already-running Host. The invoking Unix
+process needs a fresh connected socket carrying a provisioned command grant.
+The packaged kernel serves `/status`. A deployment that supports native command
+invocation must separately arrange the grant handoff described below.
+
+**Select the executable.** Use a local regular file, a bare file CID,
+`/ipfs/CID[/path]`, or `/ipns/NAME[/path]`. Relative and absolute file paths
+work. A complete bare CID selects IPFS. Prefix a CID-shaped filename with
+`./` to select the local file. For a directory, specify the path to one
+component. The CLI reads at most 8 MiB of component data. Kubo defaults to
+`http://localhost:5001`. Set `IPFS_API` to select another endpoint.
+
+The CLI resolves each IPNS operand once, appends the requested path to the
+returned immutable prefix, and reads that file. It hashes the selected bytes
+using CIDv1/raw/BLAKE3-256 and checks the result against
+`Executor.bytecodeCid()`. The UnixFS CID used for retrieval can differ from
+the bytecode CID. The granted Executor stays bound to the same bytes through
+completion, even if the name or local file changes.
+
+For example, in a process provisioned to launch `program.wasm`, add the
+component to the same Kubo node and invoke it by its retrievable CID:
+
+```sh
+cid=$(ipfs add --quiet program.wasm)
+printf 'input' | ww run "$cid" --verbose
+```
+
+**Provision the caller.** Set `WW_EXECUTOR_FD` to an inherited connected Unix
+stream socket descriptor of 3 or higher. Use a fresh connection for each CLI
+process. The provisioner closes its copy of the client socket after passing
+it to the CLI so the server can detect CLI termination. The descriptor carries
+two-party Cap’n Proto RPC. Its server bootstrap
+is a `Membrane` whose graft supplies the Host peer ID and an image-bound
+`Executor` in the named extra `command.executor`. The caller needs the
+`bytecodeCid` and `spawn` methods and access to the resulting process streams
+and `wait`. Keep the grant at the native caller. The child receives a separate
+`Membrane` with only the peer ID. The CLI requires no Host identity key.
+
+**Run and wait.** The CLI passes SOURCE as `argv[0]` and preserves the order
+of the remaining arguments. It requests piped stderr, waits for successful
+spawn and initialization, then pumps stdin, stdout and stderr concurrently.
+Native stdin EOF closes child stdin. The CLI retains the owning `Process`
+through completion and output EOF, then returns the WASI exit status. Closing
+the connection releases the command’s ownership when the Host detects the
+disconnect. A missing grant, incompatible Host or failed RPC produces a native
+diagnostic on stderr.
+
+**Exercise the handoff.** With Kubo and the pinned WASI toolchain installed,
+run `python3 tests/test_cli_run.py`. The acceptance fixture boots a Host with
+a test PID0, uses the existing authenticated vat protocol to grant one
+preselected Executor to one signer, and passes that session to separate CLI
+processes. The packaged kernel supplies no per-user grant broker. A production
+deployment must decide which authority holder selects the executable and
+passes a scoped session to the invoking process.
+
 ## ww boot
 
-Start a Wetware node in the foreground. This release rejects `ww run`,
-including `ww run <CID>`. The `run` command is reserved for launching a Cell
-on an already-running node.
+Start a Wetware node in the foreground.
 
 ```
 ww boot [OPTIONS] [MOUNT...]

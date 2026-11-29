@@ -395,6 +395,7 @@ pub struct ExecutorImpl {
 /// The task running this value owns the delegated authority through child exit.
 struct OwnedChildLifecycle {
     proc: Option<Proc>,
+    initialized: Option<oneshot::Sender<()>>,
     effects: CellEffects,
     filesystem_completion: cache::FsCompletion,
     rpc_task: Option<ManagedRpc>,
@@ -412,11 +413,16 @@ impl OwnedChildLifecycle {
     }
 
     async fn run_until_shutdown(mut self, shutdown: tokio_util::sync::CancellationToken) {
+        let initialized = self.initialized.take();
         let mut proc_run = Box::pin(
             self.proc
                 .as_mut()
                 .expect("owned child lifecycle starts with a process")
-                .run_borrowed(),
+                .run_status_borrowed(move || {
+                    if let Some(initialized) = initialized {
+                        let _ = initialized.send(());
+                    }
+                }),
         );
         let exit_code = loop {
             // A request may predate this owner's first poll.
@@ -438,7 +444,7 @@ impl OwnedChildLifecycle {
                 }
                 result = &mut proc_run => {
                     break match result {
-                        Ok(()) => 0,
+                        Ok(status) => status,
                         Err(error) => {
                             tracing::error!(event_code = EventCode::CellFailed as u16, error = error.as_ref() as &dyn std::error::Error, "executor: child process failed");
                             1
@@ -616,6 +622,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
         let params = pry!(params.get());
         let args = read_text_list_result(params.get_args());
         let env = read_text_list_result(params.get_env());
+        let pipe_stderr = params.get_pipe_stderr();
 
         // Read fuel policy (defaults to Scheduled if not provided).
         // Construct the appropriate FuelEstimator based on the policy variant.
@@ -751,15 +758,20 @@ impl system_capnp::executor::Server for ExecutorImpl {
                 effects.origin(),
             );
 
-            let stderr_task = ChildStderr::spawn(host_stderr, cell_id, child_span.clone());
+            let (stderr_reader, stderr_task) = if pipe_stderr {
+                (host_stderr, None)
+            } else {
+                let task = ChildStderr::spawn(host_stderr, cell_id, child_span.clone());
+                let (eof_reader, _) = io::duplex(1);
+                (eof_reader, Some(task))
+            };
 
             let stdin =
                 capnp_rpc::new_client(ByteStreamImpl::new(host_stdin, StreamMode::WriteOnly));
             let stdout =
                 capnp_rpc::new_client(ByteStreamImpl::new(host_stdout, StreamMode::ReadOnly));
-            let (dummy_stderr, _) = io::duplex(1);
             let stderr =
-                capnp_rpc::new_client(ByteStreamImpl::new(dummy_stderr, StreamMode::ReadOnly));
+                capnp_rpc::new_client(ByteStreamImpl::new(stderr_reader, StreamMode::ReadOnly));
             let (process_impl, bootstrap_control) = ProcessImpl::with_controlled_bootstrap(
                 stdin,
                 stdout,
@@ -769,13 +781,20 @@ impl system_capnp::executor::Server for ExecutorImpl {
                 terminate.clone(),
             );
 
+            let (initialized, ready) = if pipe_stderr {
+                let (tx, rx) = oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
             let lifecycle_task = tokio::task::spawn_local(
                 OwnedChildLifecycle {
                     proc: Some(proc),
+                    initialized,
                     effects,
                     filesystem_completion,
                     rpc_task: Some(rpc_task),
-                    stderr_task: Some(stderr_task),
+                    stderr_task,
                     membrane: Some(child_membrane),
                     bootstrap_control,
                     kill_rx,
@@ -789,7 +808,21 @@ impl system_capnp::executor::Server for ExecutorImpl {
             // Make the post-instantiation cancellation boundary explicit. If
             // the caller drops the spawn promise here, `handoff` aborts the
             // complete owned lifecycle before any Process becomes visible.
-            tokio::task::yield_now().await;
+            if let Some(ready) = ready {
+                if ready.await.is_err() {
+                    // The command failed before wasi:cli/run. Let the owner
+                    // finish cleanup even if the caller discards this error.
+                    handoff.complete();
+                    lifecycle_task
+                        .await
+                        .map_err(|e| capnp::Error::failed(e.to_string()))?;
+                    return Err(capnp::Error::failed(
+                        "executor.spawn: command component failed to initialize".into(),
+                    ));
+                }
+            } else {
+                tokio::task::yield_now().await;
+            }
 
             // Expose the parent-held process authority only after the entire
             // owned child lifecycle exists.
@@ -814,6 +847,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
         pry!(self.guard.check());
         let cid = cell::routing_key::derive(&self.bytecode);
         results.get().set_cid(cid.to_string());
+        results.get().set_supports_piped_stderr(true);
         Promise::ok(())
     }
 }
@@ -1356,6 +1390,7 @@ mod tests {
                 // These tests exercise loss of the owner before child polling,
                 // without allocating a Wasmtime Store.
                 proc: None,
+                initialized: None,
                 effects: OutboundRegistry::default().register().unwrap(),
                 filesystem_completion: completed_filesystem_scope(),
                 rpc_task: Some(rpc_task),
@@ -1398,6 +1433,7 @@ mod tests {
 
         drop(OwnedChildLifecycle {
             proc: None,
+            initialized: None,
             effects: OutboundRegistry::default().register().unwrap(),
             filesystem_completion: completed_filesystem_scope(),
             rpc_task: None,
@@ -1889,6 +1925,7 @@ mod tests {
                 let owner = tokio::task::spawn_local(
                     OwnedChildLifecycle {
                         proc: Some(proc),
+                        initialized: None,
                         effects: OutboundRegistry::default().register().unwrap(),
                         filesystem_completion,
                         rpc_task: Some(rpc_task),
@@ -3008,6 +3045,82 @@ mod tests {
                         .is_err(),
                     "Executor must reject calls after its epoch advances"
                 );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn command_spawn_waits_for_initialization_and_preserves_wasi_exit_status() {
+        let command = r#"(component
+            (import "wasi:cli/exit@0.3.0" (instance $cli
+                (export "exit-with-code" (func (param "status-code" u8)))))
+            (core func $exit (canon lower (func $cli "exit-with-code")))
+            (core module $command
+                (import "" "exit" (func $exit (param i32)))
+                (func $start)
+                (start $start)
+                (func (export "run") i32.const 37 call $exit))
+            (core instance $instance (instantiate $command
+                (with "" (instance (export "exit" (func $exit))))))
+            (func $run async (result (result))
+                (canon lift (core func $instance "run") async))
+            (instance (export (interface "wasi:cli/run@0.3.0"))
+                (export "run" (func $run))))"#;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (runtime_engine, _publisher) = cell::engine::runtime_engine().unwrap();
+                let (_epoch, guard) = live_guard(1);
+                let membrane = authority::membrane_client(guard.receiver.clone(), b"test");
+                let runtime = create_runtime_client(
+                    false,
+                    guard,
+                    runtime_engine,
+                    None,
+                    CachePolicy::Isolated,
+                    test_filesystem_host(),
+                );
+                for traps_at_start in [true, false] {
+                    let wat = if traps_at_start {
+                        command.replace("(func $start)", "(func $start unreachable)")
+                    } else {
+                        command.to_owned()
+                    };
+                    let mut load = runtime.load_request();
+                    load.get().set_wasm(&wat::parse_str(wat).unwrap());
+                    let executor = load
+                        .send()
+                        .promise
+                        .await
+                        .unwrap()
+                        .get()
+                        .unwrap()
+                        .get_executor()
+                        .unwrap();
+                    assert!(executor
+                        .bytecode_cid_request()
+                        .send()
+                        .promise
+                        .await
+                        .unwrap()
+                        .get()
+                        .unwrap()
+                        .get_supports_piped_stderr());
+                    let mut spawn = executor.spawn_request();
+                    spawn.get().set_membrane(membrane.clone());
+                    spawn.get().set_pipe_stderr(true);
+                    let response = spawn.send().promise.await;
+                    if traps_at_start {
+                        assert!(response
+                            .err()
+                            .expect("start trap must reject spawn")
+                            .to_string()
+                            .contains("failed to initialize"));
+                    } else {
+                        let process = response.unwrap().get().unwrap().get_process().unwrap();
+                        let completion = process.wait_request().send().promise.await.unwrap();
+                        assert_eq!(completion.get().unwrap().get_exit_code(), 37);
+                    }
+                }
             })
             .await;
     }

@@ -193,8 +193,8 @@ and `Process.wait()` to observe completed cleanup.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `spawn` | `(args: List(Text), env: List(Text), membrane: Membrane, fuelPolicy: FuelPolicy) -> (process: Process)` | Spawn a new instance with the supplied Membrane and fuel policy. |
-| `bytecodeCid` | `() -> (cid: Text)` | Return the canonical CIDv1/raw/BLAKE3-256 identity of this Executor's WASM bytes. This identifies bytecode, not a deployment/image root, execution environment, or Process instance. |
+| `spawn` | `(args: List(Text), env: List(Text), membrane: Membrane, fuelPolicy: FuelPolicy, pipeStderr: Bool = false) -> (process: Process)` | Spawn a new instance with the supplied Membrane and fuel policy. |
+| `bytecodeCid` | `() -> (cid: Text, supportsPipedStderr: Bool)` | Return the canonical CIDv1/raw/BLAKE3-256 identity of this Executor's WASM bytes. This identifies bytecode, not a deployment/image root, execution environment, or Process instance. |
 
 The HTTP listener puts the Executor bytecode CID in `X-Wetware-Cell`. The
 header name and behavior are unchanged.
@@ -205,7 +205,7 @@ header name and behavior are unchanged.
 |--------|-----------|-------------|
 | `stdin` | `() -> (stream: ByteStream)` | Writable stream to guest's stdin. |
 | `stdout` | `() -> (stream: ByteStream)` | Readable stream from guest's stdout. |
-| `stderr` | `() -> (stream: ByteStream)` | Readable stream from guest's stderr. |
+| `stderr` | `() -> (stream: ByteStream)` | Readable stream of guest stderr when the caller requested `pipeStderr`. Otherwise reads return EOF. |
 | `wait` | `() -> (exitCode: Int32)` | Repeatable observation of completed backend cleanup and exit status. Lifecycle-owner loss before proven cleanup returns an error. |
 | `bootstrap` | `() -> (cap: Capability)` | Get the capability exported by the guest via `system::serve()`. |
 | `kill` | `() -> ()` | Request termination; the response does not acknowledge asynchronous cleanup. |
