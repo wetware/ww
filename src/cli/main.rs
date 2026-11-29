@@ -99,7 +99,7 @@ struct RunArgs {
     #[arg(long, env = "WW_IDENTITY", value_name = "PATH")]
     identity: Option<String>,
 
-    /// Allow ephemeral identity (insecure). By default, `ww run` requires
+    /// Allow ephemeral identity (insecure). By default, `ww boot` requires
     /// a persistent identity file so auth-dependent shell/network flows can
     /// rely on stable signing keys across restarts.
     #[arg(long)]
@@ -211,18 +211,19 @@ enum Commands {
         path: PathBuf,
     },
 
-    /// Run a wetware environment.
+    /// Boot a Wetware node in the foreground.
     ///
     /// Mount sources use source[:/guest/target], applied in argument order.
     /// Local files require an explicit target; root sources must be directories.
     /// Local sources require ./, /, or ~/; no implicit current-directory mount.
     ///
     /// Examples:
-    ///   ww run .
-    ///   ww run ./images/app ./config:/etc/myapp
-    ///   ww run ./kernel.wasm:/boot/kernel.wasm
-    ///   ww run /ipfs/<directory-cid>
-    Run(RunArgs),
+    ///   ww boot .
+    ///   ww boot ./images/app ./config:/etc/myapp
+    ///   ww boot ./kernel.wasm:/boot/kernel.wasm
+    ///   ww boot /ipfs/<directory-cid>
+    #[command(visible_alias = "run")]
+    Boot(RunArgs),
 
     /// Probe a running node's localhost admin endpoint.
     ///
@@ -284,7 +285,7 @@ enum Commands {
     /// Publish a built image tree to IPFS.
     ///
     /// Imports the tree as a directory and reports its root CID.
-    /// Uses the legacy directory importer, separate from `run` snapshots.
+    /// Uses the legacy directory importer, separate from `boot` snapshots.
     ///
     /// Requires at least one bin/*.wasm file (run 'ww build' first).
     Push {
@@ -461,7 +462,7 @@ const KUBO_WAIT_MAX_SECS_ENV: &str = "WW_KUBO_WAIT_MAX_SECS";
 
 /// Default kubo-readiness deadline when [`KUBO_WAIT_MAX_SECS_ENV`] is unset.
 /// Generous enough to cover a kubo sidecar coming up alongside `ww`, short
-/// enough that a dev running `ww run` without kubo gets a clear error rather
+/// enough that a dev running `ww boot` without kubo gets a clear error rather
 /// than an indefinite hang. Deploys set the env to `0` for unbounded waiting.
 const KUBO_WAIT_DEFAULT_SECS: u64 = 120;
 
@@ -669,7 +670,7 @@ impl Commands {
             Commands::Image { action } => action.run().await,
             Commands::Init { name } => Self::init(name).await,
             Commands::Build { path } => Self::build(path).await,
-            Commands::Run(RunArgs {
+            Commands::Boot(RunArgs {
                 mounts: mount_args,
                 mut namespace_root,
                 fhs_root,
@@ -1174,7 +1175,7 @@ system::export!({iface_name}Guest);
 
             bail!(
                 "Identity file not found: {}\n\
-                 `ww run` requires a persistent identity by default.\n\
+                 `ww boot` requires a persistent identity by default.\n\
                  Create one with: ww keygen > ~/.ww/identity\n\
                  Or bypass (insecure, ephemeral) with: --insecure-ephemeral",
                 path.display()
@@ -1196,7 +1197,7 @@ system::export!({iface_name}Guest);
         }
     }
 
-    /// Shared invocation-time source selection for run and image check.
+    /// Shared invocation-time source selection for boot and image check.
     fn startup_mounts(
         mount_args: &[String],
         fhs_root: Option<PathBuf>,
@@ -1335,7 +1336,7 @@ system::export!({iface_name}Guest);
             bail!(
                 "No installed FHS, explicit image source, or authoritative Stem configured. \
                  Install the canonical FHS, set --fhs-root, or pass a complete explicit source \
-                 (for example, `ww run .`), a namespace root, --stem, or --ipns-stem."
+                 (for example, `ww boot .`), a namespace root, --stem, or --ipns-stem."
             );
         }
         Ok(configs)
@@ -1993,7 +1994,7 @@ system::export!({iface_name}Guest);
                             event_code =
                                 ww::rpc::graft::KernelEventCode::InteractiveReplaced as u16,
                             epoch = old_epoch,
-                            "Interactive PID0 generation was replaced; restart ww run"
+                            "Interactive PID0 generation was replaced; restart ww boot"
                         );
                         break 'generations 0;
                     }
@@ -2120,7 +2121,7 @@ system::export!({iface_name}Guest);
         println!("CID: {}", cid);
         println!("IPFS path: /ipfs/{}", cid);
         println!("\nTo mount this image on a node:");
-        println!("  ww run /ipfs/{}", cid);
+        println!("  ww boot /ipfs/{}", cid);
 
         Ok(())
     }
@@ -2337,12 +2338,19 @@ mod tests {
     }
 
     #[test]
-    fn run_has_no_implicit_current_directory_mount() {
-        let cli = Cli::try_parse_from(["ww", "run"]).unwrap();
-        let Commands::Run(RunArgs { mounts, .. }) = cli.command else {
-            panic!("expected run command");
-        };
-        assert!(mounts.is_empty());
+    fn both_startup_spellings_preserve_bare_and_ordered_mounts() {
+        let cid = "bafkreibm6jg3ux5quy7flfgn5gmxk5ubm6yur3apcu3to3d6tmjzptm2ye";
+        for verb in ["boot", "run"] {
+            for sources in [&[][..], &[cid][..], &[cid, "./override:/etc"][..]] {
+                let cli =
+                    Cli::try_parse_from(["ww", verb].into_iter().chain(sources.iter().copied()))
+                        .unwrap();
+                let Commands::Boot(RunArgs { mounts, .. }) = cli.command else {
+                    panic!("expected foreground startup for {verb}");
+                };
+                assert_eq!(mounts, sources);
+            }
+        }
     }
 
     #[test]
@@ -2495,7 +2503,7 @@ mod tests {
             .expect("parse run command")
             .command
         {
-            Commands::Run(RunArgs {
+            Commands::Boot(RunArgs {
                 with_http_admin, ..
             }) => with_http_admin,
             _ => panic!("expected run command"),
@@ -2541,7 +2549,7 @@ mod tests {
         ])
         .unwrap()
         .command;
-        let Commands::Run(RunArgs {
+        let Commands::Boot(RunArgs {
             mounts, fhs_root, ..
         }) = command
         else {

@@ -6,7 +6,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 for recipe in Containerfile Containerfile.deploy Containerfile.release; do
   grep -Fq 'ENV HOME=/home/ww' "$recipe" || fail "$recipe lacks explicit HOME"
   grep -Fq 'ENV WW_FHS_ROOT=/usr/share/wetware/kernel' "$recipe" || fail "$recipe lacks installed FHS configuration"
-  grep -Fq 'CMD ["run"]' "$recipe" || fail "$recipe lacks installed-state startup"
+  grep -Fq 'CMD ["boot"]' "$recipe" || fail "$recipe lacks installed-state startup"
   grep -Fq 'USER 1000:1000' "$recipe" || fail "$recipe lacks non-root UID/GID"
   grep -Fq '/usr/share/wetware/kernel/' "$recipe" || fail "$recipe lacks canonical FHS"
   grep -Fq 'VOLUME ["/home/ww"]' "$recipe" || fail "$recipe lacks private-state volume"

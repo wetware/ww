@@ -1,6 +1,6 @@
 # Local mount snapshots
 
-`ww run` captures the installed FHS baseline and local mount sources once before
+`ww boot` captures the installed FHS baseline and local mount sources once before
 deployment. Ordered immutable source CIDs and guest targets replay unchanged
 across authoritative Stem epochs. The baseline stays below Stem, namespaces,
 and explicit CLI operations. An explicit mount naming the baseline directory

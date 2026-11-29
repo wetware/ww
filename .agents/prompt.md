@@ -13,15 +13,15 @@ supports managed GNU ARM64 Linux/systemd with loopback `/readyz`; qualification
 and production activation remain separate gates. See [installation](../doc/installation.md).
 
 ```
-ww run                            # boot the installed FHS, independently of CWD
-ww run .                          # explicitly overlay the current directory
-ww run /ipfs/QmHash               # boot from IPFS CID
-ww run . --listen /ip4/0.0.0.0/tcp/2025  # libp2p swarm listener
-ww run . --http-listen 0.0.0.0:2080   # WAGI HTTP endpoint
-ww run . --http-dial api.example.com # allow outbound HTTP to host
-ww run . --with-http-admin 127.0.0.1:2026  # admin endpoint (default; use off to disable)
-ww run . --identity ~/.ww/identity    # Ed25519 key
-ww run . --stem 0xAddr --rpc-url http://... --ws-url ws://...
+ww boot                            # boot the installed FHS, independently of CWD
+ww boot .                          # explicitly overlay the current directory
+ww boot /ipfs/QmHash               # boot from IPFS CID
+ww boot . --listen /ip4/0.0.0.0/tcp/2025  # libp2p swarm listener
+ww boot . --http-listen 0.0.0.0:2080   # WAGI HTTP endpoint
+ww boot . --http-dial api.example.com # allow outbound HTTP to host
+ww boot . --with-http-admin 127.0.0.1:2026  # admin endpoint (default; use off to disable)
+ww boot . --identity ~/.ww/identity    # Ed25519 key
+ww boot . --stem 0xAddr --rpc-url http://... --ws-url ws://...
                                   # on-chain epoch pipeline
 ```
 
@@ -31,7 +31,7 @@ ww run . --stem 0xAddr --rpc-url http://... --ws-url ws://...
 |---------|-------------|
 | `ww init NAME` | Scaffold a new cell guest project |
 | `ww build [PATH]` | Compile a native `wasm32-wasip3` component into `bin/` |
-| `ww run [MOUNT...]` | Boot a node; mounts are `source[:target]` |
+| `ww boot [MOUNT...]` | Boot a node; mounts are `source[:target]` |
 | `ww image check [MOUNT...]` | Check static PID0 compatibility without guest execution; imports content and retains Kubo pins |
 | `ww push [PATH]` | Snapshot an FHS tree to IPFS; does not promote a deployment head |
 | `ww keygen` | Generate Ed25519 identity (prints to stdout) |
@@ -69,7 +69,7 @@ Identity, IPFS, and application-defined extras.
 
 ## Mounts
 
-Every positional arg to `ww run` is a mount: `source[:target]`.
+Every positional arg to `ww boot` is a mount: `source[:target]`.
 Without `:target`, source mounts at `/` (image layer).
 With `:target`, source overlays that guest path.
 Precedence is installed baseline, Stem head, frozen namespace images, then
@@ -78,7 +78,7 @@ frozen CLI operations. Later layers win; directories merge recursively.
 are rejected; use a targeted `/boot/kernel.wasm` mount.
 
 ```
-ww run ./images/app ./config:/etc/myapp ~/data:/var/data
+ww boot ./images/app ./config:/etc/myapp ~/data:/var/data
 ```
 
 ## Standard ports
@@ -94,9 +94,9 @@ ww run ./images/app ./config:/etc/myapp ~/data:/var/data
 ```sh
 ww init myapp                 # scaffold
 cd myapp && ww build          # compile to WASM
-ww run .                      # mount the image; selected PID0 controls execution
+ww boot .                      # mount the image; selected PID0 controls execution
 ww push . --ipfs-url http://localhost:5001   # publish to IPFS
-ww run /ipfs/<CID>            # mount the immutable image
+ww boot /ipfs/<CID>            # mount the immutable image
 ```
 
 ## More info

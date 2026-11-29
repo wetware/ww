@@ -65,7 +65,7 @@ CIDv1/raw/BLAKE3-256. Kubo's file CID uses its own import encoding. A deployment
 can compose this directory with other layers into a different effective root.
 Push neither creates a deployment nor updates Atom or IPNS.
 
-`ww run /ipfs/<root-cid>` mounts the published tree. Component loading remains
+`ww boot /ipfs/<root-cid>` mounts the published tree. Component loading remains
 the responsibility of the selected PID0 or application composition. Publication
 alone does not make the shipped Rust PID0 launch `bin/greeter.wasm`.
 
@@ -84,7 +84,7 @@ ww image check /ipfs/<directory-cid> --json
 The installed baseline remains the lowest layer. A valid image without a kernel
 can inherit the baseline kernel. Invalid heads and invalid selected kernels
 fail without substitution. An authoritative Stem check observes one head;
-continuous following remains a `ww run` behavior.
+continuous following remains a `ww boot` behavior.
 
 Checks can retrieve content and write snapshots, Kubo blocks, pins, and compiled
 cache artifacts. Kubo pins remain after checking because the backend does not
@@ -110,7 +110,7 @@ as layers (later mounts override earlier ones):
 | Local directory at target | `./config:/etc/myapp` |
 | IPFS path | `/ipfs/QmAbc123...` |
 | IPNS path | `/ipns/k51qzi5uqu5...` |
-| Layered | `ww run /ipfs/<directory-cid> ./my-overlay` |
+| Layered | `ww boot /ipfs/<directory-cid> ./my-overlay` |
 
 [Wetware Composer v1](composer-v1.md) merges ordinary UnixFS directory DAGs.
 It preserves unchanged subtree CIDs and exact UTF-8 names. HAMT directories and
@@ -134,7 +134,7 @@ the active deployment generation. Each generation applies the installed baseline
 authoritative head, namespace images, and original ordered CLI operations. CLI operations
 keep highest precedence, including when their source paths change or disappear.
 
-Bare `ww run` captures the installed `~/.ww/fhs` baseline, independently of CWD.
+Bare `ww boot` captures the installed `~/.ww/fhs` baseline, independently of CWD.
 `--fhs-root` or `WW_FHS_ROOT` selects another baseline directory. Explicit mounts
 remain higher-priority operations even when they name `~/.ww/fhs` themselves.
 The Host selects PID0 exclusively from `/boot/kernel.wasm` in the effective root.

@@ -632,8 +632,8 @@ fn derive_state(
     ensure!(
         Path::new(executable) == home.join(".ww/bin/ww")
             && argv.first().map(String::as_str) == Some(executable)
-            && argv.get(1).map(String::as_str) == Some("run"),
-        "systemd must directly execute the owned Host run command"
+            && matches!(argv.get(1).map(String::as_str), Some("boot" | "run")),
+        "systemd must directly execute the owned Host startup command"
     );
     ensure!(
         argv.iter().all(|arg| !arg.contains(['$', '\0'])),
@@ -1300,6 +1300,15 @@ mod tests {
             capture,
             Instant::now() + Duration::from_secs(2),
         )
+    }
+
+    #[test]
+    fn service_observation_accepts_both_startup_verbs_only() {
+        let (_temp, home, mut capture) = fixture();
+        for (verb, allowed) in [("run", true), ("boot", true), ("upgrade", false)] {
+            capture.service.get_mut("ExecStartEx").unwrap().data[0][1][1] = serde_json::json!(verb);
+            assert_eq!(derived(&home, &capture).is_ok(), allowed, "{verb}");
+        }
     }
 
     #[test]

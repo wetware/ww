@@ -92,7 +92,7 @@ the same endpoint exposed zero slots, four accepted admissions, one closed
 rejection, one completion, two cancellations, and one panic. Another case filled
 the queue, observed one full rejection, and retired every admitted slot.
 
-`tests/pid0_e2e.rs` runs the actual `ww run` binary with Kubo and native P3
+`tests/pid0_e2e.rs` starts `ww boot` with Kubo and native P3
 kernel/status artifacts. Its admin endpoint exposes seven zero executor samples
 before boot, then one occupied slot and one accepted admission after PID0
 readiness and a successful status request. Child Cells do not add pool slots.

@@ -257,7 +257,7 @@ async fn installed_fhs_import_excludes_private_host_state() {
 }
 
 #[tokio::test]
-async fn bare_run_from_private_cwd_fails_without_contacting_kubo() {
+async fn bare_startup_from_private_cwd_fails_without_contacting_kubo() {
     let home = tempfile::tempdir().unwrap();
     let private = home.path().join("private");
     std::fs::create_dir(&private).unwrap();
@@ -268,16 +268,18 @@ async fn bare_run_from_private_cwd_fails_without_contacting_kubo() {
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let mut command = ww_command(home.path(), &["run", "--ipfs-url", &url]);
-    command.current_dir(&private);
-    let mut command = tokio::process::Command::from(command);
-    command.kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
-        .await
-        .expect("bare startup must fail before waiting for dependencies")
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(stderr_text(&output).contains("No installed FHS"));
+    for verb in ["boot", "run"] {
+        let mut command = ww_command(home.path(), &[verb, "--ipfs-url", &url]);
+        command.current_dir(&private);
+        let mut command = tokio::process::Command::from(command);
+        command.kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
+            .await
+            .expect("bare startup must fail before waiting for dependencies")
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(stderr_text(&output).contains("No installed FHS"));
+    }
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
             .await

@@ -263,7 +263,7 @@ test-wasm: std examples authority-probe gate2b-root-probe routing-key-probe stre
 # --- Run ---------------------------------------------------------------------
 
 run-kernel: fhs
-	cargo run --locked -- run --fhs-root "$(CURDIR)/target/fhs"
+	cargo run --locked -- boot --fhs-root "$(CURDIR)/target/fhs"
 
 # --- Clean -------------------------------------------------------------------
 

@@ -14,7 +14,7 @@
 //! use ww::default_kernel::DEFAULT_KERNEL_CID;
 //!
 //! // Use the CID to run the default kernel from IPFS
-//! // ww run DEFAULT_KERNEL_CID
+//! // ww boot DEFAULT_KERNEL_CID
 //! ```
 
 /// Default kernel IPFS CID (read from generated .cid file)

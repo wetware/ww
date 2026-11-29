@@ -104,7 +104,7 @@ Quick start with Kubo running and an installed identity:
 ```
 rustup toolchain install nightly-2026-08-30 --component rust-src
 make
-cargo run --locked -- run --fhs-root "$PWD/target/fhs" --http-listen 127.0.0.1:2080
+cargo run --locked -- boot --fhs-root "$PWD/target/fhs" --http-listen 127.0.0.1:2080
 curl http://127.0.0.1:2080/status
 ```
 

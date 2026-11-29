@@ -70,4 +70,4 @@ USER 1000:1000
 EXPOSE 8080
 
 ENTRYPOINT ["/usr/local/bin/ww"]
-CMD ["run"]
+CMD ["boot"]

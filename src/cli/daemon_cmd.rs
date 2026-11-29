@@ -23,7 +23,7 @@ pub(super) fn default_listen() -> Vec<String> {
 }
 
 impl super::RunArgs {
-    /// Persist the same arguments accepted by `run`, with invocation-local paths
+    /// Persist the same arguments accepted by `boot`, with invocation-local paths
     /// frozen. This validates metadata and identity, but imports no content.
     pub(super) fn service_argv(mut self, home: &Path) -> Result<Vec<String>> {
         ensure!(!self.insecure_ephemeral, "daemon registration requires an existing persistent identity; use ww keygen --output PATH first");
@@ -79,7 +79,7 @@ impl super::RunArgs {
             matches!(self.runtime_cache_policy.as_str(), "shared" | "isolated"),
             "invalid runtime cache policy"
         );
-        let mut argv = vec!["run".to_owned()];
+        let mut argv = vec!["boot".to_owned()];
         let mut pair = |flag: &str, value: String| {
             argv.extend([flag.to_owned(), value]);
         };

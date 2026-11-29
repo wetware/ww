@@ -29,7 +29,7 @@ an installed identity; first-time setup is covered by `/ww-onboard`.
 ## Step 2 of 3: Run (~30 sec)
 
 ```sh
-cargo run --locked -- run --fhs-root "$PWD/target/fhs" --http-listen 127.0.0.1:2080
+cargo run --locked -- boot --fhs-root "$PWD/target/fhs" --http-listen 127.0.0.1:2080
 ```
 
 This command captures the built FHS as its baseline and boots a libp2p swarm.
@@ -46,7 +46,7 @@ The response reports `status: "ok"` and a non-null `peer_id`.
 
 ## What happened (optional — ask first)
 
-`ww run` did three things:
+`ww boot` did three things:
 
 1. Started a **libp2p swarm** on the configured port
 2. Loaded `/boot/kernel.wasm` from the effective FHS as the kernel Cell (pid0)

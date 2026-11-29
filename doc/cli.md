@@ -54,12 +54,16 @@ export WASM_TOOLS=/path/to/wasm-tools
 `rustup target add wasm32-wasip3`. The build compiles the Tier 3 standard
 library from `rust-src`.
 
-## ww run
+<a id="ww-run"></a>
 
-Boot a wetware node.
+## ww boot
+
+Start a Wetware node in the foreground. `ww run` remains a compatibility alias
+through this transition. In particular, `ww run <CID>` boots with a mount at
+`/`. Reassigning `run` to Cell execution requires a separate breaking release.
 
 ```
-ww run [OPTIONS] [MOUNT...]
+ww boot [OPTIONS] [MOUNT...]
 ```
 
 Ordinary startup requires no native-upgrade admission and does not depend on
@@ -72,7 +76,7 @@ With `:target`, the source is overlaid at that guest path.
 Directory targets merge recursively; files and other type replacements use the later source.
 Operations keep argument order, including repeated and overlapping targets.
 Local sources use `.`, `./path`, `/absolute/path`, or `~/path`. Bare names must
-be complete CIDs; use `./name` to select a local name. Bare `ww run` uses the
+be complete CIDs; use `./name` to select a local name. Bare `ww boot` uses the
 installed FHS at `~/.ww/fhs`, independently of CWD. `--fhs-root` or `WW_FHS_ROOT`
 selects a different baseline directory. The Host never imports the private
 `~/.ww` directory as its baseline. Without a usable installation, explicit
@@ -121,34 +125,34 @@ See [local snapshots](local-snapshots.md) for exclusions, limits, and failure be
 
 ```sh
 # Installed state, independent of current directory
-ww run
+ww boot
 
 # Dev mode (current directory)
-ww run .
+ww boot .
 
 # HTTP endpoint with outbound access
-ww run . --http-listen 0.0.0.0:2080 --http-dial api.example.com
+ww boot . --http-listen 0.0.0.0:2080 --http-dial api.example.com
 
 # Admin metrics on a custom local port
-ww run . --with-http-admin 127.0.0.1:3030
+ww boot . --with-http-admin 127.0.0.1:3030
 
 # Explicit identity path + image layers
-ww run --identity ~/.ww/identity ./images/app /ipfs/QmDataLayer
+ww boot --identity ~/.ww/identity ./images/app /ipfs/QmDataLayer
 
 # Run from IPFS
-ww run /ipfs/QmHash...
+ww boot /ipfs/QmHash...
 
 # Targeted local file and directory snapshots
-ww run ./kernel.wasm:/boot/kernel.wasm ./config:/etc/myapp
+ww boot ./kernel.wasm:/boot/kernel.wasm ./config:/etc/myapp
 
 # Select PID0 through an immutable file override
-ww run /ipfs/<file-cid>:/boot/kernel.wasm
+ww boot /ipfs/<file-cid>:/boot/kernel.wasm
 
 # Atom-backed deployment lifecycle
-ww run . --stem 0x1234...abcd --rpc-url http://rpc.example.com:8545
+ww boot . --stem 0x1234...abcd --rpc-url http://rpc.example.com:8545
 
 # IPNS-backed deployment lifecycle
-ww run --ipns-stem k51qzi5uqu5... --ipns-routing-url http://localhost:8080
+ww boot --ipns-stem k51qzi5uqu5... --ipns-routing-url http://localhost:8080
 ```
 
 Installation consumes authenticated release payloads.
@@ -209,8 +213,8 @@ shows effective bound addresses during startup. A valid `RUST_LOG` replaces thes
 span-field directives. For example:
 
 ```sh
-WW_LOG_FORMAT=json RUST_LOG=ww=debug,rpc=info ww run 2>host.jsonl
-NO_COLOR=1 WW_LOG_FORMAT=compact ww run
+WW_LOG_FORMAT=json RUST_LOG=ww=debug,rpc=info ww boot 2>host.jsonl
+NO_COLOR=1 WW_LOG_FORMAT=compact ww boot
 ```
 
 Each JSON line contains `timestamp`, `level`, `target`, `line`, and `fields`.
@@ -263,12 +267,12 @@ requirements without starting a deployment.
 ww image check [OPTIONS] [SOURCE[:TARGET] ...]
 ```
 
-The command uses the `ww run` mount parser, source capture, composition, and
+The command uses the `ww boot` mount parser, source capture, composition, and
 kernel preparation. Precedence is installed baseline, authoritative Stem head,
 frozen namespace images, then positional CLI mounts. Arguments retain their
 order. Bare `ww image check` uses installed/configured startup state without
 implicitly mounting CWD. Explicit local paths and immutable `/ipfs/<CID>`
-sources follow the same path, symlink, target, and resource rules as `ww run`.
+sources follow the same path, symlink, target, and resource rules as `ww boot`.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -322,7 +326,7 @@ and validates the production P3 imports, exports, transport, readiness, and
 static command linker. A missing or invalid requested head fails without
 substituting an installed-baseline-only image.
 
-Unlike `ww run`, the check reads one authoritative head and does not follow
+Unlike `ww boot`, the check reads one authoritative head and does not follow
 later changes. IPNS checks read the persisted ordering floor without advancing
 it. An unexpired persisted IPNS head takes precedence over a network fetch,
 matching initial boot selection. A later boot can observe a different head or
@@ -331,14 +335,14 @@ changed local content.
 Authoritative-head lookup has a 30-second deadline. Namespace resolution uses
 boot's existing per-name deadlines and bootstrap fallback. If a
 configured namespace still has no resolved source, the check fails instead of
-reporting a partial image. `ww run` can continue in a degraded state or retry
+reporting a partial image. `ww boot` can continue in a degraded state or retry
 while following a Stem. These availability differences do not change static
 validation of identical frozen inputs.
 
 For a `ww` namespace with a Peer ID and bootstrap CID, the check reads the Host
 identity to determine publisher ownership. If the Host owns that name, the
 resolved namespace must already match the configured bootstrap. Otherwise the
-check fails because `ww run` would publish the bootstrap before resolution.
+check fails because `ww boot` would publish the bootstrap before resolution.
 The check does not perform that publication. Use explicit immutable mounts when
 the required publisher state is unavailable.
 
@@ -530,7 +534,7 @@ purge flag or recursive deletion of `~/.ww`.
 
 ## ww daemon
 
-`daemon install` shares `run` options and positional mounts:
+`daemon install` shares `boot` options and positional mounts:
 
 ```sh
 ww daemon install --identity /absolute/key --listen /ip4/127.0.0.1/tcp/2025 \
@@ -545,6 +549,15 @@ registration preserves enabled/running state. A different existing definition
 requires explicit removal first. `--check` and `--json` are also supported by
 `daemon install`. Use native platform tools for start, stop, restart, and login
 activation; see [service activation](installation.md#separate-software-and-service-operations).
+
+New systemd and launchd registrations invoke `boot`. Existing registrations
+that invoke `run` continue to start the node after a Host upgrade. To migrate
+an owned definition, record its arguments and activation state, then schedule
+downtime. Use `ww daemon uninstall` and `ww daemon install` with the recorded
+options and absolute mount paths. Restore the desired activation state.
+For separately managed services, change the startup verb in the service
+configuration after installing a Host that supports `boot`. Keep a compatible
+service definition when rolling back to an older Host.
 
 Removal checks stop/unload and disable results, verifies stopped state, retains
 an exact configuration backup, then removes registration. Failure preserves

@@ -97,7 +97,7 @@ cache. Deployment removes stale readdir stubs after rooted publication.
 
 ## IPNS Stem
 
-`ww run --ipns-stem <name>` selects an IPNS name as the authoritative mutable
+`ww boot --ipns-stem <name>` selects an IPNS name as the authoritative mutable
 base. `--ipns-stem` and the Atom `--stem` option are mutually exclusive. The
 name can be a canonical Base36 CIDv1 IPNS name, a legacy base58 Peer ID, or the
 same name prefixed with `/ipns/`.
@@ -142,7 +142,7 @@ retrieval is retrying. Deployment advances its local epoch, publishes
 valid record can recover through the ordinary deployment path.
 
 A Routing V1 `404` means that no record exists. Unsupported routes fail with
-the [Gateway configuration guidance](cli.md#ww-run). Transport and server
+the [Gateway configuration guidance](cli.md#ww-boot). Transport and server
 failures retry.
 Unexpected media types, oversized bodies, cryptographic failures, and rejected
 `PUT` responses remain distinct errors. Wetware does not select them as
@@ -230,7 +230,7 @@ The [default IPNS identity contract](keys.md#default-ipns-identity) defines
 key ownership and storage. Kubo never needs `~/.ww/identity`; an old Kubo `"ww"`
 key can remain but is ignored. Provider `Finder` and `Announcer` capabilities
 do not resolve or publish IPNS records and receive no Host signing authority.
-Configure the Gateway listener as described in the [CLI reference](cli.md#ww-run).
+Configure the Gateway listener as described in the [CLI reference](cli.md#ww-boot).
 Wetware does not fall back to Kubo key management.
 
 ## Runtime layers
@@ -244,7 +244,7 @@ The packaged container FHS supplies the installed baseline:
 ```
 
 All three container recipes set `WW_FHS_ROOT=/usr/share/wetware/kernel` and
-default to `ww run`. The baseline stays outside the writable HOME volume.
+default to `ww boot`. The baseline stays outside the writable HOME volume.
 Stem, namespace, and explicit CLI content can override baseline paths through
 the same composition rules. Explicit CLI operations remain highest across epochs.
 
@@ -303,7 +303,7 @@ Bulk content transfer and ordinary runtime DHT operations deliberately do not
 inherit that 30-second deadline: they can make legitimate progress for longer
 than a readiness interval.
 
-`ww run` uses a 120-second Kubo wait by default so a local development
+`ww boot` uses a 120-second Kubo wait by default so a local development
 invocation fails clearly when Kubo is absent. A production deployment that
 must keep waiting through a sustained Kubo outage can set
 `WW_KUBO_WAIT_MAX_SECS=0`. This keeps `/healthz` available while

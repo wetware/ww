@@ -50,7 +50,7 @@ authority.
 
 ## Boot and child creation
 
-`ww run` freezes the installed FHS baseline and local mount sources once.
+`ww boot` freezes the installed FHS baseline and local mount sources once.
 Deployment composes baseline, authoritative Stem head, namespace images, and CLI
 operations in that order. Deployment then selects `/boot/kernel.wasm` against
 the explicit effective root CID. The prepared result carries the verified file,

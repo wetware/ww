@@ -23,7 +23,7 @@ adapter in source does not authorize production activation or publication.
 
 ## Ordinary startup and FHS capture
 
-`ww run` requires no transaction-bound admission, launch permit, or instance
+`ww boot` requires no transaction-bound admission, launch permit, or instance
 lease. Native-upgrade metadata does not authorize ordinary startup. A damaged or
 unknown native journal blocks further native upgrades while remaining available
 for explicit operator recovery. Ordinary startup still validates its FHS ownership

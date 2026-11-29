@@ -74,11 +74,15 @@ impl Manager for FakeManager {
     }
 }
 fn definition(platform: Platform, home: &Path) -> Vec<u8> {
+    startup_definition(platform, home, "boot")
+}
+
+fn startup_definition(platform: Platform, home: &Path, verb: &str) -> Vec<u8> {
     render_service(
         platform,
         &home.join(".ww/bin/ww"),
         &[
-            "run".into(),
+            verb.into(),
             "--identity".into(),
             home.join(".ww/identity").display().to_string(),
         ],
@@ -209,20 +213,21 @@ fn repeat_registration_preserves_running_and_enabled_state() {
 }
 
 #[test]
-fn different_owned_and_unowned_definitions_are_preserved() {
+fn existing_run_definitions_require_explicit_removal_before_migration() {
     for owned_definition in [false, true] {
         let home = tempfile::tempdir().unwrap();
         let lock = MutationLock::acquire(home.path()).unwrap();
         let platform = Platform::Linux;
         let mut manager = FakeManager::new(platform, home.path());
-        let original = definition(platform, home.path());
+        let original = startup_definition(platform, home.path(), "run");
+        let updated = definition(platform, home.path());
         if owned_definition {
             install_locked(&lock, platform, &original, false, &mut manager).unwrap();
         } else {
             write_file(home.path(), &platform.path(home.path()), &original, true).unwrap();
         }
         manager.calls.clear();
-        assert!(install_locked(&lock, platform, b"changed defaults", false, &mut manager).is_err());
+        assert!(install_locked(&lock, platform, &updated, false, &mut manager).is_err());
         assert_eq!(std::fs::read(platform.path(home.path())).unwrap(), original);
         assert!(manager.calls.is_empty());
     }
@@ -388,7 +393,7 @@ fn symlink_service_and_receipt_do_not_modify_target() {
 #[test]
 fn renderers_keep_argument_boundaries_and_launchd_disabled_property() {
     let args = vec![
-        "run".into(),
+        "boot".into(),
         "--identity".into(),
         "/home/a b&c/identity".into(),
         "--ipfs-url".into(),
@@ -401,7 +406,7 @@ fn renderers_keep_argument_boundaries_and_launchd_disabled_property() {
         Path::new("/home/a b&c"),
     );
     assert!(plist.contains("<key>Disabled</key>\n    <true/>"));
-    assert!(plist.contains("<string>/home/a b&amp;c/ww</string>"));
+    assert!(plist.contains("<string>/home/a b&amp;c/ww</string>\n        <string>boot</string>"));
     assert!(plist.contains("<string>http://127.0.0.1:45001/?x=%20&amp;y=$v</string>"));
     let unit = render_service(
         Platform::Linux,
@@ -409,7 +414,9 @@ fn renderers_keep_argument_boundaries_and_launchd_disabled_property() {
         &args,
         Path::new("/home/a b"),
     );
-    assert!(unit.contains("ExecStart=\"/home/a b%%$$/ww\" run --identity \"/home/a b&c/identity\""));
+    assert!(
+        unit.contains("ExecStart=\"/home/a b%%$$/ww\" boot --identity \"/home/a b&c/identity\"")
+    );
     assert!(unit.contains("--ipfs-url \"http://127.0.0.1:45001/?x=%%20&y=$$v\""));
     // A required working directory avoids systemd's optional-home fallback.
     assert!(unit.contains("\nWorkingDirectory=%h\n"));
@@ -485,6 +492,7 @@ fn service_argv_preserves_custom_run_options_and_absolute_sources() {
         panic!("wrong parsed command")
     };
     let args = run.service_argv(home.path()).unwrap();
+    assert_eq!(args[0], "boot");
     for pair in [
         ["--identity", identity.to_str().unwrap()],
         ["--fhs-root", fhs.to_str().unwrap()],

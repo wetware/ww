@@ -1,4 +1,4 @@
-//! Pure, strict `SOURCE[:TARGET]` parsing for `ww run`.
+//! Pure, strict `SOURCE[:TARGET]` parsing for `ww boot`.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::path::Path;

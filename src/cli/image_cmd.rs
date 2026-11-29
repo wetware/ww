@@ -18,7 +18,7 @@ pub enum ImageAction {
 
 #[derive(Args)]
 pub struct Check {
-    /// Ordered SOURCE[:/TARGET] overrides, using the same grammar as ww run.
+    /// Ordered SOURCE[:/TARGET] overrides, using the same grammar as ww boot.
     #[arg(value_name = "MOUNT")]
     mounts: Vec<String>,
     /// Installed FHS directory (default: $HOME/.ww/fhs).
@@ -27,7 +27,7 @@ pub struct Check {
     /// Host configuration roots containing etc/ns.
     #[arg(long, value_name = "PATH")]
     namespace_root: Vec<PathBuf>,
-    /// Identity used by ww run to identify its own ww namespace publisher.
+    /// Identity used by ww boot to identify its own ww namespace publisher.
     /// Read only when that namespace has both a PeerID and a bootstrap CID.
     #[arg(long, env = "WW_IDENTITY", value_name = "PATH")]
     identity: Option<PathBuf>,
@@ -175,7 +175,7 @@ fn validate_resolution(
     if let Some(expected) = published_baseline {
         anyhow::ensure!(
                     resolved.iter().any(|(name, path)| name == "ww" && path == expected),
-                    "host-owned ww namespace does not resolve to its configured bootstrap {expected}; ww run publishes this bootstrap before resolving names. Image check cannot reproduce that publication; check explicit immutable mounts or resolve the publisher state first"
+                    "host-owned ww namespace does not resolve to its configured bootstrap {expected}; ww boot publishes this bootstrap before resolving names. Image check cannot reproduce that publication; check explicit immutable mounts or resolve the publisher state first"
                 );
     }
     Ok(())
