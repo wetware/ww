@@ -458,7 +458,20 @@ def pause_verified_process(pid, expected_digest, check_context, deadline, fault_
     with pinned_pid(pid, require_live_after=False) as descriptor:
         require(Path(f"/proc/{pid}").stat().st_uid == os.geteuid(), "candidate process has another owner")
         token = process_token(pid)
-        require(sha256(Path(f"/proc/{pid}/exe")) == expected_digest, "candidate executable differs")
+        # systemd can expose MainPID while its child is still preparing to exec.
+        # Keep the same pidfd pinned and recheck ownership of the invocation.
+        permission_retries = 0
+        executable = Path(f"/proc/{pid}/exe")
+        while True:
+            try:
+                digest = sha256(executable)
+                break
+            except PermissionError:
+                permission_retries += 1
+                require(time.monotonic() < deadline, "candidate executable remains unreadable at fault deadline")
+                check_context(pid, token)
+                time.sleep(0.01)
+        require(digest == expected_digest, "candidate executable differs")
         check_context(pid, token)
         require(process_token(pid) == token
                 and sha256(Path(f"/proc/{pid}/exe")) == expected_digest,
@@ -467,7 +480,8 @@ def pause_verified_process(pid, expected_digest, check_context, deadline, fault_
         require(time.monotonic() < deadline, "candidate fault deadline expired")
         signal.pidfd_send_signal(descriptor, fault_signal)
         return {"pid": pid, "process_start": token, "sha256": expected_digest,
-                "signal": signal.Signals(fault_signal).name, "injected_monotonic": time.monotonic()}
+                "signal": signal.Signals(fault_signal).name, "injected_monotonic": time.monotonic(),
+                "executable_permission_retries": permission_retries}
 
 
 class CandidatePauseWatcher:
