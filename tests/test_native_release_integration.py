@@ -16,6 +16,7 @@ import native_release_integration as lane
 CHECKS = [
     'authenticated fixture R1 installs without startup admission',
     'ordinary systemd R1 starts with loopback serving readiness',
+    'K2 refuses fresh selection of the K1 release',
     'missing and zero changed-upgrade budgets refuse without native or service mutation',
     'failed-start: exact candidate signaled through pidfd; bounded live rollback restored ready R1',
     'failed-start retry commits ready R2 and retains the exact R1 generation',
@@ -34,9 +35,9 @@ CHECKS = [
 ]
 # Readiness probes may repeat; all operations must appear once in this order.
 COMMANDS = '''initial-service install-a daemon-register daemon-reload fault-stop-policy
- enable-before-startup enabled-before-startup start-a enabled-a upgrade-check
+ enable-before-startup enabled-before-startup start-a enabled-a noop-before-manager exact-noop noop-after-manager
+ retired-signer-check upgrade-check
  budget-before-manager missing-upgrade-budget zero-upgrade-budget budget-after-manager
- noop-before-manager exact-noop noop-after-manager
  failed-start-original-manager failed-start
  failed-start-enabled-after-fault failed-start-recover failed-start-enabled-after-recovery
  upgrade-a-b enabled-b rollback-b-a enabled-restored-a
@@ -50,7 +51,7 @@ COMMANDS = '''initial-service install-a daemon-register daemon-reload fault-stop
  corrupt-rollback-service-before corrupt-rollback corrupt-rollback-service-after ordinary-damaged-start ordinary-damaged-stop damaged-mutation-refusal
  repair-missing-ack repair-baseline repair-stopped-pid repair-disabled
  post-repair-upgrade post-repair-rollback cleanup-stop cleanup-disable cleanup-reload'''.split()
-COMMAND_EXITS = {'initial-service': (0, 4), 'missing-upgrade-budget': (1,),
+COMMAND_EXITS = {'initial-service': (0, 4), 'retired-signer-check': (1,), 'missing-upgrade-budget': (1,),
                  'zero-upgrade-budget': (2,), 'readiness-timeout': (1,), 'failed-start': (1,),
                  'updater-interrupted': (-9,), 'readiness-timeout-recover': (1,), 'failed-start-recover': (1,), 'recovery-idempotent': (1,), 'corrupt-rollback': (1,),
                  'damaged-mutation-refusal': (1,), 'repair-missing-ack': (1,)}
@@ -68,7 +69,7 @@ class NativeContract(unittest.TestCase):
         self.report = {'version': 2, 'platform': 'linux-aarch64', 'status': 'PARTIAL',
                        'checks': list(CHECKS), 'executed_checks': len(CHECKS),
                        'producer_receipts': {key: copy.deepcopy(self.marker[key]) for key in ('a', 'b')},
-                       'trust_sha256': 'e' * 64, 'production_activation': False, 'native_acceptance': False,
+                       'trust_sha256': {'a': 'e' * 64, 'b': 'f' * 64}, 'production_activation': False, 'native_acceptance': False,
                        'remaining': ['exhaustive native crash boundaries'],
                        'wrong_executable_interception': 'UNQUALIFIED; not attempted',
                        'cleanup': 'fixture service stopped and removed; installation evidence retained'}
@@ -128,7 +129,7 @@ class NativeContract(unittest.TestCase):
     def validate(self, code=2):
         self.write_json('report.json', self.report)
         self.write_json('commands.json', self.commands)
-        return lane.validate_native_result(self.output, code, self.marker, 'e' * 64)
+        return lane.validate_native_result(self.output, code, self.marker, {'a': 'e' * 64, 'b': 'f' * 64})
 
     def test_initiator_evidence_is_required_and_bound_to_command_and_current_slot(self):
         path = self.output / 'upgrade-a-b-initiator.json'

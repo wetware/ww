@@ -204,12 +204,15 @@ def validate_arguments(args):
         require(os.access(path, os.X_OK), f"original producer executable is not executable: {name}")
     require(marker["a"]["sha256"] != marker["b"]["sha256"],
             "qualification requires different native bytes")
-    trust = absolute_path(args.trusted_release_keys)
-    require(trust == trust.resolve(strict=True), "trust path must be independently provisioned without aliases")
-    trust_info = trust.lstat()
-    require(trust_info.st_uid in (0, uid), "independent trust has another owner")
-    custody(trust, trust_info.st_uid)
-    require(0 < trust_info.st_size <= 122, "independent trust exceeds the public keyring bound")
+    trusts = {}
+    for slot, supplied in (("a", args.baseline_release_keys), ("b", args.trusted_release_keys)):
+        path = absolute_path(supplied)
+        require(path == path.resolve(strict=True), "independent trust path must be canonical")
+        info = custody(path, 0)
+        require(info.st_size == 61 and len(path.read_bytes().splitlines()) == 1,
+                "each fixture keyring must contain one Ed25519 public key")
+        trusts[slot] = path
+    require(trusts["a"].read_bytes() != trusts["b"].read_bytes(), "fixture release signers must differ")
     output = absolute_path(args.output)
     require(output != home and home in output.parents, "evidence must remain inside the disposable HOME")
     require(output.parent == output.parent.resolve(strict=True), "evidence parent has aliases")
@@ -221,7 +224,7 @@ def validate_arguments(args):
             "qualification requires an uninitialized disposable installation")
     unit = home / ".config/systemd/user/ww.service"
     require(not unit.exists() and not unit.is_symlink(), "qualification refuses an existing service definition")
-    return home, output, trust, marker
+    return home, output, trusts, marker
 
 
 class Runner:
@@ -678,19 +681,20 @@ def main():
     parser.add_argument("--service-manager", choices=("systemd", "launchd"), required=True)
     parser.add_argument("--release-a", required=True)
     parser.add_argument("--release-b", required=True)
+    parser.add_argument("--baseline-release-keys", required=True)
     parser.add_argument("--trusted-release-keys", required=True)
     parser.add_argument("--ipfs-url", required=True)
     parser.add_argument("--timeout-secs", type=int, required=True)
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
-    home, output, trust, marker = validate_arguments(args)
+    home, output, trusts, marker = validate_arguments(args)
     output.mkdir(mode=0o700, exist_ok=True)
     os.chmod(output, 0o700)
     runner = Runner(home, output, args.timeout_secs)
     runner.admin_endpoint = "http://127.0.0.1:2026"
     report = {"version": 2, "platform": args.platform, "status": "RUNNING", "checks": [],
               "producer_receipts": {key: marker[key] for key in ("a", "b")},
-              "trust_sha256": sha256(trust), "production_activation": False, "native_acceptance": False,
+              "trust_sha256": {slot: sha256(path) for slot, path in trusts.items()}, "production_activation": False, "native_acceptance": False,
               "wrong_executable_interception": "UNQUALIFIED; not attempted",
               "remaining": ["exhaustive native crash-boundary matrix", "login/boot persistence",
                             "native unsupported-readiness and absent-service refusal", "native corrupt retained-proof refusal"],
@@ -703,10 +707,17 @@ def main():
     try:
         load = runner.run("initial-service", ["/usr/bin/systemctl", "--user", "show", "ww.service", "--property=LoadState", "--value"], expected=(0, 4)).strip()
         require(load == "not-found", "qualification refuses an existing loaded service")
+        # The provisioner supplies both independent keyrings. Each operation
+        # reads one current key from the same fixture-owned path.
+        trust = home / "current-release-key"
+        with trust.open("xb") as stream:
+            stream.write(trusts["a"].read_bytes())
         common = ["--ipfs-url", args.ipfs_url, "--trusted-release-keys", trust]
         binary = home / ".ww/bin/ww"
         runner.run("install-a", [marker["a"]["path"], "install", "--release", args.release_a, *common, "--json"])
         initial = native_tuple(home, args.release_a, marker["a"])
+        require(bytes(initial["current"]["verification_keys"]) == trust.read_bytes(),
+                "fresh installation must retain the K1 verification keys")
         require(initial["previous"] is None, "fresh installation has previous native software")
         report["checks"].append("authenticated fixture R1 installs without startup admission")
         private = home / ".ww/data/native-qualification-sentinel"
@@ -739,7 +750,21 @@ def main():
         readiness(runner, state, "a")
         require_enablement(runner, "enabled-a", "enabled", unit, owned_unit)
         report["checks"].append("ordinary systemd R1 starts with loopback serving readiness")
+        before_noop = durable_snapshot(home)
+        before_noop_process = manager_process(runner, "noop-before-manager")
+        noop = json.loads(runner.run("exact-noop", [binary, "upgrade", "--release", args.release_a, *common, "--json"]))
+        require(noop["outcome"]["kind"] == "already-installed" and noop["changed_paths"] == [] and noop["activation"] is False, "exact no-op changed software or activated service")
+        native_tuple(home, args.release_a, marker["a"])
+        require(durable_snapshot(home) == before_noop
+                and manager_process(runner, "noop-after-manager") == before_noop_process,
+                "exact no-op changed native acceptance files or service invocation")
+        trust.write_bytes(trusts["b"].read_bytes())
         budget_before = durable_snapshot(home)
+        rejected = json.loads(runner.run("retired-signer-check", [
+            binary, "upgrade", "--check", "--release", args.release_a, *common, "--json"], expected=1))
+        require(rejected["status"] == "failed" and "release manifest signature is not authorized" in rejected["error"]
+                and durable_snapshot(home) == budget_before, "K2 must refuse fresh selection of the K1 release")
+        report["checks"].append("K2 refuses fresh selection of the K1 release")
         checked = json.loads(runner.run("upgrade-check", [binary, "upgrade", "--check", "--release", args.release_b, *common, "--json"]))
         require(checked["outcome"]["kind"] == "checked" and durable_snapshot(home) == budget_before, "upgrade check mutated acceptance files")
         budget_manager = manager_process(runner, "budget-before-manager")
@@ -751,14 +776,6 @@ def main():
                 and manager_process(runner, "budget-after-manager") == budget_manager,
                 "missing or invalid budget changed native state or the service process")
         report["checks"].append("missing and zero changed-upgrade budgets refuse without native or service mutation")
-        before_noop = durable_snapshot(home)
-        before_noop_process = manager_process(runner, "noop-before-manager")
-        noop = json.loads(runner.run("exact-noop", [binary, "upgrade", "--release", args.release_a, *common, "--json"]))
-        require(noop["outcome"]["kind"] == "already-installed" and noop["changed_paths"] == [] and noop["activation"] is False, "exact no-op changed software or activated service")
-        native_tuple(home, args.release_a, marker["a"])
-        require(durable_snapshot(home) == before_noop
-                and manager_process(runner, "noop-after-manager") == before_noop_process,
-                "exact no-op changed native acceptance files or service invocation")
 
         def exercise_fault(fault):
             original_manager = manager_process(runner, fault + "-original-manager")
@@ -802,11 +819,15 @@ def main():
         require(state["previous"] == initial["current"], "retry did not retain the exact installed R1 generation")
         require(all(sha256(path) == hashes[str(path)] for path in preserved),
                 "failed-start retry changed the installed FHS, identity or private data")
+        require(bytes(state["current"]["verification_keys"]) == trusts["b"].read_bytes()
+                and state["previous"] == initial["current"], "committed upgrade must retain the exact K1 generation")
         readiness(runner, state, "b")
         require_enablement(runner, "enabled-b", "enabled", unit, owned_unit)
         report["checks"].append("failed-start retry commits ready R2 and retains the exact R1 generation")
         runner.run("rollback-b-a", [binary, "upgrade", "--rollback", "--timeout-secs", args.timeout_secs, "--json"])
         state = native_tuple(home, args.release_a, marker["a"])
+        require(state["current"] == initial["current"] and trust.read_bytes() == trusts["b"].read_bytes(),
+                "rollback must restore the exact K1 generation while current trust remains K2")
         readiness(runner, state, "restored-a")
         require_enablement(runner, "enabled-restored-a", "enabled", unit, owned_unit)
         report["checks"].append("retained rollback restores R1 with measured readiness")
@@ -877,6 +898,9 @@ def main():
         runner.run("damaged-mutation-refusal", [binary, "upgrade", "--release", args.release_b, *common,
                    "--timeout-secs", args.timeout_secs, "--json"], expected=1)
         require(durable_snapshot(home) == damaged_before, "ambiguous mutation changed damaged native evidence")
+        # Repair authenticates a fresh baseline proof. The operator explicitly
+        # reprovisions K1 for this independent damaged-state test.
+        trust.write_bytes(trusts["a"].read_bytes())
         repair_args = [binary, "upgrade", "--repair-baseline", "--release", args.release_a, *common,
                        "--timeout-secs", args.timeout_secs, "--json"]
         runner.run("repair-missing-ack", repair_args, expected=1)
@@ -910,6 +934,7 @@ def main():
         report["checks"].append("acknowledged baseline repair archives evidence without activation or invented rollback")
         # Fixture R1 is again the authenticated baseline. Sequence 2 still selects
         # fixture R2, and the next transaction must retain R1 before replacement.
+        trust.write_bytes(trusts["b"].read_bytes())
         runner.run("post-repair-upgrade", [binary, "upgrade", "--release", args.release_b, *common,
                    "--timeout-secs", args.timeout_secs, "--json"])
         native_tuple(home, args.release_b, marker["b"])

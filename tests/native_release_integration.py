@@ -54,6 +54,7 @@ def verify_input_policy(verified):
 EXPECTED_CHECKS = [
     'authenticated fixture R1 installs without startup admission',
     'ordinary systemd R1 starts with loopback serving readiness',
+    'K2 refuses fresh selection of the K1 release',
     'missing and zero changed-upgrade budgets refuse without native or service mutation',
     'failed-start: exact candidate signaled through pidfd; bounded live rollback restored ready R1',
     'failed-start retry commits ready R2 and retains the exact R1 generation',
@@ -72,9 +73,9 @@ EXPECTED_CHECKS = [
 ]
 # Readiness probes may repeat; all operations must appear once in this order.
 EXPECTED_COMMANDS = '''initial-service install-a daemon-register daemon-reload fault-stop-policy
- enable-before-startup enabled-before-startup start-a enabled-a upgrade-check
+ enable-before-startup enabled-before-startup start-a enabled-a noop-before-manager exact-noop noop-after-manager
+ retired-signer-check upgrade-check
  budget-before-manager missing-upgrade-budget zero-upgrade-budget budget-after-manager
- noop-before-manager exact-noop noop-after-manager
  failed-start-original-manager failed-start
  failed-start-enabled-after-fault failed-start-recover failed-start-enabled-after-recovery
  upgrade-a-b enabled-b rollback-b-a enabled-restored-a
@@ -88,7 +89,7 @@ EXPECTED_COMMANDS = '''initial-service install-a daemon-register daemon-reload f
  corrupt-rollback-service-before corrupt-rollback corrupt-rollback-service-after ordinary-damaged-start ordinary-damaged-stop damaged-mutation-refusal
  repair-missing-ack repair-baseline repair-stopped-pid repair-disabled
  post-repair-upgrade post-repair-rollback cleanup-stop cleanup-disable cleanup-reload'''.split()
-COMMAND_EXITS = {'initial-service': (0, 4), 'missing-upgrade-budget': (1,),
+COMMAND_EXITS = {'initial-service': (0, 4), 'retired-signer-check': (1,), 'missing-upgrade-budget': (1,),
                  'zero-upgrade-budget': (2,), 'readiness-timeout': (1,), 'failed-start': (1,),
                  'updater-interrupted': (-9,), 'readiness-timeout-recover': (1,), 'failed-start-recover': (1,), 'recovery-idempotent': (1,), 'corrupt-rollback': (1,),
                  'damaged-mutation-refusal': (1,), 'repair-missing-ack': (1,)}
@@ -358,17 +359,23 @@ def run_lane(args, home, paths):
             require(package_record[key] == marker[key], 'fixture release roots differ from root marker')
         for key in ('a', 'b'):
             require(Path(marker[key]['path']) == inputs / key / 'ww', 'marker does not name verified Host')
-        trust = packages / 'trusted-keys'
-        native.custody(trust, 0)
-        require(package_record.get('trust_sha256') == native.sha256(trust)
-                and package_record.get('package_tool_sha256') == native.sha256(paths['package_tool']),
-                'fixture public trust or package tool differs from preparation receipt')
+        trusts = {slot: packages / slot / 'trusted-keys' for slot in ('a', 'b')}
+        trust_hashes = {}
+        for slot, path in trusts.items():
+            native.custody(path, 0)
+            trust_hashes[slot] = native.sha256(path)
+            require(package_record[slot]['trust_sha256'] == trust_hashes[slot],
+                    'fixture public trust differs from preparation receipt')
+        require(trust_hashes['a'] != trust_hashes['b'], 'fixture release signers must differ')
+        require(package_record.get('package_tool_sha256') == native.sha256(paths['package_tool']),
+                'package tool differs from preparation receipt')
         # Reuse the existing executable and account custody gate before
         # executing either Host. The placeholder endpoint is only syntax-checked
         # here; the actual run below receives the isolated Kubo endpoint.
         preflight = argparse.Namespace(platform='linux-aarch64', home=str(home),
                     service_manager='systemd', release_a=package_record['release_a'],
-                    release_b=package_record['release_b'], trusted_release_keys=str(trust),
+                    release_b=package_record['release_b'], trusted_release_keys=str(trusts['b']),
+                    baseline_release_keys=str(trusts['a']),
                     ipfs_url='http://127.0.0.1:1', timeout_secs=args.timeout_secs,
                     output=str(output / 'native'))
         _, _, _, checked_marker = native.validate_arguments(preflight)
@@ -384,7 +391,7 @@ def run_lane(args, home, paths):
                    REPO / 'scripts/install.sh', *[REPO / 'tests' / name for name in
                    ('test_host_install.py', 'test_install.py', 'test_installed_boot.py',
                     'release_auth_fixture.py', 'kubo_fixture.py')]]
-        artifacts = [inputs / 'verified-inputs.json', packages / 'packages.json', trust]
+        artifacts = [inputs / 'verified-inputs.json', packages / 'packages.json', *trusts.values()]
         for key in ('a', 'b'):
             artifacts.extend([inputs / key / name for name in ('ww', 'REVISION', 'PROVENANCE.json', 'SHA256SUMS', 'BUILD-RECEIPT.json', 'candidate.json')])
             artifacts.extend(sorted(path for path in (inputs / key / 'fhs').rglob('*') if path.is_file()))
@@ -446,13 +453,13 @@ def run_lane(args, home, paths):
             native_argv = [sys.executable, REPO / 'scripts/qualify_native_upgrade.py',
                            '--platform', 'linux-aarch64', '--home', home, '--service-manager', 'systemd',
                            '--release-a', package_record['release_a'], '--release-b', package_record['release_b'],
-                           '--trusted-release-keys', trust, '--ipfs-url', kubo['IPFS_API'],
+                           '--baseline-release-keys', trusts['a'], '--trusted-release-keys', trusts['b'], '--ipfs-url', kubo['IPFS_API'],
                            '--timeout-secs', args.timeout_secs, '--output', output / 'native']
             run('native-qualification', native_argv, 900 + 22 * args.timeout_secs, expected=2)
             report['native_exit'] = runner.commands[-1]['exit']
             report['native_status'] = read_json(output / 'native/report.json').get('status')
             report['completed']['native'] = validate_native_result(output / 'native', report['native_exit'],
-                                                                  marker, native.sha256(trust))
+                                                                  marker, trust_hashes)
         runner.save('kubo-fixture.json', {'endpoints': kubo, 'offline': True,
                     'helper': 'tests/kubo_fixture.py:isolated_kubo', 'cleanup': 'completed'})
         unit = home / '.config/systemd/user/ww.service'

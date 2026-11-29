@@ -218,10 +218,6 @@ class Provisioner:
 
     def packages(self, inputs, output, tool):
         output.mkdir(mode=0o755)
-        private, trust = generate_key(output / "signer")
-        public = output / "trusted-keys"
-        shutil.copyfile(trust, public)
-        public.chmod(0o644)
         # Valid fixture channel, unrelated to any published release name.
         value = int.from_bytes(bytes.fromhex("0172002408011220") + os.urandom(32), "big")
         channel = ""
@@ -230,11 +226,14 @@ class Provisioner:
             channel = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + channel
         receipt = {"channel": "k" + channel, "publication": False,
                    "signing_authority": "ephemeral disposable fixture only",
-                   "package_tool_sha256": sha256(tool), "trust_sha256": sha256(public)}
-        try:
-            for sequence, label in enumerate(("a", "b"), 1):
-                folder = output / label
-                folder.mkdir(mode=0o755)
+                   "package_tool_sha256": sha256(tool)}
+        for sequence, label in enumerate(("a", "b"), 1):
+            folder = output / label
+            folder.mkdir(mode=0o755)
+            public = folder / "trusted-keys"
+            with tempfile.TemporaryDirectory(prefix="signer-", dir=output) as signer:
+                private, trust = generate_key(signer)
+                shutil.copyfile(trust, public)
                 tree = folder / "tree"
                 tree.mkdir(mode=0o755)
                 original = inputs / label
@@ -267,10 +266,18 @@ class Provisioner:
                 receipt[label] = {"identity": identity, "version": metadata["version"],
                                   "host_sha256": sha256(binary),
                                   "car_sha256": sha256(folder / "release.car"),
+                                  "trust_sha256": sha256(public),
                                   "provenance": provenance}
-        finally:
-            private.unlink(missing_ok=True)
-        receipt["private_signer_removed"] = not private.exists()
+            require(not Path(signer).exists(), "fixture signer survived package preparation")
+        require(receipt["a"]["trust_sha256"] != receipt["b"]["trust_sha256"],
+                "both fixture releases used the same signer")
+        for label, other in (("a", "b"), ("b", "a")):
+            rejected = self.run(label + "-wrong-signer", [tool, "verify",
+                "--spool", output / label / "verification",
+                "--trusted-keys", output / other / "trusted-keys"], check=False)
+            require(rejected.returncode == 1 and b"release manifest signature is not authorized" in rejected.stderr,
+                    "opposite fixture signer must reject the release signature")
+        receipt["private_signer_removed"] = True
         write_json(output / "packages.json", receipt)
         # Finalized files are public fixture inputs; private signer is already gone.
         for path in output.rglob("*"):
