@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   rustls, and zstd. Remove two obsolete `hickory-proto` audit exceptions.
 
 ### Changed
+- Start the foreground Host with `ww boot [OPTIONS] [MOUNT...]`. This breaking change
+  reserves `ww run` for future Cell execution. Replace `run` in service definitions,
+  container overrides, and startup scripts. Both Hosts in a managed upgrade or
+  rollback must support the same `boot` service definition (#862).
 - Run real WASI P3 transport, filesystem and guest cancellation tests on ordinary PRs. Fast Rust also runs the native `system` and `discovery` suites (#823).
 - Show progress during signed release discovery and manifest verification. After
   PATH setup, show how to use Wetware in the current shell.

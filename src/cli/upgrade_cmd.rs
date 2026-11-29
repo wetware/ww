@@ -946,7 +946,7 @@ mod tests {
             super::super::Cli::try_parse_from(["ww", "upgrade", "--release-cid", "CID"]).is_ok()
         );
         assert!(
-            super::super::Cli::try_parse_from(["ww", "upgrade", "--release", "CID", "run"])
+            super::super::Cli::try_parse_from(["ww", "upgrade", "--release", "CID", "boot"])
                 .is_err()
         );
         for args in [

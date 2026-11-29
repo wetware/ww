@@ -108,7 +108,7 @@ PATH edit, open a new terminal to use `ww boot`.
 | `ww upgrade` | Resolve the configured release IPNS identity, authenticate selection and persist freshness floors, then use the same native coordinator. |
 | `ww upgrade --rollback` | Restore the authenticated retained native generation through the same coordinator. |
 | `ww uninstall` | Remove owned software and daemon registration; preserve user state and recovery evidence. |
-| `ww daemon install [RUN OPTIONS] [MOUNT...]` | Register a disabled service using existing identity and startup paths. No image import or identity generation. |
+| `ww daemon install [BOOT OPTIONS] [MOUNT...]` | Register a disabled service using existing identity and startup paths. No image import or identity generation. |
 | `ww daemon uninstall` | Stop/unload, disable, verify, back up configuration, then remove owned registration. |
 
 `perform` and all four former subcommands are removed without aliases. There is
@@ -244,8 +244,8 @@ holds the installation lock, reauthenticates the typed release, verifies its own
 executable bytes, and matches the recorded generation before calling `UpgradeCoordinator::recover`.
 It never falls through to fresh installation or new-release selection.
 
-Native recovery supports recorded managed-service transactions. The native
-recovery command does not accept a standalone `run` invocation:
+Native recovery requires a recorded managed-service transaction. To recover the
+transaction, invoke the authenticated Host with `upgrade --recover-only`:
 
 ```sh
 /path/to/authenticated/ww upgrade --recover-only --release <RECOVERY_EXECUTABLE_CID> \
