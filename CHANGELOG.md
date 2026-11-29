@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - Start the foreground Host with `ww boot [OPTIONS] [MOUNT...]`. This breaking change
-  reserves `ww run` for future Cell execution. Replace `run` in service definitions,
+  frees `ww run` for Cell execution. Replace `run` in service definitions,
   container overrides, and startup scripts. Both Hosts in a managed upgrade or
   rollback must support the same `boot` service definition (#862).
 - Run real WASI P3 transport, filesystem and guest cancellation tests on ordinary PRs. Fast Rust also runs the native `system` and `discovery` suites (#823).
@@ -36,6 +36,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+- Run a command Cell on an already-running Host with `ww run SOURCE [ARG...]`.
+  Stock PID0 grants one configured recipient an image-bound Executor. The Unix
+  CLI accepts a local file, file CID, IPFS path or IPNS path and forwards the
+  Cell's streams and exit status (#863).
 - Show the installation location, full release CID, and shell-specific next steps after a signed installation. Offer interactive users a default-No PATH configuration prompt (#856).
 - Discover the signed release through `ww-release` when installing without arguments on macOS or Linux.
 - Add the R1 public release keyring at `doc/release-keys` with its SPKI fingerprint

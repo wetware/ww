@@ -31,6 +31,7 @@ ww boot . --stem 0xAddr --rpc-url http://... --ws-url ws://...
 |---------|-------------|
 | `ww init NAME` | Scaffold a new cell guest project |
 | `ww build [PATH]` | Compile a native `wasm32-wasip3` component into `bin/` |
+| `ww run SOURCE [ARG...]` | Run one command Cell using a provisioned image-bound Executor on a running Host |
 | `ww boot [MOUNT...]` | Boot a node; mounts are `source[:target]` |
 | `ww image check [MOUNT...]` | Check static PID0 compatibility without guest execution; imports content and retains Kubo pins |
 | `ww push [PATH]` | Snapshot an FHS tree to IPFS; does not promote a deployment head |

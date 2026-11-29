@@ -47,6 +47,10 @@ test: test-deps
 test-p3-fixture:
 	bash scripts/check_native_p3_fixture.sh
 
+target/run-command.wasm: tests/fixtures/run-command.c
+	mkdir -p target
+	"$(WASI_SDK_PATH)/bin/wasm32-wasip3-clang" -O2 -Wall -Werror $< -o $@
+
 guest-session-cancel-probe:
 	bash scripts/check_guest_session_cancel.sh --build-only
 

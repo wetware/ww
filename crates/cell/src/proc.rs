@@ -2262,10 +2262,26 @@ impl Proc {
     /// Run while the caller retains the Store, so its lifecycle owner can close
     /// native effect admission before releasing guest resources on every exit.
     pub async fn run_borrowed(&mut self) -> Result<()> {
+        self.run_with_initialization(|| {}).await
+    }
+
+    /// Return the WASI command status, including explicit `exit-with-code` calls.
+    /// Call `initialized` after instantiation and before entering `wasi:cli/run`.
+    pub async fn run_status_borrowed(&mut self, initialized: impl FnOnce()) -> Result<i32> {
+        match self.run_with_initialization(initialized).await {
+            Ok(()) => Ok(0),
+            Err(error) => match error.downcast_ref::<wasmtime_wasi::I32Exit>() {
+                Some(exit) => Ok(exit.0),
+                None => Err(error),
+            },
+        }
+    }
+
+    async fn run_with_initialization(&mut self, initialized: impl FnOnce()) -> Result<()> {
         if self.store.data().fuel_inspector.is_some() {
-            self.run_with_inspector::<true>().await
+            self.run_with_inspector::<true>(initialized).await
         } else {
-            self.run_with_inspector::<false>().await
+            self.run_with_inspector::<false>(initialized).await
         }
     }
 
@@ -2285,7 +2301,10 @@ impl Proc {
         Ok(inspector)
     }
 
-    async fn run_with_inspector<const INSPECT: bool>(&mut self) -> Result<()>
+    async fn run_with_inspector<const INSPECT: bool>(
+        &mut self,
+        initialized: impl FnOnce(),
+    ) -> Result<()>
     where
         FuelCallHook<INSPECT>: FuelDecisionApplier,
     {
@@ -2371,12 +2390,22 @@ impl Proc {
             .await?;
         }
 
+        initialized();
+        // Preserve the typed WASI exit trap for Process.wait. Other failures
+        // keep their full diagnostic for direct Proc callers.
+        let command_error = |context: &str, error: wasmtime::Error| {
+            let message = format!("{context}: {error:#}");
+            match error.downcast_ref::<wasmtime_wasi::I32Exit>() {
+                Some(exit) => anyhow::Error::new(wasmtime_wasi::I32Exit(exit.0)).context(message),
+                None => anyhow::Error::msg(message),
+            }
+        };
         let result = self
             .store
             .run_concurrent(async move |access| command.wasi_cli_run().call_run(access).await)
             .await
-            .map_err(|error| anyhow!("P3 command event loop failed: {error:#}"))?
-            .map_err(|error| anyhow!("failed to call `wasi:cli/run`: {error:#}"))?;
+            .map_err(|error| command_error("P3 command event loop failed", error))?
+            .map_err(|error| command_error("failed to call `wasi:cli/run`", error))?;
         self.store.data_mut().fuel_metrics.flush();
         result.map_err(|()| anyhow!("guest returned non-zero exit status"))
     }

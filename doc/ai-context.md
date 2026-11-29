@@ -40,7 +40,9 @@ Architecture (three layers):
 - **Kernel** (`std/kernel`): calls `membrane.graft()` once, loads
   `$WW_ROOT/bin/status.wasm`, passes a narrow status `Membrane`, installs `/status`, calls
   `kernel_ready()`, and normally remains alive until Host termination.
-  Interactive `WW_TTY` execution can also end on stdin EOF.
+  When the operator provisions a command recipient and image, PID0 also registers
+  the authenticated `command` vat before readiness. Interactive `WW_TTY`
+  execution can end on stdin EOF.
 - **Ordinary children**: spawned with the `Membrane` reference selected by the
   parent. The host forwards that object as the child bootstrap.
 

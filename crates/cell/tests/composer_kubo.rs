@@ -1674,3 +1674,52 @@ async fn immutable_mount_resolution_fetches_remote_roots_and_subpaths_before_ack
     completion.wait().await.unwrap();
     owner.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn command_resource_selects_one_immutable_file() {
+    use cell::resource::read_component;
+    let Some(kubo) = Kubo::start() else { return };
+    let client =
+        ipfs::BootClient::one_attempt(kubo.client().client().clone(), Duration::from_secs(10));
+    let name = "a & #.wasm";
+    let root = kubo.add(&[("bin/a & #.wasm", "selected"), ("other.wasm", "other")]);
+    let selected = kubo.cid_at(&root, &format!("bin/{name}"));
+    let bytes = read_component(&selected, &client).await.unwrap();
+    assert_eq!(bytes, b"selected");
+    assert_eq!(
+        read_component(&format!("/ipfs/{root}/bin/{name}"), &client)
+            .await
+            .unwrap(),
+        bytes
+    );
+    assert!(read_component(&root, &client).await.is_err());
+    assert!(read_component(&format!("/ipfs/{root}/missing"), &client)
+        .await
+        .is_err());
+
+    let peer = kubo.cli(&["id", "-f", "<id>"]);
+    let address = format!("/ipns/{peer}/{name}");
+    kubo.cli(&[
+        "name",
+        "publish",
+        "--allow-offline",
+        &format!("/ipfs/{root}/bin"),
+    ]);
+    let frozen = read_component(&address, &client).await.unwrap();
+    let next = kubo.add(&[("a & #.wasm", "new")]);
+    kubo.cli(&[
+        "name",
+        "publish",
+        "--allow-offline",
+        &format!("/ipfs/{next}"),
+    ]);
+    assert_eq!(read_component(&address, &client).await.unwrap(), b"new");
+    assert_eq!(frozen, bytes);
+
+    let oversized = kubo.add_file(&vec![0; cell::sched::MAX_COMPONENT_BYTES + 1], "1", "true");
+    assert!(read_component(&oversized, &client)
+        .await
+        .unwrap_err()
+        .downcast_ref::<ipfs::KuboResponseLimit>()
+        .is_some());
+}

@@ -543,7 +543,7 @@ impl system_capnp::byte_stream::Server for ByteStreamImpl {
                 Some(Err(error)) if SharedTransport::is_closed_error(&error) => {
                     Err(capnp::Error::failed(STREAM_CLOSED.into()))
                 }
-                Some(Err(error)) => Err(capnp::Error::failed(error.to_string())),
+                Some(Err(error)) => Err(error.into()),
                 None => Err(capnp::Error::failed(STREAM_CLOSED.into())),
             }
         })
@@ -2467,6 +2467,7 @@ mod tests {
                 };
                 assert_ne!(error.extra, STREAM_CLOSED);
                 assert!(error.extra.to_lowercase().contains("broken pipe"));
+                assert_eq!(error.kind, capnp::ErrorKind::Disconnected);
             })
             .await;
     }

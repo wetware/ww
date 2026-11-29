@@ -80,9 +80,11 @@ never triggers fallback.
 The Rust PID0 follows one straight-line sequence for each generation:
 
 1. Call `Membrane.graft()` once.
-2. Read `$WW_ROOT/bin/status.wasm`.
-3. Load the status component and register `/status` with a narrow `Membrane`
-   containing only `peerId` and `Stat`.
+2. If the graft supplies an HTTP listener, load `$WW_ROOT/bin/status.wasm`
+   and register `/status` with a `Membrane` containing only `peerId` and `Stat`.
+3. If the operator provisions a command grant, load the configured file from
+   the effective FHS. Publish its image-bound `Executor` through the
+   authenticated `command` vat for the configured recipient.
 4. Call the private `kernel_ready()` import.
 5. Normally remain alive until the Host terminates the generation. With
    `WW_TTY`, stdin EOF also ends PID0.
@@ -329,8 +331,9 @@ The image root visible to pid0 follows the FHS convention:
   bin/status.wasm   # status component loaded by the shipped Rust PID0
 ```
 
-The shipped PID0 reads only `bin/status.wasm` from the effective root. It does
-not evaluate an init directory or compose arbitrary application components.
+PID0 uses explicit FHS paths for the status component and the optional command
+image. The command recipient and image path come from the Host operator.
+See [command provisioning](cli.md#ww-run).
 Image layers may be merged per file. Their composition and Stem integration
 are described in [images.md](images.md); neither changes the ordinary-child
 grant rule described above.

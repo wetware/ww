@@ -54,11 +54,96 @@ export WASM_TOOLS=/path/to/wasm-tools
 `rustup target add wasm32-wasip3`. The build compiles the Tier 3 standard
 library from `rust-src`.
 
+## ww run
+
+```sh
+ww run SOURCE [ARG...]
+```
+
+On Unix, run one WASI P3 command Cell on an already-running Host. The stock kernel
+can serve an image-bound `Executor` to one provisioned recipient per boot.
+Ordinary `ww boot` leaves the command service disabled.
+
+**Provision a recipient.** On the invoking machine, create a separate recipient key for this Host
+outside every FHS mount. Send the printed **Verifying key** to the Host
+operator through a trusted channel. Keep the key file private.
+
+```sh
+ww keygen --output "$HOME/.ww/command-recipient"
+```
+
+**Start the Host.** Set `WW_COMMAND_RECIPIENT` to the 64 hex digits from
+the recipient. Set `WW_COMMAND_IMAGE` to an absolute file path in the final
+effective FHS. For example, from a directory containing `program.wasm`:
+
+```sh
+WW_COMMAND_RECIPIENT="$recipient_verifying_key" WW_COMMAND_IMAGE=/bin/program.wasm \
+  ww boot ./program.wasm:/bin/program.wasm --listen /ip4/127.0.0.1/tcp/2025
+```
+
+At each epoch, PID0 loads the file at the configured path and registers the
+authenticated `command` vat before reporting readiness. The operator authorizes
+the version at that path in each effective FHS. Replacing the effective FHS
+can therefore change the authorized bytes. Previously issued grants expire
+on epoch advance. To remove the recipient or change the configured path,
+restart the Host with the new configuration.
+
+**Invoke the command.** Obtain the Host PeerID from trusted operator
+configuration, such as the PeerID recorded when the Host identity was created.
+Use a reachable address for that Host. The example uses a loopback listener.
+
+```sh
+export WW_COMMAND_HOST="/ip4/127.0.0.1/tcp/2025/p2p/$trusted_host_peer_id"
+export WW_COMMAND_IDENTITY="$HOME/.ww/command-recipient"
+printf 'input' | ww run ./program.wasm --verbose
+cid=$(ipfs add --quiet program.wasm)
+printf 'input' | ww run "$cid" --verbose
+```
+
+The client authenticates the pinned transport peer before presenting its
+terminal-domain signer. The Host checks the recipient's proof and returns a
+session with the image-bound `command.executor`. The CLI checks the Host
+PeerID in the graft and gives the child a separate `Membrane` with only that
+PeerID. Each successful invocation spawns a fresh process.
+
+**Select the executable.** Use a local regular file, a bare file CID,
+`/ipfs/CID[/path]`, or `/ipns/NAME[/path]`. Use `./` to select a local
+CID-shaped filename. For a directory, specify the path to one component.
+The CLI reads at most 8 MiB of component data.
+
+The CLI trusts the configured Kubo (`IPFS_API`, default
+`http://localhost:5001`) for IPNS resolution and UnixFS path and file
+retrieval. The CLI resolves an IPNS name once and appends the requested
+subpath to the resulting immutable path. It checks the raw BLAKE3 CID of
+the returned bytes against `Executor.bytecodeCid()` before spawn. This
+check binds the invocation to the granted executable. Independent verification
+of the mapping from a network locator to those bytes is outside this mode.
+
+**Delegate a session on Unix.** A trusted parent that already authenticated
+the Host can instead pass a fresh connected Unix stream socket in
+`WW_EXECUTOR_FD` (descriptor 3 or higher). The parent serves the scoped
+session as a two-party Cap’n Proto `Membrane` bootstrap and supplies the
+same trusted `WW_COMMAND_HOST` pin. The parent closes its copy of the client
+endpoint after spawning the CLI. The CLI takes ownership of the inherited
+descriptor. Host authentication for this handoff depends on the parent. A
+socket peer can copy the public PeerID into a graft. Use this mode only when
+the parent controls the environment and both socket endpoints at handoff.
+
+**Run and wait.** The CLI passes SOURCE as `argv[0]` and preserves the order
+of the remaining arguments. It requests piped stderr, waits for successful
+spawn and initialization, then pumps stdin, stdout and stderr concurrently.
+Native stdin EOF closes child stdin. The CLI retains the owning `Process`
+through completion and output EOF, then returns the WASI exit status. Closing
+the connection releases the command’s ownership when the Host detects the
+disconnect. A missing grant, incompatible Host or failed RPC produces a native
+diagnostic on stderr.
+
+With Kubo and the pinned WASI toolchain installed, run
+`python3 tests/test_cli_run.py` to exercise the stock command service.
+
 ## ww boot
 
-Start a Wetware node in the foreground. This release rejects `ww run`,
-including `ww run <CID>`. The `run` command is reserved for launching a Cell
-on an already-running node.
+Start a Wetware node in the foreground.
 
 ```
 ww boot [OPTIONS] [MOUNT...]

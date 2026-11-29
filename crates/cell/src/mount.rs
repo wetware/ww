@@ -76,6 +76,33 @@ pub fn classify_source(source: &str) -> Result<MountSource> {
         !source.contains(':'),
         "colon is not permitted in a mount source"
     );
+    let resource = classify_resource(source)?;
+    if !matches!(resource, MountSource::Local) {
+        return Ok(resource);
+    }
+    if source == "." || source == "~" || source == "/" {
+        return Ok(MountSource::Local);
+    }
+    if let Some(rest) = source
+        .strip_prefix("./")
+        .or_else(|| source.strip_prefix("~/"))
+        .or_else(|| source.strip_prefix('/'))
+    {
+        canonical_components(rest)?;
+        return Ok(MountSource::Local);
+    }
+    bail!("invalid immutable source {source:?}; use ./{source} for a local source")
+}
+
+/// Classify a standalone resource without interpreting mount targets. A valid
+/// bare CID takes precedence over a relative filename. Reserved namespaces
+/// never fall back to local files, even when the remote syntax is invalid.
+pub(crate) fn classify_resource(source: &str) -> Result<MountSource> {
+    ensure!(!source.is_empty(), "empty resource address");
+    ensure!(
+        source.len() <= MAX_MOUNT_ARGUMENT_BYTES,
+        "resource address exceeds 16384 bytes"
+    );
     if source == "/ipfs" || source.starts_with("/ipfs/") {
         let (root, components) = parse_immutable_path(source)?;
         return Ok(MountSource::Immutable { root, components });
@@ -95,26 +122,13 @@ pub fn classify_source(source: &str) -> Result<MountSource> {
         source != "/ipld" && !source.starts_with("/ipld/"),
         "/ipld/ mount sources are unsupported"
     );
-    if source == "." || source == "~" || source == "/" {
-        return Ok(MountSource::Local);
-    }
-    if let Some(rest) = source
-        .strip_prefix("./")
-        .or_else(|| source.strip_prefix("~/"))
-        .or_else(|| source.strip_prefix('/'))
-    {
-        canonical_components(rest)?;
-        return Ok(MountSource::Local);
-    }
-    match parse_cid(source) {
-        Ok(root) => Ok(MountSource::Immutable {
+    Ok(match parse_cid(source) {
+        Ok(root) => MountSource::Immutable {
             root,
             components: Vec::new(),
-        }),
-        Err(error) => Err(error).with_context(|| {
-            format!("invalid immutable source {source:?}; use ./{source} for a local source")
-        }),
-    }
+        },
+        Err(_) => MountSource::Local,
+    })
 }
 
 /// A complete CID wins before slash boundaries are examined. This preserves
@@ -142,6 +156,20 @@ pub fn parse_immutable_path(path: &str) -> Result<(Cid, Vec<String>)> {
         selected = Some((cid, components));
     }
     selected.context("invalid immutable CID or noncanonical subpath")
+}
+
+/// Append the caller's subpath to the immutable path returned by name resolution.
+pub(crate) fn resolved_named_path(
+    resolved: &str,
+    components: Vec<String>,
+) -> Result<(Cid, Vec<String>)> {
+    let (root, mut prefix) = parse_immutable_path(resolved)?;
+    ensure!(
+        prefix.len() + components.len() <= 128,
+        "resolved IPNS source depth limit exceeded"
+    );
+    prefix.extend(components);
+    Ok((root, prefix))
 }
 
 fn canonical_components(path: &str) -> Result<Vec<String>> {

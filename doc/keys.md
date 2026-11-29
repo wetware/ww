@@ -125,4 +125,5 @@ $ ww keygen 2>/dev/null
 $ ww keygen --output ~/.ww/identity
 Secret written to: /home/user/.ww/identity
 Peer ID:        12D3KooWAbcDef...
+Verifying key:  <64 hexadecimal digits>
 ```
