@@ -257,7 +257,7 @@ async fn installed_fhs_import_excludes_private_host_state() {
 }
 
 #[tokio::test]
-async fn bare_run_from_private_cwd_fails_without_contacting_kubo() {
+async fn bare_startup_from_private_cwd_fails_without_contacting_kubo() {
     let home = tempfile::tempdir().unwrap();
     let private = home.path().join("private");
     std::fs::create_dir(&private).unwrap();
@@ -268,7 +268,7 @@ async fn bare_run_from_private_cwd_fails_without_contacting_kubo() {
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let mut command = ww_command(home.path(), &["run", "--ipfs-url", &url]);
+    let mut command = ww_command(home.path(), &["boot", "--ipfs-url", &url]);
     command.current_dir(&private);
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
@@ -295,7 +295,7 @@ fn configured_fhs_rejects_private_installation_roots() {
     let private = home.path().join(".ww");
     std::fs::create_dir(&private).unwrap();
     for root in [home.path(), private.as_path()] {
-        let output = run_ww(home.path(), &["run", "--fhs-root", root.to_str().unwrap()]);
+        let output = run_ww(home.path(), &["boot", "--fhs-root", root.to_str().unwrap()]);
         assert!(!output.status.success());
         let error = stderr_text(&output);
         assert!(error.contains("private installation state"), "{error}");

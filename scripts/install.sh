@@ -736,7 +736,7 @@ def consent(destination):
 
 def next_steps(available=False, leading_blank=True):
     ww = "ww" if available else "~/.ww/bin/ww"
-    steps = [(ww + " run", "Start Wetware"),
+    steps = [(ww + " boot", "Start Wetware"),
              (ww + " daemon install", "Install as a background service")]
     print("\nNext steps" if leading_blank else "Next steps")
     for cmd, description in steps:

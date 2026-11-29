@@ -78,7 +78,7 @@ fn definition(platform: Platform, home: &Path) -> Vec<u8> {
         platform,
         &home.join(".ww/bin/ww"),
         &[
-            "run".into(),
+            "boot".into(),
             "--identity".into(),
             home.join(".ww/identity").display().to_string(),
         ],
@@ -169,24 +169,81 @@ fn registration_creates_private_directories_under_group_writable_umask() {
 }
 
 #[test]
-fn failed_disablement_does_not_publish_launchd_plist() {
+fn failed_launchd_disablement_can_retry_before_plist_publication() {
     let home = tempfile::tempdir().unwrap();
     let lock = MutationLock::acquire(home.path()).unwrap();
     let mut manager = FakeManager::new(Platform::Macos, home.path());
     manager.fail = Some("disable");
-    assert!(install_locked(
-        &lock,
-        Platform::Macos,
-        &definition(Platform::Macos, home.path()),
-        false,
-        &mut manager
-    )
-    .is_err());
+    let bytes = definition(Platform::Macos, home.path());
+    assert!(install_locked(&lock, Platform::Macos, &bytes, false, &mut manager).is_err());
     assert!(!Platform::Macos.path(home.path()).exists());
     assert_eq!(
         Registration::read(home.path()).unwrap().unwrap().phase,
         Phase::Installing
     );
+    manager.fail = None;
+    assert!(install_locked(&lock, Platform::Macos, &bytes, false, &mut manager).unwrap());
+    assert_eq!(
+        std::fs::read(Platform::Macos.path(home.path())).unwrap(),
+        bytes
+    );
+    assert_eq!(manager.running, RunningState::Stopped);
+    assert_eq!(
+        Registration::read(home.path()).unwrap().unwrap().phase,
+        Phase::Registered
+    );
+}
+
+#[test]
+fn oversized_definition_refuses_before_registration_mutations() {
+    for platform in [Platform::Linux, Platform::Macos] {
+        let home = tempfile::tempdir().unwrap();
+        let lock = MutationLock::acquire(home.path()).unwrap();
+        let mut manager = FakeManager::new(platform, home.path());
+        let oversized = vec![b'x'; MAX_BYTES as usize + 1];
+        for check in [true, false] {
+            assert!(install_locked(&lock, platform, &oversized, check, &mut manager).is_err());
+            assert!(Registration::read(home.path()).unwrap().is_none());
+            assert!(manager.calls.is_empty());
+        }
+    }
+}
+
+#[test]
+fn uninstall_clears_receipt_after_failed_plist_write() {
+    let platform = Platform::Macos;
+    let home = tempfile::tempdir().unwrap();
+    let lock = MutationLock::acquire(home.path()).unwrap();
+    let mut manager = FakeManager::new(platform, home.path());
+    let bytes = definition(platform, home.path());
+    let library = home.path().join("Library");
+    let blocker = library.clone();
+    manager.before_disable = Some(Box::new(move || {
+        std::fs::write(blocker, b"occupied").unwrap()
+    }));
+    assert!(install_locked(&lock, platform, &bytes, false, &mut manager).is_err());
+    assert_eq!(std::fs::read(&library).unwrap(), b"occupied");
+    std::fs::remove_file(library).unwrap();
+    manager.calls.clear();
+
+    let plan = prepare_removal(&lock, platform, &mut manager).unwrap();
+    execute_removal(&lock, plan, true, &mut manager).unwrap();
+    assert_eq!(
+        Registration::read(home.path()).unwrap().unwrap().phase,
+        Phase::Installing
+    );
+
+    let plan = prepare_removal(&lock, platform, &mut manager).unwrap();
+    let report = execute_removal(&lock, plan, false, &mut manager).unwrap();
+    assert!(report.changed && report.backup.is_none());
+    assert_eq!(
+        Registration::read(home.path()).unwrap().unwrap().phase,
+        Phase::Removed
+    );
+    assert!(manager.calls.is_empty());
+
+    let reconfigured = [bytes.as_slice(), b"\n"].concat();
+    assert!(install_locked(&lock, platform, &reconfigured, false, &mut manager).unwrap());
 }
 
 #[test]
@@ -216,13 +273,14 @@ fn different_owned_and_unowned_definitions_are_preserved() {
         let platform = Platform::Linux;
         let mut manager = FakeManager::new(platform, home.path());
         let original = definition(platform, home.path());
+        let updated = [original.as_slice(), b"\n# changed definition"].concat();
         if owned_definition {
             install_locked(&lock, platform, &original, false, &mut manager).unwrap();
         } else {
             write_file(home.path(), &platform.path(home.path()), &original, true).unwrap();
         }
         manager.calls.clear();
-        assert!(install_locked(&lock, platform, b"changed defaults", false, &mut manager).is_err());
+        assert!(install_locked(&lock, platform, &updated, false, &mut manager).is_err());
         assert_eq!(std::fs::read(platform.path(home.path())).unwrap(), original);
         assert!(manager.calls.is_empty());
     }
@@ -388,7 +446,7 @@ fn symlink_service_and_receipt_do_not_modify_target() {
 #[test]
 fn renderers_keep_argument_boundaries_and_launchd_disabled_property() {
     let args = vec![
-        "run".into(),
+        "boot".into(),
         "--identity".into(),
         "/home/a b&c/identity".into(),
         "--ipfs-url".into(),
@@ -401,7 +459,7 @@ fn renderers_keep_argument_boundaries_and_launchd_disabled_property() {
         Path::new("/home/a b&c"),
     );
     assert!(plist.contains("<key>Disabled</key>\n    <true/>"));
-    assert!(plist.contains("<string>/home/a b&amp;c/ww</string>"));
+    assert!(plist.contains("<string>/home/a b&amp;c/ww</string>\n        <string>boot</string>"));
     assert!(plist.contains("<string>http://127.0.0.1:45001/?x=%20&amp;y=$v</string>"));
     let unit = render_service(
         Platform::Linux,
@@ -409,7 +467,9 @@ fn renderers_keep_argument_boundaries_and_launchd_disabled_property() {
         &args,
         Path::new("/home/a b"),
     );
-    assert!(unit.contains("ExecStart=\"/home/a b%%$$/ww\" run --identity \"/home/a b&c/identity\""));
+    assert!(
+        unit.contains("ExecStart=\"/home/a b%%$$/ww\" boot --identity \"/home/a b&c/identity\"")
+    );
     assert!(unit.contains("--ipfs-url \"http://127.0.0.1:45001/?x=%%20&y=$$v\""));
     // A required working directory avoids systemd's optional-home fallback.
     assert!(unit.contains("\nWorkingDirectory=%h\n"));
@@ -441,7 +501,7 @@ fn interrupted_linux_registration_resumes_without_starting_service() {
 }
 
 #[test]
-fn service_argv_preserves_custom_run_options_and_absolute_sources() {
+fn service_argv_preserves_custom_boot_options_and_absolute_sources() {
     use clap::Parser;
     let home = tempfile::tempdir().unwrap();
     let identity = home.path().join("custom identity");
@@ -479,12 +539,13 @@ fn service_argv_preserves_custom_run_options_and_absolute_sources() {
     ])
     .unwrap();
     let super::super::Commands::Daemon {
-        action: super::super::DaemonAction::Install { run, .. },
+        action: super::super::DaemonAction::Install { boot, .. },
     } = cli.command
     else {
         panic!("wrong parsed command")
     };
-    let args = run.service_argv(home.path()).unwrap();
+    let args = boot.service_argv(home.path()).unwrap();
+    assert_eq!(args[0], "boot");
     for pair in [
         ["--identity", identity.to_str().unwrap()],
         ["--fhs-root", fhs.to_str().unwrap()],
@@ -515,12 +576,12 @@ fn service_argv_missing_identity_refuses_without_creating_private_state() {
     let home = tempfile::tempdir().unwrap();
     let cli = super::super::Cli::try_parse_from(["ww", "daemon", "install"]).unwrap();
     let super::super::Commands::Daemon {
-        action: super::super::DaemonAction::Install { run, .. },
+        action: super::super::DaemonAction::Install { boot, .. },
     } = cli.command
     else {
         panic!("wrong parsed command")
     };
-    let error = run.service_argv(home.path()).unwrap_err();
+    let error = boot.service_argv(home.path()).unwrap_err();
     assert!(error.to_string().contains("existing identity"));
     assert!(!home.path().join(".ww").exists());
 }
@@ -571,12 +632,12 @@ fn service_argv_freezes_relative_mount_and_preserves_namespace_without_default_h
     ])
     .unwrap();
     let super::super::Commands::Daemon {
-        action: super::super::DaemonAction::Install { run, .. },
+        action: super::super::DaemonAction::Install { boot, .. },
     } = cli.command
     else {
         panic!("wrong command")
     };
-    let args = run.service_argv(home.path()).unwrap();
+    let args = boot.service_argv(home.path()).unwrap();
     assert!(args
         .windows(2)
         .any(|pair| pair == ["--namespace-root", namespace.to_str().unwrap()]));

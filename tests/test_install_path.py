@@ -105,8 +105,8 @@ class InstallerPath(unittest.TestCase):
             heading = 'To use ww in this terminal:'
         else:
             self.assertNotIn('To use ww in this terminal:', output)
-            self.assertNotIn('  ww run', output)
-            self.assertIn('~/.ww/bin/ww run', output)
+            self.assertNotIn('  ww boot', output)
+            self.assertIn('~/.ww/bin/ww boot', output)
             heading = f'In {configured_shell}, run:'
         self.assertIn(heading, output)
         return output.split(heading + '\n  ', 1)[1].splitlines()[0]
@@ -176,8 +176,8 @@ class InstallerPath(unittest.TestCase):
         path = os.pathsep.join((str(earlier), str(self.bin), self.env['PATH']))
         output = self.install(PATH=path)
         self.assertNotIn(PROMPT.decode(), output)
-        self.assertIn('~/.ww/bin/ww run', output)
-        self.assertNotIn('  ww run', output)
+        self.assertIn('~/.ww/bin/ww boot', output)
+        self.assertNotIn('  ww boot', output)
 
     def test_shell_specific_startup_files(self):
         bash_config = '.bash_profile' if sys.platform == 'darwin' else '.bashrc'
@@ -289,8 +289,8 @@ class InstallerPath(unittest.TestCase):
         self.assertIn('✓ Added', output)
         self.assertIn('Open a new terminal', output)
         self.assertNotIn('To use ww in this terminal:', output)
-        self.assertNotIn('  ww run', output)
-        self.assertIn('~/.ww/bin/ww run', output)
+        self.assertNotIn('  ww boot', output)
+        self.assertIn('~/.ww/bin/ww boot', output)
         self.assertIn('# Wetware PATH', (directory / '.zshrc').read_text())
 
     def test_manual_shells(self):
@@ -335,7 +335,7 @@ class InstallerPath(unittest.TestCase):
         self.assertEqual(config.read_bytes(), original)
         self.assertNotIn('✓ Added', output)
         self.assertIn('export PATH', output)
-        self.assertIn('~/.ww/bin/ww run', output)
+        self.assertIn('~/.ww/bin/ww boot', output)
 
     def test_refuses_symlink_and_unwritable_file(self):
         config = self.home / '.zshrc'

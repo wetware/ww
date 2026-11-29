@@ -21,4 +21,4 @@ USER 1000:1000
 EXPOSE 2025 2026 2080
 
 ENTRYPOINT ["/usr/local/bin/ww"]
-CMD ["run"]
+CMD ["boot"]

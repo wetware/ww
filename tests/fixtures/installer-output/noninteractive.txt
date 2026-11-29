@@ -16,5 +16,5 @@ In zsh, run:
   export PATH="$HOME/.ww/bin:$PATH"
 
 Next steps
-  ~/.ww/bin/ww run             Start Wetware
+  ~/.ww/bin/ww boot            Start Wetware
   ~/.ww/bin/ww daemon install  Install as a background service

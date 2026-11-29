@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Boot the installed Host explicitly with an offline Kubo; register no service."""
 import argparse
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,6 @@ import tempfile
 import threading
 import time
 import urllib.parse
-import urllib.request
 from kubo_fixture import isolated_kubo
 from release_auth_fixture import bootstrap_arguments, packaged_bootstrap
 
@@ -258,7 +258,7 @@ class BootEvidence:
 
 
 def record_launch(command, cwd, env, evidence, mode):
-    assert command[1] == 'run'
+    assert command[1] == 'boot'
     evidence.report['modes'][mode] = {'status': 'running',
                                      'launch': evidence.context(command, cwd, env)}
     evidence.save()
@@ -273,7 +273,7 @@ def native_metadata_snapshot(home):
 
 
 def startup_metadata_case(home, mode):
-    """Owned test faults; ordinary run must neither parse nor repair these bytes."""
+    """Owned test faults; ordinary boot must neither parse nor repair these bytes."""
     journal = home / '.ww/host-upgrade.json'
     cases = {'bare': b'not-json', 'local-target': b'{"version":999}',
              'immutable-target': b'{"version":3,"work":{"kind":"native","transaction":{}}}'}
@@ -377,19 +377,24 @@ def stop(child):
             child.wait()
 
 
-def wait_http(url, process, log, timeout=90):
+def wait_http(port, path, process, log, timeout=90):
+    url = f'http://127.0.0.1:{port}{path}'
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f'process exited: {log.read_text()}')
         try:
-            with urllib.request.urlopen(url, timeout=1) as response:
-                if response.status == 200:
-                    body = response.read(65537)
-                    if len(body) > 65536:
-                        raise RuntimeError("HTTP evidence exceeds bound")
-                    return body
-        except (OSError, TimeoutError):
+            with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=1)) as connection:
+                connection.request('GET', path)
+                with connection.getresponse() as response:
+                    if 300 <= response.status < 400:
+                        raise RuntimeError(f'HTTP redirect {response.status} at {url}')
+                    if response.status == 200:
+                        body = response.read(65537)
+                        if len(body) > 65536:
+                            raise RuntimeError("HTTP evidence exceeds bound")
+                        return body
+        except (OSError, http.client.HTTPException):
             pass
         time.sleep(0.2)
     raise RuntimeError(f'no readiness at {url}: {log.read_text()}')
@@ -431,7 +436,7 @@ def main(argv=None):
             services = list(home.rglob('*.plist')) + list(home.rglob('*.service'))
             assert services == [], services
             assert not (home / '.ww/etc/ns/ww').exists()
-            argv = [str(installed), 'run', '--identity', str(home / '.ww/identity'),
+            argv = [str(installed), 'boot', '--identity', str(home / '.ww/identity'),
                     '--namespace-root', str(home / '.ww'),
                     '--ipfs-url', kubo['IPFS_API'],
                     '--ipns-routing-url', kubo['IPFS_ROUTING_API'],
@@ -491,12 +496,12 @@ def main(argv=None):
                         host = subprocess.Popen(command, cwd=cwd, env=host_env,
                                                 stdout=output, stderr=subprocess.STDOUT)
                 try:
-                    ready = json.loads(wait_http(f'http://127.0.0.1:{admin}/readyz', host, log))
+                    ready = json.loads(wait_http(admin, '/readyz', host, log))
                     if args.authenticated:
                         evidence.report['modes'][mode]['ready'] = ready
                         evidence.save()
                     assert ready['ready'] is True and ready['phase'] == 'ready', ready
-                    status = json.loads(wait_http(f'http://127.0.0.1:{http}/status', host, log))
+                    status = json.loads(wait_http(http, '/status', host, log))
                     if args.authenticated:
                         evidence.report['modes'][mode]['http_status'] = status
                         evidence.save()
@@ -511,7 +516,7 @@ def main(argv=None):
                         peer_id = status['peer_id']
                     assert status['peer_id'] == peer_id, status
                     assert (home / '.ww/identity').read_bytes() == identity
-                    version = json.loads(wait_http(f'http://127.0.0.1:{admin}/version', host, log))
+                    version = json.loads(wait_http(admin, '/version', host, log))
                     if args.authenticated:
                         evidence.report['modes'][mode]['version'] = version
                         evidence.save()

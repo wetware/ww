@@ -21,5 +21,5 @@ To use ww in this terminal:
 Or open a new terminal.
 
 Next steps
-  ww run                       Start Wetware
+  ww boot                      Start Wetware
   ww daemon install            Install as a background service

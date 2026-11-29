@@ -64,7 +64,7 @@ struct Cli {
 }
 
 #[derive(clap::Args, Clone, Debug)]
-struct RunArgs {
+struct BootArgs {
     /// Ordered source[:/guest/target] mounts above the installed FHS and Stem.
     #[arg(value_name = "MOUNT")]
     mounts: Vec<String>,
@@ -99,7 +99,7 @@ struct RunArgs {
     #[arg(long, env = "WW_IDENTITY", value_name = "PATH")]
     identity: Option<String>,
 
-    /// Allow ephemeral identity (insecure). By default, `ww run` requires
+    /// Allow ephemeral identity (insecure). By default, `ww boot` requires
     /// a persistent identity file so auth-dependent shell/network flows can
     /// rely on stable signing keys across restarts.
     #[arg(long)]
@@ -211,18 +211,18 @@ enum Commands {
         path: PathBuf,
     },
 
-    /// Run a wetware environment.
+    /// Boot a Wetware node in the foreground.
     ///
     /// Mount sources use source[:/guest/target], applied in argument order.
     /// Local files require an explicit target; root sources must be directories.
     /// Local sources require ./, /, or ~/; no implicit current-directory mount.
     ///
     /// Examples:
-    ///   ww run .
-    ///   ww run ./images/app ./config:/etc/myapp
-    ///   ww run ./kernel.wasm:/boot/kernel.wasm
-    ///   ww run /ipfs/<directory-cid>
-    Run(RunArgs),
+    ///   ww boot .
+    ///   ww boot ./images/app ./config:/etc/myapp
+    ///   ww boot ./kernel.wasm:/boot/kernel.wasm
+    ///   ww boot /ipfs/<directory-cid>
+    Boot(BootArgs),
 
     /// Probe a running node's localhost admin endpoint.
     ///
@@ -284,7 +284,7 @@ enum Commands {
     /// Publish a built image tree to IPFS.
     ///
     /// Imports the tree as a directory and reports its root CID.
-    /// Uses the legacy directory importer, separate from `run` snapshots.
+    /// Uses the legacy directory importer, separate from `boot` snapshots.
     ///
     /// Requires at least one bin/*.wasm file (run 'ww build' first).
     Push {
@@ -342,7 +342,7 @@ enum DaemonAction {
     /// Register an existing installation as a disabled user service. Does not start it.
     Install {
         #[command(flatten)]
-        run: Box<RunArgs>,
+        boot: Box<BootArgs>,
         #[arg(long)]
         check: bool,
         #[arg(long)]
@@ -461,7 +461,7 @@ const KUBO_WAIT_MAX_SECS_ENV: &str = "WW_KUBO_WAIT_MAX_SECS";
 
 /// Default kubo-readiness deadline when [`KUBO_WAIT_MAX_SECS_ENV`] is unset.
 /// Generous enough to cover a kubo sidecar coming up alongside `ww`, short
-/// enough that a dev running `ww run` without kubo gets a clear error rather
+/// enough that a dev running `ww boot` without kubo gets a clear error rather
 /// than an indefinite hang. Deploys set the env to `0` for unbounded waiting.
 const KUBO_WAIT_DEFAULT_SECS: u64 = 120;
 
@@ -669,7 +669,7 @@ impl Commands {
             Commands::Image { action } => action.run().await,
             Commands::Init { name } => Self::init(name).await,
             Commands::Build { path } => Self::build(path).await,
-            Commands::Run(RunArgs {
+            Commands::Boot(BootArgs {
                 mounts: mount_args,
                 mut namespace_root,
                 fhs_root,
@@ -752,8 +752,8 @@ impl Commands {
                 .await
             }
             Commands::Daemon { action } => match action {
-                DaemonAction::Install { run, check, json } => {
-                    daemon_cmd::daemon_install(*run, check, json).await
+                DaemonAction::Install { boot, check, json } => {
+                    daemon_cmd::daemon_install(*boot, check, json).await
                 }
                 DaemonAction::Uninstall { check, json } => {
                     daemon_cmd::daemon_uninstall(check, json).await
@@ -1174,7 +1174,7 @@ system::export!({iface_name}Guest);
 
             bail!(
                 "Identity file not found: {}\n\
-                 `ww run` requires a persistent identity by default.\n\
+                 `ww boot` requires a persistent identity by default.\n\
                  Create one with: ww keygen > ~/.ww/identity\n\
                  Or bypass (insecure, ephemeral) with: --insecure-ephemeral",
                 path.display()
@@ -1196,7 +1196,7 @@ system::export!({iface_name}Guest);
         }
     }
 
-    /// Shared invocation-time source selection for run and image check.
+    /// Shared invocation-time source selection for boot and image check.
     fn startup_mounts(
         mount_args: &[String],
         fhs_root: Option<PathBuf>,
@@ -1335,7 +1335,7 @@ system::export!({iface_name}Guest);
             bail!(
                 "No installed FHS, explicit image source, or authoritative Stem configured. \
                  Install the canonical FHS, set --fhs-root, or pass a complete explicit source \
-                 (for example, `ww run .`), a namespace root, --stem, or --ipns-stem."
+                 (for example, `ww boot .`), a namespace root, --stem, or --ipns-stem."
             );
         }
         Ok(configs)
@@ -1993,7 +1993,7 @@ system::export!({iface_name}Guest);
                             event_code =
                                 ww::rpc::graft::KernelEventCode::InteractiveReplaced as u16,
                             epoch = old_epoch,
-                            "Interactive PID0 generation was replaced; restart ww run"
+                            "Interactive PID0 generation was replaced; restart ww boot"
                         );
                         break 'generations 0;
                     }
@@ -2120,7 +2120,7 @@ system::export!({iface_name}Guest);
         println!("CID: {}", cid);
         println!("IPFS path: /ipfs/{}", cid);
         println!("\nTo mount this image on a node:");
-        println!("  ww run /ipfs/{}", cid);
+        println!("  ww boot /ipfs/{}", cid);
 
         Ok(())
     }
@@ -2337,12 +2337,29 @@ mod tests {
     }
 
     #[test]
-    fn run_has_no_implicit_current_directory_mount() {
-        let cli = Cli::try_parse_from(["ww", "run"]).unwrap();
-        let Commands::Run(RunArgs { mounts, .. }) = cli.command else {
-            panic!("expected run command");
-        };
-        assert!(mounts.is_empty());
+    fn boot_preserves_bare_startup_and_ordered_mounts() {
+        let cid = "bafkreibm6jg3ux5quy7flfgn5gmxk5ubm6yur3apcu3to3d6tmjzptm2ye";
+        let ipfs_path = format!("/ipfs/{cid}/config:/etc");
+        let sources = [cid, "./override:/etc", &ipfs_path, "/ipns/example.com/app"];
+        for mounts in [&[][..], &sources[..]] {
+            let cli = Cli::try_parse_from(["ww", "boot"].into_iter().chain(mounts.iter().copied()))
+                .unwrap();
+            let Commands::Boot(args) = cli.command else {
+                panic!("expected foreground startup");
+            };
+            assert_eq!(args.mounts, mounts);
+        }
+    }
+
+    #[test]
+    fn reserved_run_is_an_unknown_subcommand() {
+        let cid = "bafkreibm6jg3ux5quy7flfgn5gmxk5ubm6yur3apcu3to3d6tmjzptm2ye";
+        for args in [&[][..], &[cid][..], &["--fhs-root", "/opt/ww", "."][..]] {
+            let error = Cli::try_parse_from(["ww", "run"].into_iter().chain(args.iter().copied()))
+                .err()
+                .expect("run is reserved for the Cell launcher");
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        }
     }
 
     #[test]
@@ -2389,7 +2406,7 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from([
                 "ww",
-                "run",
+                "boot",
                 source.to_str().unwrap(),
                 "--ipfs-url",
                 "http://127.0.0.1:1",
@@ -2490,28 +2507,28 @@ mod tests {
         assert!(Commands::startup_namespaces(&mounts, &[], false, false).is_err());
     }
 
-    fn parse_run_admin_addr(args: &[&str]) -> String {
+    fn parse_boot_admin_addr(args: &[&str]) -> String {
         match Cli::try_parse_from(args)
-            .expect("parse run command")
+            .expect("parse boot command")
             .command
         {
-            Commands::Run(RunArgs {
+            Commands::Boot(BootArgs {
                 with_http_admin, ..
             }) => with_http_admin,
-            _ => panic!("expected run command"),
+            _ => panic!("expected boot command"),
         }
     }
 
     #[test]
-    fn run_admin_defaults_to_localhost() {
-        assert_eq!(parse_run_admin_addr(&["ww", "run"]), "127.0.0.1:2026");
+    fn boot_admin_defaults_to_localhost() {
+        assert_eq!(parse_boot_admin_addr(&["ww", "boot"]), "127.0.0.1:2026");
     }
 
     #[test]
     fn atom_and_ipns_stems_are_mutually_exclusive() {
         let error = Cli::try_parse_from([
             "ww",
-            "run",
+            "boot",
             "--stem",
             "0x0000000000000000000000000000000000000000",
             "--ipns-stem",
@@ -2523,29 +2540,29 @@ mod tests {
     }
 
     #[test]
-    fn run_admin_off_disables_case_insensitively() {
+    fn boot_admin_off_disables_case_insensitively() {
         for value in ["off", "OFF", " Off "] {
-            let configured = parse_run_admin_addr(&["ww", "run", "--with-http-admin", value]);
+            let configured = parse_boot_admin_addr(&["ww", "boot", "--with-http-admin", value]);
             assert_eq!(admin_listen_addr(configured), None, "{value}");
         }
     }
 
     #[test]
-    fn run_cli_accepts_explicit_fhs_root_without_changing_mount_priority() {
+    fn boot_cli_accepts_explicit_fhs_root_without_changing_mount_priority() {
         let command = Cli::try_parse_from([
             "ww",
-            "run",
+            "boot",
             "./override:/boot/kernel.wasm",
             "--fhs-root",
             "/opt/wetware/fhs",
         ])
         .unwrap()
         .command;
-        let Commands::Run(RunArgs {
+        let Commands::Boot(BootArgs {
             mounts, fhs_root, ..
         }) = command
         else {
-            panic!("expected run");
+            panic!("expected boot");
         };
         assert_eq!(mounts, ["./override:/boot/kernel.wasm"]);
         assert_eq!(fhs_root, Some(PathBuf::from("/opt/wetware/fhs")));

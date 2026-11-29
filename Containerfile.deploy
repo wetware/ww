@@ -19,4 +19,4 @@ EXPOSE 2025 2026 2080
 
 ENTRYPOINT ["/usr/local/bin/ww"]
 # Installed FHS is the lowest layer. Positional mounts override it.
-CMD ["run"]
+CMD ["boot"]

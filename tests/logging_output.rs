@@ -474,7 +474,7 @@ fn cli_startup_diagnostics_use_json_stderr_and_leave_stdout_empty() {
     let home = tempfile::tempdir().unwrap();
     let missing_identity = root.path().join("missing-identity");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ww"))
-        .arg("run")
+        .arg("boot")
         .arg(root.path())
         .arg("--identity")
         .arg(&missing_identity)

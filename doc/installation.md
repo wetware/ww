@@ -94,8 +94,9 @@ control. A 15-second timeout or end of input also declines. Set
 
 The installer shows the proposed destination before asking for consent.
 Automatic edits require a destination under your home directory. If the installer
-declines a destination, use the printed command in your shell. After approving an edit, use `~/.ww/bin/ww run` in your
-current shell or open a new terminal and use `ww run`. For an unrecognized shell, run `~/.ww/bin/ww` directly.
+declines a destination, use the printed command in your shell. Use
+`~/.ww/bin/ww boot` in the current shell to start the installed Host. After a
+PATH edit, open a new terminal to use `ww boot`.
 
 ## Separate software and service operations
 
@@ -107,12 +108,12 @@ current shell or open a new terminal and use `ww run`. For an unrecognized shell
 | `ww upgrade` | Resolve the configured release IPNS identity, authenticate selection and persist freshness floors, then use the same native coordinator. |
 | `ww upgrade --rollback` | Restore the authenticated retained native generation through the same coordinator. |
 | `ww uninstall` | Remove owned software and daemon registration; preserve user state and recovery evidence. |
-| `ww daemon install [RUN OPTIONS] [MOUNT...]` | Register a disabled service using existing identity and startup paths. No image import or identity generation. |
+| `ww daemon install [BOOT OPTIONS] [MOUNT...]` | Register a disabled service using existing identity and startup paths. No image import or identity generation. |
 | `ww daemon uninstall` | Stop/unload, disable, verify, back up configuration, then remove owned registration. |
 
 `perform` and all four former subcommands are removed without aliases. There is
-no top-level `update`. Deployment following remains `run --stem` or
-`run --ipns-stem`; publishers retain authority to advance those sources.
+no top-level `update`. Deployment following remains `boot --stem` or
+`boot --ipns-stem`; publishers retain authority to advance those sources.
 
 For native upgrade discovery, independently configure the `ww-release` IPNS identity with
 `WW_RELEASE_IPNS` or `--release-ipns <NAME>`. The native command requires this configuration.
@@ -136,6 +137,8 @@ selects a different trust identity with its own watermark; do not use identity
 changes or watermark deletion to recover an old release. Use explicit CID selection.
 
 Register a service separately, then use the native service manager to start it.
+See the [CLI reference](cli.md#ww-daemon) for startup command requirements and limits on older service definitions.
+
 Installation and registration do not start the Host or enable login activation.
 For Linux:
 
@@ -241,8 +244,8 @@ holds the installation lock, reauthenticates the typed release, verifies its own
 executable bytes, and matches the recorded generation before calling `UpgradeCoordinator::recover`.
 It never falls through to fresh installation or new-release selection.
 
-Native recovery supports recorded managed-service transactions. The native
-recovery command does not accept a standalone `run` invocation:
+Native recovery requires a recorded managed-service transaction. To recover the
+transaction, invoke the authenticated Host with `upgrade --recover-only`:
 
 ```sh
 /path/to/authenticated/ww upgrade --recover-only --release <RECOVERY_EXECUTABLE_CID> \
@@ -307,7 +310,7 @@ All three Containerfiles place the canonical FHS at
 is `1000:1000`. An empty named HOME volume receives the image's owned home
 structure. A bind-mounted HOME must supply writable directories with that
 ownership. A read-only root also requires writable `/tmp` and HOME. All three
-images set `WW_FHS_ROOT=/usr/share/wetware/kernel` and default to `run`.
+images set `WW_FHS_ROOT=/usr/share/wetware/kernel` and default to `boot`.
 The configured FHS is the lowest composition layer, including after Stem updates.
 
 ## Installed startup
@@ -319,9 +322,9 @@ The check does not install or restart services. It can import content and retain
 Kubo pins; see [image check](cli.md#ww-image-check). A passing check does not
 replace runtime readiness checks.
 
-Bare `ww run` captures `~/.ww/fhs` once and never imports the invocation CWD.
+Bare `ww boot` captures `~/.ww/fhs` once and never imports the invocation CWD.
 Use `--fhs-root <directory>` or `WW_FHS_ROOT` for another baseline directory.
-Explicit `ww run .` captures the requested directory as a higher-priority overlay.
+Explicit `ww boot .` captures the requested directory as a higher-priority overlay.
 Generated services use installed-state startup and retain their explicit
 `--namespace-root` and install-time `--ipfs-url`, including nondefault endpoints.
 

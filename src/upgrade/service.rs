@@ -818,8 +818,8 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 mod tests {
     use super::*;
 
-    const SYSTEMD: &str = "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\nMainPID=321\nResult=success\nExecStart={ path=/tmp/ww ; argv[]=/tmp/ww run --identity /private/key ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=321 ; code=(null) ; status=0/0 }\nEnvironment=IPFS_API=http://localhost:5001\nEnvironmentFiles=\nFragmentPath=/tmp/ww.service\nDropInPaths=/tmp/custom.conf\nNeedDaemonReload=no\n";
-    const LAUNCHD: &str = "gui/501/io.wetware.ww = {\n\tactive count = 1\n\tpath = /tmp/ww.plist\n\ttype = LaunchAgent\n\tstate = running\n\tprogram = /tmp/ww\n\targuments = {\n\t\t/tmp/ww\n\t\trun\n\t\t--identity\n\t\t/private/key\n\t}\n\tpid = 321\n\tlast exit code = 0\n}\n";
+    const SYSTEMD: &str = "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nSubState=running\nMainPID=321\nResult=success\nExecStart={ path=/tmp/ww ; argv[]=/tmp/ww boot --identity /private/key ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=321 ; code=(null) ; status=0/0 }\nEnvironment=IPFS_API=http://localhost:5001\nEnvironmentFiles=\nFragmentPath=/tmp/ww.service\nDropInPaths=/tmp/custom.conf\nNeedDaemonReload=no\n";
+    const LAUNCHD: &str = "gui/501/io.wetware.ww = {\n\tactive count = 1\n\tpath = /tmp/ww.plist\n\ttype = LaunchAgent\n\tstate = running\n\tprogram = /tmp/ww\n\targuments = {\n\t\t/tmp/ww\n\t\tboot\n\t\t--identity\n\t\t/private/key\n\t}\n\tpid = 321\n\tlast exit code = 0\n}\n";
     const ENABLED: &str = "disabled services = {\n\t\"io.wetware.ww\" => false\n}\n";
 
     #[test]

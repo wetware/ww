@@ -33,7 +33,7 @@ Install Kubo, start its daemon, and put Python 3 and OpenSSL 3.x or 4.x on
 
 ```sh
 # Start in the foreground; query /status from another terminal.
-"$HOME/.ww/bin/ww" run --http-listen 127.0.0.1:2080
+"$HOME/.ww/bin/ww" boot --http-listen 127.0.0.1:2080
 # In another terminal: curl http://localhost:2080/status
 ```
 
@@ -93,9 +93,8 @@ make                              # build everything (host + std + examples)
 ```
 
 Guest builds use the pinned native P3 toolchain. `ww doctor` reports missing
-WASI SDK, `component-ld`, or `wasm-tools` dependencies. Current `ww run` boot
-requires [Kubo](https://docs.ipfs.tech/install/), including installed and local-image
-boot. Kubo provides the image/content backend; Composer merges image
+WASI SDK, `component-ld`, or `wasm-tools` dependencies. `ww boot`
+requires [Kubo](https://docs.ipfs.tech/install/) for both installed and local images. Kubo provides the image/content backend; Composer merges image
 directories in-process, and provider routing uses Wetware's own swarm. Guest
 compilation and pure/unit tests do not require a running Kubo daemon. See
 [deployment startup requirements](doc/deployment.md).
@@ -111,9 +110,9 @@ Small archives are not inspected internally. Store build outputs outside Git.
 ### Run a node
 
 ```bash
-ww run                    # boot the installed FHS
+ww boot                    # boot the installed FHS
 ww image check            # validate static PID0 compatibility
-ww run .                  # explicitly overlay the current directory
+ww boot .                  # explicitly overlay the current directory
 ```
 
 ### Build the example cells
@@ -129,13 +128,13 @@ examples.
 
 ## How it works
 
-Mounts use `source[:/guest/target]`, for example `ww run ./config:/etc/myapp`.
+Mounts use `source[:/guest/target]`, for example `ww boot ./config:/etc/myapp`.
 Local sources freeze once at startup; Stem updates reuse those exact snapshots.
-Use explicit local paths (`./app`, `/path`, or `~/app`). Bare `ww run` does not
+Use explicit local paths (`./app`, `/path`, or `~/app`). Bare `ww boot` does not
 mount CWD. It uses the installed FHS at `~/.ww/fhs`; `--fhs-root` selects another
 baseline directory.
 
-`ww run` starts a libp2p node on port 2025 and merges any [image layers](doc/images.md)
+`ww boot` starts a libp2p node on port 2025 and merges any [image layers](doc/images.md)
 into a virtual FHS filesystem. Precedence, from lowest to highest, is installed
 baseline, authoritative Stem head, frozen namespace images, then frozen CLI
 operations. The Host selects PID0 from `/boot/kernel.wasm` in that exact effective

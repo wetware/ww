@@ -79,7 +79,7 @@ multiprocess coordination are out of scope.
 
 ### Identity resolution
 
-`ww run` resolves the node identity in this order (first match wins):
+`ww boot` resolves the node identity in this order (first match wins):
 
 1. `--identity PATH` — explicit path to a key file
 2. `$WW_IDENTITY` — environment variable pointing to a key file
@@ -106,7 +106,7 @@ ww keygen
 ww keygen --output ~/.ww/identity
 
 # Run with a persistent identity
-ww run --identity ~/.ww/identity ./images/my-app
+ww boot --identity ~/.ww/identity ./images/my-app
 ```
 
 ## File format

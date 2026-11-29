@@ -94,7 +94,7 @@ pub fn contract(code: u64) -> Option<Contract> {
             "replace",
             "completed",
             "interactive_replaced",
-            "Interactive PID0 generation was replaced; restart ww run",
+            "Interactive PID0 generation was replaced; restart ww boot",
         ),
         6 => (
             "kernel",

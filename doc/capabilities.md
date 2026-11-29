@@ -53,7 +53,7 @@ effective `CidTree` root for that generation. Explicit `/ipfs/<cid>/...` paths
 remain literal content-addressed paths. The process-local graft and readiness
 gate use the same captured epoch sequence, so a PID0 generation cannot
 activate with a root from one epoch and
-authority from another epoch. Interactive `ww run` exits on the authority
+authority from another epoch. Interactive `ww boot` exits on the authority
 broadcast instead of replacing the interactive process.
 
 ## Hook-level attenuation
@@ -165,7 +165,7 @@ access are read-only.
 
 ## Local mount snapshots
 
-`ww run ./config:/etc/app` explicitly selects local content for immutable
+`ww boot ./config:/etc/app` explicitly selects local content for immutable
 capture and publication. Guest filesystem reads use the retained IPFS DAG;
 they do not reopen host paths or receive ambient host-filesystem authority.
 CLI operations apply after the authoritative head and namespace images.

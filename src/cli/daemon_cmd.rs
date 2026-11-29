@@ -22,8 +22,8 @@ pub(super) fn default_listen() -> Vec<String> {
     ]
 }
 
-impl super::RunArgs {
-    /// Persist the same arguments accepted by `run`, with invocation-local paths
+impl super::BootArgs {
+    /// Persist the same arguments accepted by `boot`, with invocation-local paths
     /// frozen. This validates metadata and identity, but imports no content.
     pub(super) fn service_argv(mut self, home: &Path) -> Result<Vec<String>> {
         ensure!(!self.insecure_ephemeral, "daemon registration requires an existing persistent identity; use ww keygen --output PATH first");
@@ -79,7 +79,7 @@ impl super::RunArgs {
             matches!(self.runtime_cache_policy.as_str(), "shared" | "isolated"),
             "invalid runtime cache policy"
         );
-        let mut argv = vec!["run".to_owned()];
+        let mut argv = vec!["boot".to_owned()];
         let mut pair = |flag: &str, value: String| {
             argv.extend([flag.to_owned(), value]);
         };
@@ -431,11 +431,11 @@ fn command_output(program: &str, args: &[&str], lock: Option<&MutationLock>) -> 
     Ok(out)
 }
 
-pub(super) async fn daemon_install(run: super::RunArgs, check: bool, json: bool) -> Result<()> {
+pub(super) async fn daemon_install(boot: super::BootArgs, check: bool, json: bool) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine HOME")?;
     let lock = MutationLock::acquire(&home)?;
     lock.reject_pending()?;
-    let argv = run.service_argv(&home)?;
+    let argv = boot.service_argv(&home)?;
     let binary = std::env::current_exe().context("locate ww executable")?;
     let platform = Platform::current()?;
     let definition = render_service(platform, &binary, &argv, &home);
@@ -472,6 +472,10 @@ fn install_locked(
     check: bool,
     manager: &mut impl Manager,
 ) -> Result<bool> {
+    ensure!(
+        definition.len() as u64 <= MAX_BYTES,
+        "service definition exceeds 64 KiB"
+    );
     let home = lock.home();
     validate_paths(home, platform)?;
     let path = platform.path(home);
@@ -633,7 +637,18 @@ fn execute_removal(
     };
     let Some(bytes) = plan.bytes else {
         if let Some(mut record) = Registration::read(home)? {
-            if record.phase == Phase::Removing {
+            if record.phase == Phase::Installing {
+                // The service and definition are absent. Only the pending receipt needs cleanup.
+                ensure!(
+                    read_file(home, &path)?.is_none() && manager.snapshot()? == plan.before,
+                    "service changed after removal preflight; retry removal"
+                );
+                if !check {
+                    record.phase = Phase::Removed;
+                    record.write(home)?;
+                    report.changed = true;
+                }
+            } else if record.phase == Phase::Removing {
                 let backup = home
                     .join(".ww/daemon-backups")
                     .join(format!("{}.service", record.digest));

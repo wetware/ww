@@ -26,6 +26,12 @@ SPEC.loader.exec_module(MODULE)
 
 
 class Inputs(unittest.TestCase):
+    def test_qualification_requires_generated_boot_command(self):
+        MODULE.require_boot_definition('ExecStart="/example home/ww" boot --identity /fixture')
+        for command in ("run", "run boot", "boot-other"):
+            with self.subTest(command=command), self.assertRaisesRegex(RuntimeError, "boot service"):
+                MODULE.require_boot_definition(f"ExecStart=/example/ww {command} --identity /fixture")
+
     def test_fault_stop_policy_requires_terminal_failure_configuration(self):
         observed = []
         def run(name, argv):

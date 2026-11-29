@@ -99,7 +99,7 @@ Only `scripts/observability-incident.py` must produce the
 passes `tokio::io::sink()` for guest stdout and stderr. Its captured stderr
 therefore contains Host formatter output without guest output.
 
-Do not redirect a full `ww run` process's stderr into this file. `src/kernel.rs`
+Do not redirect a full `ww boot` process's stderr into this file. `src/kernel.rs`
 passes the process stderr directly to PID0, outside the Host formatter's
 redaction policy. A guest can emit arbitrary bytes, including valid JSON that
 imitates a Host event. JSON parsing does not establish provenance or redact

@@ -194,7 +194,7 @@ impl RunningNode {
         // streams are concatenated after the process exits.
         let output = tempfile::NamedTempFile::new().expect("create combined output capture");
         let mut command = Command::new(ww_bin());
-        command.arg("run").args(&options.mounts);
+        command.arg("boot").args(&options.mounts);
         if options.insecure_ephemeral {
             command.arg("--insecure-ephemeral");
         }
