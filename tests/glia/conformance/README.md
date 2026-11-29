@@ -32,8 +32,10 @@ and grants that its case needs. Compile each command source once. Each entry in
 Only after spawn does the harness supply the listed input and close stdin. Check
 stdout byte for byte and compare the numeric command exit status. The strings in
 `stdin` and `stdout` encode UTF-8 with no implicit newline. Source operations
-account for all program output. No part of the corpus requires dumping compiler
-IR, comparing component bytes across compilers, or inspecting heap layout.
+account for all program output. A normal unit return from `main ()` completes
+the command successfully. The `unit-main` case expects empty stdout and exit 0.
+No part of the corpus requires dumping compiler IR, comparing component bytes
+across compilers, or inspecting heap layout.
 
 | Field | Oracle |
 |---|---|
@@ -53,7 +55,7 @@ metadata check does not establish language conformance.
 
 These names bind deterministic fixture operations or ordinary library functions.
 They do not prescribe a production library, effect-row labels, error constructor
-names, representation, core ABI or process exit convention.
+names, representation or core ABI.
 
 - `IO::read_digit ()` consumes one ASCII decimal digit from stdin and returns
   its numeric i32 value. The corpus supplies only valid digits where the program
@@ -66,11 +68,15 @@ names, representation, core ABI or process exit convention.
 - `Arithmetic::checked_add` and `Arithmetic::divide` are ordinary library
   functions exposing the appropriate typed failures. `Ok` and `Err` observe
   the two arms of a `Result`. `Overflow` and `ZeroDivisor` denote distinct
-  failure alternatives. No fixture prescribes the result of minimum i32 divided
-  by −1 pending the decision under #870.
+  failure alternatives. Dividing the minimum i32 by −1 wraps to the minimum i32.
+  The `divide` fixture therefore returns `Ok (-2147483648)` for that case.
 - `Clock::now` is a declared operation whose outer fixture logs one call and
   returns 11. A scoped handler can supply 7 without consulting that fixture.
   `resume k v` denotes resuming the continuation with `v`.
+- `State::get` and `State::put` read and write the fixture’s private mutable
+  state. Each operation has the state effect and completes without suspension.
+  The `state-after-failure` case reads the value written before `attempt`
+  caught the failure.
 - `local` is a resident map with the single entry 2 ↦ 7. `available` refers to
   the same shared contents with read authority. `unavailable` refers to shared
   contents for which the fixture cannot supply the block needed for key 2.

@@ -6,7 +6,7 @@ Glia programs use ML-family source syntax to express typed computations that run
 
 ## Source, values and evaluation
 
-Use immutable `let` bindings, functions (`func`), ordinary application, and an explicit command entry point `main ()`. A binding evaluates its right-hand side once. Each reference denotes the resulting value. A function value captures its lexical bindings. Creating the function delays evaluation of its body until invocation.
+Use immutable `let` bindings, functions (`func`), ordinary application, and an explicit command entry point `main ()`. When `main ()` returns unit normally, the command succeeds. Returning unit emits no output. A binding evaluates its right-hand side once. Each reference denotes the resulting value. A function value captures its lexical bindings. Creating the function delays evaluation of its body until invocation.
 
 For example, the following computation writes the first digit it reads twice. The binding for `write` constructs a partial application. The read occurs once and each invocation writes once.
 
@@ -35,7 +35,7 @@ The intended language admits recursive algebraic data types (ADTs), constructor 
 
 ## Types and effects
 
-Infer types using Hindley–Milner inference. At a generalizable `let`, quantify type variables free in the inferred type and absent from the environment. Uses of the binding can instantiate its scheme independently. The initial value restriction is conservative. A function literal is a value even when its body has effects. An effectful computation executed once to obtain a value cannot acquire a fresh polymorphic instantiation at each use. See the [decision log](decisions.md) for the boundary around expansive right-hand sides.
+Infer types using Hindley–Milner inference. At a generalizable `let`, quantify type variables free in the inferred type and absent from the environment. Uses of the binding can instantiate its scheme independently. The initial value restriction is conservative. An explicit-argument function definition such as `let g x = f a x` can generalize its eligible type variables. A function literal is a value even when its body has effects. Binding a partial application with `let g = f a` keeps its type variables monomorphic, even when evaluating the partial application is pure. An effectful computation executed once to obtain a value likewise cannot acquire a fresh polymorphic instantiation at each use.
 
 Write `Γ ⊢ e : T ! ε` for an expression of type `T` whose evaluation can perform the effects in row `ε`. In judgments, `A →{ε} B` denotes a function with argument type `A`, result type `B`, and latent effects `ε`. Braces and row variables describe semantics independently of source notation or row representation.
 
@@ -55,7 +55,7 @@ A pinned `!pure` signature requires an empty residual effect row, including effe
 
 ## Failure, handlers and arithmetic
 
-Failure alternatives are typed and visible through composition. If a computation of type `A` can fail with `F`, `attempt` returns a `Result` with a success value of type `A` or an error value of type `F`. It removes the handled failure from the row. Output, RPC, suspension and other unrelated effects propagate. Recovery code can inspect the error and choose a fallback. This rule also applies when failure arrives after suspension.
+Failure alternatives are typed and visible through composition. If a computation of type `A` can fail with `F`, `attempt` returns a `Result` with a success value of type `A` or an error value of type `F`. It removes the handled failure from the row. Output, private state, RPC, suspension and other unrelated effects propagate. A private state write completed before a caught failure persists. Catching the failure does not roll back that write. Recovery code can inspect the error and choose a fallback. This rule also applies when failure arrives after suspension.
 
 A scoped handler interprets a declared operation within the handled computation. A resumption continues the suspended computation at the operation site and may run at most once. A wholly local handler can discharge the handled effect. Operations the handler performs externally still contribute to the surrounding effect row. For example, a mock clock that returns a fixed value may permit `!pure`. A handler that writes the sample to stdout contributes output. The language does not require a particular stack layout or static encoding for resumption ownership.
 
@@ -65,11 +65,11 @@ A scoped handler interprets a declared operation within the handled computation.
 | Explicitly checked addition | Return the representable sum on success. Signal a typed overflow failure when the mathematical sum lies outside the signed i32 range. |
 | Signed division with a representable quotient | Truncate toward zero. For example, dividing −7 by 2 yields −3. |
 | Zero divisor | Signal typed division-by-zero failure, recoverable by `attempt`. |
-| Minimum i32 divided by −1 | The mathematical result exceeds the range. The roadmap requests a test but leaves the source result unspecified. Resolve before admitting this operation to a supported arithmetic profile. |
+| Minimum i32 divided by −1 | Wrap to the minimum signed i32, `-2147483648`. The division succeeds. |
 
 ## Cells, authority and ordering
 
-A Cell executes one computation at a time. When a computation genuinely suspends, another request can enter the same Cell, including a request on the same object. Private state writes are effects and do not suspend. Independent Cells can execute in parallel.
+A Cell executes one computation at a time. When a computation genuinely suspends, another request can enter the same Cell, including a request on the same object. Reading or writing private mutable state contributes a state effect. Neither operation suspends. Independent Cells can execute in parallel.
 
 E-order preserves the order in which one sender initiates successive calls on the same capability reference, including when a promised reference resolves along a supported transport path. The receiver may complete the second call while the first is suspended. Independent references have no common total order. A caller can send a dependent request to a capability promised by an earlier call before the first reply arrives. For example, send `size` to the file promised by `openFile`, then await the size answer. An await may suspend. Resolve, reject and cancel paths must consume a parked resumption at most once. A rejected promised capability can cause the dependent call to fail. See the [Wetware RPC transport](../rpc-transport.md) and the [Cap’n Proto protocol](https://github.com/capnproto/capnproto/blob/master/c%2B%2B/src/capnp/rpc.capnp).
 

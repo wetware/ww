@@ -1,5 +1,15 @@
 [
   {
+    "source": "m1/unit-main.glia",
+    "runs": [
+      {
+        "stdin": "",
+        "stdout": "",
+        "exit": 0
+      }
+    ]
+  },
+  {
     "source": "m1/map.glia",
     "judgments": [
       "map : forall a b e. (a -> b !e) -> (Pair<a> -> Pair<b> !e) !pure",
@@ -86,6 +96,26 @@
     ]
   },
   {
+    "source": "m1/explicit-argument.glia",
+    "judgments": [
+      "id : forall a. a -> a !pure"
+    ],
+    "runs": [
+      {
+        "stdin": "",
+        "stdout": "7",
+        "exit": 0
+      }
+    ]
+  },
+  {
+    "source": "m1/reject-pure-partial.glia",
+    "reject": {
+      "reason": "The pure partial application keep () binds one monomorphic id. Its unit and i32 uses conflict.",
+      "span_near": "id 7"
+    }
+  },
+  {
     "source": "m1/reject-generalization.glia",
     "reject": {
       "reason": "an effectful application binds one monomorphic id used at both unit and i32",
@@ -170,6 +200,10 @@
       {
         "call": "divide 7 (-3)",
         "result": "Ok (-2)"
+      },
+      {
+        "call": "divide (-2147483648) (-1)",
+        "result": "Ok (-2147483648)"
       },
       {
         "call": "divide 1 0",
@@ -351,6 +385,33 @@
         ]
       }
     ]
+  },
+  {
+    "source": "later/state-after-failure.glia",
+    "judgments": [
+      "read : unit -> i32 !state",
+      "Invoking run with both arguments has only the private state effect."
+    ],
+    "scenarios": [
+      {
+        "given": "One Cell with private i32 state initialized to 0.",
+        "steps": [
+          "Call run 17 0 and observe the returned Result.",
+          "Call read () on the same state."
+        ],
+        "expect": [
+          "run returns Err ZeroDivisor",
+          "read returns 17"
+        ]
+      }
+    ]
+  },
+  {
+    "source": "later/reject-private-read.glia",
+    "reject": {
+      "reason": "read pins !pure but reading private mutable state has the state effect",
+      "span_near": "perform State::get ()"
+    }
   },
   {
     "source": "later/seat.glia",
