@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Security
+- Require a `NewUpgradeCandidate` in `UpgradeRequest`. Candidate selection rereads
+  the independent keyring. Rollback verifies the exact retained generation (#839).
 - Update workspace dependencies affected by RustSec advisories, including Quinn,
   rustls, and zstd. Remove two obsolete `hickory-proto` audit exceptions.
 
