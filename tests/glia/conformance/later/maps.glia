@@ -1,0 +1,3 @@
+let resident m key !pure = Map::lookup m key
+let shared s key = attempt (SharedMap::lookup s key)
+let load s = attempt (SharedMap::materialize s)

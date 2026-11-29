@@ -1,0 +1,2 @@
+let double x = x + x
+let main () = perform IO::write_i32 (perform double 3)

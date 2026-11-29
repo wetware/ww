@@ -1,0 +1,6 @@
+let main () =
+  let max = 2147483647 in
+  let min = max + 1 in
+  let _ = perform IO::write_i32 min in
+  let _ = perform IO::write_i32 (min - 1) in
+  perform IO::write_i32 (max * 2)

@@ -1,0 +1,10 @@
+let map f p =
+  let a = f (Pair::first p) in
+  let b = f (Pair::second p) in
+  (a, b)
+let product p = Pair::first p * Pair::second p
+let compute n !pure =
+  product (map (func x -> x + 4) (n, n + 1))
+let main () =
+  let n = perform IO::read_digit () in
+  perform IO::write_i32 (compute n)

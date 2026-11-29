@@ -1,0 +1,5 @@
+let read () = perform State::get ()
+let write_then_divide n divisor =
+  let _ = perform State::put n in
+  Arithmetic::divide n divisor
+let run n divisor = attempt (write_then_divide n divisor)

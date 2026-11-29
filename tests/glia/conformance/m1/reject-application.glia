@@ -1,0 +1,2 @@
+let main () =
+  let n = 1 in perform IO::write_i32 (n 2)

@@ -1,0 +1,3 @@
+let add x y = attempt (Arithmetic::checked_add x y)
+let divide x y = attempt (Arithmetic::divide x y)
+let both x y = attempt (Arithmetic::divide (Arithmetic::checked_add x 1) y)

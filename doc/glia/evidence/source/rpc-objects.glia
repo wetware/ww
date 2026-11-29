@@ -1,0 +1,11 @@
+; BoxOffice holds its reserve frame across the Directory and File calls.
+; The binding commits the returned integer and supplies it to status.
+(defn reserve []
+  (+ (await (size (open-file directory))) 1))
+(defn status [committed] !pure committed)
+
+; Catalogue can compute a client's answer while BoxOffice awaits its size.
+(defn lookup [challenge] !pure (+ (* 3 challenge) 7))
+
+; BoxOffice.reserve, BoxOffice.status, Catalogue.lookup
+(serve reserve status lookup)

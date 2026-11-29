@@ -1,0 +1,26 @@
+One compiled component, SHA-256 8108f25a7c64350b0c33c9d8e54429f33a7d667838d7932843096dacd1e0de69
+  01 wire guest -> Fixture.register q=2 importedCap=1, one BoxOffice senderHosted=0
+  02 one client received the registered BoxOffice and sends reserve(A)
+  03 wire host -> BoxOffice.reserve(A) q=0 importedCap=0
+  04 guest ReserveTurn buyer=1 state=Available -> Held(A) command=authorize gate=closed
+  05 wire guest -> Payment.authorize(buyer=1) q=4 importedCap=2
+  06 guest PaymentPending buyer=1 state=Held(A) -> Held(A) Poll::Pending on Payment.authorize gate=closed
+  07 Payment.authorize ingress buyer=1 count=1 gate=closed
+  08 wire host -> BoxOffice.status() q=1 importedCap=0
+  09 guest StatusRead buyer=0 state=Held(A) -> Held(A) result=1 gate=closed
+  10 wire guest -> BoxOffice.status() q=1 result=1
+  11 client verified status() = Held(A) with reserve(A) pending and payment gate closed
+  12 wire host -> BoxOffice.reserve(B) q=1 importedCap=0
+  13 guest ReserveTurn buyer=2 state=Held(A) -> Held(A) command=return gate=closed
+  14 wire guest -> BoxOffice.reserve(B) q=1 result=0
+  15 client verified reserve(B) = refused with reserve(A) pending, gate closed, authorization count=1
+  16 fixture releases payment gate for A
+  17 wire host -> Payment.authorize q=4 approved=true
+  18 guest ResumeTurn buyer=1 state=Held(A) -> Sold(A) result=1 gate=open
+  19 wire guest -> BoxOffice.reserve(A) q=0 result=1
+  20 client verified reserve(A) = success after one Glia resume
+  21 wire host -> BoxOffice.status() q=0 importedCap=0
+  22 guest StatusRead buyer=0 state=Sold(A) -> Sold(A) result=-1 gate=open
+  23 wire guest -> BoxOffice.status() q=0 result=-1
+  24 client verified final status() = Sold(A), authorization count=1
+  25 Cell exited 0 after all four replies

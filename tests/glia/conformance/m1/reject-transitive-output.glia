@@ -1,0 +1,8 @@
+let map f p =
+  let a = f (Pair::first p) in
+  let b = f (Pair::second p) in
+  (a, b)
+let product p = Pair::first p * Pair::second p
+let tap x = let _ = perform IO::write_i32 x in x
+let compute n !pure = product (map tap (n, n + 1))
+let main () = perform IO::write_i32 (compute 2)
