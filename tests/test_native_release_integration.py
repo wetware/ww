@@ -17,11 +17,12 @@ CHECKS = [
     'authenticated fixture R1 installs without startup admission',
     'ordinary systemd R1 starts with loopback serving readiness',
     'missing and zero changed-upgrade budgets refuse without native or service mutation',
-    'fixture R1 to R2 commits matching provenance and readiness',
+    'failed-start: exact candidate signaled through pidfd; bounded live rollback restored ready R1',
+    'failed-start retry commits ready R2 and retains the exact R1 generation',
     'retained rollback restores R1 with measured readiness',
     'enabled R1 to R2 to R1 preserves enablement and custom unit bytes',
     *[fault + (': exact candidate signaled through pidfd; V3 intent retained; installed CLI recovery restored ready R1' if fault == 'updater-interrupted' else ': exact candidate signaled through pidfd; bounded live rollback restored ready R1')
-      for fault in ('readiness-timeout', 'failed-start', 'updater-interrupted')],
+      for fault in ('readiness-timeout', 'updater-interrupted')],
     'recovery retry without pending transaction preserves state',
     'exact-artifact no-op preserves provenance',
     'disabled stopped upgrade and rollback remain disabled and stopped',
@@ -35,12 +36,12 @@ CHECKS = [
 COMMANDS = '''initial-service install-a daemon-register daemon-reload fault-stop-policy
  enable-before-startup enabled-before-startup start-a enabled-a upgrade-check
  budget-before-manager missing-upgrade-budget zero-upgrade-budget budget-after-manager
- upgrade-a-b enabled-b rollback-b-a enabled-restored-a noop-before-manager exact-noop
- noop-after-manager readiness-timeout-original-manager readiness-timeout
- readiness-timeout-enabled-after-fault
- readiness-timeout-recover readiness-timeout-enabled-after-recovery
+ noop-before-manager exact-noop noop-after-manager
  failed-start-original-manager failed-start
  failed-start-enabled-after-fault failed-start-recover failed-start-enabled-after-recovery
+ upgrade-a-b enabled-b rollback-b-a enabled-restored-a
+ readiness-timeout-original-manager readiness-timeout readiness-timeout-enabled-after-fault
+ readiness-timeout-recover readiness-timeout-enabled-after-recovery
  updater-interrupted-original-manager updater-interrupted updater-interrupted-enabled-after-fault
  updater-interrupted-recover updater-interrupted-enabled-after-recovery recovery-idempotent
  stop-before-stopped-upgrade disable-before-stopped-upgrade disabled-before-stopped-upgrade
@@ -60,13 +61,13 @@ class NativeContract(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.output = Path(self.tmp.name)
-        self.marker = {'a': {'sha256': 'a' * 64, 'archive_sha256': 'c' * 64,
+        self.marker = {'release_b': 'bfixture', 'a': {'sha256': 'a' * 64, 'archive_sha256': 'c' * 64,
                              'revision': '1' * 40},
                        'b': {'sha256': 'b' * 64, 'archive_sha256': 'd' * 64,
                              'revision': '2' * 40}}
         self.report = {'version': 2, 'platform': 'linux-aarch64', 'status': 'PARTIAL',
                        'checks': list(CHECKS), 'executed_checks': len(CHECKS),
-                       'producer_receipts': copy.deepcopy(self.marker),
+                       'producer_receipts': {key: copy.deepcopy(self.marker[key]) for key in ('a', 'b')},
                        'trust_sha256': 'e' * 64, 'production_activation': False, 'native_acceptance': False,
                        'remaining': ['exhaustive native crash boundaries'],
                        'wrong_executable_interception': 'UNQUALIFIED; not attempted',
@@ -82,18 +83,20 @@ class NativeContract(unittest.TestCase):
                        'elapsed_seconds': 0.1,
                        'stdout': f'{index:04d}-{name}.stdout',
                        'stderr': f'{index:04d}-{name}.stderr'}
+            if name in ('failed-start', 'upgrade-a-b'):
+                receipt['argv'] = ['/fixture/ww', 'upgrade', '--release', self.marker['release_b']]
             self.commands.append(receipt)
             for stream in ('stdout', 'stderr'):
                 (self.output / receipt[stream]).write_text('')
         self.write_json('upgrade-a-b-initiator.json', {
             'pid': 456, 'uid': os.geteuid(), 'pidfd_live': True,
             'process_start': ['boot', 2], 'artifact_size': 1234,
-            'argv': ['/fixture/ww', 'upgrade-a-b'],
+            'argv': ['/fixture/ww', 'upgrade', '--release', self.marker['release_b']],
             'sha256': self.marker['a']['sha256'], 'revision': self.marker['a']['revision']})
         self.write_json('original-producer-verification.json', {
             key: {'sha256': value['sha256'], 'archive_sha256': value['archive_sha256'],
                   'embedded_revision_bytes': value['revision']}
-            for key, value in self.marker.items()})
+            for key, value in self.report['producer_receipts'].items()})
         for name, producer in lane.READINESS_STAGES:
             self.write_json(name + '-readiness.json', {
                 'pid': 123, 'invocation': 'f' * 32, 'process_start': ['boot', 1],
@@ -138,6 +141,12 @@ class NativeContract(unittest.TestCase):
                     self.validate()
         path.unlink()
         with self.assertRaises((FileNotFoundError, RuntimeError)):
+            self.validate()
+
+    def test_failed_start_and_retry_must_select_the_same_explicit_candidate(self):
+        failed = next(command for command in self.commands if command['name'] == 'failed-start')
+        failed['argv'][-1] = 'different-root'
+        with self.assertRaisesRegex(RuntimeError, 'same explicit candidate'):
             self.validate()
 
     def test_complete_partial_is_accepted_without_rewriting_native_status(self):
@@ -206,7 +215,7 @@ class NativeContract(unittest.TestCase):
         self.report['producer_receipts']['b']['sha256'] = '9' * 64
         with self.assertRaisesRegex(RuntimeError, 'producer'):
             self.validate()
-        self.report['producer_receipts'] = copy.deepcopy(self.marker)
+        self.report['producer_receipts'] = {key: copy.deepcopy(self.marker[key]) for key in ('a', 'b')}
         self.report['trust_sha256'] = '9' * 64
         with self.assertRaisesRegex(RuntimeError, 'trust'):
             self.validate()

@@ -55,11 +55,12 @@ EXPECTED_CHECKS = [
     'authenticated fixture R1 installs without startup admission',
     'ordinary systemd R1 starts with loopback serving readiness',
     'missing and zero changed-upgrade budgets refuse without native or service mutation',
-    'fixture R1 to R2 commits matching provenance and readiness',
+    'failed-start: exact candidate signaled through pidfd; bounded live rollback restored ready R1',
+    'failed-start retry commits ready R2 and retains the exact R1 generation',
     'retained rollback restores R1 with measured readiness',
     'enabled R1 to R2 to R1 preserves enablement and custom unit bytes',
     *[fault + (': exact candidate signaled through pidfd; V3 intent retained; installed CLI recovery restored ready R1' if fault == 'updater-interrupted' else ': exact candidate signaled through pidfd; bounded live rollback restored ready R1')
-      for fault in ('readiness-timeout', 'failed-start', 'updater-interrupted')],
+      for fault in ('readiness-timeout', 'updater-interrupted')],
     'recovery retry without pending transaction preserves state',
     'exact-artifact no-op preserves provenance',
     'disabled stopped upgrade and rollback remain disabled and stopped',
@@ -73,12 +74,12 @@ EXPECTED_CHECKS = [
 EXPECTED_COMMANDS = '''initial-service install-a daemon-register daemon-reload fault-stop-policy
  enable-before-startup enabled-before-startup start-a enabled-a upgrade-check
  budget-before-manager missing-upgrade-budget zero-upgrade-budget budget-after-manager
- upgrade-a-b enabled-b rollback-b-a enabled-restored-a noop-before-manager exact-noop
- noop-after-manager readiness-timeout-original-manager readiness-timeout
- readiness-timeout-enabled-after-fault
- readiness-timeout-recover readiness-timeout-enabled-after-recovery
+ noop-before-manager exact-noop noop-after-manager
  failed-start-original-manager failed-start
  failed-start-enabled-after-fault failed-start-recover failed-start-enabled-after-recovery
+ upgrade-a-b enabled-b rollback-b-a enabled-restored-a
+ readiness-timeout-original-manager readiness-timeout readiness-timeout-enabled-after-fault
+ readiness-timeout-recover readiness-timeout-enabled-after-recovery
  updater-interrupted-original-manager updater-interrupted updater-interrupted-enabled-after-fault
  updater-interrupted-recover updater-interrupted-enabled-after-recovery recovery-idempotent
  stop-before-stopped-upgrade disable-before-stopped-upgrade disabled-before-stopped-upgrade
@@ -154,6 +155,10 @@ def validate_native_result(output, exit_code, marker, trust_sha256):
     require(probes <= observed, 'native command ledger lacks readiness observations')
     initiator = read_json(output / 'upgrade-a-b-initiator.json')
     upgrade = next(command for command in commands if command['name'] == 'upgrade-a-b')
+    failed = next(command for command in commands if command['name'] == 'failed-start')
+    require(failed['argv'] == upgrade['argv']
+            and upgrade['argv'][1:4] == ['upgrade', '--release', marker['release_b']],
+            'failed-start retry did not select the same explicit candidate')
     require(initiator.get('pid', 0) > 0 and initiator.get('uid') == os.geteuid()
             and initiator.get('pidfd_live') is True and initiator.get('process_start')
             and initiator.get('artifact_size', 0) > 0

@@ -751,18 +751,6 @@ def main():
                 and manager_process(runner, "budget-after-manager") == budget_manager,
                 "missing or invalid budget changed native state or the service process")
         report["checks"].append("missing and zero changed-upgrade budgets refuse without native or service mutation")
-        runner.run("upgrade-a-b", [binary, "upgrade", "--release", args.release_b, *common, "--timeout-secs", args.timeout_secs, "--json"],
-                   executable_receipt=marker["a"])
-        state = native_tuple(home, args.release_b, marker["b"])
-        readiness(runner, state, "b")
-        require_enablement(runner, "enabled-b", "enabled", unit, owned_unit)
-        report["checks"].append("fixture R1 to R2 commits matching provenance and readiness")
-        runner.run("rollback-b-a", [binary, "upgrade", "--rollback", "--timeout-secs", args.timeout_secs, "--json"])
-        state = native_tuple(home, args.release_a, marker["a"])
-        readiness(runner, state, "restored-a")
-        require_enablement(runner, "enabled-restored-a", "enabled", unit, owned_unit)
-        report["checks"].append("retained rollback restores R1 with measured readiness")
-        report["checks"].append("enabled R1 to R2 to R1 preserves enablement and custom unit bytes")
         before_noop = durable_snapshot(home)
         before_noop_process = manager_process(runner, "noop-before-manager")
         noop = json.loads(runner.run("exact-noop", [binary, "upgrade", "--release", args.release_a, *common, "--json"]))
@@ -771,7 +759,8 @@ def main():
         require(durable_snapshot(home) == before_noop
                 and manager_process(runner, "noop-after-manager") == before_noop_process,
                 "exact no-op changed native acceptance files or service invocation")
-        for fault in ("readiness-timeout", "failed-start", "updater-interrupted"):
+
+        def exercise_fault(fault):
             original_manager = manager_process(runner, fault + "-original-manager")
             with CandidatePauseWatcher(runner, marker["b"]["sha256"], original_manager, fault=fault) as watcher:
                 runner.run(fault, [binary, "upgrade", "--release", args.release_b, *common,
@@ -803,6 +792,27 @@ def main():
             readiness(runner, state, fault + "-restored-a")
             require_enablement(runner, fault + "-enabled-after-recovery", "enabled", unit, owned_unit)
             report["checks"].append(fault + (": exact candidate signaled through pidfd; V3 intent retained; installed CLI recovery restored ready R1" if fault == "updater-interrupted" else ": exact candidate signaled through pidfd; bounded live rollback restored ready R1"))
+
+        exercise_fault("failed-start")
+        require(all(sha256(path) == hashes[str(path)] for path in preserved),
+                "failed startup changed the installed FHS, identity or private data")
+        runner.run("upgrade-a-b", [binary, "upgrade", "--release", args.release_b, *common, "--timeout-secs", args.timeout_secs, "--json"],
+                   executable_receipt=marker["a"])
+        state = native_tuple(home, args.release_b, marker["b"])
+        require(state["previous"] == initial["current"], "retry did not retain the exact installed R1 generation")
+        require(all(sha256(path) == hashes[str(path)] for path in preserved),
+                "failed-start retry changed the installed FHS, identity or private data")
+        readiness(runner, state, "b")
+        require_enablement(runner, "enabled-b", "enabled", unit, owned_unit)
+        report["checks"].append("failed-start retry commits ready R2 and retains the exact R1 generation")
+        runner.run("rollback-b-a", [binary, "upgrade", "--rollback", "--timeout-secs", args.timeout_secs, "--json"])
+        state = native_tuple(home, args.release_a, marker["a"])
+        readiness(runner, state, "restored-a")
+        require_enablement(runner, "enabled-restored-a", "enabled", unit, owned_unit)
+        report["checks"].append("retained rollback restores R1 with measured readiness")
+        report["checks"].append("enabled R1 to R2 to R1 preserves enablement and custom unit bytes")
+        exercise_fault("readiness-timeout")
+        exercise_fault("updater-interrupted")
         idempotent_before = durable_snapshot(home)
         runner.run("recovery-idempotent", [binary, "upgrade", "--recover-only", "--release", args.release_a,
                    *common, "--timeout-secs", args.timeout_secs, "--json"], expected=1)
