@@ -94,9 +94,8 @@ control. A 15-second timeout or end of input also declines. Set
 
 The installer shows the proposed destination before asking for consent.
 Automatic edits require a destination under your home directory. If the installer
-declines a destination, use the printed command in your shell. The installer
-prints `run` because it can install releases that predate `boot`. With a Host
-that supports `boot`, use `~/.ww/bin/ww boot` in the current shell. After a
+declines a destination, use the printed command in your shell. Use
+`~/.ww/bin/ww boot` in the current shell to start the installed Host. After a
 PATH edit, open a new terminal to use `ww boot`.
 
 ## Separate software and service operations
@@ -138,7 +137,7 @@ selects a different trust identity with its own watermark; do not use identity
 changes or watermark deletion to recover an old release. Use explicit CID selection.
 
 Register a service separately, then use the native service manager to start it.
-See the [CLI reference](cli.md#ww-daemon) to migrate existing service definitions.
+See the [CLI reference](cli.md#ww-daemon) for startup command requirements and limits on older service definitions.
 
 Installation and registration do not start the Host or enable login activation.
 For Linux:

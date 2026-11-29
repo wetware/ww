@@ -258,7 +258,7 @@ class BootEvidence:
 
 
 def record_launch(command, cwd, env, evidence, mode):
-    assert command[1] == 'run'
+    assert command[1] == 'boot'
     evidence.report['modes'][mode] = {'status': 'running',
                                      'launch': evidence.context(command, cwd, env)}
     evidence.save()
@@ -273,7 +273,7 @@ def native_metadata_snapshot(home):
 
 
 def startup_metadata_case(home, mode):
-    """Owned test faults; ordinary run must neither parse nor repair these bytes."""
+    """Owned test faults; ordinary boot must neither parse nor repair these bytes."""
     journal = home / '.ww/host-upgrade.json'
     cases = {'bare': b'not-json', 'local-target': b'{"version":999}',
              'immutable-target': b'{"version":3,"work":{"kind":"native","transaction":{}}}'}
@@ -431,7 +431,7 @@ def main(argv=None):
             services = list(home.rglob('*.plist')) + list(home.rglob('*.service'))
             assert services == [], services
             assert not (home / '.ww/etc/ns/ww').exists()
-            argv = [str(installed), 'run', '--identity', str(home / '.ww/identity'),
+            argv = [str(installed), 'boot', '--identity', str(home / '.ww/identity'),
                     '--namespace-root', str(home / '.ww'),
                     '--ipfs-url', kubo['IPFS_API'],
                     '--ipns-routing-url', kubo['IPFS_ROUTING_API'],

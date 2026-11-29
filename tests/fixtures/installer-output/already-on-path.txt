@@ -12,5 +12,5 @@
   Release   bafybeid3rced2tilxswelc5qfic7oeeezjtprua6xtw467xfyywwql4fbe
 
 Next steps
-  ww run                       Start Wetware
+  ww boot                      Start Wetware
   ww daemon install            Install as a background service

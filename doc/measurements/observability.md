@@ -51,7 +51,7 @@ The layer shares the existing redaction visitor instead of allowing an SDK
 to capture raw tracing fields.
 
 The qualified Loki input is the incident harness's formatter output. That
-harness sends guest stderr to a sink. Full `ww run` stderr is not a safe
+harness sends guest stderr to a sink. Full `ww boot` stderr is not a safe
 substitute: `src/kernel.rs` passes PID0 stderr directly to the process stream,
 outside the Host formatter. Arbitrary guest JSON also bypasses a JSON-only
 ingestion check. A separate Host-log destination is required before extending

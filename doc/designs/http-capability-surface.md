@@ -4,7 +4,7 @@
 
 **Supersedes** the original raw-HTTP/stdin model and long-lived cell default.
 The original phase plan is historical. Current contracts are documented in the
-[guest API](../api/wasm-guest.md) and [CLI reference](../cli.md#ww-run).
+[guest API](../api/wasm-guest.md) and [CLI reference](../cli.md#ww-boot).
 
 ## Overview
 

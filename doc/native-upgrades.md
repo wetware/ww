@@ -113,7 +113,9 @@ The GNU ARM64 adapter reads effective systemd configuration, including the loade
 unit, drop-ins, arguments, working directory, and environment. It supports a
 constrained direct `simple`/`exec` service for the installed executable. Unsupported
 indirection, activation, or namespace settings refuse before replacement.
-Configuration must remain unchanged during the transaction.
+Configuration must remain unchanged during the transaction. The adapter requires
+the service to invoke `ww boot`. A rollback executable that only accepts
+`ww run` cannot start under this configuration.
 
 A running service requires a fixed loopback admin address. The adapter uses the
 existing `/readyz` endpoint. `--with-http-admin off`, a non-loopback address, or an

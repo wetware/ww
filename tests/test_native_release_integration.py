@@ -288,7 +288,7 @@ class SuiteContract(unittest.TestCase):
         record = {'status': 'completed', 'modes': {name: {
                     'status': 'completed', 'private_paths_absent': True, 'service_files': [],
                     'host_returncode': 0,
-                    'launch': {'argv': ['/fixture/ww', 'run'], 'stdin': 'DEVNULL'},
+                    'launch': {'argv': ['/fixture/ww', 'boot'], 'stdin': 'DEVNULL'},
                     'native_metadata_before': {}, 'native_metadata_after': {},
                     'ready': {'ready': True, 'phase': 'ready'}, 'http_status': {'status': 'ok'}}
                   for name in modes}, 'commands': [{'name': name, 'status': 'completed', 'returncode': 0}

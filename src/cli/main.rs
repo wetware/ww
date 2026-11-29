@@ -64,7 +64,7 @@ struct Cli {
 }
 
 #[derive(clap::Args, Clone, Debug)]
-struct RunArgs {
+struct BootArgs {
     /// Ordered source[:/guest/target] mounts above the installed FHS and Stem.
     #[arg(value_name = "MOUNT")]
     mounts: Vec<String>,
@@ -222,8 +222,7 @@ enum Commands {
     ///   ww boot ./images/app ./config:/etc/myapp
     ///   ww boot ./kernel.wasm:/boot/kernel.wasm
     ///   ww boot /ipfs/<directory-cid>
-    #[command(visible_alias = "run")]
-    Boot(RunArgs),
+    Boot(BootArgs),
 
     /// Probe a running node's localhost admin endpoint.
     ///
@@ -343,7 +342,7 @@ enum DaemonAction {
     /// Register an existing installation as a disabled user service. Does not start it.
     Install {
         #[command(flatten)]
-        run: Box<RunArgs>,
+        boot: Box<BootArgs>,
         #[arg(long)]
         check: bool,
         #[arg(long)]
@@ -670,7 +669,7 @@ impl Commands {
             Commands::Image { action } => action.run().await,
             Commands::Init { name } => Self::init(name).await,
             Commands::Build { path } => Self::build(path).await,
-            Commands::Boot(RunArgs {
+            Commands::Boot(BootArgs {
                 mounts: mount_args,
                 mut namespace_root,
                 fhs_root,
@@ -753,8 +752,8 @@ impl Commands {
                 .await
             }
             Commands::Daemon { action } => match action {
-                DaemonAction::Install { run, check, json } => {
-                    daemon_cmd::daemon_install(*run, check, json).await
+                DaemonAction::Install { boot, check, json } => {
+                    daemon_cmd::daemon_install(*boot, check, json).await
                 }
                 DaemonAction::Uninstall { check, json } => {
                     daemon_cmd::daemon_uninstall(check, json).await
@@ -2338,18 +2337,28 @@ mod tests {
     }
 
     #[test]
-    fn both_startup_spellings_preserve_bare_and_ordered_mounts() {
+    fn boot_preserves_bare_startup_and_ordered_mounts() {
         let cid = "bafkreibm6jg3ux5quy7flfgn5gmxk5ubm6yur3apcu3to3d6tmjzptm2ye";
-        for verb in ["boot", "run"] {
-            for sources in [&[][..], &[cid][..], &[cid, "./override:/etc"][..]] {
-                let cli =
-                    Cli::try_parse_from(["ww", verb].into_iter().chain(sources.iter().copied()))
-                        .unwrap();
-                let Commands::Boot(RunArgs { mounts, .. }) = cli.command else {
-                    panic!("expected foreground startup for {verb}");
-                };
-                assert_eq!(mounts, sources);
-            }
+        let ipfs_path = format!("/ipfs/{cid}/config:/etc");
+        let sources = [cid, "./override:/etc", &ipfs_path, "/ipns/example.com/app"];
+        for mounts in [&[][..], &sources[..]] {
+            let cli = Cli::try_parse_from(["ww", "boot"].into_iter().chain(mounts.iter().copied()))
+                .unwrap();
+            let Commands::Boot(args) = cli.command else {
+                panic!("expected foreground startup");
+            };
+            assert_eq!(args.mounts, mounts);
+        }
+    }
+
+    #[test]
+    fn reserved_run_is_an_unknown_subcommand() {
+        let cid = "bafkreibm6jg3ux5quy7flfgn5gmxk5ubm6yur3apcu3to3d6tmjzptm2ye";
+        for args in [&[][..], &[cid][..], &["--fhs-root", "/opt/ww", "."][..]] {
+            let error = Cli::try_parse_from(["ww", "run"].into_iter().chain(args.iter().copied()))
+                .err()
+                .expect("run is reserved for the Cell launcher");
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
         }
     }
 
@@ -2397,7 +2406,7 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from([
                 "ww",
-                "run",
+                "boot",
                 source.to_str().unwrap(),
                 "--ipfs-url",
                 "http://127.0.0.1:1",
@@ -2498,28 +2507,28 @@ mod tests {
         assert!(Commands::startup_namespaces(&mounts, &[], false, false).is_err());
     }
 
-    fn parse_run_admin_addr(args: &[&str]) -> String {
+    fn parse_boot_admin_addr(args: &[&str]) -> String {
         match Cli::try_parse_from(args)
-            .expect("parse run command")
+            .expect("parse boot command")
             .command
         {
-            Commands::Boot(RunArgs {
+            Commands::Boot(BootArgs {
                 with_http_admin, ..
             }) => with_http_admin,
-            _ => panic!("expected run command"),
+            _ => panic!("expected boot command"),
         }
     }
 
     #[test]
-    fn run_admin_defaults_to_localhost() {
-        assert_eq!(parse_run_admin_addr(&["ww", "run"]), "127.0.0.1:2026");
+    fn boot_admin_defaults_to_localhost() {
+        assert_eq!(parse_boot_admin_addr(&["ww", "boot"]), "127.0.0.1:2026");
     }
 
     #[test]
     fn atom_and_ipns_stems_are_mutually_exclusive() {
         let error = Cli::try_parse_from([
             "ww",
-            "run",
+            "boot",
             "--stem",
             "0x0000000000000000000000000000000000000000",
             "--ipns-stem",
@@ -2531,29 +2540,29 @@ mod tests {
     }
 
     #[test]
-    fn run_admin_off_disables_case_insensitively() {
+    fn boot_admin_off_disables_case_insensitively() {
         for value in ["off", "OFF", " Off "] {
-            let configured = parse_run_admin_addr(&["ww", "run", "--with-http-admin", value]);
+            let configured = parse_boot_admin_addr(&["ww", "boot", "--with-http-admin", value]);
             assert_eq!(admin_listen_addr(configured), None, "{value}");
         }
     }
 
     #[test]
-    fn run_cli_accepts_explicit_fhs_root_without_changing_mount_priority() {
+    fn boot_cli_accepts_explicit_fhs_root_without_changing_mount_priority() {
         let command = Cli::try_parse_from([
             "ww",
-            "run",
+            "boot",
             "./override:/boot/kernel.wasm",
             "--fhs-root",
             "/opt/wetware/fhs",
         ])
         .unwrap()
         .command;
-        let Commands::Boot(RunArgs {
+        let Commands::Boot(BootArgs {
             mounts, fhs_root, ..
         }) = command
         else {
-            panic!("expected run");
+            panic!("expected boot");
         };
         assert_eq!(mounts, ["./override:/boot/kernel.wasm"]);
         assert_eq!(fhs_root, Some(PathBuf::from("/opt/wetware/fhs")));

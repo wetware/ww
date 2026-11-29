@@ -33,7 +33,7 @@ Install Kubo, start its daemon, and put Python 3 and OpenSSL 3.x or 4.x on
 
 ```sh
 # Start in the foreground; query /status from another terminal.
-"$HOME/.ww/bin/ww" run --http-listen 127.0.0.1:2080
+"$HOME/.ww/bin/ww" boot --http-listen 127.0.0.1:2080
 # In another terminal: curl http://localhost:2080/status
 ```
 

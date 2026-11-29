@@ -632,8 +632,8 @@ fn derive_state(
     ensure!(
         Path::new(executable) == home.join(".ww/bin/ww")
             && argv.first().map(String::as_str) == Some(executable)
-            && matches!(argv.get(1).map(String::as_str), Some("boot" | "run")),
-        "systemd must directly execute the owned Host startup command"
+            && argv.get(1).map(String::as_str) == Some("boot"),
+        "systemd must directly execute the owned Host boot command"
     );
     ensure!(
         argv.iter().all(|arg| !arg.contains(['$', '\0'])),
@@ -1283,7 +1283,7 @@ mod tests {
         capture.service.get_mut("WorkingDirectory").unwrap().data = serde_json::json!(home);
         let executable = home.join(".ww/bin/ww");
         capture.service.get_mut("ExecStartEx").unwrap().data =
-            serde_json::json!([[executable, [executable, "run"], [], 0, 0, 0, 0, 0, 0, 0]]);
+            serde_json::json!([[executable, [executable, "boot"], [], 0, 0, 0, 0, 0, 0, 0]]);
         capture
             .manager_environment
             .retain(|value| !value.starts_with("HOME="));
@@ -1303,9 +1303,9 @@ mod tests {
     }
 
     #[test]
-    fn service_observation_accepts_both_startup_verbs_only() {
+    fn service_observation_requires_boot() {
         let (_temp, home, mut capture) = fixture();
-        for (verb, allowed) in [("run", true), ("boot", true), ("upgrade", false)] {
+        for (verb, allowed) in [("run", false), ("boot", true), ("upgrade", false)] {
             capture.service.get_mut("ExecStartEx").unwrap().data[0][1][1] = serde_json::json!(verb);
             assert_eq!(derived(&home, &capture).is_ok(), allowed, "{verb}");
         }
@@ -1484,7 +1484,7 @@ mod readiness_tests {
         ServiceInvocation {
             uid: 1,
             argv: std::iter::once("ww")
-                .chain(std::iter::once("run"))
+                .chain(std::iter::once("boot"))
                 .chain(args.iter().copied())
                 .map(str::to_owned)
                 .collect(),

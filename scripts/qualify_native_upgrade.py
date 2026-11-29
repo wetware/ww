@@ -4,7 +4,8 @@
 The account must be named ww739-* and have a root-owned qualification marker at
 /run/ww739-qualification/<uid>.json. The marker supplies independently checked
 producer receipts and bootstrap paths. This runner neither signs nor publishes.
-It never substitutes an implementation of ServiceControl.
+Both fixture Hosts must start the same generated unit with `boot` through
+upgrade and rollback. It never substitutes an implementation of ServiceControl.
 """
 
 import argparse
@@ -21,6 +22,7 @@ import pwd
 import re
 import selectors
 import select
+import shlex
 import signal
 import socket
 import stat
@@ -300,6 +302,13 @@ class Runner:
 
     def save(self, name, value):
         (self.output / name).write_text(json.dumps(value, indent=2) + "\n")
+
+
+def require_boot_definition(unit):
+    commands = [line.removeprefix("ExecStart=") for line in unit.splitlines()
+                if line.startswith("ExecStart=")]
+    require(len(commands) == 1 and shlex.split(commands[0])[1:2] == ["boot"],
+            "qualification requires a generated boot service and two boot-capable Hosts")
 
 
 def native_tuple(home, release, receipt):
@@ -708,6 +717,7 @@ def main():
         runner.run("daemon-register", [binary, "daemon", "install", "--executor-threads", "2", "--listen", "/ip4/127.0.0.1/tcp/0", "--with-http-admin", "127.0.0.1:2026", "--ipfs-url", args.ipfs_url, "--json"])
         owned_unit = unit.read_bytes()
         original_unit = owned_unit.decode("utf-8")
+        require_boot_definition(original_unit)
         require(original_unit.count("[Service]\n") == 1, "unexpected generated service definition")
         require(original_unit.count("\nWorkingDirectory=%h\n") == 1,
                 "generated service must require the account home directory")

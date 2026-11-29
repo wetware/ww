@@ -268,18 +268,16 @@ async fn bare_startup_from_private_cwd_fails_without_contacting_kubo() {
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    for verb in ["boot", "run"] {
-        let mut command = ww_command(home.path(), &[verb, "--ipfs-url", &url]);
-        command.current_dir(&private);
-        let mut command = tokio::process::Command::from(command);
-        command.kill_on_drop(true);
-        let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
-            .await
-            .expect("bare startup must fail before waiting for dependencies")
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(stderr_text(&output).contains("No installed FHS"));
-    }
+    let mut command = ww_command(home.path(), &["boot", "--ipfs-url", &url]);
+    command.current_dir(&private);
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
+        .await
+        .expect("bare startup must fail before waiting for dependencies")
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(stderr_text(&output).contains("No installed FHS"));
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
             .await
@@ -297,7 +295,7 @@ fn configured_fhs_rejects_private_installation_roots() {
     let private = home.path().join(".ww");
     std::fs::create_dir(&private).unwrap();
     for root in [home.path(), private.as_path()] {
-        let output = run_ww(home.path(), &["run", "--fhs-root", root.to_str().unwrap()]);
+        let output = run_ww(home.path(), &["boot", "--fhs-root", root.to_str().unwrap()]);
         assert!(!output.status.success());
         let error = stderr_text(&output);
         assert!(error.contains("private installation state"), "{error}");

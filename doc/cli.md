@@ -54,13 +54,11 @@ export WASM_TOOLS=/path/to/wasm-tools
 `rustup target add wasm32-wasip3`. The build compiles the Tier 3 standard
 library from `rust-src`.
 
-<a id="ww-run"></a>
-
 ## ww boot
 
-Start a Wetware node in the foreground. `ww run` remains a compatibility alias
-through this transition. In particular, `ww run <CID>` boots with a mount at
-`/`. Reassigning `run` to Cell execution requires a separate breaking release.
+Start a Wetware node in the foreground. This release rejects `ww run`,
+including `ww run <CID>`. The `run` command is reserved for launching a Cell
+on an already-running node.
 
 ```
 ww boot [OPTIONS] [MOUNT...]
@@ -75,8 +73,10 @@ Without `:target`, the source is mounted at `/` (image layer).
 With `:target`, the source is overlaid at that guest path.
 Directory targets merge recursively; files and other type replacements use the later source.
 Operations keep argument order, including repeated and overlapping targets.
-Local sources use `.`, `./path`, `/absolute/path`, or `~/path`. Bare names must
-be complete CIDs; use `./name` to select a local name. Bare `ww boot` uses the
+Local sources include `.`, `./path`, `/absolute/path`, and `~/path`. Use a
+complete bare CID or `/ipfs/<CID>[/subpath]` for immutable content. An
+`/ipns/<name>[/subpath]` mount resolves once during startup. Use `./name`
+to select a local name. Bare `ww boot` uses the
 installed FHS at `~/.ww/fhs`, independently of CWD. `--fhs-root` or `WW_FHS_ROOT`
 selects a different baseline directory. The Host never imports the private
 `~/.ww` directory as its baseline. Without a usable installation, explicit
@@ -550,14 +550,12 @@ requires explicit removal first. `--check` and `--json` are also supported by
 `daemon install`. Use native platform tools for start, stop, restart, and login
 activation; see [service activation](installation.md#separate-software-and-service-operations).
 
-New systemd and launchd registrations invoke `boot`. Existing registrations
-that invoke `run` continue to start the node after a Host upgrade. To migrate
-an owned definition, record its arguments and activation state, then schedule
-downtime. Use `ww daemon uninstall` and `ww daemon install` with the recorded
-options and absolute mount paths. Restore the desired activation state.
-For separately managed services, change the startup verb in the service
-configuration after installing a Host that supports `boot`. Keep a compatible
-service definition when rolling back to an older Host.
+Systemd and launchd registrations invoke `ww boot`. Registrations that still
+invoke `ww run` fail at startup with this release. Upgrades do not rewrite those
+definitions or resume interrupted registrations from the old format. Operators
+must replace old startup invocations in separately managed services and scripts.
+Rolling back a Host while keeping a `boot` registration requires a rollback
+executable that supports `boot`.
 
 Removal checks stop/unload and disable results, verifies stopped state, retains
 an exact configuration backup, then removes registration. Failure preserves

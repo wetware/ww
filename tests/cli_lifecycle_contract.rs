@@ -100,7 +100,7 @@ fn normal_startup_reaches_listener_with_damaged_native_metadata() {
             .env("WW_EXECUTOR_THREADS", "1")
             .current_dir(&home)
             .args([
-                "run",
+                "boot",
                 "--insecure-ephemeral",
                 "--with-http-admin",
                 &admin.local_addr().unwrap().to_string(),

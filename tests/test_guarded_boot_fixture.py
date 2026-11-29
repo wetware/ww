@@ -260,7 +260,7 @@ class AuthenticatedBootFixture(unittest.TestCase):
             evidence = boot.BootEvidence(Path(directory) / 'evidence')
             with tempfile.TemporaryDirectory() as state:
                 env = {'HOME': state, 'WW_COMPILE_WORKERS': '2', 'SECRET': 'do-not-publish'}
-                command = ['/owned/ww', 'run', '--executor-threads', '1']
+                command = ['/owned/ww', 'boot', '--executor-threads', '1']
 
                 def fail(argv, cwd, env, stdout, stderr, timeout, limit):
                     stderr.write_bytes(b'actual startup failure')
@@ -268,14 +268,14 @@ class AuthenticatedBootFixture(unittest.TestCase):
 
                 with patch.object(boot, 'BoundedProcess', side_effect=fail):
                     with self.assertRaises(subprocess.CalledProcessError), evidence:
-                        evidence.run('run-bare', command, Path(state), env, 120)
+                        evidence.run('boot-bare', command, Path(state), env, 120)
             report_text = (evidence.path / 'report.json').read_text()
             report = json.loads(report_text)
             self.assertEqual(report['status'], 'failed')
             self.assertEqual(report['commands'][0]['status'], 'failed')
             self.assertEqual(report['commands'][0]['returncode'], 1)
             self.assertNotIn('do-not-publish', report_text)
-            self.assertEqual((evidence.path / 'run-bare.stderr').read_bytes(), b'actual startup failure')
+            self.assertEqual((evidence.path / 'boot-bare.stderr').read_bytes(), b'actual startup failure')
 
     def test_authenticated_install_checks_selected_artifact_and_retained_proof(self):
         self.assertTrue(hasattr(boot, 'verify_authenticated_install'), 'authenticated installation check is missing')

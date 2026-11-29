@@ -244,7 +244,7 @@ def validate_boot_report(output):
     for name, mode in report['modes'].items():
         require(mode.get('status') == 'completed' and mode.get('private_paths_absent') is True
                 and mode.get('service_files') == [] and type(mode.get('host_returncode')) is int
-                and mode['launch']['argv'][1] == 'run'
+                and mode['launch']['argv'][1] == 'boot'
                 and mode['launch']['stdin'] == 'DEVNULL'
                 and 'admission' not in mode
                 and mode['native_metadata_before'] == mode['native_metadata_after']
