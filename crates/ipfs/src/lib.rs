@@ -718,15 +718,9 @@ impl HttpClient {
             .send()
             .await
             .context("IPNS name resolve request failed")?;
-        if !response.status().is_success() {
-            return Err(KuboApiError::from_response("IPNS name resolve", response)
-                .await
-                .into());
-        }
-        let body: serde_json::Value = response
-            .json()
-            .await
-            .context("Failed to parse name resolve response")?;
+        let bytes = composed::read_response(response, 64 * 1024, "IPNS name resolve").await?;
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).context("Failed to parse name resolve response")?;
         body["Path"]
             .as_str()
             .map(|s| s.to_string())

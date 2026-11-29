@@ -60,43 +60,72 @@ library from `rust-src`.
 ww run SOURCE [ARG...]
 ```
 
-Run one WASI P3 command Cell on an already-running Host. The invoking Unix
-process needs a fresh connected socket carrying a provisioned command grant.
-The packaged kernel serves `/status`. A deployment that supports native command
-invocation must separately arrange the grant handoff described below.
+On Unix, run one WASI P3 command Cell on an already-running Host. The stock kernel
+can serve an image-bound `Executor` to one provisioned recipient per boot.
+Ordinary `ww boot` leaves the command service disabled.
 
-**Select the executable.** Use a local regular file, a bare file CID,
-`/ipfs/CID[/path]`, or `/ipns/NAME[/path]`. Relative and absolute file paths
-work. A complete bare CID selects IPFS. Prefix a CID-shaped filename with
-`./` to select the local file. For a directory, specify the path to one
-component. The CLI reads at most 8 MiB of component data. Kubo defaults to
-`http://localhost:5001`. Set `IPFS_API` to select another endpoint.
-
-The CLI resolves each IPNS operand once, appends the requested path to the
-returned immutable prefix, and reads that file. It hashes the selected bytes
-using CIDv1/raw/BLAKE3-256 and checks the result against
-`Executor.bytecodeCid()`. The UnixFS CID used for retrieval can differ from
-the bytecode CID. The granted Executor stays bound to the same bytes through
-completion, even if the name or local file changes.
-
-For example, in a process provisioned to launch `program.wasm`, add the
-component to the same Kubo node and invoke it by its retrievable CID:
+**Provision a recipient.** On the invoking machine, create a separate recipient key for this Host
+outside every FHS mount. Send the printed **Verifying key** to the Host
+operator through a trusted channel. Keep the key file private.
 
 ```sh
+ww keygen --output "$HOME/.ww/command-recipient"
+```
+
+**Start the Host.** Set `WW_COMMAND_RECIPIENT` to the 64 hex digits from
+the recipient. Set `WW_COMMAND_IMAGE` to an absolute file path in the final
+effective FHS. For example, from a directory containing `program.wasm`:
+
+```sh
+WW_COMMAND_RECIPIENT="$recipient_verifying_key" WW_COMMAND_IMAGE=/bin/program.wasm \
+  ww boot ./program.wasm:/bin/program.wasm --listen /ip4/127.0.0.1/tcp/2025
+```
+
+At each epoch, PID0 loads the file at the configured path and registers the
+authenticated `command` vat before reporting readiness. The operator authorizes
+the version at that path in each effective FHS. Replacing the effective FHS
+can therefore change the authorized bytes. Previously issued grants expire
+on epoch advance. To remove the recipient or change the configured path,
+restart the Host with the new configuration.
+
+**Invoke the command.** Obtain the Host PeerID from trusted operator
+configuration, such as the PeerID recorded when the Host identity was created.
+Use a reachable address for that Host. The example uses a loopback listener.
+
+```sh
+export WW_COMMAND_HOST="/ip4/127.0.0.1/tcp/2025/p2p/$trusted_host_peer_id"
+export WW_COMMAND_IDENTITY="$HOME/.ww/command-recipient"
+printf 'input' | ww run ./program.wasm --verbose
 cid=$(ipfs add --quiet program.wasm)
 printf 'input' | ww run "$cid" --verbose
 ```
 
-**Provision the caller.** Set `WW_EXECUTOR_FD` to an inherited connected Unix
-stream socket descriptor of 3 or higher. Use a fresh connection for each CLI
-process. The provisioner closes its copy of the client socket after passing
-it to the CLI so the server can detect CLI termination. The descriptor carries
-two-party Cap’n Proto RPC. Its server bootstrap
-is a `Membrane` whose graft supplies the Host peer ID and an image-bound
-`Executor` in the named extra `command.executor`. The caller needs the
-`bytecodeCid` and `spawn` methods and access to the resulting process streams
-and `wait`. Keep the grant at the native caller. The child receives a separate
-`Membrane` with only the peer ID. The CLI requires no Host identity key.
+The client authenticates the pinned transport peer before presenting its
+terminal-domain signer. The Host checks the recipient's proof and returns a
+session with the image-bound `command.executor`. The CLI checks the Host
+PeerID in the graft and gives the child a separate `Membrane` with only that
+PeerID. Each successful invocation spawns a fresh process.
+
+**Select the executable.** Use a local regular file, a bare file CID,
+`/ipfs/CID[/path]`, or `/ipns/NAME[/path]`. Use `./` to select a local
+CID-shaped filename. For a directory, specify the path to one component.
+The CLI reads at most 8 MiB of component data.
+
+The CLI trusts the configured Kubo (`IPFS_API`, default
+`http://localhost:5001`) for IPNS resolution and UnixFS path and file
+retrieval. The CLI resolves an IPNS name once and appends the requested
+subpath to the resulting immutable path. It checks the raw BLAKE3 CID of
+the returned bytes against `Executor.bytecodeCid()` before spawn. This
+check binds the invocation to the granted executable. Independent verification
+of the mapping from a network locator to those bytes is outside this mode.
+
+**Delegate a session on Unix.** A trusted parent that already authenticated
+the Host can instead pass a fresh connected Unix stream socket in
+`WW_EXECUTOR_FD` (descriptor 3 or higher). The parent serves the scoped
+session as a two-party Cap’n Proto `Membrane` bootstrap and supplies the
+same trusted `WW_COMMAND_HOST` pin. The parent closes its copy of the client
+endpoint after spawning the CLI. The CLI takes ownership of the inherited
+descriptor. Host authentication for this handoff depends on the parent.
 
 **Run and wait.** The CLI passes SOURCE as `argv[0]` and preserves the order
 of the remaining arguments. It requests piped stderr, waits for successful
@@ -107,13 +136,8 @@ the connection releases the command’s ownership when the Host detects the
 disconnect. A missing grant, incompatible Host or failed RPC produces a native
 diagnostic on stderr.
 
-**Exercise the handoff.** With Kubo and the pinned WASI toolchain installed,
-run `python3 tests/test_cli_run.py`. The acceptance fixture boots a Host with
-a test PID0, uses the existing authenticated vat protocol to grant one
-preselected Executor to one signer, and passes that session to separate CLI
-processes. The packaged kernel supplies no per-user grant broker. A production
-deployment must decide which authority holder selects the executable and
-passes a scoped session to the invoking process.
+With Kubo and the pinned WASI toolchain installed, run
+`python3 tests/test_cli_run.py` to exercise the stock command service.
 
 ## ww boot
 

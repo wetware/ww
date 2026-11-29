@@ -10,6 +10,8 @@ use std::rc::Rc;
 use system::{system_capnp, Guest};
 use wit_bindgen::StreamResult;
 
+mod command;
+
 mod kernel_runtime {
     wit_bindgen::generate!({
         path: "wit",
@@ -131,7 +133,16 @@ async fn initialize(membrane: &Membrane) -> Result<(), capnp::Error> {
         let stat = graft.get_stat()?;
         let listener = http.get_listener()?;
         let runtime = graft.get_runtime()?;
-        install_status_route(peer_id, stat, listener, &runtime).await?;
+        install_status_route(peer_id.clone(), stat, listener, &runtime).await?;
+    }
+    if let Some(policy) = command::BootPolicy::from_env()? {
+        command::install(
+            policy,
+            &peer_id,
+            graft.get_runtime()?,
+            graft.get_network()?.get_vat().get_listener()?,
+        )
+        .await?;
     }
     Ok(())
 }

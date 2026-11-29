@@ -194,7 +194,7 @@ pub fn parse_kubo_dag_import_response(response_body: &[u8], expected_root: &Cid)
     Ok(())
 }
 
-async fn read_response(
+pub(super) async fn read_response(
     response: reqwest::Response,
     max_bytes: usize,
     operation: &str,
@@ -494,6 +494,23 @@ mod tests {
         ] {
             let (client, server) = serve(response).await;
             assert!(client.block_get(&root(), 4).await.is_err());
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn name_resolve_bounds_success_and_error_bodies() {
+        for status in ["200 OK", "503 Service Unavailable"] {
+            let response = format!(
+                "HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10001\r\n{}\r\n0\r\n\r\n",
+                "x".repeat(65537)
+            );
+            let (client, server) = serve(response).await;
+            let error = client.name_resolve("example").await.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<KuboResponseLimit>().unwrap().limit,
+                65536
+            );
             server.await.unwrap();
         }
     }

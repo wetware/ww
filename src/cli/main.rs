@@ -1362,6 +1362,10 @@ system::export!({iface_name}Guest);
         }
 
         eprintln!("Peer ID:        {peer_id}");
+        eprintln!(
+            "Verifying key:  {}",
+            hex::encode(sk.verifying_key().as_bytes())
+        );
         Ok(())
     }
 

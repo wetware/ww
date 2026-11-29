@@ -26,7 +26,18 @@ use ww::system_capnp::{executor, membrane, runtime};
 
 const DEADLINE: Duration = Duration::from_secs(45);
 
-struct Grant(Option<executor::Client>);
+fn fixture_peer() -> libp2p::PeerId {
+    // Public test identity used only by the trusted socketpair provisioner.
+    libp2p::identity::Keypair::ed25519_from_bytes([7; 32])
+        .unwrap()
+        .public()
+        .to_peer_id()
+}
+
+struct Grant {
+    executor: Option<executor::Client>,
+    peer: libp2p::PeerId,
+}
 
 impl authority::GraftBuilder for Grant {
     fn build(
@@ -34,8 +45,8 @@ impl authority::GraftBuilder for Grant {
         _: &authority::EpochGuard,
         mut graft: membrane::graft_results::Builder<'_>,
     ) -> capnp::Result<()> {
-        graft.set_peer_id(b"fixture-host");
-        if let Some(executor) = &self.0 {
+        graft.set_peer_id(&self.peer.to_bytes());
+        if let Some(executor) = &self.executor {
             let mut extra = graft.init_extras(1).get(0);
             extra.set_name("command.executor");
             extra
@@ -61,6 +72,10 @@ fn launch_grant(
         .arg(source)
         .args(args)
         .env("WW_EXECUTOR_FD", fd.to_string())
+        .env(
+            "WW_COMMAND_HOST",
+            format!("/ip4/127.0.0.1/tcp/1/p2p/{}", fixture_peer()),
+        )
         .env_remove("RUST_LOG")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -94,7 +109,13 @@ fn launch_grant(
 
 fn provision(executor: Option<executor::Client>) -> membrane::Client {
     let (_, epoch) = watch::channel(authority::Epoch::zero());
-    capnp_rpc::new_client(authority::MembraneServer::new(epoch, Grant(executor)))
+    capnp_rpc::new_client(authority::MembraneServer::new(
+        epoch,
+        Grant {
+            executor,
+            peer: fixture_peer(),
+        },
+    ))
 }
 
 async fn invoke_grant(
@@ -179,6 +200,18 @@ async fn run_requires_a_matching_live_grant() {
             std::fs::write(dir.path().join("other.wasm"), b"invalid wasm").unwrap();
             let executor = load(&runtime, &bytes).await;
             let invalid = load(&runtime, b"invalid wasm").await;
+            let (_, epoch) = watch::channel(authority::Epoch::zero());
+            let wrong_host = capnp_rpc::new_client(authority::MembraneServer::new(
+                epoch,
+                Grant {
+                    executor: Some(executor.clone()),
+                    peer: libp2p::PeerId::random(),
+                },
+            ));
+            assert_refused(
+                invoke_grant(dir.path(), "./spin.wasm", &[], wrong_host, b"").await,
+                "Host peer ID",
+            );
             for (path, grant, diagnostic) in [
                 ("./spin.wasm", None, "launch denied"),
                 ("./other.wasm", Some(executor.clone()), "does not match"),
@@ -191,10 +224,12 @@ async fn run_requires_a_matching_live_grant() {
                 .current_dir(dir.path())
                 .args(["run", "./spin.wasm"])
                 .env_remove("WW_EXECUTOR_FD")
+                .env_remove("WW_COMMAND_IDENTITY")
+                .env_remove("WW_COMMAND_HOST")
                 .output()
                 .await
                 .unwrap();
-            assert_refused(missing, "WW_EXECUTOR_FD");
+            assert_refused(missing, "WW_COMMAND_HOST");
         })
         .await;
 }

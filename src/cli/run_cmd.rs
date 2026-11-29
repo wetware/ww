@@ -1,4 +1,7 @@
 //! Native client for an explicitly delegated, image-bound command Executor.
+mod transport;
+
+#[cfg(unix)]
 use std::io;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -22,15 +25,17 @@ impl RunArgs {
     pub(super) fn execute(self) -> Result<ExitCode> {
         use tokio_util::compat::TokioAsyncReadCompatExt;
         let socket = inherited_socket()?;
+        let host = transport::Host::configured()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let result = runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+            let Some(socket) = socket else {
+                return host.invoke(self).await;
+            };
             let socket = tokio::net::UnixStream::from_std(socket)?;
             let vat = rpc::vat_dial::connect::<_, membrane::Client>(socket.compat());
-            let result = self.run(&vat.bootstrap).await;
-            vat.abort();
-            result
+            self.run(vat.bootstrap, host.peer, vat.driver).await
         }));
         // A command may finish without consuming terminal stdin. Tokio implements
         // stdin with a blocking read that can outlive its cancelled Future.
@@ -43,7 +48,25 @@ impl RunArgs {
         anyhow::bail!("ww run requires an inherited Unix socket grant")
     }
 
-    async fn run(self, grant: &membrane::Client) -> Result<ExitCode> {
+    async fn run(
+        self,
+        grant: membrane::Client,
+        expected_host: libp2p::PeerId,
+        mut driver: rpc::managed_rpc::ManagedRpc,
+    ) -> Result<ExitCode> {
+        let command = self.spawn_and_wait(&grant, expected_host).await;
+        drop(grant);
+        let cleanup = driver.shutdown_and_join().await;
+        let code = command?;
+        cleanup.context("join command RPC driver")??;
+        Ok(code)
+    }
+
+    async fn spawn_and_wait(
+        self,
+        grant: &membrane::Client,
+        expected_host: libp2p::PeerId,
+    ) -> Result<ExitCode> {
         let response = tokio::time::timeout(SETUP_TIMEOUT, grant.graft_request().send().promise)
             .await
             .context("Host timed out during command grant lookup")?
@@ -53,7 +76,10 @@ impl RunArgs {
             authority::get_extra(&graft.get_extras()?, "command.executor")
                 .context("launch denied: grant lacks command.executor")?;
         let peer_id = graft.get_peer_id()?;
-        ensure!(!peer_id.is_empty(), "command grant lacks the Host peer ID");
+        ensure!(
+            peer_id == expected_host.to_bytes(),
+            "launch denied: grant Host peer ID differs from WW_COMMAND_HOST"
+        );
         let (_, epoch) = tokio::sync::watch::channel(authority::Epoch::zero());
         let child = authority::membrane_client(epoch, peer_id);
 
@@ -101,18 +127,33 @@ impl RunArgs {
 }
 
 #[cfg(unix)]
-fn inherited_socket() -> Result<std::os::unix::net::UnixStream> {
-    let fd: i32 = std::env::var("WW_EXECUTOR_FD")
-        .context(
-            "launch denied: WW_EXECUTOR_FD must identify a provisioned Host capability stream",
-        )?
+fn inherited_socket() -> Result<Option<std::os::unix::net::UnixStream>> {
+    let Some(value) = std::env::var_os("WW_EXECUTOR_FD") else {
+        return Ok(None);
+    };
+    let fd: i32 = value
+        .to_str()
+        .context("invalid WW_EXECUTOR_FD")?
         .parse()
         .context("invalid WW_EXECUTOR_FD")?;
-    command_socket(fd)
+    // A close-on-exec descriptor could only have been opened after exec.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error()).context("inspect WW_EXECUTOR_FD");
+    }
+    ensure!(
+        flags & libc::FD_CLOEXEC == 0,
+        "WW_EXECUTOR_FD was not inherited"
+    );
+    // SAFETY: the parent transfers exclusive ownership through exec. Take it
+    // before starting Tokio or opening any new descriptors.
+    unsafe { command_socket(fd).map(Some) }
 }
 
 #[cfg(unix)]
-fn command_socket(fd: i32) -> Result<std::os::unix::net::UnixStream> {
+/// # Safety
+/// If `fd` is open and at least 3, the caller must transfer exclusive ownership.
+unsafe fn command_socket(fd: i32) -> Result<std::os::unix::net::UnixStream> {
     use nix::sys::socket::{
         getpeername, getsockopt, sockopt::SockType, AddressFamily, SockType::Stream, SockaddrLike,
         SockaddrStorage,
@@ -121,14 +162,13 @@ fn command_socket(fd: i32) -> Result<std::os::unix::net::UnixStream> {
     use std::os::unix::net::UnixStream;
 
     ensure!(fd >= 3, "WW_EXECUTOR_FD must be separate from standard I/O");
-    // Duplicate before starting Tokio. The caller can supply an invalid fd.
-    // fcntl validates that number before we construct an owning Rust handle.
-    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-    if duplicate < 0 {
-        return Err(io::Error::last_os_error()).context("duplicate WW_EXECUTOR_FD");
+    // F_SETFD validates the inherited number before we adopt it and keeps
+    // the grant from leaking across a subsequent exec.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(io::Error::last_os_error()).context("acquire WW_EXECUTOR_FD");
     }
-    // SAFETY: fcntl returned a fresh descriptor owned by this process.
-    let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
+    // SAFETY: fcntl succeeded and the caller transferred exclusive ownership.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
     ensure!(
         getsockopt(&owned, SockType)? == Stream,
         "WW_EXECUTOR_FD must be a stream socket"
@@ -145,11 +185,15 @@ fn command_socket(fd: i32) -> Result<std::os::unix::net::UnixStream> {
 }
 
 async fn stream_command(process: &process::Client) -> Result<ExitCode> {
-    let (stdin, stdout, stderr) = tokio::try_join!(
-        process.stdin_request().send().promise,
-        process.stdout_request().send().promise,
-        process.stderr_request().send().promise,
-    )
+    let (stdin, stdout, stderr) = tokio::time::timeout(SETUP_TIMEOUT, async {
+        tokio::try_join!(
+            process.stdin_request().send().promise,
+            process.stdout_request().send().promise,
+            process.stderr_request().send().promise,
+        )
+    })
+    .await
+    .context("Host timed out opening command streams")?
     .context("open command streams")?;
     let input = send_input(stdin.get()?.get_stream()?);
     let stdout = copy_output(stdout.get()?.get_stream()?, tokio::io::stdout());
@@ -225,17 +269,23 @@ async fn copy_output(
 mod tests {
     use super::command_socket;
     use std::net::{TcpListener, TcpStream};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, IntoRawFd};
     use std::os::unix::net::UnixStream;
 
     #[test]
     fn command_descriptor_requires_a_connected_unix_stream() {
         let (client, _peer) = UnixStream::pair().unwrap();
-        assert!(command_socket(client.as_raw_fd()).is_ok());
+        let fd = client.into_raw_fd();
+        let socket = unsafe { command_socket(fd) }.unwrap();
+        assert_eq!(socket.as_raw_fd(), fd);
+        assert_ne!(
+            unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let inet = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        assert!(command_socket(inet.as_raw_fd()).is_err());
-        assert!(command_socket(listener.as_raw_fd()).is_err());
-        assert!(command_socket(0).is_err());
+        assert!(unsafe { command_socket(inet.into_raw_fd()) }.is_err());
+        assert!(unsafe { command_socket(listener.into_raw_fd()) }.is_err());
+        assert!(unsafe { command_socket(0) }.is_err());
     }
 }
