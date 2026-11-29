@@ -1,0 +1,4 @@
+(defn adjusted [dir adjustment]
+  (+ (await (size (open-file dir))) adjustment))
+(defn main [adjustment]
+  (adjusted directory adjustment))

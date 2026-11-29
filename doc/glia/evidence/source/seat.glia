@@ -1,0 +1,24 @@
+; One seat. Buyers A and B arrive as 1 and 2. The private state starts at zero.
+(defn Available [] 0)
+(defn Held [buyer] buyer)
+(defn Sold [buyer] (* -1 buyer))
+
+(defn hold [buyer]
+  (if (= (State::get) (Available))
+      (do (State::put (Held buyer)) 1)
+      0))
+
+(defn confirm [buyer]
+  (if (= (State::get) (Held buyer))
+      (do (State::put (Sold buyer)) 1)
+      0))
+
+(defn reserve [buyer]
+  (if (hold buyer)
+      (if (await (Payment::authorize buyer))
+          (confirm buyer)
+          0)
+      0))
+
+(defn status [] (State::get))
+(serve-seat reserve status)

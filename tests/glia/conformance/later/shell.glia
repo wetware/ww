@@ -1,0 +1,7 @@
+let n = 4
+let p = spawn worker
+let q = p
+wait q
+let bad = n ()
+n
+p

@@ -1,0 +1,34 @@
+One compiled component, SHA-256 2c411e7d63079cb35f7b877c2ad35c9d6bfdefab8fea8e2b8cbd0c7a420e36bc
+  01 one client received BoxOffice and Catalogue over this Cell connection
+  02 wire host -> BoxOffice.reserve q=0 importedCap=0
+  03 guest ReserveEntered frame=0 value=0 gate=closed
+  04 wire -> Directory.openFile q=3, gate closed
+  05 wire -> File.size q=4, target=promisedAnswer(q=3, getPointerField(0)), gate closed
+  06 Directory.openFile(sample) waits behind gate
+  07 binding reported Poll::Pending on size, Glia frame suspended
+  08 client sends BoxOffice.status with reserve pending
+  09 wire host -> BoxOffice.status q=1 importedCap=0
+  10 guest StatusArrived frame=3 value=0 gate=closed
+  11 guest StatusQueued frame=3 value=0 gate=closed
+  12 client sends Catalogue.lookup(13) with status queued
+  13 wire host -> Catalogue.lookup q=2 importedCap=1
+  14 guest LookupEntered frame=3 value=13 gate=closed
+Error: ordered trace for challenge 13:
+  01 one client received BoxOffice and Catalogue over this Cell connection
+  02 wire host -> BoxOffice.reserve q=0 importedCap=0
+  03 guest ReserveEntered frame=0 value=0 gate=closed
+  04 wire -> Directory.openFile q=3, gate closed
+  05 wire -> File.size q=4, target=promisedAnswer(q=3, getPointerField(0)), gate closed
+  06 Directory.openFile(sample) waits behind gate
+  07 binding reported Poll::Pending on size, Glia frame suspended
+  08 client sends BoxOffice.status with reserve pending
+  09 wire host -> BoxOffice.status q=1 importedCap=0
+  10 guest StatusArrived frame=3 value=0 gate=closed
+  11 guest StatusQueued frame=3 value=0 gate=closed
+  12 client sends Catalogue.lookup(13) with status queued
+  13 wire host -> Catalogue.lookup q=2 importedCap=1
+  14 guest LookupEntered frame=3 value=13 gate=closed
+
+Caused by:
+    0: 20s deadline waiting for object RPC scenario
+    1: deadline has elapsed

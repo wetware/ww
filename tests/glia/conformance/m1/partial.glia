@@ -1,0 +1,8 @@
+let combine fixed x =
+  let _ = perform IO::write_i32 x in fixed + x
+let main () =
+  let f = combine (perform IO::read_digit ()) in
+  let second = perform IO::read_digit () in
+  let a = f second in
+  let b = f second in
+  perform IO::write_i32 (a + b)

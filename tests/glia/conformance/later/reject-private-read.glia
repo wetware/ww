@@ -1,0 +1,1 @@
+let read () !pure = perform State::get ()

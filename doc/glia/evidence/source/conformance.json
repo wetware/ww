@@ -1,0 +1,26 @@
+[
+  {
+    "source": "pure.glia",
+    "signature": "forall a b e. ((a -> b !e), Pair<a>) -> Pair<b> !e",
+    "definition": "map",
+    "main_effect": "pure",
+    "compiler_exit": 0,
+    "child_stdout": "42",
+    "child_stderr": "",
+    "child_exit": 0
+  },
+  {
+    "source": "output.glia",
+    "main_effect": "output",
+    "compiler_exit": 0,
+    "child_stdout": "6742",
+    "child_stderr": "",
+    "child_exit": 0
+  },
+  {
+    "source": "reject.glia",
+    "compiler_exit": 1,
+    "compiler_stdout": "",
+    "diagnostic_contains": "main: !pure signature rejects inferred effects output"
+  }
+]

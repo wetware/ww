@@ -199,6 +199,7 @@ an image. A published guest requires an application-specific composition path.
 - [Provider routing](doc/routing.md): independent discovery and host-PeerID announcement capabilities
 - [Keys & identity](doc/keys.md): Ed25519 identity management
 - [RPC transport](doc/rpc-transport.md): transport plumbing and scheduling model
+- [Glia language specification](doc/glia/README.md) and conformance corpus for the planned ML frontend
 - [Guest runtime](doc/guest-runtime.md): async runtime for WASM guests
 - [Runtime topology](doc/runtimes.md): host service threads and filesystem lifecycle
 - [Local observability](doc/observability.md): reproduce a Cell incident and follow metrics, logs, and traces in Grafana

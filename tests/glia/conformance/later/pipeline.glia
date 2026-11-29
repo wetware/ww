@@ -1,0 +1,4 @@
+let inspect dir =
+  let file = Directory::open_file dir in
+  let answer = File::size file in
+  attempt (await answer)

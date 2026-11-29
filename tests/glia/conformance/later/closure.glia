@@ -1,0 +1,4 @@
+let make_adder x = func y -> x + y
+let main () =
+  let f = make_adder (perform IO::read_digit ()) in
+  perform IO::write_i32 (f 5)

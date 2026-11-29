@@ -36,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+- Document the Glia language and first-command subset, with conformance fixtures and archived Banjul evidence (#864).
 - Run a command Cell on an already-running Host with `ww run SOURCE [ARG...]`.
   Stock PID0 grants one configured recipient an image-bound Executor. The Unix
   CLI accepts a local file, file CID, IPFS path or IPNS path and forwards the

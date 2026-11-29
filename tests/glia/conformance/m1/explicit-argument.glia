@@ -1,0 +1,5 @@
+let keep ignored x = x
+let id x = keep () x
+let main () =
+  let _ = id () in
+  perform IO::write_i32 (id 7)

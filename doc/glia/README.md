@@ -1,0 +1,103 @@
+# Glia language specification
+
+Glia programs use ML-family source syntax to express typed computations that run in Wetware Cells. This specification defines observable language behavior for the Rust seed and its Glia-written successor. The first command profile covers a subset. The full language also admits programs that require closures, recursive data, scoped handlers, or service bindings.
+
+**Status.** Pre-M1 specification for maintainer review. A requirement here describes what a conforming implementation must do. The repository does not yet ship the ML frontend. The [decision log](decisions.md) records the evidence, unresolved decisions and owners. The [conformance corpus](../../tests/glia/conformance/README.md) records the checks. The [Banjul evidence](evidence/README.md) records what actually ran.
+
+## Source, values and evaluation
+
+Use immutable `let` bindings, functions (`func`), ordinary application, and an explicit command entry point `main ()`. When `main ()` returns unit normally, the command succeeds. Returning unit emits no output. A binding evaluates its right-hand side once. Each reference denotes the resulting value. A function value captures its lexical bindings. Creating the function delays evaluation of its body until invocation.
+
+For example, the following computation writes the first digit it reads twice. The binding for `write` constructs a partial application. The read occurs once and each invocation writes once.
+
+```ocaml
+let emit x unused = perform IO::write_i32 x
+
+let main () =
+  let write = emit (perform IO::read_digit ()) in
+  let _ = write () in
+  write ()
+```
+
+The ML examples use the corpus notation. Operation names in examples denote declared fixture operations. The spelling of declarations, annotations, standard operations and operators beyond the agreed forms remains subject to grammar review.
+
+| Expression | Evaluation rule |
+|---|---|
+| `let x = e in b` | Evaluate `e`. On success evaluate `b` with `x` bound to the value. A failure escaping `e` skips `b`. |
+| `func x -> b` | Produce a function. Retain the bindings needed by `b`. |
+| Application with too few arguments | Evaluate the supplied argument expressions now and retain their values. The resulting function accepts the remaining arguments. |
+| Application completing the argument list | Invoke the body with the captured environment and supplied values. Each invocation executes its own body effects. |
+| `Module::name` | Refer to the named module member. A function-valued member follows ordinary application rules. |
+
+In particular, a function body can return another function. Evaluating that body and invoking the returned function are separate events. Bounded specialization may eliminate an allocation or inline a call only if these evaluation rules still hold.
+
+The intended language admits recursive algebraic data types (ADTs), constructor patterns and ordinary recursion. For example, matching `Cons (x, xs)` can bind `x` and `xs` and recurse on `xs`. A function may return a closure over a runtime argument. Modules have value members and use `Module::name` qualification. First-class modules are deferred.
+
+## Types and effects
+
+Infer types using Hindley–Milner inference. At a generalizable `let`, quantify type variables free in the inferred type and absent from the environment. Uses of the binding can instantiate its scheme independently. The initial value restriction is conservative. An explicit-argument function definition such as `let g x = f a x` can generalize its eligible type variables. A function literal is a value even when its body has effects. Binding a partial application with `let g = f a` keeps its type variables monomorphic, even when evaluating the partial application is pure. An effectful computation executed once to obtain a value likewise cannot acquire a fresh polymorphic instantiation at each use.
+
+Write `Γ ⊢ e : T ! ε` for an expression of type `T` whose evaluation can perform the effects in row `ε`. In judgments, `A →{ε} B` denotes a function with argument type `A`, result type `B`, and latent effects `ε`. Braces and row variables describe semantics independently of source notation or row representation.
+
+- If `Γ, x:A ⊢ b : B ! ε`, then `Γ ⊢ (func x -> b) : (A →{ε} B) ! ∅`.
+- If `f : A →{ε} B ! φ` and `a : A ! α`, then `f a : B ! (φ ∪ α ∪ ε)`. Here the call invokes that arrow's body. Staged applications account for the effects of each stage separately.
+- If `Γ ⊢ e : A ! α` and `Γ, x:scheme(A) ⊢ b : B ! β`, then `let x = e in b : B ! (α ∪ β)`. The value restriction determines the scheme.
+
+A higher-order helper inherits the effects of each callback it invokes. Passing a function as a value does not itself invoke the callback. For example, a user-defined `map` that applies a callback to both elements of a homogeneous pair has the following schematic signature (curried form):
+
+```text
+∀ a b ε. (a →{ε} b) →{∅} (Pair a →{ε} Pair b)
+```
+
+Mapping a pure increment has an empty effect row. Mapping a callback that writes to stdout adds output to the caller's row. The call to `map` and the callback calls both use ordinary application. Renaming `map` preserves the judgment. `perform` invokes a declared primitive or library operation and contributes the operation's declared effects. A call to an ordinary function that uses `perform` needs no marker.
+
+A pinned `!pure` signature requires an empty residual effect row, including effects inferred through callees. A compiler must reject an incompatible signature during source checking and identify the offending source location and effect. A pure function may diverge. A proof of termination requires a separate argument.
+
+## Failure, handlers and arithmetic
+
+Failure alternatives are typed and visible through composition. If a computation of type `A` can fail with `F`, `attempt` returns a `Result` with a success value of type `A` or an error value of type `F`. It removes the handled failure from the row. Output, private state, RPC, suspension and other unrelated effects propagate. A private state write completed before a caught failure persists. Catching the failure does not roll back that write. Recovery code can inspect the error and choose a fallback. This rule also applies when failure arrives after suspension.
+
+A scoped handler interprets a declared operation within the handled computation. A resumption continues the suspended computation at the operation site and may run at most once. A wholly local handler can discharge the handled effect. Operations the handler performs externally still contribute to the surrounding effect row. For example, a mock clock that returns a fixed value may permit `!pure`. A handler that writes the sample to stdout contributes output. The language does not require a particular stack layout or static encoding for resumption ownership.
+
+| Signed i32 operation | Observable result |
+|---|---|
+| Ordinary addition, subtraction and multiplication | Compute modulo 2³² and interpret the resulting bits as a signed i32. For example, `2147483647 + 1` yields `-2147483648`. |
+| Explicitly checked addition | Return the representable sum on success. Signal a typed overflow failure when the mathematical sum lies outside the signed i32 range. |
+| Signed division with a representable quotient | Truncate toward zero. For example, dividing −7 by 2 yields −3. |
+| Zero divisor | Signal typed division-by-zero failure, recoverable by `attempt`. |
+| Minimum i32 divided by −1 | Wrap to the minimum signed i32, `-2147483648`. The division succeeds. |
+
+## Cells, authority and ordering
+
+A Cell executes one computation at a time. When a computation genuinely suspends, another request can enter the same Cell, including a request on the same object. Reading or writing private mutable state contributes a state effect. Neither operation suspends. Independent Cells can execute in parallel.
+
+E-order preserves the order in which one sender initiates successive calls on the same capability reference, including when a promised reference resolves along a supported transport path. The receiver may complete the second call while the first is suspended. Independent references have no common total order. A caller can send a dependent request to a capability promised by an earlier call before the first reply arrives. For example, send `size` to the file promised by `openFile`, then await the size answer. An await may suspend. Resolve, reject and cancel paths must consume a parked resumption at most once. A rejected promised capability can cause the dependent call to fail. See the [Wetware RPC transport](../rpc-transport.md) and the [Cap’n Proto protocol](https://github.com/capnproto/capnproto/blob/master/c%2B%2B/src/capnp/rpc.capnp).
+
+The seat fixture illustrates the boundary. A acquires the last seat by recording `Held A` before awaiting payment. While A is suspended, a status request observes `Held A` and B's reservation fails. Only A sends a payment authorization. On approval A checks ownership again and records `Sold A`. The application defines how to release a hold after a definite decline or reconcile an indeterminate payment. Single-threaded execution supplies neither rollback nor transaction isolation across suspension.
+
+Execution and network operations require explicitly granted object capabilities. An effect signature, path, source program or artifact conveys no execution or network authority. A compiler can return bytes to its caller. Starting those bytes requires a separate grant. Wetware supplies the Cell's ordinary WASI substrate, including command streams, independently of node-control authority. See the [guest interface](../api/wasm-guest.md).
+
+## Maps and lifetime
+
+A resident immutable `Map` supports pure lookup. A lookup in a `SharedMap` may resolve shared blocks using explicit authority. A missing key and an unavailable block are distinct outcomes. Materialization can fail while obtaining data. Successful materialization produces a resident value whose subsequent lookups require no resolver reads.
+
+A CID identifies content. Retention during handoff, remote availability, and release of references require explicit protocols or agreements. A local heap layout, an external calling convention, and a canonical encoding of stored blocks serve different consumers. The language does not identify them. The one-machine shared-map experiment provides no cross-host retention guarantee.
+
+## Interactive phrases
+
+A shell session keeps the environment from each successful phrase. An effectful binding executes once. With a granted worker, `let p = spawn worker` followed by `wait p` observes the process created by that binding. A failed or unauthorized phrase reports a diagnostic and preserves earlier successful bindings. This makes no promise to undo external work that occurred before failure. Each session owns its bindings and handles. Closing the session releases its owned resources through the ordinary capability lifecycle. Interpretation, compilation, and caching must preserve these observations.
+
+## Delivery profiles and non-goals
+
+| Profile | Required boundary |
+|---|---|
+| First command, #865/#866 | Editable ML source, immutable bindings, functions, ordinary application, i32 arithmetic, explicit command I/O, HM and transitive effect inference, a user-defined higher-order helper, partial application and pinned purity. Compile once, run the same bytes on two distinct post-spawn inputs, and reject invalid source with a useful diagnostic. Include checked operations and their edge cases as each operation enters the subset. |
+| Subsequent M1 work, #869–#871 | Qualify heap and frame representations. Support escaping closures, recursive ADTs, pattern matching, recursion and parser libraries. Exercise typed failure composition. Deliver persistent shell phrases after the command path. |
+| Services and data | #872/#873 cover real bindings, pipelined calls, scoped handlers, state and one-shot asynchronous execution. #698 tracks shared collection and retention research. The first command needs neither. |
+| Verification and downstream users | #874 reuses the source corpus for self-hosting. #875–#877 exercise independent programs and distributed protocols. Executable tests are required. Optional proof tooling under #878 can address additional obligations for a small reasoning core. |
+
+The first compiler may specialize a bounded set of statically known calls and pairs. It must diagnose a valid program beyond its supported lowering subset as unsupported. A compiler cannot silently change call timing, infer purity from specialization alone, or classify general closures as invalid Glia. WasmGC, heap representation, closure and suspended-frame layouts, HAMT details, distributed garbage collection and proof backends remain separate decisions.
+
+The #865 driver accepts compatible core WAT through the shared builder or complete component WAT directly. The assembler produces a validated portable command. #866 emits checked core WAT against #865's versioned ABI and shared handwritten fixture. Explicit source reads and writes must survive lowering. A returned core integer does not implicitly print or set the command's exit code. #865 must show the mapping to the async `wasi:cli/run@0.3.0` result, validate imports, and diagnose incompatible signatures and modules. The language does not prescribe the scalar ABI used at Banjul.
+
+Checkpoint A uses separately authorized compiler, assembler and execution steps. Checkpoint B adds signed FHS packaging and the installed CLI under #867/#868. Accepting this specification does not begin either checkpoint. The [roadmap](https://github.com/wetware/ww/issues/864) retains the explicit sprint handoff.

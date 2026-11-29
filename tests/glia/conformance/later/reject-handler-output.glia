@@ -1,0 +1,4 @@
+let sample () !pure =
+  handle (perform Clock::now ()) with
+  | Clock::now () k ->
+      let _ = perform IO::write_i32 7 in resume k 7

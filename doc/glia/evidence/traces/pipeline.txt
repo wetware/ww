@@ -1,0 +1,36 @@
+One compiled component, SHA-256 43565aca9b90e4578bf32ca8e402025f349e94321a2b64e472aab6e7cd3856d5
+
+open=allow adjustment=1
+  01 wire -> Directory.openFile q=2, gate closed
+  02 wire -> File.size q=3, target=promisedAnswer(q=2, getPointerField(0)), gate closed
+  03 Directory.openFile(sample) waits behind gate
+  04 binding reported Poll::Pending on size, Glia frame suspended
+  05 release gate: allow openFile
+  06 File.size executes on opened file, size=41
+  07 wire <- openFile q=2 results
+  08 wire <- size q=3 results
+  09 binding reported one Glia resume: failed=false, value=41, detail=""; generated return opcode=4 payload=42
+  10 Cell exited 0, stdout=42
+
+open=allow adjustment=2
+  01 wire -> Directory.openFile q=2, gate closed
+  02 Directory.openFile(sample) waits behind gate
+  03 wire -> File.size q=3, target=promisedAnswer(q=2, getPointerField(0)), gate closed
+  04 binding reported Poll::Pending on size, Glia frame suspended
+  05 release gate: allow openFile
+  06 File.size executes on opened file, size=41
+  07 wire <- openFile q=2 results
+  08 wire <- size q=3 results
+  09 binding reported one Glia resume: failed=false, value=41, detail=""; generated return opcode=4 payload=43
+  10 Cell exited 0, stdout=43
+
+open=reject adjustment=1
+  01 wire -> Directory.openFile q=2, gate closed
+  02 wire -> File.size q=3, target=promisedAnswer(q=2, getPointerField(0)), gate closed
+  03 Directory.openFile(sample) waits behind gate
+  04 binding reported Poll::Pending on size, Glia frame suspended
+  05 release gate: reject openFile
+  06 wire <- openFile q=2 exception Failed: directory refused openFile(sample)
+  07 wire <- size q=3 exception Failed: directory refused openFile(sample)
+  08 binding reported one Glia resume: failed=true, value=1, detail="Failed: remote exception: directory refused openFile(sample)"; generated return opcode=4 payload=-7
+  09 Cell exited 0, stdout=-7

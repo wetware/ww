@@ -1,0 +1,4 @@
+let ignore_callback f n = n
+let tap x = let _ = perform IO::write_i32 x in x
+let compute n !pure = ignore_callback tap n
+let main () = perform IO::write_i32 (compute 8)

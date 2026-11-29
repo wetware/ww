@@ -1,0 +1,1 @@
+glia: main: !pure signature rejects inferred effects output
