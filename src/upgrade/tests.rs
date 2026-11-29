@@ -1411,18 +1411,30 @@ fn scoped_v2_receipt_survives_refusal_recovery_upgrade_and_rollback() {
 
 // Genuine signatures over disposable protocol fixtures. These are not producer
 // artifacts and never qualify native restart or the public release pipeline.
+pub(super) const FIXTURE_TARGET: &str = "aarch64-unknown-linux-gnu";
+
 pub(super) fn signed_generation(
     bytes: &[u8],
     sequence: u64,
 ) -> provenance::AuthenticatedGeneration {
-    signed_generation_with_key(bytes, sequence, [7; 32])
+    let (proof, keys) = signed_proof(bytes, sequence, [7; 32]);
+    provenance::AuthenticatedGeneration::from_proof(proof, &keys, FIXTURE_TARGET).unwrap()
 }
 
-fn signed_generation_with_key(
+pub(super) fn signed_candidate(bytes: &[u8], sequence: u64) -> provenance::NewUpgradeCandidate {
+    let (proof, keys) = signed_proof(bytes, sequence, [7; 32]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("release-keys");
+    std::fs::write(&path, keys).unwrap();
+    let trust = provenance::IndependentTrustSource::from_path(&path).unwrap();
+    provenance::NewUpgradeCandidate::from_proof(proof, &trust, FIXTURE_TARGET).unwrap()
+}
+
+pub(super) fn signed_proof(
     bytes: &[u8],
     sequence: u64,
     seed: [u8; 32],
-) -> provenance::AuthenticatedGeneration {
+) -> (crate::release::descriptor::SignedReleaseProof, Vec<u8>) {
     use crate::release::auth::TrustedKeys;
     use crate::release::descriptor::{
         Artifact, AuthenticatedRelease, DeploymentArtifact, Descriptor, HostArtifact, Provenance,
@@ -1470,7 +1482,7 @@ fn signed_generation_with_key(
         ]);
     }
     keys.push(b'\n');
-    let target = "aarch64-unknown-linux-gnu";
+    let target = FIXTURE_TARGET;
     let source = Provenance {
         repository: SOURCE_REPOSITORY.into(),
         revision: "a".repeat(40),
@@ -1534,7 +1546,7 @@ fn signed_generation_with_key(
     )
     .unwrap();
     let proof = SignedReleaseProof::capture(cid(0x70, &root_bytes), &root_bytes, &release).unwrap();
-    provenance::AuthenticatedGeneration::from_proof(proof, &keys, target).unwrap()
+    (proof, keys)
 }
 
 pub(super) fn run_isolated_crash_matrix(

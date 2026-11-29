@@ -531,7 +531,7 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
     if !args.check && state.is_none() {
         if let Some(selected) = &selected {
             ww::upgrade::UpgradeCoordinator::from_lock(lock)?
-                .initialize_completed_installation(&selected.generation)?;
+                .initialize_completed_installation(selected.native.generation())?;
         }
     }
     Report { version: 1, operation: "install", changed_paths, target: root, release, fhs: Some(FhsDigests {kernel_blake3: digest(&bytes[1]), status_blake3: digest(&bytes[2])}), previous_fhs: state.as_ref().map(FhsDigests::from), activation: false, check: args.check, recovery: None,
