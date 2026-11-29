@@ -1,0 +1,7 @@
+type chain = End | Next of i32 * chain
+let rec sum xs !pure =
+  match xs with
+  | End -> 0
+  | Next (n, rest) -> n + sum rest
+let rec loop x !pure = loop x
+let main () = perform IO::write_i32 (sum (Next (4, Next (5, End))))

@@ -1,0 +1,31 @@
+{
+  "sha256": "a4703c8be96c51a81603cd5a606744a6dc4ddf962ab0bb8b9fb8e4fdb56ee15c",
+  "runs": [
+    {
+      "child": {
+        "exit": 0,
+        "stderr": [],
+        "stdout": [
+          54,
+          55,
+          52,
+          50
+        ]
+      },
+      "stdin": "2"
+    },
+    {
+      "child": {
+        "exit": 0,
+        "stderr": [],
+        "stdout": [
+          55,
+          56,
+          53,
+          54
+        ]
+      },
+      "stdin": "3"
+    }
+  ]
+}

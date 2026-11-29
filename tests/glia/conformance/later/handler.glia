@@ -1,0 +1,5 @@
+let read_clock () = perform Clock::now ()
+let sample () !pure =
+  handle read_clock () with
+  | Clock::now () k -> resume k 7
+let outside () = read_clock ()

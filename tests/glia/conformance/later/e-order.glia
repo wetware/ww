@@ -1,0 +1,4 @@
+let record gate n =
+  let old = perform State::get () in
+  let _ = perform State::put (old * 10 + n) in
+  if n = 1 then await (Gate::wait gate) else ()

@@ -1,0 +1,32 @@
+One compiled component, SHA-256 e6ce0c7abe12eb614b984983748a59a3f09a4046cdd66abf389725d43c2830b7
+  01 one client received BoxOffice and Catalogue over this Cell connection
+  02 wire host -> BoxOffice.reserve q=0 importedCap=0
+  03 guest ReserveEntered frame=0 value=0 gate=closed
+  04 wire -> Directory.openFile q=3, gate closed
+  05 wire -> File.size q=4, target=promisedAnswer(q=3, getPointerField(0)), gate closed
+  06 Directory.openFile(sample) waits behind gate
+  07 binding reported Poll::Pending on size, Glia frame suspended
+  08 client sends BoxOffice.status with reserve pending
+  09 wire host -> BoxOffice.status q=1 importedCap=0
+  10 guest StatusArrived frame=3 value=0 gate=closed
+  11 guest StatusQueued frame=3 value=0 gate=closed
+  12 client sends Catalogue.lookup(13) with status queued
+  13 wire host -> Catalogue.lookup q=2 importedCap=1
+  14 guest LookupEntered frame=3 value=13 gate=closed
+  15 guest LookupFinished frame=3 value=46 gate=closed
+  16 wire guest -> Catalogue.lookup q=2 results
+  17 client verified Catalogue.lookup(13) = 46; gate still closed
+  18 release gate: allow openFile
+  19 File.size executes on opened file, size=41
+  20 wire <- openFile q=3 results
+  21 wire <- size q=4 results
+  22 binding reported one Glia resume: failed=false, value=41, detail=""; generated return opcode=4 payload=42
+  23 guest ReserveFinished frame=4 value=42 gate=open
+  24 wire guest -> BoxOffice.reserve q=0 results
+  25 client received BoxOffice.reserve = 42
+  26 guest StatusEntered frame=4 value=0 gate=open
+  27 guest StatusFinished frame=4 value=42 gate=open
+  28 wire guest -> BoxOffice.status q=1 results
+  29 client received BoxOffice.status = 42
+  30 single client verified both BoxOffice replies
+  31 Cell exited 0 after one reserve resume

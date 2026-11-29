@@ -1,0 +1,1 @@
+let find s key !pure = attempt (SharedMap::lookup s key)

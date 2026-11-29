@@ -1,0 +1,5 @@
+wat: unknown operator or unexpected token
+     --> <anon>:1:15
+      |
+    1 | (module (func bogus))
+      |               ^

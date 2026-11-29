@@ -1,0 +1,22 @@
+One compiled component, SHA-256 f4e2976419c623b301bdc2df5ac82531b012dab491966ff41c03fefb28463221
+  01 wire guest -> Fixture.register q=2 importedCap=1, one BoxOffice senderHosted=0
+  02 one client received the registered BoxOffice and sends reserve(A)
+  03 wire host -> BoxOffice.reserve(A) q=0 importedCap=0
+  04 guest ReserveTurn buyer=1 state=Available -> Held(A) command=authorize gate=closed
+  05 wire guest -> Payment.authorize(buyer=1) q=4 importedCap=2
+  06 Payment.authorize ingress buyer=1 count=1 gate=closed
+  07 guest PaymentPending buyer=1 state=Held(A) -> Held(A) Poll::Pending on Payment.authorize gate=closed
+  08 wire host -> BoxOffice.status() q=1 importedCap=0
+Error: ordered single-seat trace:
+  01 wire guest -> Fixture.register q=2 importedCap=1, one BoxOffice senderHosted=0
+  02 one client received the registered BoxOffice and sends reserve(A)
+  03 wire host -> BoxOffice.reserve(A) q=0 importedCap=0
+  04 guest ReserveTurn buyer=1 state=Available -> Held(A) command=authorize gate=closed
+  05 wire guest -> Payment.authorize(buyer=1) q=4 importedCap=2
+  06 Payment.authorize ingress buyer=1 count=1 gate=closed
+  07 guest PaymentPending buyer=1 state=Held(A) -> Held(A) Poll::Pending on Payment.authorize gate=closed
+  08 wire host -> BoxOffice.status() q=1 importedCap=0
+
+Caused by:
+    0: 20s deadline waiting for single-seat RPC scenario
+    1: deadline has elapsed

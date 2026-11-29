@@ -1,0 +1,470 @@
+[
+  {
+    "source": "m1/map.glia",
+    "judgments": [
+      "map : forall a b e. (a -> b !e) -> (Pair<a> -> Pair<b> !e) !pure",
+      "compute : i32 -> i32 !pure"
+    ],
+    "runs": [
+      {
+        "stdin": "2",
+        "stdout": "42",
+        "exit": 0
+      },
+      {
+        "stdin": "3",
+        "stdout": "56",
+        "exit": 0
+      }
+    ]
+  },
+  {
+    "source": "m1/map-output.glia",
+    "judgments": [
+      "transform : forall a b e. (a -> b !e) -> (Pair<a> -> Pair<b> !e) !pure",
+      "compute : i32 -> i32 !output"
+    ],
+    "runs": [
+      {
+        "stdin": "2",
+        "stdout": "6742",
+        "exit": 0
+      },
+      {
+        "stdin": "3",
+        "stdout": "7856",
+        "exit": 0
+      }
+    ]
+  },
+  {
+    "source": "m1/reject-transitive-output.glia",
+    "reject": {
+      "reason": "compute pins !pure but its callback performs output",
+      "span_near": "let compute n !pure = product (map tap (n, n + 1))"
+    }
+  },
+  {
+    "source": "m1/partial.glia",
+    "runs": [
+      {
+        "stdin": "23",
+        "stdout": "3310",
+        "exit": 0
+      },
+      {
+        "stdin": "52",
+        "stdout": "2214",
+        "exit": 0
+      }
+    ]
+  },
+  {
+    "source": "m1/ignore-callback.glia",
+    "judgments": [
+      "compute : i32 -> i32 !pure"
+    ],
+    "runs": [
+      {
+        "stdin": "",
+        "stdout": "8",
+        "exit": 0
+      }
+    ]
+  },
+  {
+    "source": "m1/polymorphic-value.glia",
+    "judgments": [
+      "id : forall a. a -> a !pure"
+    ],
+    "runs": [
+      {
+        "stdin": "",
+        "stdout": "7",
+        "exit": 0
+      }
+    ]
+  },
+  {
+    "source": "m1/reject-generalization.glia",
+    "reject": {
+      "reason": "an effectful application binds one monomorphic id used at both unit and i32",
+      "span_near": "let _ = id () in perform IO::write_i32 (id 7)"
+    }
+  },
+  {
+    "source": "m1/wrap.glia",
+    "runs": [
+      {
+        "stdin": "",
+        "stdout": "-21474836482147483647-2",
+        "exit": 0
+      }
+    ]
+  },
+  {
+    "source": "m1/reject-application.glia",
+    "reject": {
+      "reason": "an i32 value cannot be applied as a function",
+      "span_near": "n 2"
+    }
+  },
+  {
+    "source": "m1/reject-perform-function.glia",
+    "reject": {
+      "reason": "double is an ordinary function without an operation declaration",
+      "span_near": "perform double 3"
+    }
+  },
+  {
+    "source": "m1/reject-syntax.glia",
+    "reject": {
+      "reason": "missing operand",
+      "span_near": "1 + )"
+    }
+  },
+  {
+    "source": "later/closure.glia",
+    "runs": [
+      {
+        "stdin": "4",
+        "stdout": "9",
+        "exit": 0
+      },
+      {
+        "stdin": "8",
+        "stdout": "13",
+        "exit": 0
+      }
+    ]
+  },
+  {
+    "source": "later/recursion.glia",
+    "judgments": [
+      "sum : chain -> i32 !pure",
+      "loop admits !pure independently of termination"
+    ],
+    "runs": [
+      {
+        "stdin": "",
+        "stdout": "9",
+        "exit": 0
+      }
+    ]
+  },
+  {
+    "source": "later/checked.glia",
+    "calls": [
+      {
+        "call": "add 2147483646 1",
+        "result": "Ok 2147483647"
+      },
+      {
+        "call": "add 2147483647 1",
+        "result": "Err Overflow"
+      },
+      {
+        "call": "divide (-7) 3",
+        "result": "Ok (-2)"
+      },
+      {
+        "call": "divide 7 (-3)",
+        "result": "Ok (-2)"
+      },
+      {
+        "call": "divide 1 0",
+        "result": "Err ZeroDivisor"
+      },
+      {
+        "call": "both 2147483647 1",
+        "result": "Err Overflow"
+      },
+      {
+        "call": "both 0 0",
+        "result": "Err ZeroDivisor"
+      }
+    ],
+    "judgments": [
+      "both returns a Result whose error type includes overflow and zero-divisor alternatives"
+    ]
+  },
+  {
+    "source": "later/reject-attempt-output.glia",
+    "reject": {
+      "reason": "attempt discharges checked failure but observed still performs output",
+      "span_near": "let observed x !pure = attempt (add x 1)"
+    }
+  },
+  {
+    "source": "later/handler.glia",
+    "calls": [
+      {
+        "call": "sample ()",
+        "result": "7",
+        "events": []
+      },
+      {
+        "call": "outside ()",
+        "result": "11",
+        "events": [
+          "clock fixture called"
+        ]
+      }
+    ]
+  },
+  {
+    "source": "later/reject-handler-output.glia",
+    "reject": {
+      "reason": "sample handles the clock operation but its handler performs output",
+      "span_near": "let sample () !pure ="
+    }
+  },
+  {
+    "source": "later/one-shot.glia",
+    "control": {
+      "constraint": "A second resume of k cannot execute the suspended body again.",
+      "examples": [
+        "static rejection of continuation reuse",
+        "first resume writes 1 and the second resume fails",
+        "first resume writes 1 and transfers control without reaching the second resume"
+      ],
+      "forbidden_stdout": "12"
+    }
+  },
+  {
+    "source": "later/maps.glia",
+    "calls": [
+      {
+        "call": "resident local 2",
+        "result": "Some 7",
+        "events": []
+      },
+      {
+        "call": "resident local 3",
+        "result": "None",
+        "events": []
+      },
+      {
+        "call": "shared available 2",
+        "result": "Ok (Some 7)"
+      },
+      {
+        "call": "shared available 3",
+        "result": "Ok None"
+      },
+      {
+        "call": "shared unavailable 2",
+        "result": "Err Unavailable"
+      },
+      {
+        "call": "load unavailable",
+        "result": "Err Unavailable"
+      },
+      {
+        "call": "load available",
+        "result": "Ok local"
+      }
+    ],
+    "scenarios": [
+      {
+        "given": "The available map grants access to all required data.",
+        "steps": [
+          "Materialize available with load. Keep the returned resident map. Disconnect the resolver and reset its read counter.",
+          "Call resident with that map and key 2."
+        ],
+        "expect": [
+          "Some 7",
+          "zero resolver reads after load returns"
+        ]
+      }
+    ]
+  },
+  {
+    "source": "later/reject-shared-purity.glia",
+    "reject": {
+      "reason": "shared access remains effectful after handling failure",
+      "span_near": "let find s key !pure ="
+    }
+  },
+  {
+    "source": "later/pipeline.glia",
+    "scenarios": [
+      {
+        "given": "Granted directory with a gated open of a 41-byte file.",
+        "steps": [
+          "Call inspect with the directory. Keep the open reply pending until the dependent size send is observed.",
+          "Verify the size call targets the capability projected from the pending open. Release the gate and return the file."
+        ],
+        "expect": [
+          "Ok 41",
+          "one resume of the pending await"
+        ]
+      },
+      {
+        "given": "Same granted directory, same gate.",
+        "steps": [
+          "Observe the dependent send, then reject open."
+        ],
+        "expect": [
+          "Err containing the declared rejection alternative",
+          "zero file handler executions",
+          "one failure resume"
+        ]
+      },
+      {
+        "given": "Same pending await with cancellation racing the eventual response.",
+        "steps": [
+          "After observing the dependent send, cancel the pending computation and deliver a response."
+        ],
+        "expect": [
+          "at most one execution of the continuation across cancellation and response"
+        ]
+      }
+    ],
+    "judgments": [
+      "inspect retains RPC and suspension after attempt handles rejection"
+    ]
+  },
+  {
+    "source": "later/e-order.glia",
+    "scenarios": [
+      {
+        "given": "A fresh private integer state 0 and a closed gate. One sender holds a same-Cell reference to one receiver on an ordered path.",
+        "steps": [
+          "Send record(1), then record(2), from the same sender to the same object. Send both calls before awaiting a reply.",
+          "Hold the first call at its gate. Observe both private state writes before releasing the gate. Collect both replies."
+        ],
+        "expect": [
+          "state writes in order: 1, then 12",
+          "both calls return unit; either reply order is acceptable"
+        ]
+      },
+      {
+        "given": "A fresh private integer state 0 and a closed gate. One sender holds one directly exported reference to the receiver over one ordered connection.",
+        "steps": [
+          "Send record(1), then record(2), from the same sender to the same object. Send both calls before awaiting a reply.",
+          "Hold the first call at its gate. Observe both private state writes before releasing the gate. Collect both replies."
+        ],
+        "expect": [
+          "state writes in order: 1, then 12",
+          "both calls return unit; either reply order is acceptable"
+        ]
+      }
+    ]
+  },
+  {
+    "source": "later/seat.glia",
+    "scenarios": [
+      {
+        "given": "One Cell, one exported BoxOffice with private state Available, one granted gated payment object, two distinct buyer IDs.",
+        "steps": [
+          "Through the same direct export, submit reserve for buyer 1. Wait for the payment request and keep the decision pending.",
+          "Submit status, await its reply, then submit reserve for buyer 2. Await its reply before releasing payment.",
+          "Approve buyer 1. Await the outstanding reserve and call status again."
+        ],
+        "expect": [
+          "status while pending = Held 1",
+          "reserve for buyer 2 = false",
+          "reserve for buyer 1 = true",
+          "final status = Sold 1",
+          "one payment request for buyer 1 and zero for buyer 2"
+        ]
+      },
+      {
+        "given": "Fresh Available seat and a granted payment object returning definite decline.",
+        "steps": [
+          "Submit reserve for buyer 1, decline its payment, await the reply and call status."
+        ],
+        "expect": [
+          "reserve = false",
+          "status = Held 1 as written"
+        ]
+      }
+    ]
+  },
+  {
+    "source": "later/shell.glia",
+    "shell": [
+      {
+        "line": 1,
+        "expect": "n bound to 4"
+      },
+      {
+        "line": 2,
+        "expect": "p bound to the process created by the granted worker",
+        "spawns": 1
+      },
+      {
+        "line": 3,
+        "expect": "q and p denote the same process",
+        "spawns": 1
+      },
+      {
+        "line": 4,
+        "expect": "wait observes original process exit 7",
+        "spawns": 1
+      },
+      {
+        "line": 5,
+        "reject": {
+          "reason": "an i32 value cannot be applied as a function",
+          "span_near": "n ()"
+        }
+      },
+      {
+        "line": 6,
+        "expect": "4"
+      },
+      {
+        "line": 7,
+        "expect": "the original p",
+        "spawns": 1
+      }
+    ]
+  },
+  {
+    "source": "later/session-isolation.glia",
+    "shell": [
+      {
+        "line": 1,
+        "session": "A",
+        "expect": "n bound to 4"
+      },
+      {
+        "line": 2,
+        "session": "B",
+        "reject": {
+          "reason": "n is unbound in session B",
+          "span_near": "n"
+        }
+      },
+      {
+        "line": 3,
+        "session": "A",
+        "expect": "4"
+      }
+    ]
+  },
+  {
+    "source": "later/denied-spawn.glia",
+    "shell": [
+      {
+        "line": 1,
+        "expect": "n bound to 4"
+      },
+      {
+        "line": 2,
+        "reject": {
+          "reason": "the session has no live execution grant for worker",
+          "span_near": "spawn worker"
+        },
+        "spawns": 0
+      },
+      {
+        "line": 3,
+        "expect": "4",
+        "spawns": 0
+      }
+    ]
+  }
+]

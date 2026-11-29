@@ -1,0 +1,13 @@
+type seat = Available | Held of i32 | Sold of i32
+let status () = perform State::get ()
+let reserve payment buyer =
+  match status () with
+  | Available ->
+      let _ = perform State::put (Held buyer) in
+      if await (Payment::authorize payment buyer) then
+        if status () = Held buyer then
+          let _ = perform State::put (Sold buyer) in true
+        else false
+      else false
+  | Held _ -> false
+  | Sold _ -> false

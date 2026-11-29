@@ -1,0 +1,4 @@
+(defn map [f xs] (pair (f (first xs)) (f (second xs))))
+(defn product [xs] (* (first xs) (second xs)))
+(defn main [] !pure
+  (product (map (fn [x] (do (print x) x)) (pair 6 7))))
