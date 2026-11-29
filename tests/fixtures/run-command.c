@@ -7,8 +7,8 @@
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "wait") == 0) {
         if (write(STDOUT_FILENO, "ready", 5) != 5) return 1;
-        // Remain alive until the CLI closes stdin or the Host kills the Cell.
-        return getchar() == EOF ? 0 : 1;
+        if (getchar() == EOF) return 0;
+        _Exit(19);
     }
     if (argc != 4 || strcmp(argv[0], argv[3]) || strcmp(argv[1], "--flag") ||
         strcmp(argv[2], "two words")) return 2;

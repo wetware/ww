@@ -232,6 +232,23 @@ async fn assert_launch(dir: &Path, host: &str, identity: &Path, source: &str) {
     );
 }
 
+async fn waiting_command(dir: &Path, host: &str, identity: &Path, source: &str) -> Child {
+    let mut child = cli(dir, host, identity, source)
+        .arg("wait")
+        .spawn()
+        .unwrap();
+    let mut ready = [0; 5];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .await
+        .unwrap();
+    assert_eq!(&ready, b"ready");
+    child
+}
+
 #[tokio::test]
 #[ignore = "requires stock packaged FHS, WASI SDK and disposable Kubo; run tests/test_cli_run.py"]
 async fn booted_host() {
@@ -335,6 +352,18 @@ async fn exercise_booted_host() {
         assert_launch(dir, &pinned, &identity, operand).await;
         wait_epoch(&http, &base, &mut host, 0).await;
     }
+    // The guest reads a single byte and exits while more native input is queued.
+    let mut early_exit = waiting_command(dir, &pinned, &identity, source).await;
+    let mut input = early_exit.stdin.take().unwrap();
+    let surplus = vec![0; 300_000];
+    let (sent, output) = tokio::join!(input.write_all(&surplus), early_exit.wait_with_output());
+    if let Err(error) = sent {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+    let output = output.unwrap();
+    assert_eq!(output.status.code(), Some(19), "{:?}", output.stderr);
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
     assert_refused(
         cli(dir, &pinned, &wrong_key, source)
             .output()
@@ -362,19 +391,7 @@ async fn exercise_booted_host() {
         "does not match",
     );
 
-    let mut waiting = cli(dir, &pinned, &identity, source)
-        .arg("wait")
-        .spawn()
-        .unwrap();
-    let mut ready = [0; 5];
-    waiting
-        .stdout
-        .as_mut()
-        .unwrap()
-        .read_exact(&mut ready)
-        .await
-        .unwrap();
-    assert_eq!(&ready, b"ready");
+    let mut waiting = waiting_command(dir, &pinned, &identity, source).await;
     waiting.kill().await.unwrap();
     wait_for_cancelled_cell(&log).await;
 
@@ -424,6 +441,16 @@ async fn exercise_booted_host() {
     );
     assert_launch(dir, &pinned, &identity, source).await;
     wait_epoch(&http, &base, &mut host, 1).await;
+    let mut interrupted = waiting_command(dir, &pinned, &identity, source).await;
+    // Keep the CLI input pipe open so only Host loss can wake the waiting Cell.
+    let _stdin = interrupted.stdin.take().unwrap();
     host.kill().await.unwrap();
+    let output = tokio::time::timeout(DEADLINE, interrupted.wait_with_output())
+        .await
+        .expect("command CLI hung after Host interruption")
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
     network.abort();
 }

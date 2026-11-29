@@ -111,8 +111,10 @@ jobs:
       run: make test-wasm
 
     - name: Stage and validate canonical FHS
-      run: |
-        make package-check
+      run: make package-check
+
+    - name: Compile WASI P3 command fixture
+      run: make target/run-command.wasm
 
     - uses: actions/upload-artifact@v7
       with:
@@ -121,6 +123,7 @@ jobs:
           std/kernel/bin/main.wasm
           std/status/bin/status.wasm
           target/fhs/
+          target/run-command.wasm
           target/debug/examples/stage_fhs
           examples/*/bin/
           target/native-p3-fixture/wasm32-wasip3/release/native_p3_fixture.wasm
@@ -227,6 +230,9 @@ jobs:
         WW_USE_PREBUILT_AUTHORITY_PROBE: "1"
         # Reuse compiled WASM across fresh engines within this job.
         WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm
+
+    - name: Run command Cells on the stock Host with disposable Kubo
+      run: python3 tests/test_cli_run.py --prebuilt
 
     - name: Report resources after Host tests
       if: ${{ always() }}

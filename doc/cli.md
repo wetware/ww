@@ -125,7 +125,9 @@ the Host can instead pass a fresh connected Unix stream socket in
 session as a two-party Cap’n Proto `Membrane` bootstrap and supplies the
 same trusted `WW_COMMAND_HOST` pin. The parent closes its copy of the client
 endpoint after spawning the CLI. The CLI takes ownership of the inherited
-descriptor. Host authentication for this handoff depends on the parent.
+descriptor. Host authentication for this handoff depends on the parent. A
+socket peer can copy the public PeerID into a graft. Use this mode only when
+the parent controls the environment and both socket endpoints at handoff.
 
 **Run and wait.** The CLI passes SOURCE as `argv[0]` and preserves the order
 of the remaining arguments. It requests piped stderr, waits for successful

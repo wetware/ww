@@ -121,10 +121,9 @@ ww boot .                  # explicitly overlay the current directory
 make examples
 ```
 
-The repository keeps the Rust example crates as buildable guest-component
-references. The Rust PID0 installs only the default `/status` composition, so
-the repository does not currently ship a generic runtime composition for these
-examples.
+The Rust example crates provide buildable guest components. Stock PID0 installs
+`/status` by default. Operators can also authorize one recipient to launch a
+command Cell from the effective FHS. See the [`ww run` provisioning instructions](doc/cli.md#ww-run).
 
 ## How it works
 
