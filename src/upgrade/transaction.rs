@@ -7,10 +7,10 @@ use std::path::PathBuf;
 
 /// An explicit upgrade requires current independent authentication for the candidate.
 ///
-/// ```compile_fail,E0308
+/// ```compile_fail,E0277
 /// use ww::upgrade::{provenance::AuthenticatedGeneration, UpgradeRequest};
 /// fn promote(installed: AuthenticatedGeneration, historical: AuthenticatedGeneration) {
-///     let _ = UpgradeRequest { installed, candidate: historical, bytes: std::io::empty() };
+///     let _ = UpgradeRequest { installed, candidate: historical.into(), bytes: std::io::empty() };
 /// }
 /// ```
 pub struct UpgradeRequest<R: Read> {
