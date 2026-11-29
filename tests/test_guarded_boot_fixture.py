@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fixture controls only; these do not qualify native startup or systemd."""
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import hashlib
 import io
 import json
@@ -9,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -17,6 +19,56 @@ import urllib.request
 
 import release_auth_fixture as auth
 import test_installed_boot as boot
+
+
+class InstalledBootProbe(unittest.TestCase):
+    @contextmanager
+    def listener(self, status, body=b'', location=None):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(status)
+                if location:
+                    self.send_header('Location', location)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(('127.0.0.1', 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02})
+            thread.start()
+            try:
+                yield server.server_port, requests
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_proxy_cannot_substitute_ready_response(self):
+        with self.listener(200, b'{"ready":true}') as (proxy, proxy_requests), \
+                self.listener(503) as (origin, origin_requests):
+            proxy = f'http://127.0.0.1:{proxy}'
+            env = dict(http_proxy=proxy, https_proxy=proxy, HTTP_PROXY=proxy,
+                       HTTPS_PROXY=proxy, no_proxy='example.invalid', NO_PROXY='example.invalid')
+            with patch.dict(os.environ, env), tempfile.NamedTemporaryFile() as log:
+                with self.assertRaisesRegex(RuntimeError, 'no readiness'):
+                    boot.wait_http(origin, '/readyz', SimpleNamespace(poll=lambda: None),
+                                   Path(log.name), timeout=0.5)
+            self.assertIn('/readyz', origin_requests)
+            self.assertEqual(proxy_requests, [])
+
+    def test_redirect_cannot_substitute_ready_response(self):
+        with self.listener(200, b'{"ready":true}') as (target, target_requests), \
+                self.listener(302, location=f'http://127.0.0.1:{target}/readyz') as (origin, origin_requests):
+            with patch.dict(os.environ, {'no_proxy': '*'}), tempfile.NamedTemporaryFile() as log:
+                with self.assertRaisesRegex(RuntimeError, 'redirect'):
+                    boot.wait_http(origin, '/readyz', SimpleNamespace(poll=lambda: None),
+                                   Path(log.name), timeout=1)
+            self.assertEqual(origin_requests, ['/readyz'])
+            self.assertEqual(target_requests, [])
 
 
 class AuthenticatedBootFixture(unittest.TestCase):
@@ -355,10 +407,10 @@ class AuthenticatedBootFixture(unittest.TestCase):
                 return SimpleNamespace(returncode=0, bytes={}, error=None, check=lambda: None,
                                        stop=lambda: stopped.append(command))
 
-            def http(url, process, log):
-                if url.endswith('/readyz'):
+            def http(port, path, process, log):
+                if path == '/readyz':
                     value = {'ready': True, 'phase': 'ready'}
-                elif url.endswith('/status'):
+                elif path == '/status':
                     value = {'status': 'ok', 'version': 'test', 'peer_id': 'stable-peer',
                              'listen_addrs': ['/ip4/127.0.0.1/tcp/123'], 'peer_count': 0}
                 else:
