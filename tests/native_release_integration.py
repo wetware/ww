@@ -33,7 +33,7 @@ def verify_input_policy(verified):
             and verified.get('required_checks_success') is False,
             'input verifier did not preserve the reduced diagnostic-only policy')
     validate_pair_roles(verified['current_builds'], verified['source_roles'])
-    require(verified['slot_identities'] == {'a': 'reduced-current-R1', 'b': 'reduced-current-R0'},
+    require(verified['slot_identities'] == {'a': 'pinned-baseline', 'b': 'candidate-head'},
             'current pair slot identities differ')
     require(verified['a']['sha256'] != verified['b']['sha256'], 'current pair requires distinct executable bytes')
     for slot in ('a', 'b'):
@@ -52,12 +52,12 @@ def verify_input_policy(verified):
 
 
 EXPECTED_CHECKS = [
-    'authenticated current R1 installs without startup admission',
+    'authenticated fixture R1 installs without startup admission',
     'ordinary systemd R1 starts with loopback serving readiness',
     'missing and zero changed-upgrade budgets refuse without native or service mutation',
-    'current R1 to R0 commits matching provenance and readiness',
+    'fixture R1 to R2 commits matching provenance and readiness',
     'retained rollback restores R1 with measured readiness',
-    'enabled R1 to R0 to R1 preserves enablement and custom unit bytes',
+    'enabled R1 to R2 to R1 preserves enablement and custom unit bytes',
     *[fault + (': exact candidate signaled through pidfd; V3 intent retained; installed CLI recovery restored ready R1' if fault == 'updater-interrupted' else ': exact candidate signaled through pidfd; bounded live rollback restored ready R1')
       for fault in ('readiness-timeout', 'failed-start', 'updater-interrupted')],
     'recovery retry without pending transaction preserves state',
@@ -336,7 +336,7 @@ def run_lane(args, home, paths):
         package_record = native.record(packages / 'packages.json', 0)
         report['producer_required_test'] = verify_input_policy(verified)
         report['input_policy'] = verified['policy']
-        report['qualification_scope'] = 'final-head R1 forward to current-compatible R0 in a later fixture envelope; retained rollback to R1'
+        report['qualification_scope'] = 'pinned fixture R1 upgrades to candidate HEAD R2 and supports retained rollback to R1'
         report['slot_identities'] = verified['slot_identities']
         require(package_record.get('private_signer_removed') is True
                 and package_record.get('publication') is False,

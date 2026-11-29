@@ -23,10 +23,9 @@ import tomllib
 import zipfile
 
 import native_release_inputs as inputs
-from qualify_native_upgrade import custody, verify_producer_files
+from qualify_native_upgrade import PAIR_POLICY, custody, verify_producer_files
 
 TARGET = "aarch64-unknown-linux-gnu"
-PAIR_POLICY = "pr739-reduced-current-pair-native-diagnostic-v1"
 BUILD_POLICY = "same-job-native-build-v1"
 PROFILE = {
     "release": {"dependency_opt_level": "z", "host_opt_level": 2, "lto": True,
@@ -67,8 +66,7 @@ COMPONENT_EXCLUSIONS = {BASELINE_PIN, ".github/workflows/rust.yml",
     "README.md", "CHANGELOG.md", "doc/deployment.md", "doc/release-authentication.md",
     "doc/cli.md", "doc/installation.md", "doc/native-upgrades.md", "doc/ai-context.md",
     ".agents/prompt.md", ".agents/skills/ww-onboard.md",
-    # Retain exact retired paths while R0 still contains these qualification inputs.
-    # Removing an exclusion would compare the retired R0 path with its deletion.
+    # Retain the exclusions used to verify historical source snapshots.
     "tests/fixtures/native-release-originals/README.md",
     "tests/fixtures/native-release-originals/.gitattributes",
     ".github/native-release-integration.json", "scripts/fetch_native_release_inputs.py",
@@ -450,28 +448,25 @@ def validate_pair_roles(builds, roles):
             and re.fullmatch(r"[0-9a-f]{40}", roles["harness_revision"])
             and re.fullmatch(r"[0-9a-f]{64}", roles["baseline_pin_sha256"])
             and roles["harness_revision"] != pin["revision"], "invalid current pair source roles")
-    a, b = builds["a"]["ci"], builds["b"]["ci"]
-    require(a["revision"] == roles["harness_revision"] and b["revision"] == pin["revision"],
-            "pair slots must be actual final harness HEAD and exact reviewed baseline")
-    local_a, local_b = a.get("kind") == "local-native-diagnostic", b.get("kind") == "local-native-diagnostic"
+    baseline, candidate = builds["a"]["ci"], builds["b"]["ci"]
+    require(baseline["revision"] == pin["revision"] and candidate["revision"] == roles["harness_revision"],
+            "pair slots must be the pinned installed baseline followed by the candidate HEAD")
+    local_a = baseline.get("kind") == "local-native-diagnostic"
+    local_b = candidate.get("kind") == "local-native-diagnostic"
     require(local_a == local_b, "pair cannot mix local and CI source authority")
     if not local_a:
-        require(a["revision_kind"] == "pull-request-head" and b["revision_kind"] == "pinned-reduced-baseline"
-                and b["baseline_pin"] == pin and a["head_revision"] == roles["harness_revision"],
+        require(baseline["revision_kind"] == "pinned-reduced-baseline" and candidate["revision_kind"] == "pull-request-head"
+                and baseline["baseline_pin"] == pin and candidate["head_revision"] == roles["harness_revision"],
                 "CI pair must use exact head and pinned baseline source roles")
         shared = ("repository", "source_repository", "event", "run_id", "attempt", "job",
                   "workflow_sha", "workflow_ref", "head_revision", "head_repository")
-        require(all(key in a and key in b and a[key] == b[key] for key in shared)
-                and a["repository"] == a["source_repository"] == a["head_repository"] == "wetware/ww"
-                and a["event"] == "pull_request", "CI pair comes from different run/job/head/component context")
+        require(all(key in baseline and key in candidate and baseline[key] == candidate[key] for key in shared)
+                and candidate["repository"] == candidate["source_repository"] == candidate["head_repository"] == "wetware/ww"
+                and candidate["event"] == "pull_request", "CI pair comes from different run/job/head/component context")
 
 
 def combine_current(checkout_a, candidate_a, revision_a, checkout_b, candidate_b, revision_b, output):
-    """Freeze two current-contract release builds; a is the final-head initiator.
-
-    Fixture sequence order is independent of Git ancestry. Original historical
-    A/B evidence is never used as either reduced-contract executable.
-    """
+    """Verify and package the pinned baseline in slot A and the candidate HEAD in slot B."""
     builds = {label: verify_candidate(checkout, candidate, revision, "release")
               for label, checkout, candidate, revision in
               (("a", checkout_a, candidate_a, revision_a), ("b", checkout_b, candidate_b, revision_b))}
@@ -502,7 +497,7 @@ def combine_current(checkout_a, candidate_a, revision_a, checkout_b, candidate_b
             markers[label] = marker
         result = {"schema": 2, "policy": PAIR_POLICY, "status": "VERIFIED_DIAGNOSTIC_INPUTS",
                   "native_acceptance": False, "publication_allowed": False, "required_checks_success": False,
-                  "slot_identities": {"a": "reduced-current-R1", "b": "reduced-current-R0"},
+                  "slot_identities": {"a": "pinned-baseline", "b": "candidate-head"},
                   "current_builds": builds, "source_roles": roles,
                   "producer_evidence": {label: {"kind": "same-job-current-native-build", "fhs": build["fhs"],
                       "completed_job_receipt": False, "required_checks_success": False}

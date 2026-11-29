@@ -40,7 +40,7 @@ TARGETS = {
     "macos-x86_64": ("Darwin", "x86_64", "x86_64-apple-darwin"),
     "macos-aarch64": ("Darwin", "arm64", "aarch64-apple-darwin"),
 }
-PAIR_POLICY = "pr739-reduced-current-pair-native-diagnostic-v1"
+PAIR_POLICY = "pr739-forward-native-pair-diagnostic-v2"
 MAX_RECORD = 64 * 1024
 MAX_COMMAND_OUTPUT = 4 * 1024 * 1024
 MAX_CONTAINMENT_SECONDS = 30
@@ -708,7 +708,7 @@ def main():
         runner.run("install-a", [marker["a"]["path"], "install", "--release", args.release_a, *common, "--json"])
         initial = native_tuple(home, args.release_a, marker["a"])
         require(initial["previous"] is None, "fresh installation has previous native software")
-        report["checks"].append("authenticated current R1 installs without startup admission")
+        report["checks"].append("authenticated fixture R1 installs without startup admission")
         private = home / ".ww/data/native-qualification-sentinel"
         private.parent.mkdir(mode=0o700, exist_ok=True)
         private.write_bytes(os.urandom(32))
@@ -756,13 +756,13 @@ def main():
         state = native_tuple(home, args.release_b, marker["b"])
         readiness(runner, state, "b")
         require_enablement(runner, "enabled-b", "enabled", unit, owned_unit)
-        report["checks"].append("current R1 to R0 commits matching provenance and readiness")
+        report["checks"].append("fixture R1 to R2 commits matching provenance and readiness")
         runner.run("rollback-b-a", [binary, "upgrade", "--rollback", "--timeout-secs", args.timeout_secs, "--json"])
         state = native_tuple(home, args.release_a, marker["a"])
         readiness(runner, state, "restored-a")
         require_enablement(runner, "enabled-restored-a", "enabled", unit, owned_unit)
         report["checks"].append("retained rollback restores R1 with measured readiness")
-        report["checks"].append("enabled R1 to R0 to R1 preserves enablement and custom unit bytes")
+        report["checks"].append("enabled R1 to R2 to R1 preserves enablement and custom unit bytes")
         before_noop = durable_snapshot(home)
         before_noop_process = manager_process(runner, "noop-before-manager")
         noop = json.loads(runner.run("exact-noop", [binary, "upgrade", "--release", args.release_a, *common, "--json"]))
@@ -898,8 +898,8 @@ def main():
                     "retained_corruption_sha256": corrupt_digest})
         report["checks"].append("ordinary startup ignores damaged native journal and mutation refuses")
         report["checks"].append("acknowledged baseline repair archives evidence without activation or invented rollback")
-        # Current R1 is again the authenticated baseline. Sequence 2 still selects
-        # R0, and the next transaction must retain current R1 before replacement.
+        # Fixture R1 is again the authenticated baseline. Sequence 2 still selects
+        # fixture R2, and the next transaction must retain R1 before replacement.
         runner.run("post-repair-upgrade", [binary, "upgrade", "--release", args.release_b, *common,
                    "--timeout-secs", args.timeout_secs, "--json"])
         native_tuple(home, args.release_b, marker["b"])

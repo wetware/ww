@@ -14,12 +14,12 @@ import native_release_integration as lane
 
 
 CHECKS = [
-    'authenticated current R1 installs without startup admission',
+    'authenticated fixture R1 installs without startup admission',
     'ordinary systemd R1 starts with loopback serving readiness',
     'missing and zero changed-upgrade budgets refuse without native or service mutation',
-    'current R1 to R0 commits matching provenance and readiness',
+    'fixture R1 to R2 commits matching provenance and readiness',
     'retained rollback restores R1 with measured readiness',
-    'enabled R1 to R0 to R1 preserves enablement and custom unit bytes',
+    'enabled R1 to R2 to R1 preserves enablement and custom unit bytes',
     *[fault + (': exact candidate signaled through pidfd; V3 intent retained; installed CLI recovery restored ready R1' if fault == 'updater-interrupted' else ': exact candidate signaled through pidfd; bounded live rollback restored ready R1')
       for fault in ('readiness-timeout', 'failed-start', 'updater-interrupted')],
     'recovery retry without pending transaction preserves state',
