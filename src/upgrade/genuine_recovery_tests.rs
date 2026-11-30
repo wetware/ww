@@ -411,6 +411,20 @@ fn disposable_explicit_recovery_from_restarting_candidate() -> Result<()> {
 #[test]
 #[ignore = "requires disposable GNU ARM64 systemd with legacy ww.service restart settings"]
 fn disposable_legacy_restart_policy_refuses_upgrade() -> Result<()> {
+    check_policy_refusal("StartLimitIntervalSec=infinity")
+}
+
+#[test]
+#[ignore = "requires disposable GNU ARM64 systemd with an inactive SuccessAction=exit unit"]
+fn disposable_success_action_refuses_upgrade() -> Result<()> {
+    ensure!(
+        manager(&["show", "ww.service", "-p", "ActiveState", "--value"])?.trim() == "inactive",
+        "start with an inactive fixture before setup requests StopUnit"
+    );
+    check_policy_refusal("SuccessAction=none")
+}
+
+fn check_policy_refusal(expected: &str) -> Result<()> {
     let home = home()?;
     let old = bytes("WW_CONTAINMENT_OLD_ELF")?;
     let candidate = bytes("WW_RECOVERY_CANDIDATE_ELF")?;
@@ -427,11 +441,11 @@ fn disposable_legacy_restart_policy_refuses_upgrade() -> Result<()> {
             })
         })
         .unwrap_err();
-    assert!(format!("{refusal:#}").contains("StartLimitIntervalSec=infinity"));
+    assert!(format!("{refusal:#}").contains(expected), "{refusal:#}");
     assert_eq!(service.verify_ready(&running, end())?, running);
     assert_eq!(std::fs::read(&owner.paths.executable)?, old);
     assert!(!owner.paths.journal.exists());
-    println!("refused legacy restart policy before stopping A: {refusal:#}");
+    println!("refused unit policy before stopping A: {refusal:#}");
     Ok(())
 }
 

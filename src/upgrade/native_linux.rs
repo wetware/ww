@@ -1031,7 +1031,10 @@ fn check_start_budget(home: &Path, deadline: Instant) -> Result<()> {
             "StartLimitBurst",
             "StartLimitAction",
             "FailureAction",
+            "SuccessAction",
+            "JobTimeoutAction",
             "CollectMode",
+            "OnSuccess",
             "OnFailure",
             "UpheldBy",
         ],
@@ -1049,13 +1052,26 @@ fn check_start_budget(home: &Path, deadline: Instant) -> Result<()> {
 
 fn validate_start_budget(unit: &Properties, service: &Properties) -> Result<()> {
     ensure!(
-        string(unit, "CollectMode")? == "inactive"
-            && string(unit, "StartLimitAction")? == "none"
-            && string(unit, "FailureAction")? == "none"
-            && strings(unit, "OnFailure")?.is_empty()
-            && strings(unit, "UpheldBy")?.is_empty(),
-        "native replacement requires ww.service to retain its failed state without failure actions or automatic activation"
+        string(unit, "CollectMode")? == "inactive",
+        "native replacement requires CollectMode=inactive to retain the failed unit"
     );
+    for name in [
+        "StartLimitAction",
+        "FailureAction",
+        "SuccessAction",
+        "JobTimeoutAction",
+    ] {
+        ensure!(
+            string(unit, name)? == "none",
+            "native replacement requires {name}=none"
+        );
+    }
+    for name in ["OnFailure", "OnSuccess", "UpheldBy"] {
+        ensure!(
+            strings(unit, name)?.is_empty(),
+            "native replacement requires empty {name}"
+        );
+    }
     if string(service, "Restart")? == "no"
         && property(service, "RestartForceExitStatus", "(aiai)")? == &serde_json::json!([[], []])
     {
@@ -1370,6 +1386,9 @@ mod tests {
             "StartLimitBurst": {"type":"u", "data":3},
             "StartLimitAction": {"type":"s", "data":"none"},
             "FailureAction": {"type":"s", "data":"none"},
+            "SuccessAction": {"type":"s", "data":"none"},
+            "JobTimeoutAction": {"type":"s", "data":"none"},
+            "OnSuccess": {"type":"as", "data":[]},
             "CollectMode": {"type":"s", "data":"inactive"},
             "OnFailure": {"type":"as", "data":[]},
             "UpheldBy": {"type":"as", "data":[]}
@@ -1387,6 +1406,9 @@ mod tests {
             ("StartLimitBurst", json!(4)),
             ("StartLimitAction", json!("exit")),
             ("FailureAction", json!("exit")),
+            ("SuccessAction", json!("exit")),
+            ("JobTimeoutAction", json!("exit")),
+            ("OnSuccess", json!(["handler.service"])),
             ("CollectMode", json!("inactive-or-failed")),
             ("OnFailure", json!(["handler.service"])),
             ("UpheldBy", json!(["supervisor.service"])),

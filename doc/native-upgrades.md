@@ -261,8 +261,10 @@ For an existing unit, configure the limits in a `[Unit]` drop-in and run
 checks the effective settings before staging and again before requesting a stop.
 It accepts an infinite interval with a burst of one through three, or
 `Restart=no` with an empty `RestartForceExitStatus=`. The unit must use
-`CollectMode=inactive`, `StartLimitAction=none`, and `FailureAction=none`.
-Preflight refuses `OnFailure=` handlers and services that uphold `ww.service`.
+`CollectMode=inactive`. Start-limit, failure, success, and job-timeout actions must
+all be `none`. A successful stop can otherwise terminate the user manager.
+Preflight also refuses `OnFailure=` and `OnSuccess=` handlers and services
+that uphold `ww.service`.
 Wetware leaves the existing unit and drop-ins under operator control.
 When upgrading from an older CLI, configure the unit first. Only the patched
 coordinator enforces this preflight check.
