@@ -19,7 +19,7 @@ grant.
 | Finite | Finite | Check lifetime exhaustion first. Suspend ongoing work if only epoch authority is depleted. |
 
 An installation consists of a logical grant and additional physical fuel.
-For a grant of 1,337 and a reserve of 256, Wasmtime receives 1,593 units.
+For a grant of 1,337 and a reserve of 1,024, Wasmtime receives 2,361 units.
 The scheduler records the installation after both engine setters succeed.
 Retirement takes ownership of the installation once. At a synchronized
 settlement, physical spend is the difference between installed and remaining
@@ -101,14 +101,21 @@ A Store-releasing P3 wait can run a sibling during the same outer poll.
 When a handoff is due without a witness, Wetware holds the Store, wakes the
 outer task and returns `Pending` before resuming execution.
 
-The candidate uses a sparse checkpoint interval of 256 charged units and a
-256-unit reserve. Starting with a positive active balance, a checked segment
-can exceed that balance by at most 255 units. The reserve leaves a positive
-physical balance on the supported spill-and-reload paths. The corresponding
-outer-poll bound on metered work is 10,255 units. Native work, GC and bulk
+The compiler uses a sparse checkpoint interval of 1,024 charged units.
+Starting with a positive active balance, a checked segment can exceed that
+balance by at most 1,023 units. The 1,024-unit physical reserve leaves at
+least one unit for the refill callback on supported spill-and-reload paths.
+With the carried 10,000-unit handoff allowance, the outer-poll bound on
+metered work increases from 10,255 to 11,023 units. Native work, GC and bulk
 operations have variable elapsed cost. The 8 MiB executable admission limit
 applies independently. The [engine dependency contract](../dependencies/wasmtime.md)
 identifies the paired compiler and runtime changes.
+
+In the GNU ARM64 VM, the 1,024-unit interval reduced mapped native text by
+128 KiB each for kernel and status compared with the 256-unit interval.
+Mapped text remained 17.24% larger for kernel and 16.67% larger for status
+than at #885. Dedicated-hardware performance qualification is deferred.
+Production throughput and tail latency remain unmeasured for this profile.
 
 ## Terminal fuel and Process ownership
 

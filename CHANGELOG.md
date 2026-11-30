@@ -21,7 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   budget, including manual starts. Native upgrade preflight rejects unbounded
   retry policies before stopping the running Host (#739).
 - Carry each Cell’s 10,000-unit executor handoff allowance across fuel grants
-  and epoch renewals. Use synchronized positive refills and a 256-unit reserve
+  and epoch renewals. Use synchronized positive refills and a 1,024-unit reserve
   independent of the 8 MiB executable admission limit (#881).
 - Consume a Cell’s single execution admission on the first poll of its run
   future. The execution owner retires its final grant after the driver releases
