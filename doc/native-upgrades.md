@@ -355,5 +355,5 @@ The native journal and retained generation remain on disk independently of
 that counter. Repeated manager destruction and storage power loss are outside
 the qualified bound.
 
-macOS uses launchd with `KeepAlive`. Automatic native replacement requires GNU
-ARM64 Linux/systemd. Launchd requires separate lifecycle qualification.
+For the receipt-owned ARM64 macOS LaunchAgent, follow the
+[LaunchAgent recovery procedure](#recover-an-arm64-macos-launchagent-after-a-failed-restart).
