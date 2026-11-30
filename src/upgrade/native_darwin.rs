@@ -436,6 +436,10 @@ pub(super) fn quiesce(
 ) -> Result<ServiceSnapshot> {
     let now = observe(home, end)?;
     super::same_configuration(before, &now.snapshot)?;
+    ensure!(
+        before.running != RunningState::Stopped || !now.loaded,
+        "previously stopped LaunchAgent was loaded during native replacement"
+    );
     let previous = match now.snapshot.running {
         RunningState::Running { pid } => {
             let token =
