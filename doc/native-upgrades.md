@@ -140,6 +140,12 @@ mapped executable's device and inode, and ownership of the loopback TCP
 connection used for `/readyz`. A stopped installation retains its owned plist
 with the job absent from the GUI domain.
 
+The qualified running configuration uses explicit `launchctl bootstrap`. On
+macOS 26.6.2, a later GUI login can load the same plist with the additional
+`managed LWCR` and `has LWCR` code-requirement properties. The adapter refuses
+that loaded configuration. Restoring a job with those requirements across
+`bootout` and `bootstrap` remains unqualified.
+
 An originally stopped service remains stopped and reports `live_ready: false`.
 A successful file restoration does not establish service readiness. A running
 service's readiness failure triggers one bounded attempt to restore the
