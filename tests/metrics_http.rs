@@ -884,9 +884,12 @@ async fn assert_spawn_limit_shapes(
             let expected_shape = if policy == "oneshot" { "both" } else { shape };
             for bucket in ["none", "lifetime", "epoch", "both"] {
                 let expected = bucket == expected_shape;
+                // The pool can publish a new epoch during a spawn. Each grant
+                // must use the same effective shape across that boundary.
                 assert_eq!(
-                    after.exact_decision(bucket, "grant") - before.exact_decision(bucket, "grant"),
-                    u64::from(expected)
+                    after.exact_decision(bucket, "grant") > before.exact_decision(bucket, "grant"),
+                    expected,
+                    "grant classification for {shape} through {policy} in {bucket}"
                 );
                 assert_eq!(
                     after.exact_settled(bucket) > before.exact_settled(bucket),
