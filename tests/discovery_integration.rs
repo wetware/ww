@@ -401,23 +401,11 @@ async fn spaced_requests_on_the_ticked_engine_retain_fuel_for_a_large_response()
                     .any(|sample| sample.measured_consumption > 0),
                 "production epoch callbacks did not measure guest work: {fuel_trajectory:?}"
             );
-            let steady_start = fuel_trajectory.len().saturating_sub(20);
-            let steady = &fuel_trajectory[steady_start..];
             assert!(
-                steady.iter().any(|sample| {
-                    sample.host_calls_this_epoch == 0
-                        && sample.measured_consumption > 0
-                        && sample.budget >= 9_000_000
-                }),
-                "steady traffic did not exercise a consuming unmarked epoch with a retained high budget: {steady:?}"
-            );
-            assert!(
-                steady.iter().all(|sample| sample.budget >= 9_000_000),
-                "I/O-bound production fuel trajectory decayed: {steady:?}"
-            );
-            assert!(
-                steady.last().is_some_and(|sample| sample.avg_ratio < 100),
-                "I/O-bound production fuel ratio stayed high: {steady:?}"
+                fuel_trajectory
+                    .iter()
+                    .all(|sample| sample.budget == cell::sched::INITIAL_FUEL),
+                "scheduled discovery received a different quantum: {fuel_trajectory:?}"
             );
 
             let name = "x".repeat(256 * 1024);

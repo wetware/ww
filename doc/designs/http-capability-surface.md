@@ -188,7 +188,7 @@ for observability only. Intentional deviation from CGI spec.
 | WASM fault (trap, OOB) | `Result`, no panic | Built |
 | Host-side glue panics | `tokio::spawn` per cell | Built |
 | Cell floods stdout | `MAX_RESPONSE_BYTES` (16 MiB) | Built |
-| Cell eats all CPU | EWMA fuel scheduler (wasmtime fuel + call-hook) | Built |
+| Cell eats all CPU | Store-wide metered-work handoff allowance | Built |
 | Cell eats all memory | wasmtime `StoreLimits` | TODO |
 | Spawned cell hangs | request I/O and wait timeout (30s) | Built |
 | Concurrent request flood | max cells per prefix | TODO (Phase 2) |

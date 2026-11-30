@@ -2,10 +2,19 @@
 
 Wetware pins `wasmtime`, `wasmtime-wasi`, and `wasmtime-wasi-io` 48.0.1 from
 [wetware/wasmtime](https://github.com/wetware/wasmtime) at
-`96e45d8b025aac7a5aea5aa505bd73826996919d`. This descriptor-factory
-backport is a direct child of the previous exact pin,
-`fe367749da9584f974b516f28c5c8055861d1512`, on the fork's
-`backport/v48-descriptor-factories` branch. Wasmtime remains 48.0.1.
+`ce8578fee479358d3c238f764e5c88080e87a6b2`. This revision includes the descriptor-factory
+backport at `96e45d8b025aac7a5aea5aa505bd73826996919d`, synchronized fuel in the
+Cranelift epoch slow path, the opt-in sparse fuel checkpoint profile, and
+`Store::fuel_refill_hook_async` for synchronized positive-refill settlement.
+The Cell engine enables the sparse profile with flat operator prices.
+Wasmtime includes the profile version and interval in compiled-code compatibility checks.
+
+Wasmtime calls the positive-refill hook after its configured yield and before
+returning to the guest. The callback retains exclusive Store access and sees
+the published fuel balance. The embedder can replace the grant or wait for
+authority. Dropping a pending callback leaves settlement with the execution
+owner. See [Cell fuel scheduling](../designs/fuel-scheduling.md) for the
+separate outer-poll and terminal publication witnesses.
 
 The backport separates backing-content retention from operation admission:
 
@@ -65,7 +74,7 @@ cargo check -p cell --locked
 cargo check -p ww --locked
 ```
 
-Replace this pin only after an upstream release exposes equivalent lifecycle
+Replace this pin only after an upstream release exposes equivalent scheduler and filesystem lifecycle
 semantics and passes the native P3 lifetime, rejection, resource-table failure,
 and completed-unpolled P2 regressions. Update the three patch entries in both
 `Cargo.toml` and `fuzz/Cargo.toml`, both `Cargo.lock` and `fuzz/Cargo.lock`, and

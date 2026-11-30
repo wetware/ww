@@ -326,10 +326,13 @@ regardless of Cell churn.
 - [Applied fuel decisions](designs/fuel-scheduling.md#applied-decision-metrics)
   and [settled fuel](designs/fuel-scheduling.md#settled-fuel-consumption-metrics)
   define collector lifetimes, settlement boundaries, publication delays,
-  exclusions and instrumentation costs. See the
-  [decision](measurements/fuel-decisions.md) and
-  [settlement](measurements/fuel-settlement.md) measurement reports for budgets
-  and qualification limits. Metrics availability does not establish qualification.
+  and exclusions. Exact terminal charges include ordinary command returns
+  with a single completed raw Wasm activation and a matching positive balance.
+  A terminal lower bound stays outside the counter.
+  Historical instrumentation campaigns measured earlier scheduler revisions.
+  See their [decision](https://github.com/wetware/ww/blob/e4bfa2179f1de2fadd921b42661ee214d243f1b5/doc/measurements/fuel-decisions.md),
+  [settlement](https://github.com/wetware/ww/blob/e4bfa2179f1de2fadd921b42661ee214d243f1b5/doc/measurements/fuel-settlement.md)
+  and [inspection](https://github.com/wetware/ww/blob/e4bfa2179f1de2fadd921b42661ee214d243f1b5/doc/measurements/fuel-inspector.md) reports.
 - [Worker liveness](worker-liveness.md) defines heartbeat collection and stall
   detection without adding instrumentation to Wasmtime Host returns.
 
@@ -343,9 +346,9 @@ measurements, not zero activity. Producer-specific work owns future collection:
 
 - [#260](https://github.com/wetware/ww/issues/260): live `PinsetCache` hits,
   misses, evictions, cached weight, and entry count.
-- [#752](https://github.com/wetware/ww/issues/752): authority ledgers,
-  desired-versus-applied quantum and physical fuel visibility, latency, and
-  sampled diagnostics.
+- [#752](https://github.com/wetware/ww/issues/752): aggregate fuel distributions
+  and latency. Trusted native callers can inspect one Store's ledgers, desired
+  quantum, grant and physical fuel through the [fuel inspector](designs/fuel-inspector.md).
 - [#754](https://github.com/wetware/ww/issues/754): RPC durations and outcomes,
   stream activity, and other protocol/host metrics with bounded labels.
 

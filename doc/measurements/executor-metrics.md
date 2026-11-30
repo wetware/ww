@@ -100,22 +100,10 @@ readiness and a successful status request. Child Cells do not add pool slots.
 These are local production-path tests. No manual deployment or live-production
 load test was performed.
 
-## Remaining #752 work
+## Related collectors
 
-The next fuel slice must count actual applied decisions with fixed
-`policy={scheduled,oneshot}` and `decision={grant,suspend,exhausted}` labels.
-Include the initial decision in `Proc::run` and grants after epoch suspension;
-the existing observer settlement sites alone omit those events.
-
-Keep desired EWMA `quantum`, effective `authority_grant`, and installed physical
-fuel separate. Record physical installation only after successful `set_fuel`.
-`YIELD_RESERVE` is physical runtime machinery and must not increase reported
-guest authority. Consumption and one-shot total/per-epoch ledgers require their
-own definitions and conservation checks at fuel-flushed boundaries. Epoch
-callbacks remain notification-only. Preserve the test-only `FuelObserver`.
-
-Later slices cover bounded quantum/ratio distributions, consumption and ledger
-conservation, yield/suspend/resume/exhaustion outcomes, spawn latency, and sampled
-diagnostics. Benchmark compute-bound, guest I/O, mixed, and one-shot stress
-workloads against an uninstrumented baseline before instrumenting fuel hooks.
-Worker-stall detection remains separate under #390.
+The subsequent fuel metrics and inspector have separate ownership and
+publication contracts. See [Cell fuel scheduling](../designs/fuel-scheduling.md)
+and [on-demand fuel inspection](../designs/fuel-inspector.md). Worker
+heartbeats measure executor progress independently of Cell fuel. See
+[executor worker liveness](../worker-liveness.md).

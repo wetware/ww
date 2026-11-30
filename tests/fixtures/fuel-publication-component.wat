@@ -1,5 +1,4 @@
-;; Eight marked host returns settle 46 fuel units (6 * 8 - 2).
-;; The pending wait has not returned, so its tail remains unsettled.
+;; Eight ready clock reads precede the timer wait.
 (component
   (import "wasi:clocks/monotonic-clock@0.3.0" (instance $clock
     (export "now" (func (result u64)))

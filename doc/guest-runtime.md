@@ -26,9 +26,11 @@ a current-thread Tokio runtime and a `LocalSet`. Multiple Cell owners can run
 on one executor thread, but each Cell keeps an independent Store, fuel state,
 filesystem state, and transport grant.
 
-Wasmtime fuel yields and host epoch ticks control Cell-level execution. This
-policy can stop a compute-bound Cell. The policy does not provide fairness
-between child Futures inside one guest.
+Each Store carries its executor handoff allowance across fuel grants and
+epoch ticks. A positive Wasmtime refill reports a synchronized fuel balance.
+The Process requires separate evidence of an outer executor poll before it
+resets the handoff allowance. Scheduling between child Futures inside one
+guest belongs to the guest. See [Cell fuel scheduling](designs/fuel-scheduling.md).
 
 ## Async Rust guest model
 
@@ -104,8 +106,8 @@ after the generated task enters Component Model Wait.
 
 The following cases remain outside the runtime contract:
 
-- non-yielding application CPU work blocks same-Cell async progress until a
-  host fuel or epoch boundary returns control;
+- CPU work that never yields to the guest executor blocks other guest Futures.
+  The Host still enforces the Cell's metered executor handoff;
 - a genuinely synchronous import blocks its Cell;
 - pure-Rust wake sources that are invisible to P3 are unsupported;
 - detached spawn, task handles, and generic async channels are unsupported.

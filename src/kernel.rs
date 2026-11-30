@@ -533,8 +533,11 @@ impl Generation {
             _ = generation_revoked(&guard, root.cid) => return Ok(Outcome::Terminated),
             constructed = builder.build() => constructed,
         };
-        let proc = match construction {
-            Ok(proc) => proc,
+        let execution = match construction {
+            Ok(proc) => KernelExecution {
+                proc,
+                effects_close: effects.close_handle(),
+            },
             Err(error) => {
                 filesystem_completion.wait().await.map_err(|cleanup_error| {
                     anyhow::anyhow!(
@@ -572,7 +575,7 @@ impl Generation {
         let Some(identity_guard) =
             identity_state.publish(identity, guard.issued_seq, root.cid, &terminate_rx)
         else {
-            drop(proc);
+            drop(execution);
             filesystem_completion.wait().await.map_err(|error| {
                 anyhow::anyhow!("canceled kernel construction filesystem cleanup failed: {error}")
             })?;
@@ -609,10 +612,6 @@ impl Generation {
             effects.origin(),
         );
 
-        let execution = KernelExecution {
-            proc,
-            effects_close: effects.close_handle(),
-        };
         let mut proc_task = tokio::spawn(execution.run().in_current_span());
         let mut cleanup = GenerationCleanup {
             effects,
