@@ -752,6 +752,9 @@ def main():
         # Select the disposable unit's policy before startup. A single killed
         # candidate must be a terminal start failure for this control; the
         # production on-failure policy can legitimately restart and reach ready.
+        # Pinned R1 predates the unit-wide start budget required by R2.
+        # Set the fixture policy before R1 starts and before either journal exists.
+        original_unit += "\n[Unit]\nStartLimitIntervalSec=infinity\nStartLimitBurst=3\n"
         original_unit = original_unit.replace("\nRestart=on-failure\n", "\nRestart=no\n")
         owned_unit = original_unit.replace("[Service]\n", "[Service]\nTimeoutStopSec=5\nEnvironment=WW_COMPILE_WORKERS=2\n").encode()
         unit.write_bytes(owned_unit)

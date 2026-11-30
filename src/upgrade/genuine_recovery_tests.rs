@@ -405,12 +405,65 @@ fn disposable_recover_pre_stop_after_reboot() -> Result<()> {
 #[test]
 #[ignore = "requires disposable GNU ARM64 systemd and authenticated ELF fixtures"]
 fn disposable_explicit_recovery_from_restarting_candidate() -> Result<()> {
+    interrupted_candidate(false)
+}
+
+#[test]
+#[ignore = "requires disposable GNU ARM64 systemd with legacy ww.service restart settings"]
+fn disposable_legacy_restart_policy_refuses_upgrade() -> Result<()> {
+    check_policy_refusal("StartLimitIntervalSec=infinity")
+}
+
+#[test]
+#[ignore = "requires disposable GNU ARM64 systemd with an inactive SuccessAction=exit unit"]
+fn disposable_success_action_refuses_upgrade() -> Result<()> {
+    ensure!(
+        manager(&["show", "ww.service", "-p", "ActiveState", "--value"])?.trim() == "inactive",
+        "start with an inactive fixture before setup requests StopUnit"
+    );
+    check_policy_refusal("SuccessAction=none")
+}
+
+fn check_policy_refusal(expected: &str) -> Result<()> {
+    let home = home()?;
+    let old = bytes("WW_CONTAINMENT_OLD_ELF")?;
+    let candidate = bytes("WW_RECOVERY_CANDIDATE_ELF")?;
+    setup(&home, &old, None)?;
+    let mut owner = UpgradeCoordinator::open(&home)?;
+    let mut service = service::NativeService::new(&home);
+    let running = service.snapshot(end())?;
+    let refusal = owner
+        .operator_upgrade_until(&mut service, end(), || {
+            Ok(UpgradeRequest {
+                installed: signed_generation(&old, 1),
+                candidate: signed_candidate(&candidate, 2),
+                bytes: candidate.as_slice(),
+            })
+        })
+        .unwrap_err();
+    assert!(format!("{refusal:#}").contains(expected), "{refusal:#}");
+    assert_eq!(service.verify_ready(&running, end())?, running);
+    assert_eq!(std::fs::read(&owner.paths.executable)?, old);
+    assert!(!owner.paths.journal.exists());
+    println!("refused unit policy before stopping A: {refusal:#}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires disposable GNU ARM64 systemd with the generated three-start policy"]
+fn disposable_candidate_start_budget() -> Result<()> {
+    interrupted_candidate(true)
+}
+
+fn interrupted_candidate(exhaust_budget: bool) -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
     let home = home()?;
     let old = bytes("WW_CONTAINMENT_OLD_ELF")?;
     let candidate = bytes("WW_RECOVERY_CANDIDATE_ELF")?;
     let unit = home.join(".config/systemd/user/ww.service");
     let original = std::fs::read(&unit)?;
+    let previous_generation = signed_generation(&old, 1);
+    let candidate_generation = signed_generation(&candidate, 2);
     let unrelated_before = manager(&[
         "show",
         "unrelated-running.service",
@@ -428,6 +481,17 @@ fn disposable_explicit_recovery_from_restarting_candidate() -> Result<()> {
         "Result",
     ])?;
     setup(&home, &old, None)?;
+    let metadata = || -> std::io::Result<Vec<_>> {
+        [
+            "host-upgrade-retained.json",
+            "installed-release.json",
+            "installation.json",
+        ]
+        .iter()
+        .map(|name| std::fs::read(home.join(".ww").join(name)))
+        .collect()
+    };
+    let original_metadata = metadata()?;
     let mut child = Command::new(std::env::current_exe()?)
         .args([
             "--exact",
@@ -473,7 +537,36 @@ fn disposable_explicit_recovery_from_restarting_candidate() -> Result<()> {
             child.wait()?.signal() == Some(libc::SIGKILL),
             "updater did not die by SIGKILL"
         );
+        let mut owner = UpgradeCoordinator::open(&home)?;
+        let journal_bytes = std::fs::read(&owner.paths.journal)?;
+        let journal: serde_json::Value = serde_json::from_slice(&journal_bytes)?;
+        ensure!(
+            journal["work"]["transaction"]["phase"] == "Starting",
+            "interruption did not retain Starting journal"
+        );
+        ensure!(
+            std::fs::read(home.join(".ww/bin/ww"))? == candidate,
+            "installed candidate bytes changed"
+        );
+        storage::verify(&owner.paths.executable, candidate_generation.artifact())?;
+        let rollback = owner.paths.artifact(previous_generation.artifact());
+        ensure!(
+            std::fs::read(&rollback)? == old,
+            "exact rollback bytes not retained"
+        );
+        storage::verify(&rollback, previous_generation.artifact())?;
+        ensure!(
+            std::fs::read(&unit)? == original,
+            "operator unit changed before recovery"
+        );
+        ensure!(
+            manager(&["show", "ww.service", "-p", "Restart", "--value"])?.trim() == "on-failure",
+            "restart policy changed"
+        );
         first.signal(libc::SIGKILL)?;
+        if exhaust_budget {
+            manager(&["daemon-reload"])?;
+        }
         let mut last_pid = first.pid;
         for _ in 0..2 {
             let process = candidate_process(&home, last_pid, &candidate, None)?;
@@ -490,50 +583,47 @@ fn disposable_explicit_recovery_from_restarting_candidate() -> Result<()> {
             restarts.trim().parse::<u64>()? >= 2,
             "candidate did not restart twice"
         );
-        println!("genuine Wetware candidate failed three times by identity-bound SIGKILL; updater killed; NRestarts={}", restarts.trim());
-
-        let mut owner = UpgradeCoordinator::open(&home)?;
-        let journal_bytes = std::fs::read(&owner.paths.journal)?;
-        let journal: serde_json::Value = serde_json::from_slice(&journal_bytes)?;
-        ensure!(
-            journal["work"]["transaction"]["phase"] == "Starting",
-            "interruption did not retain Starting journal"
-        );
-        ensure!(
-            std::fs::read(home.join(".ww/bin/ww"))? == candidate,
-            "installed candidate bytes changed"
-        );
-        storage::verify(
-            &owner.paths.executable,
-            signed_generation(&candidate, 2).artifact(),
-        )?;
-        let rollback = owner.paths.artifact(signed_generation(&old, 1).artifact());
-        ensure!(
-            std::fs::read(&rollback)? == old,
-            "exact rollback bytes not retained"
-        );
-        storage::verify(&rollback, signed_generation(&old, 1).artifact())?;
-        ensure!(
-            std::fs::read(&unit)? == original,
-            "operator unit changed before recovery"
-        );
-        ensure!(
-            manager(&["show", "ww.service", "-p", "Restart", "--value"])?.trim() == "on-failure",
-            "restart policy changed"
-        );
-        wait_for(|| {
-            Ok(
-                manager(&["show", "ww.service", "-p", "SubState", "--value"])?.trim()
-                    == "auto-restart",
-            )
-        })?;
         println!(
-            "explicit recovery enters with SubState=auto-restart; journal bytes={}",
-            journal_bytes.len()
+            "genuine Wetware candidate failed three times by identity-bound SIGKILL; updater killed; NRestarts={}",
+            restarts.trim()
         );
-        owner.validate_recovery_executable(&signed_generation(&old, 1))?;
+
         let mut service = service::NativeService::new(&home);
-        owner.recover_until(&mut service, end())?;
+        if exhaust_budget {
+            assert_terminal_budget()?;
+            assert_eq!(std::fs::read(&owner.paths.journal)?, journal_bytes);
+            assert_eq!(metadata()?, original_metadata);
+            assert_eq!(std::fs::read(&owner.paths.executable)?, candidate);
+            assert_eq!(std::fs::read(&rollback)?, old);
+            // Use the installed CLI to acquire the lock and recover the recorded generation.
+            drop(owner);
+            let cli = Command::new(home.join(".ww/bin/ww"))
+                .args(["upgrade", "--timeout-secs", "120", "--json"])
+                .output()?;
+            println!(
+                "explicit recovery: {}",
+                String::from_utf8_lossy(&cli.stdout)
+            );
+            ensure!(cli.status.success(), "installed B recovery failed: {cli:?}");
+            let recovered: serde_json::Value = serde_json::from_slice(&cli.stdout)?;
+            assert!(recovered["selected_artifact"].is_null());
+            assert_eq!(recovered["outcome"]["action"], "restored-previous");
+            assert_eq!(
+                recovered["outcome"]["artifact"],
+                serde_json::to_value(previous_generation.artifact())?
+            );
+            assert_eq!(recovered["outcome"]["live_ready"], true);
+            owner = UpgradeCoordinator::open(&home)?;
+        } else {
+            wait_for(|| {
+                Ok(
+                    manager(&["show", "ww.service", "-p", "SubState", "--value"])?.trim()
+                        == "auto-restart",
+                )
+            })?;
+            owner.validate_recovery_executable(&previous_generation)?;
+            owner.recover_until(&mut service, end())?;
+        }
         ensure!(!owner.paths.journal.exists(), "recovery left journal");
         ensure!(
             std::fs::read(home.join(".ww/bin/ww"))? == old,
@@ -571,7 +661,32 @@ fn disposable_explicit_recovery_from_restarting_candidate() -> Result<()> {
             ])? == failed_before,
             "unrelated failed unit changed"
         );
-        println!("PASS: exact rollback bytes, running executable identity, readiness, journal removal, operator configuration, unrelated running/failed units");
+        if exhaust_budget {
+            assert_eq!(
+                owner.current_generation()?.record(),
+                previous_generation.record()
+            );
+            let outcome = owner.operator_upgrade_until(&mut service, end(), || {
+                Ok(UpgradeRequest {
+                    installed: signed_generation(&old, 1),
+                    candidate: signed_candidate(&candidate, 2),
+                    bytes: candidate.as_slice(),
+                })
+            })?;
+            assert_eq!(outcome, Outcome::Installed { live_ready: true });
+            let after = service.snapshot(end())?;
+            service.verify_ready(&after, end())?;
+            assert_eq!(
+                owner.current_generation()?.record(),
+                candidate_generation.record()
+            );
+            assert_eq!(std::fs::read(&rollback)?, old);
+            assert!(!owner.paths.journal.exists());
+            println!("fresh operator upgrade committed ready B after recovery, retained exact A");
+        }
+        println!(
+            "PASS: exact rollback bytes, running executable identity, readiness, journal removal, operator configuration, unrelated running/failed units"
+        );
         Ok(())
     })();
     if child.try_wait()?.is_none() {
@@ -579,6 +694,41 @@ fn disposable_explicit_recovery_from_restarting_candidate() -> Result<()> {
         child.wait()?;
     }
     result
+}
+
+/// A rejected restart job may increment NRestarts. Count actual executions through
+/// distinct verified candidate PIDs and check that the final activation never changes.
+fn assert_terminal_budget() -> Result<()> {
+    let property = |name| manager(&["show", "ww.service", "-p", name, "--value"]);
+    let activation = property("ActiveEnterTimestampMonotonic")?;
+    wait_for(|| Ok(property("SubState")?.trim() == "failed"))?;
+    let terminal = || -> Result<()> {
+        assert_eq!(property("ActiveState")?.trim(), "failed");
+        assert_eq!(property("SubState")?.trim(), "failed");
+        assert_eq!(property("MainPID")?.trim(), "0");
+        assert_eq!(property("ActiveEnterTimestampMonotonic")?, activation);
+        Ok(())
+    };
+    terminal()?;
+    println!(
+        "three candidate executions; terminal result={} NRestarts={}",
+        property("Result")?.trim(),
+        property("NRestarts")?.trim()
+    );
+    for operation in ["daemon-reload", "daemon-reexec"] {
+        manager(&[operation])?;
+        terminal()?;
+        let status = Command::new("systemctl")
+            .args(["--user", "restart", "ww.service"])
+            .status()?;
+        ensure!(
+            !status.success(),
+            "exhausted unit accepted restart after {operation}"
+        );
+        terminal()?;
+    }
+    std::thread::sleep(Duration::from_secs(11)); // Two 5-second RestartSec intervals.
+    terminal()
 }
 
 struct CandidateProcess {
@@ -662,7 +812,9 @@ fn candidate_process(
                 installed.ino(),
             );
             if last_mismatch.as_ref() != Some(&observation) {
-                println!("await candidate exec: pid/path/running-dev-ino/installed-dev-ino={observation:?}");
+                println!(
+                    "await candidate exec: pid/path/running-dev-ino/installed-dev-ino={observation:?}"
+                );
                 last_mismatch = Some(observation);
             }
             return Ok(false);

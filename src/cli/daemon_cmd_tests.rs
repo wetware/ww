@@ -471,6 +471,11 @@ fn renderers_keep_argument_boundaries_and_launchd_disabled_property() {
         unit.contains("ExecStart=\"/home/a b%%$$/ww\" boot --identity \"/home/a b&c/identity\"")
     );
     assert!(unit.contains("--ipfs-url \"http://127.0.0.1:45001/?x=%%20&y=$$v\""));
+    if ww::upgrade::native_linux::SUPPORTED {
+        assert!(unit.contains("\nStartLimitIntervalSec=infinity\nStartLimitBurst=3\n\n[Service]"));
+    } else {
+        assert!(!unit.contains("StartLimit"));
+    }
     // A required working directory avoids systemd's optional-home fallback.
     assert!(unit.contains("\nWorkingDirectory=%h\n"));
 }
