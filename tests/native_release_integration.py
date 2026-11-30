@@ -33,7 +33,7 @@ def verify_input_policy(verified):
             and verified.get('required_checks_success') is False,
             'input verifier did not preserve the reduced diagnostic-only policy')
     validate_pair_roles(verified['current_builds'], verified['source_roles'])
-    require(verified['slot_identities'] == {'a': 'reduced-current-R1', 'b': 'reduced-current-R0'},
+    require(verified['slot_identities'] == {'a': 'pinned-baseline', 'b': 'candidate-head'},
             'current pair slot identities differ')
     require(verified['a']['sha256'] != verified['b']['sha256'], 'current pair requires distinct executable bytes')
     for slot in ('a', 'b'):
@@ -52,14 +52,16 @@ def verify_input_policy(verified):
 
 
 EXPECTED_CHECKS = [
-    'authenticated current R1 installs without startup admission',
+    'authenticated fixture R1 installs without startup admission',
     'ordinary systemd R1 starts with loopback serving readiness',
+    'K2 refuses fresh selection of the K1 release',
     'missing and zero changed-upgrade budgets refuse without native or service mutation',
-    'current R1 to R0 commits matching provenance and readiness',
+    'failed-start: exact candidate signaled through pidfd; bounded live rollback restored ready R1',
+    'failed-start retry commits ready R2 and retains the exact R1 generation',
     'retained rollback restores R1 with measured readiness',
-    'enabled R1 to R0 to R1 preserves enablement and custom unit bytes',
+    'enabled R1 to R2 to R1 preserves enablement and custom unit bytes',
     *[fault + (': exact candidate signaled through pidfd; V3 intent retained; installed CLI recovery restored ready R1' if fault == 'updater-interrupted' else ': exact candidate signaled through pidfd; bounded live rollback restored ready R1')
-      for fault in ('readiness-timeout', 'failed-start', 'updater-interrupted')],
+      for fault in ('readiness-timeout', 'updater-interrupted')],
     'recovery retry without pending transaction preserves state',
     'exact-artifact no-op preserves provenance',
     'disabled stopped upgrade and rollback remain disabled and stopped',
@@ -71,14 +73,14 @@ EXPECTED_CHECKS = [
 ]
 # Readiness probes may repeat; all operations must appear once in this order.
 EXPECTED_COMMANDS = '''initial-service install-a daemon-register daemon-reload fault-stop-policy
- enable-before-startup enabled-before-startup start-a enabled-a upgrade-check
+ enable-before-startup enabled-before-startup start-a enabled-a noop-before-manager exact-noop noop-after-manager
+ retired-signer-check upgrade-check
  budget-before-manager missing-upgrade-budget zero-upgrade-budget budget-after-manager
- upgrade-a-b enabled-b rollback-b-a enabled-restored-a noop-before-manager exact-noop
- noop-after-manager readiness-timeout-original-manager readiness-timeout
- readiness-timeout-enabled-after-fault
- readiness-timeout-recover readiness-timeout-enabled-after-recovery
  failed-start-original-manager failed-start
  failed-start-enabled-after-fault failed-start-recover failed-start-enabled-after-recovery
+ upgrade-a-b enabled-b rollback-b-a enabled-restored-a
+ readiness-timeout-original-manager readiness-timeout readiness-timeout-enabled-after-fault
+ readiness-timeout-recover readiness-timeout-enabled-after-recovery
  updater-interrupted-original-manager updater-interrupted updater-interrupted-enabled-after-fault
  updater-interrupted-recover updater-interrupted-enabled-after-recovery recovery-idempotent
  stop-before-stopped-upgrade disable-before-stopped-upgrade disabled-before-stopped-upgrade
@@ -87,7 +89,7 @@ EXPECTED_COMMANDS = '''initial-service install-a daemon-register daemon-reload f
  corrupt-rollback-service-before corrupt-rollback corrupt-rollback-service-after ordinary-damaged-start ordinary-damaged-stop damaged-mutation-refusal
  repair-missing-ack repair-baseline repair-stopped-pid repair-disabled
  post-repair-upgrade post-repair-rollback cleanup-stop cleanup-disable cleanup-reload'''.split()
-COMMAND_EXITS = {'initial-service': (0, 4), 'missing-upgrade-budget': (1,),
+COMMAND_EXITS = {'initial-service': (0, 4), 'retired-signer-check': (1,), 'missing-upgrade-budget': (1,),
                  'zero-upgrade-budget': (2,), 'readiness-timeout': (1,), 'failed-start': (1,),
                  'updater-interrupted': (-9,), 'readiness-timeout-recover': (1,), 'failed-start-recover': (1,), 'recovery-idempotent': (1,), 'corrupt-rollback': (1,),
                  'damaged-mutation-refusal': (1,), 'repair-missing-ack': (1,)}
@@ -154,6 +156,10 @@ def validate_native_result(output, exit_code, marker, trust_sha256):
     require(probes <= observed, 'native command ledger lacks readiness observations')
     initiator = read_json(output / 'upgrade-a-b-initiator.json')
     upgrade = next(command for command in commands if command['name'] == 'upgrade-a-b')
+    failed = next(command for command in commands if command['name'] == 'failed-start')
+    require(failed['argv'] == upgrade['argv']
+            and upgrade['argv'][1:4] == ['upgrade', '--release', marker['release_b']],
+            'failed-start retry did not select the same explicit candidate')
     require(initiator.get('pid', 0) > 0 and initiator.get('uid') == os.geteuid()
             and initiator.get('pidfd_live') is True and initiator.get('process_start')
             and initiator.get('artifact_size', 0) > 0
@@ -312,6 +318,33 @@ def clear_temporary_root(path):
     require(not any(path.iterdir()), 'private fixture contents survived cleanup')
 
 
+def run_candidate_installation_suites(paths, runner, run, report, timeout_secs):
+    output = paths['output']
+    build = paths['inputs'] / 'b'
+
+    def suite(name, argv, count, budget):
+        stdout = run(name, argv, budget)
+        stderr = (output / runner.commands[-1]['stderr']).read_text()
+        report['completed'][name] = validate_unittest_output(stdout + '\n' + stderr, count)
+        runner.save('user-result.json', report)
+
+    binary, fhs = build / 'ww', build / 'fhs'
+    runner.env.update(WW_TEST_BINARY=str(binary), WW_TEST_FHS=str(fhs))
+    suite('host-install', [sys.executable, REPO / 'tests/test_host_install.py', '-v'], 21, 900)
+    del runner.env['WW_TEST_BINARY'], runner.env['WW_TEST_FHS']
+    suite('installer', [sys.executable, REPO / 'tests/test_install.py', '--binary', binary,
+                       '--fhs', fhs, '--package-tool', paths['package_tool'], '-v'], 15, 900)
+    boot_stdout = run('installed-boot', [sys.executable, REPO / 'tests/test_installed_boot.py', binary, fhs,
+                      '--authenticated', '--package-tool', paths['package_tool'],
+                      '--producer-provenance', build / 'PROVENANCE.json',
+                      '--current-build-receipt', build / 'BUILD-RECEIPT.json', '--build-profile', 'release',
+                      '--startup-timeout-secs', timeout_secs, '--evidence', output / 'boot'],
+                      600 + 5 * timeout_secs)
+    validate_boot_output(boot_stdout)
+    report['completed']['installed-boot'] = validate_boot_report(output / 'boot')
+    runner.save('user-result.json', report)
+
+
 def run_lane(args, home, paths):
     output, inputs, packages = paths['output'], paths['inputs'], paths['packages']
     inherited_umask = os.umask(0o022)
@@ -336,7 +369,7 @@ def run_lane(args, home, paths):
         package_record = native.record(packages / 'packages.json', 0)
         report['producer_required_test'] = verify_input_policy(verified)
         report['input_policy'] = verified['policy']
-        report['qualification_scope'] = 'final-head R1 forward to current-compatible R0 in a later fixture envelope; retained rollback to R1'
+        report['qualification_scope'] = 'pinned fixture R1 upgrades to candidate HEAD R2 and supports retained rollback to R1'
         report['slot_identities'] = verified['slot_identities']
         require(package_record.get('private_signer_removed') is True
                 and package_record.get('publication') is False,
@@ -353,17 +386,23 @@ def run_lane(args, home, paths):
             require(package_record[key] == marker[key], 'fixture release roots differ from root marker')
         for key in ('a', 'b'):
             require(Path(marker[key]['path']) == inputs / key / 'ww', 'marker does not name verified Host')
-        trust = packages / 'trusted-keys'
-        native.custody(trust, 0)
-        require(package_record.get('trust_sha256') == native.sha256(trust)
-                and package_record.get('package_tool_sha256') == native.sha256(paths['package_tool']),
-                'fixture public trust or package tool differs from preparation receipt')
+        trusts = {slot: packages / slot / 'trusted-keys' for slot in ('a', 'b')}
+        trust_hashes = {}
+        for slot, path in trusts.items():
+            native.custody(path, 0)
+            trust_hashes[slot] = native.sha256(path)
+            require(package_record[slot]['trust_sha256'] == trust_hashes[slot],
+                    'fixture public trust differs from preparation receipt')
+        require(trust_hashes['a'] != trust_hashes['b'], 'fixture release signers must differ')
+        require(package_record.get('package_tool_sha256') == native.sha256(paths['package_tool']),
+                'package tool differs from preparation receipt')
         # Reuse the existing executable and account custody gate before
         # executing either Host. The placeholder endpoint is only syntax-checked
         # here; the actual run below receives the isolated Kubo endpoint.
         preflight = argparse.Namespace(platform='linux-aarch64', home=str(home),
                     service_manager='systemd', release_a=package_record['release_a'],
-                    release_b=package_record['release_b'], trusted_release_keys=str(trust),
+                    release_b=package_record['release_b'], trusted_release_keys=str(trusts['b']),
+                    baseline_release_keys=str(trusts['a']),
                     ipfs_url='http://127.0.0.1:1', timeout_secs=args.timeout_secs,
                     output=str(output / 'native'))
         _, _, _, checked_marker = native.validate_arguments(preflight)
@@ -379,7 +418,7 @@ def run_lane(args, home, paths):
                    REPO / 'scripts/install.sh', *[REPO / 'tests' / name for name in
                    ('test_host_install.py', 'test_install.py', 'test_installed_boot.py',
                     'release_auth_fixture.py', 'kubo_fixture.py')]]
-        artifacts = [inputs / 'verified-inputs.json', packages / 'packages.json', trust]
+        artifacts = [inputs / 'verified-inputs.json', packages / 'packages.json', *trusts.values()]
         for key in ('a', 'b'):
             artifacts.extend([inputs / key / name for name in ('ww', 'REVISION', 'PROVENANCE.json', 'SHA256SUMS', 'BUILD-RECEIPT.json', 'candidate.json')])
             artifacts.extend(sorted(path for path in (inputs / key / 'fhs').rglob('*') if path.is_file()))
@@ -405,28 +444,8 @@ def run_lane(args, home, paths):
             runner.timeout = budget
             return runner.run(name, argv, expected=expected, deadline=deadline)
 
-        def suite(name, argv, count, budget):
-            stdout = run(name, argv, budget)
-            stderr = (output / runner.commands[-1]['stderr']).read_text()
-            report['completed'][name] = validate_unittest_output(stdout + '\n' + stderr, count)
-            runner.save('user-result.json', report)
-
         run('kubo-version', [ipfs, 'version', '--all'], 30)
-        binary, fhs = inputs / 'a/ww', inputs / 'a/fhs'
-        runner.env.update(WW_TEST_BINARY=str(binary), WW_TEST_FHS=str(fhs))
-        suite('host-install', [sys.executable, REPO / 'tests/test_host_install.py', '-v'], 21, 900)
-        del runner.env['WW_TEST_BINARY'], runner.env['WW_TEST_FHS']
-        suite('installer', [sys.executable, REPO / 'tests/test_install.py', '--binary', binary,
-                           '--fhs', fhs, '--package-tool', paths['package_tool'], '-v'], 15, 900)
-        boot_stdout = run('installed-boot', [sys.executable, REPO / 'tests/test_installed_boot.py', binary, fhs,
-                          '--authenticated', '--package-tool', paths['package_tool'],
-                          '--producer-provenance', inputs / 'a/PROVENANCE.json',
-                          '--current-build-receipt', inputs / 'a/BUILD-RECEIPT.json', '--build-profile', 'release',
-                          '--startup-timeout-secs', args.timeout_secs, '--evidence', output / 'boot'],
-                          600 + 5 * args.timeout_secs)
-        validate_boot_output(boot_stdout)
-        report['completed']['installed-boot'] = validate_boot_report(output / 'boot')
-        runner.save('user-result.json', report)
+        run_candidate_installation_suites(paths, runner, run, report, args.timeout_secs)
         # Existing suites use temporary HOME fixtures, leaving the real account
         # empty for the native qualifier's custody checks.
         with isolated_kubo() as kubo:
@@ -441,13 +460,13 @@ def run_lane(args, home, paths):
             native_argv = [sys.executable, REPO / 'scripts/qualify_native_upgrade.py',
                            '--platform', 'linux-aarch64', '--home', home, '--service-manager', 'systemd',
                            '--release-a', package_record['release_a'], '--release-b', package_record['release_b'],
-                           '--trusted-release-keys', trust, '--ipfs-url', kubo['IPFS_API'],
+                           '--baseline-release-keys', trusts['a'], '--trusted-release-keys', trusts['b'], '--ipfs-url', kubo['IPFS_API'],
                            '--timeout-secs', args.timeout_secs, '--output', output / 'native']
             run('native-qualification', native_argv, 900 + 22 * args.timeout_secs, expected=2)
             report['native_exit'] = runner.commands[-1]['exit']
             report['native_status'] = read_json(output / 'native/report.json').get('status')
             report['completed']['native'] = validate_native_result(output / 'native', report['native_exit'],
-                                                                  marker, native.sha256(trust))
+                                                                  marker, trust_hashes)
         runner.save('kubo-fixture.json', {'endpoints': kubo, 'offline': True,
                     'helper': 'tests/kubo_fixture.py:isolated_kubo', 'cleanup': 'completed'})
         unit = home / '.config/systemd/user/ww.service'

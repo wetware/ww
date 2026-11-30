@@ -13,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   rustls, and zstd. Remove two obsolete `hickory-proto` audit exceptions.
 
 ### Changed
+- Exercise the installed CLI upgrade between two `ww boot`-capable fixture Hosts
+  with independent signers. Check rollback after a failed startup and retry the same release (#739).
 - Start the foreground Host with `ww boot [OPTIONS] [MOUNT...]`. This breaking change
   frees `ww run` for Cell execution. Replace `run` in service definitions,
   container overrides, and startup scripts. Both Hosts in a managed upgrade or

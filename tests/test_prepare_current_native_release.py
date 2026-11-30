@@ -222,8 +222,8 @@ class Candidate(unittest.TestCase):
             return receipt
         with patch.object(current, 'verify_candidate', side_effect=verify), \
                 patch.object(current, 'pair_source_roles', return_value=self.roles(other)):
-            return current.combine_current(self.root, self.directory, self.revision,
-                other.root, other.directory, other.revision, output)
+            return current.combine_current(other.root, other.directory, other.revision,
+                self.root, self.directory, self.revision, output)
 
     def test_current_pair_preserves_both_actual_build_receipts(self):
         other = self.second_candidate()
@@ -234,9 +234,9 @@ class Candidate(unittest.TestCase):
         finally:
             os.umask(mask)
         self.assertEqual(result['policy'], current.PAIR_POLICY)
-        self.assertEqual(result['slot_identities'], {'a': 'reduced-current-R1', 'b': 'reduced-current-R0'})
-        self.assertEqual(result['current_builds'], {'a': self.receipt, 'b': other.receipt})
-        for slot, source in [('a', self.directory), ('b', other.directory)]:
+        self.assertEqual(result['slot_identities'], {'a': 'pinned-baseline', 'b': 'candidate-head'})
+        self.assertEqual(result['current_builds'], {'a': other.receipt, 'b': self.receipt})
+        for slot, source in [('a', other.directory), ('b', self.directory)]:
             self.assertEqual((output / (slot + '.zip')).read_bytes(), (source / 'candidate.zip').read_bytes())
             self.assertEqual(stat.S_IMODE((output / (slot + '.zip')).stat().st_mode), 0o644)
         lane.verify_input_policy(result)
@@ -255,22 +255,24 @@ class Candidate(unittest.TestCase):
     def test_pair_policy_refuses_swapped_source_profile_and_receipt(self):
         other = self.second_candidate()
         result = self.pair(other, self.root / 'pair')
-        for field in ('source', 'profile', 'receipt', 'slots'):
+        for field in ('source', 'profile', 'receipt', 'slots', 'policy'):
             broken = copy.deepcopy(result)
             if field == 'source':
-                broken['current_builds']['a']['source']['checkout_revision'] = other.revision
+                broken['current_builds']['a']['source']['checkout_revision'] = self.revision
             elif field == 'profile':
                 broken['current_builds']['b']['profile'] = 'development'
             elif field == 'receipt':
                 broken['current_builds']['a'] = broken['current_builds']['b']
-            else:
+            elif field == 'slots':
                 broken['slot_identities']['b'] = 'original-producer-B'
+            else:
+                broken['policy'] = 'pr739-reduced-current-pair-native-diagnostic-v1'
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 lane.verify_input_policy(broken)
 
     def test_pair_rejects_role_swaps_and_unpinned_local_builds_before_output(self):
         other = self.second_candidate()
-        builds = {'a': self.receipt, 'b': other.receipt}
+        builds = {'a': other.receipt, 'b': self.receipt}
         roles = self.roles(other)
         current.validate_pair_roles(builds, roles)
         for mutation in ('swap', 'older-final', 'unpinned-local', 'mixed-authority'):
@@ -278,18 +280,18 @@ class Candidate(unittest.TestCase):
             if mutation == 'swap':
                 changed = {'a': changed['b'], 'b': changed['a']}
             elif mutation == 'older-final':
-                changed['a']['ci']['revision'] = '4' * 40
+                changed['b']['ci']['revision'] = '4' * 40
             else:
                 for slot in ('a', 'b') if mutation == 'unpinned-local' else ('b',):
                     changed[slot]['ci'] = {'kind': 'local-native-diagnostic', 'revision': changed[slot]['ci']['revision']}
                 if mutation == 'unpinned-local':
-                    changed['b']['ci']['revision'] = '4' * 40
+                    changed['a']['ci']['revision'] = '4' * 40
             with self.subTest(mutation=mutation), patch.object(current, 'verify_candidate', side_effect=[changed['a'], changed['b']]), \
                     patch.object(current, 'pair_source_roles', return_value=roles):
                 output = self.root / mutation
                 with self.assertRaises(RuntimeError):
-                    current.combine_current(self.root, self.directory, self.revision,
-                        other.root, other.directory, other.revision, output)
+                    current.combine_current(other.root, other.directory, other.revision,
+                        self.root, self.directory, self.revision, output)
                 self.assertFalse(output.exists())
         local = copy.deepcopy(builds)
         for slot in ('a', 'b'):
@@ -298,11 +300,11 @@ class Candidate(unittest.TestCase):
 
     def test_ci_pair_requires_matching_real_run_job_head_and_component_context(self):
         other = self.second_candidate()
-        builds = {'a': self.receipt, 'b': other.receipt}
+        builds = {'a': other.receipt, 'b': self.receipt}
         roles = self.roles(other)
         for field in ('run_id', 'attempt', 'job', 'workflow_sha', 'workflow_ref', 'head_revision', 'head_repository'):
             changed = copy.deepcopy(builds)
-            changed['b']['ci'][field] = 999 if field in ('run_id', 'attempt') else 'different'
+            changed['a']['ci'][field] = 999 if field in ('run_id', 'attempt') else 'different'
             with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, 'context'):
                 current.validate_pair_roles(changed, roles)
         changed = copy.deepcopy(builds)
@@ -311,7 +313,7 @@ class Candidate(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'context'):
             current.validate_pair_roles(changed, roles)
         changed = copy.deepcopy(builds)
-        changed['b']['ci']['revision_kind'] = 'pull-request-head'
+        changed['a']['ci']['revision_kind'] = 'pull-request-head'
         with self.assertRaisesRegex(RuntimeError, 'source roles'):
             current.validate_pair_roles(changed, roles)
 

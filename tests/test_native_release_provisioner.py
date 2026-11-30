@@ -34,6 +34,23 @@ class IncompleteArguments(unittest.TestCase):
                     self.assertFalse(output.exists())
 
 
+class DisposableSigning(unittest.TestCase):
+    def test_partial_key_generation_discards_private_bytes(self):
+        def interrupt_key_generation(directory):
+            (Path(directory) / 'private.pem').write_bytes(b'incomplete disposable key')
+            raise RuntimeError('interrupted generation')
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            tool = root / 'test-tool'
+            tool.write_text('unused')
+            with patch.object(provision, 'generate_key', side_effect=interrupt_key_generation):
+                with self.assertRaisesRegex(RuntimeError, 'interrupted generation'):
+                    provision.Provisioner(root).packages(root / 'inputs', root / 'packages', tool)
+            self.assertEqual(list((root / 'packages').rglob('private.pem')), [])
+            self.assertFalse((root / 'packages/packages.json').exists())
+
+
 class AccountCreation(unittest.TestCase):
     def test_partial_useradd_failure_retains_exact_account_for_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -406,8 +406,15 @@ class Commands(unittest.TestCase):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         try:
             expected = MODULE.sha256(Path(f"/proc/{child.pid}/exe"))
-            receipt = MODULE.pause_verified_process(child.pid, expected, lambda *_: None,
-                time.monotonic() + 5, fault_signal=signal.SIGKILL)
+            with patch.object(MODULE, "sha256", side_effect=PermissionError):
+                with self.assertRaisesRegex(RuntimeError, "remains unreadable"):
+                    MODULE.pause_verified_process(child.pid, expected, lambda *_: None,
+                        time.monotonic() + 0.1, fault_signal=signal.SIGKILL)
+            self.assertIsNone(child.poll())
+            with patch.object(MODULE, "sha256", side_effect=[PermissionError(), expected, expected]):
+                receipt = MODULE.pause_verified_process(child.pid, expected, lambda *_: None,
+                    time.monotonic() + 5, fault_signal=signal.SIGKILL)
+            self.assertEqual(receipt["executable_permission_retries"], 1)
             self.assertEqual(child.wait(timeout=2), -signal.SIGKILL)
             self.assertEqual(receipt["signal"], "SIGKILL")
         finally:
