@@ -115,8 +115,8 @@ Startup failures after Host creation use the same epilogue. Cleanup failures are
 reported alongside the original startup error rather than replacing it.
 
 Rust callers can cancel `Host::shutdown_filesystem(&mut self)` and retry on
-the same Host. Success certifies that retained driver work finished and the
-native reaper joined. Each root's `FsCompletion` reports its cleanup result.
+the same Host. Success records that the driver task tracker reached its closed
+and empty state and the Host joined the native reaper thread. Each root's `FsCompletion` reports its cleanup result.
 Both `Host::shutdown` and `Host::shutdown_services` wait for the drain before
 signalling and joining services. Both log a drain failure. The CLI uses
 `Host::shutdown_with_result` to collect the drain error after service teardown.
