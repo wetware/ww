@@ -697,6 +697,7 @@ fn launchd_snapshot(print: &str, enabled: &str, definition: &[u8]) -> Result<Ser
     );
     let failed = fields
         .get("last exit code")
+        .filter(|value| value.as_str() != "(never exited)")
         .map(|value| value.parse::<i32>())
         .transpose()
         .context("invalid launchd last exit code")?
@@ -934,10 +935,19 @@ mod tests {
     }
 
     #[test]
+    fn launchd_first_run_has_no_previous_exit_failure() {
+        let fresh = LAUNCHD.replace("last exit code = 0", "last exit code = (never exited)");
+        let observed = launchd_snapshot(&fresh, ENABLED, b"custom plist").unwrap();
+        assert_eq!(observed.running, RunningState::Running { pid: 321 });
+        assert!(!observed.failed);
+    }
+
+    #[test]
     fn launchd_rejects_missing_ambiguous_and_duplicate_evidence() {
         for invalid in [
             String::new(),
             LAUNCHD.replace("state = running", "state = waiting"),
+            LAUNCHD.replace("last exit code = 0", "last exit code = unknown"),
             LAUNCHD.replace("\tpid = 321\n", ""),
             LAUNCHD.replace("\tpid = 321\n", "\tpid = 321\n\tpid = 456\n"),
         ] {
