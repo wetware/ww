@@ -134,8 +134,9 @@ An originally stopped service remains stopped and reports `live_ready: false`.
 A successful file restoration does not establish service readiness. A running
 service's readiness failure triggers one bounded attempt to restore the
 authenticated previous generation. The upgrade still returns its original error.
-If rollback fails, the coordinator attempts to stop the service and preserves the
-journal for explicit recovery.
+If original executable metadata is unavailable or cannot be applied, recovery
+preserves the journal before requesting a service stop. Other rollback failures
+after startup retain the bounded attempt to stop the service for explicit recovery.
 
 ## Recovery and explicit repair
 
@@ -155,6 +156,45 @@ interruption and recovery. An unready Host or changed configuration leaves the
 journal pending. For a previously stopped service, recovery requires the original
 stopped snapshot. Early recovery clears the journal without starting or stopping
 the service or selecting a release.
+
+At `Replacing`, the journal records a confirmed service stop. The receipt,
+locator and retention must still identify the original Host A. The updater
+renames the staged candidate B onto `bin/ww`, syncs `bin/`, then syncs
+`bin/.ww-host-upgrade/`. Only then does the updater record `Installed`.
+
+If the updater exits immediately after the rename, the installed path exposes B
+and the source name `replacement` is absent. Run
+`ww upgrade --timeout-secs 300` while the journal is pending. Recovery checks
+the installed bytes against the recorded generations. If B is installed,
+recovery verifies B's retained signed proof and requires the source name to
+be absent. Recovery authenticates cached A against its retained proof and
+installation receipt before requesting a service stop. Recovery restores A and
+starts it only if the journal records an originally running service.
+
+The signed release identifies executable bytes. The installation owner controls
+local permissions. Under the mutation lock, the updater reads the UID, GID and
+mode from the open A inode whose bytes it verifies for retention. It records
+those values in the private journal and applies them to the retained A inode.
+The Host must belong to the effective user and allow owner read and execute.
+Group or other write access and special mode bits are unsupported.
+
+Before stopping the service, the updater prepares the replacement inode with
+the recorded group and mode. Recovery checks the retained inode against the
+journal, prepares a private copy of A, applies and verifies its permissions,
+and syncs the copy before requesting a stop. The rename installs the prepared
+inode. Recovery checks the restored bytes, UID, GID and mode before journal
+cleanup. A caller that can no longer assign the recorded group must regain
+that authority before retrying.
+
+Older V3 journals can lack this local metadata. A recovery that needs to
+restore A or confirm a completed restoration leaves such a journal pending.
+An older Host that cannot read the extended journal requires a compatible,
+authenticated recovery executable.
+
+A process exit leaves the kernel and filesystem cache running. The executable
+rename becomes visible before either parent-directory sync. Persistence of both
+directory entries after sudden storage power loss remains unqualified. Preserve
+the pending journal if the observed files fail recovery checks.
 
 For a damaged installed executable, the authenticated shell recovery entrypoint
 can stage and run a selected recovery Host:

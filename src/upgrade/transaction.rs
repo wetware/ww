@@ -4,6 +4,7 @@ use provenance::{
     AuthenticatedGeneration, GenerationRecord, InstalledRelease, NewUpgradeCandidate,
 };
 use std::path::PathBuf;
+use storage::{ExecutableMetadata, MetadataRefusal};
 
 /// An explicit upgrade requires current independent authentication for the candidate.
 ///
@@ -105,6 +106,10 @@ struct NativeJournal {
     after: NativeTuple,
     retained_before: Vec<u8>,
     retained_after: Vec<u8>,
+    // Private journal evidence for the original Host. Older V3 writers did
+    // not record POSIX metadata; never infer it from a visible candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executable_metadata: Option<ExecutableMetadata>,
     service: ServiceSnapshot,
     stop_intent: bool,
     quiesced: Option<ServiceSnapshot>,
@@ -155,6 +160,11 @@ impl Record {
     }
 }
 impl NativeJournal {
+    fn original_metadata(&self) -> Result<ExecutableMetadata> {
+        self.executable_metadata
+            .context("original executable ownership and permissions unavailable; preserve journal")
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.transaction_id != [0; 32] && (1..=30_000).contains(&self.cleanup_timeout_millis),
@@ -286,6 +296,7 @@ fn locator(generation: &GenerationRecord) -> Result<Vec<u8>> {
     )?)?)
 }
 fn proof_generation(paths: &Paths, record: &GenerationRecord) -> Result<AuthenticatedGeneration> {
+    paths.validate_proof_directory()?;
     let proof = record
         .proof
         .verify(&storage::read_proof(&paths.proof(&record.proof)?)?)?;
@@ -335,9 +346,12 @@ fn validate_mixed(paths: &Paths, j: &NativeJournal) -> Result<()> {
         (&paths.retained, &j.retained_before, &j.retained_after),
     ] {
         let actual = storage::read_private_record(path)?.context("transaction metadata missing")?;
+        // Receipt, locator and retention are first updated after service verification.
         ensure!(
-            &actual == before || &actual == after,
-            "transaction metadata changed outside recorded operation"
+            &actual == before || (j.phase != NativePhase::Replacing && &actual == after),
+            "transaction metadata inconsistent with {:?}: {}",
+            j.phase,
+            path.display()
         );
     }
     proof_generation(paths, &j.before.generation)?;
@@ -414,11 +428,13 @@ impl UpgradeCoordinator {
         }
         let before = service.snapshot(end)?;
         self.preflight(service, &before, end)?;
+        let metadata = ExecutableMetadata::capture(&storage::open_read(&self.paths.executable)?)?;
         let temporary = tempfile::tempdir()?;
-        storage::stage(
+        storage::stage_file(
             request.bytes,
             &temporary.path().join("candidate"),
             candidate.artifact(),
+            Some(metadata),
         )?;
         check_deadline(end)?;
         ensure!(
@@ -500,9 +516,11 @@ impl UpgradeCoordinator {
         }
         let snapshot = service.snapshot(end)?;
         self.preflight(service, &snapshot, end)?;
+        let original = storage::open_read(&self.paths.executable)?;
+        let metadata = ExecutableMetadata::capture(&original)?;
         // Stream and verify the candidate; no candidate buffering or execution.
         let stage = self.paths.store.join("stage");
-        let digest = storage::stage(bytes, &stage, candidate.artifact())?;
+        let digest = storage::stage_file(bytes, &stage, candidate.artifact(), Some(metadata))?;
         check_deadline(end)?;
         storage::rename(&stage, &self.paths.artifact(candidate.artifact()))?;
         retain_proof(&self.paths, &candidate)?;
@@ -527,6 +545,7 @@ impl UpgradeCoordinator {
             after,
             retained_before,
             retained_after,
+            executable_metadata: Some(metadata),
             service: snapshot,
             stop_intent: false,
             quiesced: None,
@@ -534,10 +553,11 @@ impl UpgradeCoordinator {
         };
         j.save(&self.paths)?;
         checkpoint("native.staging")?;
-        storage::stage(
-            storage::open_read(&self.paths.executable)?,
+        storage::stage_file(
+            original,
             &stage,
             &j.before.generation.artifact,
+            Some(metadata),
         )?;
         storage::rename(&stage, &self.paths.artifact(&j.before.generation.artifact))?;
         j.phase(&self.paths, NativePhase::Ready)?;
@@ -546,10 +566,20 @@ impl UpgradeCoordinator {
             "service changed before quiescence"
         );
         service.preflight(&j.service, end)?;
+        let replacement = self.paths.store.join("replacement");
+        storage::stage_file(
+            storage::open_read(&self.paths.artifact(&j.after.generation.artifact))?,
+            &replacement,
+            &j.after.generation.artifact,
+            Some(metadata),
+        )?;
+        metadata.verify(&storage::open_read(&self.paths.executable)?)?;
+        check_deadline(end)?;
         self.stop_native(service, &mut j, end)?;
         validate_mixed(&self.paths, &j)?;
         j.phase(&self.paths, NativePhase::Replacing)?;
-        self.install_cached(&j.after.generation.artifact, end)?;
+        check_deadline(end)?;
+        storage::rename(&replacement, &self.paths.executable)?;
         j.phase(&self.paths, NativePhase::Installed)?;
         if j.operation == Operation::Rollback {
             service.reset_failed(&j.service, &self._lock, end)?;
@@ -678,8 +708,7 @@ impl UpgradeCoordinator {
                 return Ok(false);
             }
             let end = deadline(Duration::from_millis(j.cleanup_timeout_millis))?;
-            let result = self.recover_inner(service, end);
-            self.contain_failure(service, result)?;
+            self.recover_until(service, end)?;
             Ok(true)
         })();
         match rollback {
@@ -696,6 +725,9 @@ impl UpgradeCoordinator {
         let Err(error) = result else {
             return result;
         };
+        if error.is::<MetadataRefusal>() {
+            return Err(error);
+        }
         let cleanup = (|| -> Result<bool> {
             let Some(Record {
                 work: Work::Native(mut j),
@@ -778,14 +810,6 @@ impl UpgradeCoordinator {
         service: &mut impl ServiceControl,
         end: Instant,
     ) -> Result<Outcome> {
-        let result = self.recover_inner(service, end);
-        self.contain_failure(service, result)
-    }
-    fn recover_inner(
-        &mut self,
-        service: &mut impl ServiceControl,
-        end: Instant,
-    ) -> Result<Outcome> {
         check_deadline(end)?;
         self._lock.reject_pending_image()?;
         let Some(bytes) = storage::read_private_record(&self.paths.journal)? else {
@@ -797,7 +821,7 @@ impl UpgradeCoordinator {
             return self.recover_legacy_early();
         }
         let record = read_record(&self.paths)?.context("journal missing")?;
-        let mut j = match record.work {
+        let j = match record.work {
             Work::Baseline(mut baseline) => {
                 self.finish_baseline(&mut baseline, end)?;
                 return Ok(Outcome::Recovered {
@@ -808,6 +832,22 @@ impl UpgradeCoordinator {
             }
             Work::Native(j) => j,
         };
+        if j.stop_intent && j.phase != NativePhase::Committed {
+            let metadata = j.original_metadata()?;
+            let cached = storage::open_read(&self.paths.artifact(&j.before.generation.artifact))?;
+            metadata.verify(&cached)?;
+        }
+        // Only an admitted native recovery can request a containment stop.
+        let result = self.recover_native(service, *j, end);
+        self.contain_failure(service, result)
+    }
+
+    fn recover_native(
+        &self,
+        service: &mut impl ServiceControl,
+        mut j: NativeJournal,
+        end: Instant,
+    ) -> Result<Outcome> {
         validate_mixed(&self.paths, &j)?;
         if matches!(j.phase, NativePhase::Committed | NativePhase::Restored) {
             let committed = j.phase == NativePhase::Committed;
@@ -821,6 +861,10 @@ impl UpgradeCoordinator {
                 storage::read_private_record(&self.paths.retained)?.as_ref() == Some(retained),
                 "terminal native retention changed"
             );
+            if !committed {
+                j.original_metadata()?
+                    .verify(&storage::open_read(&self.paths.executable)?)?;
+            }
             self.verify_terminal(service, &j, end)?;
             self.finish_native()?;
             return Ok(Outcome::Recovered {
@@ -856,23 +900,33 @@ impl UpgradeCoordinator {
                 live_ready: false,
             });
         }
-        // Validate rollback bytes before stopping or replacing anything.
-        storage::verify(
-            &self.paths.artifact(&j.before.generation.artifact),
+        let metadata = j.original_metadata()?;
+        self.validate_rollback_files(&j)?;
+        let rollback = storage::open_read(&self.paths.artifact(&j.before.generation.artifact))?;
+        // The private transaction owns this scratch path across retries. Keep
+        // "replacement" absent after B's rename, even if this process exits.
+        let restore = self
+            .paths
+            .store
+            .join(format!("restore-{}", hex::encode(j.transaction_id)));
+        storage::stage_file(
+            rollback,
+            &restore,
             &j.before.generation.artifact,
+            Some(metadata),
         )?;
-        ensure!(
-            storage::verify(&self.paths.executable, &j.before.generation.artifact).is_ok()
-                || storage::verify(&self.paths.executable, &j.after.generation.artifact).is_ok(),
-            "installed executable matches neither recorded generation"
-        );
+        check_deadline(end)?;
         self.stop_native(service, &mut j, end)?;
         j.phase(&self.paths, NativePhase::Restoring)?;
-        self.install_cached(&j.before.generation.artifact, end)?;
+        check_deadline(end)?;
+        storage::rename(&restore, &self.paths.executable)?;
+        metadata.verify(&storage::open_read(&self.paths.executable)?)?;
         write_tuple(&self.paths, &j.before, &j.retained_before)?;
         service.reset_failed(&j.service, &self._lock, end)?;
         let live = self.start_if_running(service, &j.service, end, || Ok(()))?;
         check_deadline(end)?;
+        verify_tuple(&self.paths, &j.before)?;
+        metadata.verify(&storage::open_read(&self.paths.executable)?)?;
         j.phase(&self.paths, NativePhase::Restored)?;
         self.finish_native()?;
         Ok(Outcome::Recovered {
@@ -880,6 +934,53 @@ impl UpgradeCoordinator {
             action: RecoveryAction::RestoredPrevious,
             live_ready: matches!(live, RunningState::Running { .. }),
         })
+    }
+    fn validate_rollback_files(&self, j: &NativeJournal) -> Result<()> {
+        let rollback_digest = storage::verify(
+            &self.paths.artifact(&j.before.generation.artifact),
+            &j.before.generation.artifact,
+        )?;
+        let installed_a =
+            storage::verify(&self.paths.executable, &j.before.generation.artifact).is_ok();
+        if j.phase != NativePhase::Replacing {
+            if !installed_a {
+                storage::verify(&self.paths.executable, &j.after.generation.artifact)
+                    .context("installed executable matches neither recorded generation")?;
+            }
+            return Ok(());
+        }
+
+        ensure!(
+            rollback_digest == Receipt::decode(&j.before.receipt)?.executable_digest(),
+            "retained executable differs from the original installation receipt"
+        );
+        validate_snapshot(&j.service, &self.paths.executable)?;
+        ensure!(
+            !storage::exists(&self.paths.store.join("stage"))?,
+            "unexpected stage file during executable replacement"
+        );
+        let metadata = j.original_metadata()?;
+        metadata.verify(&storage::open_read(&self.paths.executable)?)?;
+        // Before the rename, B is complete at the source. Afterwards only the
+        // destination names B. Both inodes were prepared with A's permissions.
+        let replacement = self.paths.store.join("replacement");
+        let candidate = if installed_a {
+            metadata.verify(&storage::open_read(&replacement)?)?;
+            &replacement
+        } else {
+            ensure!(
+                !storage::exists(&replacement)?,
+                "unexpected replacement file after executable rename"
+            );
+            &self.paths.executable
+        };
+        proof_generation(&self.paths, &j.after.generation)?;
+        ensure!(
+            storage::verify(candidate, &j.after.generation.artifact)?
+                == Receipt::decode(&j.after.receipt)?.executable_digest(),
+            "candidate differs from the recorded candidate receipt"
+        );
+        Ok(())
     }
     fn recover_legacy_early(&self) -> Result<Outcome> {
         let j = self.pending_recovery()?.context("legacy journal missing")?;
