@@ -449,8 +449,7 @@ impl ExecutorPool {
             n
         };
 
-        // Create one Engine and one published epoch clock for the pool. Every
-        // The Store uses this paired clock for epoch renewal.
+        // Every Store in the pool uses this Engine and its paired epoch clock.
         let (runtime_engine, epoch_publisher) =
             cell::engine::runtime_engine_with_fuel_metrics(fuel_metrics)
                 .map_err(|e| anyhow::anyhow!("failed to create shared wasmtime engine: {e}"))?;
