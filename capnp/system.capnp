@@ -67,13 +67,13 @@ interface Membrane @0xdb52c25106bc2c5e {
 
 interface Runtime {
   load @0 (wasm :Data) -> (executor :Executor);
-  # Compile or retrieve a cached executor bound to the supplied WASM bytes.
+  # Compile or retrieve cached code and return an Executor bound to the supplied WASM bytes.
 }
 
 struct FuelPolicy {
   union {
     scheduled @0 :Void;
-    # No cumulative lifetime or per-epoch limit. The Store still meters
+    # Inherit both Executor ceilings. The Store still meters
     # guest work and enforces executor handoffs.
 
     oneshot @1 :OneshotFuel;
@@ -98,6 +98,13 @@ struct OneshotFuel {
   # to this range once, before the first grant. Both balances cap every grant.
 }
 
+struct FuelLimit {
+  union {
+    inherit @0 :Void;
+    restrictTo @1 :UInt64;
+  }
+}
+
 interface Executor {
   spawn @0 (
     args :List(Text),
@@ -117,6 +124,14 @@ interface Executor {
   # Return the canonical CIDv1/raw/BLAKE3-256 identity of this Executor's WASM bytecode.
   # This does not identify a deployment/image root, execution environment, or Process instance.
   # Check supportsPipedStderr before requesting pipeStderr on an unknown Executor.
+
+  withLimits @2 (
+    lifetime :FuelLimit,
+    perEpoch :FuelLimit
+  ) -> (executor :Executor);
+  # Derive a repeatable Executor for the same bytecode. Each restriction
+  # intersects the corresponding ceiling. An omitted limit inherits it.
+  # Zero lifetime permits no execution. Zero perEpoch rejects derivation.
 }
 
 interface StreamListener {

@@ -199,6 +199,20 @@ async fn run_requires_a_matching_live_grant() {
             std::fs::write(dir.path().join("spin.wasm"), &bytes).unwrap();
             std::fs::write(dir.path().join("other.wasm"), b"invalid wasm").unwrap();
             let executor = load(&runtime, &bytes).await;
+            // A matching CID must still use the exact capability that was granted.
+            let mut request = executor.with_limits_request();
+            request.get().init_lifetime().set_restrict_to(0);
+            let view = request
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_executor()
+                .unwrap();
+            let output = invoke(dir.path(), "./spin.wasm", &[], Some(view), b"").await;
+            assert_refused(output, "spawn");
             let invalid = load(&runtime, b"invalid wasm").await;
             let (_, epoch) = watch::channel(authority::Epoch::zero());
             let wrong_host = capnp_rpc::new_client(authority::MembraneServer::new(

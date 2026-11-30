@@ -546,7 +546,18 @@ async fn real_p3_delayed_output_uses_supplied_membrane_and_completes() {
     };
     tokio::task::LocalSet::new()
         .run_until(async {
-            let prepared = PreparedExecutor::new(&wasm).await;
+            let mut prepared = PreparedExecutor::new(&wasm).await;
+            let metrics = prepared.engine.runtime_engine().fuel_metrics();
+            // Both the observing proxy and the stream listener use legacy spawn.
+            let mut restrict = prepared.executor.with_limits_request();
+            restrict.get().init_lifetime().set_restrict_to(u64::MAX);
+            restrict.get().init_per_epoch().set_restrict_to(u64::MAX);
+            let derived = restrict
+                .send()
+                .promise
+                .await
+                .expect("derive listener target");
+            prepared.executor = derived.get().unwrap().get_executor().unwrap();
             let mut h = Harness::new(prepared, false).await;
             let mut stream = h.open().await;
             stream.write_all(b"request").await.expect("peer input");
@@ -584,6 +595,9 @@ async fn real_p3_delayed_output_uses_supplied_membrane_and_completes() {
             assert!(tail.is_empty());
             assert_eq!(bounded(child.exit).await.unwrap().unwrap(), 0);
             budget_released(&h.budget, 0).await;
+            let settled = metrics.snapshot_by_limits();
+            assert!(settled.both.settled_units > 0);
+            assert_eq!(settled.none.settled_units, 0);
         })
         .await;
 }

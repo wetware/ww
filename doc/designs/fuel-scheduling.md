@@ -18,6 +18,13 @@ grant.
 | Absent | Finite | Suspend ongoing work until a new epoch opens. |
 | Finite | Finite | Check lifetime exhaustion first. Suspend ongoing work if only epoch authority is depleted. |
 
+`Executor.withLimits` intersects each requested `restrictTo` with the
+receiving Executor's corresponding ceiling. Omission and `inherit` preserve
+that ceiling. A zero epoch restriction fails before the caller receives a
+derived capability. Each successful spawn initializes independent Store
+balances from the effective limits. Derivation alone starts no Cell.
+See [delegating fuel authority](../capabilities.md#delegate-per-cell-fuel-authority).
+
 An installation consists of a logical grant and additional physical fuel.
 For a grant of 1,337 and a reserve of 1,024, Wasmtime receives 2,361 units.
 The scheduler records the installation after both engine setters succeed.
@@ -34,12 +41,13 @@ interval or replacing a grant preserves the chosen quantum.
 
 | Input to `Executor.spawn` | Authority and tuning |
 | --- | --- |
-| Omitted policy or `scheduled` | Both limits are absent. The desired quantum is 1,000,000. |
+| Omitted policy or `scheduled` | Inherit both Executor ceilings. The desired quantum is 1,000,000. |
 | `oneshot.totalBudget` | Finite lifetime authority, including when the caller supplies zero or `u64::MAX`. Zero rejects executable instantiation. |
 | `oneshot.maxPerEpoch` | Cumulative allowance for each epoch and upper bound for the desired quantum. Zero selects 10,000,000. Positive values are capped at 10,000,000. |
 | `oneshot.minPerEpoch` | Lower bound for the desired quantum. Zero selects 10,000. The effective lower bound is capped at the effective `maxPerEpoch`, including when that cap is below 10,000. |
 
-Both wire parameters remain supported. A bounded spawn clamps 1,000,000 to the
+Intersect both normalized oneshot limits with the receiving Executor’s ceilings.
+For tuning, a legacy oneshot spawn clamps 1,000,000 to the
 normalized range before the first grant. Previously the first desired quantum
 was always 1,000,000, and the range governed subsequent adjustments. For example,
 a floor of 2,000,000 and an epoch limit of 5,000,000 now select 2,000,000
@@ -162,15 +170,36 @@ can certify exit.
 ## Applied decision metrics
 
 `ww_fuel_decisions_total{policy,decision}` has six Host-lifetime series.
-The policy labels are `scheduled` and `oneshot`.
+A Store with two unbounded dimensions maps to `scheduled`. Any finite
+dimension maps to `oneshot`, including a finite lifetime of zero.
+`ww_fuel_decisions_by_limits_total{limits,decision}` splits the same decisions
+into 12 series. The `limits` values identify the effective finite ceilings
+after derivation and legacy spawn normalization.
+
+| `limits` | Lifetime | Per epoch | Legacy `policy` |
+| --- | --- | --- | --- |
+| `none` | unbounded | unbounded | `scheduled` |
+| `lifetime` | finite | unbounded | `oneshot` |
+| `epoch` | unbounded | finite | `oneshot` |
+| `both` | finite | finite | `oneshot` |
+
+Use `limits=~"lifetime|both"` to select Stores with finite lifetime authority.
+
 The `grant` decision counts successful installations. Intermediate rearming
 installs no new grant. The `suspend` decision counts a real epoch wait once,
 across repeated polls. The `exhausted` decision counts the terminal
-lifetime-exhaustion error. All six series exist before the first invocation.
+lifetime-exhaustion error. Each family exposes all its series at startup.
+Derivation alone increments no counter.
 
 ## Settled fuel consumption metrics
 
 `ww_fuel_settled_units_total{policy}` has two Host-lifetime series.
+`ww_fuel_settled_units_by_limits_total{limits}` splits the same physical spend
+into the four shapes above. The Host records each amount once. The exporter
+samples each exact counter once per scrape, then adds the finite buckets
+modulo 2^64 for the legacy `oneshot` series. The same projection applies
+to each decision. Query one metric family for each quantity.
+
 Each Store accumulates exact physical spend locally. It publishes pending
 amounts after 256 exact settlements, when opening an epoch, before suspension
 or exhaustion, on invocation finalization and when its writer drops. A scrape

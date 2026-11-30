@@ -419,6 +419,18 @@ async fn exercise_booted_host() {
     let executor: executor::Client =
         authority::get_extra(&graft.get_extras().unwrap(), "command.executor").unwrap();
     assert!(executor.bytecode_cid_request().send().promise.await.is_ok());
+    let refused = executor.with_limits_request().send();
+    let dependent = refused.pipeline.get_executor().spawn_request().send();
+    let error = refused
+        .promise
+        .await
+        .err()
+        .expect("command profile denies derivation");
+    assert_eq!(
+        ::membrane::denied_method_key(&error),
+        Some((<executor::Client as capnp::traits::HasTypeId>::TYPE_ID, 2))
+    );
+    assert!(dependent.promise.await.is_err());
 
     fs::write(layer.join("generation.txt"), "next").unwrap();
     let next = kubo.add_dir(&layer).await.unwrap();

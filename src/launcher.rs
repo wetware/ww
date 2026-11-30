@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -22,7 +23,9 @@ use ::authority::EpochGuard;
 
 use crate::services::CompileRequest;
 use crate::system_capnp;
-use cell::proc::{FuelObserver, FuelScheduler};
+#[cfg(test)]
+use cell::proc::FuelScheduler;
+use cell::proc::{FuelLimits, FuelObserver};
 use cell::{Builder, Proc, Program};
 use rpc::{
     cleanup_channel, graft, ByteStreamImpl, CachePolicy, CleanupPublisher, ProcessBootstrapControl,
@@ -40,8 +43,16 @@ mod stderr;
 use stderr::ChildStderr;
 
 #[cfg(test)]
+#[path = "launcher_fuel_tests.rs"]
+mod fuel_tests;
+
+#[cfg(test)]
 #[path = "launcher_tracing_tests.rs"]
 mod tracing_tests;
+
+#[cfg(test)]
+#[path = "launcher_compat_tests.rs"]
+mod compat_tests;
 
 #[cfg(test)]
 #[path = "launcher_outbound_tests.rs"]
@@ -63,9 +74,8 @@ pub fn rpc_eof_fallback_count() -> u64 {
 /// The Runtime capability: compiles WASM and returns attenuated Executors.
 ///
 /// **OCAP discipline**: Runtime is the powerful capability (can load any binary).
-/// Executor is the attenuated capability (bound to one binary, can only spawn
-/// instances). Compilation and executor caching remain implementation details
-/// behind Runtime; Executors carry no Runtime or ambient host authority.
+/// An Executor can spawn instances of one image and derive restricted Executors.
+/// Runtime owns compilation and caching. Executors carry no Runtime capability.
 pub struct RuntimeImpl {
     wasm_debug: bool,
     guard: EpochGuard,
@@ -105,15 +115,18 @@ impl RuntimeImpl {
         component: Option<Arc<wasmtime::component::Component>>,
     ) -> system_capnp::executor::Client {
         capnp_rpc::new_client(ExecutorImpl {
-            bytecode,
-            component,
-            runtime_engine: self.runtime_engine.clone(),
-            wasm_debug: self.wasm_debug,
-            guard: self.guard.clone(),
-            pinset_cache: self.pinset_cache.clone(),
-            filesystem_resources: Arc::clone(&self.filesystem_resources),
-            fuel_observer: self.fuel_observer.clone(),
-            outbound_registry: self.outbound_registry.clone(),
+            limits: FuelLimits::default(),
+            image: capnp::capability::Rc::new(ExecutorImage {
+                bytecode,
+                component,
+                runtime_engine: self.runtime_engine.clone(),
+                wasm_debug: self.wasm_debug,
+                guard: self.guard.clone(),
+                pinset_cache: self.pinset_cache.clone(),
+                filesystem_resources: Arc::clone(&self.filesystem_resources),
+                fuel_observer: self.fuel_observer.clone(),
+                outbound_registry: self.outbound_registry.clone(),
+            }),
         })
     }
 }
@@ -379,6 +392,12 @@ impl system_capnp::runtime::Server for RuntimeImpl {
 /// which solves the WAGI CGI env var problem (per-request env vars like
 /// REQUEST_METHOD, PATH_INFO, etc.).
 pub struct ExecutorImpl {
+    image: capnp::capability::Rc<ExecutorImage>,
+    limits: FuelLimits,
+}
+
+/// Resources and issuance epoch shared by every native view of this image.
+struct ExecutorImage {
     bytecode: Arc<Vec<u8>>,
     component: Option<Arc<wasmtime::component::Component>>,
     runtime_engine: cell::engine::RuntimeEngine,
@@ -617,7 +636,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
         params: system_capnp::executor::SpawnParams,
         mut results: system_capnp::executor::SpawnResults,
     ) -> Promise<(), capnp::Error> {
-        pry!(self.guard.check());
+        pry!(self.image.guard.check());
 
         let params = pry!(params.get());
         let args = read_text_list_result(params.get_args());
@@ -626,12 +645,12 @@ impl system_capnp::executor::Server for ExecutorImpl {
 
         // An omitted policy reads as the Cap'n Proto default, scheduled @0.
         let fuel_scheduler = match pry!(pry!(params.get_fuel_policy()).which()) {
-            system_capnp::fuel_policy::Scheduled(()) => None,
-            system_capnp::fuel_policy::Oneshot(Ok(oneshot)) => Some(FuelScheduler::new_oneshot(
+            system_capnp::fuel_policy::Scheduled(()) => self.limits.scheduled(),
+            system_capnp::fuel_policy::Oneshot(Ok(oneshot)) => self.limits.oneshot(
                 oneshot.get_total_budget(),
                 oneshot.get_max_per_epoch(),
                 oneshot.get_min_per_epoch(),
-            )),
+            ),
             system_capnp::fuel_policy::Oneshot(Err(e)) => {
                 return Promise::err(capnp::Error::failed(format!(
                     "invalid oneshot fuel policy: {e}"
@@ -648,14 +667,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
         }
         let child_membrane = pry!(params.get_membrane());
 
-        let bytecode = self.bytecode.clone();
-        let component = self.component.clone();
-        let runtime_engine = self.runtime_engine.clone();
-        let wasm_debug = self.wasm_debug;
-        let pinset_cache = self.pinset_cache.clone();
-        let fuel_observer = self.fuel_observer.clone();
-        let filesystem_resources = Arc::clone(&self.filesystem_resources);
-        let outbound_registry = self.outbound_registry.clone();
+        let image = self.image.clone();
 
         // A spawned child has its own lifetime and identity. Unlike the named
         // ExecutorPool owner (`cell_name`), each child gets a process-local ID.
@@ -669,9 +681,11 @@ impl system_capnp::executor::Server for ExecutorImpl {
         span.follows_from(tracing::Span::current());
         let child_span = span.clone();
         let future = async move {
-            let effects = outbound_registry.register()?;
-            let cell_resources =
-                cache::CellResources::new(filesystem_resources, cache::CellLimits::default());
+            let effects = image.outbound_registry.register()?;
+            let cell_resources = cache::CellResources::new(
+                image.filesystem_resources.clone(),
+                cache::CellLimits::default(),
+            );
             let filesystem = cell::FilesystemOwnership::try_new(cell_resources)
                 .map_err(|error| capnp::Error::overloaded(error.to_string()))?;
             let (host_stderr, guest_stderr) = io::duplex(stderr::PIPE_BYTES);
@@ -684,25 +698,23 @@ impl system_capnp::executor::Server for ExecutorImpl {
             // All cells get data_streams + membrane RPC.
             // stdin/stdout semantics vary by cell type (wire protocol, CGI,
             // or shutdown signal), but the WIT membrane channel is universal.
-            let program = match component {
-                Some(component) => Program::Precompiled(component),
-                None => Program::Bytes((*bytecode).clone()),
+            let program = match &image.component {
+                Some(component) => Program::Precompiled(component.clone()),
+                None => Program::Bytes((*image.bytecode).clone()),
             };
             let (mut builder, mut handles) =
                 Builder::ordinary(program, guest_stdin, guest_stdout, guest_stderr, filesystem);
             builder = builder
-                .with_runtime_engine(runtime_engine)
+                .with_fuel_scheduler(fuel_scheduler)
+                .with_runtime_engine(image.runtime_engine.clone())
                 .with_env(env)
                 .with_args(args)
-                .with_wasm_debug(wasm_debug);
-            if let Some(est) = fuel_scheduler {
-                builder = builder.with_fuel_scheduler(est);
+                .with_wasm_debug(image.wasm_debug);
+            if let Some(observer) = &image.fuel_observer {
+                builder = builder.with_fuel_observer(observer.clone());
             }
-            if let Some(observer) = fuel_observer {
-                builder = builder.with_fuel_observer(observer);
-            }
-            if let Some(pinset_cache) = pinset_cache {
-                builder = builder.with_cache(cache::CacheMode::Shared(pinset_cache));
+            if let Some(pinset_cache) = &image.pinset_cache {
+                builder = builder.with_cache(cache::CacheMode::Shared(pinset_cache.clone()));
             }
 
             let filesystem_completion = builder.filesystem_completion();
@@ -836,11 +848,43 @@ impl system_capnp::executor::Server for ExecutorImpl {
         _params: system_capnp::executor::BytecodeCidParams,
         mut results: system_capnp::executor::BytecodeCidResults,
     ) -> Promise<(), capnp::Error> {
-        pry!(self.guard.check());
-        let cid = cell::routing_key::derive(&self.bytecode);
+        pry!(self.image.guard.check());
+        let cid = cell::routing_key::derive(&self.image.bytecode);
         results.get().set_cid(cid.to_string());
         results.get().set_supports_piped_stderr(true);
         Promise::ok(())
+    }
+
+    fn with_limits(
+        self: capnp::capability::Rc<Self>,
+        params: system_capnp::executor::WithLimitsParams,
+        mut results: system_capnp::executor::WithLimitsResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.image.guard.check());
+        let params = pry!(params.get());
+        let lifetime = pry!(read_limit(pry!(params.get_lifetime())));
+        let per_epoch = pry!(read_limit(pry!(params.get_per_epoch())));
+        let per_epoch = pry!(per_epoch
+            .map(|n| NonZeroU64::new(n).ok_or_else(|| {
+                capnp::Error::failed("executor.withLimits: perEpoch must be positive".into())
+            }))
+            .transpose());
+        let limits = self.limits.intersect(FuelLimits {
+            lifetime,
+            per_epoch,
+        });
+        results.get().set_executor(capnp_rpc::new_client(Self {
+            image: self.image.clone(),
+            limits,
+        }));
+        Promise::ok(())
+    }
+}
+
+fn read_limit(limit: system_capnp::fuel_limit::Reader<'_>) -> capnp::Result<Option<u64>> {
+    match limit.which()? {
+        system_capnp::fuel_limit::Inherit(()) => Ok(None),
+        system_capnp::fuel_limit::RestrictTo(n) => Ok(Some(n)),
     }
 }
 

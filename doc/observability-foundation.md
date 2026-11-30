@@ -24,10 +24,11 @@ Current source and the issue history establish the integration described here.
 
 ## Existing production metrics
 
-`src/metrics.rs` renders 13 pre-existing families from live collectors:
+`src/metrics.rs` exposes the following fuel, cache, lifecycle and executor metrics from live collectors.
 
-- Fuel decisions and settled units: `ww_fuel_decisions_total`,
-  `ww_fuel_settled_units_total`.
+- Fuel decisions and settled units by legacy policy use `ww_fuel_decisions_total`
+  and `ww_fuel_settled_units_total`. For the finite dimensions of each Store,
+  use `ww_fuel_decisions_by_limits_total` and `ww_fuel_settled_units_by_limits_total`.
 - Compilation cache: `ww_wasmtime_cache_state`, `ww_wasmtime_cache_hits_total`,
   `ww_wasmtime_cache_stores_total`, `ww_wasmtime_component_compilations_total`.
 - Compilation lifecycle: `ww_wasmtime_component_compile_total`,
@@ -37,7 +38,7 @@ Current source and the issue history establish the integration described here.
 - Executor admission and lifetime: `ww_executor_cell_slots`,
   `ww_executor_spawn_admissions_total`, `ww_executor_cell_terminations_total`.
 
-Labels are fixed policy, decision, cache-state, outcome, and histogram-bound
+Labels are fixed policy, limits, decision, cache-state, outcome, and histogram-bound
 sets. No peer, Cell, CID, or capability labels are needed. Executor `completed`
 means the factory future returned. Settled fuel counts exact physical debits,
 including exact terminal retirements. A live Store can have unpublished

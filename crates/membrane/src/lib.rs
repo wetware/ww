@@ -15,9 +15,9 @@
 //!
 //! Directions handled: caps flowing OUT of the membrane (results, pipelines,
 //! resolution) are re-wrapped as above. Caps flowing INTO the membrane
-//! (request params) are unwrapped only when they share the receiving
-//! membrane's boundary lineage, restoring the identity that backend originally
-//! exported. Caps from another session or tenant boundary remain wrapped — a
+//! (request params) recover their exported identity only on same-lineage
+//! reentry through an identity-restoring membrane. A boundary created by
+//! [`membrane_with_guarded_handoff`] keeps the policy on these parameters. Caps from another session or tenant boundary remain wrapped — a
 //! process-global registry match is never sufficient authority to strip them.
 //! Other foreign caps pass through unchanged because a parameter is
 //! caller-granted authority, not something the outbound policy attenuates.
@@ -474,6 +474,22 @@ pub fn membrane<C: capnp::capability::FromClientHook>(client: C, policy: Rc<dyn 
     C::new(membrane_hook(client.into_client_hook(), policy))
 }
 
+/// Export a capability with a policy that also applies when a holder passes
+/// a returned capability back as a parameter. Use this for delegable grants
+/// whose method restrictions, revocation, or expiry must follow the grant
+/// into a listener or another service in the same session.
+pub fn membrane_with_guarded_handoff<C: capnp::capability::FromClientHook>(
+    client: C,
+    policy: Rc<dyn Policy>,
+) -> C {
+    C::new(MembraneHook::wrap_with_lineage(
+        client.into_client_hook(),
+        policy,
+        Rc::new(BoundaryLineage::PreservePolicy),
+        false,
+    ))
+}
+
 /// Attenuate an untyped hook while preserving an existing boundary lineage.
 ///
 /// Use this when narrowing authority already issued by the same boundary. Use
@@ -492,7 +508,10 @@ pub fn attenuate<C: capnp::capability::FromClientHook>(client: C, policy: Rc<dyn
 // MembraneHook: the ClientHook wrapper
 // ---------------------------------------------------------------------------
 
-struct BoundaryLineage;
+enum BoundaryLineage {
+    RestoreIdentity,
+    PreservePolicy,
+}
 
 struct MembraneState {
     inner: Box<dyn ClientHook>,
@@ -549,6 +568,9 @@ fn unwrap_same_lineage(
     mut hook: Box<dyn ClientHook>,
     lineage: &Rc<BoundaryLineage>,
 ) -> Box<dyn ClientHook> {
+    if matches!(**lineage, BoundaryLineage::PreservePolicy) {
+        return hook;
+    }
     loop {
         let Some(state) = membrane_state_of(&*hook) else {
             return hook;
@@ -577,13 +599,18 @@ pub struct MembraneHook {
 
 impl MembraneHook {
     fn new_boundary(inner: Box<dyn ClientHook>, policy: Rc<dyn Policy>) -> Box<dyn ClientHook> {
-        Self::wrap_with_lineage(inner, policy, Rc::new(BoundaryLineage), false)
+        Self::wrap_with_lineage(
+            inner,
+            policy,
+            Rc::new(BoundaryLineage::RestoreIdentity),
+            false,
+        )
     }
 
     fn attenuate(inner: Box<dyn ClientHook>, policy: Rc<dyn Policy>) -> Box<dyn ClientHook> {
         let lineage = membrane_state_of(&*inner)
             .map(|state| Rc::clone(&state.lineage))
-            .unwrap_or_else(|| Rc::new(BoundaryLineage));
+            .unwrap_or_else(|| Rc::new(BoundaryLineage::RestoreIdentity));
         Self::wrap_with_lineage(inner, policy, lineage, true)
     }
 
@@ -764,10 +791,9 @@ impl RequestHook for MembraneRequest {
     }
 
     fn get(&mut self) -> any_pointer::Builder<'_> {
-        // Stage params in our own buffer so `send` can transform their cap
-        // table: same-lineage membraned caps that round-trip back in are
-        // unwrapped to their originals (restoring `==` identity and avoiding
-        // double-indirection); foreign-boundary caps remain wrapped.
+        // Stage params so identity-restoring lineages can unwrap returned
+        // capabilities from the same lineage. Guarded handoffs retain the
+        // supplied references, including their method and liveness checks.
         //
         // Note: this does NOT reverse-wrap foreign inbound caps in a policy of
         // their own — a param is authority the caller *grants* to the backend,
@@ -792,8 +818,6 @@ impl RequestHook for MembraneRequest {
             mut cap_table,
         } = *self;
 
-        // Unwrap-on-reentry: peel only membrane layers created by this request's
-        // boundary lineage. A foreign session/tenant boundary remains intact.
         for slot in cap_table.iter_mut() {
             if let Some(hook) = slot.take() {
                 *slot = Some(unwrap_same_lineage(hook, &lineage));
@@ -1407,7 +1431,7 @@ mod tests {
         let mr = MembraneResults::new(
             Box::new(FailingResults),
             policy,
-            Rc::new(BoundaryLineage),
+            Rc::new(BoundaryLineage::RestoreIdentity),
             tx,
         );
         drop(mr); // callee-done signal → flush runs → inner.get() fails
@@ -1464,7 +1488,12 @@ mod tests {
         };
         let (tx, mut rx) = oneshot::channel();
         let policy: Rc<dyn Policy> = Rc::new(Allowlist::new());
-        let mut mr = MembraneResults::new(Box::new(inner), policy, Rc::new(BoundaryLineage), tx);
+        let mut mr = MembraneResults::new(
+            Box::new(inner),
+            policy,
+            Rc::new(BoundaryLineage::RestoreIdentity),
+            tx,
+        );
 
         mr.get().unwrap().set_as("hello").unwrap();
         mr.set_pipeline().unwrap();
@@ -1495,7 +1524,12 @@ mod tests {
         };
         let (tx, mut rx) = oneshot::channel();
         let policy: Rc<dyn Policy> = Rc::new(Allowlist::new());
-        let mut mr = MembraneResults::new(Box::new(inner), policy, Rc::new(BoundaryLineage), tx);
+        let mut mr = MembraneResults::new(
+            Box::new(inner),
+            policy,
+            Rc::new(BoundaryLineage::RestoreIdentity),
+            tx,
+        );
 
         mr.get().unwrap().set_as("early").unwrap();
         mr.set_pipeline().unwrap();

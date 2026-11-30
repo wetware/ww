@@ -1747,8 +1747,8 @@ mod rust_lifecycle {
         }
         assert_eq!(
             raw.len(),
-            60,
-            "Host must expose exactly 60 aggregate samples"
+            76,
+            "Host must expose exactly 76 aggregate samples"
         );
 
         let mut integer_names: Vec<String> = [
@@ -1801,14 +1801,21 @@ mod rust_lifecycle {
                 integer_names.push(format!("{family}{{{label}=\"{value}\"}}"));
             }
         }
-        for policy in ["scheduled", "oneshot"] {
-            integer_names.push(format!(
-                "ww_fuel_settled_units_total{{policy=\"{policy}\"}}"
-            ));
-            for decision in ["grant", "suspend", "exhausted"] {
+        for (suffix, label, values) in [
+            ("", "policy", &["scheduled", "oneshot"][..]),
+            (
+                "_by_limits",
+                "limits",
+                &["none", "lifetime", "epoch", "both"][..],
+            ),
+        ] {
+            for value in values {
                 integer_names.push(format!(
-                    "ww_fuel_decisions_total{{policy=\"{policy}\",decision=\"{decision}\"}}"
+                    "ww_fuel_settled_units{suffix}_total{{{label}=\"{value}\"}}"
                 ));
+                for decision in ["grant", "suspend", "exhausted"] {
+                    integer_names.push(format!("ww_fuel_decisions{suffix}_total{{{label}=\"{value}\",decision=\"{decision}\"}}"));
+                }
             }
         }
         for histogram in DURATION_HISTOGRAMS {
@@ -1874,7 +1881,7 @@ mod rust_lifecycle {
                 "ww_telemetry_request_bytes_total 18446744073709551615\n",
             );
         let samples = parse_host_metrics(&body);
-        assert_eq!(samples.len(), 58);
+        assert_eq!(samples.len(), 74);
         assert_eq!(samples["ww_wasmtime_cache_hits_total"], u64::MAX);
         assert_eq!(samples["ww_telemetry_request_bytes_total"], u64::MAX);
     }

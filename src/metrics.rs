@@ -16,7 +16,7 @@ use tokio::sync::watch;
 
 use crate::cell::engine::{WasmtimeCacheMetrics, WasmtimeCacheSnapshot, WasmtimeCacheState};
 use crate::cell::lifecycle::{WasmtimeLifecycleSnapshot, DURATION_BUCKET_SECONDS};
-use crate::cell::metrics::FuelMetrics;
+use crate::cell::metrics::{FuelLimitBucket, FuelMetrics};
 use crate::services::{
     ExecutorMetrics, ExecutorSnapshot, WorkerState, WORKER_HEARTBEAT_INTERVAL,
     WORKER_STALL_THRESHOLD,
@@ -120,38 +120,75 @@ fn render_metrics(state: &AdminState) -> String {
 }
 
 fn render_fuel_metrics(out: &mut String, metrics: &FuelMetrics) {
-    let snapshot = metrics.snapshot();
-    out.push_str(
-        "# HELP ww_fuel_decisions_total Applied fuel decisions over this Host lifetime.\n",
-    );
-    out.push_str("# TYPE ww_fuel_decisions_total counter\n");
-    for (policy, counts) in [
-        ("scheduled", snapshot.scheduled),
-        ("oneshot", snapshot.oneshot),
+    let exact = metrics.snapshot_by_limits();
+    let legacy = exact.by_policy();
+    let legacy_buckets = [
+        (
+            "scheduled",
+            FuelLimitBucket {
+                decisions: legacy.scheduled,
+                settled_units: legacy.scheduled_settled_units,
+            },
+        ),
+        (
+            "oneshot",
+            FuelLimitBucket {
+                decisions: legacy.oneshot,
+                settled_units: legacy.oneshot_settled_units,
+            },
+        ),
+    ];
+    let exact_buckets = [
+        ("none", exact.none),
+        ("lifetime", exact.lifetime),
+        ("epoch", exact.epoch),
+        ("both", exact.both),
+    ];
+    for (suffix, label, buckets, meaning) in [
+        (
+            "",
+            "policy",
+            legacy_buckets.as_slice(),
+            "scheduled means no finite limits and oneshot means at least one",
+        ),
+        (
+            "_by_limits",
+            "limits",
+            exact_buckets.as_slice(),
+            "limits identifies the finite Store dimensions",
+        ),
     ] {
-        for (decision, value) in [
-            ("grant", counts.grant),
-            ("suspend", counts.suspend),
-            ("exhausted", counts.exhausted),
-        ] {
+        let decisions = format!("ww_fuel_decisions{suffix}_total");
+        writeln!(
+            out,
+            "# HELP {decisions} Applied fuel decisions over this Host lifetime ({meaning})."
+        )
+        .unwrap();
+        writeln!(out, "# TYPE {decisions} counter").unwrap();
+        for (shape, bucket) in buckets {
+            for (decision, value) in [
+                ("grant", bucket.decisions.grant),
+                ("suspend", bucket.decisions.suspend),
+                ("exhausted", bucket.decisions.exhausted),
+            ] {
+                writeln!(
+                    out,
+                    "{decisions}{{{label}=\"{shape}\",decision=\"{decision}\"}} {value}"
+                )
+                .unwrap();
+            }
+        }
+        let settled = format!("ww_fuel_settled_units{suffix}_total");
+        writeln!(out, "# HELP {settled} Published exact physical fuel consumption over this Host lifetime ({meaning}). Live Stores can have unpublished values. Excludes terminal lower bounds and unavailable charges.").unwrap();
+        writeln!(out, "# TYPE {settled} counter").unwrap();
+        for (shape, bucket) in buckets {
             writeln!(
                 out,
-                "ww_fuel_decisions_total{{policy=\"{policy}\",decision=\"{decision}\"}} {value}"
+                "{settled}{{{label}=\"{shape}\"}} {}",
+                bucket.settled_units
             )
             .unwrap();
         }
-    }
-    out.push_str("# HELP ww_fuel_settled_units_total Published physical fuel units accounted for at settlement boundaries over this Host lifetime; live Stores can have unpublished values; excludes unsettled termination tails.\n");
-    out.push_str("# TYPE ww_fuel_settled_units_total counter\n");
-    for (policy, value) in [
-        ("scheduled", snapshot.scheduled_settled_units),
-        ("oneshot", snapshot.oneshot_settled_units),
-    ] {
-        writeln!(
-            out,
-            "ww_fuel_settled_units_total{{policy=\"{policy}\"}} {value}"
-        )
-        .unwrap();
     }
 }
 
@@ -758,18 +795,18 @@ mod tests {
                 .lines()
                 .filter(|line| line.starts_with("# HELP "))
                 .count(),
-            24
+            26
         );
         assert_eq!(
             output
                 .lines()
                 .filter(|line| line.starts_with("# TYPE "))
                 .count(),
-            24
+            26
         );
         assert_eq!(
             output.lines().filter(|line| !line.starts_with('#')).count(),
-            62
+            78
         );
     }
 

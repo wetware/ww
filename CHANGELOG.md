@@ -72,6 +72,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+- Add `Executor.withLimits` to restrict lifetime and per-epoch fuel independently
+  for each Cell. Legacy `spawn` inherits the receiving Executor's ceilings.
+  Add exact fuel metrics for the four limit combinations (#881).
 - Support authenticated native Host upgrades and rollback for explicitly
   bootstrapped, receipt-owned ARM64 macOS LaunchAgents. Recovery restores the
   original running or stopped disposition (#740).
