@@ -35,7 +35,7 @@ fn manager(args: &[&str]) -> Result<String> {
     );
     Ok(String::from_utf8(output.stdout)?)
 }
-fn setup(home: &Path, old: &[u8]) -> Result<()> {
+fn setup(home: &Path, old: &[u8], executable_gid: Option<u32>) -> Result<()> {
     manager(&["stop", "ww.service"])?;
     let ww = home.join(".ww");
     if ww.exists() {
@@ -53,7 +53,14 @@ fn setup(home: &Path, old: &[u8]) -> Result<()> {
     ] {
         std::fs::write(ww.join(file), data)?;
     }
-    std::fs::set_permissions(ww.join("bin/ww"), std::fs::Permissions::from_mode(0o755))?;
+    let executable = ww.join("bin/ww");
+    let mode = if let Some(gid) = executable_gid {
+        std::os::unix::fs::chown(&executable, None, Some(gid))?;
+        0o700
+    } else {
+        0o755
+    };
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(mode))?;
     let identity = Command::new(ww.join("bin/ww")).arg("keygen").output()?;
     ensure!(
         identity.status.success(),
@@ -147,14 +154,25 @@ fn disposable_recover_after_executable_rename() -> Result<()> {
     };
     let unit = home.join(".config/systemd/user/ww.service");
     let definition = std::fs::read(&unit)?;
+    let gid: u32 = std::env::var("WW_REPLACEMENT_TEST_GID")
+        .context("fixture requires a supplementary group for the installed executable")?
+        .parse()?;
     for running in [true, false] {
-        setup(&home, &old)?;
+        setup(&home, &old, Some(gid))?;
         if !running {
             manager(&["stop", "ww.service"])?;
         }
         let mut service = service::NativeService::new(&home);
         let original = service.snapshot(end())?;
         let ownership = std::fs::metadata(&executable)?;
+        assert_ne!(ownership.uid(), 0, "fixture must run as an ordinary user");
+        assert_eq!((ownership.gid(), ownership.mode() & 0o7777), (gid, 0o700));
+        let store_gid = std::fs::metadata(root.join("bin/.ww-host-upgrade"))?.gid();
+        assert_ne!(gid, store_gid, "fixture requires a distinct store group");
+        println!(
+            "original A uid={} gid={gid} mode=0700 store_gid={store_gid}",
+            ownership.uid()
+        );
         let metadata_before = records()?;
         let active_since = || {
             manager(&[
@@ -199,6 +217,11 @@ fn disposable_recover_after_executable_rename() -> Result<()> {
         );
         storage::verify(&retained_path, before.artifact())?;
         storage::verify(&executable, after.artifact())?;
+        let visible = std::fs::symlink_metadata(&executable)?;
+        assert_eq!(
+            (visible.uid(), visible.gid(), visible.mode()),
+            (ownership.uid(), ownership.gid(), ownership.mode())
+        );
         assert!(!root.join("bin/.ww-host-upgrade/replacement").try_exists()?);
         assert_eq!(records()?, metadata_before);
         let quiesced = service.snapshot(end())?;
@@ -306,7 +329,7 @@ fn disposable_recover_after_executable_rename() -> Result<()> {
 #[ignore = "first half of the disposable GNU ARM64 systemd reboot qualification"]
 fn disposable_prepare_pre_stop_reboot() -> Result<()> {
     let home = home()?;
-    setup(&home, &bytes("WW_CONTAINMENT_OLD_ELF")?)?;
+    setup(&home, &bytes("WW_CONTAINMENT_OLD_ELF")?, None)?;
     std::fs::write(
         home.join("original-boot-id"),
         std::fs::read("/proc/sys/kernel/random/boot_id")?,
@@ -404,7 +427,7 @@ fn disposable_explicit_recovery_from_restarting_candidate() -> Result<()> {
         "-p",
         "Result",
     ])?;
-    setup(&home, &old)?;
+    setup(&home, &old, None)?;
     let mut child = Command::new(std::env::current_exe()?)
         .args([
             "--exact",

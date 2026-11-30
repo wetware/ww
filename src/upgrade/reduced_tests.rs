@@ -1,6 +1,6 @@
 use super::tests::{signed_candidate, signed_generation, signed_proof, FIXTURE_TARGET, NEW, OLD};
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize)]
@@ -580,6 +580,17 @@ fn crash_action(owner: &mut UpgradeCoordinator, service: &mut Managed, action: &
 }
 fn crash_setup(action: &str) -> (tempfile::TempDir, UpgradeCoordinator, Managed) {
     let (home, mut owner, mut service) = setup(true);
+    if action == "upgrade" {
+        // Exercise the reported GID where this user is permitted to assign it.
+        if let Err(error) = chown(&owner.paths.executable, None, Some(204)) {
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        std::fs::set_permissions(
+            &owner.paths.executable,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
     if action == "rollback" {
         upgrade(&mut owner, &mut service).unwrap();
     }
@@ -647,6 +658,7 @@ fn reduced_crash_matrix_worker() {
                 continue;
             }
             let (home, owner, _service) = crash_setup(action);
+            let original = std::fs::metadata(&owner.paths.executable).unwrap();
             drop(owner);
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -673,13 +685,35 @@ fn reduced_crash_matrix_worker() {
             .unwrap();
             let mut owner = UpgradeCoordinator::open(home.path()).unwrap();
             if action == "upgrade" && label == "native.executable.renamed" {
-                check_interrupted_replacement(&mut owner, &mut service).unwrap();
+                check_interrupted_replacement(&mut owner, &mut service, &original).unwrap();
                 eprintln!("post-rename recovery verified");
             } else if action == "repair" {
                 owner
                     .repair_baseline_until(end(), &signed_generation(OLD, 1), true)
                     .unwrap_or_else(|e| panic!("{action} {label}: {e:#}"));
             } else {
+                if action == "upgrade" && label == "native.phase.Replacing" {
+                    check_replacement_before_rename(&mut owner, &mut service).unwrap();
+                }
+                if action == "upgrade" && label == "native.phase.Verified" {
+                    check_recovery_containment(&mut owner, &mut service).unwrap();
+                }
+                if action == "recover" && label == "native.phase.Restored" {
+                    let journal = std::fs::read(&owner.paths.journal).unwrap();
+                    let actions = (service.stop_count, service.start_count);
+                    let original = std::fs::metadata(&owner.paths.executable)
+                        .unwrap()
+                        .permissions();
+                    std::fs::set_permissions(
+                        &owner.paths.executable,
+                        std::fs::Permissions::from_mode(original.mode() ^ 0o040),
+                    )
+                    .unwrap();
+                    assert!(owner.recover_until(&mut service, end()).is_err());
+                    assert_eq!(std::fs::read(&owner.paths.journal).unwrap(), journal);
+                    assert_eq!((service.stop_count, service.start_count), actions);
+                    std::fs::set_permissions(&owner.paths.executable, original).unwrap();
+                }
                 owner
                     .recover_until(&mut service, end())
                     .unwrap_or_else(|e| panic!("{action} {label}: {e:#}"));
@@ -701,10 +735,79 @@ fn reduced_crash_matrix_worker() {
     eprintln!("reduced crash matrix complete");
 }
 
+fn check_recovery_containment(owner: &mut UpgradeCoordinator, service: &mut Managed) -> Result<()> {
+    let journal = std::fs::read(&owner.paths.journal)?;
+    let running = service.state.clone();
+    assert!(matches!(running.running, RunningState::Running { .. }));
+    let actions = (service.stop_count, service.start_count);
+    let mut missing: serde_json::Value = serde_json::from_slice(&journal)?;
+    missing["work"]["transaction"]
+        .as_object_mut()
+        .unwrap()
+        .remove("executable_metadata");
+    let missing = serde_json::to_vec(&missing)?;
+    std::fs::write(&owner.paths.journal, &missing)?;
+    for deadline in [Instant::now(), end()] {
+        assert!(owner.recover_until(service, deadline).is_err());
+        assert_eq!(service.state, running);
+        assert_eq!((service.stop_count, service.start_count), actions);
+        assert_eq!(std::fs::read(&owner.paths.journal)?, missing);
+    }
+    std::fs::write(&owner.paths.journal, &journal)?;
+
+    let cached = owner.paths.artifact(signed_generation(OLD, 1).artifact());
+    std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o755))?;
+    assert!(owner.recover_until(service, end()).is_err());
+    assert_eq!(service.state, running);
+    assert_eq!((service.stop_count, service.start_count), actions);
+    assert_eq!(std::fs::read(&owner.paths.journal)?, journal);
+    std::fs::set_permissions(cached, std::fs::Permissions::from_mode(0o700))?;
+
+    // Other recovery I/O failures still contain an already-running candidate.
+    storage::faults::fail_on("stage.write.after");
+    let error = owner.recover_until(service, end()).unwrap_err();
+    storage::faults::configure(None);
+    assert!(format!("{error:#}").contains("stage.write.after"));
+    assert_eq!(service.state.running, RunningState::Stopped);
+    assert_eq!(
+        (service.stop_count, service.start_count),
+        (actions.0 + 1, actions.1)
+    );
+    let contained: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&owner.paths.journal)?)?;
+    assert_eq!(contained["work"]["transaction"]["phase"], "Containing");
+    assert_eq!(std::fs::read(&owner.paths.executable)?, NEW);
+    Ok(())
+}
+
+fn check_replacement_before_rename(
+    owner: &mut UpgradeCoordinator,
+    service: &mut Managed,
+) -> Result<()> {
+    assert_eq!(std::fs::read(&owner.paths.executable)?, OLD);
+    let replacement = owner.paths.store.join("replacement");
+    assert_eq!(std::fs::read(&replacement)?, NEW);
+    let saved = owner.paths.store.join("saved-fixture");
+    std::fs::rename(&replacement, &saved)?;
+    assert_replacing_refusal(owner, service)?;
+    std::fs::rename(saved, &replacement)?;
+
+    std::fs::write(&replacement, OLD)?;
+    assert_replacing_refusal(owner, service)?;
+    assert_eq!(std::fs::read(&replacement)?, OLD);
+    std::fs::write(&replacement, NEW)?;
+
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755))?;
+    assert_replacing_refusal(owner, service)?;
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
 // The existing subprocess matrix exits at this checkpoint before either directory sync.
 fn check_interrupted_replacement(
     owner: &mut UpgradeCoordinator,
     service: &mut Managed,
+    original: &std::fs::Metadata,
 ) -> Result<()> {
     let old = signed_generation(OLD, 1);
     let new = signed_generation(NEW, 2);
@@ -717,6 +820,10 @@ fn check_interrupted_replacement(
     assert_eq!(service.state.running, RunningState::Stopped);
     assert_eq!((service.stop_count, service.start_count), (1, 0));
 
+    assert_eq!(
+        j["executable_metadata"],
+        serde_json::json!({"uid": original.uid(), "gid": original.gid(), "mode": 0o700})
+    );
     let old_proof = owner.paths.proof(&old.record().proof)?;
     let new_proof = owner.paths.proof(&new.record().proof)?;
     for (path, inconsistent) in [
@@ -773,11 +880,50 @@ fn check_interrupted_replacement(
         assert_replacing_refusal(owner, service)?;
         std::fs::write(&owner.paths.receipt, &receipt)?;
     }
+    // An old Replacing journal without metadata cannot identify the original permissions.
+    let mut missing = record.clone();
+    missing["work"]["transaction"]
+        .as_object_mut()
+        .unwrap()
+        .remove("executable_metadata");
+    std::fs::write(&owner.paths.journal, serde_json::to_vec(&missing)?)?;
+    assert_replacing_refusal(owner, service)?;
+
+    // The signed proof binds bytes. The journal and protected cache must agree on local metadata.
+    for (field, wrong) in [
+        ("uid", original.uid() ^ 1),
+        ("gid", original.gid() ^ 1),
+        ("mode", 0o755),
+    ] {
+        let mut changed = record.clone();
+        changed["work"]["transaction"]["executable_metadata"][field] = wrong.into();
+        std::fs::write(&owner.paths.journal, serde_json::to_vec(&changed)?)?;
+        assert_replacing_refusal(owner, service)?;
+    }
+
     record["work"]["transaction"]["service"]["running"] =
         serde_json::to_value(RunningState::Unknown)?;
     std::fs::write(&owner.paths.journal, serde_json::to_vec(&record)?)?;
     assert_replacing_refusal(owner, service)?;
     std::fs::write(&owner.paths.journal, &journal)?;
+
+    for path in [
+        owner.paths.artifact(old.artifact()),
+        owner.paths.executable.clone(),
+    ] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        assert_replacing_refusal(owner, service)?;
+        assert_eq!(std::fs::metadata(&path)?.mode() & 0o7777, 0o755);
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+
+    // An error while preparing the exact restoration inode must precede another stop.
+    storage::faults::fail_on("stage.sync.after");
+    assert_replacing_refusal(owner, service)?;
+    assert!(storage::faults::trace()
+        .iter()
+        .any(|label| label == "stage.sync.after"));
+    storage::faults::configure(None);
 
     let identity = std::mem::replace(
         &mut service.state.configuration_identity,
@@ -794,6 +940,11 @@ fn check_interrupted_replacement(
         }
     );
     assert_eq!(std::fs::read(&owner.paths.executable)?, OLD);
+    let restored = std::fs::metadata(&owner.paths.executable)?;
+    assert_eq!(
+        (restored.uid(), restored.gid(), restored.mode() & 0o7777),
+        (original.uid(), original.gid(), 0o700)
+    );
     assert_eq!(owner.current_generation()?.record(), old.record());
     assert_eq!(service.start_count, 1);
     assert_eq!(service.state.enabled, EnabledState::Disabled);

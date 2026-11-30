@@ -110,7 +110,7 @@ pub fn open_read(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn open_write(path: &Path, executable: bool) -> Result<File> {
+fn open_write(path: &Path) -> Result<File> {
     // Validate before truncation: O_NOFOLLOW alone does not reject hardlinks.
     let file = OpenOptions::new()
         .write(true)
@@ -122,11 +122,7 @@ fn open_write(path: &Path, executable: bool) -> Result<File> {
         .with_context(|| format!("open {}", path.display()))?;
     regular(&file, path)?;
     file.set_len(0)?;
-    file.set_permissions(std::fs::Permissions::from_mode(if executable {
-        0o755
-    } else {
-        0o600
-    }))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok(file)
 }
 
@@ -175,7 +171,7 @@ pub fn write_record(path: &Path, bytes: &[u8]) -> Result<()> {
             .to_string_lossy()
     ));
     checkpoint("record.open.before")?;
-    let mut file = open_write(&temporary, false)?;
+    let mut file = open_write(&temporary)?;
     checkpoint("record.open.after")?;
     file.write_all(bytes)?;
     checkpoint("record.write.after")?;
@@ -193,7 +189,7 @@ pub fn rename(from: &Path, to: &Path) -> Result<()> {
     checkpoint("rename.before")?;
     std::fs::rename(from, to).with_context(|| format!("replace {}", to.display()))?;
     #[cfg(test)]
-    if from.file_name() == Some("replacement".as_ref()) && to.file_name() == Some("ww".as_ref()) {
+    if to.file_name() == Some("ww".as_ref()) {
         checkpoint("native.executable.renamed")?;
     }
     checkpoint("rename.after")?;
@@ -286,14 +282,81 @@ pub(super) fn verify(path: &Path, expected: &ArtifactIdentity) -> Result<String>
         .with_context(|| format!("verify {}", path.display()))
 }
 
-pub(super) fn stage(
+/// A metadata refusal must not trigger a service-manager containment action.
+#[derive(Debug)]
+pub(super) struct MetadataRefusal;
+impl std::fmt::Display for MetadataRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot prepare exact executable ownership and permissions")
+    }
+}
+
+/// Local executable policy from the owned, authenticated installed inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExecutableMetadata {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+impl ExecutableMetadata {
+    pub(super) fn capture(file: &File) -> Result<Self> {
+        let stat = file.metadata()?;
+        let metadata = Self {
+            uid: stat.uid(),
+            gid: stat.gid(),
+            mode: stat.mode() & 0o7777,
+        };
+        // No set-id/sticky bits or other-user writes. The owner must be able
+        // to read and execute the Host. open_read also checks inode custody.
+        ensure!(
+            metadata.uid == unsafe { libc::geteuid() }
+                && metadata.mode & !0o755 == 0
+                && metadata.mode & 0o500 == 0o500,
+            "unsupported installed executable owner or mode"
+        );
+        Ok(metadata)
+    }
+
+    pub(super) fn verify(self, file: &File) -> Result<()> {
+        ensure!(
+            Self::capture(file)? == self,
+            "executable ownership or permissions changed"
+        );
+        Ok(())
+    }
+
+    fn apply(self, file: &File) -> Result<()> {
+        if file.metadata()?.gid() != self.gid {
+            std::os::unix::fs::fchown(file, None, Some(self.gid))
+                .context("restore executable group")?;
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(self.mode))?;
+        self.verify(file)
+    }
+}
+
+pub(super) fn stage(reader: impl Read, path: &Path, expected: &ArtifactIdentity) -> Result<String> {
+    stage_file(reader, path, expected, None)
+}
+
+pub(super) fn stage_file(
     mut reader: impl Read,
     path: &Path,
     expected: &ArtifactIdentity,
+    metadata: Option<ExecutableMetadata>,
 ) -> Result<String> {
     expected.validate()?;
     checkpoint("stage.open.before")?;
-    let mut file = open_write(path, true)?;
+    // A previous interrupted copy can already have its final, read-only
+    // mode. Replace the owned scratch inode and start private on every retry.
+    remove(path)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
     checkpoint("stage.open.after")?;
     let mut hashes = Hashes::new();
     let mut buffer = [0; 64 * 1024];
@@ -312,6 +375,10 @@ pub(super) fn stage(
         checkpoint("stage.write.after")?;
     }
     let digest = hashes.finish(expected)?;
+    match metadata {
+        Some(metadata) => metadata.apply(&file).context(MetadataRefusal)?,
+        None => file.set_permissions(std::fs::Permissions::from_mode(0o755))?,
+    }
     file.sync_all()?;
     checkpoint("stage.sync.after")?;
     sync_parent(path)?;
@@ -500,7 +567,7 @@ pub(super) fn write_proof(path: &Path, bytes: &[u8]) -> Result<()> {
         );
     }
     checkpoint("proof.open.before")?;
-    let mut file = open_write(&temporary, false)?;
+    let mut file = open_write(&temporary)?;
     checkpoint("proof.open.after")?;
     file.write_all(bytes)?;
     checkpoint("proof.write.after")?;
