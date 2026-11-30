@@ -232,11 +232,7 @@ impl NativeService {
     }
     fn supported(&self) -> Result<()> {
         ensure!(
-            cfg!(all(
-                target_os = "linux",
-                target_arch = "aarch64",
-                target_env = "gnu"
-            )),
+            super::native_linux::SUPPORTED,
             "automatic native replacement requires managed GNU ARM64 Linux/systemd"
         );
         Ok(())
@@ -263,11 +259,7 @@ impl ServiceControl for NativeService {
     }
 
     fn snapshot(&mut self, deadline: Instant) -> Result<ServiceSnapshot> {
-        if cfg!(all(
-            target_os = "linux",
-            target_arch = "aarch64",
-            target_env = "gnu"
-        )) {
+        if super::native_linux::SUPPORTED {
             return super::native_linux::snapshot(&self.home, deadline);
         }
         lifecycle_snapshot(&self.home, deadline)

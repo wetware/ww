@@ -17,6 +17,14 @@ use sha2::{Digest, Sha256};
 use super::service::{observe_until, EnabledState, RunningState, ServiceSnapshot};
 
 const LIMIT: usize = 64 * 1024;
+/// Targets that use this adapter for managed native replacement.
+pub const SUPPORTED: bool = cfg!(all(
+    target_os = "linux",
+    target_arch = "aarch64",
+    target_env = "gnu"
+));
+/// Maximum executions in a loaded unit's start budget, including its first start.
+pub const MAX_STARTS: u32 = 3;
 const UNIT: &str = "ww.service";
 const DESTINATION: &str = "org.freedesktop.systemd1";
 const MANAGER: &str = "/org/freedesktop/systemd1";
@@ -1010,11 +1018,63 @@ fn readiness_address(invocation: &ServiceInvocation) -> Result<std::net::SocketA
     Ok(address)
 }
 
+// Query only for fresh replacement admission. Pending V3 journals retain
+// their original configuration digest and recovery path on older units.
+fn check_start_budget(home: &Path, deadline: Instant) -> Result<()> {
+    let (_, address, object) = observation_target(home, deadline)?;
+    let unit = query(
+        &address,
+        &object,
+        "org.freedesktop.systemd1.Unit",
+        &[
+            "StartLimitIntervalUSec",
+            "StartLimitBurst",
+            "StartLimitAction",
+            "FailureAction",
+            "CollectMode",
+            "OnFailure",
+            "UpheldBy",
+        ],
+        deadline,
+    )?;
+    let service = query(
+        &address,
+        &object,
+        "org.freedesktop.systemd1.Service",
+        &["Restart", "RestartForceExitStatus"],
+        deadline,
+    )?;
+    validate_start_budget(&unit, &service)
+}
+
+fn validate_start_budget(unit: &Properties, service: &Properties) -> Result<()> {
+    ensure!(
+        string(unit, "CollectMode")? == "inactive"
+            && string(unit, "StartLimitAction")? == "none"
+            && string(unit, "FailureAction")? == "none"
+            && strings(unit, "OnFailure")?.is_empty()
+            && strings(unit, "UpheldBy")?.is_empty(),
+        "native replacement requires ww.service to retain its failed state without failure actions or automatic activation"
+    );
+    if string(service, "Restart")? == "no"
+        && property(service, "RestartForceExitStatus", "(aiai)")? == &serde_json::json!([[], []])
+    {
+        return Ok(());
+    }
+    ensure!(
+        property(unit, "StartLimitIntervalUSec", "t")?.as_u64() == Some(u64::MAX)
+            && (1..=MAX_STARTS).contains(&unsigned(unit, "StartLimitBurst")?),
+        "native replacement requires StartLimitIntervalSec=infinity and StartLimitBurst=1..={MAX_STARTS} in [Unit] when systemd can retry; configure ww.service and run systemctl --user daemon-reload"
+    );
+    Ok(())
+}
+
 pub fn preflight(home: &Path, before: &ServiceSnapshot, deadline: Instant) -> Result<()> {
     ensure!(
         before.registered,
         "unmanaged automatic native replacement is unsupported"
     );
+    check_start_budget(home, deadline)?;
     let current = observe(home, deadline)?;
     ensure!(
         &current.snapshot == before,
@@ -1300,6 +1360,48 @@ mod tests {
             capture,
             Instant::now() + Duration::from_secs(2),
         )
+    }
+
+    #[test]
+    fn replacement_requires_bounded_retries_and_a_retained_failed_unit() {
+        use serde_json::json;
+        let unit: Properties = serde_json::from_value(json!({
+            "StartLimitIntervalUSec": {"type":"t", "data":u64::MAX},
+            "StartLimitBurst": {"type":"u", "data":3},
+            "StartLimitAction": {"type":"s", "data":"none"},
+            "FailureAction": {"type":"s", "data":"none"},
+            "CollectMode": {"type":"s", "data":"inactive"},
+            "OnFailure": {"type":"as", "data":[]},
+            "UpheldBy": {"type":"as", "data":[]}
+        }))
+        .unwrap();
+        let mut service: Properties = serde_json::from_value(json!({
+            "Restart": {"type":"s", "data":"on-failure"},
+            "RestartForceExitStatus": {"type":"(aiai)", "data":[[], []]}
+        }))
+        .unwrap();
+        validate_start_budget(&unit, &service).unwrap();
+        for (name, value) in [
+            ("StartLimitIntervalUSec", json!(10_000_000)),
+            ("StartLimitBurst", json!(0)),
+            ("StartLimitBurst", json!(4)),
+            ("StartLimitAction", json!("exit")),
+            ("FailureAction", json!("exit")),
+            ("CollectMode", json!("inactive-or-failed")),
+            ("OnFailure", json!(["handler.service"])),
+            ("UpheldBy", json!(["supervisor.service"])),
+        ] {
+            let mut changed = unit.clone();
+            changed.get_mut(name).unwrap().data = value;
+            assert!(validate_start_budget(&changed, &service).is_err(), "{name}");
+        }
+
+        let mut legacy = unit;
+        legacy.get_mut("StartLimitIntervalUSec").unwrap().data = json!(10_000_000);
+        service.get_mut("Restart").unwrap().data = json!("no");
+        validate_start_budget(&legacy, &service).unwrap();
+        service.get_mut("RestartForceExitStatus").unwrap().data = json!([[], [9]]);
+        assert!(validate_start_budget(&legacy, &service).is_err());
     }
 
     #[test]
@@ -1613,7 +1715,7 @@ pub fn reset_failed(
     super::same_configuration(before, &current.snapshot)?;
     ensure!(
         current.snapshot.running == RunningState::Stopped,
-        "reset requires stopped restored service"
+        "reset requires a stopped service"
     );
     let result = reset_request(home, mutation, deadline)?;
     if result.status.success() {

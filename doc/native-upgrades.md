@@ -232,19 +232,75 @@ or ownership evidence explicitly before repair. Preserving a damaged journal
 never makes its unverified bytes an authenticated release. Manual startup of an
 otherwise valid Host remains independent of native journal integrity.
 
-## Operational responsibility
+## Failed starts on systemd
 
-Wetware authenticates replacements, preserves rollback bytes and durable journal
-state, and verifies executable identity and readiness. It does not change
-operator restart settings or reload the systemd manager. Recovery resets only
-`ww.service` failure counters after restoring authenticated executable bytes.
-Terminal recovery verifies the recorded running or stopped disposition before
-removing the journal.
+New GNU ARM64 Linux registrations use the following unit settings.
 
-Systemd may restart a failing candidate after updater death. The operator owns
-availability monitoring, crash-loop diagnosis, and explicit recovery. No
-autonomous recovery or availability guarantee follows from the journal. Explicit
-recovery requests manager stop, confirms quiescence, restores the authenticated
-previous executable, and checks readiness when the service was originally running.
-Operator-configured service dependencies retain their normal systemd semantics;
-Wetware does not rewrite dependencies or manage unrelated services.
+```ini
+[Unit]
+StartLimitIntervalSec=infinity
+StartLimitBurst=3
+
+[Service]
+Restart=on-failure
+RestartSec=5
+```
+
+The generated unit permits one initial start and at most two automatic retries
+per budget. An explicit upgrade of a running service resets only `ww.service`
+after installing the authenticated candidate and before requesting its start.
+Systemd charges **every** start, including successful and manual starts. Time
+and a successful readiness check do not replenish the budget.
+
+The earlier unit relied on manager defaults. With five starts allowed in ten
+seconds and five seconds between retries, systemd could never exhaust the burst.
+A finite interval also permits a slow-failing Host to outlive the window. The infinite interval bounds executions regardless of startup duration.
+
+For an existing unit, configure the limits in a `[Unit]` drop-in and run
+`systemctl --user daemon-reload` before starting a new upgrade. The coordinator
+checks the effective settings before staging and again before requesting a stop.
+It accepts an infinite interval with a burst of one through three, or
+`Restart=no` with an empty `RestartForceExitStatus=`. The unit must use
+`CollectMode=inactive`, `StartLimitAction=none`, and `FailureAction=none`.
+Preflight refuses `OnFailure=` handlers and services that uphold `ww.service`.
+Wetware leaves the existing unit and drop-ins under operator control.
+When upgrading from an older CLI, configure the unit first. Only the patched
+coordinator enforces this preflight check.
+Recover a pending journal **before** editing the unit. Recovery checks the
+configuration recorded by the original transaction.
+
+### Inspect exhaustion and recover
+
+If the updater exits after starting B, systemd can exhaust the budget while
+the journal still records `Starting`. Inspect the unit and its systemd journal.
+
+```sh
+systemctl --user show ww.service -p ActiveState -p SubState -p Result -p MainPID -p NRestarts
+journalctl --user -u ww.service
+```
+
+At exhaustion the unit is `failed`, with `MainPID=0` and no pending restart.
+Systemd can retain the original failure in `Result`. The systemd journal records the
+refused start. `NRestarts` can include the rejected job, so count distinct
+process starts to measure executions. On qualified Debian systemd, the loaded
+unit retains the budget across `daemon-reload` and `daemon-reexec`. A direct
+`restart` on the exhausted unit cannot start B.
+
+While the native journal is pending, run `ww upgrade --timeout-secs 300`
+for explicit recovery. Systemd has no release-selection or rollback authority.
+Recovery authenticates retained A, restores A, resets only `ww.service`, and
+starts A if the journal records a previously running service. Recovery verifies
+the recorded disposition before clearing the journal. A surviving updater
+still has its original bounded recovery attempt.
+
+Outside a pending transaction, an operator can grant a fresh budget with
+`systemctl --user reset-failed ww.service` and then request a start. A reset
+alone launches no process. The count belongs to the loaded unit. Unloading the
+unit or starting a fresh user manager also clears the count. An enabled unit
+can therefore receive another budget at the next boot or user-manager startup.
+The native journal and retained generation remain on disk independently of
+that counter. Repeated manager destruction and storage power loss are outside
+the qualified bound.
+
+macOS uses launchd with `KeepAlive`. Automatic native replacement requires GNU
+ARM64 Linux/systemd. Launchd requires separate lifecycle qualification.
