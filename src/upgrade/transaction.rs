@@ -834,16 +834,21 @@ impl UpgradeCoordinator {
             });
         }
         if matches!(j.phase, NativePhase::Staging | NativePhase::Ready) && !j.stop_intent {
-            ensure!(
-                service.snapshot(end)? == j.service,
-                "service changed before early abort"
-            );
             verify_tuple(&self.paths, &j.before)?;
             ensure!(
                 storage::read_private_record(&self.paths.retained)?.as_ref()
                     == Some(&j.retained_before),
                 "retention changed before stop intent"
             );
+            if j.service.running == RunningState::Stopped {
+                ensure!(
+                    service.snapshot(end)? == j.service,
+                    "service changed before early abort"
+                );
+            } else {
+                // After reboot the same Host can have another PID, or reuse the old PID.
+                self.verify_terminal(service, &j, end)?;
+            }
             self.finish_native()?;
             return Ok(Outcome::Recovered {
                 artifact: j.before.generation.artifact,

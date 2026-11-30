@@ -103,6 +103,9 @@ fn disposable_upgrade_worker() -> Result<()> {
     let candidate = bytes("WW_RECOVERY_CANDIDATE_ELF")?;
     let mut owner = UpgradeCoordinator::open(&home)?;
     let mut service = service::NativeService::new(&home);
+    if std::env::var_os("WW_TEST_EXIT_BEFORE_STOP").is_some() {
+        storage::faults::exit_on("native.phase.Ready");
+    }
     owner.operator_upgrade_until(&mut service, end(), || {
         Ok(UpgradeRequest {
             installed: signed_generation(&old, 1),
@@ -111,6 +114,85 @@ fn disposable_upgrade_worker() -> Result<()> {
         })
     })?;
     anyhow::bail!("failing candidate unexpectedly committed")
+}
+
+/// Run this and the resume test on opposite sides of a guest reboot. The
+/// disposable account needs a lingering user manager and an enabled ww.service.
+#[test]
+#[ignore = "first half of the disposable GNU ARM64 systemd reboot qualification"]
+fn disposable_prepare_pre_stop_reboot() -> Result<()> {
+    let home = home()?;
+    setup(&home, &bytes("WW_CONTAINMENT_OLD_ELF")?)?;
+    std::fs::write(
+        home.join("original-boot-id"),
+        std::fs::read("/proc/sys/kernel/random/boot_id")?,
+    )?;
+    let status = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "upgrade::genuine_recovery_tests::disposable_upgrade_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("WW_TEST_EXIT_BEFORE_STOP", "1")
+        .status()?;
+    ensure!(status.code() == Some(86), "worker missed Ready: {status}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the interrupted fixture after a real GNU ARM64 guest reboot"]
+fn disposable_recover_pre_stop_after_reboot() -> Result<()> {
+    let home = home()?;
+    assert_ne!(
+        std::fs::read(home.join("original-boot-id"))?,
+        std::fs::read("/proc/sys/kernel/random/boot_id")?,
+        "reboot the disposable guest before running this test"
+    );
+    let mut owner = UpgradeCoordinator::open(&home)?;
+    let mut service = service::NativeService::new(&home);
+    let journal: serde_json::Value = serde_json::from_slice(&std::fs::read(&owner.paths.journal)?)?;
+    let pending = &journal["work"]["transaction"];
+    assert_eq!(pending["phase"], "Ready");
+    assert_eq!(pending["stop_intent"], false);
+    let old = bytes("WW_CONTAINMENT_OLD_ELF")?;
+    let expected = signed_generation(&old, 1);
+    let snapshot = service.snapshot(end())?;
+    let original: ServiceSnapshot = serde_json::from_value(pending["service"].clone())?;
+    ensure!(
+        matches!(
+            (&original.running, &snapshot.running),
+            (RunningState::Running { pid: old }, RunningState::Running { pid: new }) if old != new
+        ),
+        "fixture requires a different running PID after reboot"
+    );
+    service.verify_ready(&snapshot, end())?;
+    let invocation = manager(&["show", "ww.service", "-p", "InvocationID", "--value"])?;
+    assert!(matches!(
+        owner.recover_until(&mut service, end())?,
+        Outcome::Recovered {
+            artifact,
+            action: RecoveryAction::AbortedBeforeReplacement,
+            live_ready: false,
+        } if &artifact == expected.artifact()
+    ));
+    assert!(!owner.paths.journal.exists());
+    assert_eq!(owner.current_generation()?.record(), expected.record());
+    assert_eq!(std::fs::read(&owner.paths.executable)?, old);
+    storage::verify(
+        &owner.paths.artifact(expected.artifact()),
+        expected.artifact(),
+    )?;
+    assert_eq!(service.verify_ready(&snapshot, end())?, snapshot);
+    assert_eq!(
+        manager(&["show", "ww.service", "-p", "InvocationID", "--value"])?,
+        invocation
+    );
+    assert!(matches!(
+        owner.recover_until(&mut service, end())?,
+        Outcome::NoPendingTransaction
+    ));
+    Ok(())
 }
 
 #[test]
