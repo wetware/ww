@@ -420,6 +420,55 @@ fn native_faults_at_every_durable_boundary_recover_idempotently() {
     }
 }
 #[test]
+fn early_recovery_accepts_a_new_ready_process_of_the_original_generation() -> Result<()> {
+    for label in ["native.staging", "native.phase.Ready"] {
+        let (home, mut owner, mut service) = setup(true);
+        let original = owner.current_generation()?.record().clone();
+        let retained = std::fs::read(&owner.paths.retained)?;
+        storage::faults::fail_on(label);
+        let error = upgrade(&mut owner, &mut service).unwrap_err();
+        assert!(format!("{error:#}").contains(label));
+        storage::faults::configure(None);
+        drop(owner);
+
+        let mut owner = UpgradeCoordinator::open(home.path())?;
+        let journal = std::fs::read(&owner.paths.journal)?;
+        // A reused PID alone cannot identify a ready Host after reboot.
+        service.ready_fails = true;
+        assert!(owner.recover_until(&mut service, end()).is_err());
+        service.ready_fails = false;
+        service.state.running = RunningState::Stopped;
+        assert!(owner.recover_until(&mut service, end()).is_err());
+        service.state.running = RunningState::Running { pid: 987 };
+        service.state.enabled = EnabledState::Enabled;
+        assert!(owner.recover_until(&mut service, end()).is_err());
+        assert_eq!(std::fs::read(&owner.paths.journal)?, journal);
+
+        service.state.enabled = EnabledState::Disabled;
+        let recovered = owner.recover_until(&mut service, end())?;
+        assert_eq!(
+            recovered,
+            Outcome::Recovered {
+                artifact: original.artifact.clone(),
+                action: RecoveryAction::AbortedBeforeReplacement,
+                live_ready: false,
+            }
+        );
+        assert_eq!(service.state.running, RunningState::Running { pid: 987 });
+        assert_eq!((service.stop_count, service.start_count), (0, 0));
+        assert_eq!(std::fs::read(&owner.paths.executable)?, OLD);
+        assert_eq!(std::fs::read(&owner.paths.retained)?, retained);
+        assert_eq!(owner.current_generation()?.record(), &original);
+        assert!(!owner.paths.journal.exists());
+        assert_eq!(
+            owner.recover_until(&mut service, end())?,
+            Outcome::NoPendingTransaction
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn terminal_recovery_requires_recorded_disposition() {
     let (_home, mut owner, mut service) = setup(true);
     storage::faults::configure(None);

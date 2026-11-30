@@ -333,6 +333,7 @@ pub(super) mod faults {
     struct State {
         fail_at: Option<usize>,
         exit_process: bool,
+        fail_label: Option<&'static str>,
         trace: Vec<String>,
         advance_at: Option<usize>,
         elapsed: Duration,
@@ -364,6 +365,19 @@ pub(super) mod faults {
             };
         });
     }
+    pub fn fail_on(label: &'static str) {
+        STATE.with(|state| {
+            *state.borrow_mut() = State {
+                fail_label: Some(label),
+                ..State::default()
+            };
+        });
+    }
+    #[cfg(target_os = "linux")]
+    pub fn exit_on(label: &'static str) {
+        fail_on(label);
+        STATE.with(|state| state.borrow_mut().exit_process = true);
+    }
     pub fn clock_now(now: Instant) -> Instant {
         STATE.with(|state| now + state.borrow().elapsed)
     }
@@ -377,7 +391,7 @@ pub(super) mod faults {
             if state.advance_at == Some(state.trace.len()) {
                 state.elapsed = Duration::from_secs(60);
             }
-            if state.fail_at == Some(state.trace.len()) {
+            if state.fail_at == Some(state.trace.len()) || state.fail_label == Some(label) {
                 if state.exit_process {
                     std::process::exit(86);
                 }

@@ -146,6 +146,16 @@ appropriate. A terminal cleanup does not initiate another restart or claim new
 readiness. Corrupt or missing rollback bytes/proofs cause refusal and preserve
 evidence.
 
+If the updater leaves a `Staging` or `Ready` journal without stop intent,
+explicit recovery verifies the original executable, signed proof, receipt,
+locator, and retention record.
+For a previously running service, recovery checks the effective configuration,
+running executable, and loopback readiness. The PID may change between the
+interruption and recovery. An unready Host or changed configuration leaves the
+journal pending. For a previously stopped service, recovery requires the original
+stopped snapshot. Early recovery clears the journal without starting or stopping
+the service or selecting a release.
+
 For a damaged installed executable, the authenticated shell recovery entrypoint
 can stage and run a selected recovery Host:
 
