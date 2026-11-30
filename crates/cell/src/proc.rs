@@ -5499,7 +5499,7 @@ mod tests {
     fn physical_fuel_plan_keeps_reserve_out_of_authority_ledgers() {
         let plan = FuelSlice::new(NonZeroU64::new(1_337).unwrap());
         assert_eq!(plan.authority.get(), 1_337);
-        assert_eq!(plan.physical(), 1_337 + YIELD_RESERVE);
+        assert_eq!(plan.physical(), 2_361);
         assert_eq!(plan.initial_interval(YIELD_INTERVAL), 1_337);
 
         let mut scheduler = FuelScheduler::new_oneshot(1_337, 10_000, 0);

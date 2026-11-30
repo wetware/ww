@@ -60,8 +60,9 @@ EXPECTED_CHECKS = [
     'failed-start retry commits ready R2 and retains the exact R1 generation',
     'retained rollback restores R1 with measured readiness',
     'enabled R1 to R2 to R1 preserves enablement and custom unit bytes',
-    *[fault + (': exact candidate signaled through pidfd; V3 intent retained; installed CLI recovery restored ready R1' if fault == 'updater-interrupted' else ': exact candidate signaled through pidfd; bounded live rollback restored ready R1')
-      for fault in ('readiness-timeout', 'updater-interrupted')],
+    'readiness-timeout: exact candidate signaled through pidfd; bounded live rollback restored ready R1',
+    'old V3 journal without executable metadata refuses recovery without mutation',
+    'updater-interrupted: exact candidate signaled through pidfd; V3 intent retained; installed CLI recovery restored ready R1',
     'recovery retry without pending transaction preserves state',
     'exact-artifact no-op preserves provenance',
     'disabled stopped upgrade and rollback remain disabled and stopped',
@@ -72,16 +73,17 @@ EXPECTED_CHECKS = [
     'next upgrade after repair retains authenticated current bytes for rollback',
 ]
 # Readiness probes may repeat; all operations must appear once in this order.
-EXPECTED_COMMANDS = '''initial-service install-a daemon-register daemon-reload fault-stop-policy
+EXPECTED_COMMANDS = '''initial-service install-a installed-version-a daemon-register daemon-reload fault-stop-policy
  enable-before-startup enabled-before-startup start-a enabled-a noop-before-manager exact-noop noop-after-manager
  retired-signer-check upgrade-check
  budget-before-manager missing-upgrade-budget zero-upgrade-budget budget-after-manager
  failed-start-original-manager failed-start
  failed-start-enabled-after-fault failed-start-recover failed-start-enabled-after-recovery
- upgrade-a-b enabled-b rollback-b-a enabled-restored-a
+ upgrade-a-b installed-version-b enabled-b rollback-b-a enabled-restored-a
  readiness-timeout-original-manager readiness-timeout readiness-timeout-enabled-after-fault
  readiness-timeout-recover readiness-timeout-enabled-after-recovery
  updater-interrupted-original-manager updater-interrupted updater-interrupted-enabled-after-fault
+ legacy-service-before legacy-metadata-refusal legacy-service-after
  updater-interrupted-recover updater-interrupted-enabled-after-recovery recovery-idempotent
  stop-before-stopped-upgrade disable-before-stopped-upgrade disabled-before-stopped-upgrade
  stopped-upgrade stopped-pid disabled-after-stopped-upgrade
@@ -91,7 +93,7 @@ EXPECTED_COMMANDS = '''initial-service install-a daemon-register daemon-reload f
  post-repair-upgrade post-repair-rollback cleanup-stop cleanup-disable cleanup-reload'''.split()
 COMMAND_EXITS = {'initial-service': (0, 4), 'retired-signer-check': (1,), 'missing-upgrade-budget': (1,),
                  'zero-upgrade-budget': (2,), 'readiness-timeout': (1,), 'failed-start': (1,),
-                 'updater-interrupted': (-9,), 'readiness-timeout-recover': (1,), 'failed-start-recover': (1,), 'recovery-idempotent': (1,), 'corrupt-rollback': (1,),
+                 'legacy-metadata-refusal': (1,), 'updater-interrupted': (-9,), 'readiness-timeout-recover': (1,), 'failed-start-recover': (1,), 'recovery-idempotent': (1,), 'corrupt-rollback': (1,),
                  'damaged-mutation-refusal': (1,), 'repair-missing-ack': (1,)}
 BOOT_MODES = ['configured', 'bare', 'local-target', 'immutable-target', 'explicit-root']
 READINESS_STAGES = [('a', 'a'), ('b', 'b'), ('restored-a', 'a'),
@@ -197,6 +199,15 @@ def validate_native_result(output, exit_code, marker, trust_sha256):
                     'native interrupted transaction evidence is incomplete')
             require(injection.get('updater_pid', 0) > 0 and injection.get('updater_signal') == 'SIGKILL',
                     'updater interruption evidence is incomplete')
+            refusal = read_json(output / 'legacy-metadata-refusal.json')
+            before = refusal['before']
+            require(refusal['result']['status'] == 'failed' and refusal['result']['error'] ==
+                    'original executable ownership and permissions unavailable; preserve journal'
+                    and before == refusal['after'] and before['.ww/bin/ww']['sha256'] == marker['b']['sha256']
+                    and before['.ww/host-upgrade.json']['size'] > 0
+                    and refusal['service_before'] == refusal['service_after']
+                    and int(refusal['service_before']['MainPID']) == injection['pid'],
+                    'legacy journal refusal did not preserve the interrupted candidate, journal and service')
         else:
             require(state['journal'] is None and state['installed_sha256'] == marker['a']['sha256'],
                     'native live rollback evidence is incomplete')
@@ -378,10 +389,10 @@ def run_lane(args, home, paths):
                 == {key: marker[key] for key in ('a', 'b')}, 'verified producer receipts differ from root marker')
         require(package_record['a']['identity']['sequence'] == 1
                 and package_record['b']['identity']['sequence'] == 2
-                and package_record['a']['version'] == package_record['b']['version']
+                and {slot: package_record[slot]['version'] for slot in ('a', 'b')} == verified['package_versions']
                 and package_record['a']['host_sha256'] == marker['a']['sha256']
                 and package_record['b']['host_sha256'] == marker['b']['sha256'],
-                'current forward fixture must preserve same-version changed bytes and increasing release sequences')
+                'fixture releases must bind each source version and Host with increasing release sequences')
         for key in ('release_a', 'release_b'):
             require(package_record[key] == marker[key], 'fixture release roots differ from root marker')
         for key in ('a', 'b'):

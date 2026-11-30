@@ -73,7 +73,7 @@ cargo run -p cell --example inspect_fuel -- command.wasm
 cargo run -p cell --example inspect_fuel -- command.wasm 1337 10000
 ```
 
-The reporter queues a request before executing the command. With the candidate
-reserve of 256 units, the second invocation's first grant authorizes 1,337
-units and installs 1,593 physical units. See [Cell fuel scheduling](fuel-scheduling.md)
+The reporter queues a request before executing the command. With the physical
+reserve of 1,024 units, the second invocation's first grant authorizes 1,337
+units and installs 2,361 physical units. See [Cell fuel scheduling](fuel-scheduling.md)
 for grant selection, terminal accounting and the aggregate metrics.

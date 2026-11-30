@@ -480,6 +480,8 @@ def combine_current(checkout_a, candidate_a, revision_a, checkout_b, candidate_b
     with tempfile.TemporaryDirectory(prefix=".current-inputs-", dir=output.parent) as temporary:
         stage = Path(temporary) / "verified"
         stage.mkdir(mode=0o755)
+        versions = {slot: tomllib.loads(inputs.git(checkout, "show", revision + ":Cargo.toml").decode())["package"]["version"]
+                    for slot, checkout, revision in (("a", checkout_a, revision_a), ("b", checkout_b, revision_b))}
         markers = {}
         for label, candidate in (("a", candidate_a), ("b", candidate_b)):
             receipt = builds[label]
@@ -498,7 +500,7 @@ def combine_current(checkout_a, candidate_a, revision_a, checkout_b, candidate_b
         result = {"schema": 2, "policy": PAIR_POLICY, "status": "VERIFIED_DIAGNOSTIC_INPUTS",
                   "native_acceptance": False, "publication_allowed": False, "required_checks_success": False,
                   "slot_identities": {"a": "pinned-baseline", "b": "candidate-head"},
-                  "current_builds": builds, "source_roles": roles,
+                  "current_builds": builds, "source_roles": roles, "package_versions": versions,
                   "producer_evidence": {label: {"kind": "same-job-current-native-build", "fhs": build["fhs"],
                       "completed_job_receipt": False, "required_checks_success": False}
                       for label, build in builds.items()}, **markers}

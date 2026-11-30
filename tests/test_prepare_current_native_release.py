@@ -221,7 +221,9 @@ class Candidate(unittest.TestCase):
             self.assertEqual(receipt['source']['checkout_revision'], revision)
             return receipt
         with patch.object(current, 'verify_candidate', side_effect=verify), \
-                patch.object(current, 'pair_source_roles', return_value=self.roles(other)):
+                patch.object(current, 'pair_source_roles', return_value=self.roles(other)), \
+                patch.object(current.inputs, 'git', side_effect=lambda checkout, cmd, spec:
+                    b'[package]\nversion="0.1.1"' if checkout == other.root else b'[package]\nversion="0.2.0"'):
             return current.combine_current(other.root, other.directory, other.revision,
                 self.root, self.directory, self.revision, output)
 
@@ -239,6 +241,7 @@ class Candidate(unittest.TestCase):
         for slot, source in [('a', other.directory), ('b', self.directory)]:
             self.assertEqual((output / (slot + '.zip')).read_bytes(), (source / 'candidate.zip').read_bytes())
             self.assertEqual(stat.S_IMODE((output / (slot + '.zip')).stat().st_mode), 0o644)
+        self.assertEqual(result['package_versions'], {'a': '0.1.1', 'b': '0.2.0'})
         lane.verify_input_policy(result)
         with self.assertRaisesRegex(RuntimeError, 'output must be absent'):
             self.pair(other, output)
