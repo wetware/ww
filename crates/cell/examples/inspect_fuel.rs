@@ -4,7 +4,7 @@
 //! Usage: cargo run -p cell --example inspect_fuel -- command.wasm [total] [epoch]
 
 use anyhow::{anyhow, bail, Context, Result};
-use cell::proc::FuelEstimator;
+use cell::proc::FuelScheduler;
 use cell::{Builder, FilesystemOwnership, Program};
 use std::time::Duration;
 
@@ -52,7 +52,7 @@ async fn main() -> Result<()> {
             let builder = builder.with_runtime_engine(runtime);
             let builder = match total {
                 Some(total) => {
-                    builder.with_fuel_estimator(FuelEstimator::new_oneshot(total, epoch, 0))
+                    builder.with_fuel_scheduler(FuelScheduler::new_oneshot(total, epoch, 0))
                 }
                 None => builder,
             };

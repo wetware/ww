@@ -20,9 +20,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Limit new GNU ARM64 Linux `ww.service` registrations to three starts per
   budget, including manual starts. Native upgrade preflight rejects unbounded
   retry policies before stopping the running Host (#739).
-- Use one Store fuel scheduler for Cell grants and epoch waits. Lifetime and
-  per-epoch limits can vary independently inside the scheduler. Existing
-  `Executor.spawn` requests retain their defaults and quantum tuning (#881).
+- Carry each Cell’s 10,000-unit executor handoff allowance across fuel grants
+  and epoch renewals. Use synchronized positive refills and a 256-unit reserve
+  independent of the 8 MiB executable admission limit (#881).
+- Consume a Cell’s single execution admission on the first poll of its run
+  future. The execution owner retires its final grant after the driver releases
+  the Store. Native callers can inspect terminal fuel evidence through
+  `Proc::terminal_fuel()`. Direct mutable `Proc::store` access is private (#881).
+- Fix the default desired fuel quantum at 1,000,000. A one-shot spawn clamps
+  it once to its normalized `minPerEpoch` and `maxPerEpoch`. A floor above
+  1,000,000 can now raise the first grant. Lifetime and epoch balances still cap
+  every grant. Ordinary linked imports retain the active grant. Synchronized
+  epoch callbacks debit the old allowance before renewal (#881).
+- Include an ordinary terminal return in exact settled units when a single
+  raw Wasm activation returned across startup and execution, the typed call and
+  event loop succeeded, and the live installation has a matching positive
+  balance. Uncertain installations retain a separate lower bound or unavailable
+  amount. Typed WASI exit preserves its selected status (#881).
+- Use `FuelScheduler` and `Builder::with_fuel_scheduler` in native callers.
+  The former names `FuelEstimator` and `Builder::with_fuel_estimator` are
+  deprecated. An explicit native quantum now applies throughout the invocation.
+  Rename direct `ComponentRunStates::fuel_estimator` field access to
+  `fuel_scheduler`. Remove the EWMA ratio getter, scale, snapshot fields,
+  trace field and test observations. Migrate uses of the removed native
+  diagnostics and `HostReturn` receipt using the
+  [fuel inspector compatibility notes](doc/designs/fuel-inspector.md#native-diagnostic-compatibility) (#881).
 - Exercise the installed CLI upgrade between two `ww boot`-capable fixture Hosts
   with independent signers. Check rollback after a failed startup and retry the same release (#739).
 - Start the foreground Host with `ww boot [OPTIONS] [MOUNT...]`. This breaking change
@@ -212,7 +234,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   metrics report telemetry loss. A pinned local Grafana stack and real P3
   instantiation-timeout workload demonstrate metrics, logs and traces together.
 - **Owner-coherent fuel inspection (#781, #752, #756).** Trusted hosts can request
-  bounded snapshots of a Cell's fuel policy, EWMA, grants, physical fuel, epochs,
+  bounded snapshots of a Cell's fuel policy, desired quantum, grants, physical fuel, epochs,
   authority ledgers and committed decisions at Store ownership boundaries. One
   outstanding request is allowed; contention, timeout and owner termination are
   explicit. A local P3 reporter explains grant clamping without adding telemetry
@@ -243,7 +265,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   accounted for at settlement boundaries through
   `ww_fuel_settled_units_total{policy}`. Two fixed series distinguish scheduled
   and one-shot Cells and retain counts after termination. Counts include reserve
-  overshoot and exclude fuel left unsettled when execution ends. Store-local
+  overshoot and exclude terminal lower bounds and unavailable charge. Store-local
   accumulation publishes every 256 settlements, at epoch and terminal
   boundaries, and on Store destruction. Live scrapes can lag pending values.
 - **Applied fuel-decision metrics (#752).** `/metrics` reports successful fuel
@@ -817,15 +839,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   rejected. Kubo API query arguments use structured encoding so filename
   punctuation cannot alter request arguments. (#674)
 - **One-shot Cells now enforce cumulative fuel authority across every grant.**
-  Initial, startup, host-return, and fuel-slice work share total and per-epoch
-  ledgers, so repeated host calls cannot mint compute and `maxPerEpoch` is
-  cumulative. Temporary epoch exhaustion suspends the Store until the next
-  paired epoch publication; scheduled slice exhaustion yields and continues.
-  Epoch callbacks only record notifications, while fuel-flushed async call
-  hooks settle work and install reserve-aware grants. Adaptive re-arming bounds
-  partial grants. Executable instantiation now occurs behind the authority
-  gate, so zero-budget Cells execute no guest code and only total one-shot
-  exhaustion is terminal.
+  Start functions and command execution share lifetime and per-epoch ledgers.
+  Temporary epoch exhaustion suspends ongoing work until renewal. A zero
+  lifetime allowance rejects execution before instantiation.
 - **CidTree rejects untrusted CID spellings before host-path or Kubo use.**
   Directory walking now parses and canonicalizes intermediate directory CIDs
   before cache lookup, persisted-listing access, or Kubo lookup. File

@@ -53,7 +53,6 @@ impl IpfsFilesystemView<'_> {
 // ── Accessor function ──────────────────────────────────────────────
 
 fn ipfs_filesystem(state: &mut ComponentRunStates) -> IpfsFilesystemView<'_> {
-    state.mark_host_call();
     // Split borrow across distinct fields of ComponentRunStates.
     IpfsFilesystemView {
         ctx: state.wasi_ctx.filesystem(),
@@ -120,7 +119,6 @@ pub(crate) trait FilesystemHostState: Send + Sized + 'static {
 fn component_wasi_filesystem(
     state: &mut ComponentRunStates,
 ) -> <WasiFilesystem as HasData>::Data<'_> {
-    state.mark_host_call();
     WasiFilesystemCtxView {
         ctx: state.wasi_ctx.filesystem(),
         table: &mut state.resource_table,

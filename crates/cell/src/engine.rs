@@ -13,7 +13,10 @@ use crate::lifecycle::{LifecycleMetrics, Outcome, WasmtimeLifecycleSnapshot};
 
 use tokio::sync::watch;
 use wasmtime::component::Component;
-use wasmtime::{Cache, CacheConfig, Config, Engine, OperatorCost, VariableOperatorCost};
+use wasmtime::{Cache, CacheConfig, Config, Engine};
+
+/// Maximum flat fuel charge between sparse compiler checkpoints.
+pub(crate) const FUEL_CHECKPOINT_INTERVAL: u32 = 256;
 
 /// Directory for Wasmtime's persistent compilation cache.
 pub const CWASM_DIR_ENV: &str = "WW_CWASM_DIR";
@@ -271,12 +274,9 @@ impl EngineFactory {
 
     fn config(&self) -> Config {
         let mut config = Config::new();
-        // Fuel: cooperative preemption for guests (Trap::OutOfFuel).
         config.consume_fuel(true);
-        // Wasmtime 46 added size-dependent fuel charges for bulk operations.
-        // Wasmtime 45 charged only the flat operator cost. Keep that policy so
-        // the Cell fuel estimator sees the same instruction accounting.
-        config.operator_cost(wasmtime_45_operator_cost());
+        // The sparse compiler profile includes flat operator costs and zero variable costs.
+        config.fuel_checkpoint_interval(Some(FUEL_CHECKPOINT_INTERVAL));
         // Epoch: the ExecutorPool's tick task calls Engine::increment_epoch()
         // to reach every Store's epoch_deadline_callback.
         config.epoch_interruption(true);
@@ -323,30 +323,6 @@ impl EngineFactory {
             stores,
             component_compilations: self.component_compilations.load(Ordering::Relaxed),
         }
-    }
-}
-
-fn wasmtime_45_operator_cost() -> OperatorCost {
-    OperatorCost {
-        variable: VariableOperatorCost {
-            memory_copy_per_byte: 0,
-            memory_fill_per_byte: 0,
-            memory_init_per_byte: 0,
-            memory_grow_per_page: 0,
-            table_copy_per_element: 0,
-            table_fill_per_element: 0,
-            table_init_per_element: 0,
-            table_grow_per_element: 0,
-            array_copy_per_element: 0,
-            array_fill_per_element: 0,
-            array_new_data_per_element: 0,
-            array_init_data_per_element: 0,
-            array_new_elem_per_element: 0,
-            array_init_elem_per_element: 0,
-            array_new_default_per_element: 0,
-            array_new_per_element: 0,
-        },
-        ..OperatorCost::default()
     }
 }
 

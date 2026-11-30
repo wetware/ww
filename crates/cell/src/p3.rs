@@ -445,10 +445,6 @@ mod tests {
         wasi: WasiCtx,
         table: ResourceTable,
         transport: GrantedTransport,
-        host_call_frames: crate::proc::HostCallFrames,
-        host_call_entries: Arc<AtomicUsize>,
-        host_call_returns: Arc<AtomicUsize>,
-        peak_host_call_depth: Arc<AtomicUsize>,
         cache_mode: Option<Arc<CacheMode>>,
         cid_tree: Option<Arc<CidTree>>,
         filesystem_resources: Arc<cache::CellResources>,
@@ -464,7 +460,6 @@ mod tests {
 
     impl WasiView for HarnessState {
         fn ctx(&mut self) -> WasiCtxView<'_> {
-            self.host_call_frames.mark();
             WasiCtxView {
                 ctx: &mut self.wasi,
                 table: &mut self.table,
@@ -474,13 +469,11 @@ mod tests {
 
     impl TransportHostState for HarnessState {
         fn granted_transport(&mut self) -> &mut GrantedTransport {
-            self.host_call_frames.mark();
             &mut self.transport
         }
     }
 
     fn harness_wasi_filesystem(state: &mut HarnessState) -> WasiFilesystemCtxView<'_> {
-        state.host_call_frames.mark();
         WasiFilesystemCtxView {
             ctx: state.wasi.filesystem(),
             table: &mut state.table,
@@ -489,7 +482,6 @@ mod tests {
 
     impl FilesystemHostState for HarnessState {
         fn intercepted_filesystem(&mut self) -> IpfsFilesystemView<'_> {
-            self.host_call_frames.mark();
             IpfsFilesystemView {
                 ctx: self.wasi.filesystem(),
                 table: &mut self.table,
@@ -538,10 +530,6 @@ mod tests {
             wasi: builder.build(),
             table: ResourceTable::new(),
             transport,
-            host_call_frames: crate::proc::HostCallFrames::default(),
-            host_call_entries: Arc::new(AtomicUsize::new(0)),
-            host_call_returns: Arc::new(AtomicUsize::new(0)),
-            peak_host_call_depth: Arc::new(AtomicUsize::new(0)),
             cache_mode: None,
             cid_tree: None,
             filesystem_resources,
@@ -576,26 +564,6 @@ mod tests {
         add_transport_to_linker(&mut linker)?;
 
         let mut store = Store::new(&engine, state);
-        store.call_hook(|mut context, hook| {
-            if matches!(hook, wasmtime::CallHook::CallingHost) {
-                context
-                    .data()
-                    .host_call_entries
-                    .fetch_add(1, Ordering::Release);
-            }
-            if context.data_mut().host_call_frames.on_call_hook(hook) {
-                context
-                    .data()
-                    .host_call_returns
-                    .fetch_add(1, Ordering::Release);
-            }
-            let depth = context.data().host_call_frames.depth();
-            context
-                .data()
-                .peak_host_call_depth
-                .fetch_max(depth, Ordering::Release);
-            Ok(())
-        });
         let instance =
             fixture_bindings::HostSubstrateTest::instantiate_async(&mut store, &component, &linker)
                 .await?;
@@ -1044,12 +1012,7 @@ mod tests {
         let (mut host, grant) = HostTransport::bounded_pair();
         let observer = grant.observer();
         let state = transport_state(grant)?;
-        let host_call_entries = Arc::clone(&state.host_call_entries);
-        let host_call_returns = Arc::clone(&state.host_call_returns);
-        let peak_host_call_depth = Arc::clone(&state.peak_host_call_depth);
         let (mut store, instance) = instantiate(state).await?;
-        let initial_host_call_entries = host_call_entries.load(Ordering::Acquire);
-        let initial_host_call_returns = host_call_returns.load(Ordering::Acquire);
         // Wasmtime 48 only hard-cancels a concurrent guest task by dropping
         // its Store. Aborting this owner task drops run_concurrent and Store
         // together without adding a guest resource-order workaround.
@@ -1067,17 +1030,11 @@ mod tests {
         tokio::time::timeout(TEST_TIMEOUT, async {
             while observer.active_adapters.load(Ordering::Acquire) != 2
                 || observer.consumed_bytes.load(Ordering::Acquire) < STREAM_BUFFER_CAPACITY
-                || host_call_entries.load(Ordering::Acquire) < initial_host_call_entries + 2
-                || host_call_returns.load(Ordering::Acquire) < initial_host_call_returns + 1
             {
                 tokio::task::yield_now().await;
             }
         })
         .await?;
-        // Wasmtime 48 brackets each synchronous VM-to-host transition before
-        // it returns control to the concurrent task scheduler. The transport
-        // and clock operations overlap, while their CallHook frames do not.
-        assert_eq!(peak_host_call_depth.load(Ordering::Acquire), 1);
         assert!(!task.is_finished(), "owner task finished before abort");
         task.abort();
         let cancelled = tokio::time::timeout(TEST_TIMEOUT, task).await?;
@@ -1250,10 +1207,6 @@ mod tests {
                 wasi: builder.build(),
                 table: ResourceTable::new(),
                 transport,
-                host_call_frames: crate::proc::HostCallFrames::default(),
-                host_call_entries: Arc::new(AtomicUsize::new(0)),
-                host_call_returns: Arc::new(AtomicUsize::new(0)),
-                peak_host_call_depth: Arc::new(AtomicUsize::new(0)),
                 cache_mode: Some(cache),
                 cid_tree: Some(tree),
                 filesystem_resources,

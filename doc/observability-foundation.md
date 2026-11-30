@@ -39,9 +39,10 @@ Current source and the issue history establish the integration described here.
 
 Labels are fixed policy, decision, cache-state, outcome, and histogram-bound
 sets. No peer, Cell, CID, or capability labels are needed. Executor `completed`
-means the factory future returned; it does not certify guest success. Published
-settled fuel excludes unpublished live-Store values and unsettled termination
-tails. These meanings remain unchanged.
+means the factory future returned. Settled fuel counts exact physical debits,
+including exact terminal retirements. A live Store can have unpublished
+settlements. Terminal lower bounds and unavailable charges stay outside this
+counter.
 
 `AdminService` serves `/metrics` and `/version`. The latter supplies build and
 kernel provenance separately from metric labels. There is no pre-existing

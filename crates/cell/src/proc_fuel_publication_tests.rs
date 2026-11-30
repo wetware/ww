@@ -8,17 +8,13 @@ const P3_PENDING_PUBLICATION_COMMAND: &str =
 async fn fuel_publication_store_moves_keep_one_pending_owner_until_drop() {
     let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
     let metrics = runtime.fuel_metrics();
-    let mut store = fuel_metrics_store(&runtime, FuelEstimator::new(INITIAL_FUEL));
-    install_fuel_slice::<false>(&mut store.as_context_mut(), INITIAL_FUEL).unwrap();
+    let mut store = fuel_metrics_store(&runtime, FuelScheduler::new(INITIAL_FUEL));
+    install_fuel_slice(&mut store.as_context_mut(), INITIAL_FUEL).unwrap();
     let remaining = store.get_fuel().unwrap() - 37;
     store.set_fuel(remaining).unwrap();
-    settle_and_apply_fuel_boundary(
-        &mut store.as_context_mut(),
-        remaining,
-        FuelBoundary::HostReturn,
-    )
-    .await
-    .unwrap();
+    settle_and_apply_fuel_boundary(&mut store.as_context_mut(), remaining, FuelBoundary::Slice)
+        .await
+        .unwrap();
     assert_eq!(metrics.snapshot().scheduled_settled_units, 0);
 
     let store = std::thread::spawn(move || store).join().unwrap();
@@ -36,14 +32,15 @@ async fn fuel_publication_pending_p3_store_flushes_only_on_owner_cancellation() 
         let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
         let metrics = runtime.fuel_metrics();
         let observer = FuelObserver::default();
-        let estimator = if oneshot {
-            FuelEstimator::new_oneshot(100_000, 100_000, 0)
+        // The 53-unit prefix retires one 32-unit grant before the timer wait.
+        let scheduler = if oneshot {
+            FuelScheduler::with_limits(32, Some(100_000), NonZeroU64::new(100_000))
         } else {
-            FuelEstimator::new(INITIAL_FUEL)
+            FuelScheduler::new(32)
         };
         let proc = fuel_metrics_process(
             runtime,
-            estimator,
+            scheduler,
             P3_PENDING_PUBLICATION_COMMAND,
             observer.clone(),
         )
@@ -53,21 +50,19 @@ async fn fuel_publication_pending_p3_store_flushes_only_on_owner_cancellation() 
             tokio::select! {
                 result = &mut run => panic!("pending P3 command returned: {result:?}"),
                 () = async {
-                    while observer.updates().len() < 8 {
+                    while observer.updates().is_empty() {
                         tokio::task::yield_now().await;
                     }
                 } => {}
             }
         })
         .await
-        .expect("eight marked returns before the pending P3 wait");
+        .expect("first grant retirement before the pending P3 wait");
 
         let updates = observer.updates();
-        assert_eq!(updates.len(), 8);
-        assert_eq!(
-            updates.iter().map(|update| update.consumed).sum::<u64>(),
-            46
-        );
+        assert_eq!(updates.len(), 1);
+        let charged = updates[0].consumed;
+        assert!((32..=38).contains(&charged));
         let active = metrics.snapshot();
         assert_eq!(active.scheduled_settled_units, 0);
         assert_eq!(active.oneshot_settled_units, 0);
@@ -77,7 +72,7 @@ async fn fuel_publication_pending_p3_store_flushes_only_on_owner_cancellation() 
             } else {
                 active.scheduled.grant
             },
-            9
+            2
         );
 
         // This future owns Proc and its Store. Dropping an arbitrary borrowed
@@ -86,9 +81,12 @@ async fn fuel_publication_pending_p3_store_flushes_only_on_owner_cancellation() 
         let terminal = metrics.snapshot();
         assert_eq!(
             terminal.scheduled_settled_units,
-            if oneshot { 0 } else { 46 }
+            if oneshot { 0 } else { charged }
         );
-        assert_eq!(terminal.oneshot_settled_units, if oneshot { 46 } else { 0 });
+        assert_eq!(
+            terminal.oneshot_settled_units,
+            if oneshot { charged } else { 0 }
+        );
         assert_eq!(terminal.scheduled, active.scheduled);
         assert_eq!(terminal.oneshot, active.oneshot);
     }
@@ -100,35 +98,32 @@ async fn fuel_publication_successful_p3_completion_publishes_partial_batch_once(
     let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
     let metrics = runtime.fuel_metrics();
     let observer = FuelObserver::default();
-    let proc = fuel_metrics_process(
-        runtime,
-        FuelEstimator::new(INITIAL_FUEL),
-        &command,
-        observer.clone(),
-    )
-    .await;
-    tokio::time::timeout(std::time::Duration::from_secs(5), proc.run())
+    let mut proc =
+        fuel_metrics_process(runtime, FuelScheduler::new(24), &command, observer.clone()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), proc.run_borrowed())
         .await
         .expect("finite P3 command deadline")
         .expect("finite P3 command");
     let updates = observer.updates();
-    assert_eq!(updates.len(), 8);
-    assert_eq!(
-        updates.iter().map(|update| update.consumed).sum::<u64>(),
-        46
-    );
+    assert_eq!(updates.len(), 2);
+    let charged: u64 = updates.iter().map(|update| update.consumed).sum();
+    assert!(updates
+        .iter()
+        .all(|update| (24..=30).contains(&update.consumed)));
     let terminal = metrics.snapshot();
-    assert_eq!(terminal.scheduled_settled_units, 46);
+    // Eight ready calls and the command suffix cost 53 units in this fixture.
+    assert_eq!(
+        proc.terminal_fuel(),
+        Some(TerminalFuel::Exact(53 - charged))
+    );
+    assert_eq!(terminal.scheduled_settled_units, 53);
     assert_eq!(terminal.oneshot_settled_units, 0);
-    assert_eq!(terminal.scheduled.grant, 9);
+    assert_eq!(terminal.scheduled.grant, 3);
 }
 
 #[tokio::test]
 async fn fuel_publication_failed_p3_instantiation_flushes_committed_settlements() {
-    // Running the loop as a start function accounts for two additional units
-    // at its first host return. Pin both entry paths before comparing Drop's
-    // published total with the independently recorded authoritative updates.
-    for (start, expected) in [(false, 46), (true, 48)] {
+    for start in [false, true] {
         let mut command = P3_PENDING_PUBLICATION_COMMAND
             .replace("i64.const 60000000000 call $wait", "unreachable");
         if start {
@@ -137,29 +132,24 @@ async fn fuel_publication_failed_p3_instantiation_flushes_committed_settlements(
         let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
         let metrics = runtime.fuel_metrics();
         let observer = FuelObserver::default();
-        let proc = fuel_metrics_process(
-            runtime,
-            FuelEstimator::new(INITIAL_FUEL),
-            &command,
-            observer.clone(),
-        )
-        .await;
+        let proc =
+            fuel_metrics_process(runtime, FuelScheduler::new(32), &command, observer.clone()).await;
         let error = tokio::time::timeout(std::time::Duration::from_secs(5), proc.run())
             .await
             .expect("trapping P3 command deadline")
-            .expect_err("guest must trap after the marked returns");
+            .expect_err("guest must trap after the first grant retirement");
+        assert_eq!(
+            error.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::UnreachableCodeReached)
+        );
         assert!(format!("{error:#}").contains("unreachable"));
         let updates = observer.updates();
-        assert_eq!(updates.len(), 8);
-        assert_eq!(updates[0].consumed, if start { 6 } else { 4 });
-        assert!(updates[1..].iter().all(|update| update.consumed == 6));
-        assert_eq!(
-            updates.iter().map(|update| update.consumed).sum::<u64>(),
-            expected
-        );
+        assert_eq!(updates.len(), 1);
+        let charged = updates[0].consumed;
+        assert!((32..=38).contains(&charged));
         let terminal = metrics.snapshot();
-        assert_eq!(terminal.scheduled_settled_units, expected);
+        assert_eq!(terminal.scheduled_settled_units, charged);
         assert_eq!(terminal.oneshot_settled_units, 0);
-        assert_eq!(terminal.scheduled.grant, 9);
+        assert_eq!(terminal.scheduled.grant, 2);
     }
 }

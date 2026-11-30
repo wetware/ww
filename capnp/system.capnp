@@ -73,13 +73,12 @@ interface Runtime {
 struct FuelPolicy {
   union {
     scheduled @0 :Void;
-    # System thread. Fuel is a scheduler signal, not a budget.
-    # EWMA auto-adjusts. Runs indefinitely. Current behavior.
+    # No cumulative lifetime or per-epoch limit. The Store still meters
+    # guest work and enforces executor handoffs.
 
     oneshot @1 :OneshotFuel;
-    # Cumulative guest-compute budget. Exhaustion returns an explicit runtime
-    # error from the process execution path.
-    # Auction-metered cells. "Prepaid card."
+    # Finite lifetime and per-epoch compute allowances. Lifetime exhaustion
+    # terminates execution. Epoch exhaustion suspends ongoing work.
   }
 }
 
@@ -90,12 +89,13 @@ struct OneshotFuel {
   # explicit total-authority exhaustion before executable instantiation.
 
   maxPerEpoch @1 :UInt64;
-  # Cumulative per-epoch authority cap. 0 selects MAX_FUEL; values above
-  # MAX_FUEL are clamped to MAX_FUEL. Per-epoch exhaustion suspends the whole
-  # Store until the next published epoch opens one new allowance.
+  # Cumulative epoch allowance and upper bound for the fixed desired quantum.
+  # Zero selects 10,000,000. Positive values are capped at 10,000,000.
 
   minPerEpoch @2 :UInt64;
-  # EWMA quantum floor, not compute authority. 0 selects MIN_FUEL.
+  # Lower bound for the fixed desired quantum. Zero selects 10,000 before
+  # capping the lower bound at the effective maxPerEpoch. Clamp 1,000,000
+  # to this range once, before the first grant. Both balances cap every grant.
 }
 
 interface Executor {

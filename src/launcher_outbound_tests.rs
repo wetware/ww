@@ -106,7 +106,7 @@ async fn real_cell_kill_does_not_publish_cleaned_after_outbound_worker_loss() {
             let (engine, _publisher) = cell::engine::runtime_engine().unwrap();
             builder = builder
                 .with_runtime_engine(engine)
-                .with_fuel_estimator(FuelEstimator::new_oneshot(u64::MAX, 10_000, 0))
+                .with_fuel_scheduler(FuelScheduler::new_oneshot(u64::MAX, 10_000, 0))
                 .with_fuel_observer(fuel.clone());
             let filesystem = builder.filesystem_completion();
             let (mut lifecycle, process, _, _, cleanup) = tests::lifecycle_loss_fixture();

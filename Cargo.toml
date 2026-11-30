@@ -151,8 +151,8 @@ opt-level = 2
 [patch.crates-io]
 capnp = { git = "https://github.com/wetware/capnproto-rust", rev = "25261268e254b2d45283233e7feebe79389a1509" }
 capnp-rpc = { git = "https://github.com/wetware/capnproto-rust", rev = "25261268e254b2d45283233e7feebe79389a1509" }
-# Filesystem operation lifecycle hooks for bounded native WASI I/O.
+# Filesystem operation lifecycle hooks, sparse fuel checkpoints, and synchronized epoch accounting.
 # Provenance and removal gates: doc/dependencies/wasmtime.md.
-wasmtime = { git = "https://github.com/wetware/wasmtime", rev = "96e45d8b025aac7a5aea5aa505bd73826996919d" }
-wasmtime-wasi = { git = "https://github.com/wetware/wasmtime", rev = "96e45d8b025aac7a5aea5aa505bd73826996919d" }
-wasmtime-wasi-io = { git = "https://github.com/wetware/wasmtime", rev = "96e45d8b025aac7a5aea5aa505bd73826996919d" }
+wasmtime = { git = "https://github.com/wetware/wasmtime", rev = "ce8578fee479358d3c238f764e5c88080e87a6b2" }
+wasmtime-wasi = { git = "https://github.com/wetware/wasmtime", rev = "ce8578fee479358d3c238f764e5c88080e87a6b2" }
+wasmtime-wasi-io = { git = "https://github.com/wetware/wasmtime", rev = "ce8578fee479358d3c238f764e5c88080e87a6b2" }

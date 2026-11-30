@@ -5,9 +5,8 @@
 //! owns those threads and coordinates shutdown. Deployment lifecycle runs on
 //! the main host runtime rather than as a `Service` thread.
 //!
-//! Executor threads use `current_thread` + `LocalSet` because `wasmtime::Store`
-//! is `!Send`.  M:N cell scheduling comes from the EWMA fuel estimator
-//! (`crates/cell/src/proc.rs`), not tokio work stealing.
+//! Each executor worker runs local Cell futures on a current-thread Tokio runtime.
+//! Cells on the worker share executor time through charged-work handoffs.
 //!
 //! `SwarmService` is the one exception: it uses a `multi_thread` runtime so
 //! the per-connection upgrade tasks that libp2p-swarm spawns (each containing
@@ -383,15 +382,10 @@ struct AdmittedSpawn {
     metrics_guard: ExecutorSlotGuard,
 }
 
-/// Pool of executor worker threads for M:N cell scheduling.
-///
-/// Each worker is an OS thread with a `current_thread` tokio runtime and a
-/// `LocalSet`.  Cells are assigned to workers and cooperatively scheduled
-/// via the EWMA fuel estimator.
-/// Channel depth per worker. Matches the connection rate limit TODO (64
-/// concurrent cells per protocol). Prevents OOM under spawn bursts.
+/// Maximum queued Cell spawn requests per worker.
 const SPAWN_CHANNEL_DEPTH: usize = 64;
 
+/// Each worker runs assigned Cells on its current-thread runtime and LocalSet.
 pub struct ExecutorPool {
     senders: Vec<mpsc::Sender<AdmittedSpawn>>,
     threads: Vec<Option<JoinHandle<Result<()>>>>,
@@ -455,8 +449,7 @@ impl ExecutorPool {
             n
         };
 
-        // Create one Engine and one published epoch clock for the pool. Every
-        // Store callback records transitions from this paired clock.
+        // Every Store in the pool uses this Engine and its paired epoch clock.
         let (runtime_engine, epoch_publisher) =
             cell::engine::runtime_engine_with_fuel_metrics(fuel_metrics)
                 .map_err(|e| anyhow::anyhow!("failed to create shared wasmtime engine: {e}"))?;
@@ -672,11 +665,10 @@ impl Drop for CellCountGuard {
 ///
 /// Runs a `current_thread` tokio runtime with a `LocalSet`.  Receives
 /// `SpawnRequest` factories over the channel, spawns them as local tasks.
-/// Each cell cooperatively yields via the EWMA fuel estimator.
+/// Cells share worker time through Store-wide charged-work handoffs.
 ///
-/// An epoch tick task publishes a paired Wasmtime epoch every EPOCH_TICK_MS.
-/// Store callbacks record the latest transition. Fuel-flushed hooks settle
-/// old-epoch work before they open the new allowance.
+/// Worker 0 publishes paired epochs every `EPOCH_TICK_MS`. Each Store settles
+/// its old grant before it opens the latest published allowance.
 fn worker_loop(
     id: usize,
     rx: mpsc::Receiver<AdmittedSpawn>,
@@ -697,8 +689,8 @@ fn worker_loop(
     rt.block_on(local.run_until(async move {
         liveness.start_heartbeat();
         // The sole publisher advances the shared Engine and then publishes the
-        // paired sequence. Store callbacks only record the transition. A
-        // fuel-flushed hook performs settlement and installs the next grant.
+        // paired sequence. Each Store opens that sequence at a synchronized
+        // boundary or while waiting for fresh authority.
         if let Some(mut epoch_publisher) = epoch_publisher {
             tokio::task::spawn_local(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(EPOCH_TICK_MS));

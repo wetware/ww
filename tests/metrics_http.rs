@@ -577,10 +577,15 @@ async fn fuel_http_pending_store_lags_until_cancelled_owner_finishes_teardown() 
         tokio::io::sink(),
         support::filesystem_ownership(),
     );
-    let proc = builder.with_runtime_engine(runtime).build().await.unwrap();
+    let proc = builder
+        .with_runtime_engine(runtime)
+        .with_fuel_scheduler(cell::proc::FuelScheduler::new(32))
+        .build()
+        .await
+        .unwrap();
     let task = tokio::spawn(proc.run());
     tokio::time::timeout(Duration::from_secs(5), async {
-        while fuel.snapshot().scheduled.grant < 9 {
+        while fuel.snapshot().scheduled.grant < 2 {
             assert!(
                 !task.is_finished(),
                 "P3 command exited before the pending wait"
@@ -589,10 +594,10 @@ async fn fuel_http_pending_store_lags_until_cancelled_owner_finishes_teardown() 
         }
     })
     .await
-    .expect("eight marked P3 returns before the pending wait");
+    .expect("first grant retirement before the pending wait");
 
     let active = scrape(&client, &admin).await;
-    assert_eq!(active.fuel("scheduled", "grant"), 9);
+    assert_eq!(active.fuel("scheduled", "grant"), 2);
     assert_eq!(active.settled_fuel("scheduled"), 0);
     assert_eq!(active.settled_fuel("oneshot"), 0);
     assert!(!task.is_finished());
@@ -606,11 +611,11 @@ async fn fuel_http_pending_store_lags_until_cancelled_owner_finishes_teardown() 
         .expect_err("cancelled owner task");
     assert!(error.is_cancelled());
     let terminal = scrape(&client, &admin).await;
-    // Eight fixture returns settle 6 * 8 - 2 = 46 units. The pending
-    // wait's tail remains unsettled and contributes nothing during Drop.
-    assert_eq!(terminal.settled_fuel("scheduled"), 46);
+    // The first grant ends in a six-unit iteration. The timer's uncertain tail
+    // remains outside exact metrics when the owner drops the Store.
+    assert!((32..=38).contains(&terminal.settled_fuel("scheduled")));
     assert_eq!(terminal.settled_fuel("oneshot"), 0);
-    assert_eq!(terminal.fuel("scheduled", "grant"), 9);
+    assert_eq!(terminal.fuel("scheduled", "grant"), 2);
     assert_eq!(terminal.fuel("scheduled", "suspend"), 0);
     assert_eq!(terminal.fuel("scheduled", "exhausted"), 0);
     scrape(&client, &admin)
@@ -620,7 +625,7 @@ async fn fuel_http_pending_store_lags_until_cancelled_owner_finishes_teardown() 
 
 #[tokio::test]
 async fn fuel_http_tracks_real_p3_grants_suspension_exhaustion_and_retains_history() {
-    use cell::proc::{FuelEstimator, FuelObserver};
+    use cell::proc::{FuelObserver, FuelScheduler};
     let fuel = FuelMetrics::default();
     let admin = Admin::with_metrics(ExecutorMetrics::default(), fuel.clone());
     let other_admin = Admin::start();
@@ -679,8 +684,8 @@ async fn fuel_http_tracks_real_p3_grants_suspension_exhaustion_and_retains_histo
     assert!(after_scheduled.fuel("scheduled", "grant") >= 1);
     assert_eq!(after_scheduled.fuel("scheduled", "suspend"), 0);
     assert_eq!(after_scheduled.fuel("scheduled", "exhausted"), 0);
-    // Each clock call marks a host-return settlement after guest instructions.
-    assert!(after_scheduled.settled_fuel("scheduled") >= 8);
+    // One raw activation returns normally after eight ready calls.
+    assert_eq!(after_scheduled.settled_fuel("scheduled"), 53);
     assert_eq!(after_scheduled.settled_fuel("oneshot"), 0);
 
     let observer = FuelObserver::default();
@@ -693,7 +698,7 @@ async fn fuel_http_tracks_real_p3_grants_suspension_exhaustion_and_retains_histo
     );
     let proc = builder
         .with_runtime_engine(engine.clone())
-        .with_fuel_estimator(FuelEstimator::new_oneshot(25_000, 10_000, 0))
+        .with_fuel_scheduler(FuelScheduler::new_oneshot(25_000, 10_000, 0))
         .with_fuel_observer(observer.clone())
         .build()
         .await
@@ -1340,7 +1345,7 @@ async fn wait_for_start_suspension(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "invoked only by the isolated lifecycle HTTP subprocess"]
 async fn lifecycle_http_probe() {
-    use cell::proc::{FuelEstimator, ValidatedKernel};
+    use cell::proc::{FuelScheduler, ValidatedKernel};
     use cell::Program;
 
     let metrics = wasmtime_cache_metrics();
@@ -1423,7 +1428,7 @@ async fn lifecycle_http_probe() {
 
     // Initial authority rejection happens before executable instantiation.
     let error = lifecycle_builder(Program::Precompiled(trapped), &runtime)
-        .with_fuel_estimator(FuelEstimator::new_oneshot(0, 0, 0))
+        .with_fuel_scheduler(FuelScheduler::new_oneshot(0, 0, 0))
         .build()
         .await
         .unwrap()
@@ -1528,7 +1533,7 @@ async fn lifecycle_http_probe() {
     let counted_start = Arc::new(compile_component(&runtime.engine(), &counted_start).unwrap());
     let fuel = runtime.fuel_metrics();
     let proc = lifecycle_builder(Program::Precompiled(counted_start.clone()), &runtime)
-        .with_fuel_estimator(FuelEstimator::new_oneshot(25_000, 12_500, 0))
+        .with_fuel_scheduler(FuelScheduler::new_oneshot(25_000, 12_500, 0))
         .build()
         .await
         .unwrap();
@@ -1551,7 +1556,7 @@ async fn lifecycle_http_probe() {
     // Retain the publisher but never tick: instantiation waits for a new epoch.
     // Use real elapsed time so the duration assertion also verifies seconds units.
     let proc = lifecycle_builder(Program::Precompiled(counted_start), &runtime)
-        .with_fuel_estimator(FuelEstimator::new_oneshot(25_000, 12_500, 0))
+        .with_fuel_scheduler(FuelScheduler::new_oneshot(25_000, 12_500, 0))
         .build()
         .await
         .unwrap();

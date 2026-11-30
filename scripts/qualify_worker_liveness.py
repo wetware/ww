@@ -145,13 +145,13 @@ def run(args):
             receipt = receipts[label]
             assert receipt['binary_sha256'] == before[label], 'binary build receipt mismatch'
             assert receipt['harness_sha256'] == sha(ROOT/'tests/worker_liveness_service_overhead.rs'), 'compiled harness differs'
-            assert receipt['fixture_sha256'] == sha(ROOT/'tests/fixtures/fuel-publication-component.wat'), 'compiled fixture differs'
+            assert receipt['fixture_sha256'] == sha(ROOT/'tests/fixtures/armed-timer.wat'), 'compiled fixture differs'
             assert receipt['lockfile_sha256'] == sha(ROOT/'Cargo.lock'), 'compiled dependency lock differs'
             source_root = ROOT if label == 'candidate' else ROOT/'.context/liveness-baseline'
             assert all(sha(source_root/path) == digest for path,digest in receipt['production_sha256'].items()), 'compiled production source differs'
             assert receipt['head'] == command(['git','-C',str(source_root),'rev-parse','HEAD']), 'build commit changed'
         assert before['baseline'] != before['candidate']
-        source_paths = ['tests/worker_liveness_service_overhead.rs','tests/fixtures/fuel-publication-component.wat',
+        source_paths = ['tests/worker_liveness_service_overhead.rs','tests/fixtures/armed-timer.wat',
                         'src/services.rs','src/services/worker_liveness.rs','src/metrics.rs','Cargo.lock']
         evidence = {'plan_sha256': sha(PLAN), 'driver_sha256': sha(__file__), 'binary_sha256': before,
                     'source_sha256': {p:sha(ROOT/p) for p in source_paths}, 'build_receipts': receipts,

@@ -11,8 +11,9 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use cell::engine::{compile_component, runtime_engine};
-use cell::proc::{FuelEstimator, FuelObserver};
+use cell::proc::{FuelObserver, FuelScheduler};
 use cell::{Builder, Program};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{oneshot, watch};
 use ww::services::{
     ExecutorMetrics, ExecutorPool, SpawnRequest, WorkerState, WORKER_HEARTBEAT_INTERVAL,
@@ -101,7 +102,7 @@ async fn exercise(work: Work) {
         }
     };
     let source = match work {
-        Work::Io => include_str!("fixtures/fuel-publication-component.wat"),
+        Work::Io => include_str!("fixtures/armed-timer.wat"),
         Work::Compute | Work::Fuel => include_str!("fixtures/spinning-component.wat"),
     };
     let component =
@@ -117,17 +118,18 @@ async fn exercise(work: Work) {
         name: format!("liveness-{work:?}"),
         factory: Box::new(move |_| {
             Box::pin(async move {
+                let (stdout, mut witness) = tokio::io::duplex(1);
                 let (builder, _handles) = Builder::ordinary(
                     Program::Precompiled(component),
                     tokio::io::empty(),
-                    tokio::io::sink(),
+                    stdout,
                     tokio::io::sink(),
                     support::filesystem_ownership(),
                 );
                 let mut builder = builder.with_runtime_engine(runtime);
                 if matches!(work, Work::Fuel) {
                     builder = builder
-                        .with_fuel_estimator(FuelEstimator::new_oneshot(25_000, 10_000, 0))
+                        .with_fuel_scheduler(FuelScheduler::new_oneshot(25_000, 10_000, 0))
                         .with_fuel_observer(task_observer);
                 }
                 let completion = builder.filesystem_completion();
@@ -135,6 +137,13 @@ async fn exercise(work: Work) {
                 {
                     let mut run = Box::pin(proc.run());
                     let mut ready_tx = Some(ready_tx);
+                    if matches!(work, Work::Io) {
+                        tokio::select! {
+                            byte = witness.read_u8() => assert_eq!(byte.unwrap(), b'T'),
+                            result = &mut run => panic!("timer command returned before its signal: {result:?}"),
+                        }
+                        ready_tx.take().unwrap().send(task_fuel_metrics.snapshot()).unwrap();
+                    }
                     let pending = poll_fn(|cx| {
                         if let Poll::Ready(result) = run.as_mut().poll(cx) {
                             panic!("infinite or gated P3 guest returned: {result:?}");
@@ -142,9 +151,7 @@ async fn exercise(work: Work) {
                         let snapshot = task_fuel_metrics.snapshot();
                         let ready = match work {
                             Work::Compute => snapshot.scheduled.grant >= 2,
-                            // Initial grant plus the fixture's eight marked
-                            // host returns. This Pending is the P3 clock wait.
-                            Work::Io => snapshot.scheduled.grant == 9,
+                            Work::Io => false,
                             Work::Fuel => snapshot.oneshot.suspend == 1,
                         };
                         if ready {

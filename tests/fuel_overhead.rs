@@ -10,7 +10,7 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use cell::engine::{compile_component, runtime_engine, RuntimeEngine};
-use cell::proc::{FuelEstimator, FuelObserver};
+use cell::proc::{FuelObserver, FuelScheduler};
 use cell::{Builder, Proc, Program};
 use wasmtime::component::Component;
 
@@ -107,7 +107,7 @@ async fn prepare(
     if matches!(work, Work::Oneshot) {
         // More cumulative authority than the finite guest needs, with several
         // epoch limits per execution. The periodic publisher resumes the guest.
-        builder = builder.with_fuel_estimator(FuelEstimator::new_oneshot(1_000_000, 2_000, 2_000));
+        builder = builder.with_fuel_scheduler(FuelScheduler::new_oneshot(1_000_000, 2_000, 2_000));
     }
     if let Some(observer) = observer {
         builder = builder.with_fuel_observer(observer);
