@@ -1431,8 +1431,10 @@ impl FuelEpochWait for FuelCallHook<true> {
     }
 }
 
-// Declare the Send bound here so callers can spawn the Cell future across
-// crate boundaries with either statically selected epoch wait.
+#[expect(
+    clippy::manual_async_fn,
+    reason = "the explicit Send bound is required to spawn the Cell future across crates (rust-lang/rust#100013)"
+)]
 fn apply_fuel_decision<'a, 'store: 'a, const INSPECT: bool>(
     ctx: &'a mut StoreContextMut<'store, ComponentRunStates>,
     mut decision: FuelDecision,
