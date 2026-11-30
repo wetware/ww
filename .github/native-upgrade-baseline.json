@@ -1,6 +1,6 @@
 {
   "schema": 1,
   "repository": "wetware/ww",
-  "revision": "8e38963ac95a376888b3c01cd61ea6a49db1c684",
+  "revision": "87cdb530fccedf0b0190f2f4feb7ffe579f29a71",
   "contract": "managed-systemd-v3"
 }

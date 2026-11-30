@@ -216,7 +216,7 @@ class Provisioner:
             require(time.monotonic() < deadline, "user manager did not acquire its bus name")
             time.sleep(0.1)
 
-    def packages(self, inputs, output, tool):
+    def packages(self, inputs, output, tool, versions):
         output.mkdir(mode=0o755)
         # Valid fixture channel, unrelated to any published release name.
         value = int.from_bytes(bytes.fromhex("0172002408011220") + os.urandom(32), "big")
@@ -243,10 +243,10 @@ class Provisioner:
                 shutil.copyfile(original / "ww", binary)
                 binary.chmod(0o755)
                 provenance = json.loads((original / "PROVENANCE.json").read_text())
-                (tree / "VERSION").write_text("0.1.1\n")
+                (tree / "VERSION").write_text(versions[label] + "\n")
                 (tree / "REVISION").write_text(provenance["revision"] + "\n")
                 metadata = {"channel": receipt["channel"], "sequence": sequence,
-                            "version": "0.1.1", "source": provenance,
+                            "version": versions[label], "source": provenance,
                             "hosts": {"aarch64-unknown-linux-gnu": provenance}}
                 write_json(folder / "metadata.json", metadata)
                 self.run(label + "-prepare", [tool, "prepare", "--tree", tree,
@@ -341,7 +341,7 @@ def main():
             shutil.copyfile(source, tools / name)
             (tools / name).chmod(0o755)
             require(sha256(source) == sha256(tools / name), "tool copy changed")
-        packages = worker.packages(inputs, work / "packages", tools / "ww-release-package")
+        packages = worker.packages(inputs, work / "packages", tools / "ww-release-package", record["package_versions"])
         home = work / "h"
         try:
             account = worker.create_account(username, home)

@@ -36,7 +36,7 @@ class Inputs(unittest.TestCase):
         observed = []
         def run(name, argv):
             observed.append((name, argv))
-            return "TimeoutStopUSec=5s\nKillMode=control-group\nSendSIGKILL=yes\nRestart=no\n"
+            return "TimeoutStopUSec=5s\nKillMode=control-group\nSendSIGKILL=yes\nRestart=no\nStartLimitIntervalUSec=infinity\nStartLimitBurst=3\n"
         MODULE.require_fault_stop_policy(SimpleNamespace(run=run))
         self.assertEqual(observed[0][0], "fault-stop-policy")
         self.assertIn("--property=Restart", observed[0][1])

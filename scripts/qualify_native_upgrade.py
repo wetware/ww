@@ -599,10 +599,10 @@ def require_enablement(runner, name, expected, unit, owned_unit):
 def require_fault_stop_policy(runner):
     output = runner.run("fault-stop-policy", ["/usr/bin/systemctl", "--user", "show", "ww.service",
                         "--property=TimeoutStopUSec", "--property=KillMode", "--property=SendSIGKILL",
-                        "--property=Restart"])
+                        "--property=Restart", "--property=StartLimitIntervalUSec", "--property=StartLimitBurst"])
     values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
     require(values == {"TimeoutStopUSec": "5s", "KillMode": "control-group", "SendSIGKILL": "yes",
-                       "Restart": "no"},
+                       "Restart": "no", "StartLimitIntervalUSec": "infinity", "StartLimitBurst": "3"},
             "fault injection requires effective five-second stop, control-group SIGKILL and no automatic restart")
 
 
@@ -732,6 +732,8 @@ def main():
         initial = native_tuple(home, args.release_a, marker["a"])
         require(bytes(initial["current"]["verification_keys"]) == trust.read_bytes(),
                 "fresh installation must retain the K1 verification keys")
+        require(runner.run("installed-version-a", [binary, "--version"]).strip() == "ww " + initial["current"]["release_version"],
+                "installed baseline version differs from signed metadata")
         require(initial["previous"] is None, "fresh installation has previous native software")
         report["checks"].append("authenticated fixture R1 installs without startup admission")
         private = home / ".ww/data/native-qualification-sentinel"
@@ -752,9 +754,9 @@ def main():
         # Select the disposable unit's policy before startup. A single killed
         # candidate must be a terminal start failure for this control; the
         # production on-failure policy can legitimately restart and reach ready.
-        # Pinned R1 predates the unit-wide start budget required by R2.
-        # Set the fixture policy before R1 starts and before either journal exists.
-        original_unit += "\n[Unit]\nStartLimitIntervalSec=infinity\nStartLimitBurst=3\n"
+        require(original_unit.splitlines().count("StartLimitIntervalSec=infinity") == 1
+                and original_unit.splitlines().count("StartLimitBurst=3") == 1,
+                "generated service must supply the bounded start policy")
         original_unit = original_unit.replace("\nRestart=on-failure\n", "\nRestart=no\n")
         owned_unit = original_unit.replace("[Service]\n", "[Service]\nTimeoutStopSec=5\nEnvironment=WW_COMPILE_WORKERS=2\n").encode()
         unit.write_bytes(owned_unit)
@@ -816,6 +818,31 @@ def main():
                 native_tuple(home, args.release_a, marker["a"])
             require_enablement(runner, fault + "-enabled-after-fault", "enabled", unit, owned_unit)
             runner.save(fault + "-state.json", {"journal": pending, "installed_sha256": sha256(binary)})
+            if pending:
+                # Reproduce #879's V3 journal shape in the disposable account. Restore the
+                # genuine bytes only after B has refused the old journal without mutation.
+                journal_path = home / ".ww/host-upgrade.json"
+                original = journal_path.read_bytes()
+                legacy = json.loads(original)
+                metadata = legacy["work"]["transaction"].pop("executable_metadata")
+                require(isinstance(metadata, dict) and set(metadata) == {"uid", "gid", "mode"},
+                        "current writer omitted executable ownership or permissions")
+                write_fault(journal_path, json.dumps(legacy).encode())
+                before = durable_snapshot(home)
+                service_before = service_disposition(runner, "legacy-service-before")
+                refused = json.loads(runner.run("legacy-metadata-refusal", [binary, "upgrade", "--recover-only",
+                                     "--release", args.release_b, *common, "--timeout-secs", args.timeout_secs,
+                                     "--json"], expected=1))
+                after = durable_snapshot(home)
+                service_after = service_disposition(runner, "legacy-service-after")
+                runner.save("legacy-metadata-refusal.json", {"before": before, "after": after,
+                            "service_before": service_before, "service_after": service_after, "result": refused})
+                require(refused["status"] == "failed" and refused["error"] ==
+                        "original executable ownership and permissions unavailable; preserve journal"
+                        and before == after and service_before == service_after,
+                        "missing ownership or permissions must preserve the journal, software and service")
+                write_fault(journal_path, original)
+                report["checks"].append("old V3 journal without executable metadata refuses recovery without mutation")
             recovery = runner.run(fault + "-recover", [binary, "upgrade", "--recover-only",
                                   "--release", args.release_b, *common, "--timeout-secs", args.timeout_secs, "--json"],
                                   expected=0 if pending else 1)
@@ -833,6 +860,8 @@ def main():
         runner.run("upgrade-a-b", [binary, "upgrade", "--release", args.release_b, *common, "--timeout-secs", args.timeout_secs, "--json"],
                    executable_receipt=marker["a"])
         state = native_tuple(home, args.release_b, marker["b"])
+        require(runner.run("installed-version-b", [binary, "--version"]).strip() == "ww " + state["current"]["release_version"],
+                "installed candidate version differs from signed metadata")
         require(state["previous"] == initial["current"], "retry did not retain the exact installed R1 generation")
         require(all(sha256(path) == hashes[str(path)] for path in preserved),
                 "failed-start retry changed the installed FHS, identity or private data")
