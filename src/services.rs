@@ -379,6 +379,7 @@ impl Drop for ExecutorSlotGuard {
 
 struct AdmittedSpawn {
     request: SpawnRequest,
+    count_guard: CellCountGuard,
     metrics_guard: ExecutorSlotGuard,
 }
 
@@ -466,7 +467,7 @@ impl ExecutorPool {
         let mut pool = Self {
             senders,
             threads,
-            cell_counts: cell_counts.clone(),
+            cell_counts,
             next: AtomicUsize::new(0),
             runtime_engine,
             filesystem_resources,
@@ -476,7 +477,6 @@ impl ExecutorPool {
         for (i, guard) in guards.into_iter().enumerate() {
             let (tx, rx) = mpsc::channel(SPAWN_CHANNEL_DEPTH);
             let shutdown = shutdown.clone();
-            let counts = cell_counts.clone();
             let worker_epoch_publisher = (i == 0).then(|| {
                 epoch_publisher
                     .take()
@@ -487,7 +487,7 @@ impl ExecutorPool {
                 .spawn(move || {
                     // The guard drops after worker_loop's runtime and LocalSet.
                     let guard = guard;
-                    worker_loop(i, rx, shutdown, counts, worker_epoch_publisher, &guard)
+                    worker_loop(i, rx, shutdown, worker_epoch_publisher, &guard)
                 })
                 .with_context(|| format!("failed to spawn executor worker thread {i}"))?;
             pool.senders.push(tx);
@@ -541,18 +541,18 @@ impl ExecutorPool {
             best = self.next.fetch_add(1, Ordering::Relaxed) % n;
         }
 
-        // Reserve the same channel capacity as try_send before publishing the
-        // metrics guard. A worker can complete immediately after publication.
-        // Keep scheduler cell_counts updates in their existing order: their
-        // historical accounting is separate from the metrics-only slot owner.
         match self.senders[best].try_reserve() {
             Ok(permit) => {
+                // A worker can retire the request as soon as send publishes it.
+                let count_guard = CellCountGuard::reserve(&self.cell_counts, best);
                 let metrics_guard = self.metrics.admit();
                 permit.send(AdmittedSpawn {
                     request,
+                    count_guard,
                     metrics_guard,
                 });
-                self.cell_counts[best].fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                count_tests::after_send();
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Full(())) => {
@@ -645,11 +645,20 @@ fn join_executor_thread(handle: &mut Option<JoinHandle<Result<()>>>) {
     }
 }
 
-/// Drop guard that decrements the cell count when a cell task completes
-/// or panics.  Prevents counter leaks on panic (adversarial finding #3).
+/// One scheduler charge, owned first by the mailbox entry and then by its task.
 struct CellCountGuard {
     counts: Arc<Vec<AtomicUsize>>,
     worker_id: usize,
+}
+
+impl CellCountGuard {
+    fn reserve(counts: &Arc<Vec<AtomicUsize>>, worker_id: usize) -> Self {
+        counts[worker_id].fetch_add(1, Ordering::Relaxed);
+        Self {
+            counts: Arc::clone(counts),
+            worker_id,
+        }
+    }
 }
 
 impl Drop for CellCountGuard {
@@ -658,6 +667,19 @@ impl Drop for CellCountGuard {
         let _ = self.counts[self.worker_id].try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
             Some(c.saturating_sub(1))
         });
+    }
+}
+
+/// The worker thread keeps the receiver through runtime setup and teardown.
+/// On startup failure or unwind, a permit held by a producer can still send.
+struct WorkerMailbox(mpsc::Receiver<AdmittedSpawn>);
+
+impl Drop for WorkerMailbox {
+    fn drop(&mut self) {
+        self.0.close();
+        while let Some(queued) = self.0.blocking_recv() {
+            drop(queued);
+        }
     }
 }
 
@@ -673,10 +695,12 @@ fn worker_loop(
     id: usize,
     rx: mpsc::Receiver<AdmittedSpawn>,
     shutdown: watch::Receiver<()>,
-    cell_counts: Arc<Vec<AtomicUsize>>,
     epoch_publisher: Option<cell::engine::EpochPublisher>,
     liveness: &worker_liveness::WorkerGuard,
 ) -> Result<()> {
+    // Drop the mailbox outside the runtime on this dedicated OS thread.
+    let mut mailbox = WorkerMailbox(rx);
+    let rx = &mut mailbox.0;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -702,29 +726,24 @@ fn worker_loop(
             });
         }
 
-        let mut rx = rx;
         let mut shutdown = shutdown;
         let mut cells = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = cells.join_next(), if !cells.is_empty() => {},
                 req = rx.recv() => match req {
-                    Some(AdmittedSpawn { request: spawn_req, metrics_guard }) => {
+                    Some(AdmittedSpawn { request: spawn_req, count_guard, metrics_guard }) => {
                         let cell_name = spawn_req.name;
                         let factory = spawn_req.factory;
                         let result_tx = spawn_req.result_tx;
                         let cell_shutdown = shutdown.clone();
-                        let guard = CellCountGuard {
-                            counts: cell_counts.clone(),
-                            worker_id: id,
-                        };
                         // JSON reserves span.name; retain name for existing filters.
                         static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
                         let owner_id = NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed);
                         let span = tracing::info_span!("cell", owner_id, name = %cell_name, cell_name = %cell_name);
                         let cancelled = rpc::local_tasks::shutdown_token();
                         let handle = tokio::task::spawn_local(async move {
-                            let _guard = guard;
+                            let _count_guard = count_guard;
                             let mut metrics_guard = metrics_guard;
                             metrics_guard.started = true;
                             let completed = tokio::select! {
@@ -781,13 +800,19 @@ fn worker_loop(
                 _ = shutdown.changed() => break,
             }
         }
+        #[cfg(test)]
+        count_tests::before_receiver_close();
         liveness.draining();
         // Stop admission, then release and join the root cell owners. Their
         // nested RPC workers and OwnedChildLifecycle tasks remain scheduled on
         // this LocalSet until managed disconnection and backend teardown finish.
         rx.close();
-        drop(rx);
         tasks.shutdown();
+        // Permits acquired before close can still publish. Discard those
+        // requests too, even if the pool retains its senders after shutdown.
+        while let Some(queued) = rx.recv().await {
+            drop(queued);
+        }
         while cells.join_next().await.is_some() {}
         tasks.wait().await;
         tracing::info!("executor worker shutting down");
@@ -1238,21 +1263,16 @@ mod tests {
         for _ in 0..2 {
             let (worker_tx, worker_rx) = tokio::sync::oneshot::channel();
             let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             let short_cell = SpawnRequest {
                 name: "short-cell".into(),
                 factory: Box::new(move |_shutdown| {
                     Box::pin(async move {
-                        release_rx.await.unwrap();
                         worker_tx.send(std::thread::current().id()).unwrap();
                     })
                 }),
                 result_tx: Some(result_tx),
             };
             assert!(pool.spawn(short_cell).is_ok(), "spawn short_cell failed");
-            // spawn increments the count after enqueueing. Hold completion
-            // until that increment has happened.
-            release_tx.send(()).unwrap();
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(5), result_rx)
                     .await
@@ -1348,21 +1368,16 @@ mod tests {
         for i in 0..4 {
             let (worker_tx, worker_rx) = tokio::sync::oneshot::channel();
             let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             let request = SpawnRequest {
                 name: format!("rr-cell-{i}"),
                 factory: Box::new(move |_shutdown| {
                     Box::pin(async move {
-                        release_rx.await.unwrap();
                         worker_tx.send(std::thread::current().id()).unwrap();
                     })
                 }),
                 result_tx: Some(result_tx),
             };
             assert!(pool.spawn(request).is_ok());
-            // Hold completion until spawn has incremented the count. The
-            // result then certifies all workers are idle for the next call.
-            release_tx.send(()).unwrap();
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(5), result_rx)
                     .await
@@ -1764,3 +1779,7 @@ mod tracing_tests;
 #[cfg(test)]
 #[path = "services_metrics_tests.rs"]
 mod metrics_tests;
+
+#[cfg(test)]
+#[path = "services_count_tests.rs"]
+mod count_tests;

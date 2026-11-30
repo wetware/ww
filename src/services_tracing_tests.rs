@@ -203,7 +203,6 @@ fn exercise_cells(cancel: bool) {
     // Match ExecutorPool admission accounting without introducing another worker.
     let counts = Arc::new(vec![AtomicUsize::new(0)]);
     let metrics = ExecutorMetrics::default();
-    let worker_counts = counts.clone();
     let worker = std::thread::spawn(move || {
         let subscriber = tracing_subscriber::registry().with(capture).with(
             tracing_subscriber::fmt::layer()
@@ -217,7 +216,7 @@ fn exercise_cells(cancel: bool) {
             let registry = worker_liveness::WorkerRegistry::default();
             let (_liveness, mut guards) = registry.register(1, shutdown_rx.clone()).unwrap();
             let guard = guards.pop().unwrap();
-            worker_loop(0, requests_rx, shutdown_rx, worker_counts, None, &guard).unwrap();
+            worker_loop(0, requests_rx, shutdown_rx, None, &guard).unwrap();
             tracing::info!(probe = "after_worker", owner = "none");
         });
     });
@@ -226,10 +225,10 @@ fn exercise_cells(cancel: bool) {
     let (first, first_tx, first_result) = request("first", signals_tx.clone(), Some(unrelated_rx));
     let (second, second_tx, second_result) = request("second", signals_tx, None);
 
-    counts[0].fetch_add(1, Ordering::Relaxed);
     assert!(requests_tx
         .blocking_send(AdmittedSpawn {
             request: first,
+            count_guard: CellCountGuard::reserve(&counts, 0),
             metrics_guard: metrics.admit(),
         })
         .is_ok());
@@ -238,10 +237,10 @@ fn exercise_cells(cancel: bool) {
     expect_signal(&signals_rx, ("none", "unrelated"));
 
     // Admission while first is suspended also checks the second span's parent.
-    counts[0].fetch_add(1, Ordering::Relaxed);
     assert!(requests_tx
         .blocking_send(AdmittedSpawn {
             request: second,
+            count_guard: CellCountGuard::reserve(&counts, 0),
             metrics_guard: metrics.admit(),
         })
         .is_ok());
