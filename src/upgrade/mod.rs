@@ -16,6 +16,8 @@ use service::{
 };
 use storage::{checkpoint, Paths};
 
+#[cfg(target_os = "macos")]
+mod native_darwin;
 pub mod native_linux;
 pub mod provenance;
 pub mod service;
