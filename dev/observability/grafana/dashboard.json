@@ -198,7 +198,7 @@
         "w": 12,
         "h": 7
       },
-      "description": "Aggregate decision boundaries, not fuel hooks. No Cell identifier labels. No data means no matching samples; it does not establish a zero value or the cause of missing samples.",
+      "description": "Applied Store decisions per second. Scheduled means both fuel ceilings are unbounded. Oneshot includes any finite ceiling. Use ww_fuel_decisions_by_limits_total to distinguish lifetime and epoch limits. No data means the query found no matching samples.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

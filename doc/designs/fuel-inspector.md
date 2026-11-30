@@ -31,6 +31,7 @@ and capture time. Check `FuelInspectionSnapshot::age()` when interpreting it.
 
 | Field or group | Interpretation |
 | --- | --- |
+| `policy` | `Scheduled` means both ceilings are unbounded. `Oneshot` means at least one ceiling is finite. Check `total_remaining.is_some()` for finite lifetime authority and `epoch_limit.is_some()` for finite per-epoch authority. `Some(0)` is finite. |
 | `desired_quantum` | Fixed quantum selected before startup. Remaining authority can limit the active grant. |
 | `authority_grant`, `total_remaining`, `epoch_remaining`, `epoch_limit` | Active logical grant and authority ledgers. An absent limit is `None`. Remaining ledgers reflect the last debit. |
 | `physical_accounting_baseline`, `physical_remaining`, `yield_reserve` | Physical balance used to calculate spend. The installed balance includes the reserve. A missing read is `None`. |

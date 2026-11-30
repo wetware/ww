@@ -159,6 +159,20 @@ struct EpochGuardedDomainSigner {
     guard: EpochGuard,
 }
 
+#[cfg(test)]
+pub(crate) fn terminal_test_signer(guard: EpochGuard) -> ([u8; 32], auth_capnp::signer::Client) {
+    let keypair = Keypair::generate_ed25519();
+    let key = keypair.public().try_into_ed25519().unwrap().to_bytes();
+    (
+        key,
+        capnp_rpc::new_client(EpochGuardedDomainSigner {
+            domain: SigningDomain::terminal_membrane(),
+            keypair,
+            guard,
+        }),
+    )
+}
+
 #[allow(refining_impl_trait)]
 impl auth_capnp::signer::Server for EpochGuardedDomainSigner {
     fn sign(

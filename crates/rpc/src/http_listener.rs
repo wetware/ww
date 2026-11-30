@@ -762,6 +762,22 @@ mod tests {
             Promise::ok(())
         }
 
+        fn with_limits(
+            self: capnp::capability::Rc<Self>,
+            params: system_capnp::executor::WithLimitsParams,
+            mut results: system_capnp::executor::WithLimitsResults,
+        ) -> Promise<(), capnp::Error> {
+            // This fixture supports only the all-inherit derivations used below.
+            let params = pry!(params.get());
+            if params.has_lifetime() || params.has_per_epoch() {
+                return Promise::err(capnp::Error::unimplemented("test limits".into()));
+            }
+            results
+                .get()
+                .set_executor(capnp_rpc::new_client_from_rc(self));
+            Promise::ok(())
+        }
+
         fn bytecode_cid(
             self: capnp::capability::Rc<Self>,
             _params: system_capnp::executor::BytecodeCidParams,
@@ -1349,6 +1365,170 @@ mod tests {
                 );
             })
             .await;
+    }
+
+    struct ListenerGrant {
+        executor: system_capnp::executor::Client,
+        listener: system_capnp::http_listener::Client,
+    }
+
+    impl system_capnp::membrane::Server for ListenerGrant {
+        async fn graft(
+            self: Rc<Self>,
+            _: system_capnp::membrane::GraftParams,
+            mut results: system_capnp::membrane::GraftResults,
+        ) -> capnp::Result<()> {
+            let mut grant = results.get();
+            grant
+                .reborrow()
+                .init_network()
+                .init_http()
+                .set_listener(self.listener.clone());
+            let mut extra = grant.init_extras(1).get(0);
+            extra.set_name("handler");
+            extra
+                .init_cap()
+                .set_as_capability(self.executor.client.clone().hook);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_keeps_executor_policy_on_same_lineage_handoff() -> capnp::Result<()> {
+        use authority::{auth_capnp, KeyMethodAuthorization, TerminalServer};
+        use capnp::capability::FromClientHook;
+        use capnp::traits::HasTypeId;
+        use membrane::MethodKey;
+        use system_capnp::{executor, http_listener};
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for allow_spawn in [false, true] {
+                    let (_epoch, guard) = test_epoch_guard();
+                    let registry = new_registry();
+                    let calls = Rc::new(RefCell::new(Vec::new()));
+                    let session: system_capnp::membrane::Client =
+                        capnp_rpc::new_client(ListenerGrant {
+                            listener: capnp_rpc::new_client(HttpListenerImpl::new(
+                                guard.clone(),
+                                registry.clone(),
+                            )),
+                            executor: capnp_rpc::new_client(RecordingExecutor {
+                                observed_membranes: calls.clone(),
+                            }),
+                        });
+                    let (key, signer) = crate::graft::terminal_test_signer(guard.clone());
+                    let mut methods = std::collections::HashSet::from([
+                        MethodKey::new(system_capnp::membrane::Client::TYPE_ID, 0),
+                        MethodKey::new(http_listener::Client::TYPE_ID, 0),
+                        MethodKey::new(executor::Client::TYPE_ID, 1),
+                        MethodKey::new(executor::Client::TYPE_ID, 2),
+                    ]);
+                    if allow_spawn {
+                        methods.insert(MethodKey::new(executor::Client::TYPE_ID, 0));
+                    }
+                    let authority = KeyMethodAuthorization::new(
+                        guard.receiver.clone(),
+                        [(key, "handler".into(), methods)],
+                    );
+                    let terminal: auth_capnp::terminal::Client<auth_capnp::opaque_session::Owned> =
+                        capnp_rpc::new_client(TerminalServer::with_policy(
+                            Box::new(authority.clone()),
+                            session.cast_to(),
+                            auth::SigningDomain::terminal_membrane(),
+                            guard.receiver,
+                        ));
+                    let mut login = terminal.login_request();
+                    login.get().set_signer(signer);
+                    let login = login.send().promise.await?;
+                    let session: system_capnp::membrane::Client =
+                        login.get()?.get_session()?.cast_to();
+                    let grant = session.graft_request().send().promise.await?;
+                    let grant = grant.get()?;
+                    let executor: executor::Client =
+                        authority::get_extra(&grant.get_extras()?, "handler")?;
+                    let listener = grant.get_network()?.get_http().get_listener()?;
+                    let derived = executor.with_limits_request().send();
+                    let promised = derived.pipeline.get_executor();
+                    let nested = promised.with_limits_request().send();
+                    let early_denied = (!allow_spawn)
+                        .then(|| nested.pipeline.get_executor().spawn_request().send());
+                    let resolved = derived.promise.await?.get()?.get_executor()?;
+                    let descendant = nested.promise.await?.get()?.get_executor()?;
+                    if let Some(early) = early_denied {
+                        let denied = early.promise.await.err().expect("pipelined spawn denied");
+                        assert_eq!(
+                            membrane::denied_method_key(&denied),
+                            Some((executor::Client::TYPE_ID, 0))
+                        );
+                        for client in [&executor, &promised, &resolved, &descendant] {
+                            let error = client
+                                .spawn_request()
+                                .send()
+                                .promise
+                                .await
+                                .err()
+                                .expect("derive-only view");
+                            assert_eq!(
+                                membrane::denied_method_key(&error),
+                                Some((executor::Client::TYPE_ID, 0))
+                            );
+                        }
+                    }
+                    let mut listen = listener.listen_request();
+                    listen.get().set_executor(descendant.clone());
+                    listen.get().set_prefix("/guarded");
+                    listen.get().set_membrane(minimal_membrane());
+                    listen.send().promise.await?;
+
+                    let sender = registry.read().unwrap()["/guarded"].sender();
+                    // Dispatch through the installed route both before and after revocation.
+                    for revoked in [false, true] {
+                        if revoked {
+                            assert!(authority.revoke(&key));
+                        }
+                        let (response_tx, response) = oneshot::channel();
+                        sender
+                            .send(CgiRequest {
+                                method: "GET".into(),
+                                path: "/guarded".into(),
+                                query: String::new(),
+                                headers: Vec::new(),
+                                body: Vec::new(),
+                                response_tx,
+                            })
+                            .await
+                            .unwrap();
+                        let response = response.await.unwrap();
+                        // No Process methods are authorized. An admitted spawn reaches the
+                        // backend exactly once and the listener then encounters that denial.
+                        assert_eq!(response.status, 502);
+                        let message = String::from_utf8(response.body).unwrap();
+                        let expected = if revoked {
+                            membrane::REVOKED_MARKER
+                        } else {
+                            membrane::DENIED_MARKER
+                        };
+                        assert!(message.contains(expected), "{message}");
+                        assert_eq!(calls.borrow().len(), usize::from(allow_spawn));
+                    }
+                    for client in [&executor, &promised, &resolved, &descendant] {
+                        let error = client
+                            .with_limits_request()
+                            .send()
+                            .promise
+                            .await
+                            .err()
+                            .expect("revoked Executor");
+                        assert_eq!(
+                            membrane::call_failure_code(&error),
+                            Some(membrane::CallFailureCode::TargetRevoked)
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// `HttpListener.listen` must fail when its `EpochGuard` is stale —

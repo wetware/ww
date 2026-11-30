@@ -6,7 +6,9 @@ use std::fmt;
 use std::rc::Rc;
 
 use auth::SigningDomain;
-use call_guard::{membrane, Allowlist, GuardedPolicy, MethodKey, Policy, RevocationGuard};
+use call_guard::{
+    membrane_with_guarded_handoff, Allowlist, GuardedPolicy, MethodKey, Policy, RevocationGuard,
+};
 use capnp::capability::Promise;
 use capnp_rpc::pry;
 
@@ -138,7 +140,10 @@ impl AuthPolicy<auth_capnp::opaque_session::Owned> for KeyMethodAuthorization {
                     receiver: epoch_rx,
                 }))
                 .with_guard(binding.revocation);
-            let session = membrane(template.into_session(), Rc::new(guarded) as Rc<dyn Policy>);
+            let session = membrane_with_guarded_handoff(
+                template.into_session(),
+                Rc::new(guarded) as Rc<dyn Policy>,
+            );
             Ok(SessionGrant::new(session))
         })
     }

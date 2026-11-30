@@ -111,6 +111,37 @@ not add authority. The Host terminates the old PID0 and starts a fresh PID0 for
 the new generation. Epoch guards do not revoke arbitrary capability
 references that were not issued by the host.
 
+### Delegate per-Cell fuel authority
+
+A holder of an image-bound Executor can restrict the fuel available to each
+Cell started through a derived Executor. For example, the following Rust
+client inherits the lifetime ceiling and restricts nominal grant authority to
+25,000 units per epoch. A synchronized settlement can charge bounded excess.
+See [fuel grants and accounting](designs/fuel-scheduling.md#authority-and-grants).
+
+```rust
+let mut request = executor.with_limits_request();
+request.get().init_lifetime().set_inherit(());
+request.get().init_per_epoch().set_restrict_to(25_000);
+let reply = request.send();
+let derived = reply.pipeline.get_executor();
+```
+
+Pass `derived` to a child or listener that may start Cells under these limits.
+Two spawns can each consume their own epoch allowance. Aliases of a single
+Process share that Cell's Store. An aggregate client budget requires a
+separate admission policy.
+
+Method profiles must explicitly allow `withLimits @2` for further derivation.
+The command profile permits `spawn @0` and `bytecodeCid @1`. An issuer can
+derive an Executor before delegating through that profile.
+`KeyMethodAuthorization` keeps method, revocation, and epoch checks on
+capabilities passed back to a service in the same session. Custom session
+issuers that accept guarded references as listener targets can use
+`membrane_with_guarded_handoff` to preserve the same checks. The generic
+`membrane` constructor restores identity on same-lineage parameter handoff.
+See the [Executor wire contract](api/wasm-guest.md#executor).
+
 ### Filesystem content access
 
 Cells do not receive an explicit filesystem capability over the membrane.

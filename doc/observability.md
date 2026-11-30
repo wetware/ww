@@ -301,8 +301,8 @@ it does not use those counters as a public gauge.
 
 ### Endpoint bounds
 
-The endpoint exports 62 fixed series: 35 Wasmtime samples, seven executor
-samples, six fuel-decision samples, two settled-consumption samples, and two
+The endpoint exports 78 fixed series. These include 35 Wasmtime samples, seven executor
+samples, 18 fuel-decision samples, six settled-consumption samples, and two
 worker-liveness policy samples, plus ten telemetry samples. The telemetry
 samples use fixed labels to report sampling, export, and loss; see
 [runtime configuration](#runtime-configuration). Each configured executor worker

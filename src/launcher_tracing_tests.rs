@@ -101,18 +101,21 @@ async fn exercise_children(child_span_enabled: bool, launcher_trace_enabled: boo
             let membrane = authority::membrane_client(receiver.clone(), b"child-tracing");
             let fuel = FuelObserver::default();
             let executor: system_capnp::executor::Client = capnp_rpc::new_client(ExecutorImpl {
-                outbound_registry: OutboundRegistry::default(),
-                bytecode,
-                component: Some(component),
-                runtime_engine,
-                wasm_debug: false,
-                guard: EpochGuard {
-                    issued_seq: 1,
-                    receiver,
-                },
-                pinset_cache: None,
-                filesystem_resources: crate::services::test_filesystem_resources(),
-                fuel_observer: Some(fuel.clone()),
+                limits: FuelLimits::default(),
+                image: capnp::capability::Rc::new(ExecutorImage {
+                    outbound_registry: OutboundRegistry::default(),
+                    bytecode,
+                    component: Some(component),
+                    runtime_engine,
+                    wasm_debug: false,
+                    guard: EpochGuard {
+                        issued_seq: 1,
+                        receiver,
+                    },
+                    pinset_cache: None,
+                    filesystem_resources: crate::services::test_filesystem_resources(),
+                    fuel_observer: Some(fuel.clone()),
+                }),
             });
             let mut children = Vec::new();
             for caller in ["first-caller", "second-caller"] {

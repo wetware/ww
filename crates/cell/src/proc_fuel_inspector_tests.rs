@@ -311,33 +311,47 @@ async fn inspector_compiled_p3_explains_clamp_and_live_epoch_suspension() {
 async fn inspector_zero_budget_reports_exhaustion_before_guest_start() {
     use crate::fuel_inspector::{FuelState, InspectError, MAX_INSPECTION_TIMEOUT};
 
-    let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
-    let metrics = runtime.fuel_metrics();
-    let (process, inspector) = inspector_process(
-        runtime,
-        FuelScheduler::new_oneshot(0, 10_000, 0),
-        P3_TRAPPING_START_COMMAND,
-    )
-    .await;
-    let mut request = Box::pin(inspector.inspect(MAX_INSPECTION_TIMEOUT));
-    assert!(fuel_metrics_poll(request.as_mut()).is_pending());
-    let error = process
-        .run()
-        .await
-        .expect_err("zero budget rejects start execution");
-    assert!(error.to_string().contains("total fuel authority exhausted"));
-    let snapshot = request.await.unwrap();
-    assert_eq!(snapshot.state, FuelState::Exhausted);
-    assert_eq!(snapshot.total_remaining, Some(0));
-    assert_eq!(snapshot.last_settlement, None);
-    assert_eq!(snapshot.last_applied_grant, None);
-    assert_eq!(snapshot.physical_remaining, Some(0));
-    assert_eq!(metrics.snapshot().oneshot.grant, 0);
-    assert_eq!(metrics.snapshot().oneshot.exhausted, 1);
-    assert_eq!(
-        inspector.inspect(MAX_INSPECTION_TIMEOUT).await,
-        Err(InspectError::OwnerStopped)
-    );
+    for epoch_limit in [None, NonZeroU64::new(10_000)] {
+        let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
+        let metrics = runtime.fuel_metrics();
+        let (process, inspector) = inspector_process(
+            runtime,
+            FuelScheduler::with_limits(INITIAL_FUEL, Some(0), epoch_limit),
+            P3_TRAPPING_START_COMMAND,
+        )
+        .await;
+        let mut request = Box::pin(inspector.inspect(MAX_INSPECTION_TIMEOUT));
+        assert!(fuel_metrics_poll(request.as_mut()).is_pending());
+        let error = process
+            .run()
+            .await
+            .expect_err("zero budget rejects start execution");
+        assert!(error.to_string().contains("total fuel authority exhausted"));
+        let snapshot = request.await.unwrap();
+        assert_eq!(snapshot.state, FuelState::Exhausted);
+        assert_eq!(snapshot.total_remaining, Some(0));
+        assert_eq!(snapshot.epoch_limit, epoch_limit.map(NonZeroU64::get));
+        assert_eq!(
+            snapshot.policy,
+            crate::fuel_inspector::FuelInspectionPolicy::Oneshot
+        );
+        assert_eq!(snapshot.last_settlement, None);
+        assert_eq!(snapshot.last_applied_grant, None);
+        assert_eq!(snapshot.physical_remaining, Some(0));
+        assert_eq!(metrics.snapshot().oneshot.grant, 0);
+        assert_eq!(metrics.snapshot().oneshot.exhausted, 1);
+        let exact = metrics.snapshot_by_limits();
+        let bucket = if epoch_limit.is_some() {
+            exact.both
+        } else {
+            exact.lifetime
+        };
+        assert_eq!(bucket.decisions.exhausted, 1);
+        assert_eq!(
+            inspector.inspect(MAX_INSPECTION_TIMEOUT).await,
+            Err(InspectError::OwnerStopped)
+        );
+    }
 }
 
 #[tokio::test]
@@ -397,37 +411,58 @@ async fn terminal_exhaustion_mailbox(park_after_result: bool) {
 async fn inspector_cancelled_suspension_drops_owner_without_new_grant() {
     use crate::fuel_inspector::{FuelState, InspectError, MAX_INSPECTION_TIMEOUT};
 
-    let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
-    let metrics = runtime.fuel_metrics();
-    let mut store = fuel_metrics_store(&runtime, FuelScheduler::new_oneshot(25_000, 10_000, 0));
-    let inspector = inspector_attach_store(&mut store);
-    install_fuel_slice(&mut store.as_context_mut(), 10_000).unwrap();
-    store.set_fuel(YIELD_RESERVE).unwrap();
-    {
-        let mut context = store.as_context_mut();
-        let mut wait = Box::pin(settle_and_apply_fuel_boundary(
-            &mut context,
-            YIELD_RESERVE,
-            FuelBoundary::Slice,
-        ));
-        assert!(fuel_metrics_poll(wait.as_mut()).is_pending());
-        let snapshot = tokio::select! {
-            result = inspector.inspect(MAX_INSPECTION_TIMEOUT) => result.unwrap(),
-            result = &mut wait => panic!("suspension ended before epoch: {result:?}"),
+    for lifetime in [None, Some(25_000)] {
+        let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
+        let metrics = runtime.fuel_metrics();
+        let mut store = fuel_metrics_store(
+            &runtime,
+            FuelScheduler::with_limits(10_000, lifetime, NonZeroU64::new(10_000)),
+        );
+        let inspector = inspector_attach_store(&mut store);
+        install_fuel_slice(&mut store.as_context_mut(), 10_000).unwrap();
+        store.set_fuel(YIELD_RESERVE).unwrap();
+        {
+            let mut context = store.as_context_mut();
+            let mut wait = Box::pin(settle_and_apply_fuel_boundary(
+                &mut context,
+                YIELD_RESERVE,
+                FuelBoundary::Slice,
+            ));
+            assert!(fuel_metrics_poll(wait.as_mut()).is_pending());
+            let snapshot = tokio::select! {
+                result = inspector.inspect(MAX_INSPECTION_TIMEOUT) => result.unwrap(),
+                result = &mut wait => panic!("suspension ended before epoch: {result:?}"),
+            };
+            assert_eq!(snapshot.state, FuelState::Suspended);
+            assert_eq!(snapshot.total_remaining, lifetime.map(|n| n - 10_000));
+            assert_eq!(snapshot.epoch_limit, Some(10_000));
+            assert_eq!(
+                snapshot.policy,
+                crate::fuel_inspector::FuelInspectionPolicy::Oneshot
+            );
+            assert_eq!(snapshot.epoch_remaining, Some(0));
+            let grant = snapshot.last_applied_grant.unwrap();
+            assert_eq!(grant.authority, 10_000);
+            assert_eq!(grant.total_remaining, lifetime);
+            assert_eq!(grant.epoch_remaining, Some(10_000));
+        }
+        assert_eq!(store.data().fuel_scheduler.epoch_remaining, Some(0));
+        let exact = metrics.snapshot_by_limits();
+        let bucket = if lifetime.is_some() {
+            exact.both
+        } else {
+            exact.epoch
         };
-        assert_eq!(snapshot.state, FuelState::Suspended);
-        assert_eq!(snapshot.total_remaining, Some(15_000));
-        assert_eq!(snapshot.epoch_remaining, Some(0));
-        assert_eq!(snapshot.last_applied_grant.unwrap().authority, 10_000);
+        assert_eq!(bucket.decisions.suspend, 1);
+        assert_eq!(bucket.settled_units, 10_000);
+        assert_eq!(metrics.snapshot().oneshot.grant, 1);
+        assert_eq!(metrics.snapshot().oneshot_settled_units, 10_000);
+        drop(store);
+        assert_eq!(
+            inspector.inspect(MAX_INSPECTION_TIMEOUT).await,
+            Err(InspectError::OwnerStopped)
+        );
     }
-    assert_eq!(oneshot_ledgers(&store.data().fuel_scheduler), (15_000, 0));
-    assert_eq!(metrics.snapshot().oneshot.grant, 1);
-    assert_eq!(metrics.snapshot().oneshot_settled_units, 10_000);
-    drop(store);
-    assert_eq!(
-        inspector.inspect(MAX_INSPECTION_TIMEOUT).await,
-        Err(InspectError::OwnerStopped)
-    );
 }
 
 #[tokio::test]

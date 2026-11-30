@@ -62,7 +62,7 @@ ww_executor_spawn_admissions_total{outcome="closed"} 0
 ww_executor_cell_terminations_total{outcome="completed"} 0
 ww_executor_cell_terminations_total{outcome="cancelled"} 0
 ww_executor_cell_terminations_total{outcome="panicked"} 0
-# HELP ww_fuel_decisions_total Applied fuel decisions over this Host lifetime.
+# HELP ww_fuel_decisions_total Applied fuel decisions over this Host lifetime (scheduled means no finite limits and oneshot means at least one).
 # TYPE ww_fuel_decisions_total counter
 ww_fuel_decisions_total{policy="scheduled",decision="grant"} 0
 ww_fuel_decisions_total{policy="scheduled",decision="suspend"} 0
@@ -70,10 +70,30 @@ ww_fuel_decisions_total{policy="scheduled",decision="exhausted"} 0
 ww_fuel_decisions_total{policy="oneshot",decision="grant"} 0
 ww_fuel_decisions_total{policy="oneshot",decision="suspend"} 0
 ww_fuel_decisions_total{policy="oneshot",decision="exhausted"} 0
-# HELP ww_fuel_settled_units_total Published physical fuel units accounted for at settlement boundaries over this Host lifetime; live Stores can have unpublished values; excludes unsettled termination tails.
+# HELP ww_fuel_settled_units_total Published exact physical fuel consumption over this Host lifetime (scheduled means no finite limits and oneshot means at least one). Live Stores can have unpublished values. Excludes terminal lower bounds and unavailable charges.
 # TYPE ww_fuel_settled_units_total counter
 ww_fuel_settled_units_total{policy="scheduled"} 0
 ww_fuel_settled_units_total{policy="oneshot"} 0
+# HELP ww_fuel_decisions_by_limits_total Applied fuel decisions over this Host lifetime (limits identifies the finite Store dimensions).
+# TYPE ww_fuel_decisions_by_limits_total counter
+ww_fuel_decisions_by_limits_total{limits="none",decision="grant"} 0
+ww_fuel_decisions_by_limits_total{limits="none",decision="suspend"} 0
+ww_fuel_decisions_by_limits_total{limits="none",decision="exhausted"} 0
+ww_fuel_decisions_by_limits_total{limits="lifetime",decision="grant"} 0
+ww_fuel_decisions_by_limits_total{limits="lifetime",decision="suspend"} 0
+ww_fuel_decisions_by_limits_total{limits="lifetime",decision="exhausted"} 0
+ww_fuel_decisions_by_limits_total{limits="epoch",decision="grant"} 0
+ww_fuel_decisions_by_limits_total{limits="epoch",decision="suspend"} 0
+ww_fuel_decisions_by_limits_total{limits="epoch",decision="exhausted"} 0
+ww_fuel_decisions_by_limits_total{limits="both",decision="grant"} 0
+ww_fuel_decisions_by_limits_total{limits="both",decision="suspend"} 0
+ww_fuel_decisions_by_limits_total{limits="both",decision="exhausted"} 0
+# HELP ww_fuel_settled_units_by_limits_total Published exact physical fuel consumption over this Host lifetime (limits identifies the finite Store dimensions). Live Stores can have unpublished values. Excludes terminal lower bounds and unavailable charges.
+# TYPE ww_fuel_settled_units_by_limits_total counter
+ww_fuel_settled_units_by_limits_total{limits="none"} 0
+ww_fuel_settled_units_by_limits_total{limits="lifetime"} 0
+ww_fuel_settled_units_by_limits_total{limits="epoch"} 0
+ww_fuel_settled_units_by_limits_total{limits="both"} 0
 # HELP ww_executor_worker_heartbeat_interval_seconds Target interval between LocalSet progress publications; missed ticks are skipped.
 # TYPE ww_executor_worker_heartbeat_interval_seconds gauge
 ww_executor_worker_heartbeat_interval_seconds 0.25

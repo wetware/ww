@@ -34,8 +34,75 @@ mod routing_key_runtime {
 }
 
 use crate::fuel_inspector::SettlementBoundary as FuelBoundary;
-use crate::metrics::{FuelMetricsWriter, FuelPolicy};
+use crate::metrics::{FuelLimitsShape, FuelMetricsWriter};
 use crate::sched::{INITIAL_FUEL, MAX_FUEL, MIN_FUEL, YIELD_INTERVAL, YIELD_RESERVE};
+
+/// Immutable per-Cell ceilings held by a repeatable Executor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FuelLimits {
+    /// Lifetime grant authority for one Cell. Zero permits no guest execution.
+    pub lifetime: Option<u64>,
+    /// Grant authority per scheduler epoch. A finite ceiling must be positive.
+    pub per_epoch: Option<NonZeroU64>,
+}
+
+impl FuelLimits {
+    /// Restrict each dimension independently. An absent restriction inherits the ceiling.
+    #[must_use]
+    pub fn intersect(self, requested: Self) -> Self {
+        fn intersect<T: Ord>(parent: Option<T>, requested: Option<T>) -> Option<T> {
+            match (parent, requested) {
+                (Some(parent), Some(requested)) => Some(parent.min(requested)),
+                (parent, requested) => parent.or(requested),
+            }
+        }
+        Self {
+            lifetime: intersect(self.lifetime, requested.lifetime),
+            per_epoch: intersect(self.per_epoch, requested.per_epoch),
+        }
+    }
+
+    /// Construct a fresh scheduler for omitted or scheduled spawn policy.
+    #[must_use]
+    pub fn scheduled(self) -> FuelScheduler {
+        FuelScheduler::with_limits(INITIAL_FUEL, self.lifetime, self.per_epoch)
+    }
+
+    /// Construct a fresh scheduler with the legacy oneshot restrictions and fixed quantum.
+    ///
+    /// `max_per_epoch` is the cumulative authority available in each epoch and
+    /// caps the fixed quantum. `min_per_epoch` sets the floor for the fixed
+    /// quantum. The constructor applies both bounds once, before the first grant.
+    /// Zero tuning bounds select the system defaults. A zero total budget remains finite.
+    #[must_use]
+    pub fn oneshot(
+        self,
+        total_budget: u64,
+        max_per_epoch: u64,
+        min_per_epoch: u64,
+    ) -> FuelScheduler {
+        let effective_max = if max_per_epoch > 0 {
+            max_per_epoch.min(MAX_FUEL)
+        } else {
+            MAX_FUEL
+        };
+        let effective_min = if min_per_epoch > 0 {
+            min_per_epoch.min(effective_max)
+        } else {
+            MIN_FUEL.min(effective_max)
+        };
+        let epoch_limit = NonZeroU64::new(effective_max).expect("legacy epoch limit is positive");
+        let limits = self.intersect(Self {
+            lifetime: Some(total_budget),
+            per_epoch: Some(epoch_limit),
+        });
+        FuelScheduler::with_limits(
+            INITIAL_FUEL.clamp(effective_min, effective_max),
+            limits.lifetime,
+            limits.per_epoch,
+        )
+    }
+}
 
 /// Owns a Cell’s live fuel grant, authority ledgers and executor handoff countdown.
 /// Each grant is the fixed desired quantum capped by the remaining authority.
@@ -250,13 +317,12 @@ impl FuelObserver {
 }
 
 impl FuelScheduler {
-    // Compatibility label for metrics and inspection. Only the legacy
-    // unbounded and doubly bounded shapes are exposed by public constructors.
-    fn policy(&self) -> FuelPolicy {
-        if self.total_remaining.is_some() || self.epoch_limit.is_some() {
-            FuelPolicy::Oneshot
-        } else {
-            FuelPolicy::Scheduled
+    fn limits_shape(&self) -> FuelLimitsShape {
+        match (self.total_remaining.is_some(), self.epoch_limit.is_some()) {
+            (false, false) => FuelLimitsShape::None,
+            (true, false) => FuelLimitsShape::Lifetime,
+            (false, true) => FuelLimitsShape::Epoch,
+            (true, true) => FuelLimitsShape::Both,
         }
     }
 
@@ -283,30 +349,10 @@ impl FuelScheduler {
         }
     }
 
-    /// Limit lifetime and epoch authority for a one-shot Cell.
-    ///
-    /// `max_per_epoch` is the cumulative authority available in each epoch and
-    /// caps the fixed quantum. `min_per_epoch` sets the floor for the fixed
-    /// quantum. The constructor applies both bounds once, before the first grant.
-    /// Zero values select the system defaults.
+    /// Construct a scheduler from a legacy oneshot policy on an unrestricted Executor.
     #[must_use]
     pub fn new_oneshot(total_budget: u64, max_per_epoch: u64, min_per_epoch: u64) -> Self {
-        let effective_max = if max_per_epoch > 0 {
-            max_per_epoch.min(MAX_FUEL)
-        } else {
-            MAX_FUEL
-        };
-        let effective_min = if min_per_epoch > 0 {
-            min_per_epoch.min(effective_max)
-        } else {
-            MIN_FUEL.min(effective_max)
-        };
-        let epoch_limit = NonZeroU64::new(effective_max).expect("legacy epoch limit is positive");
-        Self::with_limits(
-            INITIAL_FUEL.clamp(effective_min, effective_max),
-            Some(total_budget),
-            Some(epoch_limit),
-        )
+        FuelLimits::default().oneshot(total_budget, max_per_epoch, min_per_epoch)
     }
 
     #[cfg(test)]
@@ -1269,7 +1315,7 @@ fn retire_fuel(state: &mut ComponentRunStates, remaining: u64, boundary: FuelBou
     if let Some((slice, consumed)) = retirement {
         state
             .fuel_metrics
-            .record_settled(state.fuel_scheduler.policy(), consumed);
+            .record_settled(state.fuel_scheduler.limits_shape(), consumed);
         if state.fuel_inspector.is_some() {
             record_inspected_settlement(state, slice, consumed, remaining, boundary);
         }
@@ -1282,7 +1328,7 @@ async fn wait_for_epoch(
     mut suspended: bool,
 ) -> wasmtime::Result<bool> {
     let state = ctx.data_mut();
-    let policy = state.fuel_scheduler.policy();
+    let shape = state.fuel_scheduler.limits_shape();
     let metrics = &state.fuel_metrics;
     let mut changed = std::pin::pin!(state.epoch_clock.changed());
     std::future::poll_fn(|cx| {
@@ -1291,7 +1337,7 @@ async fn wait_for_epoch(
         let has_budget = tokio::task::coop::has_budget_remaining();
         let poll = changed.as_mut().poll(cx);
         if has_budget && poll.is_pending() && !suspended {
-            metrics.record_suspend(policy);
+            metrics.record_suspend(shape);
             suspended = true;
         }
         poll
@@ -1341,7 +1387,7 @@ fn exhausted_fuel(ctx: &mut StoreContextMut<'_, ComponentRunStates>) -> wasmtime
     state.fuel_metrics.flush();
     state
         .fuel_metrics
-        .record_exhausted(state.fuel_scheduler.policy());
+        .record_exhausted(state.fuel_scheduler.limits_shape());
     if let Some(owner) = &mut state.fuel_inspector {
         owner.state = crate::fuel_inspector::FuelState::Exhausted;
         service_fuel_inspection(ctx);
@@ -1374,7 +1420,7 @@ fn install_fuel_slice(
     let state = ctx.data();
     state
         .fuel_metrics
-        .record_grant(state.fuel_scheduler.policy());
+        .record_grant(state.fuel_scheduler.limits_shape());
     Ok(())
 }
 
@@ -1392,7 +1438,7 @@ fn capture_fuel_snapshot(
     FuelInspectionSnapshot {
         identity: owner.identity,
         captured_at: std::time::Instant::now(),
-        policy: scheduler.policy().into(),
+        policy: scheduler.limits_shape().into(),
         state: owner.state,
         desired_quantum: scheduler.quantum,
         authority_grant: scheduler
@@ -1489,7 +1535,7 @@ async fn wait_for_inspected_epoch(
     loop {
         let request = {
             let state = ctx.data_mut();
-            let policy = state.fuel_scheduler.policy();
+            let shape = state.fuel_scheduler.limits_shape();
             let owner = state.fuel_inspector.as_mut().expect("inspector attached");
             let metrics = &state.fuel_metrics;
             let mut changed = std::pin::pin!(state.epoch_clock.changed());
@@ -1500,7 +1546,7 @@ async fn wait_for_inspected_epoch(
                     Poll::Pending => {
                         if has_budget {
                             if !suspended {
-                                metrics.record_suspend(policy);
+                                metrics.record_suspend(shape);
                                 suspended = true;
                             }
                             owner.state = crate::fuel_inspector::FuelState::Suspended;
@@ -2445,34 +2491,8 @@ mod tests {
             (export "run" (func $run))))
     "#;
 
-    const P3_COUNTED_START_COMMAND: &str = r#"
-        (component
-          (core func $task-return (canon task.return (result (result))))
-          (core module $command
-            (import "" "task-return" (func $task-return (param i32)))
-            (func $start
-              (local $remaining i32)
-              i32.const 3000
-              local.set $remaining
-              (loop $spin
-                local.get $remaining
-                i32.const 1
-                i32.sub
-                local.tee $remaining
-                br_if $spin))
-            (start $start)
-            (func (export "run")
-              i32.const 0
-              call $task-return))
-          (core instance $instance
-            (instantiate $command
-              (with "" (instance
-                (export "task-return" (func $task-return))))))
-          (func $run async (result (result))
-            (canon lift (core func $instance "run") async))
-          (instance (export (interface "wasi:cli/run@0.3.0"))
-            (export "run" (func $run))))
-    "#;
+    const P3_COUNTED_START_COMMAND: &str =
+        include_str!("../../../tests/fixtures/counted-start-component.wat");
 
     struct EpochTicker {
         stop: Arc<AtomicBool>,
@@ -5333,6 +5353,29 @@ mod tests {
     // =========================================================================
     // FuelScheduler oneshot / fuel-policy tests
     // =========================================================================
+
+    #[test]
+    fn bounded_executor_intersects_legacy_authority_after_fixed_quantum_normalization() {
+        let limits = FuelLimits {
+            lifetime: Some(9),
+            per_epoch: NonZeroU64::new(2),
+        };
+        for (total, max, min, desired, lifetime, epoch) in [
+            (8, 3, 3, 3, 8, 2),
+            (100, 1, u64::MAX, 1, 9, 1),
+            (0, 0, 0, INITIAL_FUEL, 0, 2),
+            (u64::MAX, u64::MAX, u64::MAX, MAX_FUEL, 9, 2),
+        ] {
+            let scheduler = limits.oneshot(total, max, min);
+            assert_eq!(scheduler.quantum(), desired);
+            assert_eq!(scheduler.total_remaining, Some(lifetime));
+            assert_eq!(scheduler.epoch_limit, Some(epoch));
+            assert_eq!(
+                scheduler.available_grant(),
+                desired.min(lifetime).min(epoch)
+            );
+        }
+    }
 
     #[test]
     fn independent_limits_clamp_grants_and_only_epoch_authority_renews() {

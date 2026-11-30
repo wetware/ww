@@ -3,6 +3,12 @@
 //! This library provides cell execution capabilities using Wasmtime, supporting
 //! per-stream instantiation with duplex pipe communication.
 
+#[cfg(test)]
+#[allow(dead_code, clippy::all)]
+mod legacy_executor_capnp {
+    include!(concat!(env!("OUT_DIR"), "/legacy_executor_capnp.rs"));
+}
+
 /// Runtime package version embedded at build time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

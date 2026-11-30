@@ -172,6 +172,40 @@ impl Scrape {
         self.samples[&format!("ww_fuel_settled_units_total{{policy=\"{policy}\"}}")]
     }
 
+    fn exact_decision(&self, shape: &str, decision: &str) -> u64 {
+        self.samples[&format!(
+            "ww_fuel_decisions_by_limits_total{{limits=\"{shape}\",decision=\"{decision}\"}}"
+        )]
+    }
+
+    fn exact_settled(&self, shape: &str) -> u64 {
+        self.samples[&format!("ww_fuel_settled_units_by_limits_total{{limits=\"{shape}\"}}")]
+    }
+
+    fn assert_fuel_projections(&self) {
+        for (policy, shapes) in [
+            ("scheduled", &["none"][..]),
+            ("oneshot", &["lifetime", "epoch", "both"][..]),
+        ] {
+            assert_eq!(
+                self.settled_fuel(policy),
+                shapes
+                    .iter()
+                    .map(|shape| self.exact_settled(shape))
+                    .fold(0, u64::wrapping_add)
+            );
+            for decision in ["grant", "suspend", "exhausted"] {
+                assert_eq!(
+                    self.fuel(policy, decision),
+                    shapes
+                        .iter()
+                        .map(|shape| self.exact_decision(shape, decision))
+                        .fold(0, u64::wrapping_add)
+                );
+            }
+        }
+    }
+
     fn assert_fuel_unchanged(&self, previous: &Self) {
         for policy in ["scheduled", "oneshot"] {
             assert_eq!(self.settled_fuel(policy), previous.settled_fuel(policy));
@@ -240,13 +274,22 @@ impl Scrape {
                             | "ww_executor_worker_progress_age_seconds" => assert_eq!(suffix, "}"),
                             _ => panic!("unsupported worker labels: {identity}"),
                         }
-                    } else if name == "ww_fuel_decisions_total" {
+                    } else if matches!(
+                        name,
+                        "ww_fuel_decisions_total" | "ww_fuel_decisions_by_limits_total"
+                    ) {
+                        let (label, values): (&str, &[&str]) = if name == "ww_fuel_decisions_total"
+                        {
+                            ("policy", &["scheduled", "oneshot"])
+                        } else {
+                            ("limits", &["none", "lifetime", "epoch", "both"])
+                        };
                         assert!(
-                            ["scheduled", "oneshot"].iter().any(|policy| {
+                            values.iter().any(|value| {
                                 ["grant", "suspend", "exhausted"].iter().any(|decision| {
                                     identity
                                         == format!(
-                                            "{name}{{policy=\"{policy}\",decision=\"{decision}\"}}"
+                                            "{name}{{{label}=\"{value}\",decision=\"{decision}\"}}"
                                         )
                                 })
                             }),
@@ -259,6 +302,9 @@ impl Scrape {
                             }
                             "ww_wasmtime_instantiations_total" => {
                                 ("outcome", &["success", "error", "timeout"])
+                            }
+                            "ww_fuel_settled_units_by_limits_total" => {
+                                ("limits", &["none", "lifetime", "epoch", "both"])
                             }
                             "ww_fuel_settled_units_total" => ("policy", &["scheduled", "oneshot"]),
                             "ww_wasmtime_cache_state" => {
@@ -322,6 +368,8 @@ impl Scrape {
             ("ww_executor_worker_stalled", "gauge"),
             ("ww_executor_worker_progress_age_seconds", "gauge"),
             ("ww_fuel_decisions_total", "counter"),
+            ("ww_fuel_decisions_by_limits_total", "counter"),
+            ("ww_fuel_settled_units_by_limits_total", "counter"),
             ("ww_fuel_settled_units_total", "counter"),
             ("ww_telemetry_sampled_out_total", "counter"),
             ("ww_telemetry_admitted_total", "counter"),
@@ -334,13 +382,15 @@ impl Scrape {
         .map(|(name, kind)| (name.to_owned(), kind.to_owned()))
         .collect();
         assert_eq!(types, expected_types, "public metric metadata changed");
-        Self {
+        let scrape = Self {
             body,
             samples,
             duration_sums,
             seconds,
             http_elapsed,
-        }
+        };
+        scrape.assert_fuel_projections();
+        scrape
     }
 
     fn assert_snapshot(&self, snapshot: WasmtimeCacheSnapshot) {
@@ -443,6 +493,8 @@ impl Scrape {
                 name.starts_with("ww_wasmtime_")
                     || name.starts_with("ww_executor_")
                     || name.starts_with("ww_telemetry_")
+                    || name.starts_with("ww_fuel_decisions_by_limits_total{")
+                    || name.starts_with("ww_fuel_settled_units_by_limits_total{")
                     || name.starts_with("ww_fuel_decisions_total{")
                     || name.starts_with("ww_fuel_settled_units_total{"),
                 "unsupported sample exposed: {name}"
@@ -453,7 +505,7 @@ impl Scrape {
             .keys()
             .filter(|name| name.starts_with("ww_executor_worker_stalled{"))
             .count();
-        assert_eq!(self.samples.len(), 58 + 5 * workers);
+        assert_eq!(self.samples.len(), 74 + 5 * workers);
         assert_eq!(self.duration_sums.len(), 2);
         assert!((2..=2 + workers).contains(&self.seconds.len()));
         assert_eq!(
@@ -768,11 +820,85 @@ async fn fuel_http_tracks_real_p3_grants_suspension_exhaustion_and_retains_histo
     }
 }
 
+struct EmptyMembrane;
+impl ww::system_capnp::membrane::Server for EmptyMembrane {}
+
+async fn assert_spawn_limit_shapes(
+    runtime: &ww::system_capnp::runtime::Client,
+    client: &reqwest::Client,
+    admin: &Admin,
+) {
+    // Classify the Store after both capability and legacy intersections.
+    let mut load = runtime.load_request();
+    load.get().set_wasm(&lifecycle_command("", 0));
+    let root = load.send().pipeline.get_executor();
+    for (shape, lifetime, epoch) in [
+        ("none", None, None),
+        ("lifetime", Some(1000), None),
+        ("epoch", None, Some(1000)),
+        ("both", Some(1000), Some(1000)),
+    ] {
+        let before = scrape(client, admin).await;
+        let mut derive = root.with_limits_request();
+        if let Some(n) = lifetime {
+            derive.get().init_lifetime().set_restrict_to(n);
+        }
+        if let Some(n) = epoch {
+            derive.get().init_per_epoch().set_restrict_to(n);
+        }
+        let view = derive
+            .send()
+            .promise
+            .await
+            .unwrap()
+            .get()
+            .unwrap()
+            .get_executor()
+            .unwrap();
+        scrape(client, admin).await.assert_fuel_unchanged(&before);
+        for policy in ["omitted", "scheduled", "oneshot"] {
+            let before = scrape(client, admin).await;
+            let mut spawn = view.spawn_request();
+            spawn
+                .get()
+                .set_membrane(capnp_rpc::new_client(EmptyMembrane));
+            match policy {
+                "scheduled" => spawn.get().init_fuel_policy().set_scheduled(()),
+                "oneshot" => spawn
+                    .get()
+                    .init_fuel_policy()
+                    .init_oneshot()
+                    .set_total_budget(1000),
+                _ => (),
+            }
+            let process = spawn.send().pipeline.get_process();
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                process.wait_request().send().promise,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.get().unwrap().get_exit_code(), 0);
+            let after = scrape(client, admin).await;
+            let expected_shape = if policy == "oneshot" { "both" } else { shape };
+            for bucket in ["none", "lifetime", "epoch", "both"] {
+                let expected = bucket == expected_shape;
+                assert_eq!(
+                    after.exact_decision(bucket, "grant") - before.exact_decision(bucket, "grant"),
+                    u64::from(expected)
+                );
+                assert_eq!(
+                    after.exact_settled(bucket) > before.exact_settled(bucket),
+                    expected
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn fuel_http_runtime_spawn_uses_pool_collector_across_child_and_pool_teardown() {
-    struct EmptyMembrane;
-    impl ww::system_capnp::membrane::Server for EmptyMembrane {}
-
     tokio::task::LocalSet::new()
         .run_until(async {
             let fuel = FuelMetrics::default();
@@ -860,6 +986,8 @@ async fn fuel_http_runtime_spawn_uses_pool_collector_across_child_and_pool_teard
             assert!(terminal.settled_fuel("oneshot") > 0);
             // These children use the launcher directly and consume no pool admission.
             terminal.assert_executor(0, [0, 0, 0], [0, 0, 0]);
+            assert_spawn_limit_shapes(&runtime, &client, &admin).await;
+            let terminal = scrape(&client, &admin).await;
             drop(executor);
             drop(runtime);
             pool.shutdown_and_join().await;

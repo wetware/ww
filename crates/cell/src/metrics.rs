@@ -17,19 +17,21 @@ pub struct FuelMetrics {
 
 #[derive(Default)]
 struct FuelCounters {
-    decisions: CachePadded<[[AtomicU64; 3]; 2]>,
+    decisions: CachePadded<[[AtomicU64; 3]; 4]>,
     // CachePadded uses target-dependent alignment estimates. Counting correctness
     // does not depend on those estimates matching every CPU's cache geometry.
-    settled: CachePadded<[AtomicU64; 2]>,
+    settled: CachePadded<[AtomicU64; 4]>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum FuelPolicy {
-    Scheduled = 0,
-    Oneshot = 1,
+pub(crate) enum FuelLimitsShape {
+    None,
+    Lifetime,
+    Epoch,
+    Both,
 }
 
-/// Applied outcomes for one fixed fuel policy.
+/// Counts of applied Store decisions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FuelDecisionSnapshot {
     pub grant: u64,
@@ -44,14 +46,53 @@ pub struct FuelDecisionSnapshot {
 /// can lose pending values.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FuelSnapshot {
+    /// Decisions in Stores with no finite ceiling.
     pub scheduled: FuelDecisionSnapshot,
+    /// Decisions in Stores with at least one finite ceiling.
     pub oneshot: FuelDecisionSnapshot,
     /// Physical fuel accounted for at authoritative scheduled settlement boundaries.
     /// Excludes consumption left unsettled at termination.
     pub scheduled_settled_units: u64,
-    /// Physical fuel accounted for at authoritative one-shot settlement boundaries.
-    /// Includes reserve overshoot; saturating ledger debits can be smaller.
+    /// Exact physical spend for Stores with any finite ceiling.
+    /// Includes reserve overshoot. Saturating ledger debits can be smaller.
     pub oneshot_settled_units: u64,
+}
+
+/// Published activity for Stores with the same finite dimensions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FuelLimitBucket {
+    pub decisions: FuelDecisionSnapshot,
+    pub settled_units: u64,
+}
+
+/// One sample of the four effective Store authority shapes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FuelSnapshotByLimits {
+    pub none: FuelLimitBucket,
+    pub lifetime: FuelLimitBucket,
+    pub epoch: FuelLimitBucket,
+    pub both: FuelLimitBucket,
+}
+
+impl FuelSnapshotByLimits {
+    /// Fold finite shapes into the historical oneshot bucket, modulo 2^64.
+    pub fn by_policy(&self) -> FuelSnapshot {
+        let mut snapshot = FuelSnapshot {
+            scheduled: self.none.decisions,
+            scheduled_settled_units: self.none.settled_units,
+            ..FuelSnapshot::default()
+        };
+        for bucket in [self.lifetime, self.epoch, self.both] {
+            let counts = &mut snapshot.oneshot;
+            counts.grant = counts.grant.wrapping_add(bucket.decisions.grant);
+            counts.suspend = counts.suspend.wrapping_add(bucket.decisions.suspend);
+            counts.exhausted = counts.exhausted.wrapping_add(bucket.decisions.exhausted);
+            snapshot.oneshot_settled_units = snapshot
+                .oneshot_settled_units
+                .wrapping_add(bucket.settled_units);
+        }
+        snapshot
+    }
 }
 
 impl FuelMetrics {
@@ -60,22 +101,33 @@ impl FuelMetrics {
     pub(crate) fn writer(&self) -> FuelMetricsWriter {
         FuelMetricsWriter {
             metrics: self.clone(),
-            pending: [0; 2],
+            pending: [0; 4],
             settlements: 0,
         }
     }
 
     pub fn snapshot(&self) -> FuelSnapshot {
-        let policy = |index: usize| FuelDecisionSnapshot {
-            grant: self.counters.decisions[index][0].load(Ordering::Relaxed),
-            suspend: self.counters.decisions[index][1].load(Ordering::Relaxed),
-            exhausted: self.counters.decisions[index][2].load(Ordering::Relaxed),
+        self.snapshot_by_limits().by_policy()
+    }
+
+    /// Sample each counter once. Call `by_policy` on this sample for the legacy totals.
+    pub fn snapshot_by_limits(&self) -> FuelSnapshotByLimits {
+        let bucket = |shape: FuelLimitsShape| {
+            let index = shape as usize;
+            FuelLimitBucket {
+                decisions: FuelDecisionSnapshot {
+                    grant: self.counters.decisions[index][0].load(Ordering::Relaxed),
+                    suspend: self.counters.decisions[index][1].load(Ordering::Relaxed),
+                    exhausted: self.counters.decisions[index][2].load(Ordering::Relaxed),
+                },
+                settled_units: self.counters.settled[index].load(Ordering::Relaxed),
+            }
         };
-        FuelSnapshot {
-            scheduled: policy(0),
-            oneshot: policy(1),
-            scheduled_settled_units: self.counters.settled[0].load(Ordering::Relaxed),
-            oneshot_settled_units: self.counters.settled[1].load(Ordering::Relaxed),
+        FuelSnapshotByLimits {
+            none: bucket(FuelLimitsShape::None),
+            lifetime: bucket(FuelLimitsShape::Lifetime),
+            epoch: bucket(FuelLimitsShape::Epoch),
+            both: bucket(FuelLimitsShape::Both),
         }
     }
 }
@@ -84,28 +136,28 @@ impl FuelMetrics {
 /// Drop publishes committed settlements but never settles remaining guest fuel.
 pub(crate) struct FuelMetricsWriter {
     metrics: FuelMetrics,
-    pending: [u64; 2],
+    pending: [u64; 4],
     settlements: u16,
 }
 
 impl FuelMetricsWriter {
-    pub(crate) fn record_grant(&self, policy: FuelPolicy) {
-        self.metrics.counters.decisions[policy as usize][0].fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn record_grant(&self, shape: FuelLimitsShape) {
+        self.metrics.counters.decisions[shape as usize][0].fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_suspend(&self, policy: FuelPolicy) {
-        self.metrics.counters.decisions[policy as usize][1].fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn record_suspend(&self, shape: FuelLimitsShape) {
+        self.metrics.counters.decisions[shape as usize][1].fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_exhausted(&self, policy: FuelPolicy) {
-        self.metrics.counters.decisions[policy as usize][2].fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn record_exhausted(&self, shape: FuelLimitsShape) {
+        self.metrics.counters.decisions[shape as usize][2].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record every authoritative settlement, including zero deltas. Between
     /// publications this touches only ordinary integers owned by the Store.
     #[inline]
-    pub(crate) fn record_settled(&mut self, policy: FuelPolicy, consumed: u64) {
-        let pending = &mut self.pending[policy as usize];
+    pub(crate) fn record_settled(&mut self, shape: FuelLimitsShape, consumed: u64) {
+        let pending = &mut self.pending[shape as usize];
         *pending = pending.wrapping_add(consumed);
         self.settlements += 1;
         if self.settlements == SETTLEMENT_BATCH {
@@ -142,7 +194,7 @@ mod tests {
     fn store_local_settlement_waits_for_publication_and_drop_flushes() {
         let metrics = FuelMetrics::default();
         let mut writer = metrics.writer();
-        writer.record_settled(FuelPolicy::Scheduled, 7);
+        writer.record_settled(FuelLimitsShape::None, 7);
         assert_eq!(metrics.snapshot().scheduled_settled_units, 0);
         drop(writer);
         assert_eq!(metrics.snapshot().scheduled_settled_units, 7);
@@ -152,17 +204,17 @@ mod tests {
     fn threshold_publishes_exact_policy_totals_and_counts_zero_deltas() {
         let metrics = FuelMetrics::default();
         let mut writer = metrics.writer();
-        writer.record_settled(FuelPolicy::Scheduled, 7);
-        writer.record_settled(FuelPolicy::Oneshot, 11);
+        writer.record_settled(FuelLimitsShape::None, 7);
+        writer.record_settled(FuelLimitsShape::Both, 11);
         for _ in 2..255 {
-            writer.record_settled(FuelPolicy::Scheduled, 0);
+            writer.record_settled(FuelLimitsShape::None, 0);
         }
         assert_eq!(metrics.snapshot(), FuelSnapshot::default());
-        writer.record_settled(FuelPolicy::Oneshot, 0);
+        writer.record_settled(FuelLimitsShape::Both, 0);
         let published = metrics.snapshot();
         assert_eq!(published.scheduled_settled_units, 7);
         assert_eq!(published.oneshot_settled_units, 11);
-        writer.record_settled(FuelPolicy::Scheduled, 13);
+        writer.record_settled(FuelLimitsShape::None, 13);
         assert_eq!(metrics.snapshot(), published);
         drop(writer);
         assert_eq!(metrics.snapshot().scheduled_settled_units, 20);
@@ -174,16 +226,16 @@ mod tests {
         let metrics = FuelMetrics::default();
         let mut writer = metrics.writer();
         for _ in 0..255 {
-            writer.record_settled(FuelPolicy::Scheduled, 1);
+            writer.record_settled(FuelLimitsShape::None, 1);
         }
         writer.flush();
         writer.flush();
         assert_eq!(metrics.snapshot().scheduled_settled_units, 255);
         for _ in 0..255 {
-            writer.record_settled(FuelPolicy::Oneshot, 1);
+            writer.record_settled(FuelLimitsShape::Both, 1);
         }
         assert_eq!(metrics.snapshot().oneshot_settled_units, 0);
-        writer.record_settled(FuelPolicy::Oneshot, 1);
+        writer.record_settled(FuelLimitsShape::Both, 1);
         assert_eq!(metrics.snapshot().oneshot_settled_units, 256);
         let published = metrics.snapshot();
         drop(writer);
@@ -196,16 +248,16 @@ mod tests {
         let retained = metrics.clone();
         let independent = FuelMetrics::default();
         let mut writer = metrics.writer();
-        writer.record_settled(FuelPolicy::Scheduled, 17);
+        writer.record_settled(FuelLimitsShape::None, 17);
         drop(metrics);
         let mut writer = std::thread::spawn(move || {
-            writer.record_settled(FuelPolicy::Oneshot, 23);
+            writer.record_settled(FuelLimitsShape::Both, 23);
             writer
         })
         .join()
         .unwrap();
         assert_eq!(retained.snapshot(), FuelSnapshot::default());
-        writer.record_settled(FuelPolicy::Scheduled, 5);
+        writer.record_settled(FuelLimitsShape::None, 5);
         std::thread::spawn(move || drop(writer)).join().unwrap();
         assert_eq!(retained.snapshot().scheduled_settled_units, 22);
         assert_eq!(retained.snapshot().oneshot_settled_units, 23);
@@ -224,9 +276,9 @@ mod tests {
                 scope.spawn(move || {
                     barrier.wait();
                     for _ in 0..1001 {
-                        writer.record_settled(FuelPolicy::Scheduled, 7);
-                        writer.record_settled(FuelPolicy::Oneshot, 11);
-                        writer.record_grant(FuelPolicy::Scheduled);
+                        writer.record_settled(FuelLimitsShape::None, 7);
+                        writer.record_settled(FuelLimitsShape::Both, 11);
+                        writer.record_grant(FuelLimitsShape::None);
                     }
                     // Scope join establishes actual destruction, not only quiescence.
                 });
@@ -251,26 +303,69 @@ mod tests {
     }
 
     #[test]
+    fn projecting_finite_shapes_wraps_each_counter_independently() {
+        let counters = FuelSnapshotByLimits {
+            lifetime: FuelLimitBucket {
+                decisions: FuelDecisionSnapshot {
+                    grant: u64::MAX,
+                    suspend: 2,
+                    exhausted: 3,
+                },
+                settled_units: 3,
+            },
+            epoch: FuelLimitBucket {
+                decisions: FuelDecisionSnapshot {
+                    grant: 4,
+                    suspend: u64::MAX,
+                    exhausted: 5,
+                },
+                settled_units: u64::MAX,
+            },
+            both: FuelLimitBucket {
+                decisions: FuelDecisionSnapshot {
+                    grant: 5,
+                    suspend: 6,
+                    exhausted: u64::MAX,
+                },
+                settled_units: 4,
+            },
+            ..Default::default()
+        };
+        let snapshot = counters.by_policy();
+        assert_eq!(
+            snapshot.oneshot,
+            FuelDecisionSnapshot {
+                grant: 8,
+                suspend: 7,
+                exhausted: 7
+            }
+        );
+        assert_eq!(snapshot.oneshot_settled_units, 6);
+        assert_eq!(snapshot.scheduled, FuelDecisionSnapshot::default());
+        assert_eq!(snapshot.scheduled_settled_units, 0);
+    }
+
+    #[test]
     fn local_and_published_counter_wrap_preserves_modular_totals() {
         let metrics = FuelMetrics::default();
         let mut first = metrics.writer();
         let mut second = metrics.writer();
-        first.record_settled(FuelPolicy::Scheduled, u64::MAX - 3);
-        first.record_settled(FuelPolicy::Scheduled, 7);
+        first.record_settled(FuelLimitsShape::None, u64::MAX - 3);
+        first.record_settled(FuelLimitsShape::None, 7);
         first.flush();
         assert_eq!(metrics.snapshot().scheduled_settled_units, 3);
-        second.record_settled(FuelPolicy::Scheduled, u64::MAX);
+        second.record_settled(FuelLimitsShape::None, u64::MAX);
         second.flush();
         assert_eq!(metrics.snapshot().scheduled_settled_units, 2);
-        first.record_settled(FuelPolicy::Oneshot, u64::MAX);
-        first.record_settled(FuelPolicy::Oneshot, 1);
+        first.record_settled(FuelLimitsShape::Both, u64::MAX);
+        first.record_settled(FuelLimitsShape::Both, 1);
         // A wrapped zero sum must still reset the settlement-event count.
         first.flush();
         for _ in 0..255 {
-            first.record_settled(FuelPolicy::Oneshot, 1);
+            first.record_settled(FuelLimitsShape::Both, 1);
         }
         assert_eq!(metrics.snapshot().oneshot_settled_units, 0);
-        first.record_settled(FuelPolicy::Oneshot, 1);
+        first.record_settled(FuelLimitsShape::Both, 1);
         assert_eq!(metrics.snapshot().oneshot_settled_units, 256);
         drop(first);
         drop(second);

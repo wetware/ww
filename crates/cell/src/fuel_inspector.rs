@@ -14,18 +14,21 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 /// Maximum deadline interval for one request. Delivery requires caller scheduling.
 pub const MAX_INSPECTION_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Fuel policy recorded by the Store owner.
+/// Legacy projection of the effective Store limits. Any finite limit maps to `Oneshot`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FuelInspectionPolicy {
     Scheduled,
     Oneshot,
 }
 
-impl From<crate::metrics::FuelPolicy> for FuelInspectionPolicy {
-    fn from(policy: crate::metrics::FuelPolicy) -> Self {
-        match policy {
-            crate::metrics::FuelPolicy::Scheduled => Self::Scheduled,
-            crate::metrics::FuelPolicy::Oneshot => Self::Oneshot,
+impl From<crate::metrics::FuelLimitsShape> for FuelInspectionPolicy {
+    fn from(shape: crate::metrics::FuelLimitsShape) -> Self {
+        use crate::metrics::FuelLimitsShape;
+        match shape {
+            FuelLimitsShape::None => Self::Scheduled,
+            FuelLimitsShape::Lifetime | FuelLimitsShape::Epoch | FuelLimitsShape::Both => {
+                Self::Oneshot
+            }
         }
     }
 }

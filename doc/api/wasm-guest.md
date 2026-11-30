@@ -195,12 +195,27 @@ and `Process.wait()` to observe completed cleanup.
 |--------|-----------|-------------|
 | `spawn` | `(args: List(Text), env: List(Text), membrane: Membrane, fuelPolicy: FuelPolicy, pipeStderr: Bool = false) -> (process: Process)` | Spawn a new instance with the supplied Membrane and fuel policy. |
 | `bytecodeCid` | `() -> (cid: Text, supportsPipedStderr: Bool)` | Return the canonical CIDv1/raw/BLAKE3-256 identity of this Executor's WASM bytes. This identifies bytecode, not a deployment/image root, execution environment, or Process instance. |
+| `withLimits` | `(lifetime: FuelLimit, perEpoch: FuelLimit) -> (executor: Executor)` | Derive a repeatable capability for the same bytecode, subject to the parent's permitted methods and guards. |
 
-The `scheduled` and `oneshot` variants select the Cell's authority limits.
-The default desired quantum is 1,000,000. For a bounded spawn, the Host
+Each call to `spawn` starts one Cell with its own Store balances. The
+`scheduled` variant and an omitted policy inherit both Executor ceilings.
+Legacy `oneshot` can further restrict either ceiling.
+The default desired quantum is 1,000,000. For a legacy `oneshot` spawn, the Host
 clamps this value to the normalized `minPerEpoch` and `maxPerEpoch` once.
 Each grant also respects the remaining lifetime and epoch authority.
 See [fuel policy fields and defaults](../designs/fuel-scheduling.md#desired-quantum-and-legacy-callers).
+
+For each dimension, omission and `inherit` preserve the receiving ceiling.
+`restrictTo(n)` selects the smaller of the receiving ceiling and `n`.
+Every `UInt64` value is finite. A zero lifetime permits preparation but
+authorizes no guest execution. Ordinary handoff returns a Process whose
+`wait` reports failure after cleanup. Piped-stderr handoff fails initialization.
+A zero per-epoch restriction rejects the derivation.
+
+Clients can pipeline a spawn on the result and retain the Executor for later
+calls. An old server rejects `withLimits`. Propagate the error from the
+derivation and any dependent spawn. Retrying on the parent could start a Cell
+with more authority than the caller requested.
 
 The HTTP listener puts the Executor bytecode CID in `X-Wetware-Cell`. The
 header name and behavior are unchanged.
