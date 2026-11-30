@@ -14,6 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Set the Host package version to `0.2.0` for R2 qualification. The selected
+  GNU ARM64 upgrade fixture starts at `87cdb530`. Native upgrade and rollback
+  between the published R1 Host and this Host are unsupported.
 - Limit new GNU ARM64 Linux `ww.service` registrations to three starts per
   budget, including manual starts. Native upgrade preflight rejects unbounded
   retry policies before stopping the running Host (#739).
