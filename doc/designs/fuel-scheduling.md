@@ -29,17 +29,22 @@ consumes the same fuel regardless of host clock.  This makes scheduling
 behavior independently verifiable — a property that matters for
 on-chain attestation.
 
-The scheduler and one-shot accounting use separate state:
+Each Store owns one EWMA estimator. The desired scheduling quantum and the
+two optional authority ledgers have independent meanings. A positive grant
+is the minimum of the desired quantum and every finite remaining balance.
 
-- `authority_grant` is the guest compute that the ledger permits in the current slice.
-- `physical_installed` is `authority_grant + YIELD_RESERVE`, as passed to `set_fuel()`.
-- `total_remaining` is a one-shot Cell's cumulative compute authority.
-- `epoch_remaining` is its compute authority in the current epoch.
-- `quantum` is the EWMA estimator's desired grant size.
+| Lifetime limit | Per-epoch limit | Decision after spending a grant |
+|---|---|---|
+| Absent | Absent | Regrant from the EWMA quantum. |
+| Finite | Absent | Terminate at zero lifetime balance. |
+| Absent | Finite | Suspend at zero epoch balance until the paired clock advances. |
+| Finite | Finite | Check lifetime exhaustion first, then epoch exhaustion. |
 
-The authority ledgers can reduce any grant below the desired quantum. The
-physical reserve is runtime machinery. Installing the reserve does not debit or
-increase either authority ledger.
+A new finite epoch allowance must be positive. Settlement can reduce the
+balance to zero. Opening an epoch restores only its epoch allowance.
+A live grant installs physical fuel equal to its authority plus `YIELD_RESERVE`.
+Only the authority counts toward the grant; the reserve lets Wasmtime reach
+a boundary where the scheduler can settle observed consumption.
 
 ## EWMA ratio estimator
 
@@ -181,27 +186,29 @@ Two independent knobs control cooperative scheduling:
 | YIELD_RESERVE | 10M | Physical fuel retained for runtime boundary machinery |
 
 A scheduled Cell with a MAX_FUEL (10M) grant can yield every 10K
-instructions. Each yield returns `Poll::Pending` to the LocalSet. The quantum
-determines the desired work between accounting boundaries.
+instructions. Wasmtime can suspend a guest continuation at each yield. The P3 event loop
+can run another ready guest task before the outer executor poll returns.
+The quantum determines the desired work between accounting boundaries.
 
 After each intermediate yield, the hook re-arms the interval to
 `min(YIELD_INTERVAL, remaining_authority)`. A final partial grant therefore
 reaches the async hook while physical reserve remains.
 
 Wetware accepts encoded components up to `MAX_COMPONENT_BYTES` (8 MiB).
-Production charges at most one fixed fuel unit per encoded operator and zero
-variable bulk-operation cost. Every operator occupies at least one encoded
-byte. `YIELD_RESERVE` is 10M, so one production straight-line segment costs
-less than the reserve. A guard test documents how Wasmtime's default variable
-bulk-operation cost can exceed the same reserve when this production
-assumption is absent. The reserve is runtime machinery, not authority.
+The production flat-cost profile and 10M physical reserve remain coupled to
+this admission limit. The current pin has no qualified component-size-independent
+bound on charged work between synchronized boundaries.
 
-## One-shot authority exhaustion
+## Legacy spawn policy
 
-Cells spawned with `FuelPolicy::Oneshot` use two cumulative ledgers:
-
-- `totalBudget` is the total guest-compute authority for the Cell.
-- `maxPerEpoch` is the cumulative guest-compute authority cap for one epoch.
+An omitted policy and explicit `scheduled` select unlimited lifetime and epoch
+authority. Legacy `oneshot` always sets both limits. Its `totalBudget` is a
+finite lifetime allowance, including zero and `u64::MAX`. Its `maxPerEpoch`
+selects both an epoch allowance and a quantum ceiling. Zero selects `MAX_FUEL`
+and a positive value is capped at `MAX_FUEL`. Its `minPerEpoch` selects only
+the EWMA floor. Zero selects `MIN_FUEL`, subject to the quantum ceiling.
+Both policies start at the existing desired quantum. The two mixed limit
+configurations are internal.
 
 Marked host returns and confirmed out-of-gas returns use one accounting
 operation:
@@ -242,15 +249,44 @@ When `total_remaining` reaches zero, `FuelDecision::Exhausted` returns a
 deliberate runtime error. Wetware does not use `Trap::OutOfFuel` as the semantic
 terminal signal.
 
-When `epoch_remaining` reaches zero while `total_remaining` is still positive,
+When `epoch_remaining` reaches zero and lifetime authority is positive or unlimited,
 `FuelDecision::Suspend` parks the whole Store in the async call hook. The hook
 waits on `watch::Receiver::changed()`. The next epoch signal opens exactly one
 new allowance, installs a bounded grant, moves the Store deadline forward, and
 resumes guest execution.
 
-Actual execution can cross an authority boundary by one Wasmtime
-inter-checkpoint segment. Settlement charges the complete segment to both
-ledgers. The runtime does not mint later authority to compensate for overshoot.
+At a synchronized settlement, the runtime debits observed consumption from
+each finite ledger with saturating subtraction. A short final grant can
+consume some physical reserve before Wasmtime reaches a check.
+
+## Integration contract for the next engine profile
+
+The parallel Wasmtime work must identify synchronized boundaries, publish the
+live fuel counter before invoking the scheduler, and reload the current Store
+grant before guest execution resumes. Coverage includes generated startup,
+call and exception continuations, canonical adapters, guest realloc and P3
+reentry. The epoch slow path must synchronize its counter and retain the paired
+Wetware epoch sequence. Until then the epoch callback records notification
+only, and the return markers and threshold checks stay in use.
+
+The compiler profile must bound charged work between effective checks on all
+admitted paths. The candidate spacing is 256 charged units, with 1,024 for
+comparison. Qualify charged progress through repeatable paths and include the
+profile and cost table in compiled-cache identity before changing the reserve
+or admission limit.
+
+Wetware will need a separate Store countdown for the next mandatory executor
+handoff. Ready imports, epoch regrants and P3 siblings must share the remaining
+distance. Only a handoff through the outer task poll can reset the countdown.
+Qualification must measure charge per outer poll and same-worker RPC progress.
+Grant replacement alone supplies no such evidence.
+
+Terminal settlement after command completion, traps and cancellation requires
+separate lifecycle qualification. The proposed completion contract publishes
+a successful epoch-limited result immediately, charges the observed excess,
+and requires renewal before further guest execution. An implicit trap on the
+current pin can lose unpublished charge. Accurate billing and aggregate debt
+remain separate work.
 
 ## Epoch tick placement
 
@@ -294,8 +330,8 @@ not a transaction across all series.
 
 Only successfully applied outcomes increment decision counters. `current_decision()`,
 settlement proposals, epoch notifications and `FuelObserver` do not publish
-production decision counts. The installers retain their existing estimator mutation
-order even if a Wasmtime call fails. A failed installation adds no grant count.
+production decision counts. The Store records a live grant and increments the grant counter only after
+both Wasmtime setters succeed.
 
 These counters count decisions, not fuel units. Desired `quantum`, effective
 `authority_grant`, physical `authority_grant + YIELD_RESERVE`, and one-shot
@@ -306,12 +342,12 @@ performance budget and reproduction commands.
 ## Settled fuel consumption metrics
 
 `ww_fuel_settled_units_total{policy}` counts physical fuel units accounted for
-by `FuelEstimator::settle_and_decide()`. The fixed policies are `scheduled`
+by `FuelEstimator::retire`. The fixed policies are `scheduled`
 and `oneshot`. Both series appear at zero before execution and share the
 Host-lifetime `FuelMetrics` collector with the decision counters.
 
-`settle_and_apply_fuel_boundary()` accumulates each settlement in its Store
-immediately after the estimator computes its physical delta:
+The Store accumulates each settlement immediately after the estimator
+retires the slice and computes its physical delta.
 
 ```
 consumed = physical_installed.saturating_sub(current_fuel)
@@ -329,6 +365,12 @@ The authoritative settlement boundaries are:
   epoch must open.
 - Successful executable instantiation when start-function fuel remains
   unsettled.
+- Re-entry into a borrowed `Proc` if the Store has a live grant and either
+  the visible consumption reaches that grant or a new epoch must open.
+
+Re-entry otherwise carries the live grant and its remaining interval forward.
+This check uses the fuel visible to the Store. Reuse after an implicit trap
+that discarded unpublished charge still needs terminal-lifecycle qualification.
 
 Grant installation, reserve installation, `current_decision()`, epoch
 notification, and intermediate cooperative yield rearming do not record
@@ -337,7 +379,7 @@ has a zero delta.
 
 Settled physical fuel differs from the decrease in an authority ledger.
 Reserve consumption from inter-checkpoint overshoot contributes to the full
-physical delta. Each one-shot ledger subtracts that delta with saturation.
+physical delta. Each finite ledger subtracts that delta with saturation.
 For example, settling 10,500 units against 25,000 total and 10,000 epoch
 authority leaves 14,500 total and zero epoch authority. The counter increases
 by 10,500, although the epoch ledger decreases by only 10,000.

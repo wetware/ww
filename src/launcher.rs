@@ -624,29 +624,19 @@ impl system_capnp::executor::Server for ExecutorImpl {
         let env = read_text_list_result(params.get_env());
         let pipe_stderr = params.get_pipe_stderr();
 
-        // Read fuel policy (defaults to Scheduled if not provided).
-        // Construct the appropriate FuelEstimator based on the policy variant.
-        let fuel_estimator = if params.has_fuel_policy() {
-            match pry!(pry!(params.get_fuel_policy()).which()) {
-                system_capnp::fuel_policy::Scheduled(()) => None,
-                system_capnp::fuel_policy::Oneshot(Ok(oneshot)) => {
-                    let total_budget = oneshot.get_total_budget();
-                    let max_per_epoch = oneshot.get_max_per_epoch();
-                    let min_per_epoch = oneshot.get_min_per_epoch();
-                    Some(FuelEstimator::new_oneshot(
-                        total_budget,
-                        max_per_epoch,
-                        min_per_epoch,
-                    ))
-                }
-                system_capnp::fuel_policy::Oneshot(Err(e)) => {
-                    return Promise::err(capnp::Error::failed(format!(
-                        "invalid oneshot fuel policy: {e}"
-                    )));
-                }
+        // An omitted policy reads as the Cap'n Proto default, scheduled @0.
+        let fuel_estimator = match pry!(pry!(params.get_fuel_policy()).which()) {
+            system_capnp::fuel_policy::Scheduled(()) => None,
+            system_capnp::fuel_policy::Oneshot(Ok(oneshot)) => Some(FuelEstimator::new_oneshot(
+                oneshot.get_total_budget(),
+                oneshot.get_max_per_epoch(),
+                oneshot.get_min_per_epoch(),
+            )),
+            system_capnp::fuel_policy::Oneshot(Err(e)) => {
+                return Promise::err(capnp::Error::failed(format!(
+                    "invalid oneshot fuel policy: {e}"
+                )));
             }
-        } else {
-            None // Default: scheduled (unlimited)
         };
 
         // Retain the exact Membrane supplied by the parent. The host forwards
@@ -3105,20 +3095,25 @@ mod tests {
                         .get()
                         .unwrap()
                         .get_supports_piped_stderr());
-                    let mut spawn = executor.spawn_request();
-                    spawn.get().set_membrane(membrane.clone());
-                    spawn.get().set_pipe_stderr(true);
-                    let response = spawn.send().promise.await;
-                    if traps_at_start {
-                        assert!(response
-                            .err()
-                            .expect("start trap must reject spawn")
-                            .to_string()
-                            .contains("failed to initialize"));
-                    } else {
-                        let process = response.unwrap().get().unwrap().get_process().unwrap();
-                        let completion = process.wait_request().send().promise.await.unwrap();
-                        assert_eq!(completion.get().unwrap().get_exit_code(), 37);
+                    for explicit_scheduled in [false, true] {
+                        let mut spawn = executor.spawn_request();
+                        spawn.get().set_membrane(membrane.clone());
+                        spawn.get().set_pipe_stderr(true);
+                        if explicit_scheduled {
+                            spawn.get().init_fuel_policy().set_scheduled(());
+                        }
+                        let response = spawn.send().promise.await;
+                        if traps_at_start {
+                            assert!(response
+                                .err()
+                                .expect("start trap must reject spawn")
+                                .to_string()
+                                .contains("failed to initialize"));
+                        } else {
+                            let process = response.unwrap().get().unwrap().get_process().unwrap();
+                            let completion = process.wait_request().send().promise.await.unwrap();
+                            assert_eq!(completion.get().unwrap().get_exit_code(), 37);
+                        }
                     }
                 }
             })
