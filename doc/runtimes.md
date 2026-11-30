@@ -114,6 +114,16 @@ thread, and only then broadcasts shutdown to the remaining service threads.
 Startup failures after Host creation use the same epilogue. Cleanup failures are
 reported alongside the original startup error rather than replacing it.
 
+Rust callers can cancel `Host::shutdown_filesystem(&mut self)` and retry on
+the same Host. Success certifies that retained driver work finished and the
+native reaper joined. Each root's `FsCompletion` reports its cleanup result.
+Both `Host::shutdown` and `Host::shutdown_services` wait for the drain before
+signalling and joining services. Both log a drain failure. The CLI uses
+`Host::shutdown_with_result` to collect the drain error after service teardown.
+If cleanup stalls, an embedder can cancel the borrowed wait and call
+`Host::emergency_stop_services`. This closes admission, joins services, and
+returns the filesystem owner. Call `drain` on that owner to observe completion.
+
 The completion proof covers Wetware-owned admission, local producers, result
 disposal, and registered local cleanup. Cancelling or dropping a Kubo HTTP
 request does not prove that daemon-internal work stopped, so these limits do

@@ -137,6 +137,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Retain the Host filesystem drain across waiter cancellation. Ordinary service
+  shutdown waits for driver drain and reaper join.
+  Emergency service shutdown returns the filesystem owner for later drain (#842).
+
 - Release the selected executor worker’s scheduler count when an admitted Cell
   finishes or its queued request is discarded (#836).
 - Report the Host Cargo package version in `ww --version`.

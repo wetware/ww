@@ -4,6 +4,7 @@ use std::future::Future;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
+use futures::future::{BoxFuture, FutureExt, Shared};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio_util::task::TaskTracker;
@@ -44,7 +45,7 @@ impl HostFsDriver {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct HostFsStartError(String);
 
 impl fmt::Display for HostFsStartError {
@@ -239,7 +240,7 @@ pub struct HostFsOwner {
     resources: Arc<HostResources>,
     driver: HostFsDriver,
     reaper: Arc<ReaperInner>,
-    cleanup_thread: Option<JoinHandle<()>>,
+    shutdown: Shared<BoxFuture<'static, Result<(), HostFsStartError>>>,
 }
 
 impl HostFsOwner {
@@ -295,11 +296,14 @@ impl HostFsOwner {
             driver.clone(),
             Arc::downgrade(&reaper),
         ));
+        let shutdown = drain_filesystem(driver.clone(), Arc::clone(&reaper), cleanup_thread)
+            .boxed()
+            .shared();
         let owner = Self {
             resources: Arc::clone(&resources),
             driver,
             reaper,
-            cleanup_thread: Some(cleanup_thread),
+            shutdown,
         };
         Ok((owner, resources))
     }
@@ -310,21 +314,30 @@ impl HostFsOwner {
     }
 
     pub async fn shutdown(mut self) -> Result<(), HostFsStartError> {
-        self.close_admission();
-        self.driver.close();
-        self.driver.wait().await;
-        self.reaper.request_shutdown();
-        let thread = self
-            .cleanup_thread
-            .take()
-            .expect("filesystem cleanup thread already joined");
-        tokio::task::spawn_blocking(move || thread.join())
-            .await
-            .map_err(|error| {
-                HostFsStartError(format!("filesystem cleanup join task failed: {error}"))
-            })?
-            .map_err(|_| HostFsStartError("filesystem cleanup thread panicked".to_owned()))
+        self.drain().await
     }
+
+    /// Wait for retained driver tasks and the native reaper join. A cancelled
+    /// waiter can retry on this owner, including after the join task starts.
+    /// Each root reports its own cleanup result through its FsCompletion.
+    pub async fn drain(&mut self) -> Result<(), HostFsStartError> {
+        self.close_admission();
+        self.shutdown.clone().await
+    }
+}
+
+async fn drain_filesystem(
+    driver: HostFsDriver,
+    reaper: Arc<ReaperInner>,
+    thread: JoinHandle<()>,
+) -> Result<(), HostFsStartError> {
+    driver.close();
+    driver.wait().await;
+    reaper.request_shutdown();
+    tokio::task::spawn_blocking(move || thread.join())
+        .await
+        .map_err(|error| HostFsStartError(format!("filesystem cleanup join task failed: {error}")))?
+        .map_err(|_| HostFsStartError("filesystem cleanup thread panicked".to_owned()))
 }
 
 impl Drop for HostFsOwner {
@@ -334,6 +347,5 @@ impl Drop for HostFsOwner {
         self.reaper.request_shutdown();
         // Explicit shutdown owns the join. Drop is a fail-safe signal only;
         // it cannot synchronously join from an arbitrary runtime/thread.
-        let _ = self.cleanup_thread.take();
     }
 }

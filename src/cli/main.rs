@@ -2051,8 +2051,7 @@ system::export!({iface_name}Guest);
             } else {
                 None
             };
-        let filesystem_shutdown = supervisor.shutdown_filesystem().await;
-        supervisor.shutdown_services().await;
+        let filesystem_shutdown = supervisor.shutdown_with_result().await;
         drop(telemetry_guard);
 
         let mut shutdown_errors = Vec::new();

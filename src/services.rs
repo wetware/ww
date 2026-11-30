@@ -99,7 +99,7 @@ pub struct Host {
     service_exit_tx: mpsc::UnboundedSender<ServiceExit>,
     service_exit_rx: mpsc::UnboundedReceiver<ServiceExit>,
     filesystem_resources: Arc<cache::HostResources>,
-    filesystem_owner: Option<cache::HostFsOwner>,
+    filesystem_owner: cache::HostFsOwner,
 }
 
 /// An unexpected service-thread exit observed before host shutdown.
@@ -124,7 +124,7 @@ impl Host {
             service_exit_tx,
             service_exit_rx,
             filesystem_resources,
-            filesystem_owner: Some(filesystem_owner),
+            filesystem_owner,
         }
     }
 
@@ -192,40 +192,50 @@ impl Host {
         self.service_exit_rx.recv().await
     }
 
-    /// Signal all services to shut down and join all threads.
-    ///
-    /// Panicked or errored threads are logged but don't prevent other
-    /// threads from shutting down.
+    /// Close filesystem admission. Repeated calls are idempotent.
     pub fn close_filesystem_admission(&self) {
-        self.filesystem_owner
-            .as_ref()
-            .expect("filesystem owner already shut down")
-            .close_admission();
+        self.filesystem_owner.close_admission();
     }
 
+    /// Wait for driver drain and reaper join. Root cleanup results are separate.
     pub async fn shutdown_filesystem(&mut self) -> Result<()> {
-        let Some(owner) = self.filesystem_owner.take() else {
-            return Ok(());
-        };
-        owner.shutdown().await.map_err(anyhow::Error::from)
+        self.filesystem_owner.drain().await.map_err(Into::into)
     }
 
-    pub async fn shutdown_services(mut self) {
-        drop(self.shutdown_tx);
-        let threads = std::mem::take(&mut self.threads);
-        let _ = tokio::task::spawn_blocking(move || join_service_threads(threads)).await;
+    /// Drain the filesystem, then stop and join services even if the drain failed.
+    pub async fn shutdown_with_result(mut self) -> Result<()> {
+        let drain = self.shutdown_filesystem().await;
+        self.stop_service_threads().await;
+        drain
     }
 
-    pub async fn shutdown(mut self) {
+    /// Stop and join services while filesystem cleanup can still be pending.
+    /// Await shutdown on the returned owner to observe driver drain and reaper join.
+    pub async fn emergency_stop_services(self) -> cache::HostFsOwner {
         self.close_filesystem_admission();
-        if let Err(error) = self.shutdown_filesystem().await {
+        self.stop_service_threads().await
+    }
+
+    async fn stop_service_threads(self) -> cache::HostFsOwner {
+        drop(self.shutdown_tx);
+        let threads = self.threads;
+        let _ = tokio::task::spawn_blocking(move || join_service_threads(threads)).await;
+        self.filesystem_owner
+    }
+
+    /// Drain the filesystem before signalling services. Log any drain failure.
+    pub async fn shutdown_services(self) {
+        self.shutdown().await;
+    }
+
+    pub async fn shutdown(self) {
+        if let Err(error) = self.shutdown_with_result().await {
             tracing::error!(
                 event_code = EventCode::HostFailed as u16,
                 error = error.as_ref() as &dyn std::error::Error,
                 "filesystem services failed to shut down"
             );
         }
-        self.shutdown_services().await;
     }
 }
 
@@ -1783,3 +1793,7 @@ mod metrics_tests;
 #[cfg(test)]
 #[path = "services_count_tests.rs"]
 mod count_tests;
+
+#[cfg(test)]
+#[path = "services_shutdown_tests.rs"]
+mod shutdown_tests;
