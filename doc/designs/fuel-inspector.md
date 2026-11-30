@@ -16,12 +16,10 @@ Stores. The filesystem `FsCompletion::try_snapshot` copies mutex-protected
 filesystem state; it does not provide Store access.
 
 `FuelEstimator` owns EWMA and authority ledgers in `crates/cell/src/proc.rs`.
-`settle_and_decide` commits consumption, clears current authority, and replaces
-the physical installation field with an accounting baseline. The grant
-installers mutate estimator fields before fallible Wasmtime calls. Consequently,
-neither those fields nor the provisional `FuelObserver` events establish the
-last successfully applied grant. The inspector must retain that receipt only
-after both Wasmtime configuration calls succeed.
+`FuelEstimator::retire` takes the live slice and charges observed consumption
+once. The grant installer commits a new live slice only after both Wasmtime
+setters succeed. The inspector retains the last successful grant receipt and
+last settlement after retirement, including while the Store waits for an epoch.
 
 The epoch callback is notification-only. Cranelift does not flush its local
 fuel counter around that callback. Physical fuel can be captured at marked
@@ -33,11 +31,10 @@ can stop polling its closure while an async fuel hook holds the Store during
 suspension. An accessor-only request loop cannot reliably explain suspension.
 
 The selected design uses an opt-in specialization of the existing fuel hook.
-The normal specialization excludes diagnostic work at compile time. A private
-trait selects distinct application futures statically; retaining both awaits
-inside one coroutine enlarged the default hook allocation even with const
-specialization. The normal application function retains the original behavior
-and allocation size. Both paths share settlement, estimator and grant installers.
+The normal specialization excludes diagnostic work at compile time. A private trait
+selects the epoch wait future at compile time. The ordinary wait polls the
+epoch clock. The inspected wait also serves requests. Both specializations
+use the same decision loop, estimator and grant installer.
 The enabled specialization retains one settlement and one successful grant in owner-local
 memory. It serves a bounded mailbox at fuel-flushed boundaries and while the
 same hook owns an actual epoch wait. It does not replace the executor, borrow

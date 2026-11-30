@@ -9,7 +9,7 @@ async fn fuel_publication_store_moves_keep_one_pending_owner_until_drop() {
     let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
     let metrics = runtime.fuel_metrics();
     let mut store = fuel_metrics_store(&runtime, FuelEstimator::new(INITIAL_FUEL));
-    install_fuel_slice_in_store(&mut store, INITIAL_FUEL).unwrap();
+    install_fuel_slice::<false>(&mut store.as_context_mut(), INITIAL_FUEL).unwrap();
     let remaining = store.get_fuel().unwrap() - 37;
     store.set_fuel(remaining).unwrap();
     settle_and_apply_fuel_boundary(

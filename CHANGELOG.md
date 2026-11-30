@@ -13,6 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   rustls, and zstd. Remove two obsolete `hickory-proto` audit exceptions.
 
 ### Changed
+- Use one Store fuel scheduler for Cell grants and epoch waits. Lifetime and
+  per-epoch limits can vary independently inside the scheduler. Existing
+  `Executor.spawn` requests retain their defaults and quantum tuning (#881).
 - Exercise the installed CLI upgrade between two `ww boot`-capable fixture Hosts
   with independent signers. Check rollback after a failed startup and retry the same release (#739).
 - Start the foreground Host with `ww boot [OPTIONS] [MOUNT...]`. This breaking change
