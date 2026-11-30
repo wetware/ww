@@ -9,8 +9,8 @@ Source: https://github.com/wetware/ww
 ## Quick reference
 
 Ordinary startup requires no native-upgrade admission. Automatic native replacement
-supports managed GNU ARM64 Linux/systemd with loopback `/readyz`; qualification
-and production activation remain separate gates. See [installation](../doc/installation.md).
+supports managed GNU ARM64 Linux/systemd and ARM64 macOS LaunchAgents with
+loopback `/readyz`. Qualification and production activation remain separate gates. See [installation](../doc/installation.md).
 
 ```
 ww boot                            # boot the installed FHS, independently of CWD

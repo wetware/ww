@@ -1,6 +1,6 @@
 //! Service evidence for native Host replacement.
 //!
-//! Native mutation is restricted to the Linux GNU ARM64 qualification candidate.
+//! Native mutation requires a managed GNU ARM64 Linux service or an ARM64 macOS LaunchAgent.
 //! Successful service-manager calls alone never establish live-upgrade readiness.
 
 use std::collections::BTreeMap;
@@ -9,6 +9,11 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+use super::native_darwin as managed;
+#[cfg(not(target_os = "macos"))]
+use super::native_linux as managed;
 
 use crate::installation_state::MutationLock;
 use anyhow::{bail, ensure, Context, Result};
@@ -227,13 +232,16 @@ pub struct NativeService {
     home: PathBuf,
 }
 impl NativeService {
+    const SUPPORTED: bool =
+        super::native_linux::SUPPORTED || cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
     pub fn new(home: impl Into<PathBuf>) -> Self {
         Self { home: home.into() }
     }
     fn supported(&self) -> Result<()> {
         ensure!(
-            super::native_linux::SUPPORTED,
-            "automatic native replacement requires managed GNU ARM64 Linux/systemd"
+            Self::SUPPORTED,
+            "automatic native replacement requires managed GNU ARM64 Linux/systemd or ARM64 macOS GUI launchd"
         );
         Ok(())
     }
@@ -246,7 +254,7 @@ impl ServiceControl for NativeService {
         deadline: Instant,
     ) -> Result<()> {
         self.supported()?;
-        super::native_linux::reset_failed(&self.home, before, mutation, deadline)
+        managed::reset_failed(&self.home, before, mutation, deadline)
     }
 
     fn verify_ready(
@@ -255,12 +263,12 @@ impl ServiceControl for NativeService {
         deadline: Instant,
     ) -> Result<ServiceSnapshot> {
         self.supported()?;
-        super::native_linux::verify_ready(&self.home, before, deadline)
+        managed::verify_ready(&self.home, before, deadline)
     }
 
     fn snapshot(&mut self, deadline: Instant) -> Result<ServiceSnapshot> {
-        if super::native_linux::SUPPORTED {
-            return super::native_linux::snapshot(&self.home, deadline);
+        if Self::SUPPORTED {
+            return managed::snapshot(&self.home, deadline);
         }
         lifecycle_snapshot(&self.home, deadline)
     }
@@ -270,7 +278,7 @@ impl ServiceControl for NativeService {
     }
     fn preflight(&mut self, before: &ServiceSnapshot, deadline: Instant) -> Result<()> {
         self.supported()?;
-        super::native_linux::preflight(&self.home, before, deadline)
+        managed::preflight(&self.home, before, deadline)
     }
     fn quiesce(
         &mut self,
@@ -279,7 +287,7 @@ impl ServiceControl for NativeService {
         deadline: Instant,
     ) -> Result<ServiceSnapshot> {
         self.supported()?;
-        super::native_linux::quiesce(&self.home, before, mutation, deadline)
+        managed::quiesce(&self.home, before, mutation, deadline)
     }
     fn start_ready(
         &mut self,
@@ -288,7 +296,7 @@ impl ServiceControl for NativeService {
         deadline: Instant,
     ) -> Result<ServiceSnapshot> {
         self.supported()?;
-        super::native_linux::start_ready(&self.home, before, mutation, deadline)
+        managed::start_ready(&self.home, before, mutation, deadline)
     }
 }
 const MAX_OBSERVATION_BYTES: usize = 64 * 1024;
@@ -434,7 +442,7 @@ fn read_available(reader: &mut impl Read, bytes: &mut Vec<u8>, deadline: Instant
     }
 }
 
-fn fingerprint(parts: &[&[u8]]) -> String {
+pub(super) fn fingerprint(parts: &[&[u8]]) -> String {
     let mut hash = blake3::Hasher::new();
     for part in parts {
         hash.update(&(part.len() as u64).to_le_bytes());
@@ -560,7 +568,7 @@ fn systemd_snapshot(show: &str, configuration: &[u8]) -> Result<ServiceSnapshot>
 
 /// Read top-level fields without confusing nested environment/argument values
 /// with the service's state. Unknown output shapes fail closed.
-fn launchd_fields(print: &str) -> Result<BTreeMap<String, String>> {
+pub(super) fn launchd_fields(print: &str) -> Result<BTreeMap<String, String>> {
     ensure!(
         print.len() <= MAX_OBSERVATION_BYTES,
         "launchd observation exceeds bound"
@@ -614,7 +622,7 @@ fn launchd_fields(print: &str) -> Result<BTreeMap<String, String>> {
     Ok(properties)
 }
 
-fn launchd_enabled(output: &str) -> Result<EnabledState> {
+pub(super) fn launchd_enabled(output: &str) -> Result<EnabledState> {
     ensure!(
         output.len() <= MAX_OBSERVATION_BYTES,
         "launchd disable observation exceeds bound"
@@ -689,6 +697,7 @@ fn launchd_snapshot(print: &str, enabled: &str, definition: &[u8]) -> Result<Ser
     );
     let failed = fields
         .get("last exit code")
+        .filter(|value| value.as_str() != "(never exited)")
         .map(|value| value.parse::<i32>())
         .transpose()
         .context("invalid launchd last exit code")?
@@ -926,10 +935,19 @@ mod tests {
     }
 
     #[test]
+    fn launchd_first_run_has_no_previous_exit_failure() {
+        let fresh = LAUNCHD.replace("last exit code = 0", "last exit code = (never exited)");
+        let observed = launchd_snapshot(&fresh, ENABLED, b"custom plist").unwrap();
+        assert_eq!(observed.running, RunningState::Running { pid: 321 });
+        assert!(!observed.failed);
+    }
+
+    #[test]
     fn launchd_rejects_missing_ambiguous_and_duplicate_evidence() {
         for invalid in [
             String::new(),
             LAUNCHD.replace("state = running", "state = waiting"),
+            LAUNCHD.replace("last exit code = 0", "last exit code = unknown"),
             LAUNCHD.replace("\tpid = 321\n", ""),
             LAUNCHD.replace("\tpid = 321\n", "\tpid = 321\n\tpid = 456\n"),
         ] {

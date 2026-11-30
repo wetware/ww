@@ -164,9 +164,14 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/io.wetware.ww.pli
 ww healthcheck --ready
 ```
 
-Registration requires that GUI domain; there is no implicit headless fallback.
-macOS automatic native replacement remains unsupported. Service-manager
-acceptance alone does not prove Host readiness.
+The CLI registers a per-user LaunchAgent in the GUI domain for the effective
+UID. Changing `HOME` alone still targets the same launchd domain. Use a
+disposable GUI login for service registration tests. System LaunchDaemons in
+`/Library/LaunchDaemons` are outside the CLI's lifecycle contract.
+
+On macOS, the operator can start and restart the registered Host. Check
+`/readyz` after each start. On ARM64, `ww upgrade` can replace the Host in a receipt-owned LaunchAgent.
+See [native platform requirements](native-upgrades.md#managed-stop-restart-and-readiness).
 
 ## Existing files and recovery
 
@@ -272,7 +277,7 @@ network publication and Host execution.
 Changed native upgrade, rollback, recovery, and repair require a positive
 `--timeout-secs N`. `UpgradeCoordinator` retains independent signed release proofs,
 exact staged and rollback bytes, durable before/after records, and journal-last
-cleanup. Automatic replacement supports managed GNU ARM64 Linux/systemd only.
+cleanup. Managed replacement supports GNU ARM64 Linux/systemd and ARM64 macOS LaunchAgents.
 A running service requires a fixed loopback `/readyz` endpoint. Unsupported
 configuration refuses before mutation; custom configuration remains unchanged.
 
