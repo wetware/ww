@@ -581,7 +581,11 @@ impl UpgradeCoordinator {
         check_deadline(end)?;
         storage::rename(&replacement, &self.paths.executable)?;
         j.phase(&self.paths, NativePhase::Installed)?;
-        if j.operation == Operation::Rollback {
+        // Previous starts, including successful starts of A, consume the unit
+        // budget. An explicit replacement gets one fresh budget after rename.
+        if j.operation == Operation::Rollback
+            || matches!(j.service.running, RunningState::Running { .. })
+        {
             service.reset_failed(&j.service, &self._lock, end)?;
         }
         let live = self.start_if_running(service, &j.service.clone(), end, || {

@@ -13,6 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   rustls, and zstd. Remove two obsolete `hickory-proto` audit exceptions.
 
 ### Changed
+
+- Limit new GNU ARM64 Linux `ww.service` registrations to three starts per
+  budget, including manual starts. Native upgrade preflight rejects unbounded
+  retry policies before stopping the running Host (#739).
 - Use one Store fuel scheduler for Cell grants and epoch waits. Lifetime and
   per-epoch limits can vary independently inside the scheduler. Existing
   `Executor.spawn` requests retain their defaults and quantum tuning (#881).

@@ -232,16 +232,15 @@ pub struct NativeService {
     home: PathBuf,
 }
 impl NativeService {
+    const SUPPORTED: bool =
+        super::native_linux::SUPPORTED || cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
     pub fn new(home: impl Into<PathBuf>) -> Self {
         Self { home: home.into() }
     }
     fn supported(&self) -> Result<()> {
         ensure!(
-            cfg!(all(target_os = "macos", target_arch = "aarch64")) || cfg!(all(
-                target_os = "linux",
-                target_arch = "aarch64",
-                target_env = "gnu"
-            )),
+            Self::SUPPORTED,
             "automatic native replacement requires managed GNU ARM64 Linux/systemd or ARM64 macOS GUI launchd"
         );
         Ok(())
@@ -268,7 +267,7 @@ impl ServiceControl for NativeService {
     }
 
     fn snapshot(&mut self, deadline: Instant) -> Result<ServiceSnapshot> {
-        if self.supported().is_ok() {
+        if Self::SUPPORTED {
             return managed::snapshot(&self.home, deadline);
         }
         lifecycle_snapshot(&self.home, deadline)
