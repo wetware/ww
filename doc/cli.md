@@ -577,7 +577,7 @@ ww upgrade --release CID --check [--json]
 ww upgrade --repair-baseline --release INSTALLED_CID --timeout-secs N [--acknowledge-missing-rollback] [--json]
 ```
 
-Automatic replacement supports managed GNU ARM64 Linux/systemd only. The adapter
+Managed replacement supports GNU ARM64 Linux/systemd and ARM64 macOS LaunchAgents. Each adapter
 uses the effective service definition, confirmed old-process exit, bounded restart,
 and the existing loopback `/readyz` endpoint. An originally stopped service stays
 stopped. Unsupported configuration refuses before mutation. Unmanaged automatic

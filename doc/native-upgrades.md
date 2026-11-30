@@ -16,8 +16,8 @@ authenticate → stage → stop and confirm quiescence → replace
 
 Native replacement changes the Host executable and its authenticated provenance.
 It preserves the FHS, identity, namespaces, service definition, enablement, and
-publication authority. Initial automatic replacement supports managed GNU ARM64
-Linux/systemd only. Unsupported platforms and unmanaged replacement refuse.
+publication authority. Managed replacement supports GNU ARM64 Linux/systemd and
+ARM64 macOS LaunchAgents. Unsupported platforms and unmanaged replacement refuse.
 Current native qualification results are recorded separately; enabling this
 adapter in source does not authorize production activation or publication.
 
@@ -130,6 +130,22 @@ the running executable repeatedly or exchange a parent/child authentication
 protocol. `/readyz` must return HTTP 200 while manager observations remain stable.
 The coordinator checks the ready process again around metadata commit.
 
+The ARM64 macOS adapter targets the login user's GUI domain and the
+`io.wetware.ww` LaunchAgent. It requires the generated `ww boot` plist and
+its registration receipt. For a running Host, launchd must report the owned
+definition and executable. The adapter uses `bootout` to cancel KeepAlive and
+`bootstrap` to start the same definition after replacement. The adapter
+preserves login enablement. It checks the PID and process start time, the
+mapped executable's device and inode, and ownership of the loopback TCP
+connection used for `/readyz`. A stopped installation retains its owned plist
+with the job absent from the GUI domain.
+
+The qualified running configuration uses explicit `launchctl bootstrap`. On
+macOS 26.6.2, a later GUI login can load the same plist with the additional
+`managed LWCR` and `has LWCR` code-requirement properties. The adapter refuses
+that loaded configuration. Restoring a job with those requirements across
+`bootout` and `bootstrap` remains unqualified.
+
 An originally stopped service remains stopped and reports `live_ready: false`.
 A successful file restoration does not establish service readiness. A running
 service's readiness failure triggers one bounded attempt to restore the
@@ -139,6 +155,40 @@ preserves the journal before requesting a service stop. Other rollback failures
 after startup retain the bounded attempt to stop the service for explicit recovery.
 
 ## Recovery and explicit repair
+
+### Recover an ARM64 macOS LaunchAgent after a failed restart
+
+If the CLI reports that it restored the previous generation, verify the
+original service disposition. In the login user's GUI domain, use
+`launchctl print "gui/$(id -u)/io.wetware.ww"` to inspect the job. For an
+originally running Host, check its configured loopback `/readyz` endpoint.
+For an originally stopped Host, verify that the job remains unloaded and
+that `launchctl print-disabled "gui/$(id -u)"` shows the original enablement.
+
+If the CLI reports incomplete rollback, preserve `~/.ww/host-upgrade.json`,
+the installation receipt, and the retained proofs and executables. Automatic
+cleanup has a separate 30-second budget. A larger initial upgrade timeout
+does not extend that budget. From the installation owner's GUI login, use
+the CID and independently trusted keyring for the authenticated recovery
+executable. The qualification run used a 300-second explicit recovery budget.
+
+```sh
+"$HOME/.ww/bin/ww" upgrade --recover-only --release "$RECOVERY_EXECUTABLE_CID" \
+  --trusted-release-keys "$RECOVERY_KEYRING" --timeout-secs 300 --json
+```
+
+Recovery verifies the executable against the pending transaction. If recovery
+reports a different definition, unknown loaded properties, or a receipt
+mismatch, preserve the job and investigate the discrepancy. A system
+LaunchDaemon, an Intel Mac, and a login-loaded job with additional LWCR
+requirements are outside this procedure. Do not unload a job to discard a
+required code policy. Where the operator has independently verified ownership
+and explicitly chooses the qualified bootstrap profile, the operator can
+boot out that GUI job and retry recovery with the journal intact. Recovery
+uses the recorded running or stopped disposition. Verify the resulting
+disposition and the removal of the pending journal.
+
+### Journal phases
 
 A normal invocation with a pending recognized journal recovers that recorded
 transaction before considering new selection. Recovery aborts untouched staging,
@@ -305,5 +355,5 @@ The native journal and retained generation remain on disk independently of
 that counter. Repeated manager destruction and storage power loss are outside
 the qualified bound.
 
-macOS uses launchd with `KeepAlive`. Automatic native replacement requires GNU
-ARM64 Linux/systemd. Launchd requires separate lifecycle qualification.
+For the receipt-owned ARM64 macOS LaunchAgent, follow the
+[LaunchAgent recovery procedure](#recover-an-arm64-macos-launchagent-after-a-failed-restart).
