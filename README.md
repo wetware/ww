@@ -75,7 +75,8 @@ with an independently configured release identity and public keyring.
 Installation does not register a daemon or configure name publication. Register
 separately with `ww daemon install`, then start it through the native service manager.
 Ordinary startup requires no native-upgrade admission. Automatic native replacement
-supports managed GNU ARM64 Linux/systemd with a fixed loopback `/readyz` endpoint.
+supports managed GNU ARM64 Linux/systemd and ARM64 macOS LaunchAgents. Running
+Hosts require a fixed loopback `/readyz` endpoint.
 Qualification and production activation remain separate gates. See
 [native platform limits](doc/native-upgrades.md).
 `ww image update` changes only the baseline and never restarts the Host.

@@ -16,8 +16,8 @@ authenticate → stage → stop and confirm quiescence → replace
 
 Native replacement changes the Host executable and its authenticated provenance.
 It preserves the FHS, identity, namespaces, service definition, enablement, and
-publication authority. Initial automatic replacement supports managed GNU ARM64
-Linux/systemd only. Unsupported platforms and unmanaged replacement refuse.
+publication authority. Managed replacement supports GNU ARM64 Linux/systemd and
+ARM64 macOS LaunchAgents. Unsupported platforms and unmanaged replacement refuse.
 Current native qualification results are recorded separately; enabling this
 adapter in source does not authorize production activation or publication.
 
@@ -129,6 +129,16 @@ and `/proc/PID/exe` file identity with the installed executable. It does not has
 the running executable repeatedly or exchange a parent/child authentication
 protocol. `/readyz` must return HTTP 200 while manager observations remain stable.
 The coordinator checks the ready process again around metadata commit.
+
+The ARM64 macOS adapter targets the login user's GUI domain and the
+`io.wetware.ww` LaunchAgent. It requires the generated `ww boot` plist and
+its registration receipt. For a running Host, launchd must report the owned
+definition and executable. The adapter uses `bootout` to cancel KeepAlive and
+`bootstrap` to start the same definition after replacement. The adapter
+preserves login enablement. It checks the PID and process start time, the
+mapped executable's device and inode, and ownership of the loopback TCP
+connection used for `/readyz`. A stopped installation retains its owned plist
+with the job absent from the GUI domain.
 
 An originally stopped service remains stopped and reports `live_ready: false`.
 A successful file restoration does not establish service readiness. A running
