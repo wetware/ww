@@ -114,12 +114,15 @@ async fn fuel_metrics_installation_separates_quantum_authority_and_reserve() {
     let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
     let metrics = runtime.fuel_metrics();
     let mut store = fuel_metrics_store(&runtime, FuelEstimator::new_oneshot(1_337, 10_000, 0));
-    install_fuel_slice_in_store(&mut store, 1_337).unwrap();
+    install_fuel_slice::<false>(&mut store.as_context_mut(), 1_337).unwrap();
     assert_eq!(metrics.snapshot().oneshot.grant, 1);
     let estimator = &store.data().fuel_estimator;
     assert_eq!(estimator.quantum, INITIAL_FUEL);
-    assert_eq!(estimator.authority_grant, 1_337);
-    assert_eq!(estimator.physical_installed, 1_337 + YIELD_RESERVE);
+    assert_eq!(estimator.live_slice.unwrap().authority.get(), 1_337);
+    assert_eq!(
+        estimator.live_slice.unwrap().physical(),
+        1_337 + YIELD_RESERVE
+    );
     assert_eq!(store.get_fuel().unwrap(), 1_337 + YIELD_RESERVE);
     assert_eq!(estimator.total_remaining, Some(1_337));
     assert_eq!(estimator.epoch_remaining, Some(10_000));
@@ -137,7 +140,7 @@ async fn fuel_metrics_repeated_wait_polls_count_one_suspension_and_one_resumed_g
     let (runtime, mut publisher) = crate::engine::runtime_engine().unwrap();
     let metrics = runtime.fuel_metrics();
     let mut store = fuel_metrics_store(&runtime, FuelEstimator::new_oneshot(25_000, 10_000, 0));
-    install_fuel_slice_in_store(&mut store, 10_000).unwrap();
+    install_fuel_slice::<false>(&mut store.as_context_mut(), 10_000).unwrap();
     store.set_fuel(YIELD_RESERVE).unwrap();
     {
         let mut context = store.as_context_mut();
@@ -178,7 +181,7 @@ async fn fuel_metrics_epoch_opening_supersedes_settlement_suspend() {
     let observer = FuelObserver::default();
     let mut store = fuel_metrics_store(&runtime, FuelEstimator::new_oneshot(25_000, 10_000, 0));
     store.data_mut().fuel_observer = Some(observer.clone());
-    install_fuel_slice_in_store(&mut store, 10_000).unwrap();
+    install_fuel_slice::<false>(&mut store.as_context_mut(), 10_000).unwrap();
     store.set_fuel(YIELD_RESERVE).unwrap();
     publisher.tick();
     publisher.tick();
@@ -206,7 +209,7 @@ async fn fuel_metrics_pending_epoch_supersedes_suspend_in_apply_loop() {
     let (runtime, mut publisher) = crate::engine::runtime_engine().unwrap();
     let metrics = runtime.fuel_metrics();
     let mut store = fuel_metrics_store(&runtime, FuelEstimator::new_oneshot(25_000, 10_000, 0));
-    install_fuel_slice_in_store(&mut store, 10_000).unwrap();
+    install_fuel_slice::<false>(&mut store.as_context_mut(), 10_000).unwrap();
     store.set_fuel(YIELD_RESERVE).unwrap();
     let decision = store
         .data_mut()
@@ -216,7 +219,7 @@ async fn fuel_metrics_pending_epoch_supersedes_suspend_in_apply_loop() {
     assert_eq!(decision, FuelDecision::Suspend);
     // Models a tick between the settlement check and decision application.
     publisher.tick();
-    apply_fuel_decision(&mut store.as_context_mut(), decision)
+    apply_fuel_decision::<false>(&mut store.as_context_mut(), decision)
         .await
         .unwrap();
     let snapshot = metrics.snapshot();
@@ -232,7 +235,7 @@ async fn fuel_metrics_epoch_opening_installs_only_the_final_proposed_grant() {
     let observer = FuelObserver::default();
     let mut store = fuel_metrics_store(&runtime, FuelEstimator::new_oneshot(50_000, 10_000, 0));
     store.data_mut().fuel_observer = Some(observer.clone());
-    install_fuel_slice_in_store(&mut store, 10_000).unwrap();
+    install_fuel_slice::<false>(&mut store.as_context_mut(), 10_000).unwrap();
     // Match the existing mid-chunk regression's tightened next-epoch authority.
     // Old-epoch settlement proposes 9,000; opening the epoch replaces it with 1,337.
     store.data_mut().fuel_estimator.epoch_limit = Some(1_337);
@@ -248,7 +251,7 @@ async fn fuel_metrics_epoch_opening_installs_only_the_final_proposed_grant() {
     let estimator = &store.data().fuel_estimator;
     assert_eq!(estimator.total_remaining, Some(49_000));
     assert_eq!(estimator.epoch_remaining, Some(1_337));
-    assert_eq!(estimator.authority_grant, 1_337);
+    assert_eq!(estimator.live_slice.unwrap().authority.get(), 1_337);
     assert_eq!(store.get_fuel().unwrap(), YIELD_RESERVE + 1_337);
     assert_eq!(observer.updates().len(), 1);
     assert_eq!(observer.updates()[0].decision, FuelDecision::Grant(1_337));
@@ -268,7 +271,7 @@ async fn fuel_metrics_stale_ready_notification_and_closed_clock_do_not_suspend()
     // open_latest_epoch reads the publication without marking its watch version seen.
     // changed() first returns the stale publication immediately, then the closure.
     drop(publisher);
-    install_fuel_slice_in_store(&mut store, 10_000).unwrap();
+    install_fuel_slice::<false>(&mut store.as_context_mut(), 10_000).unwrap();
     store.set_fuel(YIELD_RESERVE).unwrap();
     let error = settle_and_apply_fuel_boundary(
         &mut store.as_context_mut(),
@@ -293,7 +296,7 @@ async fn fuel_metrics_stale_ready_notification_then_pending_counts_only_once() {
     let mut store = fuel_metrics_store(&runtime, FuelEstimator::new_oneshot(25_000, 10_000, 0));
     publisher.tick();
     assert_eq!(store.data_mut().open_latest_epoch(), Some(1));
-    install_fuel_slice_in_store(&mut store, 10_000).unwrap();
+    install_fuel_slice::<false>(&mut store.as_context_mut(), 10_000).unwrap();
     store.set_fuel(YIELD_RESERVE).unwrap();
     {
         let mut context = store.as_context_mut();
@@ -328,7 +331,7 @@ async fn fuel_metrics_cooperative_budget_yield_is_not_an_epoch_suspension() {
         let (runtime, mut publisher) = crate::engine::runtime_engine().unwrap();
         let metrics = runtime.fuel_metrics();
         let mut store = fuel_metrics_store(&runtime, FuelEstimator::new_oneshot(25_000, 10_000, 0));
-        install_fuel_slice_in_store(&mut store, 10_000).unwrap();
+        install_fuel_slice::<false>(&mut store.as_context_mut(), 10_000).unwrap();
         store.set_fuel(YIELD_RESERVE).unwrap();
         for _ in 0..1_024 {
             if !tokio::task::coop::has_budget_remaining() {
@@ -369,7 +372,7 @@ async fn fuel_metrics_hook_rearms_and_ignored_returns_do_not_grant() {
     let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
     let metrics = runtime.fuel_metrics();
     let mut store = fuel_metrics_store(&runtime, FuelEstimator::new(25_000));
-    install_fuel_slice_in_store(&mut store, 25_000).unwrap();
+    install_fuel_slice::<false>(&mut store.as_context_mut(), 25_000).unwrap();
     store.set_fuel(YIELD_RESERVE + 15_000).unwrap();
     // The first callback rearms an intermediate yield; the repeated callback
     // no longer meets the rearmed boundary. Neither installs new authority.
@@ -401,7 +404,7 @@ async fn fuel_metrics_each_marked_host_return_installs_one_grant() {
     let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
     let metrics = runtime.fuel_metrics();
     let mut store = fuel_metrics_store(&runtime, FuelEstimator::new(INITIAL_FUEL));
-    install_fuel_slice_in_store(&mut store, INITIAL_FUEL).unwrap();
+    install_fuel_slice::<false>(&mut store.as_context_mut(), INITIAL_FUEL).unwrap();
     for count in 1..=4 {
         FuelCallHook::<false>
             .handle_call_event(store.as_context_mut(), CallHook::CallingHost)
@@ -420,36 +423,29 @@ async fn fuel_metrics_each_marked_host_return_installs_one_grant() {
 }
 
 #[tokio::test]
-async fn fuel_metrics_failed_installations_preserve_estimator_order_without_grants() {
+async fn failed_installation_leaves_no_live_grant_or_metrics() {
     let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
     let metrics = runtime.fuel_metrics();
     let mut config = wasmtime::Config::new();
     config.consume_fuel(false);
     let engine = wasmtime::Engine::new(&config).unwrap();
-    for context_installer in [false, true] {
-        let mut store = Store::new(
-            &engine,
-            component_test_state_with_runtime(
-                FuelEstimator::new_oneshot(1_337, 10_000, 0),
-                None,
-                &runtime,
-            ),
-        );
-        let error = if context_installer {
-            install_fuel_slice_in_context(&mut store.as_context_mut(), 1_337)
-        } else {
-            install_fuel_slice_in_store(&mut store, 1_337)
-        }
+    let mut store = Store::new(
+        &engine,
+        component_test_state_with_runtime(
+            FuelEstimator::new_oneshot(1_337, 10_000, 0),
+            None,
+            &runtime,
+        ),
+    );
+    let error = install_fuel_slice::<false>(&mut store.as_context_mut(), 1_337)
         .expect_err("disabled Wasmtime fuel must reject installation");
-        assert!(error.to_string().contains("fuel is not configured"));
-        let estimator = &store.data().fuel_estimator;
-        assert_eq!(estimator.authority_grant, 1_337);
-        assert_eq!(estimator.physical_installed, 1_337 + YIELD_RESERVE);
-        assert_eq!(estimator.quantum, INITIAL_FUEL);
-        assert_eq!(estimator.total_remaining, Some(1_337));
-        assert_eq!(estimator.epoch_remaining, Some(10_000));
-        assert_eq!(metrics.snapshot().oneshot.grant, 0);
-    }
+    assert!(error.to_string().contains("fuel is not configured"));
+    let estimator = &store.data().fuel_estimator;
+    assert!(estimator.live_slice.is_none());
+    assert_eq!(estimator.quantum, INITIAL_FUEL);
+    assert_eq!(estimator.total_remaining, Some(1_337));
+    assert_eq!(estimator.epoch_remaining, Some(10_000));
+    assert_eq!(metrics.snapshot().oneshot.grant, 0);
 }
 
 #[tokio::test]
@@ -523,4 +519,65 @@ async fn fuel_metrics_cancelling_suspended_p3_does_not_invent_resumption() {
     assert_eq!(snapshot.oneshot.grant, 1);
     assert_eq!(snapshot.oneshot.suspend, 1);
     assert_eq!(snapshot.oneshot.exhausted, 0);
+}
+
+#[tokio::test]
+async fn borrowed_proc_reentry_preserves_a_live_installation() {
+    for remaining_authority in [9_000, 0] {
+        let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
+        let metrics = runtime.fuel_metrics();
+        let mut proc = fuel_metrics_process(
+            runtime,
+            FuelEstimator::new_oneshot(10_000, 10_000, 0),
+            P3_TRAPPING_START_COMMAND,
+            FuelObserver::default(),
+        )
+        .await;
+        // Model a retained Store at entry without depending on terminal trap accounting.
+        install_fuel_slice::<false>(&mut proc.store.as_context_mut(), 10_000).unwrap();
+        proc.store
+            .set_fuel(YIELD_RESERVE + remaining_authority)
+            .unwrap();
+        let error = proc.run_borrowed().await.unwrap_err();
+        assert_eq!(metrics.snapshot().oneshot.grant, 1);
+        if remaining_authority > 0 {
+            assert!(format!("{error:#}").contains("unreachable"));
+            assert!(proc.store.get_fuel().unwrap() <= YIELD_RESERVE + remaining_authority);
+        } else {
+            assert!(format!("{error:#}").contains("one-shot total fuel authority exhausted"));
+            assert!(proc.store.data().fuel_estimator.live_slice.is_none());
+            assert_eq!(metrics.snapshot().oneshot_settled_units, 10_000);
+        }
+    }
+}
+
+#[tokio::test]
+async fn borrowed_proc_reentry_after_cancelled_epoch_wait_requires_renewal() {
+    let (runtime, mut publisher) = crate::engine::runtime_engine().unwrap();
+    let metrics = runtime.fuel_metrics();
+    let mut proc = fuel_metrics_process(
+        runtime,
+        FuelEstimator::new_oneshot(20_000, 10_000, 0),
+        P3_TRAPPING_START_COMMAND,
+        FuelObserver::default(),
+    )
+    .await;
+    install_fuel_slice::<false>(&mut proc.store.as_context_mut(), 10_000).unwrap();
+    proc.store.set_fuel(YIELD_RESERVE).unwrap();
+    {
+        let mut first = std::pin::pin!(proc.run_borrowed());
+        assert!(fuel_metrics_poll(first.as_mut()).is_pending());
+    }
+    assert!(proc.store.data().fuel_estimator.live_slice.is_none());
+    assert_eq!(
+        oneshot_ledgers(&proc.store.data().fuel_estimator),
+        (10_000, 0)
+    );
+    let mut second = std::pin::pin!(proc.run_borrowed());
+    assert!(fuel_metrics_poll(second.as_mut()).is_pending());
+    assert_eq!(metrics.snapshot().oneshot.grant, 1);
+    publisher.tick();
+    let error = second.await.unwrap_err();
+    assert!(format!("{error:#}").contains("unreachable"));
+    assert_eq!(metrics.snapshot().oneshot.grant, 2);
 }
