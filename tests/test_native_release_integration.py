@@ -277,6 +277,38 @@ class NativeContract(unittest.TestCase):
 
 
 class SuiteContract(unittest.TestCase):
+    def test_standalone_installation_suites_use_candidate_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            paths = {'inputs': output / 'inputs', 'package_tool': output / 'package-tool',
+                     'output': output}
+            candidate = paths['inputs'] / 'b'
+            runner = lane.native.Runner(output, output, 120)
+            report = {'completed': {}}
+            calls = {}
+
+            def run(name, argv, budget):
+                calls[name] = (argv, runner.env.copy())
+                (output / 'stderr').write_text('')
+                runner.commands.append({'name': name, 'stderr': 'stderr'})
+                return ''
+
+            with patch.object(lane, 'validate_unittest_output'), patch.object(lane, 'validate_boot_output'), \
+                    patch.object(lane, 'validate_boot_report'), patch.object(runner, 'save'):
+                lane.run_candidate_installation_suites(paths, runner, run, report, 120)
+
+            _, host_env = calls['host-install']
+            self.assertEqual(host_env['WW_TEST_BINARY'], str(candidate / 'ww'))
+            self.assertEqual(host_env['WW_TEST_FHS'], str(candidate / 'fhs'))
+            install, _ = calls['installer']
+            self.assertEqual(install[install.index('--binary') + 1], candidate / 'ww')
+            self.assertEqual(install[install.index('--fhs') + 1], candidate / 'fhs')
+            boot, _ = calls['installed-boot']
+            self.assertEqual(boot[2:4], [candidate / 'ww', candidate / 'fhs'])
+            for flag, file in (('--producer-provenance', 'PROVENANCE.json'),
+                               ('--current-build-receipt', 'BUILD-RECEIPT.json')):
+                self.assertEqual(boot[boot.index(flag) + 1], candidate / file)
+
     def test_unittest_success_requires_every_case_ok_and_exact_count(self):
         output = ''.join(f'test_{n} (__main__.HostInstall.test_{n}) ... ok\n' for n in range(21))
         output += '\nRan 21 tests in 1.2s\n\nOK\n'

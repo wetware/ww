@@ -318,6 +318,33 @@ def clear_temporary_root(path):
     require(not any(path.iterdir()), 'private fixture contents survived cleanup')
 
 
+def run_candidate_installation_suites(paths, runner, run, report, timeout_secs):
+    output = paths['output']
+    build = paths['inputs'] / 'b'
+
+    def suite(name, argv, count, budget):
+        stdout = run(name, argv, budget)
+        stderr = (output / runner.commands[-1]['stderr']).read_text()
+        report['completed'][name] = validate_unittest_output(stdout + '\n' + stderr, count)
+        runner.save('user-result.json', report)
+
+    binary, fhs = build / 'ww', build / 'fhs'
+    runner.env.update(WW_TEST_BINARY=str(binary), WW_TEST_FHS=str(fhs))
+    suite('host-install', [sys.executable, REPO / 'tests/test_host_install.py', '-v'], 21, 900)
+    del runner.env['WW_TEST_BINARY'], runner.env['WW_TEST_FHS']
+    suite('installer', [sys.executable, REPO / 'tests/test_install.py', '--binary', binary,
+                       '--fhs', fhs, '--package-tool', paths['package_tool'], '-v'], 15, 900)
+    boot_stdout = run('installed-boot', [sys.executable, REPO / 'tests/test_installed_boot.py', binary, fhs,
+                      '--authenticated', '--package-tool', paths['package_tool'],
+                      '--producer-provenance', build / 'PROVENANCE.json',
+                      '--current-build-receipt', build / 'BUILD-RECEIPT.json', '--build-profile', 'release',
+                      '--startup-timeout-secs', timeout_secs, '--evidence', output / 'boot'],
+                      600 + 5 * timeout_secs)
+    validate_boot_output(boot_stdout)
+    report['completed']['installed-boot'] = validate_boot_report(output / 'boot')
+    runner.save('user-result.json', report)
+
+
 def run_lane(args, home, paths):
     output, inputs, packages = paths['output'], paths['inputs'], paths['packages']
     inherited_umask = os.umask(0o022)
@@ -417,28 +444,8 @@ def run_lane(args, home, paths):
             runner.timeout = budget
             return runner.run(name, argv, expected=expected, deadline=deadline)
 
-        def suite(name, argv, count, budget):
-            stdout = run(name, argv, budget)
-            stderr = (output / runner.commands[-1]['stderr']).read_text()
-            report['completed'][name] = validate_unittest_output(stdout + '\n' + stderr, count)
-            runner.save('user-result.json', report)
-
         run('kubo-version', [ipfs, 'version', '--all'], 30)
-        binary, fhs = inputs / 'a/ww', inputs / 'a/fhs'
-        runner.env.update(WW_TEST_BINARY=str(binary), WW_TEST_FHS=str(fhs))
-        suite('host-install', [sys.executable, REPO / 'tests/test_host_install.py', '-v'], 21, 900)
-        del runner.env['WW_TEST_BINARY'], runner.env['WW_TEST_FHS']
-        suite('installer', [sys.executable, REPO / 'tests/test_install.py', '--binary', binary,
-                           '--fhs', fhs, '--package-tool', paths['package_tool'], '-v'], 15, 900)
-        boot_stdout = run('installed-boot', [sys.executable, REPO / 'tests/test_installed_boot.py', binary, fhs,
-                          '--authenticated', '--package-tool', paths['package_tool'],
-                          '--producer-provenance', inputs / 'a/PROVENANCE.json',
-                          '--current-build-receipt', inputs / 'a/BUILD-RECEIPT.json', '--build-profile', 'release',
-                          '--startup-timeout-secs', args.timeout_secs, '--evidence', output / 'boot'],
-                          600 + 5 * args.timeout_secs)
-        validate_boot_output(boot_stdout)
-        report['completed']['installed-boot'] = validate_boot_report(output / 'boot')
-        runner.save('user-result.json', report)
+        run_candidate_installation_suites(paths, runner, run, report, args.timeout_secs)
         # Existing suites use temporary HOME fixtures, leaving the real account
         # empty for the native qualifier's custody checks.
         with isolated_kubo() as kubo:
