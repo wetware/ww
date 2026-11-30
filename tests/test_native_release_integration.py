@@ -22,8 +22,9 @@ CHECKS = [
     'failed-start retry commits ready R2 and retains the exact R1 generation',
     'retained rollback restores R1 with measured readiness',
     'enabled R1 to R2 to R1 preserves enablement and custom unit bytes',
-    *[fault + (': exact candidate signaled through pidfd; V3 intent retained; installed CLI recovery restored ready R1' if fault == 'updater-interrupted' else ': exact candidate signaled through pidfd; bounded live rollback restored ready R1')
-      for fault in ('readiness-timeout', 'updater-interrupted')],
+    'readiness-timeout: exact candidate signaled through pidfd; bounded live rollback restored ready R1',
+    'old V3 journal without executable metadata refuses recovery without mutation',
+    'updater-interrupted: exact candidate signaled through pidfd; V3 intent retained; installed CLI recovery restored ready R1',
     'recovery retry without pending transaction preserves state',
     'exact-artifact no-op preserves provenance',
     'disabled stopped upgrade and rollback remain disabled and stopped',
@@ -34,16 +35,17 @@ CHECKS = [
     'next upgrade after repair retains authenticated current bytes for rollback',
 ]
 # Readiness probes may repeat; all operations must appear once in this order.
-COMMANDS = '''initial-service install-a daemon-register daemon-reload fault-stop-policy
+COMMANDS = '''initial-service install-a installed-version-a daemon-register daemon-reload fault-stop-policy
  enable-before-startup enabled-before-startup start-a enabled-a noop-before-manager exact-noop noop-after-manager
  retired-signer-check upgrade-check
  budget-before-manager missing-upgrade-budget zero-upgrade-budget budget-after-manager
  failed-start-original-manager failed-start
  failed-start-enabled-after-fault failed-start-recover failed-start-enabled-after-recovery
- upgrade-a-b enabled-b rollback-b-a enabled-restored-a
+ upgrade-a-b installed-version-b enabled-b rollback-b-a enabled-restored-a
  readiness-timeout-original-manager readiness-timeout readiness-timeout-enabled-after-fault
  readiness-timeout-recover readiness-timeout-enabled-after-recovery
  updater-interrupted-original-manager updater-interrupted updater-interrupted-enabled-after-fault
+ legacy-service-before legacy-metadata-refusal legacy-service-after
  updater-interrupted-recover updater-interrupted-enabled-after-recovery recovery-idempotent
  stop-before-stopped-upgrade disable-before-stopped-upgrade disabled-before-stopped-upgrade
  stopped-upgrade stopped-pid disabled-after-stopped-upgrade
@@ -53,7 +55,7 @@ COMMANDS = '''initial-service install-a daemon-register daemon-reload fault-stop
  post-repair-upgrade post-repair-rollback cleanup-stop cleanup-disable cleanup-reload'''.split()
 COMMAND_EXITS = {'initial-service': (0, 4), 'retired-signer-check': (1,), 'missing-upgrade-budget': (1,),
                  'zero-upgrade-budget': (2,), 'readiness-timeout': (1,), 'failed-start': (1,),
-                 'updater-interrupted': (-9,), 'readiness-timeout-recover': (1,), 'failed-start-recover': (1,), 'recovery-idempotent': (1,), 'corrupt-rollback': (1,),
+                 'legacy-metadata-refusal': (1,), 'updater-interrupted': (-9,), 'readiness-timeout-recover': (1,), 'failed-start-recover': (1,), 'recovery-idempotent': (1,), 'corrupt-rollback': (1,),
                  'damaged-mutation-refusal': (1,), 'repair-missing-ack': (1,)}
 
 
@@ -106,11 +108,15 @@ class NativeContract(unittest.TestCase):
         for fault in ('readiness-timeout', 'failed-start', 'updater-interrupted'):
             watcher = self.output / (fault + '-watcher')
             watcher.mkdir()
-            self.write_json(fault + '-watcher/result.json', {'injected': True, 'transaction_id': [1] * 32,
+            self.write_json(fault + '-watcher/result.json', {'injected': True, 'pid': 789, 'transaction_id': [1] * 32,
                 'updater_pid': 456, 'updater_signal': 'SIGKILL'})
             self.write_json(fault + '-state.json', {'installed_sha256': self.marker['b' if fault == 'updater-interrupted' else 'a']['sha256'],
                 'journal': {'phase': 'Starting' if fault == 'updater-interrupted' else 'Containing',
                             'operation': 'Upgrade', 'stop_intent': True, 'transaction_id': [1] * 32} if fault == 'updater-interrupted' else None})
+        before = {'.ww/bin/ww': {'sha256': self.marker['b']['sha256']}, '.ww/host-upgrade.json': {'size': 200}}
+        self.write_json('legacy-metadata-refusal.json', {'before': before, 'after': before,
+            'result': {'status': 'failed', 'error': 'original executable ownership and permissions unavailable; preserve journal'},
+            'service_before': {'MainPID': '789'}, 'service_after': {'MainPID': '789'}})
         self.write_json('corrupt-rollback.json', {'before_sha256': self.marker['b']['sha256'],
             'after_sha256': '9' * 64, 'installed_sha256': self.marker['a']['sha256'],
             'result': {'status': 'failed'}, 'source_size': 104,
@@ -130,6 +136,14 @@ class NativeContract(unittest.TestCase):
         self.write_json('report.json', self.report)
         self.write_json('commands.json', self.commands)
         return lane.validate_native_result(self.output, code, self.marker, {'a': 'e' * 64, 'b': 'f' * 64})
+
+    def test_refused_legacy_journal_must_survive(self):
+        path = self.output / 'legacy-metadata-refusal.json'
+        receipt = json.loads(path.read_text())
+        del receipt['after']['.ww/host-upgrade.json']
+        self.write_json(path.name, receipt)
+        with self.assertRaisesRegex(RuntimeError, 'legacy journal refusal'):
+            self.validate()
 
     def test_initiator_evidence_is_required_and_bound_to_command_and_current_slot(self):
         path = self.output / 'upgrade-a-b-initiator.json'

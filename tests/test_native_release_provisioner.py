@@ -46,7 +46,7 @@ class DisposableSigning(unittest.TestCase):
             tool.write_text('unused')
             with patch.object(provision, 'generate_key', side_effect=interrupt_key_generation):
                 with self.assertRaisesRegex(RuntimeError, 'interrupted generation'):
-                    provision.Provisioner(root).packages(root / 'inputs', root / 'packages', tool)
+                    provision.Provisioner(root).packages(root / 'inputs', root / 'packages', tool, {'a': '0.1.1', 'b': '0.2.0'})
             self.assertEqual(list((root / 'packages').rglob('private.pem')), [])
             self.assertFalse((root / 'packages/packages.json').exists())
 
