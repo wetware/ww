@@ -119,7 +119,7 @@ fn check_loaded_settings(fields: &BTreeMap<String, String>, log: &Path) -> Resul
         .get("properties")
         .context("missing launchd job properties")?;
     ensure!(properties.split(" | ").any(|p| p == "keepalive")
-            && properties.split(" | ").all(|p| matches!(p, "keepalive" | "inferred program" | "runatload" | "exponential throttling" | "tle system"))
+            && properties.split(" | ").all(|p| matches!(p, "keepalive" | "inferred program" | "system service" | "tle system"))
             && fields.get("resource limits").map(String::as_str) == Some("{\n\t\tmaxfiles (soft) => 4096\n\t}")
             && fields.get("stdout path").map(Path::new) == Some(log)
             && fields.get("stderr path").map(Path::new) == Some(log)
@@ -154,7 +154,18 @@ fn check_loaded_settings(fields: &BTreeMap<String, String>, log: &Path) -> Resul
                     ("environment", "OSLogRateLimit") => value.parse::<u32>().is_ok(),
                     ("default environment", "PATH") => value == "/usr/bin:/bin:/usr/sbin:/sbin",
                     ("inherited environment", "SSH_AUTH_SOCK") => {
-                        value.starts_with("/private/tmp/") || value.starts_with("/tmp/")
+                        ["/var/run/", "/private/tmp/", "/tmp/"]
+                            .iter()
+                            .any(|prefix| {
+                                value
+                                    .strip_prefix(prefix)
+                                    .and_then(|path| path.strip_prefix("com.apple.launchd."))
+                                    .and_then(|path| path.strip_suffix("/Listeners"))
+                                    .is_some_and(|id| {
+                                        !id.is_empty()
+                                            && id.bytes().all(|b| b.is_ascii_alphanumeric())
+                                    })
+                            })
                     }
                     _ => false,
                 };
@@ -611,7 +622,15 @@ mod tests {
     fn launchd_rejects_stale_loaded_settings_at_the_owned_path() -> Result<()> {
         let log = Path::new("/Users/fixture/.ww/logs/ww.log");
         let fields = BTreeMap::from([
-            ("properties".into(), "keepalive | inferred program".into()),
+            (
+                "properties".into(),
+                "keepalive | inferred program | system service | tle system".into(),
+            ),
+            (
+                "inherited environment".into(),
+                "{\n\t\tSSH_AUTH_SOCK => /var/run/com.apple.launchd.S6zYXOdCyw/Listeners\n\t}"
+                    .into(),
+            ),
             (
                 "resource limits".into(),
                 "{\n\t\tmaxfiles (soft) => 4096\n\t}".into(),
