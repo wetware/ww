@@ -16,7 +16,7 @@ use wasmtime::component::Component;
 use wasmtime::{Cache, CacheConfig, Config, Engine};
 
 /// Maximum flat fuel charge between sparse compiler checkpoints.
-pub(crate) const FUEL_CHECKPOINT_INTERVAL: u32 = 256;
+pub(crate) const FUEL_CHECKPOINT_INTERVAL: u32 = 1_024;
 
 /// Directory for Wasmtime's persistent compilation cache.
 pub const CWASM_DIR_ENV: &str = "WW_CWASM_DIR";
