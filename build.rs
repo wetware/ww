@@ -43,11 +43,13 @@ fn main() {
     }
 
     let legacy_executor = manifest_path.join("tests/fixtures/legacy-executor.capnp");
-    capnpc::CompilerCommand::new()
-        .src_prefix(manifest_path.join("tests/fixtures"))
-        .file(&legacy_executor)
-        .run()
-        .expect("compile legacy Executor test fixture");
+    if legacy_executor.exists() {
+        capnpc::CompilerCommand::new()
+            .src_prefix(manifest_path.join("tests/fixtures"))
+            .file(&legacy_executor)
+            .run()
+            .expect("compile legacy Executor test fixture");
+    }
     println!("cargo:rerun-if-changed={}", legacy_executor.display());
 
     let cid_file = target_dir.join("default-config.cid");
