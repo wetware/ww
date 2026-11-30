@@ -1040,17 +1040,10 @@ fn check_start_budget(home: &Path, deadline: Instant) -> Result<()> {
         ],
         deadline,
     )?;
-    let service = query(
-        &address,
-        &object,
-        "org.freedesktop.systemd1.Service",
-        &["Restart", "RestartForceExitStatus"],
-        deadline,
-    )?;
-    validate_start_budget(&unit, &service)
+    validate_start_budget(&unit)
 }
 
-fn validate_start_budget(unit: &Properties, service: &Properties) -> Result<()> {
+fn validate_start_budget(unit: &Properties) -> Result<()> {
     ensure!(
         string(unit, "CollectMode")? == "inactive",
         "native replacement requires CollectMode=inactive to retain the failed unit"
@@ -1072,15 +1065,10 @@ fn validate_start_budget(unit: &Properties, service: &Properties) -> Result<()> 
             "native replacement requires empty {name}"
         );
     }
-    if string(service, "Restart")? == "no"
-        && property(service, "RestartForceExitStatus", "(aiai)")? == &serde_json::json!([[], []])
-    {
-        return Ok(());
-    }
     ensure!(
         property(unit, "StartLimitIntervalUSec", "t")?.as_u64() == Some(u64::MAX)
             && (1..=MAX_STARTS).contains(&unsigned(unit, "StartLimitBurst")?),
-        "native replacement requires StartLimitIntervalSec=infinity and StartLimitBurst=1..={MAX_STARTS} in [Unit] when systemd can retry; configure ww.service and run systemctl --user daemon-reload"
+        "native replacement requires StartLimitIntervalSec=infinity and StartLimitBurst=1..={MAX_STARTS} in [Unit]; configure ww.service and run systemctl --user daemon-reload"
     );
     Ok(())
 }
@@ -1394,12 +1382,7 @@ mod tests {
             "UpheldBy": {"type":"as", "data":[]}
         }))
         .unwrap();
-        let mut service: Properties = serde_json::from_value(json!({
-            "Restart": {"type":"s", "data":"on-failure"},
-            "RestartForceExitStatus": {"type":"(aiai)", "data":[[], []]}
-        }))
-        .unwrap();
-        validate_start_budget(&unit, &service).unwrap();
+        validate_start_budget(&unit).unwrap();
         for (name, value) in [
             ("StartLimitIntervalUSec", json!(10_000_000)),
             ("StartLimitBurst", json!(0)),
@@ -1415,15 +1398,8 @@ mod tests {
         ] {
             let mut changed = unit.clone();
             changed.get_mut(name).unwrap().data = value;
-            assert!(validate_start_budget(&changed, &service).is_err(), "{name}");
+            assert!(validate_start_budget(&changed).is_err(), "{name}");
         }
-
-        let mut legacy = unit;
-        legacy.get_mut("StartLimitIntervalUSec").unwrap().data = json!(10_000_000);
-        service.get_mut("Restart").unwrap().data = json!("no");
-        validate_start_budget(&legacy, &service).unwrap();
-        service.get_mut("RestartForceExitStatus").unwrap().data = json!([[], [9]]);
-        assert!(validate_start_budget(&legacy, &service).is_err());
     }
 
     #[test]

@@ -259,8 +259,9 @@ A finite interval also permits a slow-failing Host to outlive the window. The in
 For an existing unit, configure the limits in a `[Unit]` drop-in and run
 `systemctl --user daemon-reload` before starting a new upgrade. The coordinator
 checks the effective settings before staging and again before requesting a stop.
-It accepts an infinite interval with a burst of one through three, or
-`Restart=no` with an empty `RestartForceExitStatus=`. The unit must use
+The interval must be infinite and the burst must be one through three. This
+requirement also applies to `Restart=no` because other units can request a start.
+The unit must use
 `CollectMode=inactive`. Start-limit, failure, success, and job-timeout actions must
 all be `none`. A successful stop can otherwise terminate the user manager.
 Preflight also refuses `OnFailure=` and `OnSuccess=` handlers and services
