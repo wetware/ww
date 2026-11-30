@@ -13,6 +13,19 @@ fn ww(home: &std::path::Path) -> Command {
 }
 
 #[test]
+fn version_reports_host_package_version() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ww"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        concat!("ww ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
+}
+
+#[test]
 fn keygen_relative_filename_is_private_and_never_replaced() {
     let home = tempfile::tempdir().unwrap();
     std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o770)).unwrap();

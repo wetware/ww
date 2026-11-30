@@ -58,7 +58,7 @@ fn service_exit_error(exit: Option<ww::services::ServiceExit>) -> anyhow::Error 
 #[derive(Parser)]
 #[command(name = "ww")]
 #[command(about = "Agentic OS for autonomous programs that coordinate across trust boundaries.")]
-#[command(version = "0.1.0")]
+#[command(version)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
