@@ -1,4 +1,4 @@
-use super::tests::{signed_generation, NEW, OLD};
+use super::tests::{signed_candidate, signed_generation, signed_proof, FIXTURE_TARGET, NEW, OLD};
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -155,7 +155,7 @@ fn setup(running: bool) -> (tempfile::TempDir, UpgradeCoordinator, Managed) {
 fn request() -> UpgradeRequest<&'static [u8]> {
     UpgradeRequest {
         installed: signed_generation(OLD, 1),
-        candidate: signed_generation(NEW, 2),
+        candidate: signed_candidate(NEW, 2),
         bytes: NEW,
     }
 }
@@ -199,6 +199,51 @@ fn reduced_forward_rollback_preserve_stopped_and_disabled_running_dispositions()
         assert!(!owner.paths.journal.exists());
     }
 }
+#[test]
+fn rotated_trust_rejects_new_old_key_candidate_and_recovers_exact_retained_generation() -> Result<()>
+{
+    use provenance::{IndependentTrustSource, NewUpgradeCandidate};
+
+    let (home, mut owner, mut service) = setup(true);
+    let installed = owner.current_generation()?;
+    let retained_r1 = installed.record().clone();
+    let (old_key_proof, k1) = signed_proof(NEW, 2, [7; 32]);
+    let (new_key_proof, k2) = signed_proof(NEW, 2, [8; 32]);
+    let path = home.path().join("release-keys");
+    std::fs::write(&path, k1)?;
+    let trust = IndependentTrustSource::from_path(&path)?;
+    std::fs::write(&path, k2)?;
+
+    assert!(NewUpgradeCandidate::from_proof(old_key_proof, &trust, FIXTURE_TARGET).is_err());
+    let select = || {
+        let candidate =
+            NewUpgradeCandidate::from_proof(new_key_proof.clone(), &trust, FIXTURE_TARGET)?;
+        Ok(UpgradeRequest {
+            installed: signed_generation(OLD, 1),
+            candidate,
+            bytes: NEW,
+        })
+    };
+    service.first_start_fails = true;
+    let error = owner
+        .operator_upgrade_until(&mut service, end(), select)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("readiness failed"));
+    assert_eq!(owner.current_generation()?.record(), &retained_r1);
+    assert_eq!(std::fs::read(&owner.paths.executable)?, OLD);
+    assert!(!owner.paths.journal.exists());
+
+    let outcome = owner.operator_upgrade_until(&mut service, end(), select)?;
+    assert_eq!(outcome, Outcome::Installed { live_ready: true });
+    assert_eq!(std::fs::read(&owner.paths.executable)?, NEW);
+
+    let outcome = owner.operator_rollback_until(&mut service, end())?;
+    assert_eq!(outcome, Outcome::Installed { live_ready: true });
+    assert_eq!(owner.current_generation()?.record(), &retained_r1);
+    assert_eq!(std::fs::read(&owner.paths.executable)?, OLD);
+    Ok(())
+}
+
 #[test]
 fn failed_or_unconfirmed_stop_never_replaces_executable() {
     for failed in [false, true] {
@@ -281,7 +326,7 @@ fn exact_artifact_noop_keeps_provenance_service_and_previous_generation() {
         owner
             .operator_upgrade_until(&mut service, end(), || Ok(UpgradeRequest {
                 installed: signed_generation(OLD, 1),
-                candidate: signed_generation(OLD, 9),
+                candidate: signed_candidate(OLD, 9),
                 bytes: OLD
             }))
             .unwrap(),
@@ -341,7 +386,7 @@ fn candidate_copy_checks_size_digest_and_keeps_installed_bytes() {
         assert!(owner
             .operator_upgrade_until(&mut service, end(), || Ok(UpgradeRequest {
                 installed: signed_generation(OLD, 1),
-                candidate: signed_generation(NEW, 2),
+                candidate: signed_candidate(NEW, 2),
                 bytes
             }))
             .is_err());

@@ -1,5 +1,5 @@
 //! Explicit authenticated recovery from a restarting candidate in a disposable manager.
-use super::tests::signed_generation;
+use super::tests::{signed_candidate, signed_generation};
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -97,7 +97,7 @@ fn disposable_upgrade_worker() -> Result<()> {
     owner.operator_upgrade_until(&mut service, end(), || {
         Ok(UpgradeRequest {
             installed: signed_generation(&old, 1),
-            candidate: signed_generation(&candidate, 2),
+            candidate: signed_candidate(&candidate, 2),
             bytes: candidate.as_slice(),
         })
     })?;

@@ -1,11 +1,21 @@
 //! One durable native transaction. Ordinary Host startup does not consult it.
 use super::*;
-use provenance::{AuthenticatedGeneration, GenerationRecord, InstalledRelease};
+use provenance::{
+    AuthenticatedGeneration, GenerationRecord, InstalledRelease, NewUpgradeCandidate,
+};
 use std::path::PathBuf;
 
+/// An explicit upgrade requires current independent authentication for the candidate.
+///
+/// ```compile_fail,E0277
+/// use ww::upgrade::{provenance::AuthenticatedGeneration, UpgradeRequest};
+/// fn promote(installed: AuthenticatedGeneration, historical: AuthenticatedGeneration) {
+///     let _ = UpgradeRequest { installed, candidate: historical.into(), bytes: std::io::empty() };
+/// }
+/// ```
 pub struct UpgradeRequest<R: Read> {
     pub installed: AuthenticatedGeneration,
-    pub candidate: AuthenticatedGeneration,
+    pub candidate: NewUpgradeCandidate,
     pub bytes: R,
 }
 
@@ -371,7 +381,14 @@ impl UpgradeCoordinator {
         check_deadline(end)?;
         self._lock.reject_pending()?;
         let request = select()?;
-        let result = self.start_native(service, end, request, Operation::Upgrade);
+        let result = self.start_native(
+            service,
+            end,
+            request.installed,
+            request.candidate.into_generation(),
+            request.bytes,
+            Operation::Upgrade,
+        );
         self.rollback_failed_upgrade(service, result)
     }
     pub fn check_upgrade_until<R: Read>(
@@ -382,16 +399,17 @@ impl UpgradeCoordinator {
     ) -> Result<Outcome> {
         check_deadline(end)?;
         self._lock.reject_pending()?;
+        let candidate = request.candidate.generation();
         let current = self.current_generation()?;
         ensure!(
             same_generation_identity(current.record(), request.installed.record()),
             "installed authentication differs from committed generation"
         );
         ensure!(
-            current.record().target == request.candidate.record().target,
+            current.record().target == candidate.record().target,
             "native target changed"
         );
-        if current.artifact() == request.candidate.artifact() {
+        if current.artifact() == candidate.artifact() {
             return Ok(Outcome::AlreadyInstalled);
         }
         let before = service.snapshot(end)?;
@@ -400,7 +418,7 @@ impl UpgradeCoordinator {
         storage::stage(
             request.bytes,
             &temporary.path().join("candidate"),
-            request.candidate.artifact(),
+            candidate.artifact(),
         )?;
         check_deadline(end)?;
         ensure!(
@@ -427,11 +445,9 @@ impl UpgradeCoordinator {
         let result = self.start_native(
             service,
             end,
-            UpgradeRequest {
-                installed,
-                candidate,
-                bytes,
-            },
+            installed,
+            candidate,
+            bytes,
             Operation::Rollback,
         );
         self.contain_failure(service, result)
@@ -454,21 +470,23 @@ impl UpgradeCoordinator {
         &mut self,
         service: &mut impl ServiceControl,
         end: Instant,
-        request: UpgradeRequest<R>,
+        installed: AuthenticatedGeneration,
+        candidate: AuthenticatedGeneration,
+        bytes: R,
         operation: Operation,
     ) -> Result<Outcome> {
         check_deadline(end)?;
         self._lock.reject_pending()?;
         let current = self.current_generation()?;
         ensure!(
-            same_generation_identity(current.record(), request.installed.record()),
+            same_generation_identity(current.record(), installed.record()),
             "installed authentication differs from committed generation"
         );
         ensure!(
-            current.record().target == request.candidate.record().target,
+            current.record().target == candidate.record().target,
             "native target changed"
         );
-        if current.artifact() == request.candidate.artifact() {
+        if current.artifact() == candidate.artifact() {
             return Ok(Outcome::AlreadyInstalled);
         }
         let before = self.current_tuple(current.record())?;
@@ -476,8 +494,7 @@ impl UpgradeCoordinator {
             storage::read_private_record(&self.paths.retained)?.context("retention missing")?;
         if operation == Operation::Rollback {
             ensure!(
-                Retention::decode(&retained_before)?.previous.as_ref()
-                    == Some(request.candidate.record()),
+                Retention::decode(&retained_before)?.previous.as_ref() == Some(candidate.record()),
                 "rollback target differs from committed previous generation"
             );
         }
@@ -485,16 +502,16 @@ impl UpgradeCoordinator {
         self.preflight(service, &snapshot, end)?;
         // Stream and verify the candidate; no candidate buffering or execution.
         let stage = self.paths.store.join("stage");
-        let digest = storage::stage(request.bytes, &stage, request.candidate.artifact())?;
+        let digest = storage::stage(bytes, &stage, candidate.artifact())?;
         check_deadline(end)?;
-        storage::rename(&stage, &self.paths.artifact(request.candidate.artifact()))?;
-        retain_proof(&self.paths, &request.candidate)?;
+        storage::rename(&stage, &self.paths.artifact(candidate.artifact()))?;
+        retain_proof(&self.paths, &candidate)?;
         let after = NativeTuple {
-            generation: request.candidate.record().clone(),
+            generation: candidate.record().clone(),
             receipt: Receipt::decode(&before.receipt)?
                 .with_executable_digest(digest)
                 .encode()?,
-            locator: locator(request.candidate.record())?,
+            locator: locator(candidate.record())?,
         };
         let retained_after = Retention {
             version: 3,
