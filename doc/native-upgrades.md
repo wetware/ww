@@ -156,6 +156,40 @@ after startup retain the bounded attempt to stop the service for explicit recove
 
 ## Recovery and explicit repair
 
+### Recover an ARM64 macOS LaunchAgent after a failed restart
+
+If the CLI reports that it restored the previous generation, verify the
+original service disposition. In the login user's GUI domain, use
+`launchctl print "gui/$(id -u)/io.wetware.ww"` to inspect the job. For an
+originally running Host, check its configured loopback `/readyz` endpoint.
+For an originally stopped Host, verify that the job remains unloaded and
+that `launchctl print-disabled "gui/$(id -u)"` shows the original enablement.
+
+If the CLI reports incomplete rollback, preserve `~/.ww/host-upgrade.json`,
+the installation receipt, and the retained proofs and executables. Automatic
+cleanup has a separate 30-second budget. A larger initial upgrade timeout
+does not extend that budget. From the installation owner's GUI login, use
+the CID and independently trusted keyring for the authenticated recovery
+executable. The qualification run used a 300-second explicit recovery budget.
+
+```sh
+"$HOME/.ww/bin/ww" upgrade --recover-only --release "$RECOVERY_EXECUTABLE_CID" \
+  --trusted-release-keys "$RECOVERY_KEYRING" --timeout-secs 300 --json
+```
+
+Recovery verifies the executable against the pending transaction. If recovery
+reports a different definition, unknown loaded properties, or a receipt
+mismatch, preserve the job and investigate the discrepancy. A system
+LaunchDaemon, an Intel Mac, and a login-loaded job with additional LWCR
+requirements are outside this procedure. Do not unload a job to discard a
+required code policy. Where the operator has independently verified ownership
+and explicitly chooses the qualified bootstrap profile, the operator can
+boot out that GUI job and retry recovery with the journal intact. Recovery
+uses the recorded running or stopped disposition. Verify the resulting
+disposition and the removal of the pending journal.
+
+### Journal phases
+
 A normal invocation with a pending recognized journal recovers that recorded
 transaction before considering new selection. Recovery aborts untouched staging,
 restores authenticated retained bytes, or finishes terminal metadata cleanup as
