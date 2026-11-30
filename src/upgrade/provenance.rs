@@ -290,6 +290,37 @@ impl GenerationRecord {
     }
 }
 
+/// A new Host selection authenticated against the current independent keyring.
+#[derive(Debug)]
+pub struct NewUpgradeCandidate(AuthenticatedGeneration);
+
+impl NewUpgradeCandidate {
+    /// Reread the bound file so a cached trust source cannot admit a retired key.
+    ///
+    /// ```compile_fail,E0308
+    /// use ww::{release::descriptor::SignedReleaseProof, upgrade::provenance::NewUpgradeCandidate};
+    /// fn select(proof: SignedReleaseProof, historical_keys: &[u8], target: &str) {
+    ///     NewUpgradeCandidate::from_proof(proof, historical_keys, target).unwrap();
+    /// }
+    /// ```
+    pub fn from_proof(
+        proof: SignedReleaseProof,
+        source: &IndependentTrustSource,
+        target: &str,
+    ) -> Result<Self> {
+        let current = IndependentTrustSource::read_bound(source.path())?;
+        AuthenticatedGeneration::from_proof(proof, current.keyring(), target).map(Self)
+    }
+
+    pub fn generation(&self) -> &AuthenticatedGeneration {
+        &self.0
+    }
+
+    pub fn into_generation(self) -> AuthenticatedGeneration {
+        self.0
+    }
+}
+
 /// Authenticated release selection with retained, root-bound signed evidence.
 /// Private fields and the absence of `Deserialize` prevent record decoding from
 /// constructing authenticated state. This type does not attest running bytes.

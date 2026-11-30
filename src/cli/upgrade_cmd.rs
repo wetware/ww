@@ -17,7 +17,9 @@ use ww::release::descriptor::{
     binding_cid, AuthenticatedRelease, Selection, SignedReleaseProof, COMPATIBILITY_PROFILE,
 };
 pub(super) use ww::upgrade::provenance::InstalledRelease;
-use ww::upgrade::provenance::{AuthenticatedGeneration, IndependentTrustSource};
+use ww::upgrade::provenance::{
+    AuthenticatedGeneration, IndependentTrustSource, NewUpgradeCandidate,
+};
 use ww::upgrade::{
     ArtifactIdentity, DigestAlgorithm, Outcome, RepairOutcome, UpgradeCoordinator, UpgradeRequest,
 };
@@ -91,7 +93,7 @@ pub(super) enum Scope {
 
 pub(super) struct SelectedRelease {
     pub root: cid::Cid,
-    pub generation: AuthenticatedGeneration,
+    pub native: NewUpgradeCandidate,
     pub selection: Selection,
     pub host: Option<Vec<u8>>,
     pub kernel: Option<Vec<u8>>,
@@ -318,7 +320,7 @@ async fn select_release_with_consumer(
         )?;
         let root_bytes = ipfs.block_get(&root, MAX_ROOT_BYTES).await?;
         let proof = SignedReleaseProof::capture(root, &root_bytes, &authenticated)?;
-        let generation = AuthenticatedGeneration::from_proof(proof, trust.keyring(), platform()?)?;
+        let native = NewUpgradeCandidate::from_proof(proof, &trust, platform()?)?;
         let selection = if let Some((consumer, raw)) = consumer {
             consumer.accept(
                 raw,
@@ -369,7 +371,7 @@ async fn select_release_with_consumer(
         };
         Ok(SelectedRelease {
             root,
-            generation,
+            native,
             selection,
             host,
             kernel,
@@ -545,7 +547,7 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         let mut coordinator = UpgradeCoordinator::from_lock(lock)?;
         let repair = coordinator.repair_baseline_until(
             deadline,
-            &selected.generation,
+            selected.native.generation(),
             args.acknowledge_missing_rollback,
         )?;
         return Ok(ExecutionReport {
@@ -553,7 +555,7 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
                 kind: "repaired-baseline",
                 details: repair,
             },
-            selected_artifact: Some(selected.generation.artifact().clone()),
+            selected_artifact: Some(selected.native.generation().artifact().clone()),
             observed_artifact: observe_artifact(&target)?,
             target,
             changed_paths: Vec::new(),
@@ -610,10 +612,10 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
             ),
         )
         .await?;
-        if installed.generation.artifact() == candidate.generation.artifact() {
+        if installed.native.generation().artifact() == candidate.native.generation().artifact() {
             return completed(
                 Outcome::AlreadyInstalled,
-                Some(candidate.generation.artifact().clone()),
+                Some(candidate.native.generation().artifact().clone()),
                 target,
                 before,
             );
@@ -640,10 +642,10 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         ),
     )
     .await?;
-    if installed.artifact() == candidate.generation.artifact() {
+    if installed.artifact() == candidate.native.generation().artifact() {
         return completed(
             Outcome::AlreadyInstalled,
-            Some(candidate.generation.artifact().clone()),
+            Some(candidate.native.generation().artifact().clone()),
             target,
             before,
         );
@@ -657,10 +659,10 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
     let mut immutable = args.release.clone();
     immutable.release = Some(candidate.root.to_string());
     let candidate = within_budget(Some(deadline), select_release(&immutable, Scope::Host)).await?;
-    let selected_artifact = Some(candidate.generation.artifact().clone());
+    let selected_artifact = Some(candidate.native.generation().artifact().clone());
     let request = UpgradeRequest {
         installed,
-        candidate: candidate.generation,
+        candidate: candidate.native,
         bytes: std::io::Cursor::new(candidate.host.context("selected native artifact missing")?),
     };
     let outcome = if args.check {
@@ -680,7 +682,7 @@ async fn authenticate_recovery_executable(
         selected.host.as_deref() == Some(executable),
         "running recovery executable does not match the authenticated selected Host"
     );
-    Ok(selected.generation)
+    Ok(selected.native.into_generation())
 }
 
 async fn installed_release(root: &Path, args: &ReleaseArgs) -> Result<SelectedRelease> {
@@ -1213,10 +1215,10 @@ mod tests {
             "cat:/ipfs/{}",
             fixture.descriptor.hosts[0].artifact.root
         )));
-        let candidate = selected.generation.selection();
+        let candidate = selected.native.generation().selection();
         assert!(format!("{candidate:?}")
             .contains(&hex::encode(fixture.descriptor.hosts[0].artifact.sha256)));
-        let retained = selected.generation.record();
+        let retained = selected.native.generation().record();
         assert_eq!(retained.transport_root, fixture.root.to_string());
         assert_eq!(
             retained.descriptor,
@@ -1224,7 +1226,7 @@ mod tests {
         );
         let proof = retained
             .proof
-            .verify(selected.generation.proof_bytes())
+            .verify(selected.native.generation().proof_bytes())
             .unwrap();
         let keys = TrustedKeys::from_bytes(&read_bounded(&args.trusted_release_keys, 122).unwrap())
             .unwrap();
