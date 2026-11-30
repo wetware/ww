@@ -101,6 +101,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   pending authenticated selection, compatibility, and native restart admission.
 
 ### Fixed
+- Report the Host Cargo package version in `ww --version`.
 - Authenticate the installed Host and restore the exact retained Host after an updater
   exits between executable rename and directory sync. Inconsistent `Replacing`
   evidence leaves the journal pending. Recovery preserves the original executable
