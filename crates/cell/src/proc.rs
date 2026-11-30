@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -9,7 +10,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use wasmtime::component::{types::ComponentItem, Component, HasSelf, Linker, ResourceTable};
 #[cfg(test)]
 use wasmtime::Engine;
-use wasmtime::{AsContextMut, CallHook, CallHookHandler, Store, StoreContextMut};
+use wasmtime::{AsContextMut, CallHook, Store, StoreContextMut};
 use wasmtime_wasi::cli::{AsyncStdinStream, IsTerminal, StdoutStream};
 use wasmtime_wasi::p3::bindings::CommandPre as WasiCliCommandPre;
 use wasmtime_wasi::WasiCtxBuilder;
@@ -32,55 +33,21 @@ mod routing_key_runtime {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Fuel metering
-//
-// Fuel is both the resource-metering unit and a cooperative preemption input.
-// `fuel_async_yield_interval` requests periodic async yields. Intermediate
-// yields shorten the next interval to the grant's remaining authority.
-//
-// The EWMA quantum is the desired scheduling grant. Larger quanta give cells
-// more instructions between accounting boundaries. The estimator tracks the
-// consumed/installed ratio and sizes the next quantum inversely.
-//
-// Fuel accounting runs only from call hooks where Cranelift has flushed its
-// function-local fuel counter. The epoch callback records a notification for
-// the next flushed hook.
-//
-// Every Cell clamps its desired grant by each finite authority ledger.
-// ---------------------------------------------------------------------------
-
+use crate::fuel_inspector::SettlementBoundary as FuelBoundary;
 use crate::metrics::{FuelMetricsWriter, FuelPolicy};
-use crate::sched::{INITIAL_FUEL, MAX_FUEL, MIN_FUEL, RATIO_SCALE, YIELD_INTERVAL, YIELD_RESERVE};
+use crate::sched::{INITIAL_FUEL, MAX_FUEL, MIN_FUEL, YIELD_INTERVAL, YIELD_RESERVE};
 
-/// Ratio-based EWMA fuel estimator for WASM cells.
-///
-/// Tracks the consumed/installed ratio via an exponentially weighted moving
-/// average (α=0.3) and sizes the quantum inversely: low ratio (I/O-bound)
-/// → large quantum, high ratio (compute-bound) → small quantum.
-///
-/// Using the ratio instead of absolute consumed avoids a feedback loop
-/// where consumed depends on the installed grant, which would spiral to
-/// MIN_FUEL under
-/// bursty workloads.
-///
-/// Design doc: `doc/designs/fuel-scheduling.md`
-pub struct FuelEstimator {
+/// Owns a Cell’s live fuel grant, authority ledgers and executor handoff countdown.
+/// Each grant is the fixed desired quantum capped by the remaining authority.
+pub struct FuelScheduler {
     /// The Store's active installation. Retirement takes ownership before
     /// charging either ledger or waiting for another epoch.
     live_slice: Option<FuelSlice>,
-    /// Desired EWMA grant quantum. Authority ledgers can reduce the actual grant.
+    /// Charge, measured from this installation's start, at which a Store-
+    /// retaining handoff is due. Retirement carries its unused distance.
+    handoff_at: u64,
+    /// Fixed desired quantum. Authority ledgers can reduce the actual grant.
     quantum: u64,
-    /// EWMA of consumed/installed ratio (fixed-point, 0..RATIO_SCALE).
-    avg_ratio: u64,
-    /// False until the first measured fuel observation.
-    initialized: bool,
-    /// Host calls observed since the last opened epoch.
-    host_calls_this_epoch: u32,
-    /// Per-cell ceiling for the EWMA quantum (default: MAX_FUEL).
-    max_quantum: u64,
-    /// Per-cell floor for the EWMA quantum (default: MIN_FUEL).
-    min_quantum: u64,
     /// Authority restored at each epoch transition, when limited.
     epoch_limit: Option<u64>,
     /// Remaining lifetime authority. `None` means unlimited.
@@ -89,10 +56,17 @@ pub struct FuelEstimator {
     epoch_remaining: Option<u64>,
 }
 
-#[derive(Clone, Copy)]
-enum FuelBoundary {
-    HostReturn,
-    Slice,
+/// Disposition of the last fuel installation when an admitted invocation ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminalFuel {
+    /// The scheduler already took the installation, or never installed a grant.
+    NoLiveGrant,
+    /// A synchronized boundary established the full charge for the installation.
+    Exact(u64),
+    /// Published fuel establishes only this minimum charge.
+    LowerBound(u64),
+    /// The Store supplied no usable balance for the installation.
+    Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,16 +85,11 @@ struct FuelUpdate {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FuelSlice {
     authority: NonZeroU64,
-    /// Store balance expected at the next async out-of-gas return.
-    next_yield_remaining: u64,
 }
 
 impl FuelSlice {
     fn new(authority: NonZeroU64) -> Self {
-        Self {
-            authority,
-            next_yield_remaining: YIELD_RESERVE + authority.get().saturating_sub(YIELD_INTERVAL),
-        }
+        Self { authority }
     }
 
     fn physical(self) -> u64 {
@@ -128,8 +97,8 @@ impl FuelSlice {
         self.authority.get() + YIELD_RESERVE
     }
 
-    fn initial_interval(self) -> u64 {
-        self.authority.get().min(YIELD_INTERVAL)
+    fn initial_interval(self, handoff_at: u64) -> u64 {
+        self.authority.get().min(handoff_at)
     }
 
     fn consumed(self, current_fuel: u64) -> u64 {
@@ -137,7 +106,7 @@ impl FuelSlice {
     }
 }
 
-/// One epoch opening observed at a fuel-flushed call hook.
+/// One epoch opening after settlement of the previous installation.
 ///
 /// This type supports production-path integration tests. Recording is disabled
 /// unless a caller explicitly installs a [`FuelObserver`] on the process.
@@ -146,9 +115,7 @@ impl FuelSlice {
 pub struct FuelEpochObservation {
     pub current_fuel: u64,
     pub measured_consumption: u64,
-    pub host_calls_this_epoch: u32,
     pub budget: u64,
-    pub avg_ratio: u64,
 }
 
 /// Opt-in observer for production fuel decisions and epoch openings.
@@ -282,7 +249,7 @@ impl FuelObserver {
     }
 }
 
-impl FuelEstimator {
+impl FuelScheduler {
     // Compatibility label for metrics and inspection. Only the legacy
     // unbounded and doubly bounded shapes are exposed by public constructors.
     fn policy(&self) -> FuelPolicy {
@@ -293,37 +260,34 @@ impl FuelEstimator {
         }
     }
 
+    /// Use a fixed desired quantum, capped at [`MAX_FUEL`], with unlimited authority.
     #[must_use]
-    pub fn new(initial_quantum: u64) -> Self {
-        Self::with_limits(initial_quantum, None, None)
+    pub fn new(desired_quantum: u64) -> Self {
+        Self::with_limits(desired_quantum, None, None)
     }
 
-    // Both ledgers constrain the next grant independently of EWMA tuning.
     // A finite epoch starts positive. Only settlement can deplete its balance.
     fn with_limits(
-        initial_quantum: u64,
+        desired_quantum: u64,
         total_budget: Option<u64>,
         epoch_limit: Option<NonZeroU64>,
     ) -> Self {
         let epoch_limit = epoch_limit.map(NonZeroU64::get);
         Self {
             live_slice: None,
-            quantum: initial_quantum.min(MAX_FUEL),
-            avg_ratio: RATIO_SCALE / 2,
-            initialized: false,
-            host_calls_this_epoch: 0,
-            max_quantum: MAX_FUEL,
-            min_quantum: MIN_FUEL,
+            handoff_at: YIELD_INTERVAL,
+            quantum: desired_quantum.min(MAX_FUEL),
             epoch_limit,
             total_remaining: total_budget,
             epoch_remaining: epoch_limit,
         }
     }
 
-    /// Create an estimator for a oneshot (budgeted) cell.
+    /// Limit lifetime and epoch authority for a one-shot Cell.
     ///
     /// `max_per_epoch` is the cumulative authority available in each epoch and
-    /// also caps the EWMA quantum. `min_per_epoch` sets only the EWMA floor.
+    /// caps the fixed quantum. `min_per_epoch` sets the floor for the fixed
+    /// quantum. The constructor applies both bounds once, before the first grant.
     /// Zero values select the system defaults.
     #[must_use]
     pub fn new_oneshot(total_budget: u64, max_per_epoch: u64, min_per_epoch: u64) -> Self {
@@ -338,21 +302,16 @@ impl FuelEstimator {
             MIN_FUEL.min(effective_max)
         };
         let epoch_limit = NonZeroU64::new(effective_max).expect("legacy epoch limit is positive");
-        Self {
-            max_quantum: effective_max,
-            min_quantum: effective_min,
-            ..Self::with_limits(INITIAL_FUEL, Some(total_budget), Some(epoch_limit))
-        }
-    }
-
-    #[cfg(test)]
-    fn initial_decision(&self) -> FuelDecision {
-        self.current_decision()
+        Self::with_limits(
+            INITIAL_FUEL.clamp(effective_min, effective_max),
+            Some(total_budget),
+            Some(epoch_limit),
+        )
     }
 
     #[cfg(test)]
     fn initial_grant(&mut self) -> u64 {
-        match self.initial_decision() {
+        match self.current_decision() {
             FuelDecision::Grant(grant) => {
                 self.install_authority_grant(grant);
                 grant
@@ -382,70 +341,42 @@ impl FuelEstimator {
         slice
     }
 
-    fn observe(&mut self, installed: u64, consumed: u64) {
-        let ratio = (consumed.saturating_mul(RATIO_SCALE))
-            .checked_div(installed)
-            .unwrap_or(RATIO_SCALE / 2)
-            .min(RATIO_SCALE);
-
-        if !self.initialized {
-            // Seed from first real observation — avoids cold-start bias.
-            self.avg_ratio = ratio;
-            self.initialized = true;
-        } else {
-            // EWMA α=0.3: single division for less truncation.
-            self.avg_ratio = (self.avg_ratio * 7 + ratio * 3) / 10;
-        }
-
-        // Quantum inversely proportional to utilization ratio.
-        // ratio=0 (pure I/O) → quantum=MAX_FUEL
-        // ratio=1000 (pure compute) → quantum=0, clamped to MIN_FUEL
-        self.quantum = (self.max_quantum * (RATIO_SCALE - self.avg_ratio) / RATIO_SCALE)
-            .clamp(self.min_quantum, self.max_quantum);
-    }
-
-    /// Take the active installation and charge its observed consumption,
-    /// including any reserve overshoot, before an epoch opens or a wait starts.
-    fn retire(&mut self, current_fuel: u64, boundary: FuelBoundary) -> Option<(FuelSlice, u64)> {
-        let slice = self.live_slice.take()?;
-        let consumed = slice.consumed(current_fuel);
+    fn debit(&mut self, consumed: u64) {
         if let Some(remaining) = &mut self.total_remaining {
             *remaining = remaining.saturating_sub(consumed);
         }
         if let Some(remaining) = &mut self.epoch_remaining {
             *remaining = remaining.saturating_sub(consumed);
         }
-        if matches!(boundary, FuelBoundary::HostReturn) {
-            self.host_calls_this_epoch += 1;
-        }
-        self.observe(slice.authority.get(), consumed);
+    }
+
+    /// Take the active installation and charge its observed consumption,
+    /// including any reserve overshoot, before an epoch opens or a wait starts.
+    fn retire(&mut self, current_fuel: u64) -> Option<(FuelSlice, u64)> {
+        let slice = self.live_slice.take()?;
+        let consumed = slice.consumed(current_fuel);
+        self.handoff_at = self.handoff_at.saturating_sub(consumed);
+        self.debit(consumed);
         Some((slice, consumed))
     }
 
     #[cfg(test)]
-    fn settle_and_decide(&mut self, current_fuel: u64, boundary: FuelBoundary) -> FuelUpdate {
+    fn settle_and_decide(&mut self, current_fuel: u64) -> FuelUpdate {
         FuelUpdate {
             consumed: self
-                .retire(current_fuel, boundary)
+                .retire(current_fuel)
                 .map_or(0, |(_, consumed)| consumed),
             decision: self.current_decision(),
         }
     }
 
     fn open_epoch(&mut self) {
-        self.host_calls_this_epoch = 0;
         self.epoch_remaining = self.epoch_limit;
     }
 
-    /// Settle fuel at a `ReturningFromHost` boundary.
-    ///
-    /// `remaining` is the fuel left in the store at the moment the guest
-    /// re-enters WASM after a host call. The estimator computes the
-    /// consumed/installed ratio, updates the EWMA, and returns the next grant.
-    ///
-    /// The returned grant is bounded by one-shot authority when present.
+    /// Apply one measured grant retirement in authority ledger tests.
     #[cfg(test)]
-    fn on_host_return(&mut self, remaining: u64) -> u64 {
+    fn settle_test_slice(&mut self, remaining: u64) -> u64 {
         if self.live_slice.is_none() {
             let grant = self.available_grant();
             if grant == 0 {
@@ -454,10 +385,7 @@ impl FuelEstimator {
             self.install_authority_grant(grant);
         }
         let physical_remaining = remaining.saturating_add(YIELD_RESERVE);
-        match self
-            .settle_and_decide(physical_remaining, FuelBoundary::HostReturn)
-            .decision
-        {
+        match self.settle_and_decide(physical_remaining).decision {
             FuelDecision::Grant(grant) => {
                 self.install_authority_grant(grant);
                 grant
@@ -473,7 +401,7 @@ impl FuelEstimator {
             self.install_authority_grant(self.available_grant());
         }
         let physical_remaining = remaining.saturating_add(YIELD_RESERVE);
-        self.settle_and_decide(physical_remaining, FuelBoundary::Slice);
+        self.settle_and_decide(physical_remaining);
         self.open_epoch();
         match self.current_decision() {
             FuelDecision::Grant(grant) => {
@@ -484,16 +412,15 @@ impl FuelEstimator {
         }
     }
 
-    /// Returns the current desired EWMA quantum before authority clamps.
+    /// Returns the fixed desired quantum before applying remaining authority.
     pub fn quantum(&self) -> u64 {
         self.quantum
     }
-
-    /// Returns the current EWMA ratio (0..RATIO_SCALE).
-    pub fn avg_ratio(&self) -> u64 {
-        self.avg_ratio
-    }
 }
+
+/// Previous name for [`FuelScheduler`].
+#[deprecated(note = "use FuelScheduler")]
+pub type FuelEstimator = FuelScheduler;
 
 type BoxAsyncRead = Box<dyn AsyncRead + Send + Sync + Unpin + 'static>;
 type BoxAsyncWrite = Box<dyn AsyncWrite + Send + Sync + Unpin + 'static>;
@@ -604,40 +531,6 @@ impl StdoutStream for FlushGatedStdoutStream {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct HostCallFrames {
-    frames: Vec<bool>,
-}
-
-impl HostCallFrames {
-    pub(crate) fn mark(&mut self) {
-        if let Some(frame) = self.frames.last_mut() {
-            *frame = true;
-        }
-    }
-
-    pub(crate) fn on_call_hook(&mut self, hook: CallHook) -> bool {
-        match hook {
-            CallHook::CallingHost => {
-                self.frames.push(false);
-                false
-            }
-            CallHook::ReturningFromHost => self.frames.pop().unwrap_or(false),
-            CallHook::CallingWasm | CallHook::ReturningFromWasm => false,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.frames.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn depth(&self) -> usize {
-        self.frames.len()
-    }
-}
-
 // Required for WASI IO to work.
 pub struct ComponentRunStates {
     pub wasi_ctx: WasiCtx,
@@ -665,27 +558,31 @@ pub struct ComponentRunStates {
     /// The CidTree interceptor uses this execution-context state to delegate
     /// scratch operations to WASI without making the image root writable.
     pub(crate) fs_descriptors: crate::fs_intercept::DescriptorContexts,
-    /// EWMA estimator and lifetime and per-epoch authority ledgers.
-    pub fuel_estimator: FuelEstimator,
+    /// Store-owned fuel scheduler and authority ledgers.
+    pub fuel_scheduler: FuelScheduler,
     /// Shared Host-lifetime production counts, independent of test observers.
     fuel_metrics: FuelMetricsWriter,
+    /// Balance published at direct WASI exit, a Store-retaining refill wait,
+    /// or a single completed activation with a normally delivered command result.
+    /// A possible guest entry or a new installation invalidates this sample.
+    terminal_sample: Option<(FuelBoundary, u64)>,
     /// Epoch subscription paired with this Store's Wasmtime Engine.
     epoch_clock: crate::engine::EpochSubscription,
     /// Latest epoch sequence whose one-shot allowance this Store opened.
     opened_epoch: u64,
-    /// Latest epoch notification waiting for a fuel-flushed call hook.
-    pending_epoch: Option<u64>,
-    /// The next unmarked host return belongs to the unflushed epoch libcall.
-    returning_from_epoch_callback: bool,
     /// Opt-in production callback observations used by integration tests.
     fuel_observer: Option<FuelObserver>,
     /// Present only after explicit trusted-host diagnostic enrollment.
     fuel_inspector: Option<Box<crate::fuel_inspector::Owner>>,
-    /// Real-import markers paired with live `CallingHost` hook frames.
-    ///
-    /// P3 may have more than one outstanding host transition. A marker on each
-    /// frame keeps nested transitions from collapsing into one observation.
-    host_call_frames: HostCallFrames,
+    /// The direct WASI exit binding is synchronous and always raises I32Exit.
+    /// Its next return can publish a terminal sample without driving the Store.
+    wasi_exit: bool,
+    /// A Proc poll can cross threads, but only its owner increments this counter.
+    process_polls: Arc<AtomicU64>,
+    /// Outer poll at the last CallingHost. Positive refill retains the Store
+    /// from that libcall entry through delivery of its typed notification.
+    calling_host_poll: u64,
+    activation: WasmActivation,
     /// Present only for the trusted PID0 process. Ordinary child linkers omit
     /// the corresponding WIT import entirely.
     pub kernel_ready_gate: Option<Arc<authority::KernelReadyGate>>,
@@ -780,46 +677,17 @@ impl FilesystemOwnership {
 }
 
 impl ComponentRunStates {
-    pub(crate) fn mark_host_call(&mut self) {
-        self.host_call_frames.mark();
-    }
-
-    fn note_epoch_callback(&mut self, epoch: u64) {
-        if epoch > self.opened_epoch {
-            self.pending_epoch = Some(
-                self.pending_epoch
-                    .map_or(epoch, |pending| pending.max(epoch)),
-            );
-        }
-        self.returning_from_epoch_callback = true;
-    }
-
-    fn take_epoch_callback_return(&mut self, hook: CallHook) -> bool {
-        if matches!(hook, CallHook::ReturningFromHost) && self.returning_from_epoch_callback {
-            self.returning_from_epoch_callback = false;
-            true
-        } else {
-            false
-        }
-    }
-
     fn latest_unopened_epoch(&self) -> Option<u64> {
-        let latest = self
-            .pending_epoch
-            .unwrap_or(0)
-            .max(self.epoch_clock.current_epoch());
+        let latest = self.epoch_clock.current_epoch();
         (latest > self.opened_epoch).then_some(latest)
     }
 
     fn open_epoch(&mut self, epoch: u64) -> bool {
-        if self.pending_epoch.is_some_and(|pending| pending <= epoch) {
-            self.pending_epoch = None;
-        }
         if epoch <= self.opened_epoch {
             return false;
         }
         self.opened_epoch = epoch;
-        self.fuel_estimator.open_epoch();
+        self.fuel_scheduler.open_epoch();
         self.fuel_metrics.flush();
         true
     }
@@ -834,7 +702,6 @@ impl pid0_runtime::wetware::kernel_runtime::readiness::Host for ComponentRunStat
     fn kernel_ready(
         &mut self,
     ) -> Result<(), pid0_runtime::wetware::kernel_runtime::readiness::ReadyError> {
-        self.mark_host_call();
         let gate = self
             .kernel_ready_gate
             .as_ref()
@@ -845,7 +712,6 @@ impl pid0_runtime::wetware::kernel_runtime::readiness::Host for ComponentRunStat
 
 impl routing_key_runtime::wetware::routing::key::Host for ComponentRunStates {
     fn derive(&mut self, data: Vec<u8>) -> String {
-        self.mark_host_call();
         crate::routing_key::derive(&data).to_string()
     }
 }
@@ -883,7 +749,6 @@ fn add_pid0_readiness_to_linker(linker: &mut Linker<ComponentRunStates>) -> Resu
 // Required for WASI IO to work.
 impl WasiView for ComponentRunStates {
     fn ctx(&mut self) -> WasiCtxView<'_> {
-        self.mark_host_call();
         WasiCtxView {
             ctx: &mut self.wasi_ctx,
             table: &mut self.resource_table,
@@ -893,7 +758,6 @@ impl WasiView for ComponentRunStates {
 
 impl crate::p3::TransportHostState for ComponentRunStates {
     fn granted_transport(&mut self) -> &mut crate::p3::GrantedTransport {
-        self.mark_host_call();
         &mut self.granted_transport
     }
 }
@@ -909,7 +773,7 @@ struct ProcInit {
     granted_transport: crate::p3::GrantedTransport,
     cache_mode: Option<cache::CacheMode>,
     mode: ConstructionMode,
-    fuel_estimator: FuelEstimator,
+    fuel_scheduler: FuelScheduler,
     fuel_observer: Option<FuelObserver>,
     filesystem_resources: Arc<cache::CellResources>,
     filesystem_scope: cache::FsScope,
@@ -1042,7 +906,10 @@ fn add_p3_wasi_to_linker(linker: &mut Linker<ComponentRunStates>) -> Result<()> 
     use wasmtime_wasi::random::{WasiRandom, WasiRandomView};
 
     let cli = <ComponentRunStates as WasiCliView>::cli;
-    cli::exit::add_to_linker::<_, WasiCli>(linker, cli)?;
+    cli::exit::add_to_linker::<_, WasiCli>(linker, |state| {
+        state.wasi_exit = true;
+        state.cli()
+    })?;
     cli::environment::add_to_linker::<_, WasiCli>(linker, cli)?;
     cli::stdin::add_to_linker::<_, WasiCli>(linker, cli)?;
     cli::stdout::add_to_linker::<_, WasiCli>(linker, cli)?;
@@ -1238,7 +1105,7 @@ impl ValidatedKernel {
 fn check_component_size(bytes: &[u8]) -> Result<()> {
     anyhow::ensure!(
         bytes.len() <= crate::sched::MAX_COMPONENT_BYTES,
-        "component exceeds the fuel segment size bound: {} bytes, maximum {}",
+        "component exceeds the executable size limit: {} bytes, maximum {}",
         bytes.len(),
         crate::sched::MAX_COMPONENT_BYTES
     );
@@ -1259,103 +1126,123 @@ pub fn validate_component(
     Ok(())
 }
 
-fn install_host_return_fuel_hook(store: &mut Store<ComponentRunStates>) {
-    store.call_hook_async(FuelCallHook::<false>);
+fn install_fuel_hooks(store: &mut Store<ComponentRunStates>) {
+    store.call_hook(observe_call);
+    store.fuel_refill_hook_async(|ctx| Box::pin(on_fuel_refill(ctx)));
 }
 
-struct FuelCallHook<const INSPECT: bool>;
-
-#[async_trait::async_trait]
-impl<const INSPECT: bool> CallHookHandler<ComponentRunStates> for FuelCallHook<INSPECT>
-where
-    FuelCallHook<INSPECT>: FuelEpochWait,
-{
-    async fn handle_call_event(
-        &self,
-        mut ctx: StoreContextMut<'_, ComponentRunStates>,
-        hook: CallHook,
-    ) -> wasmtime::Result<()> {
-        let marked_host_return = ctx.data_mut().host_call_frames.on_call_hook(hook);
-        if ctx.data_mut().take_epoch_callback_return(hook) {
-            return Ok(());
-        }
-        if !matches!(hook, CallHook::ReturningFromHost) {
-            return Ok(());
-        }
-
-        let remaining = ctx.get_fuel().unwrap_or(0);
-        if !marked_host_return {
-            let Some(slice) = &ctx.data().fuel_estimator.live_slice else {
-                return Ok(());
-            };
-            if remaining > slice.next_yield_remaining {
-                return Ok(());
-            }
-            if let Some(observer) = ctx.data().fuel_observer.as_ref() {
-                observer.record_slice_boundary();
-            }
-            let remaining_authority = slice
-                .authority
-                .get()
-                .saturating_sub(slice.consumed(remaining));
-            if remaining_authority > 0 && ctx.data().latest_unopened_epoch().is_none() {
-                let interval = remaining_authority.min(YIELD_INTERVAL);
-                ctx.fuel_async_yield_interval(Some(interval))?;
-                ctx.data_mut()
-                    .fuel_estimator
-                    .live_slice
-                    .as_mut()
-                    .unwrap()
-                    .next_yield_remaining = remaining.saturating_sub(interval);
-                if INSPECT {
-                    service_fuel_inspection(&mut ctx);
-                }
-                return Ok(());
+// This synchronous hook never decides or installs fuel. The typed refill
+// compares outer polls across its Store-retaining libcall. Direct WASI exit
+// and a single normally completed activation can supply terminal evidence.
+fn observe_call(
+    mut ctx: StoreContextMut<'_, ComponentRunStates>,
+    hook: CallHook,
+) -> wasmtime::Result<()> {
+    let state = ctx.data_mut();
+    if hook.exiting_host() {
+        state.terminal_sample = None;
+    }
+    match hook {
+        CallHook::CallingWasm => {
+            state.activation = if state.activation == WasmActivation::Fresh {
+                WasmActivation::Inside
+            } else {
+                WasmActivation::Ineligible
             }
         }
+        CallHook::ReturningFromWasm if state.activation == WasmActivation::Inside => {
+            state.activation = WasmActivation::Returned
+        }
+        CallHook::CallingHost => {
+            state.calling_host_poll = state.process_polls.load(Ordering::Relaxed)
+        }
+        CallHook::ReturningFromHost if std::mem::take(&mut state.wasi_exit) => {
+            ctx.data_mut().terminal_sample = ctx
+                .get_fuel()
+                .ok()
+                .map(|fuel| (FuelBoundary::WasiExit, fuel));
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
-        let boundary = if marked_host_return {
-            FuelBoundary::HostReturn
-        } else {
-            FuelBoundary::Slice
-        };
-        settle_and_apply_fuel_boundary_with_inspector::<INSPECT>(&mut ctx, remaining, boundary)
-            .await
+// Only Store-retaining callbacks and the original Proc driver await this handoff.
+async fn handoff_if_due(scheduler: &mut FuelScheduler, consumed: u64) {
+    if consumed >= scheduler.handoff_at {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if yielded {
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+        scheduler.handoff_at = consumed + YIELD_INTERVAL;
     }
 }
 
-#[cfg(test)]
+async fn on_fuel_refill(mut ctx: StoreContextMut<'_, ComponentRunStates>) -> wasmtime::Result<()> {
+    let slice = ctx
+        .data()
+        .fuel_scheduler
+        .live_slice
+        .ok_or_else(|| wasmtime::Error::msg("fuel refill without a live grant"))?;
+    if let Some(observer) = &ctx.data().fuel_observer {
+        observer.record_slice_boundary();
+    }
+    let remaining = ctx.get_fuel()?;
+    let consumed = slice.consumed(remaining);
+    let state = ctx.data_mut();
+    if state.process_polls.load(Ordering::Relaxed) != state.calling_host_poll {
+        // out_of_gas has retained the Store since CallingHost. No guest
+        // (including a P3 sibling) ran between that observation and this
+        // new outer poll. All observed charge precedes the proven handoff.
+        state.fuel_scheduler.handoff_at = consumed + YIELD_INTERVAL;
+    }
+    let available = slice.authority.get().saturating_sub(consumed);
+    if available > 0 && ctx.data().latest_unopened_epoch().is_none() {
+        if consumed >= ctx.data().fuel_scheduler.handoff_at {
+            // KeepStore excludes guest work throughout this pending callback.
+            ctx.data_mut().terminal_sample = Some((FuelBoundary::Slice, remaining));
+            handoff_if_due(&mut ctx.data_mut().fuel_scheduler, consumed).await;
+            ctx.data_mut().terminal_sample = None;
+        }
+        if ctx.data().latest_unopened_epoch().is_none() {
+            let distance = ctx.data().fuel_scheduler.handoff_at - consumed;
+            ctx.fuel_async_yield_interval(Some(available.min(distance)))?;
+            if ctx.data().fuel_inspector.is_some() {
+                service_fuel_inspection(&mut ctx);
+            }
+            return Ok(());
+        }
+    }
+    settle_and_apply_fuel_boundary(&mut ctx, remaining, FuelBoundary::Slice).await
+}
+
 async fn settle_and_apply_fuel_boundary(
     ctx: &mut StoreContextMut<'_, ComponentRunStates>,
     remaining: u64,
     boundary: FuelBoundary,
 ) -> wasmtime::Result<()> {
-    settle_and_apply_fuel_boundary_with_inspector::<false>(ctx, remaining, boundary).await
+    let decision = settle_fuel_boundary(ctx, remaining, boundary);
+    apply_fuel_decision(ctx, decision).await
 }
 
-async fn settle_and_apply_fuel_boundary_with_inspector<const INSPECT: bool>(
+fn settle_fuel_boundary(
     ctx: &mut StoreContextMut<'_, ComponentRunStates>,
     remaining: u64,
     boundary: FuelBoundary,
-) -> wasmtime::Result<()>
-where
-    FuelCallHook<INSPECT>: FuelEpochWait,
-{
+) -> FuelDecision {
     let state = ctx.data_mut();
-    let retirement = state.fuel_estimator.retire(remaining, boundary);
-    if let Some((slice, consumed)) = retirement {
-        state
-            .fuel_metrics
-            .record_settled(state.fuel_estimator.policy(), consumed);
-        if INSPECT {
-            record_inspected_settlement(state, slice, consumed, remaining, boundary);
-        }
-    }
-    let host_calls_this_epoch = state.fuel_estimator.host_calls_this_epoch;
+    let consumed = retire_fuel(state, remaining, boundary);
     let opened_epoch = state.open_latest_epoch();
     let update = FuelUpdate {
-        consumed: retirement.map_or(0, |(_, consumed)| consumed),
-        decision: state.fuel_estimator.current_decision(),
+        consumed,
+        decision: state.fuel_scheduler.current_decision(),
     };
     if opened_epoch.is_some() {
         ctx.set_epoch_deadline(1);
@@ -1363,148 +1250,135 @@ where
             observer.record(FuelEpochObservation {
                 current_fuel: remaining,
                 measured_consumption: update.consumed,
-                host_calls_this_epoch,
                 budget: match update.decision {
                     FuelDecision::Grant(grant) => grant,
                     FuelDecision::Suspend | FuelDecision::Exhausted => 0,
                 },
-                avg_ratio: ctx.data().fuel_estimator.avg_ratio(),
             });
         }
     }
     if let Some(observer) = ctx.data().fuel_observer.as_ref() {
         observer.record_decision(update);
     }
-    apply_fuel_decision::<INSPECT>(ctx, update.decision).await?;
-    tracing::debug!(
-        consumed = update.consumed,
-        remaining,
-        avg_ratio = ctx.data().fuel_estimator.avg_ratio(),
-        "fuel.boundary"
-    );
-    Ok(())
+    tracing::debug!(consumed = update.consumed, remaining, "fuel.boundary");
+    update.decision
 }
 
-// Select the wait future by type. Including the inspector's request loop
-// in the ordinary coroutine would enlarge every ordinary call-hook allocation.
-trait FuelEpochWait {
-    fn wait<'a, 'store: 'a>(
-        ctx: &'a mut StoreContextMut<'store, ComponentRunStates>,
-        suspended: bool,
-    ) -> impl Future<Output = wasmtime::Result<bool>> + Send + 'a;
-}
-
-impl FuelEpochWait for FuelCallHook<false> {
-    async fn wait<'a, 'store: 'a>(
-        ctx: &'a mut StoreContextMut<'store, ComponentRunStates>,
-        mut suspended: bool,
-    ) -> wasmtime::Result<bool> {
-        let state = ctx.data_mut();
-        let policy = state.fuel_estimator.policy();
-        let metrics = &state.fuel_metrics;
-        let mut changed = std::pin::pin!(state.epoch_clock.changed());
-        std::future::poll_fn(|cx| {
-            // Tokio can first yield for its cooperative budget. Count only
-            // a real wait, once across repeated polls and stale notifications.
-            let has_budget = tokio::task::coop::has_budget_remaining();
-            let poll = changed.as_mut().poll(cx);
-            if has_budget && poll.is_pending() && !suspended {
-                metrics.record_suspend(policy);
-                suspended = true;
-            }
-            poll
-        })
-        .await
-        .map_err(|_| {
-            wasmtime::Error::msg("epoch clock closed while one-shot Cell was suspended")
-        })?;
-        Ok(suspended)
+fn retire_fuel(state: &mut ComponentRunStates, remaining: u64, boundary: FuelBoundary) -> u64 {
+    let retirement = state.fuel_scheduler.retire(remaining);
+    if let Some((slice, consumed)) = retirement {
+        state
+            .fuel_metrics
+            .record_settled(state.fuel_scheduler.policy(), consumed);
+        if state.fuel_inspector.is_some() {
+            record_inspected_settlement(state, slice, consumed, remaining, boundary);
+        }
     }
+    retirement.map_or(0, |(_, consumed)| consumed)
 }
 
-impl FuelEpochWait for FuelCallHook<true> {
-    fn wait<'a, 'store: 'a>(
-        ctx: &'a mut StoreContextMut<'store, ComponentRunStates>,
-        suspended: bool,
-    ) -> impl Future<Output = wasmtime::Result<bool>> + Send + 'a {
-        wait_for_inspected_epoch(ctx, suspended)
-    }
+async fn wait_for_epoch(
+    ctx: &mut StoreContextMut<'_, ComponentRunStates>,
+    mut suspended: bool,
+) -> wasmtime::Result<bool> {
+    let state = ctx.data_mut();
+    let policy = state.fuel_scheduler.policy();
+    let metrics = &state.fuel_metrics;
+    let mut changed = std::pin::pin!(state.epoch_clock.changed());
+    std::future::poll_fn(|cx| {
+        // Tokio can first yield for its cooperative budget. Count only
+        // a real wait, once across repeated polls and stale notifications.
+        let has_budget = tokio::task::coop::has_budget_remaining();
+        let poll = changed.as_mut().poll(cx);
+        if has_budget && poll.is_pending() && !suspended {
+            metrics.record_suspend(policy);
+            suspended = true;
+        }
+        poll
+    })
+    .await
+    .map_err(|_| wasmtime::Error::msg("epoch clock closed while one-shot Cell was suspended"))?;
+    Ok(suspended)
 }
 
 #[expect(
     clippy::manual_async_fn,
     reason = "the explicit Send bound is required to spawn the Cell future across crates (rust-lang/rust#100013)"
 )]
-fn apply_fuel_decision<'a, 'store: 'a, const INSPECT: bool>(
+fn apply_fuel_decision<'a, 'store: 'a>(
     ctx: &'a mut StoreContextMut<'store, ComponentRunStates>,
     mut decision: FuelDecision,
-) -> impl Future<Output = wasmtime::Result<()>> + Send + 'a + use<'a, 'store, INSPECT>
-where
-    FuelCallHook<INSPECT>: FuelEpochWait,
-{
+) -> impl Future<Output = wasmtime::Result<()>> + Send + 'a + use<'a, 'store> {
     async move {
         let mut suspended = false;
         loop {
             match decision {
-                FuelDecision::Grant(grant) => return install_fuel_slice::<INSPECT>(ctx, grant),
-                FuelDecision::Exhausted => {
-                    let state = ctx.data_mut();
-                    state.fuel_metrics.flush();
-                    state
-                        .fuel_metrics
-                        .record_exhausted(state.fuel_estimator.policy());
-                    if INSPECT {
-                        state
-                            .fuel_inspector
-                            .as_mut()
-                            .expect("inspector attached")
-                            .state = crate::fuel_inspector::FuelState::Exhausted;
-                        service_fuel_inspection(ctx);
-                    }
-                    return Err(wasmtime::Error::msg(
-                        "one-shot total fuel authority exhausted",
-                    ));
+                FuelDecision::Grant(grant) => {
+                    handoff_if_due(&mut ctx.data_mut().fuel_scheduler, 0).await;
+                    return install_fuel_slice(ctx, grant);
                 }
+                FuelDecision::Exhausted => return Err(exhausted_fuel(ctx)),
                 FuelDecision::Suspend => {
                     ctx.data_mut().fuel_metrics.flush();
                     if ctx.data_mut().open_latest_epoch().is_some() {
                         ctx.set_epoch_deadline(1);
                     } else {
-                        suspended = FuelCallHook::<INSPECT>::wait(ctx, suspended).await?;
+                        suspended = if ctx.data().fuel_inspector.is_some() {
+                            wait_for_inspected_epoch(ctx, suspended).await?
+                        } else {
+                            wait_for_epoch(ctx, suspended).await?
+                        };
                     }
-                    decision = ctx.data().fuel_estimator.current_decision();
+                    decision = ctx.data().fuel_scheduler.current_decision();
                 }
             }
         }
     }
 }
 
-fn install_fuel_slice<const INSPECT: bool>(
+fn exhausted_fuel(ctx: &mut StoreContextMut<'_, ComponentRunStates>) -> wasmtime::Error {
+    let state = ctx.data_mut();
+    state.fuel_metrics.flush();
+    state
+        .fuel_metrics
+        .record_exhausted(state.fuel_scheduler.policy());
+    if let Some(owner) = &mut state.fuel_inspector {
+        owner.state = crate::fuel_inspector::FuelState::Exhausted;
+        service_fuel_inspection(ctx);
+    }
+    wasmtime::Error::msg("one-shot total fuel authority exhausted")
+}
+
+fn install_fuel_slice(
     ctx: &mut StoreContextMut<'_, ComponentRunStates>,
     authority: u64,
 ) -> wasmtime::Result<()> {
     wasmtime::ensure!(
-        ctx.data().fuel_estimator.live_slice.is_none(),
+        ctx.data().fuel_scheduler.live_slice.is_none(),
         "previous fuel installation is still live"
     );
     let authority = NonZeroU64::new(authority)
         .ok_or_else(|| wasmtime::Error::msg("fuel_async_yield_interval must not be 0"))?;
     let slice = FuelSlice::new(authority);
-    ctx.fuel_async_yield_interval(Some(slice.initial_interval()))?;
+    ctx.fuel_async_yield_interval(Some(
+        slice.initial_interval(ctx.data().fuel_scheduler.handoff_at),
+    ))?;
     ctx.set_fuel(slice.physical())?;
-    ctx.data_mut().fuel_estimator.live_slice = Some(slice);
-    if INSPECT {
+    let state = ctx.data_mut();
+    state.fuel_scheduler.live_slice = Some(slice);
+    state.terminal_sample = None;
+    if state.fuel_inspector.is_some() {
         record_inspected_grant(ctx, slice);
         service_fuel_inspection(ctx);
     }
     let state = ctx.data();
     state
         .fuel_metrics
-        .record_grant(state.fuel_estimator.policy());
+        .record_grant(state.fuel_scheduler.policy());
     Ok(())
 }
 
-// These helpers are reachable only from the explicitly enabled specialization.
+// Only an enrolled Store records receipts or serves inspection requests.
 // Capturing is read-only: it never settles, opens an epoch, or installs fuel.
 // Call only at a confirmed flushed boundary after successful application, or
 // while an actual epoch wait owns the Store. A failed installation never serves a snapshot.
@@ -1514,20 +1388,17 @@ fn capture_fuel_snapshot(
     use crate::fuel_inspector::FuelInspectionSnapshot;
     let state = ctx.data();
     let owner = state.fuel_inspector.as_ref().expect("inspector attached");
-    let est = &state.fuel_estimator;
+    let scheduler = &state.fuel_scheduler;
     FuelInspectionSnapshot {
         identity: owner.identity,
         captured_at: std::time::Instant::now(),
-        policy: est.policy().into(),
+        policy: scheduler.policy().into(),
         state: owner.state,
-        ewma_initialized: est.initialized,
-        avg_ratio: est.avg_ratio,
-        ratio_scale: RATIO_SCALE,
-        desired_quantum: est.quantum,
-        min_quantum: est.min_quantum,
-        max_quantum: est.max_quantum,
-        authority_grant: est.live_slice.map_or(0, |slice| slice.authority.get()),
-        physical_accounting_baseline: est
+        desired_quantum: scheduler.quantum,
+        authority_grant: scheduler
+            .live_slice
+            .map_or(0, |slice| slice.authority.get()),
+        physical_accounting_baseline: scheduler
             .live_slice
             .map(FuelSlice::physical)
             .or_else(|| {
@@ -1539,11 +1410,11 @@ fn capture_fuel_snapshot(
         physical_remaining: ctx.get_fuel().ok(),
         yield_reserve: YIELD_RESERVE,
         opened_epoch: state.opened_epoch,
-        pending_epoch: state.pending_epoch,
+        pending_epoch: None,
         published_epoch: state.epoch_clock.current_epoch(),
-        total_remaining: est.total_remaining,
-        epoch_remaining: est.epoch_remaining,
-        epoch_limit: est.epoch_limit,
+        total_remaining: scheduler.total_remaining,
+        epoch_remaining: scheduler.epoch_remaining,
+        epoch_limit: scheduler.epoch_limit,
         last_settlement: owner.last_settlement,
         last_applied_grant: owner.last_applied_grant,
     }
@@ -1577,7 +1448,7 @@ fn record_inspected_settlement(
     remaining: u64,
     boundary: FuelBoundary,
 ) {
-    use crate::fuel_inspector::{LastSettlement, SettlementBoundary};
+    use crate::fuel_inspector::LastSettlement;
     state
         .fuel_inspector
         .as_mut()
@@ -1588,25 +1459,22 @@ fn record_inspected_settlement(
         physical_remaining: remaining,
         authority_before: slice.authority.get(),
         epoch: state.opened_epoch,
-        boundary: match boundary {
-            FuelBoundary::HostReturn => SettlementBoundary::HostReturn,
-            FuelBoundary::Slice => SettlementBoundary::Slice,
-        },
+        boundary,
     });
 }
 
 fn record_inspected_grant(ctx: &mut StoreContextMut<'_, ComponentRunStates>, slice: FuelSlice) {
     use crate::fuel_inspector::{AppliedGrant, FuelState};
     let state = ctx.data_mut();
-    let est = &state.fuel_estimator;
+    let scheduler = &state.fuel_scheduler;
     let owner = state.fuel_inspector.as_mut().expect("inspector attached");
     owner.last_applied_grant = Some(AppliedGrant {
         authority: slice.authority.get(),
         physical: slice.physical(),
-        yield_interval: slice.initial_interval(),
-        desired_quantum: est.quantum,
-        total_remaining: est.total_remaining,
-        epoch_remaining: est.epoch_remaining,
+        yield_interval: slice.initial_interval(scheduler.handoff_at),
+        desired_quantum: scheduler.quantum,
+        total_remaining: scheduler.total_remaining,
+        epoch_remaining: scheduler.epoch_remaining,
         opened_epoch: state.opened_epoch,
     });
     owner.state = FuelState::Running;
@@ -1621,7 +1489,7 @@ async fn wait_for_inspected_epoch(
     loop {
         let request = {
             let state = ctx.data_mut();
-            let policy = state.fuel_estimator.policy();
+            let policy = state.fuel_scheduler.policy();
             let owner = state.fuel_inspector.as_mut().expect("inspector attached");
             let metrics = &state.fuel_metrics;
             let mut changed = std::pin::pin!(state.epoch_clock.changed());
@@ -1670,8 +1538,17 @@ async fn wait_for_inspected_epoch(
 fn install_epoch_fuel_callback(store: &mut Store<ComponentRunStates>) {
     store.epoch_deadline_callback(|mut ctx| {
         let current_epoch = ctx.data().epoch_clock.engine_epoch();
-        ctx.data_mut().note_epoch_callback(current_epoch);
-        tracing::trace!(current_epoch, "fuel.epoch_pending");
+        if current_epoch > ctx.data().opened_epoch {
+            // In the pinned compiler both epoch-check sites first check fuel.
+            // The active interval is positive and no Wasm runs between checks.
+            // Opening the new epoch restores a positive epoch allowance.
+            let remaining = ctx.get_fuel()?;
+            match settle_fuel_boundary(&mut ctx, remaining, FuelBoundary::Slice) {
+                FuelDecision::Grant(grant) => install_fuel_slice(&mut ctx, grant)?,
+                FuelDecision::Exhausted => return Err(exhausted_fuel(&mut ctx)),
+                FuelDecision::Suspend => wasmtime::bail!("new epoch has no fuel allowance"),
+            }
+        }
         Ok(wasmtime::UpdateDeadline::Continue(1))
     });
 }
@@ -1701,7 +1578,7 @@ pub struct Builder {
     granted_transport: crate::p3::GrantedTransport,
     cache_mode: Option<cache::CacheMode>,
     mode: ConstructionMode,
-    fuel_estimator: FuelEstimator,
+    fuel_scheduler: FuelScheduler,
     fuel_observer: Option<FuelObserver>,
     filesystem_resources: Arc<cache::CellResources>,
     filesystem_scope: cache::FsScope,
@@ -1820,7 +1697,7 @@ impl Builder {
             granted_transport,
             cache_mode: None,
             mode,
-            fuel_estimator: FuelEstimator::new(INITIAL_FUEL),
+            fuel_scheduler: FuelScheduler::new(INITIAL_FUEL),
             fuel_observer: None,
             filesystem_resources,
             filesystem_scope,
@@ -1866,14 +1743,17 @@ impl Builder {
         self
     }
 
-    /// Override the default fuel estimator.
-    ///
-    /// When set, this estimator replaces `FuelEstimator::new(INITIAL_FUEL)` in
-    /// the process store. The Cap'n Proto `Executor.spawn` boundary uses this
-    /// override to apply one-shot authority from the `FuelPolicy` schema.
-    pub fn with_fuel_estimator(mut self, est: FuelEstimator) -> Self {
-        self.fuel_estimator = est;
+    /// Set the fuel scheduler for the new Store. `Executor.spawn` uses this
+    /// method to apply the authority specified by a one-shot `FuelPolicy`.
+    pub fn with_fuel_scheduler(mut self, scheduler: FuelScheduler) -> Self {
+        self.fuel_scheduler = scheduler;
         self
+    }
+
+    /// Previous name for [`Self::with_fuel_scheduler`].
+    #[deprecated(note = "use with_fuel_scheduler")]
+    pub fn with_fuel_estimator(self, scheduler: FuelScheduler) -> Self {
+        self.with_fuel_scheduler(scheduler)
     }
 
     /// Install opt-in observation of production fuel decisions and epoch openings.
@@ -1924,7 +1804,7 @@ impl Builder {
             granted_transport: self.granted_transport,
             cache_mode: self.cache_mode,
             mode: self.mode,
-            fuel_estimator: self.fuel_estimator,
+            fuel_scheduler: self.fuel_scheduler,
             fuel_observer: self.fuel_observer,
             filesystem_resources: self.filesystem_resources,
             filesystem_scope: self.filesystem_scope,
@@ -1943,10 +1823,62 @@ impl Builder {
 /// fuel decision before `instantiate_async` can execute guest start functions.
 /// Start functions use the same hooks and settlement path as `wasi:cli/run`.
 pub struct Proc {
-    /// Validated command prepared for executable instantiation.
-    pre: WasiCliCommandPre<ComponentRunStates>,
-    /// Cell runtime store
-    pub store: Store<ComponentRunStates>,
+    /// The first poll consumes the prepared command and its single admission.
+    pre: Option<WasiCliCommandPre<ComponentRunStates>>,
+    store: Store<ComponentRunStates>,
+    terminal_fuel: Option<TerminalFuel>,
+}
+
+/// The inner future holds a shorter borrow and drops before this owner.
+struct AdmittedProc<'a>(&'a mut Proc);
+
+/// Only a single raw Wasm activation over the entire invocation can qualify.
+/// Multiple or overlapping activations require stronger outcome attribution.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WasmActivation {
+    Fresh,
+    Inside,
+    Returned,
+    Ineligible,
+}
+
+impl Drop for AdmittedProc<'_> {
+    fn drop(&mut self) {
+        let store = &mut self.0.store;
+        let remaining = store.get_fuel().ok();
+        let state = store.data_mut();
+        let disposition = state.retire_terminal_fuel(remaining);
+        self.0.terminal_fuel = Some(disposition);
+        state.fuel_metrics.flush();
+        // The consumed admission leaves no future boundary to answer requests.
+        state.fuel_inspector.take();
+        tracing::debug!(?disposition, "fuel.terminal");
+    }
+}
+
+impl ComponentRunStates {
+    fn retire_terminal_fuel(&mut self, remaining: Option<u64>) -> TerminalFuel {
+        let Some(slice) = self.fuel_scheduler.live_slice else {
+            return TerminalFuel::NoLiveGrant;
+        };
+        let Some(remaining) = remaining.filter(|fuel| *fuel <= slice.physical()) else {
+            self.fuel_scheduler.live_slice.take();
+            return TerminalFuel::Unavailable;
+        };
+        let consumed = slice.consumed(remaining);
+        if let Some((boundary, _)) = self
+            .terminal_sample
+            .take()
+            .filter(|(_, fuel)| remaining > 0 && *fuel == remaining)
+        {
+            retire_fuel(self, remaining, boundary);
+            return TerminalFuel::Exact(consumed);
+        }
+        // Cancellation, unwind and a P3 result alone supply no spill witness.
+        self.fuel_scheduler.live_slice.take();
+        self.fuel_scheduler.debit(consumed);
+        TerminalFuel::LowerBound(consumed)
+    }
 }
 
 impl Proc {
@@ -1963,7 +1895,7 @@ impl Proc {
             granted_transport,
             cache_mode,
             mode,
-            fuel_estimator,
+            fuel_scheduler,
             fuel_observer,
             filesystem_resources,
             filesystem_scope,
@@ -1986,11 +1918,6 @@ impl Proc {
         let stdout_stream = FlushGatedStdoutStream::new(stdout);
         let stderr_stream = FlushGatedStdoutStream::new(stderr);
 
-        // Build a Wasmtime engine with two settings for cooperative scheduling:
-        //   consume_fuel       — enables instruction counting; without this,
-        //                        fuel methods are no-ops and the estimator is
-        //                        inert.
-        //   epoch_interruption — enables the epoch accounting callback.
         let runtime_engine = runtime_engine.ok_or_else(|| {
             anyhow!("Cell Builder requires a paired runtime Engine and epoch clock")
         })?;
@@ -2073,15 +2000,17 @@ impl Proc {
                 _filesystem_owner: filesystem_owner,
                 cid_tree,
                 fs_descriptors: crate::fs_intercept::DescriptorContexts::default(),
-                fuel_estimator,
+                fuel_scheduler,
                 fuel_metrics: runtime_engine.fuel_metrics().writer(),
+                terminal_sample: None,
                 epoch_clock,
                 opened_epoch,
-                pending_epoch: None,
-                returning_from_epoch_callback: false,
                 fuel_observer,
                 fuel_inspector: None,
-                host_call_frames: HostCallFrames::default(),
+                wasi_exit: false,
+                process_polls: Arc::default(),
+                calling_host_poll: 0,
+                activation: WasmActivation::Fresh,
                 kernel_ready_gate,
             })
         })?;
@@ -2094,23 +2023,6 @@ impl Proc {
             cache::FsTestStage::Published,
             None,
         );
-
-        let mut store = Store::new(&engine, state);
-
-        // The epoch callback records only the latest transition. A later
-        // fuel-flushed hook settles the old epoch before opening the new one.
-        install_epoch_fuel_callback(&mut store);
-        store.set_epoch_deadline(1);
-
-        // The EWMA accounting hook observes linked imports when they return.
-        //
-        // The estimator tracks the consumed/installed ratio via EWMA and sizes
-        // the next quantum inversely. Wasmtime 48 also emits these hooks for internal libcalls
-        // and fuel/epoch yields. Linked imports mark the Store state from
-        // their host implementation. Confirmed out-of-gas returns are the
-        // unmarked fuel boundaries. Intermediate returns re-arm the next yield
-        // to the remaining authority before execution resumes.
-        install_host_return_fuel_hook(&mut store);
 
         // Instantiate it as a normal component. The canonical engine has
         // Wasmtime's optional persistent cache configured, so this path stays
@@ -2148,11 +2060,8 @@ impl Proc {
                 }
 
                 let pre_start = std::time::Instant::now();
-                let linker = production_linker(
-                    &engine,
-                    kernel,
-                    kernel || store.data().cache_mode.is_some(),
-                )?;
+                let linker =
+                    production_linker(&engine, kernel, kernel || state.cache_mode.is_some())?;
                 let pre = validate_command(&component, &linker, kernel)?;
                 tracing::trace!(
                     elapsed_ms = pre_start.elapsed().as_millis(),
@@ -2162,7 +2071,19 @@ impl Proc {
             }
         };
 
-        Ok(Self { pre, store })
+        let mut store = Store::new(&engine, state);
+
+        // Settle the prior installation in the synchronized epoch callback.
+        install_epoch_fuel_callback(&mut store);
+        store.set_epoch_deadline(1);
+
+        install_fuel_hooks(&mut store);
+
+        Ok(Self {
+            pre: Some(pre),
+            store,
+            terminal_fuel: None,
+        })
     }
 
     /// Instantiate the prepared guest and invoke `wasi:cli/run#run`.
@@ -2172,6 +2093,7 @@ impl Proc {
 
     /// Run while the caller retains the Store, so its lifecycle owner can close
     /// native effect admission before releasing guest resources on every exit.
+    /// Polling either borrowed run method consumes this Proc's single admission.
     pub async fn run_borrowed(&mut self) -> Result<()> {
         self.run_with_initialization(|| {}).await
     }
@@ -2189,11 +2111,32 @@ impl Proc {
     }
 
     async fn run_with_initialization(&mut self, initialized: impl FnOnce()) -> Result<()> {
-        if self.store.data().fuel_inspector.is_some() {
-            self.run_with_inspector::<true>(initialized).await
-        } else {
-            self.run_with_inspector::<false>(initialized).await
+        let pre = self
+            .pre
+            .take()
+            .ok_or_else(|| anyhow!("Cell process already admitted"))?;
+        let owner = AdmittedProc(self);
+        let result = {
+            let proc = &mut *owner.0;
+            let sequence = Arc::clone(&proc.store.data().process_polls);
+            let mut run = std::pin::pin!(proc.run_admitted(pre, initialized));
+            std::future::poll_fn(|cx| {
+                sequence.fetch_add(1, Ordering::Relaxed);
+                run.as_mut().poll(cx)
+            })
+            .await
+        };
+        drop(owner);
+        result?;
+        if self.store.data().fuel_scheduler.current_decision() == FuelDecision::Exhausted {
+            return Err(exhausted_fuel(&mut self.store.as_context_mut()).into());
         }
+        Ok(())
+    }
+
+    /// Read the final installation's disposition after the invocation ends.
+    pub fn terminal_fuel(&self) -> Option<TerminalFuel> {
+        self.terminal_fuel
     }
 
     /// Enable bounded, read-only fuel inspection for this Store incarnation.
@@ -2206,45 +2149,30 @@ impl Proc {
             self.store.data().fuel_inspector.is_none(),
             "fuel inspector already attached"
         );
+        anyhow::ensure!(self.pre.is_some(), "Cell process already admitted");
         let (owner, inspector) = crate::fuel_inspector::Owner::new();
         self.store.data_mut().fuel_inspector = Some(Box::new(owner));
-        self.store.call_hook_async(FuelCallHook::<true>);
         Ok(inspector)
     }
 
-    async fn run_with_inspector<const INSPECT: bool>(
+    async fn run_admitted(
         &mut self,
+        pre: WasiCliCommandPre<ComponentRunStates>,
         initialized: impl FnOnce(),
-    ) -> Result<()>
-    where
-        FuelCallHook<INSPECT>: FuelEpochWait,
-    {
-        // A borrowed Proc can be entered again. Preserve any installation
-        // carried by its Store, including the remaining yield interval.
-        if let Some(slice) = self.store.data().fuel_estimator.live_slice {
-            let remaining = self.store.get_fuel()?;
-            if slice.consumed(remaining) >= slice.authority.get()
-                || self.store.data().latest_unopened_epoch().is_some()
-            {
-                settle_and_apply_fuel_boundary_with_inspector::<INSPECT>(
-                    &mut self.store.as_context_mut(),
-                    remaining,
-                    FuelBoundary::Slice,
-                )
-                .await?;
-            }
-        } else {
-            let decision = self.store.data().fuel_estimator.current_decision();
-            apply_fuel_decision::<INSPECT>(&mut self.store.as_context_mut(), decision).await?;
-            if let FuelDecision::Grant(grant) = decision {
-                tracing::trace!(grant, "fuel.initial");
-            }
+    ) -> Result<()> {
+        if self.store.data_mut().open_latest_epoch().is_some() {
+            self.store.set_epoch_deadline(1);
+        }
+        let decision = self.store.data().fuel_scheduler.current_decision();
+        apply_fuel_decision(&mut self.store.as_context_mut(), decision).await?;
+        if let FuelDecision::Grant(grant) = decision {
+            tracing::trace!(grant, "fuel.initial");
         }
 
         let start = std::time::Instant::now();
         let command = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            self.pre.instantiate_async(&mut self.store),
+            pre.instantiate_async(&mut self.store),
         )
         .await
         {
@@ -2282,28 +2210,19 @@ impl Proc {
         if self
             .store
             .data()
-            .fuel_estimator
+            .fuel_scheduler
             .live_slice
             .is_some_and(|slice| slice.consumed(remaining) > 0)
         {
             let mut ctx = self.store.as_context_mut();
-            settle_and_apply_fuel_boundary_with_inspector::<INSPECT>(
-                &mut ctx,
-                remaining,
-                FuelBoundary::Slice,
-            )
-            .await?;
+            settle_and_apply_fuel_boundary(&mut ctx, remaining, FuelBoundary::Slice).await?;
         }
 
         initialized();
-        // Preserve the typed WASI exit trap for Process.wait. Other failures
-        // keep their full diagnostic for direct Proc callers.
+        // Direct Proc callers retain the full diagnostic and its typed cause.
         let command_error = |context: &str, error: wasmtime::Error| {
             let message = format!("{context}: {error:#}");
-            match error.downcast_ref::<wasmtime_wasi::I32Exit>() {
-                Some(exit) => anyhow::Error::new(wasmtime_wasi::I32Exit(exit.0)).context(message),
-                None => anyhow::Error::msg(message),
-            }
+            anyhow::Error::from(error).context(message)
         };
         let result = self
             .store
@@ -2311,7 +2230,16 @@ impl Proc {
             .await
             .map_err(|error| command_error("P3 command event loop failed", error))?
             .map_err(|error| command_error("failed to call `wasi:cli/run`", error))?;
-        self.store.data_mut().fuel_metrics.flush();
+        // Both the component driver and typed call succeeded. A sole completed
+        // raw entry returned normally and spilled its fuel. A WIT error is a
+        // returned value too. Future drop and a selected trap never reach here.
+        if self.store.data().activation == WasmActivation::Returned {
+            self.store.data_mut().terminal_sample = self
+                .store
+                .get_fuel()
+                .ok()
+                .map(|fuel| (FuelBoundary::Slice, fuel));
+        }
         result.map_err(|()| anyhow!("guest returned non-zero exit status"))
     }
 }
@@ -2621,16 +2549,16 @@ mod tests {
     }
 
     fn component_test_state_with_fuel(
-        fuel_estimator: FuelEstimator,
+        fuel_scheduler: FuelScheduler,
         fuel_observer: Option<FuelObserver>,
     ) -> ComponentRunStates {
         let (runtime_engine, _publisher) =
             crate::engine::runtime_engine().expect("component test runtime engine");
-        component_test_state_with_runtime(fuel_estimator, fuel_observer, &runtime_engine)
+        component_test_state_with_runtime(fuel_scheduler, fuel_observer, &runtime_engine)
     }
 
     fn component_test_state_with_runtime(
-        fuel_estimator: FuelEstimator,
+        fuel_scheduler: FuelScheduler,
         fuel_observer: Option<FuelObserver>,
         runtime_engine: &crate::engine::RuntimeEngine,
     ) -> ComponentRunStates {
@@ -2664,26 +2592,24 @@ mod tests {
             _filesystem_owner: filesystem_owner,
             cid_tree: None,
             fs_descriptors: crate::fs_intercept::DescriptorContexts::default(),
-            fuel_estimator,
+            fuel_scheduler,
             fuel_metrics: runtime_engine.fuel_metrics().writer(),
+            terminal_sample: None,
             epoch_clock,
             opened_epoch,
-            pending_epoch: None,
-            returning_from_epoch_callback: false,
             fuel_observer,
             fuel_inspector: None,
-            host_call_frames: HostCallFrames::default(),
+            wasi_exit: false,
+            process_polls: Arc::default(),
+            calling_host_poll: 0,
+            activation: WasmActivation::Fresh,
             kernel_ready_gate: None,
         }
     }
 
-    fn component_test_state() -> ComponentRunStates {
-        component_test_state_with_fuel(FuelEstimator::new(INITIAL_FUEL), None)
-    }
-
     async fn linked_routing_key_probe_bytes_with_fuel(
         bytes: &[u8],
-        fuel_estimator: FuelEstimator,
+        fuel_scheduler: FuelScheduler,
         fuel_observer: Option<FuelObserver>,
     ) -> (
         Store<ComponentRunStates>,
@@ -2697,16 +2623,14 @@ mod tests {
         let mut linker = Linker::new(&engine);
         add_p3_wasi_to_linker(&mut linker).expect("install P3 WASI imports");
         add_routing_key_to_linker(&mut linker).expect("install routing-key import");
-        let initial_decision = fuel_estimator.initial_decision();
+        let initial_decision = fuel_scheduler.current_decision();
         let mut store = Store::new(
             &engine,
-            component_test_state_with_runtime(fuel_estimator, fuel_observer, &runtime_engine),
+            component_test_state_with_runtime(fuel_scheduler, fuel_observer, &runtime_engine),
         );
         match initial_decision {
-            FuelDecision::Grant(grant) => {
-                install_fuel_slice::<false>(&mut store.as_context_mut(), grant)
-                    .expect("routing-key test fuel")
-            }
+            FuelDecision::Grant(grant) => install_fuel_slice(&mut store.as_context_mut(), grant)
+                .expect("routing-key test fuel"),
             FuelDecision::Exhausted => {
                 store
                     .fuel_async_yield_interval(Some(YIELD_INTERVAL))
@@ -2719,7 +2643,7 @@ mod tests {
         }
         store.set_epoch_deadline(1);
         install_epoch_fuel_callback(&mut store);
-        install_host_return_fuel_hook(&mut store);
+        install_fuel_hooks(&mut store);
         let instance = linker
             .instantiate_async(&mut store, &component)
             .await
@@ -2737,7 +2661,7 @@ mod tests {
         wasmtime::component::TypedFunc<(), (String,)>,
         crate::engine::EpochPublisher,
     ) {
-        linked_routing_key_probe_bytes_with_fuel(bytes, FuelEstimator::new(INITIAL_FUEL), None)
+        linked_routing_key_probe_bytes_with_fuel(bytes, FuelScheduler::new(INITIAL_FUEL), None)
             .await
     }
 
@@ -2804,10 +2728,13 @@ mod tests {
     }
 
     fn charged_oneshot_fuel(store: &Store<ComponentRunStates>, total_budget: u64) -> u64 {
-        let est = &store.data().fuel_estimator;
-        let settled = total_budget - est.total_remaining.expect("one-shot total ledger");
+        let scheduler = &store.data().fuel_scheduler;
+        let settled = total_budget - scheduler.total_remaining.expect("one-shot total ledger");
         let current = store.get_fuel().expect("read one-shot Store fuel");
-        settled + est.live_slice.map_or(0, |slice| slice.consumed(current))
+        settled
+            + scheduler
+                .live_slice
+                .map_or(0, |slice| slice.consumed(current))
     }
 
     #[tokio::test]
@@ -2828,7 +2755,7 @@ mod tests {
         );
         let proc = builder
             .with_runtime_engine(runtime_engine)
-            .with_fuel_estimator(FuelEstimator::new_oneshot(1_337, 10_000, 0))
+            .with_fuel_scheduler(FuelScheduler::new_oneshot(1_337, 10_000, 0))
             .build()
             .await
             .expect("build budgeted P3 spinning component");
@@ -2838,7 +2765,7 @@ mod tests {
             "construction installed executable fuel before Proc::run"
         );
         assert_eq!(
-            proc.store.data().fuel_estimator.current_decision(),
+            proc.store.data().fuel_scheduler.current_decision(),
             FuelDecision::Grant(1_337)
         );
 
@@ -2871,7 +2798,7 @@ mod tests {
             );
             let proc = builder
                 .with_runtime_engine(runtime_engine)
-                .with_fuel_estimator(FuelEstimator::new_oneshot(authority, authority, 0))
+                .with_fuel_scheduler(FuelScheduler::new_oneshot(authority, authority, 0))
                 .with_fuel_observer(observer.clone())
                 .build()
                 .await
@@ -2904,7 +2831,7 @@ mod tests {
         let bytes = compiled_routing_key_probe_bytes();
         let (mut store, probe, _publisher) = linked_routing_key_probe_bytes_with_fuel(
             &bytes,
-            FuelEstimator::new_oneshot(TOTAL_BUDGET, 100_000, 0),
+            FuelScheduler::new_oneshot(TOTAL_BUDGET, 100_000, 0),
             None,
         )
         .await;
@@ -2940,7 +2867,7 @@ mod tests {
         let observer = FuelObserver::default();
         let (mut store, probe, mut publisher) = linked_routing_key_probe_bytes_with_fuel(
             &bytes,
-            FuelEstimator::new_oneshot(TOTAL_BUDGET, MAX_PER_EPOCH, 0),
+            FuelScheduler::new_oneshot(TOTAL_BUDGET, MAX_PER_EPOCH, 0),
             Some(observer.clone()),
         )
         .await;
@@ -2982,7 +2909,7 @@ mod tests {
         let observer = FuelObserver::default();
         let (mut store, probe, mut publisher) = linked_routing_key_probe_bytes_with_fuel(
             &bytes,
-            FuelEstimator::new_oneshot(TOTAL_BUDGET, MAX_PER_EPOCH, 0),
+            FuelScheduler::new_oneshot(TOTAL_BUDGET, MAX_PER_EPOCH, 0),
             Some(observer.clone()),
         )
         .await;
@@ -3021,7 +2948,7 @@ mod tests {
         let (mut calibration_store, calibration_probe, _calibration_publisher) =
             linked_routing_key_probe_bytes_with_fuel(
                 &bytes,
-                FuelEstimator::new_oneshot(CALIBRATION_TOTAL, CALIBRATION_TOTAL, 0),
+                FuelScheduler::new_oneshot(CALIBRATION_TOTAL, CALIBRATION_TOTAL, 0),
                 None,
             )
             .await;
@@ -3036,7 +2963,7 @@ mod tests {
         let observer = FuelObserver::default();
         let (mut store, probe, mut publisher) = linked_routing_key_probe_bytes_with_fuel(
             &bytes,
-            FuelEstimator::new_oneshot(total_budget, CALIBRATION_TOTAL, 0),
+            FuelScheduler::new_oneshot(total_budget, CALIBRATION_TOTAL, 0),
             Some(observer.clone()),
         )
         .await;
@@ -3132,88 +3059,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn linked_production_host_import_marks_and_refuels_once() {
+    async fn linked_production_import_leaves_the_live_grant_installed() {
         let (mut store, probe, _publisher) = linked_routing_key_probe().await;
-
-        probe
-            .call_async(&mut store, ())
-            .await
-            .expect("call linked production routing-key import");
-
-        assert!(store.data().fuel_estimator.initialized);
-        assert_eq!(store.data().fuel_estimator.host_calls_this_epoch, 1);
-        assert!(store.data().host_call_frames.is_empty());
-    }
-
-    #[test]
-    fn concurrent_host_call_frames_do_not_collapse_markers() {
-        let mut state = component_test_state();
-
-        assert!(!state.host_call_frames.on_call_hook(CallHook::CallingHost));
-        state.mark_host_call();
-        assert!(!state.host_call_frames.on_call_hook(CallHook::CallingHost));
-        state.mark_host_call();
-        assert!(state
-            .host_call_frames
-            .on_call_hook(CallHook::ReturningFromHost));
-        assert!(state
-            .host_call_frames
-            .on_call_hook(CallHook::ReturningFromHost));
-        assert!(state.host_call_frames.is_empty());
-    }
-
-    #[test]
-    fn unmarked_nested_host_frame_cannot_consume_outer_marker() {
-        let mut state = component_test_state();
-
-        assert!(!state.host_call_frames.on_call_hook(CallHook::CallingHost));
-        state.mark_host_call();
-        assert!(!state.host_call_frames.on_call_hook(CallHook::CallingHost));
-        assert!(!state
-            .host_call_frames
-            .on_call_hook(CallHook::ReturningFromHost));
-        assert!(state
-            .host_call_frames
-            .on_call_hook(CallHook::ReturningFromHost));
-        assert!(state.host_call_frames.is_empty());
+        let before = store.get_fuel().unwrap();
+        let grant = store.data().fuel_scheduler.live_slice.unwrap();
+        probe.call_async(&mut store, ()).await.unwrap();
+        assert!(store.get_fuel().unwrap() < before);
+        assert_eq!(store.data().fuel_scheduler.live_slice, Some(grant));
     }
 
     #[tokio::test]
-    async fn internal_fuel_yields_do_not_update_host_call_ewma() {
-        let engine = crate::engine::wasm_engine().expect("component engine");
-        let module = wasmtime::Module::new(
-            &engine,
-            r#"
-                (module
-                    (func (export "spin")
-                        (loop $spin
-                            br $spin)))
-            "#,
-        )
-        .expect("spinning core module");
-        let mut store = Store::new(&engine, component_test_state());
-        store.set_fuel(35).expect("spinning test fuel");
-        store
-            .fuel_async_yield_interval(Some(10))
-            .expect("spinning test yield interval");
-        install_host_return_fuel_hook(&mut store);
-        let instance = wasmtime::Linker::new(&engine)
-            .instantiate_async(&mut store, &module)
-            .await
-            .expect("instantiate spinning core module");
-        let spin = instance
-            .get_typed_func::<(), ()>(&mut store, "spin")
-            .expect("spin export");
-
-        spin.call_async(&mut store, ())
-            .await
-            .expect_err("spinning core module must exhaust fuel");
-        assert!(!store.data().fuel_estimator.initialized);
-        assert_eq!(store.data().fuel_estimator.host_calls_this_epoch, 0);
-    }
-
-    #[tokio::test]
-    async fn epoch_callback_defers_accounting_until_a_flushed_hook() {
+    async fn epoch_callback_settles_before_a_pending_import() {
         let (runtime_engine, mut publisher) =
             crate::engine::runtime_engine().expect("component runtime engine");
         let engine = runtime_engine.engine();
@@ -3242,15 +3098,15 @@ mod tests {
         let mut store = Store::new(
             &engine,
             component_test_state_with_runtime(
-                FuelEstimator::new_oneshot(25_000, 10_000, 0),
+                FuelScheduler::new_oneshot(25_000, 10_000, 0),
                 Some(observer.clone()),
                 &runtime_engine,
             ),
         );
-        install_fuel_slice::<false>(&mut store.as_context_mut(), 10_000)
+        install_fuel_slice(&mut store.as_context_mut(), 10_000)
             .expect("initial callback test fuel");
         install_epoch_fuel_callback(&mut store);
-        install_host_return_fuel_hook(&mut store);
+        install_fuel_hooks(&mut store);
         store.set_epoch_deadline(1);
         let instance = linker
             .instantiate_async(&mut store, &module)
@@ -3264,24 +3120,15 @@ mod tests {
         let mut call = Box::pin(run.call_async(&mut store, ()));
         let first_poll = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
         assert!(first_poll.is_pending(), "blocking host import completed");
-        assert!(
-            observer.observations().is_empty(),
-            "epoch callback performed fuel accounting before a flushed hook"
-        );
-        assert!(
-            observer.updates().is_empty(),
-            "epoch callback produced a fuel decision before a flushed hook"
-        );
+        let observations = observer.observations();
+        assert_eq!(observations.len(), 1);
+        assert!(observations[0].measured_consumption > 0);
         drop(call);
-        assert_eq!(
-            store.data().opened_epoch,
-            0,
-            "epoch allowance opened before a flushed hook"
-        );
+        assert_eq!(store.data().opened_epoch, 1);
     }
 
     #[tokio::test]
-    async fn pending_epoch_settles_once_at_the_next_marked_host_return() {
+    async fn epoch_settles_once_across_a_subsequent_import() {
         let (runtime_engine, mut publisher) =
             crate::engine::runtime_engine().expect("component runtime engine");
         let engine = runtime_engine.engine();
@@ -3294,36 +3141,29 @@ mod tests {
                         call $ping))
             "#,
         )
-        .expect("marked-return core module");
+        .expect("epoch probe module");
         let mut linker = wasmtime::Linker::new(&engine);
         linker
-            .func_wrap(
-                "host",
-                "ping",
-                |mut caller: wasmtime::Caller<'_, ComponentRunStates>| {
-                    caller.data_mut().mark_host_call();
-                },
-            )
-            .expect("link marked host import");
+            .func_wrap("host", "ping", || {})
+            .expect("link host import");
 
         let observer = FuelObserver::default();
         let mut store = Store::new(
             &engine,
             component_test_state_with_runtime(
-                FuelEstimator::new_oneshot(25_000, 10_000, 0),
+                FuelScheduler::new_oneshot(25_000, 10_000, 0),
                 Some(observer.clone()),
                 &runtime_engine,
             ),
         );
-        install_fuel_slice::<false>(&mut store.as_context_mut(), 10_000)
-            .expect("initial marked-return fuel");
+        install_fuel_slice(&mut store.as_context_mut(), 10_000).expect("initial fuel");
         install_epoch_fuel_callback(&mut store);
-        install_host_return_fuel_hook(&mut store);
+        install_fuel_hooks(&mut store);
         store.set_epoch_deadline(1);
         let instance = linker
             .instantiate_async(&mut store, &module)
             .await
-            .expect("instantiate marked-return core module");
+            .expect("instantiate epoch probe module");
         let run = instance
             .get_typed_func::<(), ()>(&mut store, "run")
             .expect("run export");
@@ -3331,21 +3171,18 @@ mod tests {
         publisher.tick();
         run.call_async(&mut store, ())
             .await
-            .expect("marked host return after epoch callback");
+            .expect("host return after epoch callback");
 
         assert_eq!(store.data().opened_epoch, 1);
-        assert_eq!(store.data().pending_epoch, None);
-        assert!(!store.data().returning_from_epoch_callback);
         let observations = observer.observations();
         let updates = observer.updates();
         assert_eq!(observations.len(), 1, "epoch opened more than once");
-        assert_eq!(updates.len(), 1, "old epoch settled more than once");
+        assert_eq!(updates.len(), 1, "only the epoch retired the grant");
         assert_eq!(observations[0].measured_consumption, updates[0].consumed);
-        assert_eq!(observations[0].host_calls_this_epoch, 1);
     }
 
     #[tokio::test]
-    async fn pending_epoch_ticks_coalesce_at_the_next_out_of_gas_return() {
+    async fn epoch_slow_path_coalesces_published_ticks() {
         const TOTAL_BUDGET: u64 = 25_000;
         let (runtime_engine, mut publisher) =
             crate::engine::runtime_engine().expect("component runtime engine");
@@ -3364,15 +3201,15 @@ mod tests {
         let mut store = Store::new(
             &engine,
             component_test_state_with_runtime(
-                FuelEstimator::new_oneshot(TOTAL_BUDGET, TOTAL_BUDGET, 0),
+                FuelScheduler::new_oneshot(TOTAL_BUDGET, TOTAL_BUDGET, 0),
                 Some(observer.clone()),
                 &runtime_engine,
             ),
         );
-        install_fuel_slice::<false>(&mut store.as_context_mut(), TOTAL_BUDGET)
+        install_fuel_slice(&mut store.as_context_mut(), TOTAL_BUDGET)
             .expect("initial out-of-gas callback fuel");
         install_epoch_fuel_callback(&mut store);
-        install_host_return_fuel_hook(&mut store);
+        install_fuel_hooks(&mut store);
         store.set_epoch_deadline(1);
         let instance = wasmtime::Linker::new(&engine)
             .instantiate_async(&mut store, &module)
@@ -3395,7 +3232,6 @@ mod tests {
         assert!(format!("{error:#}").contains("one-shot total fuel authority exhausted"));
 
         assert_eq!(store.data().opened_epoch, 3);
-        assert_eq!(store.data().pending_epoch, None);
         assert_eq!(
             observer.observations().len(),
             1,
@@ -3411,9 +3247,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn epoch_callback_mid_chunk_installs_only_the_final_authority_at_a_flushed_hook() {
+    async fn synchronized_epoch_return_installs_only_the_final_authority() {
         for final_authority in [1, 100, 1337, 9999] {
-            let total_budget = YIELD_INTERVAL + final_authority + 2;
+            let total_budget = final_authority + 2;
             let (runtime_engine, publisher) =
                 crate::engine::runtime_engine().expect("component runtime engine");
             let engine = runtime_engine.engine();
@@ -3442,7 +3278,7 @@ mod tests {
                     "host",
                     "tighten-and-tick",
                     move |mut caller: wasmtime::Caller<'_, ComponentRunStates>| {
-                        caller.data_mut().fuel_estimator.epoch_limit = Some(final_authority);
+                        caller.data_mut().fuel_scheduler.epoch_limit = Some(final_authority);
                         callback_publisher
                             .lock()
                             .expect("epoch publisher lock")
@@ -3455,15 +3291,15 @@ mod tests {
             let mut store = Store::new(
                 &engine,
                 component_test_state_with_runtime(
-                    FuelEstimator::new_oneshot(total_budget, total_budget, 0),
+                    FuelScheduler::new_oneshot(total_budget, total_budget, 0),
                     Some(observer.clone()),
                     &runtime_engine,
                 ),
             );
-            install_fuel_slice::<false>(&mut store.as_context_mut(), total_budget)
+            install_fuel_slice(&mut store.as_context_mut(), total_budget)
                 .expect("initial mid-chunk fuel");
             install_epoch_fuel_callback(&mut store);
-            install_host_return_fuel_hook(&mut store);
+            install_fuel_hooks(&mut store);
             store.set_epoch_deadline(1);
             let instance = linker
                 .instantiate_async(&mut store, &module)
@@ -3484,10 +3320,7 @@ mod tests {
 
             let updates = observer.updates();
             assert_eq!(updates.len(), 2, "unexpected settlement trace: {updates:?}");
-            assert!(
-                updates[0].consumed >= YIELD_INTERVAL,
-                "old epoch work was not settled at the flushed boundary: {updates:?}"
-            );
+            assert_eq!(updates[0].consumed, 2, "entry and call precede renewal");
             assert_eq!(updates[0].decision, FuelDecision::Grant(final_authority));
             assert!(
                 updates[1].consumed >= final_authority,
@@ -4238,6 +4071,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn builder_sets_optional_execution_configuration() {
         let (builder, _handles) = Builder::ordinary(
             Program::Bytes(vec![0]),
@@ -4249,11 +4083,13 @@ mod tests {
         let builder = builder
             .with_wasm_debug(true)
             .with_env(vec!["TEST=1".to_string()])
-            .with_args(vec!["arg1".to_string()]);
+            .with_args(vec!["arg1".to_string()])
+            .with_fuel_estimator(FuelEstimator::new(127));
 
         assert!(builder.wasm_debug);
         assert_eq!(builder.env.len(), 1);
         assert_eq!(builder.args.len(), 1);
+        assert_eq!(builder.fuel_scheduler.quantum(), 127);
     }
 
     #[tokio::test]
@@ -4272,7 +4108,7 @@ mod tests {
             Ok(_) => panic!("oversized component unexpectedly compiled"),
             Err(error) => error,
         };
-        assert!(format!("{error:#}").contains("component exceeds the fuel segment size bound"));
+        assert!(format!("{error:#}").contains("component exceeds the executable size limit"));
     }
 
     #[tokio::test]
@@ -4296,7 +4132,7 @@ mod tests {
             Ok(_) => panic!("oversized component unexpectedly compiled"),
             Err(error) => error,
         };
-        assert!(format!("{error:#}").contains("component exceeds the fuel segment size bound"));
+        assert!(format!("{error:#}").contains("component exceeds the executable size limit"));
         assert_eq!(completion.wait().await, Ok(()));
         assert_eq!(finalizer_task.await.unwrap(), Ok(()));
     }
@@ -4429,7 +4265,7 @@ mod tests {
 
         let proc = builder
             .with_runtime_engine(runtime_engine)
-            .with_fuel_estimator(FuelEstimator::new_oneshot(0, 10_000, 0))
+            .with_fuel_scheduler(FuelScheduler::new_oneshot(0, 10_000, 0))
             .build()
             .await
             .expect("zero-budget construction must not execute the start function");
@@ -4461,7 +4297,7 @@ mod tests {
 
         let proc = builder
             .with_runtime_engine(runtime_engine)
-            .with_fuel_estimator(FuelEstimator::new_oneshot(1_000, 1_000, 0))
+            .with_fuel_scheduler(FuelScheduler::new_oneshot(1_000, 1_000, 0))
             .build()
             .await
             .expect("preparation must not execute the trapping start function");
@@ -4480,7 +4316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_function_uses_runtime_boundaries_and_settles_on_host_return() {
+    async fn start_function_settles_at_refill_and_successful_instantiation() {
         const TOTAL_BUDGET: u64 = 25_000;
         const EPOCH_BUDGET: u64 = 12_500;
 
@@ -4497,9 +4333,9 @@ mod tests {
             tokio::io::sink(),
             FilesystemOwnership::test(),
         );
-        let proc = builder
+        let mut proc = builder
             .with_runtime_engine(runtime_engine)
-            .with_fuel_estimator(FuelEstimator::new_oneshot(TOTAL_BUDGET, EPOCH_BUDGET, 0))
+            .with_fuel_scheduler(FuelScheduler::new_oneshot(TOTAL_BUDGET, EPOCH_BUDGET, 0))
             .with_fuel_observer(observer.clone())
             .build()
             .await
@@ -4510,7 +4346,7 @@ mod tests {
             "construction installed executable fuel before Proc::run"
         );
 
-        let mut run = Box::pin(proc.run());
+        let mut run = Box::pin(proc.run_borrowed());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::select! {
                 result = &mut run => panic!(
@@ -4550,7 +4386,7 @@ mod tests {
         assert!(first_updates[0].consumed >= EPOCH_BUDGET);
         assert!(
             observer.slice_boundaries.load(Ordering::Relaxed) >= 2,
-            "non-multiple startup authority did not use an intermediate F1 re-arm"
+            "non-multiple startup authority did not require an intermediate refill"
         );
 
         publisher.tick();
@@ -4577,7 +4413,10 @@ mod tests {
         );
         assert!(updates[1].consumed > 0, "start tail was not charged");
         let consumed: u64 = updates.iter().map(|update| update.consumed).sum();
+        // The command entry, result constant and task-return call add three
+        // units after the post-instantiation grant.
         assert_eq!(metrics.snapshot().oneshot_settled_units, consumed);
+        assert_eq!(proc.terminal_fuel(), Some(TerminalFuel::LowerBound(3)));
         assert!(consumed > EPOCH_BUDGET, "start work was under-counted");
         assert!(
             consumed < TOTAL_BUDGET,
@@ -4610,7 +4449,7 @@ mod tests {
         );
         let proc = builder
             .with_runtime_engine(runtime_engine)
-            .with_fuel_estimator(FuelEstimator::new_oneshot(TOTAL_BUDGET, 10_000, 0))
+            .with_fuel_scheduler(FuelScheduler::new_oneshot(TOTAL_BUDGET, 10_000, 0))
             .with_fuel_observer(observer.clone())
             .build()
             .await
@@ -4898,7 +4737,7 @@ mod tests {
         );
         let proc = builder
             .with_runtime_engine(runtime_engine)
-            .with_fuel_estimator(FuelEstimator::new_oneshot(TOTAL_BUDGET, MAX_PER_EPOCH, 0))
+            .with_fuel_scheduler(FuelScheduler::new_oneshot(TOTAL_BUDGET, MAX_PER_EPOCH, 0))
             .with_fuel_observer(observer.clone())
             .build()
             .await
@@ -4993,25 +4832,18 @@ mod tests {
         .expect("host-call-heavy module");
         let mut linker = wasmtime::Linker::new(&engine);
         linker
-            .func_wrap(
-                "host",
-                "ping",
-                |mut caller: wasmtime::Caller<'_, ComponentRunStates>| {
-                    caller.data_mut().mark_host_call();
-                },
-            )
-            .expect("link marked host call");
+            .func_wrap("host", "ping", || {})
+            .expect("link ready host call");
 
-        let estimator = FuelEstimator::new_oneshot(25_000, 10_000, 0);
+        let scheduler = FuelScheduler::new_oneshot(25_000, 10_000, 0);
         let observer = FuelObserver::default();
         let mut store = Store::new(
             &engine,
-            component_test_state_with_runtime(estimator, Some(observer.clone()), &runtime_engine),
+            component_test_state_with_runtime(scheduler, Some(observer.clone()), &runtime_engine),
         );
-        install_fuel_slice::<false>(&mut store.as_context_mut(), 10_000)
-            .expect("initial host-call fuel");
+        install_fuel_slice(&mut store.as_context_mut(), 10_000).expect("initial host-call fuel");
         install_epoch_fuel_callback(&mut store);
-        install_host_return_fuel_hook(&mut store);
+        install_fuel_hooks(&mut store);
         store.set_epoch_deadline(1);
         let instance = linker
             .instantiate_async(&mut store, &module)
@@ -5051,7 +4883,7 @@ mod tests {
         assert!(message.contains("one-shot total fuel authority exhausted"));
         assert!(!message.contains("all fuel consumed by WebAssembly"));
         drop(call);
-        assert_eq!(store.data().fuel_estimator.total_remaining, Some(0));
+        assert_eq!(store.data().fuel_scheduler.total_remaining, Some(0));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5072,7 +4904,7 @@ mod tests {
         );
         let proc = builder
             .with_runtime_engine(runtime_engine)
-            .with_fuel_estimator(FuelEstimator::new_oneshot(25_000, 10_000, 0))
+            .with_fuel_scheduler(FuelScheduler::new_oneshot(25_000, 10_000, 0))
             .with_fuel_observer(observer.clone())
             .build()
             .await
@@ -5109,7 +4941,7 @@ mod tests {
         );
         let proc = builder
             .with_runtime_engine(runtime_engine)
-            .with_fuel_estimator(FuelEstimator::new_oneshot(25_000, 10_000, 0))
+            .with_fuel_scheduler(FuelScheduler::new_oneshot(25_000, 10_000, 0))
             .with_fuel_observer(observer.clone())
             .build()
             .await
@@ -5126,10 +4958,10 @@ mod tests {
     }
 
     /// Test-local ledger values, independent of the aggregate collector.
-    fn oneshot_ledgers(estimator: &FuelEstimator) -> (u64, u64) {
+    fn oneshot_ledgers(scheduler: &FuelScheduler) -> (u64, u64) {
         (
-            estimator.total_remaining.expect("one-shot total ledger"),
-            estimator.epoch_remaining.expect("one-shot epoch ledger"),
+            scheduler.total_remaining.expect("one-shot total ledger"),
+            scheduler.epoch_remaining.expect("one-shot epoch ledger"),
         )
     }
 
@@ -5165,114 +4997,109 @@ mod tests {
                 25_000,
                 10_000,
                 10_000,
-                10_500,
-                (14_500, 0),
+                10_100,
+                (14_900, 0),
                 FuelDecision::Suspend,
             ),
             (
                 1_337,
                 10_000,
                 1_337,
-                1_837,
-                (0, 8_163),
+                1_437,
+                (0, 8_563),
                 FuelDecision::Exhausted,
             ),
-            (1_337, 1_337, 1_337, 1_837, (0, 0), FuelDecision::Exhausted),
+            (1_337, 1_337, 1_337, 1_437, (0, 0), FuelDecision::Exhausted),
         ] {
-            let mut estimator = FuelEstimator::new_oneshot(total, epoch, 0);
-            let before = oneshot_ledgers(&estimator);
+            let mut scheduler = FuelScheduler::new_oneshot(total, epoch, 0);
+            let before = oneshot_ledgers(&scheduler);
             assert_eq!(before, (total, epoch));
-            assert_eq!(estimator.current_decision(), FuelDecision::Grant(grant));
-            let slice = estimator.install_authority_grant(grant);
+            assert_eq!(scheduler.current_decision(), FuelDecision::Grant(grant));
+            let slice = scheduler.install_authority_grant(grant);
             assert_eq!(slice.physical(), grant + YIELD_RESERVE);
             assert_eq!(
-                oneshot_ledgers(&estimator),
+                oneshot_ledgers(&scheduler),
                 before,
                 "installation debited authority"
             );
 
             let remaining = slice.physical() - consumed;
-            let update = estimator.settle_and_decide(remaining, FuelBoundary::Slice);
+            let update = scheduler.settle_and_decide(remaining);
             assert_eq!(update.consumed, consumed);
-            assert_eq!(oneshot_ledgers(&estimator), after);
+            assert_eq!(oneshot_ledgers(&scheduler), after);
             assert_eq!(before.0 - after.0, consumed.min(before.0));
             assert_eq!(before.1 - after.1, consumed.min(before.1));
             assert_eq!(update.decision, decision);
-            assert!(estimator.live_slice.is_none());
+            assert!(scheduler.live_slice.is_none());
 
             // Later samples have no installation to charge, even when they differ.
-            let ratio = estimator.avg_ratio();
-            let repeated = estimator.settle_and_decide(remaining - 1, FuelBoundary::HostReturn);
+            let repeated = scheduler.settle_and_decide(remaining - 1);
             assert_eq!(repeated.consumed, 0);
-            assert_eq!(oneshot_ledgers(&estimator), after);
-            assert_eq!(estimator.avg_ratio(), ratio);
-            assert_eq!(estimator.host_calls_this_epoch, 0);
+            assert_eq!(oneshot_ledgers(&scheduler), after);
         }
     }
 
     #[test]
     fn fuel_conservation_partial_grants_and_epoch_reset_preserve_total() {
-        let mut estimator = FuelEstimator::new_oneshot(11_337, 10_000, 0);
-        assert_eq!(oneshot_ledgers(&estimator), (11_337, 10_000));
-        estimator.install_authority_grant(10_000);
-        let update = estimator.settle_and_decide(YIELD_RESERVE + 6_000, FuelBoundary::HostReturn);
+        let mut scheduler = FuelScheduler::new_oneshot(11_337, 10_000, 0);
+        assert_eq!(oneshot_ledgers(&scheduler), (11_337, 10_000));
+        scheduler.install_authority_grant(10_000);
+        let update = scheduler.settle_and_decide(YIELD_RESERVE + 6_000);
         assert_eq!(update.consumed, 4_000);
-        assert_eq!(oneshot_ledgers(&estimator), (7_337, 6_000));
+        assert_eq!(oneshot_ledgers(&scheduler), (7_337, 6_000));
         assert_eq!(update.decision, FuelDecision::Grant(6_000));
-        assert!(6_000 < estimator.quantum);
-        estimator.install_authority_grant(6_000);
-        assert_eq!(oneshot_ledgers(&estimator), (7_337, 6_000));
-        let update = estimator.settle_and_decide(YIELD_RESERVE, FuelBoundary::Slice);
+        assert!(6_000 < scheduler.quantum);
+        scheduler.install_authority_grant(6_000);
+        assert_eq!(oneshot_ledgers(&scheduler), (7_337, 6_000));
+        let update = scheduler.settle_and_decide(YIELD_RESERVE);
         assert_eq!(update.consumed, 6_000);
-        assert_eq!(oneshot_ledgers(&estimator), (1_337, 0));
+        assert_eq!(oneshot_ledgers(&scheduler), (1_337, 0));
         assert_eq!(update.decision, FuelDecision::Suspend);
-        estimator.open_epoch();
-        assert_eq!(oneshot_ledgers(&estimator), (1_337, 10_000));
-        assert_eq!(estimator.current_decision(), FuelDecision::Grant(1_337));
-        assert!(1_337 < estimator.quantum);
-        estimator.install_authority_grant(1_337);
-        let update = estimator.settle_and_decide(YIELD_RESERVE, FuelBoundary::Slice);
+        scheduler.open_epoch();
+        assert_eq!(oneshot_ledgers(&scheduler), (1_337, 10_000));
+        assert_eq!(scheduler.current_decision(), FuelDecision::Grant(1_337));
+        assert!(1_337 < scheduler.quantum);
+        scheduler.install_authority_grant(1_337);
+        let update = scheduler.settle_and_decide(YIELD_RESERVE);
         assert_eq!(update.consumed, 1_337);
-        assert_eq!(oneshot_ledgers(&estimator), (0, 8_663));
+        assert_eq!(oneshot_ledgers(&scheduler), (0, 8_663));
         assert_eq!(update.decision, FuelDecision::Exhausted);
-        estimator.open_epoch();
-        assert_eq!(oneshot_ledgers(&estimator), (0, 10_000));
-        assert_eq!(estimator.current_decision(), FuelDecision::Exhausted);
+        scheduler.open_epoch();
+        assert_eq!(oneshot_ledgers(&scheduler), (0, 10_000));
+        assert_eq!(scheduler.current_decision(), FuelDecision::Exhausted);
     }
 
     #[tokio::test]
     async fn fuel_settlement_coalesced_epochs_record_old_consumption_before_new_grant() {
         let (runtime, mut publisher) = crate::engine::runtime_engine().unwrap();
         let metrics = runtime.fuel_metrics();
-        let mut store = fuel_metrics_store(&runtime, FuelEstimator::new_oneshot(25_000, 10_000, 0));
-        let before = oneshot_ledgers(&store.data().fuel_estimator);
-        install_fuel_slice::<false>(&mut store.as_context_mut(), 10_000).unwrap();
-        assert_eq!(oneshot_ledgers(&store.data().fuel_estimator), before);
+        let mut store = fuel_metrics_store(&runtime, FuelScheduler::new_oneshot(25_000, 10_000, 0));
+        let before = oneshot_ledgers(&store.data().fuel_scheduler);
+        install_fuel_slice(&mut store.as_context_mut(), 10_000).unwrap();
+        assert_eq!(oneshot_ledgers(&store.data().fuel_scheduler), before);
         assert_eq!(metrics.snapshot().oneshot_settled_units, 0);
-        store.set_fuel(YIELD_RESERVE - 500).unwrap();
+        store.set_fuel(YIELD_RESERVE - 100).unwrap();
         for _ in 0..3 {
-            let epoch = publisher.tick();
-            store.data_mut().note_epoch_callback(epoch);
+            publisher.tick();
         }
-        assert_eq!(oneshot_ledgers(&store.data().fuel_estimator), before);
+        assert_eq!(oneshot_ledgers(&store.data().fuel_scheduler), before);
         assert_eq!(metrics.snapshot().oneshot_settled_units, 0);
         settle_and_apply_fuel_boundary(
             &mut store.as_context_mut(),
-            YIELD_RESERVE - 500,
+            YIELD_RESERVE - 100,
             FuelBoundary::Slice,
         )
         .await
         .unwrap();
         assert_eq!(store.data().opened_epoch, 3);
-        assert_eq!(store.data().pending_epoch, None);
         assert_eq!(
-            oneshot_ledgers(&store.data().fuel_estimator),
-            (14_500, 10_000)
+            oneshot_ledgers(&store.data().fuel_scheduler),
+            (14_900, 10_000)
         );
         assert_eq!(
             store
                 .data()
-                .fuel_estimator
+                .fuel_scheduler
                 .live_slice
                 .unwrap()
                 .authority
@@ -5280,7 +5107,7 @@ mod tests {
             10_000
         );
         let settled = metrics.snapshot();
-        assert_eq!(settled.oneshot_settled_units, 10_500);
+        assert_eq!(settled.oneshot_settled_units, 10_100);
         assert_eq!(settled.scheduled_settled_units, 0);
         assert_eq!(
             settled.oneshot.suspend, 0,
@@ -5289,21 +5116,17 @@ mod tests {
         assert_eq!(settled.oneshot.grant, 2);
         assert_eq!(store.data_mut().open_latest_epoch(), None);
         let remaining = store.get_fuel().unwrap();
-        settle_and_apply_fuel_boundary(
-            &mut store.as_context_mut(),
-            remaining,
-            FuelBoundary::HostReturn,
-        )
-        .await
-        .unwrap();
+        settle_and_apply_fuel_boundary(&mut store.as_context_mut(), remaining, FuelBoundary::Slice)
+            .await
+            .unwrap();
         assert_eq!(
-            oneshot_ledgers(&store.data().fuel_estimator),
-            (14_500, 10_000)
+            oneshot_ledgers(&store.data().fuel_scheduler),
+            (14_900, 10_000)
         );
-        assert_eq!(metrics.snapshot().oneshot_settled_units, 10_500);
+        assert_eq!(metrics.snapshot().oneshot_settled_units, 10_100);
         drop(store);
         drop(runtime);
-        assert_eq!(metrics.snapshot().oneshot_settled_units, 10_500);
+        assert_eq!(metrics.snapshot().oneshot_settled_units, 10_100);
     }
 
     #[tokio::test]
@@ -5312,10 +5135,10 @@ mod tests {
             let (runtime, publisher) = crate::engine::runtime_engine().unwrap();
             let metrics = runtime.fuel_metrics();
             let mut store =
-                fuel_metrics_store(&runtime, FuelEstimator::new_oneshot(25_000, 10_000, 0));
-            install_fuel_slice::<false>(&mut store.as_context_mut(), 10_000).unwrap();
+                fuel_metrics_store(&runtime, FuelScheduler::new_oneshot(25_000, 10_000, 0));
+            install_fuel_slice(&mut store.as_context_mut(), 10_000).unwrap();
             assert_eq!(
-                oneshot_ledgers(&store.data().fuel_estimator),
+                oneshot_ledgers(&store.data().fuel_scheduler),
                 (25_000, 10_000)
             );
             store.set_fuel(YIELD_RESERVE).unwrap();
@@ -5342,12 +5165,12 @@ mod tests {
                     drop(publisher);
                 }
             }
-            assert_eq!(oneshot_ledgers(&store.data().fuel_estimator), (15_000, 0));
+            assert_eq!(oneshot_ledgers(&store.data().fuel_scheduler), (15_000, 0));
             assert_eq!(
-                store.data().fuel_estimator.current_decision(),
+                store.data().fuel_scheduler.current_decision(),
                 FuelDecision::Suspend
             );
-            assert!(store.data().fuel_estimator.live_slice.is_none());
+            assert!(store.data().fuel_scheduler.live_slice.is_none());
             let settled = metrics.snapshot();
             assert_eq!(settled.oneshot_settled_units, 10_000);
             assert_eq!(settled.oneshot.grant, 1);
@@ -5362,34 +5185,24 @@ mod tests {
     async fn fuel_settlement_intermediate_yields_and_unsettled_drop_do_not_record() {
         let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
         let metrics = runtime.fuel_metrics();
-        let mut store = fuel_metrics_store(&runtime, FuelEstimator::new(25_000));
-        install_fuel_slice::<false>(&mut store.as_context_mut(), 25_000).unwrap();
+        let mut store = fuel_metrics_store(&runtime, FuelScheduler::new(25_000));
+        install_fuel_slice(&mut store.as_context_mut(), 25_000).unwrap();
         store.set_fuel(YIELD_RESERVE + 15_000).unwrap();
-        for _ in 0..3 {
-            FuelCallHook::<false>
-                .handle_call_event(store.as_context_mut(), CallHook::ReturningFromHost)
-                .await
-                .unwrap();
-            assert_eq!(metrics.snapshot().scheduled_settled_units, 0);
-        }
+        on_fuel_refill(store.as_context_mut()).await.unwrap();
+        assert_eq!(metrics.snapshot().scheduled.grant, 1);
+        assert_eq!(metrics.snapshot().scheduled_settled_units, 0);
         store.set_fuel(YIELD_RESERVE).unwrap();
-        FuelCallHook::<false>
-            .handle_call_event(store.as_context_mut(), CallHook::ReturningFromHost)
-            .await
-            .unwrap();
+        on_fuel_refill(store.as_context_mut()).await.unwrap();
         // The committed settlement remains local until publication or Drop.
         assert_eq!(metrics.snapshot().scheduled_settled_units, 0);
         for _ in 0..3 {
-            FuelCallHook::<false>
-                .handle_call_event(store.as_context_mut(), CallHook::ReturningFromHost)
-                .await
-                .unwrap();
+            observe_call(store.as_context_mut(), CallHook::ReturningFromHost).unwrap();
             assert_eq!(metrics.snapshot().scheduled_settled_units, 0);
         }
         // Execute a returning function below the next settlement boundary.
         // Its physical tail remains observable in the Store after return.
         store.set_epoch_deadline(1);
-        install_host_return_fuel_hook(&mut store);
+        install_fuel_hooks(&mut store);
         let module = wasmtime::Module::new(
             &runtime.engine(),
             "(module (func (export \"run\") (result i32) i32.const 7))",
@@ -5411,7 +5224,7 @@ mod tests {
         );
         assert!(store
             .data()
-            .fuel_estimator
+            .fuel_scheduler
             .live_slice
             .is_some_and(|slice| slice.consumed(remaining) > 0));
         drop(store);
@@ -5424,14 +5237,14 @@ mod tests {
     async fn fuel_settlement_terminal_overshoot_counts_physical_units_not_capped_debit() {
         let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
         let metrics = runtime.fuel_metrics();
-        let mut store = fuel_metrics_store(&runtime, FuelEstimator::new_oneshot(1_337, 1_337, 0));
-        install_fuel_slice::<false>(&mut store.as_context_mut(), 1_337).unwrap();
-        let before = oneshot_ledgers(&store.data().fuel_estimator);
+        let mut store = fuel_metrics_store(&runtime, FuelScheduler::new_oneshot(1_337, 1_337, 0));
+        install_fuel_slice(&mut store.as_context_mut(), 1_337).unwrap();
+        let before = oneshot_ledgers(&store.data().fuel_scheduler);
         assert_eq!(before, (1_337, 1_337));
-        store.set_fuel(YIELD_RESERVE - 500).unwrap();
+        store.set_fuel(YIELD_RESERVE - 100).unwrap();
         let error = settle_and_apply_fuel_boundary(
             &mut store.as_context_mut(),
-            YIELD_RESERVE - 500,
+            YIELD_RESERVE - 100,
             FuelBoundary::Slice,
         )
         .await
@@ -5439,8 +5252,8 @@ mod tests {
         assert!(error
             .to_string()
             .contains("one-shot total fuel authority exhausted"));
-        assert_eq!(oneshot_ledgers(&store.data().fuel_estimator), (0, 0));
-        assert_eq!(metrics.snapshot().oneshot_settled_units, 1_837);
+        assert_eq!(oneshot_ledgers(&store.data().fuel_scheduler), (0, 0));
+        assert_eq!(metrics.snapshot().oneshot_settled_units, 1_437);
         assert_eq!(metrics.snapshot().oneshot.exhausted, 1);
         let settled = metrics.snapshot();
         drop(store);
@@ -5454,28 +5267,28 @@ mod tests {
         let mut config = wasmtime::Config::new();
         config.consume_fuel(false);
         let engine = wasmtime::Engine::new(&config).unwrap();
-        let mut estimator = FuelEstimator::new_oneshot(25_000, 10_000, 0);
+        let mut scheduler = FuelScheduler::new_oneshot(25_000, 10_000, 0);
         // Controlled pre-settlement state. This engine rejects the subsequent
         // grant, allowing the test to isolate settlement from application.
-        estimator.install_authority_grant(10_000);
+        scheduler.install_authority_grant(10_000);
         let mut store = Store::new(
             &engine,
-            component_test_state_with_runtime(estimator, None, &runtime),
+            component_test_state_with_runtime(scheduler, None, &runtime),
         );
         assert_eq!(
-            oneshot_ledgers(&store.data().fuel_estimator),
+            oneshot_ledgers(&store.data().fuel_scheduler),
             (25_000, 10_000)
         );
         let error = settle_and_apply_fuel_boundary(
             &mut store.as_context_mut(),
             YIELD_RESERVE + 9_000,
-            FuelBoundary::HostReturn,
+            FuelBoundary::Slice,
         )
         .await
         .expect_err("disabled fuel rejects the next grant");
         assert!(error.to_string().contains("fuel is not configured"));
         assert_eq!(
-            oneshot_ledgers(&store.data().fuel_estimator),
+            oneshot_ledgers(&store.data().fuel_scheduler),
             (24_000, 9_000)
         );
         assert_eq!(metrics.snapshot().oneshot_settled_units, 0);
@@ -5492,13 +5305,13 @@ mod tests {
             let metrics = runtime.fuel_metrics();
             let proc = fuel_metrics_process(
                 runtime,
-                FuelEstimator::new_oneshot(total, 10_000, 0),
+                FuelScheduler::new_oneshot(total, 10_000, 0),
                 P3_TRAPPING_START_COMMAND,
                 FuelObserver::default(),
             )
             .await;
             assert_eq!(
-                oneshot_ledgers(&proc.store.data().fuel_estimator),
+                oneshot_ledgers(&proc.store.data().fuel_scheduler),
                 (total, 10_000)
             );
             assert_eq!(metrics.snapshot().oneshot_settled_units, 0);
@@ -5518,182 +5331,7 @@ mod tests {
     }
 
     // =========================================================================
-    // FuelEstimator EWMA tests
-    // =========================================================================
-
-    #[test]
-    fn fuel_estimator_seeds_from_first_observation() {
-        let mut est = FuelEstimator::new(1_000_000);
-        assert!(!est.initialized);
-        // First call: consumed = 100K of 1M → ratio = 100
-        est.on_host_return(900_000);
-        assert!(est.initialized);
-        assert_eq!(est.avg_ratio(), 100); // seeded directly, not blended
-    }
-
-    #[test]
-    fn fuel_estimator_ewma_blends_after_first() {
-        let mut est = FuelEstimator::new(1_000_000);
-        // Seed: ratio = 100 (10% utilization)
-        est.on_host_return(900_000);
-        assert_eq!(est.avg_ratio(), 100);
-        // Second call: same ratio. EWMA: (100*7 + 100*3) / 10 = 100
-        let budget = est.quantum();
-        let remaining = budget - (budget * 100 / RATIO_SCALE);
-        est.on_host_return(remaining);
-        assert_eq!(est.avg_ratio(), 100);
-    }
-
-    #[test]
-    fn fuel_estimator_io_bound_converges_to_max() {
-        let mut est = FuelEstimator::new(1_000_000);
-        // Repeatedly consume 0 fuel — pure I/O proxy
-        for _ in 0..50 {
-            let budget = est.quantum();
-            est.on_host_return(budget); // consumed = 0
-        }
-        // Ratio → 0, budget → MAX_FUEL
-        assert!(
-            est.avg_ratio() < 5,
-            "ratio should be near 0, got {}",
-            est.avg_ratio()
-        );
-        assert_eq!(est.quantum(), MAX_FUEL);
-    }
-
-    #[test]
-    fn fuel_estimator_compute_bound_converges_to_min() {
-        let mut est = FuelEstimator::new(1_000_000);
-        // Repeatedly consume all fuel
-        for _ in 0..50 {
-            est.on_host_return(0); // consumed = budget
-        }
-        // Ratio → 1000, budget → MIN_FUEL
-        assert!(
-            est.avg_ratio() > 990,
-            "ratio should be near 1000, got {}",
-            est.avg_ratio()
-        );
-        assert_eq!(est.quantum(), MIN_FUEL);
-    }
-
-    #[test]
-    fn unmarked_low_consumption_epochs_retain_a_high_budget() {
-        let mut est = FuelEstimator::new(INITIAL_FUEL);
-        let mut trajectory = Vec::with_capacity(60);
-
-        for _ in 0..60 {
-            let remaining = est.quantum().saturating_sub(1_000);
-            trajectory.push(est.on_flushed_epoch_boundary(remaining));
-        }
-
-        assert!(
-            trajectory.iter().all(|budget| *budget >= MAX_FUEL * 9 / 10),
-            "low-consumption epoch trajectory decayed: {trajectory:?}"
-        );
-        assert_eq!(trajectory[0], 9_990_000);
-        assert_eq!(trajectory[1], MAX_FUEL);
-        assert_eq!(trajectory[59], MAX_FUEL);
-        assert!(
-            est.avg_ratio() < 5,
-            "low-consumption epoch ratio must stay near zero: {}",
-            est.avg_ratio()
-        );
-    }
-
-    #[test]
-    fn unmarked_compute_bound_epochs_converge_to_minimum_budget() {
-        let mut est = FuelEstimator::new(INITIAL_FUEL);
-
-        for _ in 0..60 {
-            est.on_flushed_epoch_boundary(0);
-        }
-
-        assert!(est.avg_ratio() > 990);
-        assert_eq!(est.quantum(), MIN_FUEL);
-    }
-
-    #[test]
-    fn fuel_estimator_bursty_no_spiral() {
-        let mut est = FuelEstimator::new(1_000_000);
-        // Alternate: I/O round (consumed=0) and compute round (consumed=budget)
-        for _ in 0..100 {
-            let budget = est.quantum();
-            est.on_host_return(budget); // I/O: consumed = 0
-            est.on_host_return(0); // Compute: consumed = budget
-        }
-        // Ratio should stabilize around 500 (alternating 0 and 1000).
-        // Budget should NOT spiral to MIN_FUEL.
-        let ratio = est.avg_ratio();
-        assert!(
-            (400..600).contains(&ratio),
-            "bursty ratio should be ~500, got {}",
-            ratio
-        );
-        assert!(
-            est.quantum() > MIN_FUEL * 10,
-            "budget should not spiral to MIN_FUEL, got {}",
-            est.quantum()
-        );
-    }
-
-    #[test]
-    fn fuel_estimator_clamps_to_min() {
-        let mut est = FuelEstimator::new(MIN_FUEL);
-        // All fuel consumed → ratio = 1000 → budget clamped to MIN_FUEL
-        est.on_host_return(0);
-        assert_eq!(est.quantum(), MIN_FUEL);
-    }
-
-    #[test]
-    fn fuel_estimator_clamps_to_max() {
-        let mut est = FuelEstimator::new(MAX_FUEL);
-        // Zero consumed → ratio = 0 → budget = MAX_FUEL
-        est.on_host_return(MAX_FUEL);
-        assert_eq!(est.quantum(), MAX_FUEL);
-    }
-
-    #[test]
-    fn fuel_estimator_clamps_an_oversized_initial_quantum() {
-        assert_eq!(FuelEstimator::new(u64::MAX).quantum(), MAX_FUEL);
-    }
-
-    #[test]
-    fn fuel_estimator_zero_budget_defaults_ratio() {
-        let mut est = FuelEstimator::new(0);
-        // Budget is 0 — ratio defaults to 500
-        est.on_host_return(0);
-        assert_eq!(est.avg_ratio(), RATIO_SCALE / 2);
-    }
-
-    #[test]
-    fn fuel_estimator_workload_shift_converges() {
-        let mut est = FuelEstimator::new(1_000_000);
-        // Start as I/O-bound (ratio ~100)
-        for _ in 0..20 {
-            let budget = est.quantum();
-            let remaining = budget - (budget / 10); // 10% utilization
-            est.on_host_return(remaining);
-        }
-        let io_ratio = est.avg_ratio();
-        assert!(io_ratio < 150, "I/O ratio should be <150, got {}", io_ratio);
-
-        // Shift to compute-heavy (ratio ~900)
-        for _ in 0..20 {
-            let budget = est.quantum();
-            let remaining = budget / 10; // 90% utilization
-            est.on_host_return(remaining);
-        }
-        let compute_ratio = est.avg_ratio();
-        assert!(
-            compute_ratio > 800,
-            "compute ratio should be >800, got {}",
-            compute_ratio
-        );
-    }
-
-    // =========================================================================
-    // FuelEstimator oneshot / fuel-policy tests
+    // FuelScheduler oneshot / fuel-policy tests
     // =========================================================================
 
     #[test]
@@ -5701,48 +5339,47 @@ mod tests {
         use FuelDecision::{Exhausted, Grant, Suspend};
         // For each configuration, spend the first grant, then open an epoch.
         for (lifetime, epoch, initial, after_spend, after_renewal) in [
-            (None, None, 8, Grant(MIN_FUEL), Grant(MIN_FUEL)),
+            (None, None, 8, Grant(8), Grant(8)),
             (Some(11), None, 8, Grant(3), Grant(3)),
             (None, Some(5), 5, Suspend, Grant(5)),
             (Some(11), Some(5), 5, Suspend, Grant(5)),
             (Some(5), Some(5), 5, Exhausted, Exhausted),
             (Some(1), None, 1, Exhausted, Exhausted),
         ] {
-            let mut est = FuelEstimator::with_limits(
+            let mut scheduler = FuelScheduler::with_limits(
                 8,
                 lifetime,
                 epoch.map(|cap| NonZeroU64::new(cap).unwrap()),
             );
-            assert_eq!(est.quantum(), 8);
-            assert_eq!(est.initial_grant(), initial);
-            let update = est.settle_and_decide(YIELD_RESERVE, FuelBoundary::Slice);
+            assert_eq!(scheduler.quantum(), 8);
+            assert_eq!(scheduler.initial_grant(), initial);
+            let update = scheduler.settle_and_decide(YIELD_RESERVE);
             assert_eq!(update.consumed, initial);
             assert_eq!(update.decision, after_spend);
-            // Equal utilization produces equal EWMA tuning under all four shapes.
-            assert_eq!(est.quantum(), MIN_FUEL);
+            assert_eq!(scheduler.quantum(), 8);
             let remaining = lifetime.map(|cap| cap - initial);
-            assert_eq!(est.total_remaining, remaining);
-            assert_eq!(est.epoch_remaining, epoch.map(|cap| cap - initial));
-            est.open_epoch();
-            assert_eq!(est.current_decision(), after_renewal);
-            assert_eq!(est.total_remaining, remaining);
-            assert_eq!(est.epoch_remaining, epoch);
+            assert_eq!(scheduler.total_remaining, remaining);
+            assert_eq!(scheduler.epoch_remaining, epoch.map(|cap| cap - initial));
+            scheduler.open_epoch();
+            assert_eq!(scheduler.current_decision(), after_renewal);
+            assert_eq!(scheduler.total_remaining, remaining);
+            assert_eq!(scheduler.epoch_remaining, epoch);
         }
     }
 
     #[test]
     fn limits_preserve_zero_lifetime_and_full_width_finite_balances() {
         for epoch in [None, Some(NonZeroU64::MAX)] {
-            let mut empty = FuelEstimator::with_limits(INITIAL_FUEL, Some(0), epoch);
+            let mut empty = FuelScheduler::with_limits(INITIAL_FUEL, Some(0), epoch);
             assert_eq!(empty.current_decision(), FuelDecision::Exhausted);
             empty.open_epoch();
             assert_eq!(empty.current_decision(), FuelDecision::Exhausted);
         }
-        let mut est = FuelEstimator::with_limits(1, Some(u64::MAX), Some(NonZeroU64::MAX));
-        assert_eq!(est.initial_grant(), 1);
-        est.settle_and_decide(YIELD_RESERVE, FuelBoundary::HostReturn);
-        assert_eq!(est.total_remaining, Some(u64::MAX - 1));
-        assert_eq!(est.epoch_remaining, Some(u64::MAX - 1));
+        let mut scheduler = FuelScheduler::with_limits(1, Some(u64::MAX), Some(NonZeroU64::MAX));
+        assert_eq!(scheduler.initial_grant(), 1);
+        scheduler.settle_and_decide(YIELD_RESERVE);
+        assert_eq!(scheduler.total_remaining, Some(u64::MAX - 1));
+        assert_eq!(scheduler.epoch_remaining, Some(u64::MAX - 1));
     }
 
     #[tokio::test]
@@ -5765,7 +5402,7 @@ mod tests {
             );
             let proc = builder
                 .with_runtime_engine(runtime_engine)
-                .with_fuel_estimator(FuelEstimator::new_oneshot(total_budget, max_per_epoch, 0))
+                .with_fuel_scheduler(FuelScheduler::new_oneshot(total_budget, max_per_epoch, 0))
                 .build()
                 .await
                 .expect("build one-shot P3 component");
@@ -5777,41 +5414,41 @@ mod tests {
                  total_budget={total_budget}, max_per_epoch={max_per_epoch}"
             );
             assert_eq!(
-                proc.store.data().fuel_estimator.current_decision(),
+                proc.store.data().fuel_scheduler.current_decision(),
                 FuelDecision::Grant(expected_grant),
                 "total_budget={total_budget}, max_per_epoch={max_per_epoch}"
             );
-            assert!(proc.store.data().fuel_estimator.live_slice.is_none());
+            assert!(proc.store.data().fuel_scheduler.live_slice.is_none());
         }
     }
 
     #[test]
     fn oneshot_fuel_small_epoch_limit_does_not_panic_or_overgrant() {
-        let mut est = FuelEstimator::new_oneshot(25_000, 5_000, 0);
+        let mut scheduler = FuelScheduler::new_oneshot(25_000, 5_000, 0);
 
-        assert!(est.on_host_return(0) <= 5_000);
+        assert!(scheduler.settle_test_slice(0) <= 5_000);
     }
 
     #[test]
     fn oneshot_fuel_decision_distinguishes_suspend_from_total_exhaustion() {
-        let mut est = FuelEstimator::new_oneshot(25_000, 10_000, 0);
-        assert_eq!(est.initial_decision(), FuelDecision::Grant(10_000));
+        let mut scheduler = FuelScheduler::new_oneshot(25_000, 10_000, 0);
+        assert_eq!(scheduler.current_decision(), FuelDecision::Grant(10_000));
 
-        est.install_authority_grant(10_000);
-        let update = est.settle_and_decide(YIELD_RESERVE, FuelBoundary::Slice);
+        scheduler.install_authority_grant(10_000);
+        let update = scheduler.settle_and_decide(YIELD_RESERVE);
         assert_eq!(update.consumed, 10_000);
         assert_eq!(update.decision, FuelDecision::Suspend);
 
-        est.open_epoch();
-        assert_eq!(est.current_decision(), FuelDecision::Grant(10_000));
-        est.install_authority_grant(10_000);
-        let update = est.settle_and_decide(YIELD_RESERVE, FuelBoundary::Slice);
+        scheduler.open_epoch();
+        assert_eq!(scheduler.current_decision(), FuelDecision::Grant(10_000));
+        scheduler.install_authority_grant(10_000);
+        let update = scheduler.settle_and_decide(YIELD_RESERVE);
         assert_eq!(update.decision, FuelDecision::Suspend);
 
-        est.open_epoch();
-        assert_eq!(est.current_decision(), FuelDecision::Grant(5_000));
-        est.install_authority_grant(5_000);
-        let update = est.settle_and_decide(YIELD_RESERVE, FuelBoundary::Slice);
+        scheduler.open_epoch();
+        assert_eq!(scheduler.current_decision(), FuelDecision::Grant(5_000));
+        scheduler.install_authority_grant(5_000);
+        let update = scheduler.settle_and_decide(YIELD_RESERVE);
         assert_eq!(update.decision, FuelDecision::Exhausted);
     }
 
@@ -5820,171 +5457,331 @@ mod tests {
         let plan = FuelSlice::new(NonZeroU64::new(1_337).unwrap());
         assert_eq!(plan.authority.get(), 1_337);
         assert_eq!(plan.physical(), 1_337 + YIELD_RESERVE);
-        assert_eq!(plan.initial_interval(), 1_337);
+        assert_eq!(plan.initial_interval(YIELD_INTERVAL), 1_337);
 
-        let mut est = FuelEstimator::new_oneshot(1_337, 10_000, 0);
-        est.install_authority_grant(plan.authority.get());
-        assert_eq!(est.total_remaining, Some(1_337));
-        assert_eq!(est.epoch_remaining, Some(10_000));
+        let mut scheduler = FuelScheduler::new_oneshot(1_337, 10_000, 0);
+        scheduler.install_authority_grant(plan.authority.get());
+        assert_eq!(scheduler.total_remaining, Some(1_337));
+        assert_eq!(scheduler.epoch_remaining, Some(10_000));
     }
 
     #[test]
     fn inter_checkpoint_overshoot_is_charged_without_minting_authority() {
-        let mut est = FuelEstimator::new_oneshot(25_000, 10_000, 0);
-        est.install_authority_grant(10_000);
+        let mut scheduler = FuelScheduler::new_oneshot(25_000, 10_000, 0);
+        scheduler.install_authority_grant(10_000);
 
-        let update = est.settle_and_decide(YIELD_RESERVE - 500, FuelBoundary::Slice);
-        assert_eq!(update.consumed, 10_500);
-        assert_eq!(est.total_remaining, Some(14_500));
-        assert_eq!(est.epoch_remaining, Some(0));
+        let update = scheduler.settle_and_decide(YIELD_RESERVE - 100);
+        assert_eq!(update.consumed, 10_100);
+        assert_eq!(scheduler.total_remaining, Some(14_900));
+        assert_eq!(scheduler.epoch_remaining, Some(0));
         assert_eq!(update.decision, FuelDecision::Suspend);
     }
 
     #[test]
-    fn oneshot_fuel_marked_returns_share_the_total_ledger() {
-        let mut est = FuelEstimator::new_oneshot(25_000, 100_000, 0);
-        assert_eq!(est.initial_grant(), 25_000);
+    fn oneshot_fuel_retired_grants_share_the_total_ledger() {
+        let mut scheduler = FuelScheduler::new_oneshot(25_000, 100_000, 0);
+        assert_eq!(scheduler.initial_grant(), 25_000);
 
         let mut charged = 0;
         for consumed in [9_616, 9_616, 5_768] {
-            let current_fuel = est.live_slice.unwrap().physical() - YIELD_RESERVE - consumed;
+            let current_fuel = scheduler.live_slice.unwrap().physical() - YIELD_RESERVE - consumed;
             charged += consumed;
-            let grant = est.on_host_return(current_fuel);
+            let grant = scheduler.settle_test_slice(current_fuel);
 
-            assert_eq!(est.total_remaining, Some(25_000 - charged));
-            assert_eq!(est.epoch_remaining, Some(100_000 - charged));
+            assert_eq!(scheduler.total_remaining, Some(25_000 - charged));
+            assert_eq!(scheduler.epoch_remaining, Some(100_000 - charged));
             if grant > 0 {
-                assert_eq!(est.live_slice.unwrap().physical(), grant + YIELD_RESERVE);
+                assert_eq!(
+                    scheduler.live_slice.unwrap().physical(),
+                    grant + YIELD_RESERVE
+                );
             }
             assert!(grant <= 25_000 - charged);
         }
 
         assert_eq!(charged, 25_000);
-        assert!(est.live_slice.is_none());
-        assert_eq!(est.on_host_return(0), 0);
+        assert!(scheduler.live_slice.is_none());
+        assert_eq!(scheduler.settle_test_slice(0), 0);
     }
 
     #[test]
     fn oneshot_fuel_epoch_limit_is_cumulative_and_resets_after_settlement() {
-        let mut est = FuelEstimator::new_oneshot(50_000, 10_000, 0);
-        assert_eq!(est.initial_grant(), 10_000);
+        let mut scheduler = FuelScheduler::new_oneshot(50_000, 10_000, 0);
+        assert_eq!(scheduler.initial_grant(), 10_000);
 
-        let grant = est.on_host_return(6_000);
-        assert_eq!(est.total_remaining, Some(46_000));
-        assert_eq!(est.epoch_remaining, Some(6_000));
+        let grant = scheduler.settle_test_slice(6_000);
+        assert_eq!(scheduler.total_remaining, Some(46_000));
+        assert_eq!(scheduler.epoch_remaining, Some(6_000));
         assert!(grant <= 6_000);
 
-        let grant = est.on_host_return(0);
-        assert_eq!(est.total_remaining, Some(40_000));
-        assert_eq!(est.epoch_remaining, Some(0));
+        let grant = scheduler.settle_test_slice(0);
+        assert_eq!(scheduler.total_remaining, Some(40_000));
+        assert_eq!(scheduler.epoch_remaining, Some(0));
         assert_eq!(grant, 0);
 
-        let grant = est.on_flushed_epoch_boundary(0);
-        assert_eq!(est.total_remaining, Some(40_000));
-        assert_eq!(est.epoch_remaining, Some(10_000));
+        let grant = scheduler.on_flushed_epoch_boundary(0);
+        assert_eq!(scheduler.total_remaining, Some(40_000));
+        assert_eq!(scheduler.epoch_remaining, Some(10_000));
         assert_eq!(grant, 10_000);
     }
 
     #[test]
     fn oneshot_fuel_epoch_settlement_honors_the_final_partial_grant() {
-        let mut est = FuelEstimator::new_oneshot(21_337, 10_000, 0);
-        assert_eq!(est.initial_grant(), 10_000);
+        let mut scheduler = FuelScheduler::new_oneshot(21_337, 10_000, 0);
+        assert_eq!(scheduler.initial_grant(), 10_000);
 
-        assert_eq!(est.on_flushed_epoch_boundary(0), 10_000);
-        assert_eq!(est.total_remaining, Some(11_337));
-        assert_eq!(est.on_flushed_epoch_boundary(0), 1_337);
-        assert_eq!(est.total_remaining, Some(1_337));
-        assert_eq!(est.on_flushed_epoch_boundary(0), 0);
-        assert_eq!(est.total_remaining, Some(0));
+        assert_eq!(scheduler.on_flushed_epoch_boundary(0), 10_000);
+        assert_eq!(scheduler.total_remaining, Some(11_337));
+        assert_eq!(scheduler.on_flushed_epoch_boundary(0), 1_337);
+        assert_eq!(scheduler.total_remaining, Some(1_337));
+        assert_eq!(scheduler.on_flushed_epoch_boundary(0), 0);
+        assert_eq!(scheduler.total_remaining, Some(0));
     }
 
     #[test]
     fn oneshot_fuel_exact_quantum_boundary_grants_zero_next() {
-        let mut est = FuelEstimator::new_oneshot(20_000, 10_000, 0);
-        assert_eq!(est.initial_grant(), 10_000);
-        assert_eq!(est.on_flushed_epoch_boundary(0), 10_000);
-        assert_eq!(est.on_flushed_epoch_boundary(0), 0);
-        assert_eq!(est.total_remaining, Some(0));
-        assert!(est.live_slice.is_none());
+        let mut scheduler = FuelScheduler::new_oneshot(20_000, 10_000, 0);
+        assert_eq!(scheduler.initial_grant(), 10_000);
+        assert_eq!(scheduler.on_flushed_epoch_boundary(0), 10_000);
+        assert_eq!(scheduler.on_flushed_epoch_boundary(0), 0);
+        assert_eq!(scheduler.total_remaining, Some(0));
+        assert!(scheduler.live_slice.is_none());
     }
 
     #[test]
-    fn oneshot_fuel_epoch_tick_does_not_double_charge_a_host_return() {
-        let mut est = FuelEstimator::new_oneshot(50_000, 10_000, 0);
-        assert_eq!(est.initial_grant(), 10_000);
+    fn oneshot_fuel_epoch_tick_does_not_double_charge_a_retired_grant() {
+        let mut scheduler = FuelScheduler::new_oneshot(50_000, 10_000, 0);
+        assert_eq!(scheduler.initial_grant(), 10_000);
 
-        assert_eq!(est.on_host_return(6_000), 6_000);
-        assert_eq!(est.total_remaining, Some(46_000));
-        assert_eq!(est.on_flushed_epoch_boundary(6_000), 10_000);
-        assert_eq!(est.total_remaining, Some(46_000));
-        assert_eq!(est.epoch_remaining, Some(10_000));
+        assert_eq!(scheduler.settle_test_slice(6_000), 6_000);
+        assert_eq!(scheduler.total_remaining, Some(46_000));
+        assert_eq!(scheduler.on_flushed_epoch_boundary(6_000), 10_000);
+        assert_eq!(scheduler.total_remaining, Some(46_000));
+        assert_eq!(scheduler.epoch_remaining, Some(10_000));
     }
 
     #[test]
-    fn oneshot_fuel_zero_work_host_return_after_epoch_tick_charges_nothing() {
-        let mut est = FuelEstimator::new_oneshot(50_000, 10_000, 0);
-        assert_eq!(est.initial_grant(), 10_000);
+    fn oneshot_fuel_idle_installation_after_epoch_tick_charges_nothing() {
+        let mut scheduler = FuelScheduler::new_oneshot(50_000, 10_000, 0);
+        assert_eq!(scheduler.initial_grant(), 10_000);
 
-        assert_eq!(est.on_flushed_epoch_boundary(6_000), 10_000);
-        assert_eq!(est.total_remaining, Some(46_000));
-        assert_eq!(est.epoch_remaining, Some(10_000));
+        assert_eq!(scheduler.on_flushed_epoch_boundary(6_000), 10_000);
+        assert_eq!(scheduler.total_remaining, Some(46_000));
+        assert_eq!(scheduler.epoch_remaining, Some(10_000));
 
-        assert_eq!(est.on_host_return(10_000), 10_000);
-        assert_eq!(est.total_remaining, Some(46_000));
-        assert_eq!(est.epoch_remaining, Some(10_000));
+        assert_eq!(scheduler.settle_test_slice(10_000), 10_000);
+        assert_eq!(scheduler.total_remaining, Some(46_000));
+        assert_eq!(scheduler.epoch_remaining, Some(10_000));
     }
 
     #[test]
-    fn fuel_estimator_new_oneshot_basic() {
-        let est = FuelEstimator::new_oneshot(5_000_000, 0, 0);
-        assert_eq!(est.total_remaining, Some(5_000_000));
-        assert_eq!(est.max_quantum, MAX_FUEL);
-        assert_eq!(est.min_quantum, MIN_FUEL);
-    }
-
-    #[test]
-    fn fuel_estimator_new_oneshot_custom_bounds() {
-        let est = FuelEstimator::new_oneshot(5_000_000, 5_000_000, 50_000);
-        assert_eq!(est.max_quantum, 5_000_000);
-        assert_eq!(est.min_quantum, 50_000);
-    }
-
-    #[test]
-    fn fuel_estimator_new_oneshot_max_clamped() {
-        // maxPerEpoch > MAX_FUEL should be clamped
-        let est = FuelEstimator::new_oneshot(5_000_000, 100_000_000, 0);
-        assert_eq!(est.max_quantum, MAX_FUEL);
-    }
-
-    #[test]
-    fn fuel_estimator_default_unchanged() {
-        // Verify new() still produces the same behavior
-        let est = FuelEstimator::new(INITIAL_FUEL);
-        assert_eq!(est.total_remaining, None);
-        assert_eq!(est.max_quantum, MAX_FUEL);
-        assert_eq!(est.min_quantum, MIN_FUEL);
-    }
-
-    #[test]
-    fn fuel_estimator_oneshot_uses_custom_bounds() {
-        let mut est = FuelEstimator::new_oneshot(5_000_000, 5_000_000, 50_000);
-        // After observing high utilization, budget should clamp to custom min, not global MIN_FUEL
-        for _ in 0..20 {
-            est.on_host_return(0); // simulate 100% consumption
+    fn legacy_limits_clamp_the_fixed_quantum_before_the_first_grant() {
+        for (max, min, quantum, epoch) in [
+            (0, 0, 1_000_000, 10_000_000),
+            (0, 2_000_000, 2_000_000, 10_000_000),
+            (5_000_000, 50_000, 1_000_000, 5_000_000),
+            (5_000_000, 2_000_000, 2_000_000, 5_000_000),
+            (5_000, 0, 5_000, 5_000),
+            (500, 501, 500, 500),
+            (u64::MAX, u64::MAX, 10_000_000, 10_000_000),
+        ] {
+            let mut scheduler = FuelScheduler::new_oneshot(u64::MAX, max, min);
+            assert_eq!(scheduler.quantum(), quantum);
+            assert_eq!(scheduler.initial_grant(), quantum);
+            assert_eq!(scheduler.epoch_limit, Some(epoch));
+            assert_eq!(scheduler.on_flushed_epoch_boundary(0), quantum);
+            assert_eq!(scheduler.total_remaining, Some(u64::MAX - quantum));
+            assert_eq!(scheduler.epoch_remaining, Some(epoch));
         }
-        assert!(
-            est.quantum() >= 50_000,
-            "should clamp to custom min quantum, got {}",
-            est.quantum()
-        );
-        assert!(
-            est.quantum() <= 5_000_000,
-            "should clamp to custom max quantum, got {}",
-            est.quantum()
-        );
+    }
+
+    #[test]
+    fn explicit_quantum_stays_fixed_across_retirement_and_epoch_opening() {
+        for requested in [1, 127, INITIAL_FUEL, u64::MAX] {
+            let quantum = requested.min(MAX_FUEL);
+            let mut scheduler = FuelScheduler::new(requested);
+            assert_eq!(scheduler.initial_grant(), quantum);
+            for remaining in [quantum, 0, quantum / 2] {
+                assert_eq!(scheduler.settle_test_slice(remaining), quantum);
+                assert_eq!(scheduler.on_flushed_epoch_boundary(remaining), quantum);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_proc_rejects_entry_after_interrupted_guest_execution() {
+        let (runtime, mut publisher) = crate::engine::runtime_engine().unwrap();
+        let metrics = runtime.fuel_metrics();
+        let mut proc = fuel_metrics_process(
+            runtime,
+            FuelScheduler::new_oneshot(1_000, 1_000, 0),
+            P3_TRAPPING_START_COMMAND,
+            FuelObserver::default(),
+        )
+        .await;
+        assert!(format!("{:#}", proc.run_borrowed().await.unwrap_err()).contains("unreachable"));
+        assert!(matches!(
+            proc.terminal_fuel(),
+            Some(TerminalFuel::LowerBound(_))
+        ));
+        assert!(proc.store.data().fuel_scheduler.live_slice.is_none());
+        let grants = metrics.snapshot().oneshot.grant;
+        publisher.tick();
+        assert_proc_already_admitted(&mut proc);
+        assert_eq!(metrics.snapshot().oneshot.grant, grants);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_started_proc_driver_retires_the_grant_and_blocks_reentry() {
+        let (runtime, mut publisher) = crate::engine::runtime_engine().unwrap();
+        let metrics = runtime.fuel_metrics();
+        let observer = FuelObserver::default();
+        let mut proc = fuel_metrics_process(
+            runtime,
+            FuelScheduler::new_oneshot(100_000, 100_000, 0),
+            P3_PENDING_PUBLICATION_COMMAND,
+            observer.clone(),
+        )
+        .await;
+        {
+            let mut run = std::pin::pin!(proc.run_borrowed());
+            assert!(fuel_metrics_poll(run.as_mut()).is_pending());
+            assert!(observer.updates().is_empty());
+        }
+        let evidence = proc.terminal_fuel();
+        assert!(matches!(evidence, Some(TerminalFuel::LowerBound(_))));
+        assert!(proc.store.data().fuel_scheduler.live_slice.is_none());
+        let retired = metrics.snapshot();
+        assert_eq!(retired.oneshot_settled_units, 0);
+        publisher.tick();
+        assert_proc_already_admitted(&mut proc);
+        assert!(observer.updates().is_empty());
+        assert_eq!(proc.terminal_fuel(), evidence);
+        drop(proc);
+        assert_eq!(metrics.snapshot(), retired);
+    }
+
+    #[tokio::test]
+    async fn selected_command_error_survives_the_final_lifetime_debit() {
+        let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
+        let metrics = runtime.fuel_metrics();
+        // Once task.return publishes the error, the straight-line tail can
+        // spend the last authority before returning to the Store driver.
+        let tail = "i32.const 1 drop ".repeat(12);
+        let command = P3_NOOP_COMMAND
+            .replace("i32.const 0", "i32.const 1")
+            .replace("call $task-return", &format!("call $task-return {tail}"));
+        let mut proc = fuel_metrics_process(
+            runtime,
+            FuelScheduler::new_oneshot(8, 100, 0),
+            &command,
+            FuelObserver::default(),
+        )
+        .await;
+        let error = proc.run_borrowed().await.unwrap_err();
+        assert_eq!(error.to_string(), "guest returned non-zero exit status");
+        assert_proc_already_admitted(&mut proc);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.oneshot.exhausted, 0);
+        assert_eq!(snapshot.oneshot_settled_units, 15);
+        assert!(matches!(
+            proc.terminal_fuel(),
+            Some(TerminalFuel::Exact(15))
+        ));
+        assert_eq!(proc.store.data().fuel_scheduler.total_remaining, Some(0));
+    }
+
+    const P3_WASI_EXIT_COMMAND: &str = r#"
+        (component
+          (import "wasi:cli/exit@0.3.0" (instance $exit
+            (export "exit-with-code" (func (param "status-code" u8)))))
+          (core func $exit (canon lower (func $exit "exit-with-code")))
+          (core module $m
+            (import "" "exit" (func $exit (param i32)))
+            ;; START_HOOK
+            (func $run (export "run")
+              i32.const 5 i32.const 4 i32.add call $exit))
+          (core instance $i (instantiate $m
+            (with "" (instance (export "exit" (func $exit))))))
+          (func $run async (result (result)) (canon lift (core func $i "run") async))
+          (instance (export (interface "wasi:cli/run@0.3.0")) (export "run" (func $run))))
+    "#;
+
+    #[tokio::test]
+    async fn wasi_exit_from_start_consumes_admission_before_initialization() {
+        let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
+        let command = P3_WASI_EXIT_COMMAND.replace(";; START_HOOK", "(start $run)");
+        let mut proc = fuel_metrics_process(
+            runtime,
+            FuelScheduler::new(INITIAL_FUEL),
+            &command,
+            FuelObserver::default(),
+        )
+        .await;
+        {
+            let mut run =
+                std::pin::pin!(proc.run_status_borrowed(|| panic!("command initialized")));
+            let Poll::Ready(result) = fuel_metrics_poll(run.as_mut()) else {
+                panic!("WASI exit during instantiation must return on the first poll");
+            };
+            assert_eq!(result.unwrap(), 9);
+        }
+        assert!(matches!(proc.terminal_fuel(), Some(TerminalFuel::Exact(spent)) if spent > 0));
+        assert_proc_already_admitted(&mut proc);
+        let mut retry = std::pin::pin!(proc.run_borrowed());
+        let Poll::Ready(Err(error)) = fuel_metrics_poll(retry.as_mut()) else {
+            panic!("a spent Proc must reject run_borrowed on its first poll");
+        };
+        assert_eq!(error.to_string(), "Cell process already admitted");
+    }
+
+    #[tokio::test]
+    async fn wasi_exit_publishes_status_at_epoch_excess_and_charges_the_last_grant() {
+        let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
+        let mut reference = fuel_metrics_process(
+            runtime.clone(),
+            FuelScheduler::new(INITIAL_FUEL),
+            P3_WASI_EXIT_COMMAND,
+            FuelObserver::default(),
+        )
+        .await;
+        assert_eq!(reference.run_status_borrowed(|| {}).await.unwrap(), 9);
+        assert_proc_already_admitted(&mut reference);
+        let charged = runtime.fuel_metrics().snapshot().scheduled_settled_units;
+        assert!(charged > 2);
+        for lifetime in [None, Some(charged - 1)] {
+            let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
+            let metrics = runtime.fuel_metrics();
+            let mut proc = fuel_metrics_process(
+                runtime,
+                FuelScheduler::with_limits(INITIAL_FUEL, lifetime, NonZeroU64::new(charged - 1)),
+                P3_WASI_EXIT_COMMAND,
+                FuelObserver::default(),
+            )
+            .await;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                proc.run_status_borrowed(|| {}),
+            )
+            .await
+            .expect("terminal WASI exit waited for an epoch");
+            assert_eq!(result.unwrap(), 9);
+            assert_proc_already_admitted(&mut proc);
+            let snapshot = metrics.snapshot();
+            assert_eq!(snapshot.oneshot_settled_units, charged);
+            assert_eq!(proc.terminal_fuel(), Some(TerminalFuel::Exact(charged)));
+            assert_eq!(snapshot.oneshot.exhausted, 0);
+            assert_eq!(
+                proc.store.data().fuel_scheduler.total_remaining,
+                lifetime.map(|_| 0)
+            );
+            assert_eq!(proc.store.data().fuel_scheduler.epoch_remaining, Some(0));
+        }
     }
 
     include!("proc_fuel_metrics_tests.rs");
     include!("proc_fuel_publication_tests.rs");
     include!("proc_fuel_inspector_tests.rs");
+    include!("proc_handoff_tests.rs");
+    include!("proc_terminal_p3_tests.rs");
 }

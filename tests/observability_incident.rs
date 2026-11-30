@@ -13,7 +13,7 @@ use std::{
 use cell::{
     engine::{runtime_engine_with_fuel_metrics, wasmtime_cache_metrics, RuntimeEngine},
     metrics::FuelMetrics,
-    proc::FuelEstimator,
+    proc::FuelScheduler,
     Builder, Program,
 };
 use tokio::sync::{oneshot, watch};
@@ -60,7 +60,7 @@ async fn execute(
                 );
                 let builder = builder.with_runtime_engine(runtime);
                 let builder = if stall {
-                    builder.with_fuel_estimator(FuelEstimator::new_oneshot(25_000, 12_500, 0))
+                    builder.with_fuel_scheduler(FuelScheduler::new_oneshot(25_000, 12_500, 0))
                 } else {
                     builder
                 };

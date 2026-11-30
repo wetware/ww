@@ -320,4 +320,5 @@ before awaiting derived promises. Application protocols must avoid call cycles
 where both peers await callbacks that neither side can poll.
 
 Non-yielding CPU work and synchronous blocking imports stop same-Cell async
-progress. Host fuel and epoch interruption still control Cell teardown.
+progress. The Host enforces fuel limits across all guest tasks in the Cell.
+The Process lifecycle owner certifies exit after native cleanup.

@@ -22,7 +22,7 @@ use ::authority::EpochGuard;
 
 use crate::services::CompileRequest;
 use crate::system_capnp;
-use cell::proc::{FuelEstimator, FuelObserver};
+use cell::proc::{FuelObserver, FuelScheduler};
 use cell::{Builder, Proc, Program};
 use rpc::{
     cleanup_channel, graft, ByteStreamImpl, CachePolicy, CleanupPublisher, ProcessBootstrapControl,
@@ -625,9 +625,9 @@ impl system_capnp::executor::Server for ExecutorImpl {
         let pipe_stderr = params.get_pipe_stderr();
 
         // An omitted policy reads as the Cap'n Proto default, scheduled @0.
-        let fuel_estimator = match pry!(pry!(params.get_fuel_policy()).which()) {
+        let fuel_scheduler = match pry!(pry!(params.get_fuel_policy()).which()) {
             system_capnp::fuel_policy::Scheduled(()) => None,
-            system_capnp::fuel_policy::Oneshot(Ok(oneshot)) => Some(FuelEstimator::new_oneshot(
+            system_capnp::fuel_policy::Oneshot(Ok(oneshot)) => Some(FuelScheduler::new_oneshot(
                 oneshot.get_total_budget(),
                 oneshot.get_max_per_epoch(),
                 oneshot.get_min_per_epoch(),
@@ -695,8 +695,8 @@ impl system_capnp::executor::Server for ExecutorImpl {
                 .with_env(env)
                 .with_args(args)
                 .with_wasm_debug(wasm_debug);
-            if let Some(est) = fuel_estimator {
-                builder = builder.with_fuel_estimator(est);
+            if let Some(est) = fuel_scheduler {
+                builder = builder.with_fuel_scheduler(est);
             }
             if let Some(observer) = fuel_observer {
                 builder = builder.with_fuel_observer(observer);
@@ -722,8 +722,10 @@ impl system_capnp::executor::Server for ExecutorImpl {
                 .instrument(child_span.clone()),
             );
 
-            let proc = match builder.build().await {
-                Ok(proc) => proc,
+            // Pattern bindings drop in reverse order. Close effects before the
+            // Store even if setup fails before transfer to OwnedChildLifecycle.
+            let (proc, effects) = match builder.build().await {
+                Ok(proc) => (proc, effects),
                 Err(error) => {
                     filesystem_completion
                         .wait()
@@ -1066,7 +1068,7 @@ mod tests {
                         );
                         builder = builder
                             .with_runtime_engine(runtime_engine)
-                            .with_fuel_estimator(FuelEstimator::new_oneshot(u64::MAX, 10_000, 0))
+                            .with_fuel_scheduler(FuelScheduler::new_oneshot(u64::MAX, 10_000, 0))
                             .with_fuel_observer(fuel.clone());
                         let completion = builder.filesystem_completion();
                         let finalizer = builder.take_filesystem_finalizer().unwrap();
@@ -1377,8 +1379,7 @@ mod tests {
         );
         (
             OwnedChildLifecycle {
-                // These tests exercise loss of the owner before child polling,
-                // without allocating a Wasmtime Store.
+                // Tests that exercise guest ownership supply their prepared Proc.
                 proc: None,
                 initialized: None,
                 effects: OutboundRegistry::default().register().unwrap(),
@@ -1441,14 +1442,68 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn owned_child_lifecycle_cancellation_clears_bootstrap_and_reports_loss() {
+    async fn unpolled_owned_child_closes_effects_before_store_drop_and_reports_loss() {
+        use std::task::{Context, Wake, Waker};
+        use tokio::io::AsyncReadExt;
+
+        struct TransportDropWake {
+            effects: rpc::outbound::EffectsCompletion,
+            closed_at_drop: std::sync::mpsc::Sender<bool>,
+        }
+        impl Wake for TransportDropWake {
+            fn wake(self: Arc<Self>) {
+                let _ = self.closed_at_drop.send(self.effects.snapshot().closed);
+            }
+        }
+
         tokio::task::LocalSet::new()
             .run_until(async {
-                let (lifecycle, process, dropped, tasks_dropped, observer) =
+                let (mut lifecycle, process, dropped, tasks_dropped, observer) =
                     lifecycle_loss_fixture();
+                let (runtime, _publisher) = cell::engine::runtime_engine().unwrap();
+                let metrics = runtime.fuel_metrics();
+                let wasm = wat::parse_str(include_str!(
+                    "../tests/fixtures/fuel-publication-component.wat"
+                ))
+                .unwrap();
+                let (builder, mut handles) = Builder::ordinary(
+                    Program::Bytes(wasm),
+                    io::empty(),
+                    io::sink(),
+                    io::sink(),
+                    test_filesystem_ownership(),
+                );
+                lifecycle.filesystem_completion = builder.filesystem_completion();
+                lifecycle.proc = Some(builder.with_runtime_engine(runtime).build().await.unwrap());
+                let (initialized, initialized_rx) = oneshot::channel();
+                lifecycle.initialized = Some(initialized);
+
+                // The unpolled guest holds the peer's only writer in its Store.
+                // Dropping that writer wakes the read synchronously.
+                let effects = lifecycle.effects.completion();
+                assert!(!effects.snapshot().closed);
+                let (closed_at_drop, observed) = std::sync::mpsc::channel();
+                let waker = Waker::from(Arc::new(TransportDropWake {
+                    effects,
+                    closed_at_drop,
+                }));
+                let mut transport = handles.take_host_stream().unwrap();
+                let mut byte = [0];
+                let mut read = std::pin::pin!(transport.read(&mut byte));
+                assert!(
+                    std::future::Future::poll(read.as_mut(), &mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+
                 let owner = tokio::task::spawn_local(lifecycle.run());
                 owner.abort();
                 assert!(owner.await.unwrap_err().is_cancelled());
+                assert!(observed.try_recv().expect("Store transport dropped"));
+                assert_eq!(read.now_or_never().unwrap().unwrap(), 0);
+                assert!(initialized_rx.await.is_err());
+                // Executable instantiation requires a grant. Without one, no
+                // guest ran and no installation could be retired at teardown.
+                assert_eq!(metrics.snapshot(), cell::metrics::FuelSnapshot::default());
                 for task_dropped in tasks_dropped {
                     assert!(
                         task_dropped.await.is_err(),
@@ -1878,7 +1933,7 @@ mod tests {
                 );
                 let mut builder = builder
                     .with_runtime_engine(runtime_engine)
-                    .with_fuel_estimator(FuelEstimator::new_oneshot(100_000, 10_000, 0))
+                    .with_fuel_scheduler(FuelScheduler::new_oneshot(100_000, 10_000, 0))
                     .with_fuel_observer(fuel.clone());
                 let filesystem_completion = builder.filesystem_completion();
                 let finalizer = builder.take_filesystem_finalizer().unwrap();
@@ -2898,7 +2953,7 @@ mod tests {
                         );
                         let mut builder = builder
                             .with_runtime_engine(engine)
-                            .with_fuel_estimator(FuelEstimator::new_oneshot(u64::MAX, 10_000, 0))
+                            .with_fuel_scheduler(FuelScheduler::new_oneshot(u64::MAX, 10_000, 0))
                             .with_fuel_observer(fuel.clone());
                         let filesystem_completion = builder.filesystem_completion();
                         let finalizer = builder.take_filesystem_finalizer().unwrap();

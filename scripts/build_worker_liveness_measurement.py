@@ -5,8 +5,11 @@ root=pathlib.Path.cwd()
 (root/'.context').mkdir(exist_ok=True)
 source=root/'tests/worker_liveness_service_overhead.rs'
 original=source.read_text()
+fixture=root/'tests/fixtures/armed-timer.wat'
+fixture_bytes=fixture.read_bytes()
 example='\n'.join(line.replace('//!','//',1) if line.startswith('//!') else line for line in original.splitlines() if line != '#[test]' and not line.startswith('#[ignore ='))
-example=example.replace('include_str!("fixtures/', 'include_str!("../tests/fixtures/')+'\nfn main() { measure_worker_liveness_service(); }\n'
+# Compile both revisions with the same fixture, including an older baseline checkout.
+example=example.replace('include_str!("fixtures/armed-timer.wat")', 'r###"' + fixture_bytes.decode() + '"###"')+'\nfn main() { measure_worker_liveness_service(); }\n'
 def sha(path): return hashlib.sha256(path.read_bytes()).hexdigest()
 def git(path,*args): return subprocess.check_output(['git',*args],cwd=path,text=True).strip()
 lock=pathlib.Path('/tmp/ww-fuel-coordination/build-benchmark.lock')
@@ -34,6 +37,7 @@ with lock.open('a') as held:
     result=subprocess.run(command,cwd=path,env=env,stdout=out,stderr=subprocess.STDOUT)
    result.check_returncode()
    assert sha(source)==hashlib.sha256(original.encode()).hexdigest(), 'harness changed during build'
+   assert fixture.read_bytes()==fixture_bytes, 'timer fixture changed during build'
    assert production_hashes=={p:sha(path/p) for p in production}, 'production changed during build'
    assert git(path,'rev-parse','HEAD')==head, 'head changed during build'
    binary=root/f'.context/service-performance-{label}'
@@ -41,7 +45,7 @@ with lock.open('a') as held:
    receipt[label]={
     'label':label,'harness_sha256':hashlib.sha256(original.encode()).hexdigest(),
     'example_sha256':hashlib.sha256(example.encode()).hexdigest(),
-    'fixture_sha256':sha(path/'tests/fixtures/fuel-publication-component.wat'),
+    'fixture_sha256':hashlib.sha256(fixture_bytes).hexdigest(),
     'lockfile_sha256':sha(path/'Cargo.lock'),'production_sha256':production_hashes,
     'binary':str(binary),'binary_sha256':sha(binary),'head':head,
     'tree':git(path,'rev-parse','HEAD^{tree}'),

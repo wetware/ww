@@ -1,15 +1,15 @@
 //! Opt-in representative P3 Cell service measurements on the real ExecutorPool.
-//! Copy this source unchanged to the baseline. The external driver supplies AC
+//! Copy this source and the armed-timer fixture unchanged to the baseline. The external driver supplies AC
 //! monitoring, identical-binary controls and prospective acceptance criteria.
 //! No candidate-only APIs or FuelObserver run in timed work.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::future::{poll_fn, Future};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cell::engine::compile_component;
 use cell::{Builder, FilesystemOwnership, Program};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{oneshot, watch};
 use wasmtime::component::Component;
 use ww::services::{ExecutorPool, SpawnRequest};
@@ -52,21 +52,22 @@ fn admit(
     let runtime = pool.runtime_engine();
     let (built_tx, built) = oneshot::channel();
     let (result_tx, result) = oneshot::channel();
-    let grants_before = if pending.is_some() {
-        runtime.fuel_metrics().snapshot().scheduled.grant
-    } else {
-        0
-    };
     let request = SpawnRequest {
         name: "worker-liveness-service-measurement".into(),
         result_tx: Some(result_tx),
         factory: Box::new(move |_| {
             Box::pin(async move {
-                let fuel = runtime.fuel_metrics();
+                let (stdout, witness) = match pending {
+                    Some(tx) => {
+                        let (stdout, reader) = tokio::io::duplex(1);
+                        (tokio_util::either::Either::Left(stdout), Some((tx, reader)))
+                    }
+                    None => (tokio_util::either::Either::Right(tokio::io::sink()), None),
+                };
                 let (builder, _handles) = Builder::ordinary(
                     Program::Precompiled(component),
                     tokio::io::empty(),
-                    tokio::io::sink(),
+                    stdout,
                     tokio::io::sink(),
                     ownership(resources),
                 );
@@ -74,35 +75,24 @@ fn admit(
                 let completion = builder.filesystem_completion();
                 let proc = builder.build().await.expect("real P3 Store build");
                 assert!(built_tx.send((start.elapsed(), completion)).is_ok());
-                let mut run = Box::pin(proc.run());
-                let mut pending = pending;
-                let first_poll = pending.as_ref().map(|_| Instant::now());
-                poll_fn(|cx| {
-                    let result = run.as_mut().poll(cx);
-                    if pending.is_some()
-                        && result.is_pending()
-                        && fuel.snapshot().scheduled.grant == grants_before + 9
-                    {
-                        // Pending Cells are admitted sequentially. Previously
-                        // admitted Cells remain in their clock waits. Initial
-                        // grant + eight host returns establishes this wait.
-                        if let Some(tx) = pending.take() {
-                            tx.send((
-                                first_poll.expect("pending first poll"),
-                                Instant::now(),
-                                std::thread::current()
-                                    .name()
-                                    .expect("executor thread name")
-                                    .to_owned(),
-                            ))
-                            .unwrap();
-                        }
+                let mut run = std::pin::pin!(proc.run());
+                if let Some((tx, mut witness)) = witness {
+                    let first_poll = Instant::now();
+                    tokio::select! {
+                        byte = witness.read_u8() => assert_eq!(byte.unwrap(), b'T'),
+                        result = &mut run => panic!("timer command returned before its signal: {result:?}"),
                     }
-                    result
-                })
-                .await
-                .expect("P3 command completed");
-                assert!(pending.is_none(), "timer completed before pending evidence");
+                    tx.send((
+                        first_poll,
+                        Instant::now(),
+                        std::thread::current()
+                            .name()
+                            .expect("executor thread name")
+                            .to_owned(),
+                    ))
+                    .unwrap();
+                }
+                run.await.expect("P3 command completed");
             })
         }),
     };
@@ -266,8 +256,7 @@ async fn measure(workers: usize, resources: Arc<cache::HostResources>) {
     let pool = ExecutorPool::new(workers, rx, resources.clone());
     let io = compile(
         &pool,
-        &include_str!("fixtures/fuel-publication-component.wat")
-            .replace("60000000000", &IO_NS.to_string()),
+        &include_str!("fixtures/armed-timer.wat").replace("60000000000", &IO_NS.to_string()),
     );
     let mut tickets = Vec::new();
     let mut ready_times = Vec::new();
@@ -307,7 +296,7 @@ async fn measure(workers: usize, resources: Arc<cache::HostResources>) {
         |(ticket, (first_poll, ready, _))| async move {
             let completion = finish(ticket).await;
             // Timer installation occurs after the first Proc::run poll begins
-            // and before its established Pending observation. Retain both bounds;
+            // and before the guest emits its timer signal. Retain both bounds;
             // the acceptance driver gates the conservative upper bound.
             let now = Instant::now();
             let upper = now
@@ -333,10 +322,7 @@ async fn measure(workers: usize, resources: Arc<cache::HostResources>) {
     for sample in 0..WARMUPS + SAMPLES {
         let (_shutdown, rx) = watch::channel(());
         let pool = ExecutorPool::new(workers, rx, resources.clone());
-        let io = compile(
-            &pool,
-            include_str!("fixtures/fuel-publication-component.wat"),
-        );
+        let io = compile(&pool, include_str!("fixtures/armed-timer.wat"));
         let mut tickets = Vec::new();
         let mut identities = std::collections::BTreeSet::new();
         for _ in 0..workers {
@@ -391,6 +377,28 @@ fn fixture(compute: bool) -> String {
           (instance (export (interface "wasi:cli/run@0.3.0"))
             (export "run" (func $run))))"#
     )
+}
+
+#[tokio::test]
+async fn armed_timer_signals_and_completes() {
+    let (owner, resources) = cache::HostFsOwner::start(
+        tokio::runtime::Handle::current(),
+        cache::HostLimits::new(16, 4, 4).unwrap(),
+    )
+    .unwrap();
+    let (_shutdown, shutdown_rx) = watch::channel(());
+    let pool = ExecutorPool::new(1, shutdown_rx, resources.clone());
+    let source = include_str!("fixtures/armed-timer.wat").replace("60000000000", "100000000");
+    let (tx, rx) = oneshot::channel();
+    let ticket = admit(&pool, resources, compile(&pool, &source), Some(tx));
+    tokio::time::timeout(DEADLINE, async {
+        rx.await.expect("guest reported its started timer subtask");
+        finish(ticket).await;
+    })
+    .await
+    .expect("P3 timer must resume and publish the command result");
+    pool.shutdown_and_join().await;
+    owner.shutdown().await.unwrap();
 }
 
 #[test]

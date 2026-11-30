@@ -42,7 +42,7 @@ pub enum FuelState {
 /// Fuel-flushed boundary at which a settlement committed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettlementBoundary {
-    HostReturn,
+    WasiExit,
     Slice,
 }
 
@@ -59,8 +59,8 @@ pub struct LastSettlement {
 
 /// Last grant whose Wasmtime yield configuration and fuel installation succeeded.
 ///
-/// The ledgers and desired quantum describe the grant's application boundary.
-/// Later settlement or epoch opening can change the current snapshot values.
+/// The ledgers describe authority at installation. Later settlements debit the
+/// ledgers and an epoch opening renews epoch authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AppliedGrant {
     pub authority: u64,
@@ -86,18 +86,15 @@ pub struct FuelInspectionSnapshot {
     pub captured_at: Instant,
     pub policy: FuelInspectionPolicy,
     pub state: FuelState,
-    pub ewma_initialized: bool,
-    pub avg_ratio: u64,
-    pub ratio_scale: u64,
     pub desired_quantum: u64,
-    pub min_quantum: u64,
-    pub max_quantum: u64,
     pub authority_grant: u64,
-    /// Baseline for the next settlement; not necessarily the last installation.
+    /// Initial physical balance of the live grant. Between grants, this field
+    /// holds the last exact remaining balance, or zero before any settlement.
     pub physical_accounting_baseline: u64,
     pub physical_remaining: Option<u64>,
     pub yield_reserve: u64,
     pub opened_epoch: u64,
+    /// Retained snapshot field. Synchronized epoch returns leave no deferred opening.
     pub pending_epoch: Option<u64>,
     /// Independently observed latest Host publication, not an opened allowance.
     pub published_epoch: u64,
@@ -293,6 +290,7 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sched::YIELD_RESERVE;
 
     fn snapshot(identity: u64) -> FuelInspectionSnapshot {
         FuelInspectionSnapshot {
@@ -300,16 +298,11 @@ mod tests {
             captured_at: Instant::now(),
             policy: FuelInspectionPolicy::Oneshot,
             state: FuelState::Running,
-            ewma_initialized: false,
-            avg_ratio: 500,
-            ratio_scale: 1_000,
             desired_quantum: 1_000_000,
-            min_quantum: 10_000,
-            max_quantum: 10_000_000,
             authority_grant: 1_337,
-            physical_accounting_baseline: 10_001_337,
-            physical_remaining: Some(10_001_337),
-            yield_reserve: 10_000_000,
+            physical_accounting_baseline: 1_337 + YIELD_RESERVE,
+            physical_remaining: Some(1_337 + YIELD_RESERVE),
+            yield_reserve: YIELD_RESERVE,
             opened_epoch: 0,
             pending_epoch: None,
             published_epoch: 0,

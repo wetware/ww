@@ -196,6 +196,12 @@ and `Process.wait()` to observe completed cleanup.
 | `spawn` | `(args: List(Text), env: List(Text), membrane: Membrane, fuelPolicy: FuelPolicy, pipeStderr: Bool = false) -> (process: Process)` | Spawn a new instance with the supplied Membrane and fuel policy. |
 | `bytecodeCid` | `() -> (cid: Text, supportsPipedStderr: Bool)` | Return the canonical CIDv1/raw/BLAKE3-256 identity of this Executor's WASM bytes. This identifies bytecode, not a deployment/image root, execution environment, or Process instance. |
 
+The `scheduled` and `oneshot` variants select the Cell's authority limits.
+The default desired quantum is 1,000,000. For a bounded spawn, the Host
+clamps this value to the normalized `minPerEpoch` and `maxPerEpoch` once.
+Each grant also respects the remaining lifetime and epoch authority.
+See [fuel policy fields and defaults](../designs/fuel-scheduling.md#desired-quantum-and-legacy-callers).
+
 The HTTP listener puts the Executor bytecode CID in `X-Wetware-Cell`. The
 header name and behavior are unchanged.
 
@@ -360,5 +366,6 @@ CGI response. A failure can occur after the writer accepts a prefix.
 
 RPC can progress while the application awaits a supported P3 clock, transport,
 stdin, or filesystem operation. Non-yielding CPU work and synchronous imports
-can block other Futures inside the same Cell. Host fuel and epoch interruption
-still bound Cell-level execution and teardown.
+can block other Futures inside the same Cell. The Host enforces fuel limits
+across all guest tasks. The Process lifecycle owner certifies exit after native
+cleanup.

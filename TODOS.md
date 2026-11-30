@@ -129,7 +129,7 @@ usable by trusted FHS configuration or a future Warrant/ICME adapter.
 **RESOLVED:** `kad_lan` field added to `host::Behaviour` running `/ipfs/lan/kad/1.0.0` in server mode. Dual-dispatch provide/findProviders with cross-DHT PeerId dedup via `FindRequest`. Kubo peers classified by `is_lan_addr()` into WAN/LAN routing tables. 10 unit tests for extracted helpers. Design doc at `~/.gstack/projects/wetware-ww/lthibault-feat-local-routing-design-20260329-131709.md`.
 
 ## ~~Thread-per-subsystem runtime (Pingora-inspired) (#302)~~ ✅
-**RESOLVED:** Service trait + Host supervisor + ExecutorPool (M:N cell scheduling). SwarmService, EpochService, WagiService, MetricsService each on dedicated OS threads. EWMA fuel scheduler for cooperative yielding. Design doc: `doc/designs/fuel-scheduling.md`.
+**RESOLVED:** Service trait + Host supervisor + ExecutorPool (M:N cell scheduling). SwarmService, EpochService, WagiService, MetricsService each on dedicated OS threads. The Store meters guest work and carries the executor handoff allowance. See [Cell fuel scheduling](doc/designs/fuel-scheduling.md).
 
 ## Metrics-over-WAGI cell
 **What:** A `Cell::http("/metrics")` that exposes executor pool stats (cell counts per worker, spawn channel depth, compilation cache hit rate) as Prometheus-format metrics over the WAGI HTTP path.
@@ -139,13 +139,10 @@ usable by trusted FHS configuration or a future Warrant/ICME adapter.
 **Priority:** P3
 **Depends on:** #752 for executor-pool instrumentation; reuse `WasmtimeCacheMetrics` for persistent-cache observations. `CompilationService` does not expose service-cache hit/miss counters.
 
-## Worker health monitoring / heartbeats
-**What:** Each executor worker thread emits periodic heartbeat timestamps. A monitor checks for stale workers (no heartbeat in N seconds) and logs warnings.
-**Why:** A stuck WASM cell (infinite loop that doesn't yield fuel) silently blocks its worker thread. Without heartbeats, the operator can't tell which worker is stuck or that capacity is degraded.
-**Context:** Deferred from thread-per-subsystem scope (#302). Implementation: each worker updates an `AtomicU64` timestamp after each fuel yield. A lightweight monitor thread (or the Host supervisor) periodically scans timestamps. Stale = no update in 5s. Log warning with worker ID and last-known cell name.
-**Effort:** S
-**Priority:** P2
-**Depends on:** Thread-per-subsystem runtime (done)
+## ~~Worker health monitoring / heartbeats~~ ✅
+
+Each executor worker publishes event-loop progress from its own periodic task.
+See [executor worker liveness](doc/worker-liveness.md).
 
 ## ~~Nested LocalSet cleanup in spawn_rpc_inner~~ ✅
 **RESOLVED:** `spawn_rpc_inner()` in `src/cell/executor.rs` and both spawn paths in `src/rpc/mod.rs` now use `tokio::task::spawn_local()` targeting the ambient worker `LocalSet` instead of creating nested `LocalSet`s. RPC systems and stderr drains run as sibling tasks on the worker, enabling proper M:N cooperative scheduling.
@@ -218,7 +215,7 @@ listener APIs propagate one `Membrane` capability.
 **Depends on:** IPFS-first distribution (this plan), stem infrastructure
 
 ## Write doc/ARCHITECTURE.md (daemon runtime topology overview)
-**What:** A 10-minute-readable overview of the daemon's runtime topology for new contributors and re-onboarding founders. Cover: (a) the Service-based pattern (`src/services.rs`) — each long-lived component on its own thread with `current_thread + LocalSet`; (b) singleton backing state with per-connection dispatchers; (c) ExecutorPool — M workers, mpsc-distributed `SpawnRequest`s, shared `Arc<Engine>`; (d) fuel/epoch scheduling — cooperative yield, atomic epoch bumps, refuel via `epoch_deadline_callback`; (e) `RootMembraneBuilder`, typed graft fields, and single-threaded Cap'n Proto capability routing; (f) grouped network leaves for HTTP, byte-stream, and authenticated vat transport.
+**What:** A 10-minute-readable overview of the daemon's runtime topology for new contributors and re-onboarding founders. Cover: (a) the Service-based pattern (`src/services.rs`) — each long-lived component on its own thread with `current_thread + LocalSet`; (b) singleton backing state with per-connection dispatchers; (c) ExecutorPool — M workers, mpsc-distributed `SpawnRequest`s, shared `Arc<Engine>`; (d) fuel/epoch scheduling — charged-work handoffs, synchronized positive refills and paired epoch renewal; (e) `RootMembraneBuilder`, typed graft fields, and single-threaded Cap'n Proto capability routing; (f) grouped network leaves for HTTP, byte-stream, and authenticated vat transport.
 **Why:** Three architectural mistakes in the lthibault/ww-shell-usable design session were re-derivations of things the codebase already knows but doesn't document: (1) wrongly assumed daemon main was the runtime everything lived on (true in form, but every long-lived component is on its own thread); (2) muddled the "where does cap state live" question (per-capability RPC server values vs. shared singleton state); (3) framed pre-warm as "spawn idle cell" rather than "compile cache at startup." All three would have been caught by a 10-minute architecture overview. Each subsequent contributor saves the re-derivation cost.
 **Context:** Reference points: `src/services.rs` (Service trait, ExecutorPool, worker loop); `crates/rpc/src/graft.rs` (`RootMembraneBuilder`); `src/launcher.rs` (Runtime and Process lifecycle); `std/system/src/lib.rs` (P3 session composition). Existing `doc/architecture.md` covers the conceptual stack. The new doc must complement it without duplication.
 **Effort:** M (human) → S-M (CC, with a /design-consultation pass to set scope)
