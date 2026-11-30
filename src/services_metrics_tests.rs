@@ -73,10 +73,14 @@ async fn concurrent_admissions_preserve_all_lifetime_counts() {
     })
     .await
     .expect("concurrent producers must finish");
+    let counts = pool.cell_counts.clone();
     let pool = Arc::try_unwrap(pool)
         .ok()
         .expect("all producers released pool");
     pool.shutdown_and_join().await;
+    assert!(counts
+        .iter()
+        .all(|count| count.load(Ordering::Relaxed) == 0));
     assert_eq!(
         metrics.snapshot(),
         ExecutorSnapshot {
@@ -143,6 +147,7 @@ async fn admissions_racing_shutdown_retire_every_accepted_slot() {
     })
     .await
     .expect("racing admission producers must finish");
+    let counts = pool.cell_counts.clone();
     let pool = Arc::try_unwrap(pool)
         .ok()
         .expect("all producers released pool");
@@ -150,6 +155,9 @@ async fn admissions_racing_shutdown_retire_every_accepted_slot() {
         .await
         .expect("shutdown must join every admitted task");
 
+    assert!(counts
+        .iter()
+        .all(|count| count.load(Ordering::Relaxed) == 0));
     let snapshot = metrics.snapshot();
     assert_eq!(snapshot.occupied, 0);
     assert!(snapshot.accepted >= 1);
@@ -208,6 +216,10 @@ async fn full_admission_preserves_request_and_shutdown_releases_queued_slots() {
         result_tx: None,
     });
     let rejected = rejected.expect_err("full worker must reject request");
+    assert_eq!(
+        pool.cell_counts[0].load(Ordering::Relaxed),
+        SPAWN_CHANNEL_DEPTH + 1
+    );
     assert_eq!(rejected.name, "must-return-intact");
     (rejected.factory)(shutdown_rx).await;
     assert!(
@@ -260,6 +272,7 @@ async fn closed_admission_does_not_occupy_a_slot() {
             result_tx: None,
         })
         .expect_err("closed worker must reject request");
+    assert_eq!(pool.cell_counts[0].load(Ordering::Relaxed), 0);
     assert_eq!(request.name, "closed");
     pool.shutdown_and_join().await;
     assert_eq!(
@@ -293,6 +306,7 @@ async fn factory_and_future_panics_release_slots_and_count_panics() {
             settled(result_rx).await.unwrap_err().to_string(),
             "cell panicked"
         );
+        assert_eq!(pool.cell_counts[0].load(Ordering::Relaxed), 0);
         assert_eq!(metrics.snapshot().occupied, 0);
     }
     pool.shutdown_and_join().await;
