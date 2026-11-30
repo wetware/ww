@@ -156,6 +156,25 @@ journal pending. For a previously stopped service, recovery requires the origina
 stopped snapshot. Early recovery clears the journal without starting or stopping
 the service or selecting a release.
 
+At `Replacing`, the journal records a confirmed service stop. The receipt,
+locator and retention must still identify the original Host A. The updater
+renames the staged candidate B onto `bin/ww`, syncs `bin/`, then syncs
+`bin/.ww-host-upgrade/`. Only then does the updater record `Installed`.
+
+If the updater exits immediately after the rename, the installed path exposes B
+and the source name `replacement` is absent. Run
+`ww upgrade --timeout-secs 300` while the journal is pending. Recovery checks
+the installed bytes against the recorded generations. If B is installed,
+recovery verifies B's retained signed proof and requires the source name to
+be absent. Recovery authenticates cached A against its retained proof and
+installation receipt before requesting a service stop. Recovery restores A and
+starts it only if the journal records an originally running service.
+
+A process exit leaves the kernel and filesystem cache running. The executable
+rename becomes visible before either parent-directory sync. Persistence of both
+directory entries after sudden storage power loss remains unqualified. Preserve
+the pending journal if the observed files fail recovery checks.
+
 For a damaged installed executable, the authenticated shell recovery entrypoint
 can stage and run a selected recovery Host:
 

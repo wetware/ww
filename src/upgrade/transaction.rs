@@ -286,6 +286,7 @@ fn locator(generation: &GenerationRecord) -> Result<Vec<u8>> {
     )?)?)
 }
 fn proof_generation(paths: &Paths, record: &GenerationRecord) -> Result<AuthenticatedGeneration> {
+    paths.validate_proof_directory()?;
     let proof = record
         .proof
         .verify(&storage::read_proof(&paths.proof(&record.proof)?)?)?;
@@ -335,9 +336,12 @@ fn validate_mixed(paths: &Paths, j: &NativeJournal) -> Result<()> {
         (&paths.retained, &j.retained_before, &j.retained_after),
     ] {
         let actual = storage::read_private_record(path)?.context("transaction metadata missing")?;
+        // Receipt, locator and retention are first updated after service verification.
         ensure!(
-            &actual == before || &actual == after,
-            "transaction metadata changed outside recorded operation"
+            &actual == before || (j.phase != NativePhase::Replacing && &actual == after),
+            "transaction metadata inconsistent with {:?}: {}",
+            j.phase,
+            path.display()
         );
     }
     proof_generation(paths, &j.before.generation)?;
@@ -857,15 +861,8 @@ impl UpgradeCoordinator {
             });
         }
         // Validate rollback bytes before stopping or replacing anything.
-        storage::verify(
-            &self.paths.artifact(&j.before.generation.artifact),
-            &j.before.generation.artifact,
-        )?;
-        ensure!(
-            storage::verify(&self.paths.executable, &j.before.generation.artifact).is_ok()
-                || storage::verify(&self.paths.executable, &j.after.generation.artifact).is_ok(),
-            "installed executable matches neither recorded generation"
-        );
+        self.validate_rollback_files(&j)?;
+        check_deadline(end)?;
         self.stop_native(service, &mut j, end)?;
         j.phase(&self.paths, NativePhase::Restoring)?;
         self.install_cached(&j.before.generation.artifact, end)?;
@@ -880,6 +877,45 @@ impl UpgradeCoordinator {
             action: RecoveryAction::RestoredPrevious,
             live_ready: matches!(live, RunningState::Running { .. }),
         })
+    }
+    fn validate_rollback_files(&self, j: &NativeJournal) -> Result<()> {
+        let rollback_digest = storage::verify(
+            &self.paths.artifact(&j.before.generation.artifact),
+            &j.before.generation.artifact,
+        )?;
+        if j.phase == NativePhase::Replacing {
+            ensure!(
+                rollback_digest == Receipt::decode(&j.before.receipt)?.executable_digest(),
+                "retained executable differs from the original installation receipt"
+            );
+            validate_snapshot(&j.service, &self.paths.executable)?;
+            ensure!(
+                !storage::exists(&self.paths.store.join("stage"))?,
+                "unexpected stage file during executable replacement"
+            );
+        }
+        let replacement = self.paths.store.join("replacement");
+        if storage::verify(&self.paths.executable, &j.before.generation.artifact).is_ok() {
+            // A process can exit while staging B. Check custody before reusing the scratch file.
+            if j.phase == NativePhase::Replacing && storage::exists(&replacement)? {
+                storage::open_read(&replacement)?;
+            }
+        } else {
+            let digest = storage::verify(&self.paths.executable, &j.after.generation.artifact)
+                .context("installed executable matches neither recorded generation")?;
+            if j.phase == NativePhase::Replacing {
+                proof_generation(&self.paths, &j.after.generation)?;
+                ensure!(
+                    digest == Receipt::decode(&j.after.receipt)?.executable_digest(),
+                    "installed candidate differs from the recorded candidate receipt"
+                );
+                ensure!(
+                    !storage::exists(&replacement)?,
+                    "unexpected replacement file after executable rename"
+                );
+            }
+        }
+        Ok(())
     }
     fn recover_legacy_early(&self) -> Result<Outcome> {
         let j = self.pending_recovery()?.context("legacy journal missing")?;

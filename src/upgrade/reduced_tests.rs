@@ -623,7 +623,10 @@ fn reduced_crash_worker() {
 fn reduced_process_exit_covers_each_phase_and_durable_operation_kind() {
     super::tests::run_isolated_crash_matrix(
         "upgrade::reduced_tests::reduced_crash_matrix_worker",
-        &["reduced crash matrix complete"],
+        &[
+            "post-rename recovery verified",
+            "reduced crash matrix complete",
+        ],
         Duration::from_secs(300),
     );
 }
@@ -669,7 +672,10 @@ fn reduced_crash_matrix_worker() {
             )
             .unwrap();
             let mut owner = UpgradeCoordinator::open(home.path()).unwrap();
-            if action == "repair" {
+            if action == "upgrade" && label == "native.executable.renamed" {
+                check_interrupted_replacement(&mut owner, &mut service).unwrap();
+                eprintln!("post-rename recovery verified");
+            } else if action == "repair" {
                 owner
                     .repair_baseline_until(end(), &signed_generation(OLD, 1), true)
                     .unwrap_or_else(|e| panic!("{action} {label}: {e:#}"));
@@ -693,6 +699,120 @@ fn reduced_crash_matrix_worker() {
         );
     }
     eprintln!("reduced crash matrix complete");
+}
+
+// The existing subprocess matrix exits at this checkpoint before either directory sync.
+fn check_interrupted_replacement(
+    owner: &mut UpgradeCoordinator,
+    service: &mut Managed,
+) -> Result<()> {
+    let old = signed_generation(OLD, 1);
+    let new = signed_generation(NEW, 2);
+    let journal = std::fs::read(&owner.paths.journal)?;
+    let mut record: serde_json::Value = serde_json::from_slice(&journal)?;
+    let j = &mut record["work"]["transaction"];
+    assert_eq!(j["phase"], "Replacing");
+    assert_eq!(j["stop_intent"], true);
+    assert_eq!(std::fs::read(&owner.paths.executable)?, NEW);
+    assert_eq!(service.state.running, RunningState::Stopped);
+    assert_eq!((service.stop_count, service.start_count), (1, 0));
+
+    let old_proof = owner.paths.proof(&old.record().proof)?;
+    let new_proof = owner.paths.proof(&new.record().proof)?;
+    for (path, inconsistent) in [
+        (old_proof, new.proof_bytes().to_vec()),
+        (new_proof, old.proof_bytes().to_vec()),
+        (owner.paths.artifact(old.artifact()), NEW.to_vec()),
+        (owner.paths.executable.clone(), b"unknown".to_vec()),
+        (
+            owner.paths.receipt.clone(),
+            serde_json::from_value(j["after"]["receipt"].clone())?,
+        ),
+        (
+            owner.paths.locator.clone(),
+            serde_json::from_value(j["after"]["locator"].clone())?,
+        ),
+        (
+            owner.paths.retained.clone(),
+            serde_json::from_value(j["retained_after"].clone())?,
+        ),
+    ] {
+        let original = std::fs::read(&path)?;
+        std::fs::write(&path, &inconsistent)?;
+        assert_replacing_refusal(owner, service)?;
+        assert_eq!(std::fs::read(&path)?, inconsistent);
+        std::fs::write(path, original)?;
+    }
+    for name in ["stage", "replacement"] {
+        let path = owner.paths.store.join(name);
+        assert!(!storage::exists(&path)?);
+        std::fs::write(&path, b"foreign")?;
+        assert_replacing_refusal(owner, service)?;
+        assert_eq!(std::fs::read(&path)?, b"foreign");
+        std::fs::remove_file(path)?;
+    }
+    let moved = owner.paths.store.join("moved-proofs");
+    std::fs::rename(&owner.paths.proofs, &moved)?;
+    std::os::unix::fs::symlink(&moved, &owner.paths.proofs)?;
+    assert_replacing_refusal(owner, service)?;
+    std::fs::remove_file(&owner.paths.proofs)?;
+    std::fs::rename(moved, &owner.paths.proofs)?;
+
+    // Even canonical, journal-owned receipt bytes must bind the authenticated artifact.
+    let receipt = std::fs::read(&owner.paths.receipt)?;
+    let wrong = Receipt::decode(&receipt)?
+        .with_executable_digest(blake3::hash(b"unrelated").to_hex().to_string())
+        .encode()?;
+    for side in ["before", "after"] {
+        let mut inconsistent = record.clone();
+        inconsistent["work"]["transaction"][side]["receipt"] = serde_json::to_value(&wrong)?;
+        if side == "before" {
+            std::fs::write(&owner.paths.receipt, &wrong)?;
+        }
+        std::fs::write(&owner.paths.journal, serde_json::to_vec(&inconsistent)?)?;
+        assert_replacing_refusal(owner, service)?;
+        std::fs::write(&owner.paths.receipt, &receipt)?;
+    }
+    record["work"]["transaction"]["service"]["running"] =
+        serde_json::to_value(RunningState::Unknown)?;
+    std::fs::write(&owner.paths.journal, serde_json::to_vec(&record)?)?;
+    assert_replacing_refusal(owner, service)?;
+    std::fs::write(&owner.paths.journal, &journal)?;
+
+    let identity = std::mem::replace(
+        &mut service.state.configuration_identity,
+        "edited unit".into(),
+    );
+    assert_replacing_refusal(owner, service)?;
+    service.state.configuration_identity = identity;
+    assert_eq!(
+        owner.recover_until(service, end())?,
+        Outcome::Recovered {
+            artifact: old.artifact().clone(),
+            action: RecoveryAction::RestoredPrevious,
+            live_ready: true,
+        }
+    );
+    assert_eq!(std::fs::read(&owner.paths.executable)?, OLD);
+    assert_eq!(owner.current_generation()?.record(), old.record());
+    assert_eq!(service.start_count, 1);
+    assert_eq!(service.state.enabled, EnabledState::Disabled);
+    assert!(matches!(
+        service.state.running,
+        RunningState::Running { .. }
+    ));
+    Ok(())
+}
+
+fn assert_replacing_refusal(owner: &mut UpgradeCoordinator, service: &mut Managed) -> Result<()> {
+    let journal = std::fs::read(&owner.paths.journal)?;
+    let installed = std::fs::read(&owner.paths.executable)?;
+    assert!(owner.recover_until(service, end()).is_err());
+    assert_eq!(std::fs::read(&owner.paths.executable)?, installed);
+    assert_eq!(std::fs::read(&owner.paths.journal)?, journal);
+    assert_eq!(service.state.running, RunningState::Stopped);
+    assert_eq!((service.stop_count, service.start_count), (1, 0));
+    Ok(())
 }
 
 #[test]

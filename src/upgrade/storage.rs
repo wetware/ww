@@ -192,6 +192,10 @@ pub fn rename(from: &Path, to: &Path) -> Result<()> {
     }
     checkpoint("rename.before")?;
     std::fs::rename(from, to).with_context(|| format!("replace {}", to.display()))?;
+    #[cfg(test)]
+    if from.file_name() == Some("replacement".as_ref()) && to.file_name() == Some("ww".as_ref()) {
+        checkpoint("native.executable.renamed")?;
+    }
     checkpoint("rename.after")?;
     sync_parent(to)?;
     // These paths normally share a parent. Moving across directories must also
@@ -523,12 +527,17 @@ impl Paths {
                 .create(&self.proofs)?;
             checkpoint("proof.directory.after")?;
         }
+        self.validate_proof_directory()?;
+        sync_parent(&self.proofs)
+    }
+
+    pub(super) fn validate_proof_directory(&self) -> Result<()> {
         directory(&self.proofs)?;
         ensure!(
             std::fs::symlink_metadata(&self.proofs)?.mode() & 0o077 == 0,
             "retained proof directory must be private"
         );
-        sync_parent(&self.proofs)
+        Ok(())
     }
 }
 

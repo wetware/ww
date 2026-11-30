@@ -105,6 +105,8 @@ fn disposable_upgrade_worker() -> Result<()> {
     let mut service = service::NativeService::new(&home);
     if std::env::var_os("WW_TEST_EXIT_BEFORE_STOP").is_some() {
         storage::faults::exit_on("native.phase.Ready");
+    } else if std::env::var_os("WW_TEST_EXIT_AFTER_EXECUTABLE_RENAME").is_some() {
+        storage::faults::exit_on("native.executable.renamed");
     }
     owner.operator_upgrade_until(&mut service, end(), || {
         Ok(UpgradeRequest {
@@ -114,6 +116,188 @@ fn disposable_upgrade_worker() -> Result<()> {
         })
     })?;
     anyhow::bail!("failing candidate unexpectedly committed")
+}
+
+/// B must be the CLI built from the source under test. The interrupted worker
+/// uses the real coordinator and manager. Both recovery commands use bin/ww.
+#[test]
+#[ignore = "requires disposable GNU ARM64 systemd and authenticated ELF fixtures"]
+fn disposable_recover_after_executable_rename() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let home = home()?;
+    let root = home.join(".ww");
+    let executable = root.join("bin/ww");
+    let journal = root.join("host-upgrade.json");
+    let old = bytes("WW_CONTAINMENT_OLD_ELF")?;
+    let candidate = bytes("WW_RECOVERY_CANDIDATE_ELF")?;
+    assert_ne!(old, candidate);
+    let before = signed_generation(&old, 1);
+    let after = signed_generation(&candidate, 2);
+    let records = || -> std::io::Result<Vec<Vec<u8>>> {
+        [
+            "installation.json",
+            "host-upgrade-retained.json",
+            "installed-release.json",
+            "identity",
+        ]
+        .iter()
+        .map(|p| std::fs::read(root.join(p)))
+        .collect()
+    };
+    let unit = home.join(".config/systemd/user/ww.service");
+    let definition = std::fs::read(&unit)?;
+    for running in [true, false] {
+        setup(&home, &old)?;
+        if !running {
+            manager(&["stop", "ww.service"])?;
+        }
+        let mut service = service::NativeService::new(&home);
+        let original = service.snapshot(end())?;
+        let ownership = std::fs::metadata(&executable)?;
+        let metadata_before = records()?;
+        let active_since = || {
+            manager(&[
+                "show",
+                "ww.service",
+                "-p",
+                "ActiveEnterTimestampMonotonic",
+                "--value",
+            ])
+        };
+        let last_activation = active_since()?;
+        let retained_path = UpgradeCoordinator::open(&home)?
+            .paths
+            .artifact(before.artifact());
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "upgrade::genuine_recovery_tests::disposable_upgrade_worker",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("WW_TEST_EXIT_AFTER_EXECUTABLE_RENAME", "1")
+            .status()?;
+        ensure!(
+            status.code() == Some(86),
+            "worker missed executable rename: {status}"
+        );
+
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&journal)?)?;
+        let tx = &value["work"]["transaction"];
+        assert_eq!(value["version"], 3);
+        assert_eq!(tx["phase"], "Replacing");
+        assert_eq!(tx["stop_intent"], true);
+        assert_eq!(tx["service"], serde_json::to_value(&original)?);
+        assert_eq!(
+            tx["before"]["generation"],
+            serde_json::to_value(before.record())?
+        );
+        assert_eq!(
+            tx["after"]["generation"],
+            serde_json::to_value(after.record())?
+        );
+        storage::verify(&retained_path, before.artifact())?;
+        storage::verify(&executable, after.artifact())?;
+        assert!(!root.join("bin/.ww-host-upgrade/replacement").try_exists()?);
+        assert_eq!(records()?, metadata_before);
+        let quiesced = service.snapshot(end())?;
+        assert_eq!(quiesced.running, RunningState::Stopped);
+        assert_eq!(tx["quiesced"], serde_json::to_value(quiesced)?);
+        assert_eq!(active_since()?, last_activation);
+        println!(
+            "worker exit=86 phase=Replacing installed={} retained={} original={original:?}",
+            after.artifact().digest,
+            before.artifact().digest
+        );
+
+        let cli = Command::new(&executable)
+            .args([
+                "upgrade",
+                "--release",
+                &after.record().transport_root,
+                "--timeout-secs",
+                "120",
+                "--json",
+            ])
+            .output()?;
+        println!(
+            "installed B recovery: {}",
+            String::from_utf8_lossy(&cli.stdout)
+        );
+        ensure!(cli.status.success(), "installed B recovery failed: {cli:?}");
+        let result: serde_json::Value = serde_json::from_slice(&cli.stdout)?;
+        assert_eq!(result["outcome"]["action"], "restored-previous");
+        assert_eq!(
+            result["outcome"]["artifact"],
+            serde_json::to_value(before.artifact())?
+        );
+        assert_eq!(result["outcome"]["live_ready"], running);
+        assert!(result["selected_artifact"].is_null());
+        assert!(!journal.try_exists()?);
+        let restored = service.snapshot(end())?;
+        assert_eq!(restored.enabled, original.enabled);
+        assert_eq!(
+            restored.configuration_identity,
+            original.configuration_identity
+        );
+        assert_eq!(std::fs::read(&unit)?, definition);
+        assert_eq!(records()?, metadata_before);
+        assert_eq!(std::fs::read(&executable)?, old);
+        let md = std::fs::symlink_metadata(&executable)?;
+        assert!(md.is_file() && md.nlink() == 1);
+        assert_eq!(
+            (md.uid(), md.gid(), md.mode()),
+            (ownership.uid(), ownership.gid(), ownership.mode())
+        );
+        if running {
+            service.verify_ready(&restored, end())?;
+            let RunningState::Running { pid } = restored.running else {
+                anyhow::bail!("restored A is stopped")
+            };
+            let process = std::fs::metadata(format!("/proc/{pid}/exe"))?;
+            assert_eq!((md.dev(), md.ino()), (process.dev(), process.ino()));
+        } else {
+            assert_eq!(restored.running, RunningState::Stopped);
+            assert_eq!(active_since()?, last_activation);
+        }
+        let retry = Command::new(&executable)
+            .args([
+                "upgrade",
+                "--recover-only",
+                "--release",
+                &before.record().transport_root,
+                "--timeout-secs",
+                "120",
+                "--json",
+            ])
+            .output()?;
+        let refused: serde_json::Value = serde_json::from_slice(&retry.stdout)?;
+        assert_eq!(retry.status.code(), Some(1));
+        assert!(refused["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no pending native transaction"));
+        assert!(!journal.try_exists()?);
+        assert_eq!(std::fs::metadata(&executable)?.ino(), md.ino());
+        assert_eq!(service.snapshot(end())?, restored);
+        assert_eq!(records()?, metadata_before);
+        assert_eq!(
+            UpgradeCoordinator::open(&home)?
+                .current_generation()?
+                .record(),
+            before.record()
+        );
+        println!(
+            "installed A retry: {}restored={restored:?} uid={} gid={} mode={:o} inode={}",
+            String::from_utf8_lossy(&retry.stdout),
+            md.uid(),
+            md.gid(),
+            md.mode(),
+            md.ino()
+        );
+    }
+    Ok(())
 }
 
 /// Run this and the resume test on opposite sides of a guest reboot. The

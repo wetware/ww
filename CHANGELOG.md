@@ -101,6 +101,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   pending authenticated selection, compatibility, and native restart admission.
 
 ### Fixed
+- Authenticate the installed Host and restore the exact retained Host after an updater
+  exits between executable rename and directory sync. Inconsistent `Replacing`
+  evidence leaves the journal pending (#739).
 - Recover a pre-stop Host upgrade journal after systemd restarts the authenticated Host
   under a new PID. Keep the journal pending if readiness verification fails (#739).
 - Align shell installer status messages and let Kubo alone render transfer progress.
