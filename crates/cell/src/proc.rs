@@ -868,6 +868,12 @@ fn configure_process_filesystem(
     filesystem_scope: cache::FsScope,
     setup: cache::ForegroundTransaction,
 ) -> Result<PreparedProcessFilesystem> {
+    #[cfg(any(test, feature = "test-support"))]
+    filesystem_scope.test_event(
+        cache::FilesystemOperation::ProcessSetup,
+        cache::FsTestStage::Started,
+        None,
+    );
     crate::fs_intercept::install_native_filesystem_hook(
         &mut wasi_builder,
         Arc::clone(&filesystem_resources),
@@ -2084,7 +2090,7 @@ impl Proc {
         let setup_resources = Arc::clone(&filesystem_resources);
         let setup_context = setup.continuation();
         let filesystem = setup
-            .run_blocking(cache::FilesystemOperation::ProcessSetup, move || {
+            .run_process_setup(&filesystem_scope, move || {
                 configure_process_filesystem(
                     wasi_builder,
                     cid_tree_staging,
@@ -2093,41 +2099,37 @@ impl Proc {
                     setup_context,
                 )
             })
-            .await
-            .map_err(|error| anyhow!(error))?;
+            .await?;
 
         #[cfg(test)]
         if fail_after_filesystem_setup {
             return Err(anyhow!("injected failure after process filesystem setup"));
         }
 
-        let state = filesystem.install(|filesystem| {
-            let filesystem = filesystem?;
-            Ok::<_, anyhow::Error>(ComponentRunStates {
-                wasi_ctx: filesystem.wasi,
-                resource_table: ResourceTable::new(),
-                granted_transport,
-                cache_mode,
-                filesystem_scope,
-                filesystem_resources,
-                _filesystem_owner: filesystem_owner,
-                cid_tree,
-                fs_descriptors: crate::fs_intercept::DescriptorContexts::default(),
-                fuel_scheduler,
-                fuel_metrics: runtime_engine.fuel_metrics().writer(),
-                terminal_sample: None,
-                epoch_clock,
-                opened_epoch,
-                fuel_observer,
-                fuel_inspector: None,
-                wasi_exit: false,
-                process_polls: Arc::default(),
-                calling_host_poll: 0,
-                activation: WasmActivation::Fresh,
-                kernel_startup: KernelStartup::Initializing,
-                kernel_ready_gate,
-            })
-        })?;
+        let state = filesystem.install(|filesystem| ComponentRunStates {
+            wasi_ctx: filesystem.wasi,
+            resource_table: ResourceTable::new(),
+            granted_transport,
+            cache_mode,
+            filesystem_scope,
+            filesystem_resources,
+            _filesystem_owner: filesystem_owner,
+            cid_tree,
+            fs_descriptors: crate::fs_intercept::DescriptorContexts::default(),
+            fuel_scheduler,
+            fuel_metrics: runtime_engine.fuel_metrics().writer(),
+            terminal_sample: None,
+            epoch_clock,
+            opened_epoch,
+            fuel_observer,
+            fuel_inspector: None,
+            wasi_exit: false,
+            process_polls: Arc::default(),
+            calling_host_poll: 0,
+            activation: WasmActivation::Fresh,
+            kernel_startup: KernelStartup::Initializing,
+            kernel_ready_gate,
+        });
 
         drop(setup);
 
@@ -6002,5 +6004,9 @@ mod tests {
     include!("proc_fuel_publication_tests.rs");
     include!("proc_fuel_inspector_tests.rs");
     include!("proc_handoff_tests.rs");
+    mod setup_completion {
+        include!("proc_setup_completion_tests.rs");
+    }
+
     include!("proc_terminal_p3_tests.rs");
 }
