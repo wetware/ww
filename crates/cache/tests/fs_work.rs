@@ -300,7 +300,6 @@ async fn admitted_operation_can_submit_internal_stages_after_owner_close() {
         .try_cleanup_transaction(host.try_logical_io().unwrap(), &[&scope])
         .unwrap();
     let phase = transaction.try_cleanup_phase().unwrap();
-    let continuation = transaction.continuation();
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let cleaned = Arc::new(AtomicBool::new(false));
@@ -308,10 +307,10 @@ async fn admitted_operation_can_submit_internal_stages_after_owner_close() {
     let operation_cleaned = Arc::clone(&cleaned);
     let operation = tokio::spawn(async move {
         transaction
-            .run_operation(FilesystemOperation::FileStage, async move {
+            .run_staged_operation(FilesystemOperation::FileStage, move |stages| async move {
                 entered_tx.send(()).unwrap();
                 release_rx.await.unwrap();
-                continuation
+                stages
                     .run_blocking(FilesystemOperation::FileStage, move || {
                         operation_scope
                             .own_cleanup_from_phase(
@@ -326,7 +325,7 @@ async fn admitted_operation_can_submit_internal_stages_after_owner_close() {
                         7_u8
                     })
                     .await
-                    .map(|envelope| envelope.into_inner())
+                    .map(|(_, envelope)| envelope.into_inner())
             })
             .await
     });

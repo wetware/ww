@@ -293,6 +293,7 @@ impl HostResources {
             inner: Arc::new(ForegroundTransactionInner {
                 logical: Some(logical),
                 producer,
+                producer_active: AtomicBool::new(false),
                 cleanup_authorized: cleanup_bearing,
                 work,
                 driver: self.driver.clone(),
@@ -419,9 +420,24 @@ pub(crate) struct ForegroundTransactionInner {
     // Drop L and F before the final root receipt can make cleanup ready.
     logical: Option<LogicalIoPermit>,
     producer: ForegroundProducerPermit,
+    producer_active: AtomicBool,
     cleanup_authorized: bool,
     work: Vec<FsWorkToken>,
     driver: HostFsDriver,
+}
+
+/// Held by the native backend, independently of its waiter and result receipt.
+pub(crate) struct ActiveProducer {
+    pub(crate) transaction: ForegroundTransaction,
+}
+
+impl Drop for ActiveProducer {
+    fn drop(&mut self) {
+        self.transaction
+            .inner
+            .producer_active
+            .store(false, Ordering::Release);
+    }
 }
 
 impl Clone for ForegroundTransaction {
@@ -463,10 +479,23 @@ impl ForegroundTransaction {
             inner: Arc::new(ForegroundTransactionInner {
                 logical: None,
                 producer,
+                producer_active: AtomicBool::new(false),
                 cleanup_authorized,
                 work,
                 driver,
             }),
+        })
+    }
+
+    pub(crate) fn claim_producer(&self) -> Result<ActiveProducer, crate::FsWorkError> {
+        self.inner
+            .producer_active
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| {
+                crate::FsWorkError::new("filesystem transaction already has an active producer")
+            })?;
+        Ok(ActiveProducer {
+            transaction: self.clone(),
         })
     }
 
