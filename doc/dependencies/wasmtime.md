@@ -2,7 +2,7 @@
 
 Wetware pins `wasmtime`, `wasmtime-wasi`, and `wasmtime-wasi-io` 48.0.1 from
 [wetware/wasmtime](https://github.com/wetware/wasmtime) at
-`ce8578fee479358d3c238f764e5c88080e87a6b2`. This revision includes the descriptor-factory
+`9db1906791e6e270ded613803949861330d2c179`. This revision includes the descriptor-factory
 backport at `96e45d8b025aac7a5aea5aa505bd73826996919d`, synchronized fuel in the
 Cranelift epoch slow path, the opt-in sparse fuel checkpoint profile, and
 `Store::fuel_refill_hook_async` for synchronized positive-refill settlement.
@@ -52,6 +52,13 @@ retain ownership through installation or disposal. Terminal streams can retain
 backing content while their native descriptor remains live, without retaining
 active admission.
 
+P3 file-stream chunks order native entry against the initiating filesystem root.
+Stream destruction aborts a queued read, write, or append and releases its
+admission before Tokio dequeues the captured closure. A chunk that entered native
+execution retains its admission through actual completion, terminal delivery, and
+late failure reporting. Ordinary stream teardown remains distinct from root
+closure. Closing one root does not cancel a sibling root.
+
 All three crates are patched to the same revision so Wasmtime types and WASI
 I/O resources resolve from one coherent source graph. The standalone `fuzz`
 workspace repeats the same three patches because it does not inherit the root
@@ -63,7 +70,7 @@ In the dependency checkout, run the filesystem lifecycle tests:
 
 ```sh
 cargo test -p wasmtime-wasi filesystem::
-cargo test -p wasmtime-wasi p3::filesystem::lifecycle_tests
+cargo test -p wasmtime-wasi p3::filesystem::
 ```
 
 In Wetware, verify source provenance and the host build:
@@ -86,8 +93,8 @@ The consumer regressions cover actual shared-generation child inheritance,
 explicit preserving native duplication, abandoned prepared results, table-full
 installation, independent-generation cleanup, admission and cancellation.
 The native-P3 fixture exercises the production interceptor with isolated staging.
-A single guest witness combining a shared generation, gated running Wasmtime
-worker, eviction, Store destruction, and final cleanup remains unavailable:
-Wasmtime's worker gate is private to its unit tests. The fork qualification and
-consumer tests cover those boundaries separately; they do not constitute that
-combined witness. No new worker instrumentation or fork changes are included.
+Its single-worker schedule covers unpolled and queued read, write, and append
+teardown. The test retains the unlinked native file through cleanup, releases the
+worker, drains the queue, and verifies that no backend effect appears afterward.
+Wasmtime's private worker gate separately covers entered native execution, late
+success and failure, status loss, and operation release.

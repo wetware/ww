@@ -98,6 +98,13 @@ async fn write_file(file: &Descriptor, bytes: &[u8], append: bool) {
     result.expect("file write completion");
 }
 
+fn signal_ready_and_wait() {
+    std::io::stdout().write_all(b"R").unwrap();
+    std::io::stdout().flush().unwrap();
+    let mut go = [0];
+    std::io::Read::read_exact(&mut std::io::stdin(), &mut go).unwrap();
+}
+
 async fn assert_mutation_flags(base: &Descriptor, directory_name: &str) {
     // Reject every nonempty combination before any file contents are requested.
     for mask in 1..32 {
@@ -430,6 +437,57 @@ impl exports::wasi::cli::run::Guest for Fixture {
                 let child = open_file(&nested, "child").await;
                 if read_file(&child).await != b"nested child" {
                     return Err(());
+                }
+            }
+            Some(
+                mode @ ("queued-write" | "queued-append" | "queued-read" | "before-read"
+                | "before-write" | "before-append"),
+            ) => {
+                let preopens = wasip3::filesystem::preopens::get_directories();
+                let tmp = &preopens.iter().find(|(_, path)| path == "/tmp").unwrap().0;
+                let file = tmp
+                    .open_at(
+                        PathFlags::empty(),
+                        "probe.txt".into(),
+                        OpenFlags::CREATE,
+                        DescriptorFlags::WRITE | DescriptorFlags::READ,
+                    )
+                    .await
+                    .unwrap();
+                if mode == "queued-read" || mode == "before-read" {
+                    write_file(&file, b"sentinel", false).await;
+                    let old = wasip3::filesystem::types::NewTimestamp::Timestamp(
+                        wasip3::clocks::system_clock::Instant {
+                            seconds: 1_000_000,
+                            nanoseconds: 0,
+                        },
+                    );
+                    file.set_times(old, wasip3::filesystem::types::NewTimestamp::NoChange)
+                        .await
+                        .unwrap();
+                }
+                match mode {
+                    "before-read" => {
+                        let (_reader, _completion) = file.read_via_stream(0);
+                        signal_ready_and_wait();
+                    }
+                    "before-write" | "before-append" => {
+                        let (_writer, reader) = wasip3::wit_stream::new();
+                        let _completion = if mode == "before-append" {
+                            file.append_via_stream(reader)
+                        } else {
+                            file.write_via_stream(reader, 0)
+                        };
+                        signal_ready_and_wait();
+                    }
+                    "queued-read" => {
+                        signal_ready_and_wait();
+                        read_file(&file).await;
+                    }
+                    _ => {
+                        signal_ready_and_wait();
+                        write_file(&file, b"AFTER-DROP", mode == "queued-append").await;
+                    }
                 }
             }
             Some("scratch") => {

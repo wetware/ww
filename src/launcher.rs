@@ -893,6 +893,7 @@ mod tests {
     mod download;
     mod kubo;
     mod listing;
+    mod queued_stream;
 
     use super::*;
     use futures::FutureExt;

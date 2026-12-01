@@ -811,6 +811,11 @@ impl FsWorkToken {
     pub(crate) fn record_failure(&self, error: FsWorkError) {
         self.state.fail(error, false);
     }
+
+    /// Record a native operation failure whose result receiver no longer exists.
+    pub fn record_abandoned_failure(&self, error: impl Into<String>) {
+        self.state.fail(FsWorkError::new(error), false);
+    }
 }
 
 impl Drop for FsWorkToken {
