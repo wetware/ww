@@ -19,6 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Verify that queued filesystem work retains Host logical and foreground
+  capacity after waiter drop and releases both permits after backend settlement (#920).
 - Build the native P3 launcher test fixture with the PID0 boot interface so
   filesystem lifecycle tests reach their native and Kubo client witnesses (#785).
 - Skip queued process filesystem setup when the initiating Cell closes before
