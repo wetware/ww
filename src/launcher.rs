@@ -1057,52 +1057,15 @@ mod tests {
     fn native_kernel_fixture_component(
         runtime_engine: &cell::engine::RuntimeEngine,
     ) -> Arc<wasmtime::component::Component> {
-        use wasm_encoder::{
-            ComponentImportSection, ComponentSection, ComponentTypeRef, ComponentTypeSection,
-            ComponentValType, InstanceType, TypeBounds,
-        };
-
-        let artifact = std::env::var_os("WW_NATIVE_P3_FIXTURE")
+        let artifact = std::env::var_os("WW_NATIVE_P3_KERNEL_FIXTURE")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("target/native-p3-fixture/wasm32-wasip3/release/native_p3_fixture.wasm")
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+                    "target/native-p3-fixture/kernel/wasm32-wasip3/release/native_p3_fixture.wasm",
+                )
             });
-        let mut bytes = std::fs::read(&artifact)
+        let bytes = std::fs::read(&artifact)
             .unwrap_or_else(|error| panic!("read {}: {error}", artifact.display()));
-        let types = wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
-            .validate_all(&bytes)
-            .expect("valid native P3 fixture");
-        let readiness_type = types.as_ref().component_type_count();
-
-        // These filesystem tests need the kernel's CidTree. Add the kernel-only
-        // readiness contract to the in-memory fixture without changing its code
-        // or the ordinary Cell artifact. The guest does not call this import.
-        let mut readiness = InstanceType::new();
-        readiness
-            .ty()
-            .defined_type()
-            .enum_type(["stale-generation"]);
-        readiness.export("ready-error", ComponentTypeRef::Type(TypeBounds::Eq(0)));
-        readiness
-            .ty()
-            .defined_type()
-            .result(None, Some(ComponentValType::Type(1)));
-        readiness
-            .ty()
-            .function()
-            .params(std::iter::empty::<(&str, ComponentValType)>())
-            .result(Some(ComponentValType::Type(2)));
-        readiness.export("kernel-ready", ComponentTypeRef::Func(3));
-        let mut types = ComponentTypeSection::new();
-        types.instance(&readiness);
-        types.append_to_component(&mut bytes);
-        let mut imports = ComponentImportSection::new();
-        imports.import(
-            "wetware:kernel-runtime/readiness@1.0.0",
-            ComponentTypeRef::Instance(readiness_type),
-        );
-        imports.append_to_component(&mut bytes);
         Arc::new(
             cell::engine::compile_component(&runtime_engine.engine(), &bytes)
                 .unwrap_or_else(|error| panic!("load {}: {error}", artifact.display())),

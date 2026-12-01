@@ -14,7 +14,7 @@ Usage: scripts/build_wasip3_component.sh \
   --name NAME \
   --manifest PATH \
   --artifact FILE_STEM \
-  [--package PACKAGE] \
+  [--package PACKAGE] [--features FEATURES] \
   [--target-dir PATH] \
   [--output PATH] \
   --allow-import VERSIONED_INTERFACE [...]
@@ -29,6 +29,7 @@ name=""
 manifest=""
 artifact_stem=""
 package=""
+features=""
 target_dir=""
 output=""
 allowed_imports=()
@@ -45,6 +46,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --artifact)
       artifact_stem="${2:-}"
+      shift 2
+      ;;
+    --features)
+      features="${2:-}"
       shift 2
       ;;
     --package)
@@ -174,6 +179,10 @@ cargo_args=(
   --target wasm32-wasip3
   --release
 )
+
+if [[ -n "$features" ]]; then
+  cargo_args+=(--features "$features")
+fi
 
 if [[ -n "$package" ]]; then
   cargo_args+=(--package "$package")

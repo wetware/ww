@@ -10,6 +10,24 @@ wit_bindgen::generate!({
     generate_all,
 });
 
+#[cfg(feature = "kernel")]
+mod kernel {
+    wit_bindgen::generate!({
+        path: "../../../std/kernel/wit",
+        world: "pid0",
+        generate_all,
+    });
+
+    impl exports::wetware::kernel_runtime::boot::Guest for super::Fixture {
+        fn initialize() -> Result<(), ()> {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "kernel")]
+kernel::export!(Fixture with_types_in kernel);
+
 struct Fixture;
 
 async fn write_and_close(mut writer: StreamWriter<u8>, bytes: Vec<u8>) {
@@ -419,6 +437,8 @@ impl exports::wetware::transport::fixture::Guest for Fixture {
 
 impl exports::wasi::cli::run::Guest for Fixture {
     async fn run() -> Result<(), ()> {
+        #[cfg(feature = "kernel")]
+        kernel::wetware::kernel_runtime::readiness::kernel_ready().map_err(|_| ())?;
         match std::env::args().nth(1).as_deref() {
             Some("cold-file") => {
                 let image = fs::read("/known.txt").map_err(|_| ())?;
