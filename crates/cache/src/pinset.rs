@@ -928,7 +928,10 @@ mod tests {
         };
         started.await;
         waiter.abort();
-        let _ = waiter.await;
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        let completion = fixture.cache.completion();
+        drop(fixture.cache);
+        assert!(futures::poll!(Box::pin(completion.wait())).is_pending());
         pinner.release.notify_one();
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -942,6 +945,7 @@ mod tests {
         .await
         .expect("accepted path write and rollback must finish after waiter cancellation");
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        assert_eq!(completion.wait().await, Ok(()));
     }
 
     #[tokio::test]
@@ -1852,7 +1856,7 @@ fn remove_materialized_path(path: &Path) -> io::Result<()> {
 
 async fn fetch_to_path_atomically(
     filesystem_scope: &FsScope,
-    stages: crate::FsBlockingStages,
+    stages: crate::fs_work::FsBlockingStages,
     pinner: &dyn Pinner,
     cid: &Cid,
     subpath: Option<&str>,

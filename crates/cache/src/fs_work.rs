@@ -1119,7 +1119,7 @@ impl FsScope {
 
 /// Authority for serial blocking stages inside one retained async operation.
 /// Each submission moves the handle into the future. Only completion returns it.
-pub struct FsBlockingStages {
+pub(crate) struct FsBlockingStages {
     producer: Arc<ActiveProducer>,
 }
 
@@ -1128,7 +1128,7 @@ impl FsBlockingStages {
         &self.producer.transaction
     }
 
-    pub async fn run_blocking<T, F>(
+    pub(crate) async fn run_blocking<T, F>(
         self,
         kind: FilesystemOperation,
         operation: F,
@@ -1221,6 +1221,9 @@ impl ForegroundTransaction {
         });
     }
 
+    /// Runs one native operation. Await its result before submitting the next
+    /// stage on this transaction. Submissions on another continuation while
+    /// this operation is active return an error, including after waiter cancellation.
     pub async fn run_operation<T, E, F>(
         &self,
         kind: FilesystemOperation,
@@ -1238,7 +1241,7 @@ impl ForegroundTransaction {
     /// Runs a retained coordinator with explicit authority for serial blocking stages.
     /// A clone of the original transaction cannot submit while the coordinator
     /// or any accepted child still owns the producer.
-    pub async fn run_staged_operation<T, E, F, Fut>(
+    pub(crate) async fn run_staged_operation<T, E, F, Fut>(
         &self,
         kind: FilesystemOperation,
         operation: F,
@@ -1486,6 +1489,107 @@ impl FsCompletion {
 mod tests {
     use super::*;
     use crate::{HostFsOwner, HostLimits};
+
+    #[tokio::test]
+    async fn admitted_operation_can_submit_internal_stages_after_owner_close() {
+        use std::sync::atomic::AtomicBool;
+        let (_host_owner, host) = HostFsOwner::start(
+            tokio::runtime::Handle::current(),
+            HostLimits::new(1, 2, 8).unwrap(),
+        )
+        .unwrap();
+        let (scope, owner, finalizer, completion) = host.try_filesystem_scope().unwrap();
+        let transaction = host
+            .try_cleanup_transaction(host.try_logical_io().unwrap(), &[&scope])
+            .unwrap();
+        let phase = transaction.try_cleanup_phase().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let operation_scope = scope.clone();
+        let operation_cleaned = Arc::clone(&cleaned);
+        let operation = tokio::spawn(async move {
+            transaction
+                .run_staged_operation(FilesystemOperation::FileStage, move |stages| async move {
+                    entered_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    stages
+                        .run_blocking(FilesystemOperation::FileStage, move || {
+                            operation_scope
+                                .own_cleanup_from_phase(
+                                    phase,
+                                    FilesystemOperation::ProcessCleanup,
+                                    move || {
+                                        operation_cleaned.store(true, Ordering::SeqCst);
+                                        Ok(())
+                                    },
+                                )
+                                .unwrap();
+                            7_u8
+                        })
+                        .await
+                        .map(|(_, envelope)| envelope.into_inner())
+                })
+                .await
+        });
+
+        entered_rx.await.unwrap();
+        drop(owner);
+        assert_eq!(scope.try_work().unwrap_err().kind(), AdmissionKind::Closed);
+        let finalizer_task = tokio::spawn(finalizer.run());
+        release_tx.send(()).unwrap();
+
+        assert_eq!(operation.await.unwrap().unwrap().into_inner().unwrap(), 7);
+        assert_eq!(finalizer_task.await.unwrap(), Ok(()));
+        assert_eq!(completion.wait().await, Ok(()));
+        assert!(cleaned.load(Ordering::SeqCst));
+        assert!(host.try_foreground().is_ok());
+    }
+
+    #[tokio::test]
+    async fn abandoned_blocking_stage_outlives_coordinator_and_cancelled_drain() {
+        const STAGE: FilesystemOperation = FilesystemOperation::FileStage;
+        let (mut owner, host) = HostFsOwner::start(
+            tokio::runtime::Handle::current(),
+            HostLimits::new(1, 2, 1).unwrap(),
+        )
+        .unwrap();
+        let (scope, root, finalizer, completion) = host.try_filesystem_scope().unwrap();
+        let tx = host
+            .try_cleanup_transaction(host.try_logical_io().unwrap(), &[&scope])
+            .unwrap();
+        let (release, wait) = oneshot::channel();
+        let (disposed, disposal) = oneshot::channel::<()>();
+        let result = tx
+            .run_staged_operation(STAGE, move |stages| async move {
+                let (entered, seen) = oneshot::channel();
+                let mut stage = Box::pin(stages.run_blocking(STAGE, move || {
+                    entered.send(()).unwrap();
+                    wait.blocking_recv().unwrap();
+                    disposed
+                }));
+                assert!(futures::poll!(&mut stage).is_pending());
+                seen.await.unwrap();
+                drop(stage);
+                Ok::<_, ()>(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.into_inner(), Ok(()));
+        drop(root);
+        let mut drain = Box::pin(owner.drain());
+        assert!(futures::poll!(&mut drain).is_pending());
+        drop(drain);
+        assert!(tx.run_blocking(STAGE, || ()).await.is_err());
+        assert!(futures::poll!(Box::pin(owner.drain())).is_pending());
+        release.send(()).unwrap();
+        assert!(disposal.await.is_err());
+        tx.run_blocking(STAGE, || ()).await.unwrap().dispose();
+        drop(tx);
+        owner.drain().await.unwrap();
+        finalizer.run().await.unwrap();
+        assert_eq!(completion.wait().await, Ok(()));
+    }
 
     async fn snapshot(completion: &FsCompletion) -> FsSnapshot {
         // The reaper can hold the lifecycle lock while checking readiness.

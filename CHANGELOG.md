@@ -137,6 +137,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Reject overlapping native filesystem submissions under one foreground transaction.
+  Canceling a waiter leaves the producer occupied until native work finishes (#841).
+
 - Retain the Host filesystem drain across waiter cancellation. Ordinary service
   shutdown waits for driver drain and reaper join.
   Emergency service shutdown returns the filesystem owner for later drain (#842).

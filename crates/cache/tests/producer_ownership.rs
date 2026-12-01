@@ -81,45 +81,55 @@ async fn cancelled_waiter_cannot_reuse_an_active_native_producer() {
 }
 
 #[tokio::test]
-async fn abandoned_blocking_stage_outlives_coordinator_and_cancelled_drain() {
-    let (mut owner, host) = HostFsOwner::start(
-        tokio::runtime::Handle::current(),
-        HostLimits::new(1, 2, 1).unwrap(),
-    )
-    .unwrap();
-    let (scope, root, finalizer, completion) = host.try_filesystem_scope().unwrap();
-    let tx = host
-        .try_cleanup_transaction(host.try_logical_io().unwrap(), &[&scope])
+async fn driver_runtime_loss_preserves_native_receipt_through_payload_disposal() {
+    // shutdown_background cancels the driver task while the native closure stays gated.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
         .unwrap();
+    let (owner, host) =
+        HostFsOwner::start(runtime.handle().clone(), HostLimits::new(1, 2, 1).unwrap()).unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let driver_thread = std::thread::spawn(move || {
+        let _ = runtime.block_on(stopped);
+        runtime.shutdown_background();
+    });
+    let (scope, root, finalizer, _) = host.try_filesystem_scope().unwrap();
+    let tx = host
+        .try_foreground_transaction(host.try_logical_io().unwrap(), &[&scope])
+        .unwrap();
+    let (entered, seen) = oneshot::channel();
     let (release, wait) = oneshot::channel();
-    let (disposed, disposal) = oneshot::channel::<()>();
-    let result = tx
-        .run_staged_operation(STAGE, move |stages| async move {
-            let (entered, seen) = oneshot::channel();
-            let mut stage = Box::pin(stages.run_blocking(STAGE, move || {
-                entered.send(()).unwrap();
-                wait.blocking_recv().unwrap();
-                disposed
-            }));
-            assert!(futures::poll!(&mut stage).is_pending());
-            seen.await.unwrap();
-            drop(stage);
-            Ok::<_, ()>(())
+    let (disposed, mut disposal) = oneshot::channel::<()>();
+    scope
+        .own_cleanup(FilesystemOperation::ProcessCleanup, move || {
+            assert_eq!(
+                disposal.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
+            Ok(())
+        })
+        .unwrap();
+    let waiter = tokio::spawn(async move {
+        tx.run_blocking(STAGE, move || {
+            entered.send(()).unwrap();
+            wait.blocking_recv().unwrap();
+            disposed
         })
         .await
-        .unwrap();
-    assert_eq!(result.into_inner(), Ok(()));
+    });
+    deadline(seen).await.unwrap();
     drop(root);
-    let mut drain = Box::pin(owner.drain());
-    assert!(futures::poll!(&mut drain).is_pending());
-    drop(drain);
-    assert_busy(deadline(tx.run_blocking(STAGE, || ())).await);
-    assert!(futures::poll!(Box::pin(owner.drain())).is_pending());
+    stop.send(()).unwrap();
+    driver_thread.join().unwrap();
+    assert!(deadline(waiter).await.unwrap().is_err());
+    let mut cleanup = Box::pin(finalizer.run());
+    assert!(futures::poll!(&mut cleanup).is_pending());
+    assert_eq!(
+        host.try_foreground().unwrap_err().kind(),
+        AdmissionKind::ForegroundProducer
+    );
     release.send(()).unwrap();
-    assert!(deadline(disposal).await.is_err());
-    tx.run_blocking(STAGE, || ()).await.unwrap().dispose();
-    drop(tx);
-    deadline(owner.drain()).await.unwrap();
-    deadline(finalizer.run()).await.unwrap();
-    assert_eq!(completion.wait().await, Ok(()));
+    deadline(cleanup).await.unwrap();
+    assert!(host.try_foreground().is_ok());
+    deadline(owner.shutdown()).await.unwrap();
 }
