@@ -930,6 +930,9 @@ mod tests {
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
         let completion = fixture.cache.completion();
+        // Keep the reaper out of the staging directory until the coordinator
+        // has removed its partial file after owner closure.
+        let hold_cleanup = fixture.cache.scope.try_work().unwrap();
         drop(fixture.cache);
         assert!(futures::poll!(Box::pin(completion.wait())).is_pending());
         pinner.release.notify_one();
@@ -945,6 +948,7 @@ mod tests {
         .await
         .expect("accepted path write and rollback must finish after waiter cancellation");
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        drop(hold_cleanup);
         assert_eq!(completion.wait().await, Ok(()));
     }
 
