@@ -76,6 +76,17 @@ The import grants no object-capability authority. A component must declare the
 `wetware:routing/key@0.1.0` import to receive its bindings. Components that do
 not declare it instantiate normally. The Rust wrapper crate is `routing-key`.
 
+### wetware:kernel-runtime/boot@1.0.0 (PID0 export)
+
+Every R2 kernel exports this component interface with the synchronous WIT
+signature `initialize: func() -> result`. Both result arms have unit payloads.
+The Host checks this exact version and signature before executing component
+start functions. After instantiation the Host invokes the export once. Returning
+`ok` authorizes command entry. Returning `err` or trapping fails startup.
+The 30-second PID0 startup budget includes initial fuel admission, instantiation,
+the export call, and the command's first successful readiness commit.
+Ordinary Cells keep their existing command ABI.
+
 ### wetware:kernel-runtime/readiness@1.0.0 (private PID0 ABI)
 
 This interface is installed only when the host instantiates the trusted PID0

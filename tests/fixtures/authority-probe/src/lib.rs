@@ -1487,6 +1487,16 @@ impl Guest for AuthorityProbe {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", feature = "gate2b-root"))]
+impl gate2b_root_runtime::exports::wetware::kernel_runtime::boot::Guest for AuthorityProbe {
+    fn initialize() -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "gate2b-root"))]
+gate2b_root_runtime::export!(AuthorityProbe with_types_in gate2b_root_runtime);
+
 system::export!(AuthorityProbe);
 
 #[cfg(test)]

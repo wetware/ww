@@ -134,7 +134,7 @@ fn set_policy(
 }
 
 pub(super) async fn install(
-    policy: BootPolicy,
+    policy: &BootPolicy,
     peer_id: &[u8],
     runtime: system_capnp::runtime::Client,
     listener: system_capnp::vat_listener::Client,

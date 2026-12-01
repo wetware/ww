@@ -2005,7 +2005,7 @@ mod tests {
         "/api/v0/block/get",
         "/api/v0/block/get",
     ];
-    const ROOT: &str = "bafybeidpy7qr6ny6gz7tjqnj4kfnr6inigfle3boepq6afg6uzuc5h4tf4";
+    const ROOT: &str = "bafybeib2uokf3qczq2liemzd5rdvyuzyyl2g7c4sqvuxg7vrodwhbk7lru";
 
     async fn frozen_root(cid: &str) -> FrozenMount {
         let (client, _, _requests, shutdown, server) = recording_kubo().await;
@@ -3397,7 +3397,12 @@ mod tests {
     // Match the accepted production fixture's import declarations. These WAT
     // variants change only the member/type being challenged, and a trapping
     // start proves both preparation paths stop before guest instantiation.
-    fn preparation_component(transport: &str, readiness: &str, command: &str) -> Vec<u8> {
+    fn preparation_component(
+        transport: &str,
+        readiness: &str,
+        boot: &str,
+        command: &str,
+    ) -> Vec<u8> {
         wat::parse_str(format!(
             r#"(component
             {transport}
@@ -3405,8 +3410,10 @@ mod tests {
             (core module $module
                 (func $start unreachable)
                 (start $start)
+                (func (export "initialize") (result i32) i32.const 0)
                 (func (export "run") unreachable))
             (core instance $instance (instantiate $module))
+            {boot}
             {command})"#
         ))
         .unwrap()
@@ -3423,6 +3430,10 @@ mod tests {
             (type $error (enum "stale-generation"))
             (export "ready-error" (type $ready-error (eq $error)))
             (export "kernel-ready" (func (result (result (error $ready-error)))))))"#;
+    const PREPARATION_BOOT: &str = r#"
+        (func $initialize (result (result)) (canon lift (core func $instance "initialize")))
+        (instance (export (interface "wetware:kernel-runtime/boot@1.0.0"))
+            (export "initialize" (func $initialize)))"#;
     const PREPARATION_COMMAND: &str = r#"
         (func $run async (result (result))
             (canon lift (core func $instance "run") async))
@@ -3445,6 +3456,7 @@ mod tests {
         let valid = preparation_component(
             PREPARATION_TRANSPORT,
             PREPARATION_READINESS,
+            PREPARATION_BOOT,
             PREPARATION_COMMAND,
         );
         let (valid_blocks, valid_root, valid_file) = PreparationBlocks::kernel(valid.clone());
@@ -3454,11 +3466,12 @@ mod tests {
             valid_root,
             Valid(valid_file),
         )];
-        for (name, transport, readiness, command, member) in [
+        for (name, transport, readiness, boot, command, member) in [
             (
                 "missing-open",
                 r#"(import "wetware:transport/connection@0.2.0" (instance))"#,
                 PREPARATION_READINESS,
+                PREPARATION_BOOT,
                 PREPARATION_COMMAND,
                 "open",
             ),
@@ -3466,6 +3479,7 @@ mod tests {
                 "missing-ready",
                 PREPARATION_TRANSPORT,
                 r#"(import "wetware:kernel-runtime/readiness@1.0.0" (instance))"#,
+                PREPARATION_BOOT,
                 PREPARATION_COMMAND,
                 "kernel-ready",
             ),
@@ -3473,6 +3487,7 @@ mod tests {
                 "wrong-open-type",
                 r#"(import "wetware:transport/connection@0.2.0" (instance (export "open" (func))))"#,
                 PREPARATION_READINESS,
+                PREPARATION_BOOT,
                 PREPARATION_COMMAND,
                 "open",
             ),
@@ -3480,13 +3495,33 @@ mod tests {
                 "wrong-ready-type",
                 PREPARATION_TRANSPORT,
                 r#"(import "wetware:kernel-runtime/readiness@1.0.0" (instance (export "kernel-ready" (func))))"#,
+                PREPARATION_BOOT,
                 PREPARATION_COMMAND,
                 "kernel-ready",
+            ),
+            (
+                "missing-initialize",
+                PREPARATION_TRANSPORT,
+                PREPARATION_READINESS,
+                "",
+                PREPARATION_COMMAND,
+                "#initialize",
+            ),
+            (
+                "wrong-initialize-result",
+                PREPARATION_TRANSPORT,
+                PREPARATION_READINESS,
+                r#"(func $initialize (result u32) (canon lift (core func $instance "initialize")))
+                (instance (export (interface "wetware:kernel-runtime/boot@1.0.0"))
+                    (export "initialize" (func $initialize)))"#,
+                PREPARATION_COMMAND,
+                "#initialize",
             ),
             (
                 "missing-command",
                 PREPARATION_TRANSPORT,
                 PREPARATION_READINESS,
+                PREPARATION_BOOT,
                 "",
                 "wasi:cli/run",
             ),
@@ -3494,6 +3529,7 @@ mod tests {
                 "wrong-command-result",
                 PREPARATION_TRANSPORT,
                 PREPARATION_READINESS,
+                PREPARATION_BOOT,
                 r#"(func $run async (result u32) (canon lift (core func $instance "run") async)) (instance (export (interface "wasi:cli/run@0.3.0")) (export "run" (func $run)))"#,
                 "signature",
             ),
@@ -3501,11 +3537,12 @@ mod tests {
                 "wrong-command-type",
                 PREPARATION_TRANSPORT,
                 PREPARATION_READINESS,
+                PREPARATION_BOOT,
                 r#"(func $run (canon lift (core func $instance "run"))) (instance (export (interface "wasi:cli/run@0.3.0")) (export "run" (func $run)))"#,
                 "run",
             ),
         ] {
-            let bytes = preparation_component(transport, readiness, command);
+            let bytes = preparation_component(transport, readiness, boot, command);
             let (blocks, root, _) = PreparationBlocks::kernel(bytes);
             cases.push((name, blocks, root, Compatibility(member)));
         }
@@ -4316,7 +4353,7 @@ mod tests {
             test_deployment(client, staging.path().to_owned(), source_rx, candidate_rx);
         let (running, result_tx, terminate_rx) = test_running_generation();
         let speculative = Head {
-            cid: "bafybeiaawn3jm4eczk7dirhcgbvqacymijqipbx4z33rumc2ab6aggvm5u"
+            cid: "bafybeibinmd5cgaswcn2y6or6esaunpduljvz4acszk4jxhbpcugcfpnyy"
                 .parse()
                 .unwrap(),
         };
@@ -4493,12 +4530,12 @@ mod tests {
             test_deployment(client, staging.path().to_owned(), source_rx, candidate_rx);
         let (running, result_tx, terminate_rx) = test_running_generation();
         let first = Head {
-            cid: "bafybeiaawn3jm4eczk7dirhcgbvqacymijqipbx4z33rumc2ab6aggvm5u"
+            cid: "bafybeibinmd5cgaswcn2y6or6esaunpduljvz4acszk4jxhbpcugcfpnyy"
                 .parse()
                 .unwrap(),
         };
         let intermediate = Head {
-            cid: "bafybeiciecrmnoeowo36v5qcgxveqq72i4ap4daubts3g2uxj7ad7lripy"
+            cid: "bafybeigsrelpddz2mt272jruqxgv4tqhrcgrtocpu5hfdl3dcc626qvlpy"
                 .parse()
                 .unwrap(),
         };

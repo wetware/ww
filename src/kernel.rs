@@ -290,6 +290,7 @@ impl RegistrationScope {
 /// Outcome of one kernel generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
+    StartupFailed(cell::proc::KernelStartupFailure),
     Exited(i32),
     Terminated,
 }
@@ -774,7 +775,10 @@ fn map_join_outcome(joined: Result<Result<()>, tokio::task::JoinError>) -> Outco
                 error = error.as_ref() as &dyn std::error::Error,
                 "Kernel Cell error"
             );
-            Outcome::Exited(1)
+            match error.downcast_ref::<cell::proc::KernelStartupFailure>() {
+                Some(failure) => Outcome::StartupFailed(*failure),
+                None => Outcome::Exited(1),
+            }
         }
         Err(error) => {
             tracing::error!(
@@ -1106,8 +1110,14 @@ mod tests {
                 tracing::info!("unrelated-kernel-probe");
                 first.admit_tx.send(()).unwrap();
                 second.admit_tx.send(()).unwrap();
-                assert_eq!(first_task.await.unwrap().unwrap(), Outcome::Exited(0));
-                assert_eq!(second_task.await.unwrap().unwrap(), Outcome::Exited(0));
+                assert!(matches!(
+                    first_task.await.unwrap().unwrap(),
+                    Outcome::StartupFailed(_)
+                ));
+                assert!(matches!(
+                    second_task.await.unwrap().unwrap(),
+                    Outcome::StartupFailed(_)
+                ));
             })
             .await;
         let events: Vec<serde_json::Value> = String::from_utf8(output.lock().unwrap().clone())
@@ -1165,7 +1175,10 @@ mod tests {
                 constructed_rx.await.unwrap();
                 assert!(identity.get().is_none());
                 admit_tx.send(()).unwrap();
-                assert_eq!(worker.await.unwrap().unwrap(), Outcome::Exited(0));
+                assert!(matches!(
+                    worker.await.unwrap().unwrap(),
+                    Outcome::StartupFailed(_)
+                ));
                 completion.wait().await.unwrap();
                 assert!(effects.wait().await.unwrap().closed);
                 assert_eq!(rpc.wait().await, Ok(0));

@@ -12,7 +12,7 @@ use wasmtime::component::{types::ComponentItem, Component, HasSelf, Linker, Reso
 use wasmtime::Engine;
 use wasmtime::{AsContextMut, CallHook, Store, StoreContextMut};
 use wasmtime_wasi::cli::{AsyncStdinStream, IsTerminal, StdoutStream};
-use wasmtime_wasi::p3::bindings::CommandPre as WasiCliCommandPre;
+use wasmtime_wasi::p3::bindings::{Command as WasiCliCommand, CommandPre as WasiCliCommandPre};
 use wasmtime_wasi::WasiCtxBuilder;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxView, WasiView};
 
@@ -632,6 +632,7 @@ pub struct ComponentRunStates {
     /// Present only for the trusted PID0 process. Ordinary child linkers omit
     /// the corresponding WIT import entirely.
     pub kernel_ready_gate: Option<Arc<authority::KernelReadyGate>>,
+    kernel_startup: KernelStartup,
 }
 
 /// Opaque ownership for all host filesystem work belonging to one Cell.
@@ -752,7 +753,23 @@ impl pid0_runtime::wetware::kernel_runtime::readiness::Host for ComponentRunStat
             .kernel_ready_gate
             .as_ref()
             .expect("kernel readiness import installed without gate");
-        commit_kernel_ready(gate)
+        match &self.kernel_startup {
+            KernelStartup::AwaitingReady(startup)
+                if tokio::time::Instant::now() < startup.deadline => {}
+            KernelStartup::Running => return commit_kernel_ready(gate),
+            _ => {
+                return Err(
+                    pid0_runtime::wetware::kernel_runtime::readiness::ReadyError::StaleGeneration,
+                )
+            }
+        }
+        commit_kernel_ready(gate)?;
+        if let KernelStartup::AwaitingReady(pending) =
+            std::mem::replace(&mut self.kernel_startup, KernelStartup::Running)
+        {
+            let _ = pending.committed.send(());
+        }
+        Ok(())
     }
 }
 
@@ -1002,6 +1019,35 @@ fn production_linker(
     Ok(linker)
 }
 
+const KERNEL_BOOT: &str = "wetware:kernel-runtime/boot@1.0.0";
+const KERNEL_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Operator-visible startup cause. The message never includes guest-controlled text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelStartupFailure(&'static str);
+
+impl std::fmt::Display for KernelStartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for KernelStartupFailure {}
+
+const STARTUP_TIMEOUT: KernelStartupFailure =
+    KernelStartupFailure("kernel startup timed out before kernel_ready");
+
+enum KernelStartup {
+    Initializing,
+    AwaitingReady(PendingKernelReady),
+    Running,
+}
+
+struct PendingKernelReady {
+    deadline: tokio::time::Instant,
+    committed: tokio::sync::oneshot::Sender<()>,
+}
+
 fn validate_command(
     component: &Component,
     linker: &Linker<ComponentRunStates>,
@@ -1048,6 +1094,27 @@ fn validate_command(
         anyhow::ensure!(run.async_(), "wasi:cli/run@0.3.0#run must be async");
         run.typecheck::<(), (std::result::Result<(), ()>,)>(&pre.instance_type())
             .map_err(|error| anyhow!("wasi:cli/run@0.3.0#run signature: {error:#}"))?;
+        let Some(ComponentItem::ComponentInstance(boot)) = ty
+            .exports(engine)
+            .find(|(name, _)| *name == KERNEL_BOOT)
+            .map(|(_, item)| item.ty)
+        else {
+            anyhow::bail!("kernel must export function {KERNEL_BOOT}#initialize");
+        };
+        let Some(ComponentItem::ComponentFunc(initialize)) =
+            boot.get_export(engine, "initialize").map(|item| item.ty)
+        else {
+            anyhow::bail!("kernel must export function {KERNEL_BOOT}#initialize");
+        };
+        anyhow::ensure!(
+            !initialize.async_(),
+            "{KERNEL_BOOT}#initialize must be synchronous"
+        );
+        initialize
+            .typecheck::<(), (std::result::Result<(), ()>,)>(&pre.instance_type())
+            .map_err(|error| {
+                anyhow!("{KERNEL_BOOT}#initialize expected func() -> result: {error:#}")
+            })?;
     }
     Ok(WasiCliCommandPre::new(pre)?)
 }
@@ -2057,6 +2124,7 @@ impl Proc {
                 process_polls: Arc::default(),
                 calling_host_poll: 0,
                 activation: WasmActivation::Fresh,
+                kernel_startup: KernelStartup::Initializing,
                 kernel_ready_gate,
             })
         })?;
@@ -2206,6 +2274,36 @@ impl Proc {
         pre: WasiCliCommandPre<ComponentRunStates>,
         initialized: impl FnOnce(),
     ) -> Result<()> {
+        if self.store.data().kernel_ready_gate.is_none() {
+            return self.run_command(pre, initialized, None).await;
+        }
+        let deadline = tokio::time::Instant::now() + KERNEL_STARTUP_TIMEOUT;
+        let (committed, mut ready) = tokio::sync::oneshot::channel();
+        let startup = PendingKernelReady {
+            deadline,
+            committed,
+        };
+        let mut run = std::pin::pin!(self.run_command(pre, initialized, Some(startup)));
+        tokio::select! {
+            biased;
+            Ok(()) = &mut ready => run.await,
+            _ = tokio::time::sleep_until(deadline) => Err(STARTUP_TIMEOUT.into()),
+            result = &mut run => {
+                // A guest can commit or exit in the same poll that crosses the deadline.
+                if tokio::time::Instant::now() >= deadline && ready.try_recv().is_err() {
+                    return Err(STARTUP_TIMEOUT.into());
+                }
+                result
+            },
+        }
+    }
+
+    async fn run_command(
+        &mut self,
+        pre: WasiCliCommandPre<ComponentRunStates>,
+        initialized: impl FnOnce(),
+        startup: Option<PendingKernelReady>,
+    ) -> Result<()> {
         if self.store.data_mut().open_latest_epoch().is_some() {
             self.store.set_epoch_deadline(1);
         }
@@ -2216,37 +2314,53 @@ impl Proc {
         }
 
         let start = std::time::Instant::now();
-        let command = match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            pre.instantiate_async(&mut self.store),
-        )
-        .await
-        {
-            Ok(result) => {
-                crate::engine::record_instantiation(
-                    if result.is_ok() {
-                        crate::lifecycle::Outcome::Success
-                    } else {
-                        crate::lifecycle::Outcome::Error
-                    },
-                    start.elapsed(),
-                );
-                result?
-            }
-            Err(_) => {
-                crate::engine::record_instantiation(
-                    crate::lifecycle::Outcome::Timeout,
-                    start.elapsed(),
-                );
-                tracing::error!(
-                    event_code = 300u16,
-                    timeout_ms = 5_000u64,
-                    elapsed_ms = start.elapsed().as_millis(),
-                    "Guest component instantiation timed out"
-                );
-                return Err(anyhow!("guest component instantiation timed out"));
-            }
-        };
+        let (command, initialize) =
+            match tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                if startup.is_none() {
+                    return Ok((pre.instantiate_async(&mut self.store).await?, None));
+                }
+                let instance = pre
+                    .instance_pre()
+                    .instantiate_async(&mut self.store)
+                    .await?;
+                let command = WasiCliCommand::new(&mut self.store, &instance)?;
+                let boot = instance
+                    .get_export_index(&mut self.store, None, KERNEL_BOOT)
+                    .expect("validated PID0 boot interface");
+                let index = instance
+                    .get_export_index(&mut self.store, Some(&boot), "initialize")
+                    .expect("validated PID0 initialize");
+                let initialize = instance
+                    .get_typed_func::<(), (std::result::Result<(), ()>,)>(&mut self.store, index)?;
+                Ok::<_, wasmtime::Error>((command, Some(initialize)))
+            })
+            .await
+            {
+                Ok(result) => {
+                    crate::engine::record_instantiation(
+                        if result.is_ok() {
+                            crate::lifecycle::Outcome::Success
+                        } else {
+                            crate::lifecycle::Outcome::Error
+                        },
+                        start.elapsed(),
+                    );
+                    result?
+                }
+                Err(_) => {
+                    crate::engine::record_instantiation(
+                        crate::lifecycle::Outcome::Timeout,
+                        start.elapsed(),
+                    );
+                    tracing::error!(
+                        event_code = 300u16,
+                        timeout_ms = 5_000u64,
+                        elapsed_ms = start.elapsed().as_millis(),
+                        "Guest component instantiation timed out"
+                    );
+                    return Err(anyhow!("guest component instantiation timed out"));
+                }
+            };
         tracing::trace!(
             elapsed_ms = start.elapsed().as_millis(),
             "Guest component instantiated"
@@ -2264,18 +2378,59 @@ impl Proc {
             settle_and_apply_fuel_boundary(&mut ctx, remaining, FuelBoundary::Slice).await?;
         }
 
+        if let (Some(initialize), Some(startup)) = (initialize, startup) {
+            let (status,) = initialize
+                .call_async(&mut self.store, ())
+                .await
+                .map_err(|error| {
+                    let reason = if error.downcast_ref::<wasmtime_wasi::I32Exit>().is_some() {
+                        "PID0 #initialize exited early"
+                    } else if error.downcast_ref::<wasmtime::Trap>().is_some() {
+                        "PID0 #initialize trapped"
+                    } else {
+                        "PID0 #initialize invocation failed"
+                    };
+                    anyhow::Error::from(error).context(KernelStartupFailure(reason))
+                })?;
+            status.map_err(|()| KernelStartupFailure("PID0 #initialize returned err"))?;
+            anyhow::ensure!(
+                tokio::time::Instant::now() < startup.deadline,
+                STARTUP_TIMEOUT
+            );
+            self.store.data_mut().kernel_startup = KernelStartup::AwaitingReady(startup);
+        }
         initialized();
         // Direct Proc callers retain the full diagnostic and its typed cause.
         let command_error = |context: &str, error: wasmtime::Error| {
             let message = format!("{context}: {error:#}");
             anyhow::Error::from(error).context(message)
         };
-        let result = self
+        let call = self
             .store
             .run_concurrent(async move |access| command.wasi_cli_run().call_run(access).await)
             .await
-            .map_err(|error| command_error("P3 command event loop failed", error))?
-            .map_err(|error| command_error("failed to call `wasi:cli/run`", error))?;
+            .map_err(|error| command_error("P3 command event loop failed", error))
+            .and_then(|call| {
+                call.map_err(|error| command_error("failed to call `wasi:cli/run`", error))
+            });
+        let awaiting_ready = matches!(
+            &self.store.data().kernel_startup,
+            KernelStartup::AwaitingReady(_)
+        );
+        let result = call.map_err(|error| {
+            if awaiting_ready {
+                let reason = if error.downcast_ref::<wasmtime_wasi::I32Exit>().is_some() {
+                    "kernel exited before kernel_ready"
+                } else if error.downcast_ref::<wasmtime::Trap>().is_some() {
+                    "kernel trapped before kernel_ready"
+                } else {
+                    "kernel command invocation failed before kernel_ready"
+                };
+                error.context(KernelStartupFailure(reason))
+            } else {
+                error
+            }
+        })?;
         // Both the component driver and typed call succeeded. A sole completed
         // raw entry returned normally and spilled its fuel. A WIT error is a
         // returned value too. Future drop and a selected trap never reach here.
@@ -2285,6 +2440,13 @@ impl Proc {
                 .get_fuel()
                 .ok()
                 .map(|fuel| (FuelBoundary::Slice, fuel));
+        }
+        if awaiting_ready {
+            let reason = match result {
+                Ok(()) => "kernel exited before kernel_ready",
+                Err(()) => "kernel policy setup or command failed before kernel_ready",
+            };
+            return Err(KernelStartupFailure(reason).into());
         }
         result.map_err(|()| anyhow!("guest returned non-zero exit status"))
     }
@@ -2623,6 +2785,7 @@ mod tests {
             process_polls: Arc::default(),
             calling_host_poll: 0,
             activation: WasmActivation::Fresh,
+            kernel_startup: KernelStartup::Initializing,
             kernel_ready_gate: None,
         }
     }
@@ -3432,9 +3595,13 @@ mod tests {
                 {readiness}
                 (core module $module
                     (func $trap unreachable)
+                    (func (export "initialize") (result i32) i32.const 0)
                     {}
                     (func (export "run") unreachable))
                 (core instance $instance (instantiate $module))
+                (func $initialize (result (result)) (canon lift (core func $instance "initialize")))
+                (instance (export (interface "wetware:kernel-runtime/boot@1.0.0"))
+                    (export "initialize" (func $initialize)))
                 {run})"#,
             if start { "(start $trap)" } else { "" },
         ))
@@ -3772,7 +3939,12 @@ mod tests {
         let completion = builder.filesystem_completion();
         let proc = builder.with_runtime_engine(runtime).build().await.unwrap();
         assert!(!gate.is_ready());
-        proc.run().await.unwrap();
+        assert!(proc
+            .run()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("exited before kernel_ready"));
         assert!(!gate.is_ready());
         assert_eq!(completion.wait().await, Ok(()));
     }
@@ -5820,6 +5992,10 @@ mod tests {
             );
             assert_eq!(proc.store.data().fuel_scheduler.epoch_remaining, Some(0));
         }
+    }
+
+    mod kernel_boot_tests {
+        include!("proc_kernel_boot_tests.rs");
     }
 
     include!("proc_fuel_metrics_tests.rs");

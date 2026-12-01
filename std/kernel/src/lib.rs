@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use system::{system_capnp, Guest};
 use wit_bindgen::StreamResult;
@@ -114,7 +115,10 @@ async fn install_status_route(
     Ok(())
 }
 
-async fn initialize(membrane: &Membrane) -> Result<(), capnp::Error> {
+async fn install_services(
+    membrane: &Membrane,
+    policy: Option<&command::BootPolicy>,
+) -> Result<(), capnp::Error> {
     let graft_response = membrane.graft_request().send().promise.await?;
     let graft = graft_response.get()?;
     if !graft.has_peer_id() {
@@ -135,7 +139,7 @@ async fn initialize(membrane: &Membrane) -> Result<(), capnp::Error> {
         let runtime = graft.get_runtime()?;
         install_status_route(peer_id.clone(), stat, listener, &runtime).await?;
     }
-    if let Some(policy) = command::BootPolicy::from_env()? {
+    if let Some(policy) = policy {
         command::install(
             policy,
             &peer_id,
@@ -161,8 +165,11 @@ async fn wait_for_tty_exit() {
     }
 }
 
-async fn run_kernel(membrane: Membrane) -> Result<(), capnp::Error> {
-    initialize(&membrane)
+async fn run_kernel(
+    membrane: Membrane,
+    policy: Option<&command::BootPolicy>,
+) -> Result<(), capnp::Error> {
+    install_services(&membrane, policy)
         .await
         .map_err(|error| capnp::Error::failed(format!("{INITIAL_INIT_FAILED}: {error}")))?;
 
@@ -184,7 +191,9 @@ async fn run_kernel(membrane: Membrane) -> Result<(), capnp::Error> {
 }
 
 async fn run_impl() -> Result<(), ()> {
-    init_logging();
+    let policy = BOOT_POLICY.get().ok_or_else(|| {
+        log::error!("{INITIAL_INIT_FAILED}: initialize must succeed before run");
+    })?;
 
     let initialization_failed = Rc::new(Cell::new(false));
     let callback_failed = Rc::clone(&initialization_failed);
@@ -192,7 +201,7 @@ async fn run_impl() -> Result<(), ()> {
     let run_result = system::run(move |membrane: Membrane| {
         let callback_failed = Rc::clone(&callback_failed);
         async move {
-            match run_kernel(membrane).await {
+            match run_kernel(membrane, policy.as_ref()).await {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     callback_failed.set(true);
@@ -215,6 +224,24 @@ async fn run_impl() -> Result<(), ()> {
 }
 
 struct Kernel;
+
+// The synchronous and asynchronous exports run in separate guest task contexts.
+// Keep the policy in this component instance's shared linear memory.
+static BOOT_POLICY: OnceLock<Option<command::BootPolicy>> = OnceLock::new();
+
+impl kernel_runtime::exports::wetware::kernel_runtime::boot::Guest for Kernel {
+    fn initialize() -> Result<(), ()> {
+        init_logging();
+        let policy = command::BootPolicy::from_env().map_err(|error| {
+            log::error!("{INITIAL_INIT_FAILED}: {error}");
+        })?;
+        BOOT_POLICY.set(policy).map_err(|_| {
+            log::error!("{INITIAL_INIT_FAILED}: initialize called twice");
+        })
+    }
+}
+
+kernel_runtime::export!(Kernel with_types_in kernel_runtime);
 
 impl Guest for Kernel {
     async fn run() -> Result<(), ()> {

@@ -348,7 +348,7 @@ fn with_cleanup<T>(outcome: Result<T>, cleanup: Result<()>) -> Result<T> {
 mod tests {
     use super::*;
 
-    const ROOT: &str = "bafybeidpy7qr6ny6gz7tjqnj4kfnr6inigfle3boepq6afg6uzuc5h4tf4";
+    const ROOT: &str = "bafybeib2uokf3qczq2liemzd5rdvyuzyyl2g7c4sqvuxg7vrodwhbk7lru";
 
     fn config() -> ww::ns::NamespaceConfig {
         ww::ns::NamespaceConfig {
