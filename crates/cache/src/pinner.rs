@@ -6,10 +6,62 @@ use std::{
     future::Future,
     path::Path,
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::io::AsyncWriteExt;
+
+/// The cancellation observer and exclusive-create evidence for one staged path write.
+pub struct PathWriteScope {
+    cancellation: crate::FsCancellation,
+    owns_path: AtomicBool,
+}
+
+impl PathWriteScope {
+    pub fn new(cancellation: crate::FsCancellation) -> Self {
+        Self {
+            cancellation,
+            owns_path: AtomicBool::new(false),
+        }
+    }
+
+    pub fn cancellation(&self) -> &crate::FsCancellation {
+        &self.cancellation
+    }
+
+    /// Accept one setup operation before the writer owns its destination.
+    pub fn try_accept_create(&self) -> Result<(), PathWriteNotOwned> {
+        if self.cancellation.try_accept_commit() {
+            Ok(())
+        } else {
+            Err(PathWriteNotOwned::new(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "path writer root closed before create",
+            )))
+        }
+    }
+
+    /// Report that this writer exclusively created the destination.
+    pub fn created(&self) {
+        self.owns_path.store(true, Ordering::Release);
+    }
+
+    /// Cleanup also requires a terminal return from the writer.
+    pub fn owns_path(&self) -> bool {
+        self.owns_path.load(Ordering::Acquire)
+    }
+
+    fn observe_legacy_return(&self, result: Result<()>) -> Result<()> {
+        if !result
+            .as_ref()
+            .is_err_and(|error| error.chain().any(|cause| cause.is::<PathWriteNotOwned>()))
+        {
+            self.created();
+        }
+        result
+    }
+}
 
 /// A path writer failed before it successfully created its destination.
 ///
@@ -226,6 +278,30 @@ pub trait Pinner: Send + Sync {
     /// as [`Pinner::fetch_to_path`] applies.
     async fn fetch_path_to_path(&self, cid: &Cid, subpath: &str, dst: &Path) -> Result<()> {
         write_fetched_bytes(dst, self.fetch_path(cid, subpath)).await
+    }
+
+    /// Legacy path overrides are opaque after acceptance. Await their terminal
+    /// return before using their exclusive-create evidence.
+    async fn fetch_to_path_scoped(
+        &self,
+        cid: &Cid,
+        dst: &Path,
+        write: &PathWriteScope,
+    ) -> Result<()> {
+        write.try_accept_create()?;
+        write.observe_legacy_return(self.fetch_to_path(cid, dst).await)
+    }
+
+    /// Scoped subpath variant with the same ownership contract.
+    async fn fetch_path_to_path_scoped(
+        &self,
+        cid: &Cid,
+        subpath: &str,
+        dst: &Path,
+        write: &PathWriteScope,
+    ) -> Result<()> {
+        write.try_accept_create()?;
+        write.observe_legacy_return(self.fetch_path_to_path(cid, subpath, dst).await)
     }
 
     /// Get the size in bytes of the content addressed by a CID,
