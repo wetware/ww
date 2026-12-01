@@ -41,7 +41,10 @@ stateDiagram-v2
     [*] --> Admitted: reserve Cell and process capacity
     Admitted --> Joined: closure or caller cancellation before authorization
     Admitted --> Authorized: submission authorization wins closure gate
-    Authorized --> SubmittedUnknown: poll native negotiation
+    Authorized --> Joined: withdraw before enqueue and join worker
+    Authorized --> Queued: enqueue under open group
+    Queued --> Joined: unlink exact request, acknowledge withdrawal and join
+    Queued --> SubmittedUnknown: handler claims exact request
     SubmittedUnknown --> Joined: proven native terminal error and worker join
     SubmittedUnknown --> Prepared: native stream returned
     Prepared --> Joined: closure wins; dispose stream/session and join
@@ -59,9 +62,11 @@ delivery each order against the same closure mutex. Only inert state changes
 under that mutex. Future polls, constructors, resource drops, notifications,
 channel sends, and cancellation wakers run after unlocking.
 
-Closure rejects later decisions. Work authorized before closure can still enter
-libp2p's queue or emit afterward. The supervisor retains that work and its capacity
-charge. A late stream cannot commit into a closed Cell. A buffered successful dial
+Cell closure seals the initiating Cell's native withdrawal group under the same
+closure mutex. The queue owner then unlinks unclaimed opens and delivers each
+request's terminal result. Dropping an individual caller withdraws only its open.
+If the handler claims first, it can emit after closure. The supervisor retains
+the claimed work and its capacity charge. A late stream cannot commit into a closed Cell. A buffered successful dial
 result becomes an error if closure wins the caller's delivery decision.
 
 ## Completion certificate
@@ -94,11 +99,13 @@ Expiry reports incomplete cleanup without cancelling native work or returning
 capacity. A supervised attempt can finish later and recover its charge. A prior
 failed Process cleanup result remains failed.
 
-Stock libp2p supplies no request-specific cancellation acknowledgement. Its native
-upgrade timeout can establish a terminal result while the Swarm continues to
-run. Queue residence, preconnection notification loss, stopped executors, and
-scheduling delay have no unconditional completion deadline. Whole-executor drain
-can still wait for retained native work after a Cell observer reports failure.
+Wetware pins a local patch to `libp2p-stream` for pre-claim withdrawal.
+A queued request can be withdrawn while the Swarm is stalled. Once the handler
+claims the request, the native timeout can establish a terminal result while
+the Swarm runs. A stalled Swarm or stopped executor has no unconditional
+completion deadline. Whole-executor drain can still wait for claimed native
+work after a Cell observer reports failure. See the [dependency provenance and
+maintenance requirements](dependencies/libp2p-stream.md).
 
 Lost-evidence quarantine has no administrative reset or request-specific recovery
 API. Recreating a registry cannot clear the shared process budget. Recovery needs

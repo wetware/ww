@@ -177,6 +177,7 @@ where
 pub struct OwnedDial<C> {
     response: tokio::sync::oneshot::Receiver<capnp::Result<C>>,
     cancelled: tokio_util::sync::CancellationToken,
+    withdrawal: Option<libp2p_stream::WithdrawalHandle>,
     closure: crate::outbound::EffectsCloseHandle,
 }
 
@@ -207,6 +208,9 @@ impl<C> std::future::Future for OwnedDial<C> {
 impl<C> Drop for OwnedDial<C> {
     fn drop(&mut self) {
         self.cancelled.cancel();
+        if let Some(request) = &self.withdrawal {
+            request.withdraw();
+        }
     }
 }
 
@@ -234,8 +238,8 @@ where
     F: std::future::Future<Output = capnp::Result<S>> + 'static,
 {
     connect_owned_classified(
-        registry,
-        origin,
+        registry.admit(origin)?,
+        None,
         async move {
             open.await.map_err(|error| OpenFailure {
                 error,
@@ -265,7 +269,9 @@ fn classify_open_error(error: libp2p_stream::OpenStreamError) -> OpenFailure {
     use futures::channel::{mpsc, oneshot};
     use libp2p_stream::OpenStreamError;
     let terminal = match &error {
-        OpenStreamError::UnsupportedProtocol(_) => true,
+        OpenStreamError::UnsupportedProtocol(_)
+        | OpenStreamError::Withdrawn
+        | OpenStreamError::QueueClosed => true,
         OpenStreamError::Io(error) => !error.get_ref().is_some_and(|source| {
             source.is::<oneshot::Canceled>() || source.is::<mpsc::SendError>()
         }),
@@ -277,14 +283,9 @@ fn classify_open_error(error: libp2p_stream::OpenStreamError) -> OpenFailure {
     }
 }
 
-/// Retain a pinned libp2p-stream 0.5.0-alpha request through its actual result.
-/// Requires default V1 substream negotiation, never V1Lazy. Public libp2p does
-/// not expose whether a submitted request is queued or actively negotiating.
-/// Cancellation suppresses RPC commit; it cannot stop an admitted upgrade.
-/// A result-channel loss quarantines capacity instead of certifying cleanup.
-/// Known completion releases the local negotiation obligation after late-stream
-/// disposal and worker join. It does not acknowledge muxer reclamation or remote
-/// rollback. Re-audit error provenance when upgrading libp2p-stream.
+/// Keep the request-specific completion receiver through withdrawal or handler
+/// claim. After claim, default V1 negotiation must finish before the attempt
+/// can dispose of a late stream. A lost native receipt quarantines its charge.
 pub fn connect_libp2p_owned<C>(
     registry: &crate::outbound::OutboundRegistry,
     origin: Option<capnp::private::capability::InvocationOrigin>,
@@ -301,7 +302,7 @@ where
 pub(crate) fn connect_libp2p_owned_logged<C>(
     registry: &crate::outbound::OutboundRegistry,
     origin: Option<capnp::private::capability::InvocationOrigin>,
-    mut control: libp2p_stream::Control,
+    control: libp2p_stream::Control,
     peer: libp2p::PeerId,
     protocol: libp2p::StreamProtocol,
     service: Option<String>,
@@ -314,22 +315,20 @@ where
         protocol: Some(protocol.clone()),
         service,
     };
+    let admission = registry.admit(origin)?;
+    let (withdrawal, open) =
+        control.prepare_open(peer, protocol, &admission.scope.close_handle().queued_opens);
     connect_owned_classified(
-        registry,
-        origin,
-        async move {
-            control
-                .open_stream(peer, protocol)
-                .await
-                .map_err(classify_open_error)
-        },
+        admission,
+        Some(withdrawal),
+        async move { open.await.map_err(classify_open_error) },
         metadata,
     )
 }
 
 fn connect_owned_classified<S, C, F>(
-    registry: &crate::outbound::OutboundRegistry,
-    origin: Option<capnp::private::capability::InvocationOrigin>,
+    admission: crate::outbound::Admission,
+    withdrawal: Option<libp2p_stream::WithdrawalHandle>,
     open: F,
     metadata: DialMetadata,
 ) -> capnp::Result<OwnedDial<C>>
@@ -339,7 +338,6 @@ where
     F: std::future::Future<Output = Result<S, OpenFailure>> + 'static,
 {
     use crate::outbound::EffectOutcome;
-    let admission = registry.admit(origin)?;
     // The retained worker runs independently of the opening call. Preserve
     // causal correlation without making that call the session's parent.
     let opening = tracing::Span::current();
@@ -391,7 +389,7 @@ where
         // ManagedRpc retained the follows_from link. Session completion must
         // stay outside the opening call's span and does not need its handle.
         drop(opening);
-        let committed = !worker_cancelled.is_cancelled() && !response.is_closed() && scope.commit();
+        let committed = !response.is_closed() && scope.commit(&worker_cancelled);
         let rpc_id = driver.rpc_id();
         // The worker owns the driver before making its capability visible.
         if committed {
@@ -467,6 +465,7 @@ where
     }));
     Ok(OwnedDial {
         response: receiver,
+        withdrawal,
         cancelled,
         closure,
     })

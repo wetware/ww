@@ -22,6 +22,8 @@ doc/
 
 # Documentation
 *.md
+# Compiled by the vendored crate through include_str!.
+!vendor/libp2p-stream/README.md
 
 # IDE / OS
 .vscode/

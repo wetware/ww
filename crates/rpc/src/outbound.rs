@@ -178,6 +178,7 @@ pub fn effects_completion() -> (EffectsPublisher, EffectsCompletion) {
     let (sender, receiver) = watch::channel(EffectsSnapshot::default());
     let closure = EffectsCloseHandle {
         gate: Arc::new(Mutex::new(None)),
+        queued_opens: Default::default(),
         cancelled: CancellationToken::new(),
     };
     (
@@ -442,6 +443,7 @@ impl CellEffects {
 /// Cross-thread closure authority without ownership of the Cell or its effects.
 #[derive(Clone)]
 pub struct EffectsCloseHandle {
+    pub(crate) queued_opens: libp2p_stream::WithdrawalGroup,
     gate: Arc<Mutex<Option<Instant>>>,
     cancelled: CancellationToken,
 }
@@ -457,10 +459,14 @@ impl EffectsCloseHandle {
     /// delivery decisions. Authorized attempts remain owned during the drain.
     /// This starts cleanup; only EffectsCompletion can certify its outcome.
     pub fn close(&self) {
-        {
+        let sweep = {
             let mut closed_at = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+            let sweep = self.queued_opens.seal();
             closed_at.get_or_insert_with(Instant::now);
-        }
+            sweep
+        };
+        // Unlink queued opens and deliver native receipts outside the Cell gate.
+        sweep.finish();
         // Cancellation can invoke wakers; release the admission gate first.
         self.cancelled.cancel();
     }
@@ -505,11 +511,11 @@ impl Scope {
             .unwrap_or_else(|error| error.into_inner())
             .is_some()
     }
-    pub(crate) fn commit(&self) -> bool {
+    pub(crate) fn commit(&self, caller: &CancellationToken) -> bool {
         // No constructors, hook calls, drops or wake callbacks under this gate.
         // The caller already owns the prepared driver and must join rejection.
         let closed = self.gate.lock().unwrap_or_else(|error| error.into_inner());
-        if closed.is_some() {
+        if closed.is_some() || caller.is_cancelled() {
             return false;
         }
         let mut state = self.snapshot();
@@ -1004,7 +1010,7 @@ mod tests {
         let close = owner.close_handle();
         std::thread::spawn(move || close.close()).join().unwrap();
         assert!(registry.admit(Some(owner.origin())).is_err());
-        assert!(!owner.scope.commit());
+        assert!(!owner.scope.commit(&CancellationToken::new()));
         assert_eq!(owner.close_and_join().await.unwrap().committed, 0);
     }
 

@@ -1,8 +1,12 @@
-//! Qualification against the pinned, unmodified libp2p handler and memory transport.
+//! Qualification against the pinned libp2p handler and memory transport.
 //! The wrappers witness handler events and actual multistream header writes,
 //! and gate transport/result delivery.
 //! Watchdog timeouts detect hangs; channels and handler events establish ordering.
 
+#[path = "support/queued_open.rs"]
+mod queued_open;
+
+use queued_open::QueuedOpens;
 use std::{
     cell::Cell,
     future::Future,
@@ -558,7 +562,6 @@ enum Command {
 struct Network {
     peer: PeerId,
     control: libp2p_stream::Control,
-    server_control: libp2p_stream::Control,
     incoming: libp2p_stream::IncomingStreams,
     gate: Arc<TransportGate>,
     observation: Arc<Observation>,
@@ -621,7 +624,6 @@ impl Network {
         Self {
             peer,
             control,
-            server_control,
             incoming,
             gate,
             observation,
@@ -877,76 +879,51 @@ async fn dropped_caller_rejects_late_success_while_cell_remains_open() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn cancellation_of_a_queued_request_does_not_release_its_permit() {
+async fn caller_withdrawal_while_sibling_negotiates_recovers_exactly_one_permit() {
     tokio::task::LocalSet::new()
         .run_until(async {
+            let queued = QueuedOpens::install();
             let mut network = Network::new().await;
             let registry = registry(2);
             let a = registry.register().unwrap();
             let b = registry.register().unwrap();
-            // Separate inbound slots avoid overflowing IncomingStreams' zero-buffer
-            // channel while both negotiations complete in one scheduler turn.
-            let queued_protocol = StreamProtocol::new("/pending-negotiation-test/queued");
-            let mut queued_incoming = network
-                .server_control
-                .accept(queued_protocol.clone())
-                .unwrap();
             network.gate.hold();
             let first = network.dial(&registry, &a);
             network.active_negotiation(1).await;
 
-            // The first poll of pinned Control::open_stream enqueues NewStream before
-            // yielding. Witness that poll's return, while A still occupies pending_upgrade.
-            // This successful backend path uses the same retained supervisor with an
-            // explicit first-poll witness; error-classification cases use the public facade.
-            let (polled, observed) = oneshot::channel();
-            let mut control = network.control.clone();
-            let peer = network.peer;
-            let queued =
-                connect_owned::<_, process::Client, _>(&registry, Some(b.origin()), async move {
-                    let mut signal = Some(polled);
-                    let mut open = Box::pin(control.open_stream(peer, queued_protocol));
-                    let stream = poll_fn(|cx| {
-                        let result = open.as_mut().poll(cx);
-                        if let Some(signal) = signal.take() {
-                            signal.send(()).unwrap();
-                        }
-                        result
-                    })
-                    .await
-                    .expect("this queued success case requires an actual negotiated stream");
-                    Ok(stream)
-                })
-                .unwrap();
-            bounded(observed).await.unwrap();
-            assert_eq!(network.observation.emitted.load(Ordering::SeqCst), 1);
-            assert_eq!(
-                network.observation.handshake_started.load(Ordering::SeqCst),
-                1
-            );
-            b.close();
-            drop(queued);
-            assert_pending(b.completion().wait()).await;
+            let second = network.dial(&registry, &b);
+            bounded(queued.wait(network.peer, 2)).await;
             assert_eq!(registry.total_active(), 2);
-
+            drop(second);
+            // The join monitor cannot have run again on this LocalSet.
+            assert_eq!(registry.total_active(), 2);
+            bounded(async {
+                while registry.total_active() == 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert_eq!(registry.total_active(), 1);
+            // Reuse the released slot while A's handshake is still blocked.
+            let retry = network.dial(&registry, &b);
+            bounded(queued.wait(network.peer, 3)).await;
+            b.close();
+            drop(retry);
+            let done = bounded(b.completion().wait()).await.unwrap();
+            assert_eq!(
+                (done.active, done.committed, registry.total_active()),
+                (0, 0, 1)
+            );
             network.gate.release();
             let (mut remote_a, calls) = remote(network.next_stream().await);
             let client_a = bounded(first).await.unwrap();
-            let late_b = bounded(queued_incoming.next()).await.unwrap().1;
-            let done_b = bounded(b.completion().wait()).await.unwrap();
-            assert_eq!((done_b.active, done_b.committed), (0, 0));
-            assert_eq!(network.observation.emitted.load(Ordering::SeqCst), 2);
-            assert_eq!(
-                network.observation.handshake_started.load(Ordering::SeqCst),
-                2
-            );
-            assert_eq!(registry.total_active(), 1);
-            assert_closed_without_bytes(late_b).await;
             bounded(client_a.stdin_request().send().promise)
                 .await
                 .unwrap();
+            assert_eq!(network.observation.emitted.load(Ordering::SeqCst), 1);
             assert_eq!(calls.get(), 1);
             bounded(a.close_and_join()).await.unwrap();
+            assert_eq!(registry.total_active(), 0);
             assert!(bounded(remote_a.shutdown_and_join()).await.is_ok());
         })
         .await;
@@ -1115,20 +1092,28 @@ async fn lost_completion_observer_does_not_abandon_negotiation() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn swarm_shutdown_during_negotiation_never_certifies_cleanup() {
+async fn handler_shutdown_certifies_queued_disposal_and_quarantines_lost_claim() {
     tokio::task::LocalSet::new()
         .run_until(async {
+            let queued = QueuedOpens::install();
             let network = Network::new().await;
-            let registry = registry(1);
+            let registry = registry(2);
             let owner = registry.register().unwrap();
             network.gate.hold();
             let dial = network.dial(&registry, &owner);
             network.active_negotiation(1).await;
+            let sibling = registry.register().unwrap();
+            let pending = network.dial(&registry, &sibling);
+            bounded(queued.wait(network.peer, 2)).await;
+            assert_eq!(registry.total_active(), 2);
             network.client_task.abort();
             network
                 .observation
                 .wait_for(&network.observation.dropped, 1)
                 .await;
+            assert!(bounded(pending).await.is_err());
+            let sibling_done = bounded(sibling.close_and_join()).await.unwrap();
+            assert_eq!((sibling_done.active, sibling_done.committed), (0, 0));
             assert!(bounded(dial).await.is_err());
             assert!(bounded(owner.close_and_join()).await.is_err());
             assert_eq!(registry.total_active(), 1);
@@ -1223,6 +1208,7 @@ async fn native_default_timeout_terminalizes_cancelled_active_request() {
 async fn configured_timeout_preserves_b_session_and_b_pending_request() {
     tokio::task::LocalSet::new()
         .run_until(async {
+            let queued = QueuedOpens::install();
             let mut network = Network::new().await;
             let registry = registry(3);
             let a = registry.register().unwrap();
@@ -1248,8 +1234,8 @@ async fn configured_timeout_preserves_b_session_and_b_pending_request() {
                 .substream_gate
                 .wait_for_blocked_write()
                 .await;
-            let (b_second, submitted) = witnessed_dial(&network, &registry, &b);
-            bounded(submitted).await.unwrap();
+            let b_second = network.dial(&registry, &b);
+            bounded(queued.wait(network.peer, 3)).await;
             a.close();
             drop(a_dial);
             assert_eq!(registry.total_active(), 3);
@@ -1288,54 +1274,6 @@ async fn configured_timeout_preserves_b_session_and_b_pending_request() {
             );
             assert!(bounded(remote_b.shutdown_and_join()).await.is_ok());
             assert!(bounded(remote_b2.shutdown_and_join()).await.is_ok());
-        })
-        .await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn cancelled_queued_request_starts_then_waits_for_its_own_native_timeout() {
-    tokio::task::LocalSet::new()
-        .run_until(async {
-            let network = Network::new().await;
-            network
-                .observation
-                .timeout_millis
-                .store(250, Ordering::SeqCst);
-            let registry = registry(2);
-            let a = registry.register().unwrap();
-            let b = registry.register().unwrap();
-            network.observation.substream_gate.hold();
-            let first = network.dial(&registry, &a);
-            network
-                .observation
-                .wait_for(&network.observation.handshake_started, 1)
-                .await;
-            let (queued, submitted) = witnessed_dial(&network, &registry, &b);
-            bounded(submitted).await.unwrap();
-            a.close();
-            b.close();
-            drop(first);
-            drop(queued);
-            assert_eq!(network.observation.emitted.load(Ordering::SeqCst), 1);
-            bounded(a.completion().wait()).await.unwrap();
-            assert_eq!(network.observation.timed_out.load(Ordering::SeqCst), 1);
-            assert_eq!(registry.total_active(), 1);
-            // Closing B does not remove its libp2p queue entry: it starts after A ends.
-            network
-                .observation
-                .wait_for(&network.observation.handshake_started, 2)
-                .await;
-            assert_pending(b.completion().wait()).await;
-            bounded(b.completion().wait()).await.unwrap();
-            assert_eq!(network.observation.timed_out.load(Ordering::SeqCst), 2);
-            assert_eq!(
-                network
-                    .observation
-                    .substreams_dropped
-                    .load(Ordering::SeqCst),
-                2
-            );
-            assert_eq!(registry.total_active(), 0);
         })
         .await;
 }
@@ -1384,7 +1322,7 @@ async fn preconnection_open_remains_pending_after_swarm_drop() {
             let mut open = Box::pin(control.open_stream(PeerId::random(), PROTOCOL));
             assert_pending(open.as_mut()).await;
             drop(swarm);
-            // Control retains Shared, which retains both queue ends. No driver or timer exists.
+            // Control retains Shared and the ordinary pending queue. No driver or timer exists.
             assert_pending(open.as_mut()).await;
             assert!(tokio::time::timeout(Duration::from_millis(100), open)
                 .await
@@ -1393,43 +1331,8 @@ async fn preconnection_open_remains_pending_after_swarm_drop() {
         .await;
 }
 
-// Exact first-poll witness for tests that must establish queue admission.
-// The fixed scenarios permit only explicit handler results; channel loss fails.
-fn witnessed_dial(
-    network: &Network,
-    registry: &OutboundRegistry,
-    owner: &CellEffects,
-) -> (OwnedDial<process::Client>, oneshot::Receiver<()>) {
-    let (send, receive) = oneshot::channel();
-    let mut control = network.control.clone();
-    let peer = network.peer;
-    let dial = connect_owned(registry, Some(owner.origin()), async move {
-        let mut open = Box::pin(control.open_stream(peer, PROTOCOL));
-        let mut first = Some(send);
-        poll_fn(|cx| {
-            let polled = open.as_mut().poll(cx);
-            if let Some(first) = first.take() {
-                first.send(()).unwrap();
-            }
-            polled
-        })
-        .await
-        .map_err(|error| {
-            match &error {
-                libp2p_stream::OpenStreamError::UnsupportedProtocol(_) => {}
-                libp2p_stream::OpenStreamError::Io(error) => {
-                    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-                }
-                _ => panic!("test received unknown native completion"),
-            }
-            capnp::Error::failed(error.to_string())
-        })
-    })
-    .unwrap();
-    (dial, receive)
-}
-
 async fn closure_at_native_queue_boundary(after_handler_dequeue: bool) {
+    let queued = QueuedOpens::install();
     let mut network = Network::new().await;
     let registry = registry(2);
     let a = registry.register().unwrap();
@@ -1452,8 +1355,8 @@ async fn closure_at_native_queue_boundary(after_handler_dequeue: bool) {
             .hold_dequeue
             .store(true, Ordering::SeqCst);
     }
-    let (a_dial, submitted) = witnessed_dial(&network, &registry, &a);
-    bounded(submitted).await.unwrap();
+    let a_dial = network.dial(&registry, &a);
+    bounded(queued.wait(network.peer, 2)).await;
     if after_handler_dequeue {
         network
             .observation
@@ -1467,8 +1370,13 @@ async fn closure_at_native_queue_boundary(after_handler_dequeue: bool) {
     );
     a.close();
     drop(a_dial);
-    assert_pending(a.completion().wait()).await;
-    assert_eq!(registry.total_active(), 2);
+    if after_handler_dequeue {
+        assert_pending(a.completion().wait()).await;
+        assert_eq!(registry.total_active(), 2);
+    } else {
+        bounded(a.completion().wait()).await.unwrap();
+        assert_eq!(registry.total_active(), 1);
+    }
     bounded(b_client.stdin_request().send().promise)
         .await
         .unwrap();
@@ -1484,13 +1392,32 @@ async fn closure_at_native_queue_boundary(after_handler_dequeue: bool) {
         .hold_emission
         .store(false, Ordering::SeqCst);
     network.observation.submission_waker.wake();
-    let late = network.next_stream().await;
+    if after_handler_dequeue {
+        let late = network.next_stream().await;
+        assert_closed_without_bytes(late).await;
+    }
     let done = bounded(a.completion().wait()).await.unwrap();
-    assert_eq!((done.active, done.committed), (0, 0));
-    assert_eq!(network.observation.emitted.load(Ordering::SeqCst), 2);
-    assert_eq!(network.observation.negotiated.load(Ordering::SeqCst), 2);
-    assert_eq!(registry.total_active(), 1);
-    assert_closed_without_bytes(late).await;
+    assert_eq!(
+        (done.active, done.committed, registry.total_active()),
+        (0, 0, 1)
+    );
+    // A terminal result for a subsequent ordinary open proves that the handler
+    // drove the FIFO past A. An immediate counter read could miss a stale entry.
+    let mut control = network.control.clone();
+    let barrier = StreamProtocol::new("/pending-negotiation-test/unregistered");
+    assert!(matches!(
+        bounded(control.open_stream(network.peer, barrier)).await,
+        Err(libp2p_stream::OpenStreamError::UnsupportedProtocol(_))
+    ));
+    let negotiated = 1 + usize::from(after_handler_dequeue);
+    assert_eq!(
+        network.observation.emitted.load(Ordering::SeqCst),
+        negotiated + 1
+    );
+    assert_eq!(
+        network.observation.negotiated.load(Ordering::SeqCst),
+        negotiated
+    );
     assert!(connect_libp2p_owned::<process::Client>(
         &registry,
         Some(a.origin()),
@@ -1509,7 +1436,7 @@ async fn closure_at_native_queue_boundary(after_handler_dequeue: bool) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn closed_native_queue_is_drained_before_cleanup_and_preserves_b() {
+async fn withdrawal_before_handler_claim_preserves_sibling_session() {
     tokio::task::LocalSet::new()
         .run_until(closure_at_native_queue_boundary(false))
         .await;

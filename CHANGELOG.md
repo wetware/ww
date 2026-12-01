@@ -14,6 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Withdraw queued Cell-owned VAT negotiations when the Cell closes or its dial
+  caller drops. After handler claim, retain the admission charge through native
+  completion and worker join. Sibling dials keep their connection (#785).
 - Set the Host package version to `0.2.0` for R2 qualification. The selected
   GNU ARM64 upgrade fixture starts at `87cdb530`. Native upgrade and rollback
   between the published R1 Host and this Host are unsupported.

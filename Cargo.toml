@@ -9,6 +9,7 @@ members = [
     "crates/authority",
     "crates/membrane",
     "crates/rpc",
+    "vendor/libp2p-stream",
     "crates/guest/auth",
     "crates/guest/routing-key",
     "std/system",
@@ -39,7 +40,7 @@ hex = "0.4"
 libp2p = { version = "0.57.0", default-features = false }
 libp2p-core = "0.44.0"
 libp2p-identity = "0.3.0"
-libp2p-stream = "0.5.0-alpha"
+libp2p-stream = { path = "vendor/libp2p-stream", version = "=0.5.0-alpha" }
 log = "0.4"
 rand = "0.9.2"
 reqwest = { version = "0.12.24", default-features = false }
