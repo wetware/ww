@@ -275,6 +275,7 @@ fixtures = ['std/kernel/bin/main.wasm', 'std/status/bin/status.wasm',
 fixtures += [f'examples/{name}/bin/{name}.wasm'
              for name in ('counter', 'discovery', 'echo', 'oracle', 'snap-hello-rs')]
 for directory, binary in [('authority-probe', 'authority_probe'), ('gate2b-root', 'gate2b_root_probe'),
+                          ('native-p3-fixture/kernel', 'native_p3_fixture'),
                           ('native-p3-fixture', 'native_p3_fixture'), ('routing-key-probe', 'routing_key_probe'),
                           ('stream-lifecycle-probe', 'stream_lifecycle_probe')]:
     fixtures.append(f'target/{directory}/wasm32-wasip3/release/{binary}.wasm')

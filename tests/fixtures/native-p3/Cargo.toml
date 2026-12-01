@@ -6,6 +6,9 @@ publish = false
 
 [workspace]
 
+[features]
+kernel = []
+
 [lib]
 crate-type = ["cdylib"]
 
