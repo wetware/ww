@@ -307,6 +307,11 @@ do not retroactively invalidate a dispatched spawn.
 |--------|-----------|-------------|
 | `dial` | `(peer: Data, protocol: Text) -> (stream: ByteStream)` | Open stream to peer on `/ww/0.1.0/stream/{protocol}`. Returns bidirectional ByteStream. |
 
+The Cell that invokes `dial` owns the negotiation and both stream pumps.
+Delegating the dialer lets another Cell open its own streams. Forwarding an
+established `ByteStream` keeps the original owner. Successful owner cleanup
+requires both pumps to terminate.
+
 ### VatListener (capability mode)
 
 | Method | Signature | Description |

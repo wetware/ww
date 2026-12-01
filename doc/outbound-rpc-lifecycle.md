@@ -1,9 +1,9 @@
-# Cell-owned outbound RPC lifecycle
+# Cell-owned outbound stream and RPC lifecycle
 
-An initiating Cell owns each admitted `VatClient.dial` negotiation and its
-established `ManagedRpc` session. The delegated `VatClient` still supplies the
-capability authority. A returned or forwarded remote capability does not transfer
-session ownership.
+The Cell that invokes `StreamDialer.dial` or `VatClient.dial` owns the native
+negotiation. After commit, that Cell owns both raw stream pumps or the
+`ManagedRpc` session. The dialer supplies the authority to open the stream.
+Forwarding the resulting capability preserves the initiating Cell's ownership.
 
 ## Invocation provenance
 
@@ -13,14 +13,14 @@ through local dispatch, private request copies, queues, redirects, and pipelines
 Membrane request wrappers forward the hook without replacing the capability.
 The identity has no payload, serialization, callback, or authentication meaning.
 
-`VatClientImpl::dial` checks the existing epoch and arguments before admission.
+Both dialers check the epoch and arguments before admission.
 Missing, unknown, retired, or closed origins fail before transport work.
 Outbound remote connections do not classify remote callbacks as Cell ingress.
 
 Every local registry uses one thread-local origin directory. The directory maps
 explicit request identities to weak scope references; it does not infer ownership
 from the polling task. Each scope identifies its home registry. Admission charges
-that registry and Cell even when the invoked `VatClient` came from another
+that registry and Cell even when the invoked dialer came from another
 registry. A valid delegation therefore retains `[A, B, B]` ownership across
 independent local registries.
 
@@ -50,7 +50,7 @@ stateDiagram-v2
     Prepared --> Joined: closure wins; dispose stream/session and join
     Prepared --> Committed: session ownership commit wins closure gate
     Committed --> Terminating: Cell closes or session ends
-    Terminating --> Joined: ManagedRpc worker then attempt worker join
+    Terminating --> Joined: join session driver or both pumps, then join attempt worker
     SubmittedUnknown --> Failed: terminal evidence lost
     Terminating --> Failed: worker completion unproven
     Joined --> [*]: release capacity
@@ -86,6 +86,12 @@ capability. The attempt worker joins the actual RPC worker before returning. A
 separate monitor joins the attempt worker before releasing its admission charge.
 An inner RPC protocol error can accompany proven worker completion. An outer
 worker failure cannot supply that proof.
+
+For a raw stream, the attempt worker holds both pump join handles before
+publishing the `ByteStream`. Cell closure closes the shared `ByteStream` state,
+wakes pending calls and cancels both pumps. The worker observes both task
+results before its monitor releases the charge. Peer input EOF ends only the
+inbound pump. The outbound pump can still carry a response.
 
 Cancellation requests, caller timeouts, dropped result receivers, and task aborts
 are not completion certificates. Unknown native completion or lost worker

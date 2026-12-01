@@ -412,6 +412,7 @@ struct Network {
     local_peer: libp2p::PeerId,
     control: libp2p_stream::Control,
     remotes: Rc<RefCell<Vec<RemoteObservation>>>,
+    raw: libp2p_stream::IncomingStreams,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     gate: std::sync::Arc<TransportGate>,
 }
@@ -432,6 +433,9 @@ impl Network {
         let mut server_control = server.behaviour().new_control();
         let mut incoming = server_control
             .accept(rpc::vat_protocol("gate2b-sessions").unwrap())
+            .unwrap();
+        let raw = server_control
+            .accept(rpc::stream_protocol("gate2b-raw").unwrap())
             .unwrap();
         server.listen_on("/memory/0".parse().unwrap()).unwrap();
         let address = loop {
@@ -492,6 +496,7 @@ impl Network {
             local_peer,
             control,
             remotes,
+            raw,
             tasks: vec![server_task, client_task, incoming_task],
             gate,
         }
@@ -1180,7 +1185,7 @@ async fn root_guest_generation_joins_real_outbound_session_before_retirement() {
             use tokio::sync::{mpsc, oneshot, watch};
             use ww::kernel;
 
-            let network = Network::new().await;
+            let mut network = Network::new().await;
             let (root, backend, backend_task) = root_artifact().await;
             let boot_client =
                 ww::ipfs::BootClient::one_attempt(backend.clone(), Duration::from_secs(10));
@@ -1293,8 +1298,9 @@ async fn root_guest_generation_joins_real_outbound_session_before_retirement() {
             .await;
             provider.await.unwrap();
             assert!(identity.get().is_some());
-            assert_eq!(effects.snapshot().committed, 1);
-            assert_eq!(effects.snapshot().active, 1);
+            let (_, mut raw) = network.raw.next().await.unwrap();
+            assert_eq!(effects.snapshot().committed, 2);
+            assert_eq!(effects.snapshot().active, 2);
             assert!(!effects.snapshot().closed);
             terminate_tx.send(()).unwrap();
             assert_eq!(
@@ -1310,8 +1316,9 @@ async fn root_guest_generation_joins_real_outbound_session_before_retirement() {
             assert!(done.closed);
             assert!(!done.failed);
             assert_eq!(done.active, 0);
-            assert_eq!(done.committed, 1);
-            assert_eq!(done.joined, 1);
+            assert_eq!(done.committed, 2);
+            assert_eq!(done.joined, 2);
+            assert_eq!(raw.read(&mut [0; 1]).await.unwrap(), 0);
             assert_eq!(rpc.state(), rpc::CleanupState::Cleaned(0));
             assert_eq!(rpc.wait().await, Ok(0));
             filesystem.wait().await.unwrap();
@@ -1336,20 +1343,26 @@ async fn root_guest_generation_joins_real_outbound_session_before_retirement() {
 
 // Keep the Swarm alive and unpolled through Process.wait. Only the queue owner
 // can certify withdrawal at this point. No dial error or handshake can run.
-async fn withdraw_from_stalled_swarm(trap: bool) {
+async fn withdraw_from_stalled_swarm(trap: bool, raw: bool) {
     let events = QueuedOpens::install();
     let stalled = swarm(Default::default());
     let peer = libp2p::PeerId::random();
     let registry = rpc::outbound::OutboundRegistry::default();
     let (executor, _ticked) = executor(registry.clone()).await;
-    let grant: vat_client::Client = capnp_rpc::new_client(
-        rpc::vat_client::VatClientImpl::new(
-            stalled.behaviour().new_control(),
-            authority::EpochGuard::fixed(authority::Epoch::zero()),
-        )
-        .with_outbound_registry(registry.clone()),
-    );
-    let child = spawn(&executor, peer, vec![("grant", grant.client)]).await;
+    let control = stalled.behaviour().new_control();
+    let (name, grant) = if raw {
+        ("raw-grant", raw_grant(control, &registry).client)
+    } else {
+        let grant: vat_client::Client = capnp_rpc::new_client(
+            rpc::vat_client::VatClientImpl::new(
+                control,
+                authority::EpochGuard::fixed(authority::Epoch::zero()),
+            )
+            .with_outbound_registry(registry.clone()),
+        );
+        ("grant", grant.client)
+    };
+    let child = spawn(&executor, peer, vec![(name, grant)]).await;
     events.wait(peer, 1).await;
     assert_eq!(registry.total_active(), 1);
     // Finish before the independent caller and Cell cleanup deadlines (30 s).
@@ -1386,7 +1399,7 @@ async fn withdraw_from_stalled_swarm(trap: bool) {
 async fn killed_real_cell_withdraws_queued_open_from_stalled_swarm() {
     tokio::time::timeout(
         Duration::from_secs(120),
-        tokio::task::LocalSet::new().run_until(withdraw_from_stalled_swarm(false)),
+        tokio::task::LocalSet::new().run_until(withdraw_from_stalled_swarm(false, false)),
     )
     .await
     .expect("queued kill watchdog");
@@ -1396,7 +1409,7 @@ async fn killed_real_cell_withdraws_queued_open_from_stalled_swarm() {
 async fn trapped_real_cell_withdraws_queued_open_from_stalled_swarm() {
     tokio::time::timeout(
         Duration::from_secs(120),
-        tokio::task::LocalSet::new().run_until(withdraw_from_stalled_swarm(true)),
+        tokio::task::LocalSet::new().run_until(withdraw_from_stalled_swarm(true, false)),
     )
     .await
     .expect("queued trap watchdog");
@@ -1500,4 +1513,139 @@ async fn killed_real_cell_joins_native_timeout_with_transport_still_blocked() {
     )
     .await
     .expect("real P3 native-timeout cleanup watchdog");
+}
+
+fn raw_grant(
+    control: libp2p_stream::Control,
+    registry: &rpc::outbound::OutboundRegistry,
+) -> system_capnp::stream_dialer::Client {
+    capnp_rpc::new_client(
+        rpc::stream_dialer::StreamDialerImpl::new(
+            control,
+            authority::EpochGuard::fixed(authority::Epoch::zero()),
+        )
+        .with_outbound_registry(registry.clone()),
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn raw_dial_withdraws_from_stalled_swarm_on_kill_and_trap() {
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::task::LocalSet::new().run_until(async {
+            withdraw_from_stalled_swarm(false, true).await;
+            withdraw_from_stalled_swarm(true, true).await;
+        }),
+    )
+    .await
+    .expect("queued raw stream withdrawal watchdog");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn raw_dial_waits_for_claimed_open_and_disposes_late_stream() {
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::task::LocalSet::new().run_until(async {
+            use std::sync::atomic::Ordering;
+            let mut network = Network::with_paused_client(true).await;
+            let registry = rpc::outbound::OutboundRegistry::default();
+            let (executor, _ticked) = executor(registry.clone()).await;
+            let grant = raw_grant(network.control.clone(), &registry);
+            let owner = spawn(&executor, network.peer, vec![("raw-grant", grant.client)]).await;
+            eventually("claimed raw handshake", || {
+                network.gate.negotiation.started.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            assert_eq!(registry.total_active(), 1);
+            let snapshot = registry.live_snapshots();
+            assert_eq!(snapshot.len(), 1);
+            assert_eq!(snapshot[0].1.committed, 0);
+            owner.kill_request().send().promise.await.unwrap();
+            eventually("retired owner", || registry.live_snapshots().is_empty()).await;
+            let wait = owner.wait_request().send().promise;
+            tokio::pin!(wait);
+            assert!(futures::poll!(&mut wait).is_pending());
+            assert_eq!(registry.total_active(), 1);
+            network.gate.release();
+            assert_eq!(wait.await.unwrap().get().unwrap().get_exit_code(), 137);
+            assert_eq!(
+                network.gate.negotiation.negotiated.load(Ordering::SeqCst),
+                1
+            );
+            assert_eq!(registry.total_active(), 0);
+            let (_, mut late) = network.raw.next().await.unwrap();
+            assert_eq!(late.read(&mut [0; 1]).await.unwrap(), 0);
+        }),
+    )
+    .await
+    .expect("claimed raw stream watchdog");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn raw_stream_owner_cleanup_closes_retained_stream_and_preserves_sibling() {
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::task::LocalSet::new().run_until(async {
+            let mut network = Network::new().await;
+            let registry = rpc::outbound::OutboundRegistry::default();
+            let (executor, _ticked) = executor(registry.clone()).await;
+            let grant = raw_grant(network.control.clone(), &registry);
+            let a = spawn(&executor, network.peer, vec![("raw-grant", grant.client)]).await;
+            let a_exports = exports(&a).await;
+            let a_stream: system_capnp::byte_stream::Client =
+                get_export(&a_exports, "raw-stream").await;
+            let (_, mut a_peer) = network.raw.next().await.unwrap();
+            let delegated: system_capnp::stream_dialer::Client =
+                get_export(&a_exports, "raw-grant").await;
+            let b = spawn(
+                &executor,
+                network.peer,
+                vec![("raw-grant", delegated.client)],
+            )
+            .await;
+            let b_stream: system_capnp::byte_stream::Client =
+                get_export(&exports(&b).await, "raw-stream").await;
+            let (_, mut b_peer) = network.raw.next().await.unwrap();
+            assert_eq!(registry.total_active(), 2);
+            let owners = registry.live_snapshots();
+            assert_eq!(owners.len(), 2);
+            assert!(owners.iter().all(|(_, state)| state.committed == 1));
+
+            // An empty write checks the exported handle's writable state
+            // without placing payload in a transport buffer.
+            a_stream.write_request().send().promise.await.unwrap();
+            let mut read = a_stream.read_request();
+            read.get().set_max_bytes(1);
+            let read = read.send().promise;
+            tokio::pin!(read);
+            assert!(futures::poll!(&mut read).is_pending());
+            kill(&a).await;
+            assert_eq!(registry.total_active(), 1);
+            assert_eq!(a_peer.read(&mut [0; 1]).await.unwrap(), 0);
+            assert!(read
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_data()
+                .unwrap()
+                .is_empty());
+            let result = a_stream.write_request().send().promise.await;
+            assert!(matches!(result, Err(error) if error.extra.contains("stream is closed")));
+            drop(a_stream);
+
+            let mut write = b_stream.write_request();
+            write.get().set_data(b"live");
+            write.send().promise.await.unwrap();
+            let mut bytes = [0; 4];
+            b_peer.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"live");
+            kill(&b).await;
+            assert_eq!(registry.total_active(), 0);
+            assert_eq!(b_peer.read(&mut [0; 1]).await.unwrap(), 0);
+            drop(b_stream);
+        }),
+    )
+    .await
+    .expect("retained raw stream watchdog");
 }

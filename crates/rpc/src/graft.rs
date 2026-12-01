@@ -332,9 +332,13 @@ impl RootMembraneBuilder {
                 self.stream_control.clone(),
                 guard.clone(),
             ));
-        let stream_dialer: system_capnp::stream_dialer::Client = capnp_rpc::new_client(
-            super::stream_dialer::StreamDialerImpl::new(self.stream_control.clone(), guard.clone()),
-        );
+        let mut stream_dialer =
+            super::stream_dialer::StreamDialerImpl::new(self.stream_control.clone(), guard.clone());
+        if let Some(registry) = &self.outbound_registry {
+            stream_dialer = stream_dialer.with_outbound_registry(registry.clone());
+        }
+        let stream_dialer: system_capnp::stream_dialer::Client =
+            capnp_rpc::new_client(stream_dialer);
         let vat_listener: system_capnp::vat_listener::Client = capnp_rpc::new_client(
             super::vat_listener::VatListenerImpl::new(self.stream_control.clone(), guard.clone()),
         );

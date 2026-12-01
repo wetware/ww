@@ -100,11 +100,14 @@
 //!
 //! [capnproto-rust hello-world client]: https://github.com/capnproto/capnproto-rust/blob/master/capnp-rpc/examples/hello-world/client.rs
 
-use crate::managed_rpc::ManagedRpcSystem as RpcSystem;
+use crate::managed_rpc::{ManagedRpc, ManagedRpcSystem as RpcSystem};
+use crate::outbound::EffectOutcome;
+use crate::stream_dialer::pumps::{dialed_byte_stream, RawStreamPumps};
 use capnp::capability::FromClientHook;
 use capnp_rpc::rpc_twoparty_capnp::Side;
 use capnp_rpc::twoparty::VatNetwork;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio_util::sync::CancellationToken;
 
 /// A bootstrapped Cap'n Proto vat connection.
 ///
@@ -247,6 +250,7 @@ where
             })
         },
         DialMetadata::default(),
+        start_vat,
     )
 }
 
@@ -310,6 +314,43 @@ pub(crate) fn connect_libp2p_owned_logged<C>(
 where
     C: FromClientHook + 'static,
 {
+    connect_libp2p_owned_with(
+        registry, origin, control, peer, protocol, service, start_vat,
+    )
+}
+
+pub(crate) fn connect_raw_libp2p_owned(
+    registry: &crate::outbound::OutboundRegistry,
+    origin: Option<capnp::private::capability::InvocationOrigin>,
+    control: libp2p_stream::Control,
+    peer: libp2p::PeerId,
+    protocol: libp2p::StreamProtocol,
+) -> capnp::Result<OwnedDial<authority::system_capnp::byte_stream::Client>> {
+    connect_libp2p_owned_with(registry, origin, control, peer, protocol, None, |stream| {
+        let (reader, writer) = Box::pin(stream).split();
+        let (server, pumps) = dialed_byte_stream(reader, writer);
+        (capnp_rpc::new_client(server), pumps)
+    })
+}
+
+fn start_vat<S, C>(stream: S) -> (C, ManagedRpc)
+where
+    S: AsyncRead + AsyncWrite + 'static,
+    C: FromClientHook,
+{
+    let VatDial { bootstrap, driver } = connect(stream);
+    (bootstrap, driver)
+}
+
+fn connect_libp2p_owned_with<C: 'static, D: SessionDriver>(
+    registry: &crate::outbound::OutboundRegistry,
+    origin: Option<capnp::private::capability::InvocationOrigin>,
+    control: libp2p_stream::Control,
+    peer: libp2p::PeerId,
+    protocol: libp2p::StreamProtocol,
+    service: Option<String>,
+    start: impl FnOnce(libp2p::Stream) -> (C, D) + 'static,
+) -> capnp::Result<OwnedDial<C>> {
     let metadata = DialMetadata {
         peer: Some(peer),
         protocol: Some(protocol.clone()),
@@ -323,21 +364,23 @@ where
         Some(withdrawal),
         async move { open.await.map_err(classify_open_error) },
         metadata,
+        start,
     )
 }
 
-fn connect_owned_classified<S, C, F>(
+fn connect_owned_classified<S, C, F, D>(
     admission: crate::outbound::Admission,
     withdrawal: Option<libp2p_stream::WithdrawalHandle>,
     open: F,
     metadata: DialMetadata,
+    start: impl FnOnce(S) -> (C, D) + 'static,
 ) -> capnp::Result<OwnedDial<C>>
 where
-    S: AsyncRead + AsyncWrite + 'static,
-    C: FromClientHook + 'static,
+    S: 'static,
+    C: 'static,
+    D: SessionDriver,
     F: std::future::Future<Output = Result<S, OpenFailure>> + 'static,
 {
-    use crate::outbound::EffectOutcome;
     // The retained worker runs independently of the opening call. Preserve
     // causal correlation without making that call the session's parent.
     let opening = tracing::Span::current();
@@ -359,7 +402,7 @@ where
             peer = metadata.peer.as_ref().map(tracing::field::display),
             protocol = metadata.protocol.as_ref().map(tracing::field::display),
             service = metadata.service.as_deref(),
-            "dialing vat service"
+            "{}", D::OPENING_MESSAGE
         );
         let stream = match open.await {
             Ok(stream) => stream,
@@ -378,33 +421,74 @@ where
             )));
             return EffectOutcome::default();
         }
-        // The actual connection continues to classify incoming calls as remote
-        // ingress. A Cell owns its lifetime, not that remote principal's calls.
-        // Construction can invoke arbitrary FromClientHook implementations.
-        // Prepare outside the close gate, then atomically adopt or join it.
-        let VatDial {
-            bootstrap,
-            mut driver,
-        } = opening.in_scope(|| connect::<_, C>(stream));
-        // ManagedRpc retained the follows_from link. Session completion must
-        // stay outside the opening call's span and does not need its handle.
+        // A constructor may invoke user code. Prepare outside the close gate.
+        // The worker retains the driver even when the commit loses a race.
+        let (client, driver) = opening.in_scope(|| start(stream));
         drop(opening);
         let committed = !response.is_closed() && scope.commit(&worker_cancelled);
-        let rpc_id = driver.rpc_id();
-        // The worker owns the driver before making its capability visible.
-        if committed {
-            let _ = response.send(Ok(bootstrap));
+        let shutdown = if committed {
+            let _ = response.send(Ok(client));
+            scope.closed.clone()
         } else {
-            drop(bootstrap);
+            drop(client);
             let _ = response.send(Err(capnp::Error::failed(
                 "outbound dial closed before commit".into(),
             )));
-            driver.shutdown();
+            let shutdown = CancellationToken::new();
+            shutdown.cancel();
+            shutdown
+        };
+        let mut outcome = driver.join(shutdown, metadata).await;
+        outcome.session_joined = committed && !outcome.lost;
+        outcome
+    });
+    // Keep accounting in a separate join monitor. A worker returning is not yet
+    // its join acknowledgement, and losing either worker cannot certify cleanup.
+    tokio::task::spawn_local(crate::local_tasks::track(async move {
+        let outcome = worker.await.unwrap_or_else(|error| {
+            tracing::warn!(error = %error, "outbound attempt worker lost");
+            EffectOutcome {
+                lost: true,
+                ..Default::default()
+            }
+        });
+        admission.finish(outcome);
+    }));
+    Ok(OwnedDial {
+        response: receiver,
+        withdrawal,
+        cancelled,
+        closure,
+    })
+}
+
+/// The native session stays with the attempt worker through terminal joins.
+trait SessionDriver: 'static {
+    const OPENING_MESSAGE: &'static str;
+
+    async fn join(self, shutdown: CancellationToken, metadata: DialMetadata) -> EffectOutcome;
+}
+
+impl SessionDriver for RawStreamPumps {
+    const OPENING_MESSAGE: &'static str = "Dialing stream subprotocol";
+
+    async fn join(self, shutdown: CancellationToken, _metadata: DialMetadata) -> EffectOutcome {
+        EffectOutcome {
+            lost: !self.join(shutdown).await,
+            ..Default::default()
         }
+    }
+}
+
+impl SessionDriver for ManagedRpc {
+    const OPENING_MESSAGE: &'static str = "dialing vat service";
+
+    async fn join(mut self, shutdown: CancellationToken, metadata: DialMetadata) -> EffectOutcome {
+        let rpc_id = self.rpc_id();
         let joined = tokio::select! {
             biased;
-            _ = scope.closed.cancelled() => driver.shutdown_and_join().await,
-            result = &mut driver => result,
+            _ = shutdown.cancelled() => self.shutdown_and_join().await,
+            result = &mut self => result,
         };
         match joined {
             Ok(result) => {
@@ -429,9 +513,8 @@ where
                     );
                 }
                 EffectOutcome {
-                    session_joined: committed,
                     rpc_error,
-                    lost: false,
+                    ..Default::default()
                 }
             }
             Err(error) => {
@@ -450,25 +533,7 @@ where
                 }
             }
         }
-    });
-    // Keep accounting in a separate join monitor. A worker returning is not yet
-    // its join acknowledgement, and losing either worker cannot certify cleanup.
-    tokio::task::spawn_local(crate::local_tasks::track(async move {
-        let outcome = worker.await.unwrap_or_else(|error| {
-            tracing::warn!(error = %error, "outbound attempt worker lost");
-            EffectOutcome {
-                lost: true,
-                ..Default::default()
-            }
-        });
-        admission.finish(outcome);
-    }));
-    Ok(OwnedDial {
-        response: receiver,
-        withdrawal,
-        cancelled,
-        closure,
-    })
+    }
 }
 
 #[cfg(test)]

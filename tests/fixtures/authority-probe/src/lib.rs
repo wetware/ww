@@ -375,17 +375,34 @@ async fn run_gate2b_sessions() -> Result<(), capnp::Error> {
     });
     system::serve(bootstrap.client, |membrane: Membrane| async move {
         let caps = read_extras(&membrane).await?;
-        let grant: system_capnp::vat_client::Client = find_cap(&caps, "grant")?;
         let peer = std::env::var("WW_GATE2B_PEER")
             .unwrap()
             .split(',')
             .map(|byte| byte.parse::<u8>().unwrap())
             .collect::<Vec<_>>();
-        state.borrow_mut().grant = Some(grant.clone());
-        state.borrow_mut().exports.push(NamedCap {
-            name: "grant".into(),
-            cap: grant.client,
-        });
+        if let Some(raw) = caps.iter().find(|cap| cap.name == "raw-grant") {
+            state.borrow_mut().exports.push(NamedCap {
+                name: "raw-grant".into(),
+                cap: raw.cap.clone(),
+            });
+            let dialer = system_capnp::stream_dialer::Client::new(raw.cap.clone().hook);
+            let mut dial = dialer.dial_request();
+            dial.get().set_peer(&peer);
+            dial.get().set_protocol("gate2b-raw");
+            let stream = dial.send().promise.await?.get()?.get_stream()?;
+            state.borrow_mut().exports.push(NamedCap {
+                name: "raw-stream".into(),
+                cap: stream.client,
+            });
+        }
+        if let Some(cap) = caps.iter().find(|cap| cap.name == "grant") {
+            let grant = system_capnp::vat_client::Client::new(cap.cap.clone().hook);
+            state.borrow_mut().grant = Some(grant.clone());
+            state.borrow_mut().exports.push(NamedCap {
+                name: "grant".into(),
+                cap: grant.client,
+            });
+        }
         for name in ["grant", "independent"] {
             let Some(cap) = caps.iter().find(|cap| cap.name == name) else {
                 continue;
@@ -451,6 +468,7 @@ async fn run_gate2b_root_sessions() -> capnp::Result<()> {
         let response = membrane.graft_request().send().promise.await?;
         let graft = response.get()?;
         let finder = graft.get_routing()?.get_finder()?;
+        let raw = graft.get_network()?.get_stream().get_dialer()?;
         let vat = graft.get_network()?.get_vat().get_dialer()?;
         #[cfg(target_arch = "wasm32")]
         gate2b_root_runtime::wetware::kernel_runtime::readiness::kernel_ready()
@@ -467,6 +485,10 @@ async fn run_gate2b_root_sessions() -> capnp::Result<()> {
             .borrow()
             .clone()
             .ok_or_else(|| capnp::Error::failed("root test provider missing".into()))?;
+        let mut dial = raw.dial_request();
+        dial.get().set_peer(&peer);
+        dial.get().set_protocol("gate2b-raw");
+        let raw_stream = dial.send().promise.await?.get()?.get_stream()?;
         let mut dial = vat.dial_request();
         dial.get().set_peer(&peer);
         dial.get().set_protocol("gate2b-sessions");
@@ -475,7 +497,7 @@ async fn run_gate2b_root_sessions() -> capnp::Result<()> {
             response.get()?.get_cap().get_as_capability()?;
         session.stdin_request().send().promise.await?;
         std::future::pending::<()>().await;
-        drop(session);
+        drop((session, raw_stream));
         Ok(())
     })
     .await

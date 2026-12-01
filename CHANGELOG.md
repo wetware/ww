@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Security
+
+- Bind raw outbound negotiations and established `ByteStream` pumps to the
+  invoking Cell. Cell cleanup withdraws queued opens, waits for claimed
+  negotiations, and joins both pumps even when another holder retains the
+  stream (#904).
 - Require a `NewUpgradeCandidate` in `UpgradeRequest`. Candidate selection rereads
   the independent keyring. Rollback verifies the exact retained generation (#839).
 - Update workspace dependencies affected by RustSec advisories, including Quinn,
