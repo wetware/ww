@@ -16,7 +16,8 @@ use tokio::sync::{oneshot, watch};
 
 use crate::fs_driver::ReaperInner;
 use crate::resources::{
-    AdmissionError, AdmissionKind, CleanupObligation, ForegroundTransaction, HostResources,
+    ActiveProducer, AdmissionError, AdmissionKind, CleanupObligation, ForegroundTransaction,
+    HostResources,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1116,9 +1117,42 @@ impl FsScope {
     }
 }
 
+/// Authority for serial blocking stages inside one retained async operation.
+/// Each submission moves the handle into the future. Only completion returns it.
+pub(crate) struct FsBlockingStages {
+    producer: Arc<ActiveProducer>,
+}
+
+impl FsBlockingStages {
+    pub(crate) fn transaction(&self) -> &ForegroundTransaction {
+        &self.producer.transaction
+    }
+
+    pub(crate) async fn run_blocking<T, F>(
+        self,
+        kind: FilesystemOperation,
+        operation: F,
+    ) -> Result<(Self, FsResultEnvelope<T>), FsWorkError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let result = self
+            .transaction()
+            .run_blocking_inner(
+                kind,
+                operation,
+                Arc::clone(&self.producer),
+                #[cfg(feature = "test-support")]
+                None,
+            )
+            .await?;
+        Ok((self, result))
+    }
+}
+
 impl ForegroundTransaction {
     /// Runs the selected native P3 directory-build slice with bounded lifecycle evidence.
-    /// Uses the existing retained blocking execution and receipt without adding ownership.
     /// The scope must belong to this transaction to receive observations. Diagnostic
     /// capacity exhaustion omits observations; it never rejects filesystem execution.
     pub async fn run_directory_build<T, E, F>(
@@ -1131,6 +1165,7 @@ impl ForegroundTransaction {
         E: Send + 'static,
         F: FnOnce() -> Result<T, E> + Send + 'static,
     {
+        let producer = self.claim_producer()?;
         let observation = self
             .work_for(scope)
             .and_then(FsWorkToken::observe_directory_build);
@@ -1143,6 +1178,7 @@ impl ForegroundTransaction {
             .run_blocking_inner(
                 FilesystemOperation::DirectoryBuild,
                 move || backend.run(operation),
+                producer,
                 #[cfg(feature = "test-support")]
                 Some(scope.clone()),
             )
@@ -1152,14 +1188,23 @@ impl ForegroundTransaction {
     }
 
     /// Runs an admitted, resource-free owner transaction independently of any
-    /// waiter. The terminal callback runs only after logical/F/root ownership
-    /// has been released, so it can remove an inflight marker and notify
-    /// waiters without making completed-but-unpolled results retain capacity.
+    /// waiter. Releases this submission's receipt before calling `terminal`.
+    /// If another producer is active, drops the supplied future without polling
+    /// and calls `terminal` with the admission failure on the calling thread.
     pub fn spawn_retained_terminal<F, C>(self, kind: FilesystemOperation, operation: F, terminal: C)
     where
         F: Future<Output = ()> + Send + 'static,
         C: FnOnce(Result<(), FsWorkError>) + Send + 'static,
     {
+        let producer = match self.claim_producer() {
+            Ok(producer) => producer,
+            Err(error) => {
+                drop(operation);
+                drop(self);
+                terminal(Err(error));
+                return;
+            }
+        };
         let driver = self.driver().clone();
         driver.spawn(async move {
             let outcome = match AssertUnwindSafe(operation).catch_unwind().await {
@@ -1170,11 +1215,15 @@ impl ForegroundTransaction {
                     Err(error)
                 }
             };
+            drop(producer);
             drop(self);
             terminal(outcome);
         });
     }
 
+    /// Runs one native operation. Await its result before submitting the next
+    /// stage on this transaction. Submissions on another continuation while
+    /// this operation is active return an error, including after waiter cancellation.
     pub async fn run_operation<T, E, F>(
         &self,
         kind: FilesystemOperation,
@@ -1185,16 +1234,53 @@ impl ForegroundTransaction {
         E: Send + 'static,
         F: Future<Output = Result<T, E>> + Send + 'static,
     {
+        self.run_async(kind, operation, self.claim_producer()?)
+            .await
+    }
+
+    /// Runs a retained coordinator with explicit authority for serial blocking stages.
+    /// A clone of the original transaction cannot submit while the coordinator
+    /// or any accepted child still owns the producer.
+    pub(crate) async fn run_staged_operation<T, E, F, Fut>(
+        &self,
+        kind: FilesystemOperation,
+        operation: F,
+    ) -> Result<FsResultEnvelope<Result<T, E>>, FsWorkError>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+        F: FnOnce(FsBlockingStages) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, E>> + Send + 'static,
+    {
+        let producer = Arc::new(self.claim_producer()?);
+        let stages = FsBlockingStages {
+            producer: Arc::clone(&producer),
+        };
+        self.run_async(kind, async move { operation(stages).await }, producer)
+            .await
+    }
+
+    async fn run_async<T, E, F>(
+        &self,
+        kind: FilesystemOperation,
+        operation: F,
+        producer: impl Send + 'static,
+    ) -> Result<FsResultEnvelope<Result<T, E>>, FsWorkError>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+        F: Future<Output = Result<T, E>> + Send + 'static,
+    {
         let transaction = self.continuation();
-        let failure_owner = transaction.continuation();
-        let driver = self.driver().clone();
         let (result_tx, result_rx) = oneshot::channel();
-        driver.spawn(async move {
+        self.driver().spawn(async move {
             match AssertUnwindSafe(operation).catch_unwind().await {
                 Ok(result) => {
-                    let _ = result_tx.send(FsResultEnvelope::from_transaction(result, transaction));
+                    let envelope = FsResultEnvelope::from_transaction(result, transaction);
+                    drop(producer);
+                    let _ = result_tx.send(envelope);
                 }
-                Err(_) => failure_owner.record_failure(FsWorkError::new(format!(
+                Err(_) => transaction.record_failure(FsWorkError::new(format!(
                     "filesystem operation {kind:?} panicked"
                 ))),
             }
@@ -1218,6 +1304,7 @@ impl ForegroundTransaction {
         self.run_blocking_inner(
             kind,
             operation,
+            self.claim_producer()?,
             #[cfg(feature = "test-support")]
             None,
         )
@@ -1228,6 +1315,7 @@ impl ForegroundTransaction {
         &self,
         kind: FilesystemOperation,
         operation: F,
+        producer: impl Send + 'static,
         #[cfg(feature = "test-support")] test_scope: Option<FsScope>,
     ) -> Result<FsResultEnvelope<T>, FsWorkError>
     where
@@ -1240,7 +1328,18 @@ impl ForegroundTransaction {
         let (result_tx, result_rx) = oneshot::channel();
         driver.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                std::panic::catch_unwind(AssertUnwindSafe(operation))
+                let outcome = match std::panic::catch_unwind(AssertUnwindSafe(operation)) {
+                    Ok(value) => Ok(FsResultEnvelope::from_transaction(value, transaction)),
+                    Err(_) => {
+                        let error = FsWorkError::new(format!(
+                            "filesystem blocking operation {kind:?} panicked"
+                        ));
+                        transaction.record_failure(error.clone());
+                        Err(error)
+                    }
+                };
+                drop(producer);
+                outcome
             });
             #[cfg(feature = "test-support")]
             if let Some(scope) = test_scope {
@@ -1248,16 +1347,8 @@ impl ForegroundTransaction {
             }
             let result = result.await;
             match result {
-                Ok(Ok(value)) => {
-                    let _ =
-                        result_tx.send(Ok(FsResultEnvelope::from_transaction(value, transaction)));
-                }
-                Ok(Err(_)) => {
-                    let error = FsWorkError::new(format!(
-                        "filesystem blocking operation {kind:?} panicked"
-                    ));
-                    failure_owner.record_failure(error.clone());
-                    let _ = result_tx.send(Err(error));
+                Ok(outcome) => {
+                    let _ = result_tx.send(outcome);
                 }
                 Err(error) => {
                     let error = FsWorkError::new(format!(
@@ -1398,6 +1489,107 @@ impl FsCompletion {
 mod tests {
     use super::*;
     use crate::{HostFsOwner, HostLimits};
+
+    #[tokio::test]
+    async fn admitted_operation_can_submit_internal_stages_after_owner_close() {
+        use std::sync::atomic::AtomicBool;
+        let (_host_owner, host) = HostFsOwner::start(
+            tokio::runtime::Handle::current(),
+            HostLimits::new(1, 2, 8).unwrap(),
+        )
+        .unwrap();
+        let (scope, owner, finalizer, completion) = host.try_filesystem_scope().unwrap();
+        let transaction = host
+            .try_cleanup_transaction(host.try_logical_io().unwrap(), &[&scope])
+            .unwrap();
+        let phase = transaction.try_cleanup_phase().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let operation_scope = scope.clone();
+        let operation_cleaned = Arc::clone(&cleaned);
+        let operation = tokio::spawn(async move {
+            transaction
+                .run_staged_operation(FilesystemOperation::FileStage, move |stages| async move {
+                    entered_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    stages
+                        .run_blocking(FilesystemOperation::FileStage, move || {
+                            operation_scope
+                                .own_cleanup_from_phase(
+                                    phase,
+                                    FilesystemOperation::ProcessCleanup,
+                                    move || {
+                                        operation_cleaned.store(true, Ordering::SeqCst);
+                                        Ok(())
+                                    },
+                                )
+                                .unwrap();
+                            7_u8
+                        })
+                        .await
+                        .map(|(_, envelope)| envelope.into_inner())
+                })
+                .await
+        });
+
+        entered_rx.await.unwrap();
+        drop(owner);
+        assert_eq!(scope.try_work().unwrap_err().kind(), AdmissionKind::Closed);
+        let finalizer_task = tokio::spawn(finalizer.run());
+        release_tx.send(()).unwrap();
+
+        assert_eq!(operation.await.unwrap().unwrap().into_inner().unwrap(), 7);
+        assert_eq!(finalizer_task.await.unwrap(), Ok(()));
+        assert_eq!(completion.wait().await, Ok(()));
+        assert!(cleaned.load(Ordering::SeqCst));
+        assert!(host.try_foreground().is_ok());
+    }
+
+    #[tokio::test]
+    async fn abandoned_blocking_stage_outlives_coordinator_and_cancelled_drain() {
+        const STAGE: FilesystemOperation = FilesystemOperation::FileStage;
+        let (mut owner, host) = HostFsOwner::start(
+            tokio::runtime::Handle::current(),
+            HostLimits::new(1, 2, 1).unwrap(),
+        )
+        .unwrap();
+        let (scope, root, finalizer, completion) = host.try_filesystem_scope().unwrap();
+        let tx = host
+            .try_cleanup_transaction(host.try_logical_io().unwrap(), &[&scope])
+            .unwrap();
+        let (release, wait) = oneshot::channel();
+        let (disposed, disposal) = oneshot::channel::<()>();
+        let result = tx
+            .run_staged_operation(STAGE, move |stages| async move {
+                let (entered, seen) = oneshot::channel();
+                let mut stage = Box::pin(stages.run_blocking(STAGE, move || {
+                    entered.send(()).unwrap();
+                    wait.blocking_recv().unwrap();
+                    disposed
+                }));
+                assert!(futures::poll!(&mut stage).is_pending());
+                seen.await.unwrap();
+                drop(stage);
+                Ok::<_, ()>(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.into_inner(), Ok(()));
+        drop(root);
+        let mut drain = Box::pin(owner.drain());
+        assert!(futures::poll!(&mut drain).is_pending());
+        drop(drain);
+        assert!(tx.run_blocking(STAGE, || ()).await.is_err());
+        assert!(futures::poll!(Box::pin(owner.drain())).is_pending());
+        release.send(()).unwrap();
+        assert!(disposal.await.is_err());
+        tx.run_blocking(STAGE, || ()).await.unwrap().dispose();
+        drop(tx);
+        owner.drain().await.unwrap();
+        finalizer.run().await.unwrap();
+        assert_eq!(completion.wait().await, Ok(()));
+    }
 
     async fn snapshot(completion: &FsCompletion) -> FsSnapshot {
         // The reaper can hold the lifecycle lock while checking readiness.

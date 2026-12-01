@@ -294,57 +294,6 @@ async fn owner_close_rejects_new_foreground_work() {
 }
 
 #[tokio::test]
-async fn admitted_operation_can_submit_internal_stages_after_owner_close() {
-    let (_host_owner, host, scope, owner, finalizer, completion) = transaction_scope();
-    let transaction = host
-        .try_cleanup_transaction(host.try_logical_io().unwrap(), &[&scope])
-        .unwrap();
-    let phase = transaction.try_cleanup_phase().unwrap();
-    let continuation = transaction.continuation();
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let cleaned = Arc::new(AtomicBool::new(false));
-    let operation_scope = scope.clone();
-    let operation_cleaned = Arc::clone(&cleaned);
-    let operation = tokio::spawn(async move {
-        transaction
-            .run_operation(FilesystemOperation::FileStage, async move {
-                entered_tx.send(()).unwrap();
-                release_rx.await.unwrap();
-                continuation
-                    .run_blocking(FilesystemOperation::FileStage, move || {
-                        operation_scope
-                            .own_cleanup_from_phase(
-                                phase,
-                                FilesystemOperation::ProcessCleanup,
-                                move || {
-                                    operation_cleaned.store(true, Ordering::SeqCst);
-                                    Ok(())
-                                },
-                            )
-                            .unwrap();
-                        7_u8
-                    })
-                    .await
-                    .map(|envelope| envelope.into_inner())
-            })
-            .await
-    });
-
-    entered_rx.await.unwrap();
-    drop(owner);
-    assert_eq!(scope.try_work().unwrap_err().kind(), AdmissionKind::Closed);
-    let finalizer_task = tokio::spawn(finalizer.run());
-    release_tx.send(()).unwrap();
-
-    assert_eq!(operation.await.unwrap().unwrap().into_inner().unwrap(), 7);
-    assert_eq!(finalizer_task.await.unwrap(), Ok(()));
-    assert_eq!(completion.wait().await, Ok(()));
-    assert!(cleaned.load(Ordering::SeqCst));
-    assert!(host.try_foreground().is_ok());
-}
-
-#[tokio::test]
 async fn saturated_foreground_does_not_block_the_physical_cleanup_lane() {
     let (host_owner, host) = HostFsOwner::start(
         tokio::runtime::Handle::current(),

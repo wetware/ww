@@ -928,7 +928,13 @@ mod tests {
         };
         started.await;
         waiter.abort();
-        let _ = waiter.await;
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        let completion = fixture.cache.completion();
+        // Keep the reaper out of the staging directory until the coordinator
+        // has removed its partial file after owner closure.
+        let hold_cleanup = fixture.cache.scope.try_work().unwrap();
+        drop(fixture.cache);
+        assert!(futures::poll!(Box::pin(completion.wait())).is_pending());
         pinner.release.notify_one();
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -942,6 +948,8 @@ mod tests {
         .await
         .expect("accepted path write and rollback must finish after waiter cancellation");
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        drop(hold_cleanup);
+        assert_eq!(completion.wait().await, Ok(()));
     }
 
     #[tokio::test]
@@ -1852,7 +1860,7 @@ fn remove_materialized_path(path: &Path) -> io::Result<()> {
 
 async fn fetch_to_path_atomically(
     filesystem_scope: &FsScope,
-    transaction: &ForegroundTransaction,
+    stages: crate::fs_work::FsBlockingStages,
     pinner: &dyn Pinner,
     cid: &Cid,
     subpath: Option<&str>,
@@ -1871,7 +1879,7 @@ async fn fetch_to_path_atomically(
     )?)));
     let cleanup_guard = Arc::clone(&guard);
     let cleanup = filesystem_scope.own_cleanup_in(
-        transaction,
+        stages.transaction(),
         crate::FilesystemOperation::FileStage,
         move || {
             let mut guard = cleanup_guard
@@ -1884,13 +1892,12 @@ async fn fetch_to_path_atomically(
         .parent()
         .ok_or_else(|| anyhow::anyhow!("materialization destination has no parent"))?
         .to_owned();
-    let parent_result = transaction
+    let (stages, parent_result) = stages
         .run_blocking(crate::FilesystemOperation::FileStage, move || {
             std::fs::create_dir_all(parent)
         })
-        .await?
-        .into_inner();
-    if let Err(primary) = parent_result {
+        .await?;
+    if let Err(primary) = parent_result.into_inner() {
         if let Err(cleanup_error) = cleanup.resolve() {
             filesystem_scope.record_cleanup_failure(&cleanup_error);
         }
@@ -1935,16 +1942,15 @@ async fn fetch_to_path_atomically(
             filesystem_scope.record_cleanup_failure(&error);
         }
         let cleanup_guard = Arc::clone(&guard);
-        let cleanup_result = transaction
+        let (_, cleanup_result) = stages
             .run_blocking(crate::FilesystemOperation::FileStage, move || {
                 let mut guard = cleanup_guard
                     .lock()
                     .expect("materialization guard lock poisoned");
                 cleanup_materialization_slot(&mut guard)
             })
-            .await?
-            .into_inner();
-        if let Err(cleanup_error) = cleanup_result {
+            .await?;
+        if let Err(cleanup_error) = cleanup_result.into_inner() {
             filesystem_scope.record_cleanup_failure(cleanup_error);
         } else {
             if let Err(cleanup_error) = cleanup.resolve() {
@@ -1955,7 +1961,7 @@ async fn fetch_to_path_atomically(
     }
     let commit_scope = filesystem_scope.clone();
     let commit_guard = Arc::clone(&guard);
-    let commit_result = transaction
+    let (_, commit_result) = stages
         .run_blocking(crate::FilesystemOperation::FileStage, move || {
             let mut guard = commit_guard
                 .lock()
@@ -1985,9 +1991,8 @@ async fn fetch_to_path_atomically(
                 }
             }
         })
-        .await?
-        .into_inner();
-    if let Err(primary) = commit_result {
+        .await?;
+    if let Err(primary) = commit_result.into_inner() {
         let cleanup_finished = guard
             .lock()
             .expect("materialization guard lock poisoned")
@@ -2028,21 +2033,23 @@ async fn fetch_to_path_owned(
         publisher,
     } = materialization;
     let operation_scope = filesystem_scope.clone();
-    let operation_transaction = transaction.continuation();
     transaction
-        .run_operation(crate::FilesystemOperation::FileStage, async move {
-            let _publisher = publisher;
-            fetch_to_path_atomically(
-                &operation_scope,
-                &operation_transaction,
-                &*pinner,
-                &cid,
-                subpath.as_deref(),
-                &destination,
-                parts.as_deref(),
-            )
-            .await
-        })
+        .run_staged_operation(
+            crate::FilesystemOperation::FileStage,
+            move |stages| async move {
+                let _publisher = publisher;
+                fetch_to_path_atomically(
+                    &operation_scope,
+                    stages,
+                    &*pinner,
+                    &cid,
+                    subpath.as_deref(),
+                    &destination,
+                    parts.as_deref(),
+                )
+                .await
+            },
+        )
         .await?
         .into_inner()
 }
