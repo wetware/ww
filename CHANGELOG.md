@@ -93,6 +93,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+
+- `ww boot --inspect-cell ID --cell-diagnostic-socket PATH` exposes one
+  executor child's lifecycle, filesystem ownership, and Store fuel decisions
+  through a read-only Unix socket restricted to the Host user.
 - Add `Executor.withLimits` to restrict lifetime and per-epoch fuel independently
   for each Cell. Legacy `spawn` inherits the receiving Executor's ceilings.
   Add exact fuel metrics for the four limit combinations (#881).

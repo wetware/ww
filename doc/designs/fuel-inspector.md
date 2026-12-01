@@ -48,6 +48,18 @@ terminal charge in the aggregate metric and closes the mailbox without
 serving another request. A retained inspector therefore cannot deliver a final
 receipt for an ordinary return or direct WASI exit.
 
+## Retained lifetime exhaustion
+
+The [operator socket](../observability.md#inspect-one-executor-child) calls
+`FuelInspector::diagnostic`. The Store records one immutable receipt when it
+commits lifetime exhaustion. Later reads return `retained: true` and the
+receipt's age. A synchronized decision reports the exact prior settlement.
+For a decision reached during invocation finalization, `terminal_charge`
+reports the disposition of the last installation. A lower-bound debit
+leaves `physical_remaining` unavailable. An ordinary return, cancellation,
+or trap cannot create an exhaustion receipt solely by closing the mailbox.
+The native `inspect` method continues to request fresh observations.
+
 ## Native diagnostic compatibility
 
 Use `desired_quantum` for the configured size, `authority_grant` for the live

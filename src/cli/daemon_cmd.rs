@@ -116,6 +116,13 @@ impl super::BootArgs {
         }
         pair("--runtime-cache-policy", self.runtime_cache_policy);
         pair("--with-http-admin", self.with_http_admin);
+        if let Some((id, path)) = self.inspect_cell.zip(self.cell_diagnostic_socket) {
+            pair("--inspect-cell", id.to_string());
+            pair(
+                "--cell-diagnostic-socket",
+                utf8(&absolute(&path, home, &cwd)?)?.to_owned(),
+            );
+        }
         pair("--ipfs-url", self.ipfs_url);
         if self.wasm_debug {
             argv.push("--wasm-debug".into());

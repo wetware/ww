@@ -42,6 +42,11 @@ static NEXT_CHILD_CELL_ID: AtomicU64 = AtomicU64::new(1);
 mod stderr;
 use stderr::ChildStderr;
 
+#[path = "launcher_diagnostics.rs"]
+mod diagnostics;
+use crate::cell_diagnostics::SelectedCell;
+pub(crate) use diagnostics::LifecycleReader;
+
 #[cfg(test)]
 #[path = "launcher_fuel_tests.rs"]
 mod fuel_tests;
@@ -101,6 +106,7 @@ pub struct RuntimeImpl {
     outbound_registry: OutboundRegistry,
     /// Optional integration-test observation of production fuel callbacks.
     fuel_observer: Option<FuelObserver>,
+    selected: Option<SelectedCell>,
 }
 
 impl RuntimeImpl {
@@ -125,6 +131,7 @@ impl RuntimeImpl {
                 pinset_cache: self.pinset_cache.clone(),
                 filesystem_resources: Arc::clone(&self.filesystem_resources),
                 fuel_observer: self.fuel_observer.clone(),
+                selected: self.selected.clone(),
                 outbound_registry: self.outbound_registry.clone(),
             }),
         })
@@ -221,6 +228,32 @@ pub fn create_runtime_client_with_outbound_registry(
     filesystem_resources: Arc<cache::HostResources>,
     outbound_registry: OutboundRegistry,
 ) -> system_capnp::runtime::Client {
+    create_runtime_client_with_diagnostics(
+        wasm_debug,
+        guard,
+        runtime_engine,
+        compile_tx,
+        cache_policy,
+        pinset_cache,
+        filesystem_resources,
+        outbound_registry,
+        None,
+    )
+}
+
+/// Construct a native Runtime that enrolls only the child selected by the Host operator.
+#[allow(clippy::too_many_arguments)]
+pub fn create_runtime_client_with_diagnostics(
+    wasm_debug: bool,
+    guard: EpochGuard,
+    runtime_engine: cell::engine::RuntimeEngine,
+    compile_tx: Option<mpsc::Sender<CompileRequest>>,
+    cache_policy: CachePolicy,
+    pinset_cache: Option<Arc<cache::PinsetCache>>,
+    filesystem_resources: Arc<cache::HostResources>,
+    outbound_registry: OutboundRegistry,
+    selected: Option<SelectedCell>,
+) -> system_capnp::runtime::Client {
     create_runtime_client_with_options(
         wasm_debug,
         guard,
@@ -231,6 +264,7 @@ pub fn create_runtime_client_with_outbound_registry(
         RuntimeClientOptions {
             pinset_cache,
             outbound_registry,
+            selected,
             ..RuntimeClientOptions::default()
         },
     )
@@ -265,6 +299,7 @@ pub fn create_runtime_client_with_fuel_observer(
 struct RuntimeClientOptions {
     pinset_cache: Option<Arc<cache::PinsetCache>>,
     fuel_observer: Option<FuelObserver>,
+    selected: Option<SelectedCell>,
     outbound_registry: OutboundRegistry,
 }
 
@@ -286,6 +321,7 @@ fn create_runtime_client_with_options(
         compile_tx,
         pinset_cache: options.pinset_cache,
         fuel_observer: options.fuel_observer,
+        selected: options.selected,
         filesystem_resources,
         outbound_registry: options.outbound_registry,
     };
@@ -405,6 +441,7 @@ struct ExecutorImage {
     guard: EpochGuard,
     pinset_cache: Option<Arc<cache::PinsetCache>>,
     fuel_observer: Option<FuelObserver>,
+    selected: Option<SelectedCell>,
     filesystem_resources: Arc<cache::HostResources>,
     outbound_registry: OutboundRegistry,
 }
@@ -423,6 +460,21 @@ struct OwnedChildLifecycle {
     bootstrap_control: ProcessBootstrapControl,
     kill_rx: tokio::sync::watch::Receiver<bool>,
     cleanup: Option<CleanupPublisher>,
+    diagnostic: Option<LifecycleReader>,
+}
+
+fn attach_diagnostics(
+    selected: &SelectedCell,
+    proc: &mut Proc,
+    observer: &rpc::CleanupObserver,
+    completion: &cache::FsCompletion,
+) -> LifecycleReader {
+    let reader = LifecycleReader::new(observer.clone(), completion.clone());
+    let fuel = proc
+        .fuel_inspector()
+        .expect("new Executor child has no prior fuel inspector");
+    selected.attach(reader.clone(), fuel);
+    reader
 }
 
 impl OwnedChildLifecycle {
@@ -479,6 +531,9 @@ impl OwnedChildLifecycle {
         self.effects.close();
         drop(proc_run);
         drop(self.proc.take());
+        if let Some(reader) = &self.diagnostic {
+            reader.store_dropped(exit_code);
+        }
         self.bootstrap_control.clear();
         let filesystem_completion = self.filesystem_completion.clone();
         // The tracing macro evaluates this bounded read only when enabled.
@@ -736,7 +791,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
 
             // Pattern bindings drop in reverse order. Close effects before the
             // Store even if setup fails before transfer to OwnedChildLifecycle.
-            let (proc, effects) = match builder.build().await {
+            let (mut proc, effects) = match builder.build().await {
                 Ok(proc) => (proc, effects),
                 Err(error) => {
                     filesystem_completion
@@ -776,6 +831,13 @@ impl system_capnp::executor::Server for ExecutorImpl {
                 capnp_rpc::new_client(ByteStreamImpl::new(host_stdout, StreamMode::ReadOnly));
             let stderr =
                 capnp_rpc::new_client(ByteStreamImpl::new(stderr_reader, StreamMode::ReadOnly));
+            let diagnostic = image
+                .selected
+                .as_ref()
+                .filter(|selected| selected.matches(cell_id))
+                .map(|selected| {
+                    attach_diagnostics(selected, &mut proc, &observer, &filesystem_completion)
+                });
             let (process_impl, bootstrap_control) = ProcessImpl::with_controlled_bootstrap(
                 stdin,
                 stdout,
@@ -803,6 +865,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
                     bootstrap_control,
                     kill_rx,
                     cleanup: Some(cleanup),
+                    diagnostic,
                 }
                 .run()
                 .instrument(child_span),
@@ -1421,6 +1484,7 @@ mod tests {
                 bootstrap_control,
                 kill_rx,
                 cleanup: Some(cleanup),
+                diagnostic: None,
             },
             capnp_rpc::new_client(process),
             dropped,
@@ -1464,6 +1528,7 @@ mod tests {
             bootstrap_control,
             kill_rx,
             cleanup: None,
+            diagnostic: None,
         });
 
         assert!(
@@ -2010,6 +2075,7 @@ mod tests {
                         bootstrap_control,
                         kill_rx,
                         cleanup: Some(cleanup),
+                        diagnostic: None,
                     }
                     .run(),
                 );
@@ -2687,6 +2753,20 @@ mod tests {
                             tokio::task::spawn_local(rpc::local_tasks::track(finalizer.run()));
                         lifecycle.proc = Some(builder.build().await.unwrap());
                         lifecycle.filesystem_completion = completion.clone();
+                        let endpoint =
+                            (case == DirectoryCancellationCase::BeforeCommit).then(|| {
+                                // The guest writes stderr to io::sink(). The loss fixture's
+                                // pending reader would introduce an unrelated cleanup gate.
+                                drop(lifecycle.stderr_task.take());
+                                let selected = SelectedCell::new(1);
+                                lifecycle.diagnostic = Some(attach_diagnostics(
+                                    &selected,
+                                    lifecycle.proc.as_mut().unwrap(),
+                                    &observer,
+                                    &completion,
+                                ));
+                                crate::cell_diagnostics::fixture::Endpoint::new(selected)
+                            });
                         let (reader, writer) = handles.take_host_split().unwrap();
                         let (rpc, _) = graft::build_child_membrane_rpc(
                             reader,
@@ -2756,6 +2836,23 @@ mod tests {
                             Poll::Ready(())
                         })
                         .await;
+                        if let Some(endpoint) = &endpoint {
+                            let output = diagnostics::fixture_query(endpoint).await;
+                            let lifecycle = &output["lifecycle"];
+                            assert_eq!(lifecycle["guest"]["state"], "StoreDropped");
+                            assert_eq!(lifecycle["process_cleanup"]["state"], "Running");
+                            let fs = &lifecycle["filesystem"];
+                            assert_eq!(fs["cleanup"], "Pending");
+                            assert!(fs["outstanding_receipts"].as_u64().unwrap() > 0);
+                            assert_eq!(fs["directory_builds"][0]["id"], operation_id);
+                            assert_eq!(fs["directory_builds"][0]["backend"], "Running");
+                            assert_eq!(fs["directory_builds"][0]["waiter"], "Dropped");
+                            assert_eq!(fs["directory_builds"][0]["receipt"], "Outstanding");
+                            eprintln!("backend held: {output}");
+                            if std::env::var_os("WW_MEASURE_HELD_QUERIES").is_some() {
+                                diagnostics::measure_held_queries(endpoint).await;
+                            }
+                        }
                         cancelled_tx.send((temporary, nested.clone())).unwrap();
 
                         cleanup_entered_rx.await.unwrap();
@@ -2793,6 +2890,15 @@ mod tests {
                             Poll::Ready(())
                         })
                         .await;
+                        if let Some(endpoint) = &endpoint {
+                            let output = diagnostics::fixture_query(endpoint).await;
+                            let fs = &output["lifecycle"]["filesystem"];
+                            assert_eq!(fs["cleanup"], "Running");
+                            assert_eq!(fs["outstanding_receipts"], 0);
+                            assert_eq!(fs["directory_builds"][0]["backend"], "Failed");
+                            assert_eq!(fs["directory_builds"][0]["receipt"], "Released");
+                            eprintln!("cleanup held: {output}");
+                        }
                         cleanup_observed_tx.send(nested.clone()).unwrap();
 
                         assert_eq!(wait.await.unwrap().get().unwrap().get_exit_code(), 137);
@@ -2808,6 +2914,14 @@ mod tests {
                         assert!(resources.try_logical_io().is_ok());
                         assert!(!nested.exists());
                         drop(scope);
+                        if let Some(endpoint) = &endpoint {
+                            let output = endpoint.query().await;
+                            assert_eq!(
+                                output["lifecycle"]["process_cleanup"],
+                                serde_json::json!({"state":"Cleaned","exit_code":137})
+                            );
+                            eprintln!("after release: {output}");
+                        }
                         finished_tx.send(()).unwrap();
                     };
                     Box::pin(async move {

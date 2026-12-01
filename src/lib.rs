@@ -19,6 +19,8 @@ pub const GIT_COMMIT: &str = env!("GIT_COMMIT");
 #[cfg(not(target_arch = "wasm32"))]
 pub use cell;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod cell_diagnostics;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod deployment;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod discovery;

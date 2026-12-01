@@ -114,6 +114,7 @@ async fn exercise_children(child_span_enabled: bool, launcher_trace_enabled: boo
                     },
                     pinset_cache: None,
                     filesystem_resources: crate::services::test_filesystem_resources(),
+                    selected: None,
                     fuel_observer: Some(fuel.clone()),
                 }),
             });

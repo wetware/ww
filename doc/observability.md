@@ -354,3 +354,85 @@ measurements, not zero activity. Producer-specific work owns future collection:
 
 Those implementations must establish producer semantics, counter lifetimes,
 label bounds, and operation-to-HTTP coverage before exposing new families.
+
+## Inspect one executor child
+
+Select the numeric child Cell ID at Host startup. IDs start at 1 for each
+Host process and follow spawn order. Concurrent spawns can change the order.
+This mode suits a reproducible launch with a known child ID. PID0 and children
+already running in a Host started without enrollment are outside its scope.
+
+```sh
+dir=$(mktemp -d)
+ww boot --inspect-cell 1 --cell-diagnostic-socket "$dir/cell.sock"
+# In another terminal, substitute the same directory.
+python3 - "$dir/cell.sock" <<'PYTHON'
+import json, socket, sys
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(2)
+    client.connect(sys.argv[1])
+    with client.makefile("rb") as stream:
+        print(json.dumps(json.loads(stream.readline(32769)), indent=2))
+PYTHON
+```
+
+Each connection reads one newline-terminated JSON object. The socket directory
+must be private and owned by the Host user. The Host checks the connecting
+process's effective UID. Processes with the same UID share inspection authority.
+An existing socket path causes startup to fail. After an abnormal Host exit,
+use a new private directory. The regular admin HTTP endpoint, guest Membrane,
+and logging redaction policy do not expose this document.
+
+**Why hasn't the Cell terminated?** Read `lifecycle.guest` and
+`lifecycle.process_cleanup` separately. During a killed guest's directory
+build, `StoreDropped(137)` can coexist with process cleanup `Running`.
+The filesystem root can show one outstanding ownership receipt while a
+directory build reports waiter `Dropped`, backend `Running`, and receipt
+`Outstanding`. A receipt counts owned work. Only a directory-build record
+identifies a particular backend operation. After rollback, the receipt can
+be `Released` while root cleanup is still `Running`. Once filesystem
+completion, outbound effects and auxiliary tasks certify cleanup, the process
+publisher can report `Cleaned(137)`. A subsequent read can observe
+`Cleaned` after the filesystem snapshot source has disappeared.
+
+**Why isn't the Cell running?** Read `fuel.state` with `last_applied_grant`
+and `last_settlement`. In the epoch-wait fixture the Store requested 1,000,000
+units, authorized 12,500 and installed 13,524 including a reserve of 1,024.
+At `epoch_wait`, the current grant and epoch allowance are zero. The
+next epoch permits another grant. In the lifetime fixture the Store authorized
+1,337 and installed 2,361. The retained exhaustion decision reports
+`total_remaining: 0`. A later epoch cannot renew lifetime authority.
+The reserve enables physical execution through a yield boundary. It adds
+no logical authority.
+
+**Capture boundaries and limits.** The Store answers first, at a supported
+fuel boundary or an epoch wait. An exhaustion record can survive Store
+destruction. Its age increases on later reads. The Host epoch publication
+is independent of the Store's opened epoch. The launcher then reads the
+filesystem root, guest drop witness and process cleanup publisher separately.
+Transitions can occur between reads. Capture ages refer to the producer's
+observation, before transport. Missing values and unavailable sources convey
+no zero balance or completed work. Filesystem reads can report contention.
+Only directory builds have individual records, with at most eight per root.
+Check `omitted_directory_builds` for overflow.
+
+The Host keeps one selection and collects one document at a time. An overlapping
+connection can receive a busy response. The fuel mailbox admits one request
+with a deadline of at most one second. Socket writes have a 100 ms timeout.
+Executor scheduling and the kernel accept queue can add latency. Encoded
+responses are limited to 32 KiB. With inspection disabled the Host creates
+no socket, inspection thread or Store mailbox. With inspection enabled the
+selected Store keeps its existing bounded grant history even without a reader.
+Other Stores incur no diagnostic work at fuel-grant boundaries.
+
+**Measured cost on arm64 macOS.** In the unoptimized Rust test profile,
+31 four-million-iteration P3 runs per mode (after three warmups) gave median
+execution times of 31.18 ms disabled, 31.95 ms enrolled and idle, and 35.84 ms
+with 2,000 successful owner requests per run. Baseline medians were 30.92,
+30.82 and 34.96 ms. These timings exclude compilation, setup, cleanup and
+socket transport. They describe this machine and workload. Reproduce with
+`cargo test --locked --test cell_diagnostic_overhead -- --ignored --nocapture`.
+Separately, 31 sequential socket queries while the backend was held and the
+Store had stopped returned 570 bytes each. Median connect-through-decode time
+was 79 µs and p95 was 92 µs. Set `WW_MEASURE_HELD_QUERIES=1` when running
+the `native_p3_directory_` library tests to repeat that measurement.

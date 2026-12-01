@@ -397,6 +397,21 @@ async fn terminal_exhaustion_mailbox(park_after_result: bool) {
         (false, Some(TerminalFuel::Exact(spent))) => assert_eq!(spent, 15),
         observed => panic!("unexpected observation {observed:?}"),
     }
+    let report = inspector.diagnostic().await;
+    assert_eq!(report["state"], "exhausted");
+    assert_eq!(report["retained"], true);
+    assert_eq!(report["total_remaining"], 0);
+    assert_eq!(report["authority_grant"], 0);
+    let grant = &report["last_applied_grant"];
+    assert_eq!(grant["authority"], 8);
+    assert_eq!(grant["physical"], 8 + YIELD_RESERVE);
+    if park_after_result {
+        assert_eq!(report["terminal_charge"]["kind"], "lower_bound");
+        assert!(report["physical_remaining"].is_null());
+    } else {
+        assert_eq!(report["terminal_charge"]["kind"], "exact");
+        assert_eq!(report["terminal_charge"]["units"], 15);
+    }
     let snapshot = metrics.snapshot();
     assert_eq!(snapshot.oneshot.exhausted, 1);
     assert_eq!(snapshot.oneshot_settled_units, if park_after_result { 0 } else { 15 });

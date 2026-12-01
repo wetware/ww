@@ -248,6 +248,7 @@ pub struct RuntimeInputs {
     cache_policy: rpc::CachePolicy,
     pinset_cache: Arc<cache::PinsetCache>,
     filesystem_resources: Arc<cache::HostResources>,
+    cell_diagnostics: Option<crate::cell_diagnostics::SelectedCell>,
 }
 
 impl RuntimeInputs {
@@ -266,7 +267,16 @@ impl RuntimeInputs {
             cache_policy,
             pinset_cache,
             filesystem_resources,
+            cell_diagnostics: None,
         }
+    }
+
+    pub fn with_cell_diagnostics(
+        mut self,
+        selected: Option<crate::cell_diagnostics::SelectedCell>,
+    ) -> Self {
+        self.cell_diagnostics = selected;
+        self
     }
 }
 
@@ -583,7 +593,7 @@ impl Generation {
             return Ok(Outcome::Terminated);
         };
 
-        let runtime_client = crate::launcher::create_runtime_client_with_outbound_registry(
+        let runtime_client = crate::launcher::create_runtime_client_with_diagnostics(
             runtime_inputs.wasm_debug,
             guard.clone(),
             runtime_inputs.runtime_engine,
@@ -592,6 +602,7 @@ impl Generation {
             Some(runtime_inputs.pinset_cache),
             runtime_inputs.filesystem_resources,
             outbound_registry.clone(),
+            runtime_inputs.cell_diagnostics,
         );
         let registration_scope = RegistrationScope::new();
         let rpc_system = rpc::graft::build_kernel_membrane_rpc_owned(

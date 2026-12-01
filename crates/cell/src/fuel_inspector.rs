@@ -4,9 +4,10 @@
 //! exposes no guest capability and never accesses a Store. Only the Store owner
 //! constructs snapshots at an authoritative fuel boundary.
 
+use crate::proc::TerminalFuel;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
@@ -15,7 +16,8 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 pub const MAX_INSPECTION_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Legacy projection of the effective Store limits. Any finite limit maps to `Oneshot`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FuelInspectionPolicy {
     Scheduled,
     Oneshot,
@@ -43,14 +45,16 @@ pub enum FuelState {
 }
 
 /// Fuel-flushed boundary at which a settlement committed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SettlementBoundary {
     WasiExit,
     Slice,
 }
 
 /// Last committed physical-fuel settlement, including any reserve overshoot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub struct LastSettlement {
     pub consumed: u64,
     pub physical_before: u64,
@@ -64,7 +68,8 @@ pub struct LastSettlement {
 ///
 /// The ledgers describe authority at installation. Later settlements debit the
 /// ledgers and an epoch opening renews epoch authority.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub struct AppliedGrant {
     pub authority: u64,
     pub physical: u64,
@@ -115,6 +120,43 @@ impl FuelInspectionSnapshot {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Exhaustion {
+    snapshot: FuelInspectionSnapshot,
+    terminal: Option<TerminalFuel>,
+}
+
+impl FuelInspectionSnapshot {
+    fn diagnostic(&self, retained: bool, terminal: Option<TerminalFuel>) -> serde_json::Value {
+        use serde_json::json;
+        let state = match self.state {
+            FuelState::Ready => "ready",
+            FuelState::Running => "running",
+            FuelState::Suspended => "epoch_wait",
+            FuelState::Exhausted => "exhausted",
+        };
+        let terminal_charge = terminal.map(|charge| match charge {
+            TerminalFuel::Exact(n) => json!({"kind": "exact", "units": n}),
+            TerminalFuel::LowerBound(n) => json!({"kind": "lower_bound", "units": n}),
+            TerminalFuel::Unavailable => json!({"kind": "unavailable"}),
+            TerminalFuel::NoLiveGrant => json!({"kind": "no_live_grant"}),
+        });
+        json!({
+            "status": "observed",
+            "boundary": if retained { "lifetime_exhaustion" } else { "store_fuel" },
+            "retained": retained,
+            "age_us": u64::try_from(self.age().as_micros()).unwrap_or(u64::MAX),
+            "store_identity": self.identity, "policy": self.policy, "state": state,
+            "desired_quantum": self.desired_quantum, "authority_grant": self.authority_grant,
+            "physical_remaining": self.physical_remaining, "yield_reserve": self.yield_reserve,
+            "opened_epoch": self.opened_epoch, "host_published_epoch": self.published_epoch,
+            "total_remaining": self.total_remaining, "epoch_remaining": self.epoch_remaining,
+            "epoch_limit": self.epoch_limit, "last_applied_grant": self.last_applied_grant,
+            "last_settlement": self.last_settlement, "terminal_charge": terminal_charge,
+        })
+    }
+}
+
 /// A request could not obtain a fresh owner snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InspectError {
@@ -145,6 +187,7 @@ impl std::error::Error for InspectError {}
 /// owner discards it, so repeated deadlines cannot accumulate queued work.
 #[derive(Clone)]
 pub struct FuelInspector {
+    exhaustion: Arc<OnceLock<Exhaustion>>,
     identity: u64,
     tx: mpsc::Sender<Request>,
     admission: Arc<Semaphore>,
@@ -153,6 +196,27 @@ pub struct FuelInspector {
 impl FuelInspector {
     pub fn identity(&self) -> u64 {
         self.identity
+    }
+
+    /// Inspect live Store decisions, or report its retained, timestamped exhaustion decision.
+    pub async fn diagnostic(&self) -> serde_json::Value {
+        if let Some(record) = self.exhaustion.get() {
+            return record.snapshot.diagnostic(true, record.terminal);
+        }
+        match self.inspect(MAX_INSPECTION_TIMEOUT).await {
+            Ok(snapshot) => snapshot.diagnostic(false, None),
+            Err(error) => {
+                if let Some(record) = self.exhaustion.get() {
+                    return record.snapshot.diagnostic(true, record.terminal);
+                }
+                let status = match error {
+                    InspectError::Busy => "busy",
+                    InspectError::Timeout => "timeout",
+                    InspectError::OwnerStopped => "owner_stopped",
+                };
+                serde_json::json!({"status": status, "store_identity": self.identity})
+            }
+        }
     }
 
     /// Request a new owner snapshot with a deadline capped at one second.
@@ -233,6 +297,7 @@ impl Request {
 
 /// Store-owned request receiver and fixed-size decision history.
 pub(crate) struct Owner {
+    exhaustion: Arc<OnceLock<Exhaustion>>,
     pub(crate) identity: u64,
     pub(crate) state: FuelState,
     pub(crate) last_settlement: Option<LastSettlement>,
@@ -249,20 +314,31 @@ impl Owner {
             })
             .expect("fuel inspection generation space exhausted");
         let (tx, rx) = mpsc::channel(1);
+        let exhaustion = Arc::new(OnceLock::new());
         (
             Self {
                 identity,
+                exhaustion: exhaustion.clone(),
                 state: FuelState::Ready,
                 last_settlement: None,
                 last_applied_grant: None,
                 rx,
             },
             FuelInspector {
+                exhaustion,
                 identity,
                 tx,
                 admission: Arc::new(Semaphore::new(1)),
             },
         )
+    }
+
+    pub(crate) fn record_exhaustion(
+        &self,
+        snapshot: FuelInspectionSnapshot,
+        terminal: Option<TerminalFuel>,
+    ) {
+        let _ = self.exhaustion.set(Exhaustion { snapshot, terminal });
     }
 
     /// Consume at most one queued request. Never loop on a runnable fuel path.

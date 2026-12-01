@@ -1436,7 +1436,7 @@ fn apply_fuel_decision<'a, 'store: 'a>(
                     handoff_if_due(&mut ctx.data_mut().fuel_scheduler, 0).await;
                     return install_fuel_slice(ctx, grant);
                 }
-                FuelDecision::Exhausted => return Err(exhausted_fuel(ctx)),
+                FuelDecision::Exhausted => return Err(exhausted_fuel(ctx, None)),
                 FuelDecision::Suspend => {
                     ctx.data_mut().fuel_metrics.flush();
                     if ctx.data_mut().open_latest_epoch().is_some() {
@@ -1455,7 +1455,10 @@ fn apply_fuel_decision<'a, 'store: 'a>(
     }
 }
 
-fn exhausted_fuel(ctx: &mut StoreContextMut<'_, ComponentRunStates>) -> wasmtime::Error {
+fn exhausted_fuel(
+    ctx: &mut StoreContextMut<'_, ComponentRunStates>,
+    terminal: Option<TerminalFuel>,
+) -> wasmtime::Error {
     let state = ctx.data_mut();
     state.fuel_metrics.flush();
     state
@@ -1463,7 +1466,19 @@ fn exhausted_fuel(ctx: &mut StoreContextMut<'_, ComponentRunStates>) -> wasmtime
         .record_exhausted(state.fuel_scheduler.limits_shape());
     if let Some(owner) = &mut state.fuel_inspector {
         owner.state = crate::fuel_inspector::FuelState::Exhausted;
-        service_fuel_inspection(ctx);
+        let mut snapshot = capture_fuel_snapshot(ctx);
+        // Finalization can debit a lower bound without a physical spill witness.
+        if matches!(
+            terminal,
+            Some(TerminalFuel::LowerBound(_) | TerminalFuel::Unavailable)
+        ) {
+            snapshot.physical_remaining = None;
+        }
+        let owner = ctx.data().fuel_inspector.as_ref().unwrap();
+        owner.record_exhaustion(snapshot, terminal);
+        if terminal.is_none() {
+            service_fuel_inspection(ctx);
+        }
     }
     wasmtime::Error::msg("one-shot total fuel authority exhausted")
 }
@@ -1664,7 +1679,7 @@ fn install_epoch_fuel_callback(store: &mut Store<ComponentRunStates>) {
             let remaining = ctx.get_fuel()?;
             match settle_fuel_boundary(&mut ctx, remaining, FuelBoundary::Slice) {
                 FuelDecision::Grant(grant) => install_fuel_slice(&mut ctx, grant)?,
-                FuelDecision::Exhausted => return Err(exhausted_fuel(&mut ctx)),
+                FuelDecision::Exhausted => return Err(exhausted_fuel(&mut ctx, None)),
                 FuelDecision::Suspend => wasmtime::bail!("new epoch has no fuel allowance"),
             }
         }
@@ -1961,17 +1976,26 @@ enum WasmActivation {
     Ineligible,
 }
 
-impl Drop for AdmittedProc<'_> {
-    fn drop(&mut self) {
+impl AdmittedProc<'_> {
+    fn retire(&mut self) {
+        if self.0.terminal_fuel.is_some() {
+            return;
+        }
         let store = &mut self.0.store;
         let remaining = store.get_fuel().ok();
         let state = store.data_mut();
         let disposition = state.retire_terminal_fuel(remaining);
         self.0.terminal_fuel = Some(disposition);
         state.fuel_metrics.flush();
-        // The consumed admission leaves no future boundary to answer requests.
-        state.fuel_inspector.take();
         tracing::debug!(?disposition, "fuel.terminal");
+    }
+}
+
+impl Drop for AdmittedProc<'_> {
+    fn drop(&mut self) {
+        self.retire();
+        // The consumed admission leaves no future boundary to answer requests.
+        self.0.store.data_mut().fuel_inspector.take();
     }
 }
 
@@ -2231,7 +2255,7 @@ impl Proc {
             .pre
             .take()
             .ok_or_else(|| anyhow!("Cell process already admitted"))?;
-        let owner = AdmittedProc(self);
+        let mut owner = AdmittedProc(self);
         let result = {
             let proc = &mut *owner.0;
             let sequence = Arc::clone(&proc.store.data().process_polls);
@@ -2242,10 +2266,13 @@ impl Proc {
             })
             .await
         };
-        drop(owner);
         result?;
-        if self.store.data().fuel_scheduler.current_decision() == FuelDecision::Exhausted {
-            return Err(exhausted_fuel(&mut self.store.as_context_mut()).into());
+        owner.retire();
+        let proc = &mut *owner.0;
+        if proc.store.data().fuel_scheduler.current_decision() == FuelDecision::Exhausted {
+            return Err(
+                exhausted_fuel(&mut proc.store.as_context_mut(), proc.terminal_fuel).into(),
+            );
         }
         Ok(())
     }
