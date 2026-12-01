@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-packages=(auth routing-key wetware-authority wetware-membrane ww-cache ipfs release rpc system discovery)
+packages=(auth routing-key wetware-authority wetware-membrane ww-cache ipfs release libp2p-stream rpc system discovery)
 python3 scripts/check_fast_selection.py inventory "${packages[@]}"
 
 package_args=()

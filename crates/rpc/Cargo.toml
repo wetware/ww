@@ -31,6 +31,7 @@ auth = { path = "../guest/auth" }
 authority = { package = "wetware-authority", path = "../authority" }
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true }
 tracing-core = "0.1"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

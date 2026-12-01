@@ -7,10 +7,14 @@ mod support;
 #[path = "support/ticked_executor.rs"]
 mod ticked_executor;
 
+#[path = "../crates/rpc/tests/support/queued_open.rs"]
+mod queued_open;
+
 use capnp::capability::{Client as AnyClient, FromClientHook};
 use capnp::traits::HasTypeId;
 use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork};
 use futures::{io::AsyncReadExt, StreamExt};
+use queued_open::QueuedOpens;
 use rpc::managed_rpc::{ManagedRpc, ManagedRpcSystem};
 use std::{
     cell::{Cell, RefCell},
@@ -423,7 +427,6 @@ impl Network {
         Self::with_paused_client(false).await
     }
     async fn with_paused_client(paused: bool) -> Self {
-        let _ = open_events();
         let mut server = swarm(Default::default());
         let peer = *server.local_peer_id();
         let mut server_control = server.behaviour().new_control();
@@ -841,57 +844,6 @@ impl membrane::Policy for ObserveDial {
     }
 }
 
-// This existing libp2p event executes inside Control::open_stream's first
-// poll. Observing it on this single-thread LocalSet proves that cancellation
-// cannot take the legal "never started" shortcut in connect_owned.
-type OpenEvents = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>;
-fn open_events() -> &'static OpenEvents {
-    use tracing_subscriber::prelude::*;
-    static EVENTS: std::sync::OnceLock<OpenEvents> = std::sync::OnceLock::new();
-    EVENTS.get_or_init(|| {
-        let events = OpenEvents::default();
-        tracing::subscriber::set_global_default(
-            tracing_subscriber::registry().with(OpenEntered(events.clone())),
-        )
-        .expect("install integration test backend observer");
-        events
-    })
-}
-struct OpenEntered(OpenEvents);
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for OpenEntered {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        if event.metadata().target() == "libp2p_stream::control" {
-            struct Message {
-                matched: bool,
-                peer: String,
-            }
-            impl tracing::field::Visit for Message {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    if field.name() == "message" && format!("{value:?}") == "Requesting new stream"
-                    {
-                        self.matched = true;
-                    }
-                    if field.name() == "peer" {
-                        self.peer = format!("{value:?}");
-                    }
-                }
-            }
-            let mut message = Message {
-                matched: false,
-                peer: String::new(),
-            };
-            event.record(&mut message);
-            if message.matched {
-                *self.0.lock().unwrap().entry(message.peer).or_default() += 1;
-            }
-        }
-    }
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn killed_real_cell_queued_dial_cannot_admit_after_resolution() {
     tokio::time::timeout(
@@ -964,9 +916,18 @@ async fn kill_during_real_transport_open_recovers_admission_before_restart() {
                 vec![("grant", grant.client.clone())],
             )
             .await;
-            eventually("libp2p open_stream entry event", || {
-                open_events().lock().unwrap().get(&network.peer.to_string()).copied() == Some(1)
-            }).await;
+            eventually(
+                "handler claimed the open and started the native handshake",
+                || {
+                    network
+                        .gate
+                        .negotiation
+                        .started
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == 1
+                },
+            )
+            .await;
             assert_eq!(registry.total_active(), 1);
             let before = registry.live_snapshots();
             assert_eq!(before.len(), 1);
@@ -982,10 +943,14 @@ async fn kill_during_real_transport_open_recovers_admission_before_restart() {
                 .expect("kill while actual libp2p open is pending");
             let wait = a.wait_request().send().promise;
             tokio::pin!(wait);
-            let premature = tokio::time::timeout(Duration::from_millis(50), &mut wait).await;
-            assert!(premature.is_err(),
-                "Process.wait must not report Cleaned before the actual backend returns: result={:?}, active={}",
-                premature.map(|result| result.map(|reply| reply.get().unwrap().get_exit_code())), registry.total_active());
+            eventually("retired Cell origin with a claimed request", || {
+                registry.live_snapshots().is_empty()
+            })
+            .await;
+            assert!(
+                futures::poll!(&mut wait).is_pending(),
+                "Process.wait completed before native result delivery"
+            );
             assert_eq!(
                 registry.total_active(),
                 1,
@@ -1369,71 +1334,72 @@ async fn root_guest_generation_joins_real_outbound_session_before_retirement() {
     .expect("root generation real session watchdog");
 }
 
-/// A real P3 Cell submits to an actual, deliberately unpolled Swarm. No handler
-/// consumes its preconnection queue. The cleanup deadline is a failure result,
-/// never a claim that the queued native request stopped.
-#[tokio::test(flavor = "current_thread")]
-async fn stalled_swarm_cleanup_fails_without_releasing_pending_cell_receipt() {
-    tokio::time::timeout(
-        Duration::from_secs(90),
-        tokio::task::LocalSet::new().run_until(async {
-            let _ = open_events();
-            let mut stalled = swarm(Default::default());
-            let peer = libp2p::PeerId::random();
-            let registry = rpc::outbound::OutboundRegistry::default();
-            let (executor, _ticked) = executor(registry.clone()).await;
-            let grant: vat_client::Client = capnp_rpc::new_client(
-                rpc::vat_client::VatClientImpl::new(
-                    stalled.behaviour().new_control(),
-                    authority::EpochGuard::fixed(authority::Epoch::zero()),
-                )
-                .with_outbound_registry(registry.clone()),
-            );
-            let a = spawn(&executor, peer, vec![("grant", grant.client)]).await;
-            eventually("real libp2p request entered unpolled Swarm", || {
-                open_events()
-                    .lock()
-                    .unwrap()
-                    .get(&peer.to_string())
-                    .copied()
-                    == Some(1)
-            })
-            .await;
-            assert_eq!(registry.total_active(), 1);
-            a.kill_request().send().promise.await.unwrap();
-            let result = a.wait_request().send().promise.await;
-            assert!(
-                result.is_err(),
-                "unresolved native work must not certify Cleaned(exit)"
-            );
-            assert_eq!(
-                registry.total_active(),
-                1,
-                "cleanup timeout must retain native receipt"
-            );
-            assert!(
-                registry.live_snapshots().is_empty(),
-                "closed Cell cannot admit again"
-            );
+// Keep the Swarm alive and unpolled through Process.wait. Only the queue owner
+// can certify withdrawal at this point. No dial error or handshake can run.
+async fn withdraw_from_stalled_swarm(trap: bool) {
+    let events = QueuedOpens::install();
+    let stalled = swarm(Default::default());
+    let peer = libp2p::PeerId::random();
+    let registry = rpc::outbound::OutboundRegistry::default();
+    let (executor, _ticked) = executor(registry.clone()).await;
+    let grant: vat_client::Client = capnp_rpc::new_client(
+        rpc::vat_client::VatClientImpl::new(
+            stalled.behaviour().new_control(),
+            authority::EpochGuard::fixed(authority::Epoch::zero()),
+        )
+        .with_outbound_registry(registry.clone()),
+    );
+    let child = spawn(&executor, peer, vec![("grant", grant.client)]).await;
+    events.wait(peer, 1).await;
+    assert_eq!(registry.total_active(), 1);
+    // Finish before the independent caller and Cell cleanup deadlines (30 s).
+    tokio::time::timeout(Duration::from_secs(10), async {
+        if trap {
+            let commands = get_export(&exports(&child).await, "command").await;
+            let _ = command(&commands, "trap", 0).await;
+            let exit = child
+                .wait_request()
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_exit_code();
+            assert_eq!(exit, 1, "Wasmtime trap");
+        } else {
+            kill(&child).await;
+        }
+    })
+    .await
+    .expect("withdrawal without polling the stalled Swarm");
+    assert_eq!(
+        registry.total_active(),
+        0,
+        "Process.wait includes the native withdrawal receipt and attempt join"
+    );
+    assert!(registry.live_snapshots().is_empty());
+    drop(stalled);
+}
 
-            // Polling the same Swarm now produces the explicit no-address dial
-            // failure. Only that actual result plus the worker join releases capacity.
-            let driver =
-                tokio::task::spawn_local(async move { while stalled.next().await.is_some() {} });
-            eventually("explicit native dial failure discharged receipt", || {
-                registry.total_active() == 0
-            })
-            .await;
-            assert!(
-                a.wait_request().send().promise.await.is_err(),
-                "a previously failed Cell cleanup must not become Cleaned retroactively"
-            );
-            driver.abort();
-            let _ = driver.await;
-        }),
+#[tokio::test(flavor = "current_thread")]
+async fn killed_real_cell_withdraws_queued_open_from_stalled_swarm() {
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::task::LocalSet::new().run_until(withdraw_from_stalled_swarm(false)),
     )
     .await
-    .expect("stalled Swarm P3 cleanup watchdog");
+    .expect("queued kill watchdog");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn trapped_real_cell_withdraws_queued_open_from_stalled_swarm() {
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::task::LocalSet::new().run_until(withdraw_from_stalled_swarm(true)),
+    )
+    .await
+    .expect("queued trap watchdog");
 }
 
 /// A real P3 Cell closes after an allocated outbound Yamux stream attempts its
