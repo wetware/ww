@@ -896,6 +896,7 @@ mod tests {
     #[cfg(unix)]
     mod materialized_stream;
     mod queued_stream;
+    mod shared_pin;
 
     use super::*;
     use futures::FutureExt;

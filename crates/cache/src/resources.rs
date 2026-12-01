@@ -158,6 +158,7 @@ pub struct HostResources {
     cleanup_roots: Arc<Semaphore>,
     _cleanup_active: Arc<Semaphore>,
     accepting: AtomicBool,
+    pub(crate) shutdown: tokio_util::sync::CancellationToken,
     driver: HostFsDriver,
     reaper: std::sync::Weak<ReaperInner>,
 }
@@ -184,6 +185,7 @@ impl HostResources {
             cleanup_roots: Arc::new(Semaphore::new(limits.cleanup_roots())),
             _cleanup_active: cleanup_active,
             accepting: AtomicBool::new(true),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             driver,
             reaper,
         }
@@ -317,6 +319,7 @@ impl HostResources {
 
     pub(crate) fn close_admission(&self) {
         self.accepting.store(false, Ordering::Release);
+        self.shutdown.cancel();
         self.logical.close();
         self.foreground.close();
         self.cleanup_roots.close();
