@@ -24,7 +24,8 @@ DEFERRED_TARGETS = {
     "ww": {
         "lib:ww", "bin:ww",
         *("test:" + name for name in """
-            canonical_package child_authority_confinement cli_daemon_integration
+            canonical_package cell_diagnostic_fuel cell_diagnostic_overhead
+            child_authority_confinement cli_daemon_integration
             cli_image_contract cli_image_update cli_lifecycle_contract cli_run
             discovery_integration executor_liveness executor_overhead finite_wagi_output
             fuel_overhead gate2b_cell_sessions image_check installation_mutation
