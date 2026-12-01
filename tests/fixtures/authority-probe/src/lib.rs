@@ -463,42 +463,45 @@ impl routing_capnp::provider_sink::Server for Gate2bRootPeer {
 }
 
 #[cfg(feature = "gate2b-root")]
-async fn run_gate2b_root_sessions() -> capnp::Result<()> {
-    system::run(|membrane: Membrane| async move {
+static ROOT_SESSION: std::sync::Mutex<Option<system::PreparedSession>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "gate2b-root")]
+async fn prepare_gate2b_root() -> capnp::Result<system::PreparedSession> {
+    system::prepare_session(|membrane: Membrane| async move {
         let response = membrane.graft_request().send().promise.await?;
         let graft = response.get()?;
         let finder = graft.get_routing()?.get_finder()?;
         let raw = graft.get_network()?.get_stream().get_dialer()?;
         let vat = graft.get_network()?.get_vat().get_dialer()?;
-        #[cfg(target_arch = "wasm32")]
-        gate2b_root_runtime::wetware::kernel_runtime::readiness::kernel_ready()
-            .map_err(|error| capnp::Error::failed(format!("root readiness: {error:?}")))?;
-        let peer = Rc::new(std::cell::RefCell::new(None));
-        let sink: routing_capnp::provider_sink::Client =
-            capnp_rpc::new_client(Gate2bRootPeer(peer.clone()));
-        let mut find = finder.find_providers_request();
-        find.get().set_key(PROVIDER_KEY);
-        find.get().set_count(1);
-        find.get().set_sink(sink);
-        find.send().promise.await?;
-        let peer = peer
-            .borrow()
-            .clone()
-            .ok_or_else(|| capnp::Error::failed("root test provider missing".into()))?;
-        let mut dial = raw.dial_request();
-        dial.get().set_peer(&peer);
-        dial.get().set_protocol("gate2b-raw");
-        let raw_stream = dial.send().promise.await?.get()?.get_stream()?;
-        let mut dial = vat.dial_request();
-        dial.get().set_peer(&peer);
-        dial.get().set_protocol("gate2b-sessions");
-        let response = dial.send().promise.await?;
-        let session: system_capnp::process::Client =
-            response.get()?.get_cap().get_as_capability()?;
-        session.stdin_request().send().promise.await?;
-        std::future::pending::<()>().await;
-        drop((session, raw_stream));
-        Ok(())
+        Ok(async move {
+            let peer = Rc::new(std::cell::RefCell::new(None));
+            let sink: routing_capnp::provider_sink::Client =
+                capnp_rpc::new_client(Gate2bRootPeer(peer.clone()));
+            let mut find = finder.find_providers_request();
+            find.get().set_key(PROVIDER_KEY);
+            find.get().set_count(1);
+            find.get().set_sink(sink);
+            find.send().promise.await?;
+            let peer = peer
+                .borrow()
+                .clone()
+                .ok_or_else(|| capnp::Error::failed("root test provider missing".into()))?;
+            let mut dial = raw.dial_request();
+            dial.get().set_peer(&peer);
+            dial.get().set_protocol("gate2b-raw");
+            let raw_stream = dial.send().promise.await?.get()?.get_stream()?;
+            let mut dial = vat.dial_request();
+            dial.get().set_peer(&peer);
+            dial.get().set_protocol("gate2b-sessions");
+            let response = dial.send().promise.await?;
+            let session: system_capnp::process::Client =
+                response.get()?.get_cap().get_as_capability()?;
+            session.stdin_request().send().promise.await?;
+            std::future::pending::<()>().await;
+            drop((session, raw_stream));
+            Ok(())
+        })
     })
     .await
 }
@@ -1473,7 +1476,12 @@ impl Guest for AuthorityProbe {
             _ => {
                 #[cfg(feature = "gate2b-root")]
                 {
-                    run_gate2b_root_sessions().await
+                    let session = ROOT_SESSION
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("initialized root session");
+                    session.run().await
                 }
                 #[cfg(not(feature = "gate2b-root"))]
                 {
@@ -1489,7 +1497,15 @@ impl Guest for AuthorityProbe {
 
 #[cfg(all(target_arch = "wasm32", feature = "gate2b-root"))]
 impl gate2b_root_runtime::exports::wetware::kernel_runtime::boot::Guest for AuthorityProbe {
-    fn initialize() -> Result<(), ()> {
+    async fn initialize(
+    ) -> Result<(), gate2b_root_runtime::exports::wetware::kernel_runtime::boot::BootError> {
+        let session = prepare_gate2b_root().await.map_err(|error| {
+            gate2b_root_runtime::exports::wetware::kernel_runtime::boot::BootError {
+                code: 1,
+                message: error.to_string(),
+            }
+        })?;
+        *ROOT_SESSION.lock().unwrap() = Some(session);
         Ok(())
     }
 }

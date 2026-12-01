@@ -228,7 +228,7 @@ only guest RPC or network path.
 Linker registration and resource grant are separate controls. All Cells have
 explicit stdin, stdout, and stderr resources. PID0 can receive terminal-backed
 stdin. Filesystem preopens expose an immutable image root and a private
-writable `/tmp`. PID0 alone receives the private readiness import.
+writable `/tmp`. PID0 exports the boot interface.
 
 Build validation prints every component's WIT, rejects WASI 0.2 imports, and
 rejects `wasi:sockets` imports.

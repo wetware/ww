@@ -1633,7 +1633,7 @@ async fn lifecycle_http_probe() {
         .await
         .unwrap_err()
         .to_string()
-        .contains("exited before kernel_ready"));
+        .contains("no current graft"));
     scrape(&client, &admin)
         .await
         .assert_lifecycle([6, 0], [4, 1, 0]);

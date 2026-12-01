@@ -63,7 +63,7 @@ and request-only `kill()` semantics.
 ## Relationship to the kernel
 
 The trusted PID0 kernel receives a process-local root `Membrane`. PID0 calls
-`system::run()` and exports no guest bootstrap capability
-after initialization. Its private `kernel_ready()` host import is separate from
-`system` and absent from ordinary-Cell linkers. Ordinary agents receive a
-parent-selected `Membrane` and use `run()` unless they also export a capability.
+`system::prepare_session` during initialization. The session drives graft
+and service installation and retains the RPC connection during command entry.
+Ordinary agents receive a parent-selected `Membrane` and use `run()` unless
+they also export a capability.

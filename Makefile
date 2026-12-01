@@ -21,7 +21,6 @@ P3_RANDOM := --allow-import wasi:random/random@0.3.0 --allow-import wasi:random/
 P3_INSECURE_SEED := --allow-import wasi:random/insecure-seed@0.3.0
 P3_TRANSPORT := --allow-import wetware:transport/connection@0.2.0
 P3_ROUTING := --allow-import wetware:routing/key@0.1.0
-P3_READINESS := --allow-import wetware:kernel-runtime/readiness@1.0.0
 
 .PHONY: all host std kernel status examples chess echo counter discovery oracle snap-hello-rs clean run-kernel
 .PHONY: publish-std try-publish-std publish test-deps test test-wasm test-p3-fixture test-guest-session-cancel guest-session-cancel-probe authority-probe gate2b-root-probe routing-key-probe stream-lifecycle-probe
@@ -118,7 +117,7 @@ kernel:
 		--output std/kernel/bin/main.wasm \
 		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
 		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_FILESYSTEM) \
-		$(P3_MONOTONIC_CLOCK) $(P3_INSECURE_SEED) $(P3_TRANSPORT) $(P3_READINESS)
+		$(P3_MONOTONIC_CLOCK) $(P3_INSECURE_SEED) $(P3_TRANSPORT)
 
 status:
 	$(P3_BUILD) \

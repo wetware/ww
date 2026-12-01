@@ -1,44 +1,21 @@
 use super::*;
 
 const SPIN: &str = "(loop $spin (br $spin)) unreachable";
-const RETURN_OK: &str = "i32.const 0 call $task_return";
+const INIT_OK: &str = "i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $init-return";
 
-/// Use real component lifts for both entry points. Bind the readiness gate as a
-/// successful root graft would, so an early callback could otherwise commit.
+/// Exercise the Host through both typed component exports.
 fn component(initialize: &str, run: &str) -> Vec<u8> {
-    let readiness = KERNEL_READINESS_IMPORT.replace("(instance", "(instance $readiness");
-    wat::parse_str(format!(
-        r#"(component
-            {KERNEL_TRANSPORT_IMPORT}
-            {readiness}
-            (import "wasi:cli/exit@0.3.0" (instance $exit
-                (export "exit-with-code" (func (param "status-code" u8)))))
-            (core module $mem (memory (export "memory") 1))
-            (core instance $mem (instantiate $mem))
-            (core func $ready (canon lower (func $readiness "kernel-ready")
-                (memory $mem "memory")))
-            (core func $exit (canon lower (func $exit "exit-with-code")))
-            (core func $task_return (canon task.return (result (result))))
-            (core module $m
-                (import "" "memory" (memory 1))
-                (import "" "ready" (func $ready (param i32)))
-                (import "" "task-return" (func $task_return (param i32)))
-                (import "" "exit" (func $exit (param i32)))
-                (func (export "initialize") (result i32) {initialize})
-                (func (export "run") {run}))
-            (core instance $i (instantiate $m (with "" (instance
-                (export "memory" (memory $mem "memory"))
-                (export "ready" (func $ready))
-                (export "task-return" (func $task_return))
-                (export "exit" (func $exit))))))
-            (func $init (result (result)) (canon lift (core func $i "initialize")))
-            (instance (export (interface "wetware:kernel-runtime/boot@1.0.0"))
-                (export "initialize" (func $init)))
-            (func $run async (result (result)) (canon lift (core func $i "run") async))
-            (instance (export (interface "wasi:cli/run@0.3.0"))
-                (export "run" (func $run))))"#
-    ))
-    .unwrap()
+    let template = include_str!("../tests/fixtures/kernel-command.wat");
+    let template = template
+        .replace(INIT_OK, initialize)
+        .replace("i32.const 0\n      call $task-return", run);
+    let template = template.replace("(core module $memory", r#"
+        (import "wasi:cli/exit@0.3.0" (instance $exit (export "exit-with-code" (func (param "status-code" u8)))))
+        (core func $exit (canon lower (func $exit "exit-with-code")))
+        (core module $memory"#)
+        .replace("(core module $noop", r#"(core module $noop (import "" "exit" (func $exit (param i32)))"#)
+        .replace(r#"(with "" (instance"#, r#"(with "" (instance (export "exit" (func $exit))"#);
+    wat::parse_str(template).unwrap()
 }
 
 async fn failed_boot(initialize: &str, run: &str) -> anyhow::Error {
@@ -54,32 +31,20 @@ async fn failed_boot(initialize: &str, run: &str) -> anyhow::Error {
 }
 
 #[tokio::test]
-async fn initialize_error_trap_and_early_exit_are_distinct() {
+async fn initialize_reports_typed_errors_and_traps_before_command_entry() {
     // run traps so the return diagnostics also prove it never ran after an initialization failure.
     for (init, run, marker) in [
-        ("i32.const 1", "unreachable", "#initialize returned err"),
-        ("unreachable", "unreachable", "#initialize trapped"),
         (
-            "i32.const 2",
+            "i32.const 1 i32.const 17 i32.const 0 i32.const 6 call $init-return",
             "unreachable",
-            "#initialize invocation failed",
+            r"PID0 #initialize returned err (code 17): route\n",
         ),
+        ("unreachable", "unreachable", "#initialize trapped"),
         (
             "i32.const 9 call $exit unreachable",
             "unreachable",
             "#initialize exited early",
         ),
-        (
-            "i32.const 0",
-            RETURN_OK,
-            "kernel exited before kernel_ready",
-        ),
-        (
-            "i32.const 0",
-            "i32.const 0 call $exit",
-            "before kernel_ready",
-        ),
-        ("i32.const 0", "unreachable", "trapped"),
     ] {
         let error = failed_boot(init, run).await;
         let failure = error
@@ -89,38 +54,27 @@ async fn initialize_error_trap_and_early_exit_are_distinct() {
     }
 }
 
-#[tokio::test]
-async fn initialize_cannot_commit_readiness_on_a_bound_generation() {
-    let error = failed_boot("i32.const 0 call $ready i32.const 1", "unreachable").await;
-    assert!(
-        error.to_string().contains("#initialize returned err"),
-        "{error:#}"
-    );
-}
-
 #[tokio::test(start_paused = true)]
 async fn startup_deadline_covers_initialize_and_wait_for_commit() {
-    for (initialize, run) in [(SPIN, "unreachable"), ("i32.const 0", SPIN)] {
-        let (runtime, _clock) = crate::engine::runtime_engine().unwrap();
-        let (builder, _staging, gate) =
-            kernel_test_builder(Program::Bytes(component(initialize, run)));
-        let observer = FuelObserver::default();
-        let proc = builder
-            .with_runtime_engine(runtime)
-            .with_fuel_observer(observer.clone())
-            .build()
-            .await
-            .unwrap();
-        let task = tokio::spawn(proc.run());
-        observer.wait_for_slice_boundaries(2).await;
-        tokio::time::advance(KERNEL_STARTUP_TIMEOUT).await;
-        let error = task
-            .await
-            .unwrap()
-            .expect_err("uncommitted PID0 must time out");
-        assert!(error.to_string().contains("startup timed out"), "{error:#}");
-        assert!(!gate.is_ready());
-    }
+    let (initialize, run) = (SPIN, "unreachable");
+    let (runtime, _clock) = crate::engine::runtime_engine().unwrap();
+    let (builder, _staging, gate) = kernel_test_builder(Program::Bytes(component(initialize, run)));
+    let observer = FuelObserver::default();
+    let proc = builder
+        .with_runtime_engine(runtime)
+        .with_fuel_observer(observer.clone())
+        .build()
+        .await
+        .unwrap();
+    let task = tokio::spawn(proc.run());
+    observer.wait_for_slice_boundaries(2).await;
+    tokio::time::advance(KERNEL_STARTUP_TIMEOUT).await;
+    let error = task
+        .await
+        .unwrap()
+        .expect_err("uncommitted PID0 must time out");
+    assert!(error.to_string().contains("startup timed out"), "{error:#}");
+    assert!(!gate.is_ready());
 }
 
 #[tokio::test]
@@ -154,12 +108,9 @@ async fn cancellation_during_initialize_retains_filesystem_cleanup_owner() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn kernel_can_recommit_and_remains_running_after_startup_deadline() {
-    let ready = "i32.const 0 call $ready i32.const 0 i32.load8_u if unreachable end";
-    let run = format!("{ready} {ready} {SPIN}");
+async fn kernel_remains_running_after_startup_deadline() {
     let (runtime, _clock) = crate::engine::runtime_engine().unwrap();
-    let (builder, _staging, gate) =
-        kernel_test_builder(Program::Bytes(component("i32.const 0", &run)));
+    let (builder, _staging, gate) = kernel_test_builder(Program::Bytes(component(INIT_OK, SPIN)));
     gate.bind_generation(1);
     let observer = FuelObserver::default();
     let proc = builder
@@ -176,4 +127,32 @@ async fn kernel_can_recommit_and_remains_running_after_startup_deadline() {
     observer.wait_for_slice_boundaries(next).await;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn superseded_graft_rejects_success_before_command_entry() {
+    let (runtime, _clock) = crate::engine::runtime_engine().unwrap();
+    let (builder, _staging, _) =
+        kernel_test_builder(Program::Bytes(component(INIT_OK, "unreachable")));
+    let epoch = |seq| authority::Epoch {
+        seq,
+        head: Vec::new(),
+        root: None,
+    };
+    let (publisher, receiver) = tokio::sync::watch::channel(epoch(1));
+    let gate = Arc::new(authority::KernelReadyGate::new(receiver));
+    gate.bind_generation(1);
+    let mut proc = builder.with_runtime_engine(runtime).build().await.unwrap();
+    proc.store.data_mut().kernel_ready_gate = Some(gate.clone());
+    // This component has no start function. Its first return from Wasm
+    // completes initialize. Publish before the Host can process the result.
+    proc.store.call_hook(move |ctx, hook| {
+        if matches!(hook, CallHook::ReturningFromWasm) {
+            publisher.send_replace(epoch(2));
+        }
+        observe_call(ctx, hook)
+    });
+    let error = proc.run().await.unwrap_err();
+    assert_eq!(error.to_string(), "PID0 #initialize has no current graft");
+    assert!(!gate.is_ready());
 }

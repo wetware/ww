@@ -50,8 +50,7 @@ fixture-specific allowlist. It then runs the ignored host artifact tests with
 
 The same command builds the launcher kernel fixture at
 `target/native-p3-fixture/kernel/wasm32-wasip3/release/native_p3_fixture.wasm`.
-The `kernel` feature implements the PID0 boot export and calls
-`kernel-ready` on entry to `run`. Launcher tests can select a custom build
+The `kernel` feature exports the typed PID0 `initialize`. The launcher fixture binds the test graft before entry. Launcher tests can select a custom build
 with `WW_NATIVE_P3_KERNEL_FIXTURE`. Ordinary Cell tests use
 `WW_NATIVE_P3_FIXTURE` and the default feature set.
 

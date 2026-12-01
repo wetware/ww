@@ -79,7 +79,7 @@
       "subtitle": "The initial recipient of the root Membrane and root authority.",
       "files": ["std/kernel/src/lib.rs", "src/kernel.rs", "src/kernel/preparation.rs"],
       "what": "Pid0 receives the process-local root `Membrane`. The default Rust implementation grafts its typed authority once, installs `/status` with a narrow child `Membrane`, and commits readiness for its captured epoch.",
-      "built": "`PreparedKernel` binds verified bytes, source-file CID, effective root, runtime CID, and static validation. `src/kernel.rs` launches that component and owns generation-bound identity. The persistent Host PeerId remains unchanged across kernel replacements. `std/kernel/src/lib.rs` reads its granted authority and commits the private `kernel-ready` import."
+      "built": "`PreparedKernel` binds verified bytes, source-file CID, effective root, runtime CID, and static validation. `src/kernel.rs` launches that component and owns generation-bound identity. The persistent Host PeerId remains unchanged across kernel replacements. `std/kernel/src/lib.rs` reads its granted authority and returns from `initialize` after service registration."
     },
     {
       "key": "status",

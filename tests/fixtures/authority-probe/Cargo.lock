@@ -500,6 +500,7 @@ version = "0.62.0"
 source = "git+https://github.com/wetware/wit-bindgen?rev=025f95c294373c73e12eaee335577c81477d5a20#025f95c294373c73e12eaee335577c81477d5a20"
 dependencies = [
  "bitflags",
+ "futures",
  "wit-bindgen-rust-macro",
 ]
 

@@ -3,6 +3,9 @@ name = "system"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+pid0 = ["wit-bindgen/async-spawn", "wit-bindgen/inter-task-wakeup"]
+
 [dependencies]
 membrane = { package = "wetware-membrane", path = "../../crates/membrane" }
 capnp = { workspace = true }

@@ -431,6 +431,65 @@ where
     drive_session(RpcSession::<C>::connect(), f).await
 }
 
+/// A live RPC session prepared by one async export for entry from another.
+#[cfg(feature = "pid0")]
+pub struct PreparedSession {
+    enter: futures::channel::oneshot::Sender<()>,
+    finished: futures::channel::oneshot::Receiver<capnp::Result<()>>,
+}
+
+#[cfg(feature = "pid0")]
+impl PreparedSession {
+    pub async fn run(self) -> capnp::Result<()> {
+        let _ = self.enter.send(());
+        self.finished
+            .await
+            .map_err(|_| capnp::Error::disconnected("RPC driver stopped".into()))?
+    }
+}
+
+/// Drive setup and the application on the same connection. The initialize
+/// task retains all P3 waitables after task.return, until the session exits.
+#[cfg(feature = "pid0")]
+pub async fn prepare_session<C, Setup, SetupFuture, App>(
+    setup: Setup,
+) -> capnp::Result<PreparedSession>
+where
+    C: FromClientHook + 'static,
+    Setup: FnOnce(C) -> SetupFuture + 'static,
+    SetupFuture: Future<Output = capnp::Result<App>> + 'static,
+    App: Future<Output = capnp::Result<()>> + 'static,
+{
+    use futures::channel::oneshot;
+    let (installed, ready) = oneshot::channel();
+    let (enter, entered) = oneshot::channel();
+    let (finished, completion) = oneshot::channel();
+    wit_bindgen::spawn_local(async move {
+        let result = run(move |client| async move {
+            let app = setup(client).await?;
+            if installed.send(()).is_ok() && entered.await.is_ok() {
+                app.await
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        let _ = finished.send(result);
+    });
+    if ready.await.is_err() {
+        completion
+            .await
+            .map_err(|_| capnp::Error::disconnected("RPC driver stopped".into()))??;
+        return Err(capnp::Error::disconnected(
+            "RPC session closed during setup".into(),
+        ));
+    }
+    Ok(PreparedSession {
+        enter,
+        finished: completion,
+    })
+}
+
 async fn drive_session<C, F, Fut>(session: RpcSession<C>, f: F) -> Result<(), capnp::Error>
 where
     C: FromClientHook,

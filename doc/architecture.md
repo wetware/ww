@@ -32,7 +32,7 @@ HOST PROCESS
 ├─ pid0 boot
 │  process-local root Membrane → trusted pid0
 │       ├─ Membrane.graft() → epoch-scoped typed authority
-│       └─ private WIT kernel-ready() → commit bound generation
+│       └─ initialize returns ok → Host commits bound generation
 │
 └─ ordinary child spawn
    Executor.spawn(parent-selected Membrane)
@@ -60,8 +60,8 @@ The same prepared root and kernel enter generation construction.
 Kernel selection verifies UnixFS blocks and rejects symlinks, unsupported types,
 invalid traversal, and logical components larger than 8 MiB. Static validation
 uses the canonical Wasmtime engine and shared native P3 validator. The validator
-requires transport `open`, readiness `kernel-ready`, the synchronous
-`wetware:kernel-runtime/boot@1.0.0#initialize: func() -> result` export,
+requires transport `open`, the asynchronous
+`wetware:kernel-runtime/boot@2.0.0#initialize: async func() -> result<_, boot-error>` export,
 and the native P3 command export.
 Preparation does not execute guest code, grant root authority, or publish current
 identity. Structural validation does not prove runtime graft or readiness.
@@ -87,7 +87,7 @@ An `ok` result permits the Host to enter `wasi:cli/run@0.3.0#run` in the same
 Store. The deadline stays active until the first successful readiness commit.
 Termination and timeout use the generation's existing worker and cleanup owners.
 
-Inside `run`, the Rust PID0 follows this sequence:
+Inside `initialize`, the Rust PID0 follows this sequence:
 
 1. Call `Membrane.graft()` once.
 2. If the graft supplies an HTTP listener, load `$WW_ROOT/bin/status.wasm`
@@ -95,8 +95,9 @@ Inside `run`, the Rust PID0 follows this sequence:
 3. If the operator provisions a command grant, load the configured file from
    the effective FHS. Publish its image-bound `Executor` through the
    authenticated `command` vat for the configured recipient.
-4. Call the private `kernel_ready()` import.
-5. Normally remain alive until the Host terminates the generation. With
+4. Return `ok` after route registration.
+
+During `run`, normally remain alive until the Host terminates the generation. With
    `WW_TTY`, stdin EOF also ends PID0.
 
 PID0 does not poll for stale epochs and does not re-graft. The Host owns epoch
@@ -253,7 +254,7 @@ does not reinterpret a kernel result as a preparation failure.
 
 The Host captures each generation's epoch sequence and filesystem root before
 spawn. PID0's process-local graft uses that captured sequence. The graft fails
-if the live epoch has changed. The private readiness commit also rejects a
+if the live epoch has changed. The Host readiness commit also rejects a
 captured sequence that is no longer live. PID0 therefore cannot combine one
 generation's filesystem root with another generation's authority or readiness.
 Rapid advances converge to the newest rooted epoch. A superseded
@@ -264,18 +265,11 @@ stops dispatching immediately, and cleanup from an old registration cannot
 delete a fresh replacement. Route liveness does not change
 `KernelReadyGate`.
 
-Readiness has one commit event. After composition, trusted PID0 calls the
-argument-free private Component Model import
-`wetware:kernel-runtime/readiness@1.0.0` function `kernel-ready`. The host
-derives the generation from the process-local graft, rejects a stale
-generation, and commits `KernelReadyGate`. Kernel readiness is this gate alone.
+When PID0 returns `ok` from `initialize`, the Host commits the generation
+bound by the process-local graft under the authoritative epoch borrow.
 Externally observed `/readyz` requires both kernel readiness and, when the HTTP
 route registry is configured, at least one live route. Without a route
 registry, the route condition is satisfied.
-
-The import is installed only on PID0's linker, is not a Cap'n Proto capability
-value, and therefore cannot be delegated to children or transferred over the
-network.
 
 ## Host-owned IPNS publication
 

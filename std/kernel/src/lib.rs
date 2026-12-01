@@ -1,12 +1,10 @@
 //! Rust PID0 for the shipped Wetware production composition.
 //!
 //! One PID0 instance grafts the capabilities it needs, installs the status
-//! component at `/status`, and commits readiness. The host owns deployment
+//! component at `/status`, and returns its initialization result. The host owns deployment
 //! replacement and PID0 generation lifetime.
 
-use std::cell::Cell;
-use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use system::{system_capnp, Guest};
 use wit_bindgen::StreamResult;
@@ -21,13 +19,12 @@ mod kernel_runtime {
     });
 }
 
-use kernel_runtime::wetware::kernel_runtime::readiness::{kernel_ready, ReadyError};
+use kernel_runtime::exports::wetware::kernel_runtime::boot::BootError;
 
 type Membrane = system_capnp::membrane::Client;
 
 const STATUS_COMPONENT_PATH: &str = "bin/status.wasm";
 const STATUS_ROUTE: &str = "/status";
-const INITIAL_INIT_FAILED: &str = "INITIAL_INIT_FAILED";
 
 struct StderrLogger;
 
@@ -165,79 +162,35 @@ async fn wait_for_tty_exit() {
     }
 }
 
-async fn run_kernel(
-    membrane: Membrane,
-    policy: Option<&command::BootPolicy>,
-) -> Result<(), capnp::Error> {
-    install_services(&membrane, policy)
-        .await
-        .map_err(|error| capnp::Error::failed(format!("{INITIAL_INIT_FAILED}: {error}")))?;
-
-    match kernel_ready() {
-        Ok(()) => log::info!("ready"),
-        Err(ReadyError::StaleGeneration) => {
-            return Err(capnp::Error::failed(
-                "KERNEL_READY_FAILED: stale generation".into(),
-            ));
-        }
-    }
-
-    if std::env::var("WW_TTY").is_ok() {
-        wait_for_tty_exit().await;
-        Ok(())
-    } else {
-        std::future::pending().await
-    }
-}
-
-async fn run_impl() -> Result<(), ()> {
-    let policy = BOOT_POLICY.get().ok_or_else(|| {
-        log::error!("{INITIAL_INIT_FAILED}: initialize must succeed before run");
-    })?;
-
-    let initialization_failed = Rc::new(Cell::new(false));
-    let callback_failed = Rc::clone(&initialization_failed);
-
-    let run_result = system::run(move |membrane: Membrane| {
-        let callback_failed = Rc::clone(&callback_failed);
-        async move {
-            match run_kernel(membrane, policy.as_ref()).await {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    callback_failed.set(true);
-                    Err(error)
-                }
-            }
-        }
-    })
-    .await;
-
-    if let Err(error) = &run_result {
-        log::error!("kernel RPC failed: {error}");
-    }
-
-    if initialization_failed.get() || run_result.is_err() {
-        Err(())
-    } else {
-        Ok(())
-    }
-}
+static SESSION: Mutex<Option<system::PreparedSession>> = Mutex::new(None);
 
 struct Kernel;
 
-// The synchronous and asynchronous exports run in separate guest task contexts.
-// Keep the policy in this component instance's shared linear memory.
-static BOOT_POLICY: OnceLock<Option<command::BootPolicy>> = OnceLock::new();
-
 impl kernel_runtime::exports::wetware::kernel_runtime::boot::Guest for Kernel {
-    fn initialize() -> Result<(), ()> {
+    async fn initialize() -> Result<(), BootError> {
         init_logging();
-        let policy = command::BootPolicy::from_env().map_err(|error| {
-            log::error!("{INITIAL_INIT_FAILED}: {error}");
+        let policy = command::BootPolicy::from_env().map_err(|error| BootError {
+            code: 1,
+            message: error.to_string(),
         })?;
-        BOOT_POLICY.set(policy).map_err(|_| {
-            log::error!("{INITIAL_INIT_FAILED}: initialize called twice");
+        let session = system::prepare_session(move |membrane: Membrane| async move {
+            install_services(&membrane, policy.as_ref()).await?;
+            Ok(async {
+                if std::env::var("WW_TTY").is_ok() {
+                    wait_for_tty_exit().await;
+                    Ok(())
+                } else {
+                    std::future::pending().await
+                }
+            })
         })
+        .await
+        .map_err(|error| BootError {
+            code: 2,
+            message: error.to_string(),
+        })?;
+        *SESSION.lock().unwrap() = Some(session);
+        Ok(())
     }
 }
 
@@ -245,7 +198,9 @@ kernel_runtime::export!(Kernel with_types_in kernel_runtime);
 
 impl Guest for Kernel {
     async fn run() -> Result<(), ()> {
-        run_impl().await
+        log::info!("ready");
+        let session = SESSION.lock().unwrap().take().ok_or(())?;
+        session.run().await.map_err(|_| ())
     }
 }
 

@@ -8,7 +8,7 @@ publish = false
 
 [features]
 default = ["gate2b-root"]
-gate2b-root = []
+gate2b-root = ["system/pid0"]
 
 [dependencies]
 capnp = "0.25.3"
