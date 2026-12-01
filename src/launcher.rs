@@ -891,6 +891,7 @@ fn read_limit(limit: system_capnp::fuel_limit::Reader<'_>) -> capnp::Result<Opti
 #[cfg(test)]
 mod tests {
     mod listing;
+    mod queued_stream;
 
     use super::*;
     use futures::FutureExt;
