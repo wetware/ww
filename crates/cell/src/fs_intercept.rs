@@ -16,8 +16,8 @@ use crate::vfs::{CidTree, ListingCancelled, ResolveError, ResolvedNode};
 use anyhow::Result;
 use wasmtime::component::{HasData, Linker, Resource};
 use wasmtime_wasi::filesystem::{
-    FilesystemOperation as WasiFilesystemOperation, FilesystemOperationError, WasiFilesystemCtx,
-    WasiFilesystemCtxView,
+    FilesystemOperation as WasiFilesystemOperation, FilesystemOperationError,
+    FilesystemStreamOwner, WasiFilesystemCtx, WasiFilesystemCtxView,
 };
 
 // ── Marker type for HasData ────────────────────────────────────────
@@ -71,13 +71,31 @@ fn ipfs_filesystem(state: &mut ComponentRunStates) -> IpfsFilesystemView<'_> {
 struct NativeFsLease {
     _logical: cache::LogicalIoPermit,
     _producer: cache::ForegroundProducerPermit,
-    _work: cache::FsWorkToken,
+    work: cache::FsWorkToken,
+    cancellation: cache::FsCancellation,
+}
+
+impl FilesystemStreamOwner for NativeFsLease {
+    fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    fn try_enter(&self) -> bool {
+        self.cancellation.try_accept_commit()
+    }
+
+    fn abandoned_error(&self, error: &str) {
+        self.work.record_abandoned_failure(format!(
+            "native filesystem stream failed after its result receiver closed: {error}"
+        ));
+    }
 }
 
 fn admit_native_filesystem_operation(
     resources: &Arc<cache::CellResources>,
     filesystem_scope: &cache::FsScope,
 ) -> Result<WasiFilesystemOperation, FilesystemOperationError> {
+    let cancellation = filesystem_scope.cancellation();
     let logical = resources
         .try_logical_io()
         .map_err(|_| FilesystemOperationError::Rejected)?;
@@ -88,10 +106,11 @@ fn admit_native_filesystem_operation(
         .host()
         .try_foreground()
         .map_err(|_| FilesystemOperationError::Rejected)?;
-    Ok(WasiFilesystemOperation::new(NativeFsLease {
+    Ok(WasiFilesystemOperation::with_stream_owner(NativeFsLease {
         _logical: logical,
         _producer: producer,
-        _work: work,
+        work,
+        cancellation,
     }))
 }
 
