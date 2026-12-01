@@ -22,7 +22,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Skip queued process filesystem setup when the initiating Cell closes before
   native entry. Entered setup retains ownership through result disposal and
   rollback. Late setup errors reach the initiating filesystem root (#908).
-
+- Withdraw a shared Kubo pin request when its final Cell or Host consumer leaves
+  before submission. Submitted requests retain ownership through backend cleanup (#907).
 - Withdraw queued native P3 file reads, writes, and appends when their initiating
   Cell closes. Entered native work retains ownership through actual completion
   and late failure reporting (#905).

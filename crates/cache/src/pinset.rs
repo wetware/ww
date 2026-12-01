@@ -1555,7 +1555,32 @@ impl GenerationFlight {
     }
 }
 
+// A submitted pin keeps one receipt per participating root through terminal
+// cleanup, including when a caller drops its waiter.
+struct EnsureRoot {
+    scope: FsScope,
+    work: crate::FsWorkToken,
+    waiters: usize,
+}
+
+#[derive(Default)]
+struct EnsureConsumers {
+    roots: Vec<EnsureRoot>,
+    submitted: bool,
+}
+
+impl EnsureConsumers {
+    fn live_root(&self) -> Option<crate::FsCancellation> {
+        self.roots
+            .iter()
+            .map(|root| root.scope.cancellation())
+            .find(|root| root.try_accept_commit())
+    }
+}
+
 struct EnsureFlight {
+    consumers: Mutex<EnsureConsumers>,
+    membership_changed: Notify,
     changed: Notify,
     done: AtomicBool,
 }
@@ -1563,8 +1588,99 @@ struct EnsureFlight {
 impl EnsureFlight {
     fn new() -> Self {
         Self {
+            consumers: Mutex::default(),
+            membership_changed: Notify::new(),
             changed: Notify::new(),
             done: AtomicBool::new(false),
+        }
+    }
+
+    fn join(
+        self: &Arc<Self>,
+        scope: &FsScope,
+        work: crate::FsWorkToken,
+        first: bool,
+    ) -> Option<EnsureWaiter> {
+        let mut consumers = self.consumers.lock().expect("ensure consumers poisoned");
+        // Wait for terminal removal before retrying an abandoned flight.
+        if !first && !consumers.submitted && consumers.live_root().is_none() {
+            return None;
+        }
+        if let Some(root) = consumers
+            .roots
+            .iter_mut()
+            .find(|r| r.work.belongs_to(scope))
+        {
+            root.waiters += 1;
+        } else {
+            consumers.roots.push(EnsureRoot {
+                scope: scope.clone(),
+                work,
+                waiters: 1,
+            });
+        }
+        Some(EnsureWaiter {
+            flight: self.clone(),
+            scope: scope.clone(),
+        })
+    }
+
+    async fn withdrawn(&self) {
+        loop {
+            let changed = self.membership_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let root = self
+                .consumers
+                .lock()
+                .expect("ensure consumers poisoned")
+                .live_root();
+            let Some(root) = root else { return };
+            tokio::select! { () = changed => {}, () = root.cancelled() => {} }
+        }
+    }
+
+    fn submit(&self, host: &HostResources) -> bool {
+        let mut consumers = self.consumers.lock().expect("ensure consumers poisoned");
+        // The successful root lifecycle read orders submission against Cell
+        // closure. The membership lock orders it against waiter drop and join.
+        // Host admission only closes, so a subsequent open Host read proves
+        // it was open at the root read. Release both locks before network I/O.
+        consumers.submitted = consumers.live_root().is_some() && !host.shutdown.is_cancelled();
+        consumers.submitted
+    }
+
+    fn record_cleanup_failure(&self, error: &anyhow::Error) {
+        let message = error.to_string();
+        let consumers = self.consumers.lock().expect("ensure consumers poisoned");
+        for root in &consumers.roots {
+            root.work.record_abandoned_failure(message.clone());
+        }
+    }
+}
+
+struct EnsureWaiter {
+    flight: Arc<EnsureFlight>,
+    scope: FsScope,
+}
+
+impl Drop for EnsureWaiter {
+    fn drop(&mut self) {
+        let mut consumers = self
+            .flight
+            .consumers
+            .lock()
+            .expect("ensure consumers poisoned");
+        if let Some(i) = consumers
+            .roots
+            .iter()
+            .position(|r| r.work.belongs_to(&self.scope))
+        {
+            consumers.roots[i].waiters -= 1;
+            if consumers.roots[i].waiters == 0 && !consumers.submitted {
+                consumers.roots.swap_remove(i);
+                self.flight.membership_changed.notify_waiters();
+            }
         }
     }
 }
@@ -1598,6 +1714,8 @@ struct RetiringPin {
 type RetirementIdentities = Arc<Mutex<Vec<(Cid, Arc<RetireFlight>)>>>;
 
 struct EnsureOwner {
+    flight: Arc<EnsureFlight>,
+    host: Arc<HostResources>,
     state: Arc<Mutex<CacheState>>,
     pinner: Arc<dyn Pinner>,
     scope: FsScope,
@@ -1651,6 +1769,7 @@ impl EnsureOwner {
                         .record_failure(FsWorkError::new(error.to_string()));
                     if let Err(cleanup_error) = self.recover_after_interruption().await {
                         self.scope.record_cleanup_failure(&cleanup_error);
+                        self.flight.record_cleanup_failure(&cleanup_error);
                     }
                     Err(error)
                 }
@@ -1660,6 +1779,7 @@ impl EnsureOwner {
                 let error = anyhow::anyhow!("shared ensure owner cancelled for {}", self.cid);
                 if let Err(cleanup_error) = self.recover_after_interruption().await {
                     self.scope.record_cleanup_failure(&cleanup_error);
+                    self.flight.record_cleanup_failure(&cleanup_error);
                 }
                 Err(error)
             }
@@ -1680,7 +1800,13 @@ impl EnsureOwner {
             },
         )?);
 
-        let size = match self.pinner.size(&self.cid).await {
+        let size_result = tokio::select! {
+            biased;
+            () = self.host.shutdown.cancelled() => Err(anyhow::anyhow!("Host closed before pin submission")),
+            () = self.flight.withdrawn() => Err(anyhow::anyhow!("shared pin consumers withdrew")),
+            size = self.pinner.size(&self.cid) => size,
+        };
+        let size = match size_result {
             Ok(size) => size,
             Err(error) => {
                 if let Err(cleanup_error) = self.resolve_own_pin_cleanup() {
@@ -1690,11 +1816,16 @@ impl EnsureOwner {
             }
         };
 
+        if !self.flight.submit(&self.host) {
+            self.resolve_own_pin_cleanup()?;
+            anyhow::bail!("shared pin withdrawn before submission");
+        }
         self.phase = EnsurePhase::PinUncertain;
         if let Err(error) = self.pinner.pin(&self.cid).await {
             let primary = error.context("failed to pin CID");
             if let Err(cleanup_error) = self.rollback_uncertain_pin().await {
                 self.scope.record_cleanup_failure(&cleanup_error);
+                self.flight.record_cleanup_failure(&cleanup_error);
             }
             return Err(primary);
         }
@@ -1819,21 +1950,24 @@ fn remove_retiring(state: &Mutex<CacheState>, cid: Cid, flight: &Arc<RetireFligh
 }
 
 fn finish_ensure(state: &Mutex<CacheState>, cid: Cid, flight: &Arc<EnsureFlight>) {
-    let removed = {
+    {
         let mut state = state.lock().expect("cache state lock poisoned");
-        let owns = state
+        if state
             .inflight
             .get(&cid)
-            .is_some_and(|current| Arc::ptr_eq(current, flight));
-        if owns {
+            .is_some_and(|current| Arc::ptr_eq(current, flight))
+        {
             state.inflight.remove(&cid);
         }
-        owns
-    };
-    if removed {
-        flight.done.store(true, Ordering::Release);
-        flight.changed.notify_waiters();
+        flight
+            .consumers
+            .lock()
+            .expect("ensure consumers poisoned")
+            .roots
+            .clear();
     }
+    flight.done.store(true, Ordering::Release);
+    flight.changed.notify_waiters();
 }
 
 fn anyhow_to_io(error: anyhow::Error) -> io::Error {
@@ -2386,6 +2520,25 @@ impl PinsetCache {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn test_ensure_consumers(&self, cid: &Cid) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .inflight
+            .get(cid)
+            .map_or(0, |flight| {
+                flight
+                    .consumers
+                    .lock()
+                    .unwrap()
+                    .roots
+                    .iter()
+                    .map(|r| r.waiters)
+                    .sum()
+            })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn test_generation(&self, cid: &Cid) -> Option<(PathBuf, FsCompletion)> {
         let generation = {
             let state = self.state.lock().expect("cache state lock poisoned");
@@ -2649,38 +2802,47 @@ impl PinsetCache {
     ) -> Result<()> {
         self.host.validate_logical(logical)?;
         loop {
-            let origin_work = origin.try_cleanup_work()?;
-            let mut work = vec![origin_work];
-            if !work[0].belongs_to(&self.scope) {
-                work.push(self.scope.try_cleanup_work()?);
+            if !origin.belongs_to(&self.host) || self.host.shutdown.is_cancelled() {
+                return Err(crate::AdmissionError::new(crate::AdmissionKind::Closed).into());
             }
+            let origin_work = origin.try_cleanup_work()?;
+            // Preserve cache-root admission checks for hits and joins. The
+            // owner moves this receipt into its retained transaction.
+            let cache_work = self.scope.try_cleanup_work()?;
 
             enum Decision {
-                WaitEnsure(Arc<EnsureFlight>),
+                WaitEnsure(Arc<EnsureFlight>, Option<EnsureWaiter>),
                 WaitRetire(Arc<RetireFlight>),
-                Owner(Arc<EnsureFlight>, ForegroundTransaction),
+                Owner(Arc<EnsureFlight>, ForegroundTransaction, EnsureWaiter),
                 Hit,
             }
             let decision = {
                 let mut state = self.state.lock().expect("cache state lock poisoned");
                 if let Some(flight) = state.inflight.get(cid) {
-                    Decision::WaitEnsure(Arc::clone(flight))
+                    Decision::WaitEnsure(
+                        Arc::clone(flight),
+                        flight.join(origin, origin_work, false),
+                    )
                 } else if let Some(flight) = state.retiring.get(cid) {
                     Decision::WaitRetire(Arc::clone(flight))
                 } else if state.arc.get(cid).is_some() {
                     Decision::Hit
                 } else {
                     let producer = self.host.try_foreground()?;
-                    let transaction = ForegroundTransaction::from_parts(producer, work)?;
+                    let transaction =
+                        ForegroundTransaction::from_parts(producer, vec![cache_work])?;
                     let flight = Arc::new(EnsureFlight::new());
                     state.inflight.insert(*cid, Arc::clone(&flight));
-                    Decision::Owner(flight, transaction)
+                    let waiter = flight
+                        .join(origin, origin_work, true)
+                        .expect("first consumer");
+                    Decision::Owner(flight, transaction, waiter)
                 }
             };
 
             match decision {
                 Decision::Hit => return Ok(()),
-                Decision::WaitEnsure(flight) => {
+                Decision::WaitEnsure(flight, _waiter) => {
                     #[cfg(test)]
                     self.ensure_waiter_joined.notify_waiters();
                     let notified = flight.changed.notified();
@@ -2698,10 +2860,12 @@ impl PinsetCache {
                         notified.await;
                     }
                 }
-                Decision::Owner(flight, transaction) => {
+                Decision::Owner(flight, transaction, _waiter) => {
                     let outcome = Arc::new(Mutex::new(None));
                     let terminal_retirements = Arc::new(Mutex::new(Vec::new()));
                     let owner = EnsureOwner {
+                        host: self.host.clone(),
+                        flight: flight.clone(),
                         state: Arc::clone(&self.state),
                         pinner: Arc::clone(&self.pinner),
                         scope: self.scope.clone(),
@@ -2730,11 +2894,22 @@ impl PinsetCache {
                         crate::FilesystemOperation::CachePin,
                         owner.run(),
                         move |terminal| {
-                            let result = terminal_outcome
+                            let outcome = terminal_outcome
                                 .lock()
                                 .expect("ensure outcome lock poisoned")
-                                .take()
-                                .unwrap_or_else(|| terminal.map_err(anyhow::Error::from));
+                                .take();
+                            let result = match outcome {
+                                Some(result) => result,
+                                None => {
+                                    let error = terminal.map_or_else(anyhow::Error::from, |()| {
+                                        anyhow::anyhow!(
+                                            "shared ensure owner ended without terminal evidence"
+                                        )
+                                    });
+                                    terminal_flight.record_cleanup_failure(&error);
+                                    Err(error)
+                                }
+                            };
                             let retirements = terminal_retirements
                                 .lock()
                                 .expect("terminal retirements lock poisoned")
@@ -3478,3 +3653,6 @@ async fn isolated_pin_owner(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod shared_ownership_tests;
