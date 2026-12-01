@@ -14,6 +14,10 @@ pub const STATUS_PATH: &str = "bin/status.wasm";
 pub fn validate_payload(kernel: &[u8], status: &[u8]) -> Result<()> {
     ensure!(!kernel.is_empty(), "kernel payload is empty");
     ensure!(!status.is_empty(), "status payload is empty");
+    ensure!(
+        kernel != status,
+        "bin/status.wasm duplicates boot/kernel.wasm"
+    );
     let (runtime, _clock) = crate::engine::runtime_engine()?;
     crate::proc::ValidatedKernel::compile(&runtime, kernel)
         .context("invalid packaged boot/kernel.wasm")?;

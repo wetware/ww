@@ -48,8 +48,7 @@ fn canonical_payloads_stage_exact_bytes_and_reject_invalid_packages() {
         );
     }
 
-    // A valid ordinary component is not necessarily a kernel. Conversely,
-    // status cannot request the kernel-private readiness interface.
+    // The package requires a boot export and a distinct status payload.
     assert!(validate_payload(&status, &status).is_err());
     assert!(validate_payload(&kernel, &kernel).is_err());
     assert!(validate_payload(b"corrupt kernel", &status).is_err());

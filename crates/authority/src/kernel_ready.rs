@@ -1,9 +1,7 @@
 //! Host-local PID0 generation readiness state.
 //!
-//! PID0's process-local graft binds the generation, the private Wasm host
-//! import commits it, and host readiness consumers read the result. The gate
-//! is deliberately not represented by a Cap'n Proto capability and the import
-//! is never installed for ordinary child cells.
+//! PID0's process-local graft binds the generation. The Host commits the
+//! current generation after initialize succeeds. Readiness consumers read the gate.
 
 use std::sync::Mutex;
 

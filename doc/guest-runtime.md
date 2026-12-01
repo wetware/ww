@@ -118,19 +118,17 @@ They must not change the host transport authority model.
 ## PID0
 
 PID0 uses the same root-Future model. Its application branch grafts host
-capabilities, loads the standard composition, and commits readiness. PID0 then
+capabilities and installs the standard composition during `initialize`. During `run`, PID0
 waits for P3 standard input when `WW_TTY` is set. A daemon PID0 awaits forever.
 
 The standard-input wait is asynchronous. Input resumes the application branch,
 and EOF completes an interactive PID0 successfully. Production PID0 uses
-`system::run`, so it exports no guest bootstrap capability after initialization.
+`system::prepare_session`, so it exports no guest bootstrap capability after initialization.
 The host `HttpListener` serves `/status` through a separate status Cell. Route
 availability does not prove PID0 guest-server progress.
 
-PID0 alone imports
-`wetware:kernel-runtime/readiness@1.0.0`. The host installs this interface only
-on the trusted PID0 linker. The function commits the generation already bound
-to PID0's process-local graft.
+PID0 exports `wetware:kernel-runtime/boot@2.0.0`. After initialization succeeds,
+the Host checks and commits the generation bound to PID0's process-local graft.
 
 ## Runtime-free Cells
 

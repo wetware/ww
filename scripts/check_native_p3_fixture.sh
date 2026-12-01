@@ -33,7 +33,7 @@ fixture_args=(
 )
 "$script_dir/build_wasip3_component.sh" "${fixture_args[@]}" --target-dir "$target_dir"
 "$script_dir/build_wasip3_component.sh" "${fixture_args[@]}" --target-dir "$target_dir/kernel" \
-  --features kernel --allow-import wetware:kernel-runtime/readiness@1.0.0
+  --features kernel
 
 selector="$(python3 "$script_dir/check_fast_selection.py" p3 "$manifest")"
 WW_NATIVE_P3_FIXTURE="$artifact" \

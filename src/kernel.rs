@@ -288,7 +288,7 @@ impl RegistrationScope {
 }
 
 /// Outcome of one kernel generation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
     StartupFailed(cell::proc::KernelStartupFailure),
     Exited(i32),
@@ -776,7 +776,7 @@ fn map_join_outcome(joined: Result<Result<()>, tokio::task::JoinError>) -> Outco
                 "Kernel Cell error"
             );
             match error.downcast_ref::<cell::proc::KernelStartupFailure>() {
-                Some(failure) => Outcome::StartupFailed(*failure),
+                Some(failure) => Outcome::StartupFailed(failure.clone()),
                 None => Outcome::Exited(1),
             }
         }

@@ -211,7 +211,7 @@ impl system_capnp::http_listener::Server for HttpListenerImpl {
         let registry = self.registry.clone();
         let registration_scope = self.registration_scope.clone();
         Promise::from_future(async move {
-            // PID0 must not call `kernel_ready()` until the target component is
+            // PID0 must not return success from initialize until the target component is
             // valid. A failed preflight is an initialization failure, not a
             // transient unavailable route.
             let cid_response = executor.bytecode_cid_request().send().promise.await?;

@@ -19,7 +19,7 @@ mod kernel {
     });
 
     impl exports::wetware::kernel_runtime::boot::Guest for super::Fixture {
-        fn initialize() -> Result<(), ()> {
+        async fn initialize() -> Result<(), exports::wetware::kernel_runtime::boot::BootError> {
             Ok(())
         }
     }
@@ -437,8 +437,6 @@ impl exports::wetware::transport::fixture::Guest for Fixture {
 
 impl exports::wasi::cli::run::Guest for Fixture {
     async fn run() -> Result<(), ()> {
-        #[cfg(feature = "kernel")]
-        kernel::wetware::kernel_runtime::readiness::kernel_ready().map_err(|_| ())?;
         match std::env::args().nth(1).as_deref() {
             Some("cold-file") => {
                 let image = fs::read("/known.txt").map_err(|_| ())?;

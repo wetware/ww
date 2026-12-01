@@ -38,8 +38,8 @@ Architecture (three layers):
 - **Host** (`ww` binary): boots a libp2p swarm, prepares each effective
   `CidTree` root, and owns PID0 replacement across epochs.
 - **Kernel** (`std/kernel`): calls `membrane.graft()` once, loads
-  `$WW_ROOT/bin/status.wasm`, passes a narrow status `Membrane`, installs `/status`, calls
-  `kernel_ready()`, and normally remains alive until Host termination.
+  `$WW_ROOT/bin/status.wasm`, passes a narrow status `Membrane`, installs `/status`, returns
+  `ok` from `initialize`, and normally remains alive until Host termination.
   When the operator provisions a command recipient and image, PID0 also registers
   the authenticated `command` vat before readiness. Interactive `WW_TTY`
   execution can end on stdin EOF.

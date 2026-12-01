@@ -1,23 +1,16 @@
-package wetware:kernel-runtime@1.0.0;
+package wetware:kernel-runtime@2.0.0;
 
-/// Private native-host ABI installed only for the trusted PID0 component.
-interface readiness {
-    enum ready-error {
-        stale-generation,
+interface boot {
+    record boot-error {
+        code: u32,
+        message: string,
     }
 
-    /// Commit the generation bound by PID0's most recent process-local graft.
-    /// The guest supplies no generation identifier or bearer token.
-    kernel-ready: func() -> result<_, ready-error>;
-}
-
-/// First call on a fresh PID0 instance. Success permits Host entry into run.
-interface boot {
-    initialize: func() -> result;
+    /// Return after grafting and installing all configured services.
+    initialize: async func() -> result<_, boot-error>;
 }
 
 world pid0 {
     export boot;
-    import readiness;
     import wasi:cli/stdin@0.3.0;
 }

@@ -19,6 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Require PID0 to export `wetware:kernel-runtime/boot@2.0.0`. The Host commits
+  readiness after service installation succeeds and reports typed boot errors (#903).
 - Verify that queued filesystem work retains Host logical and foreground
   capacity after waiter drop and releases both permits after backend settlement (#920).
 - Build the native P3 launcher test fixture with the PID0 boot interface so

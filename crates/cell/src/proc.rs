@@ -632,7 +632,6 @@ pub struct ComponentRunStates {
     /// Present only for the trusted PID0 process. Ordinary child linkers omit
     /// the corresponding WIT import entirely.
     pub kernel_ready_gate: Option<Arc<authority::KernelReadyGate>>,
-    kernel_startup: KernelStartup,
 }
 
 /// Opaque ownership for all host filesystem work belonging to one Cell.
@@ -745,51 +744,9 @@ impl ComponentRunStates {
     }
 }
 
-impl pid0_runtime::wetware::kernel_runtime::readiness::Host for ComponentRunStates {
-    fn kernel_ready(
-        &mut self,
-    ) -> Result<(), pid0_runtime::wetware::kernel_runtime::readiness::ReadyError> {
-        let gate = self
-            .kernel_ready_gate
-            .as_ref()
-            .expect("kernel readiness import installed without gate");
-        match &self.kernel_startup {
-            KernelStartup::AwaitingReady(startup)
-                if tokio::time::Instant::now() < startup.deadline => {}
-            KernelStartup::Running => return commit_kernel_ready(gate),
-            _ => {
-                return Err(
-                    pid0_runtime::wetware::kernel_runtime::readiness::ReadyError::StaleGeneration,
-                )
-            }
-        }
-        commit_kernel_ready(gate)?;
-        if let KernelStartup::AwaitingReady(pending) =
-            std::mem::replace(&mut self.kernel_startup, KernelStartup::Running)
-        {
-            let _ = pending.committed.send(());
-        }
-        Ok(())
-    }
-}
-
 impl routing_key_runtime::wetware::routing::key::Host for ComponentRunStates {
     fn derive(&mut self, data: Vec<u8>) -> String {
         crate::routing_key::derive(&data).to_string()
-    }
-}
-
-fn commit_kernel_ready(
-    gate: &authority::KernelReadyGate,
-) -> Result<(), pid0_runtime::wetware::kernel_runtime::readiness::ReadyError> {
-    use authority::KernelReadyError;
-    use pid0_runtime::wetware::kernel_runtime::readiness::ReadyError;
-
-    match gate.kernel_ready() {
-        Ok(()) => Ok(()),
-        Err(KernelReadyError::StaleGeneration | KernelReadyError::NotBound) => {
-            Err(ReadyError::StaleGeneration)
-        }
     }
 }
 
@@ -798,14 +755,6 @@ fn add_routing_key_to_linker(linker: &mut Linker<ComponentRunStates>) -> Result<
         linker,
         |state| state,
     )?;
-    Ok(())
-}
-
-fn add_pid0_readiness_to_linker(linker: &mut Linker<ComponentRunStates>) -> Result<()> {
-    pid0_runtime::wetware::kernel_runtime::readiness::add_to_linker::<
-        ComponentRunStates,
-        HasSelf<ComponentRunStates>,
-    >(linker, |state| state)?;
     Ok(())
 }
 
@@ -1009,45 +958,39 @@ fn add_p3_wasi_to_linker(linker: &mut Linker<ComponentRunStates>) -> Result<()> 
 /// The same host interface configuration serves static preparation and execution.
 fn production_linker(
     engine: &wasmtime::Engine,
-    kernel: bool,
     intercept_filesystem: bool,
 ) -> Result<Linker<ComponentRunStates>> {
     let mut linker = Linker::new(engine);
     add_p3_wasi_to_linker(&mut linker)?;
     crate::p3::add_transport_to_linker(&mut linker)?;
     add_routing_key_to_linker(&mut linker)?;
-    if kernel {
-        add_pid0_readiness_to_linker(&mut linker)?;
-    }
+
     if intercept_filesystem {
         crate::fs_intercept::override_p3_filesystem_linker(&mut linker)?;
     }
     Ok(linker)
 }
 
-const KERNEL_BOOT: &str = "wetware:kernel-runtime/boot@1.0.0";
+type BootError = pid0_runtime::exports::wetware::kernel_runtime::boot::BootError;
+
+const KERNEL_BOOT: &str = "wetware:kernel-runtime/boot@2.0.0";
 const KERNEL_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Operator-visible startup cause. The message never includes guest-controlled text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct KernelStartupFailure(&'static str);
+/// Operator-visible startup cause. Guest messages use bounded, escaped text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelStartupFailure(std::borrow::Cow<'static, str>);
 
 impl std::fmt::Display for KernelStartupFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 
 impl std::error::Error for KernelStartupFailure {}
 
-const STARTUP_TIMEOUT: KernelStartupFailure =
-    KernelStartupFailure("kernel startup timed out before kernel_ready");
-
-enum KernelStartup {
-    Initializing,
-    AwaitingReady(PendingKernelReady),
-    Running,
-}
+const STARTUP_TIMEOUT: KernelStartupFailure = KernelStartupFailure(std::borrow::Cow::Borrowed(
+    "kernel startup timed out during initialize",
+));
 
 struct PendingKernelReady {
     deadline: tokio::time::Instant,
@@ -1062,22 +1005,19 @@ fn validate_command(
     if kernel {
         let engine = component.engine();
         let ty = component.component_type();
-        for (interface, member) in [
-            ("wetware:transport/connection@0.2.0", "open"),
-            ("wetware:kernel-runtime/readiness@1.0.0", "kernel-ready"),
-        ] {
-            let imported = ty.imports(engine).find(|(name, _)| *name == interface);
-            let present = match imported {
-                Some((_, import)) => match import.ty {
-                    ComponentItem::ComponentInstance(instance) => instance
-                        .get_export(engine, member)
-                        .is_some_and(|export| matches!(export.ty, ComponentItem::ComponentFunc(_))),
-                    _ => false,
-                },
-                None => false,
-            };
-            anyhow::ensure!(present, "kernel must import function {interface}#{member}");
-        }
+        let interface = "wetware:transport/connection@0.2.0";
+        let member = "open";
+        let imported = ty.imports(engine).find(|(name, _)| *name == interface);
+        let present = match imported {
+            Some((_, import)) => match import.ty {
+                ComponentItem::ComponentInstance(instance) => instance
+                    .get_export(engine, member)
+                    .is_some_and(|export| matches!(export.ty, ComponentItem::ComponentFunc(_))),
+                _ => false,
+            },
+            None => false,
+        };
+        anyhow::ensure!(present, "kernel must import function {interface}#{member}");
     }
     // The production linker checks import types. CommandPre only looks up
     // nested export indices; its generated load() checks types after guest
@@ -1113,13 +1053,13 @@ fn validate_command(
             anyhow::bail!("kernel must export function {KERNEL_BOOT}#initialize");
         };
         anyhow::ensure!(
-            !initialize.async_(),
-            "{KERNEL_BOOT}#initialize must be synchronous"
+            initialize.async_(),
+            "{KERNEL_BOOT}#initialize must be async"
         );
         initialize
-            .typecheck::<(), (std::result::Result<(), ()>,)>(&pre.instance_type())
+            .typecheck::<(), (std::result::Result<(), BootError>,)>(&pre.instance_type())
             .map_err(|error| {
-                anyhow!("{KERNEL_BOOT}#initialize expected func() -> result: {error:#}")
+                anyhow!("{KERNEL_BOOT}#initialize expected async func() -> result<_, boot-error>: {error:#}")
             })?;
     }
     Ok(WasiCliCommandPre::new(pre)?)
@@ -1203,7 +1143,7 @@ impl ValidatedKernel {
             };
             KernelValidationError { kind, source }
         })?;
-        let pre = production_linker(&engine, true, true)
+        let pre = production_linker(&engine, true)
             .and_then(|linker| validate_command(&component, &linker, true))
             .map_err(|source| KernelValidationError {
                 kind: KernelValidationFailure::Compatibility,
@@ -1240,7 +1180,7 @@ pub fn validate_component(
     check_component_size(wasm)?;
     let engine = runtime_engine.engine();
     let component = crate::engine::compile_component(&engine, wasm)?;
-    let linker = production_linker(&engine, false, true)?;
+    let linker = production_linker(&engine, true)?;
     validate_command(&component, &linker, false)?;
     Ok(())
 }
@@ -1683,7 +1623,7 @@ pub enum Program {
 ///
 /// Use [`Builder::ordinary`] for an ordinary child with a private root. Use
 /// [`Builder::kernel`] for a kernel Cell with an authoritative `CidTree` root
-/// and the private readiness import. Both modes install one capability-granted
+/// and a Host readiness gate. Both modes install one capability-granted
 /// `wetware:transport` endpoint.
 pub struct Builder {
     env: Vec<String>,
@@ -1752,7 +1692,7 @@ impl Builder {
         )
     }
 
-    /// Construct a kernel Cell with an authoritative root and readiness import.
+    /// Construct a kernel Cell with an authoritative root and readiness gate.
     pub fn kernel<R, W1, W2>(
         program: Program,
         stdin: R,
@@ -2127,7 +2067,6 @@ impl Proc {
             process_polls: Arc::default(),
             calling_host_poll: 0,
             activation: WasmActivation::Fresh,
-            kernel_startup: KernelStartup::Initializing,
             kernel_ready_gate,
         });
 
@@ -2176,8 +2115,7 @@ impl Proc {
                 }
 
                 let pre_start = std::time::Instant::now();
-                let linker =
-                    production_linker(&engine, kernel, kernel || state.cache_mode.is_some())?;
+                let linker = production_linker(&engine, kernel || state.cache_mode.is_some())?;
                 let pre = validate_command(&component, &linker, kernel)?;
                 tracing::trace!(
                     elapsed_ms = pre_start.elapsed().as_millis(),
@@ -2333,7 +2271,10 @@ impl Proc {
                     .get_export_index(&mut self.store, Some(&boot), "initialize")
                     .expect("validated PID0 initialize");
                 let initialize = instance
-                    .get_typed_func::<(), (std::result::Result<(), ()>,)>(&mut self.store, index)?;
+                    .get_typed_func::<(), (std::result::Result<(), BootError>,)>(
+                        &mut self.store,
+                        index,
+                    )?;
                 Ok::<_, wasmtime::Error>((command, Some(initialize)))
             })
             .await
@@ -2381,9 +2322,11 @@ impl Proc {
         }
 
         if let (Some(initialize), Some(startup)) = (initialize, startup) {
-            let (status,) = initialize
-                .call_async(&mut self.store, ())
+            let (status,) = self
+                .store
+                .run_concurrent(async move |access| initialize.call_concurrent(access, ()).await)
                 .await
+                .and_then(|call| call)
                 .map_err(|error| {
                     let reason = if error.downcast_ref::<wasmtime_wasi::I32Exit>().is_some() {
                         "PID0 #initialize exited early"
@@ -2392,14 +2335,37 @@ impl Proc {
                     } else {
                         "PID0 #initialize invocation failed"
                     };
-                    anyhow::Error::from(error).context(KernelStartupFailure(reason))
+                    anyhow::Error::from(error).context(KernelStartupFailure(reason.into()))
                 })?;
-            status.map_err(|()| KernelStartupFailure("PID0 #initialize returned err"))?;
+            status.map_err(|error| {
+                let message: String = error
+                    .message
+                    .chars()
+                    .flat_map(char::escape_default)
+                    .take(256)
+                    .collect();
+                KernelStartupFailure(
+                    format!(
+                        "PID0 #initialize returned err (code {}): {}",
+                        error.code, message
+                    )
+                    .into(),
+                )
+            })?;
             anyhow::ensure!(
                 tokio::time::Instant::now() < startup.deadline,
                 STARTUP_TIMEOUT
             );
-            self.store.data_mut().kernel_startup = KernelStartup::AwaitingReady(startup);
+            self.store
+                .data()
+                .kernel_ready_gate
+                .as_ref()
+                .expect("PID0 gate")
+                .kernel_ready()
+                .map_err(|_| {
+                    KernelStartupFailure("PID0 #initialize has no current graft".into())
+                })?;
+            let _ = startup.committed.send(());
         }
         initialized();
         // Direct Proc callers retain the full diagnostic and its typed cause.
@@ -2415,24 +2381,7 @@ impl Proc {
             .and_then(|call| {
                 call.map_err(|error| command_error("failed to call `wasi:cli/run`", error))
             });
-        let awaiting_ready = matches!(
-            &self.store.data().kernel_startup,
-            KernelStartup::AwaitingReady(_)
-        );
-        let result = call.map_err(|error| {
-            if awaiting_ready {
-                let reason = if error.downcast_ref::<wasmtime_wasi::I32Exit>().is_some() {
-                    "kernel exited before kernel_ready"
-                } else if error.downcast_ref::<wasmtime::Trap>().is_some() {
-                    "kernel trapped before kernel_ready"
-                } else {
-                    "kernel command invocation failed before kernel_ready"
-                };
-                error.context(KernelStartupFailure(reason))
-            } else {
-                error
-            }
-        })?;
+        let result = call?;
         // Both the component driver and typed call succeeded. A sole completed
         // raw entry returned normally and spilled its fuel. A WIT error is a
         // returned value too. Future drop and a selected trap never reach here.
@@ -2442,13 +2391,6 @@ impl Proc {
                 .get_fuel()
                 .ok()
                 .map(|fuel| (FuelBoundary::Slice, fuel));
-        }
-        if awaiting_ready {
-            let reason = match result {
-                Ok(()) => "kernel exited before kernel_ready",
-                Err(()) => "kernel policy setup or command failed before kernel_ready",
-            };
-            return Err(KernelStartupFailure(reason).into());
         }
         result.map_err(|()| anyhow!("guest returned non-zero exit status"))
     }
@@ -2787,7 +2729,6 @@ mod tests {
             process_polls: Arc::default(),
             calling_host_poll: 0,
             activation: WasmActivation::Fresh,
-            kernel_startup: KernelStartup::Initializing,
             kernel_ready_gate: None,
         }
     }
@@ -3554,33 +3495,11 @@ mod tests {
 
         let mut pid0 = Linker::new(&engine);
         add_routing_key_to_linker(&mut pid0).expect("PID0 routing-key import");
-        add_pid0_readiness_to_linker(&mut pid0).expect("install private PID0 import");
         pid0.instantiate_pre(&component)
             .expect("PID0 linker satisfies routing-key import");
     }
 
-    fn private_kernel_import_component() -> Vec<u8> {
-        use wit_component::{ComponentEncoder, StringEncoding};
-        use wit_parser::{ManglingAndAbi, Resolve};
-
-        let mut resolve = Resolve::default();
-        let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std/kernel/wit");
-        let (package, _) = resolve.push_dir(wit).expect("parse private kernel WIT");
-        let world = resolve
-            .select_world(&[package], Some("pid0"))
-            .expect("select private PID0 world");
-        let mut module = wit_component::dummy_module(&resolve, world, ManglingAndAbi::Standard32);
-        wit_component::embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8)
-            .expect("embed private PID0 component metadata");
-        ComponentEncoder::default()
-            .module(&module)
-            .expect("encode private PID0 core module")
-            .validate(true)
-            .encode()
-            .expect("encode private PID0 component")
-    }
-
-    fn kernel_fixture(transport: &str, readiness: &str, command: bool, start: bool) -> Vec<u8> {
+    fn kernel_fixture(transport: &str, command: bool, start: bool) -> Vec<u8> {
         let run = if command {
             r#"
             (func $run async (result (result))
@@ -3594,15 +3513,19 @@ mod tests {
         wat::parse_str(format!(
             r#"(component
                 {transport}
-                {readiness}
+                (core module $memory (memory (export "memory") 1))
+                (core instance $mem (instantiate $memory))
                 (core module $module
                     (func $trap unreachable)
-                    (func (export "initialize") (result i32) i32.const 0)
+                    (func (export "initialize") unreachable)
                     {}
                     (func (export "run") unreachable))
                 (core instance $instance (instantiate $module))
-                (func $initialize (result (result)) (canon lift (core func $instance "initialize")))
-                (instance (export (interface "wetware:kernel-runtime/boot@1.0.0"))
+                (type $error-record (record (field "code" u32) (field "message" string)))
+                (func $initialize async (result (result (error $error-record)))
+                    (canon lift (core func $instance "initialize") async (memory $mem "memory")))
+                (instance (export (interface "wetware:kernel-runtime/boot@2.0.0"))
+                    (export "boot-error" (type $error-record))
                     (export "initialize" (func $initialize)))
                 {run})"#,
             if start { "(start $trap)" } else { "" },
@@ -3618,13 +3541,6 @@ mod tests {
                 (result (tuple (stream u8) (future (result (error $transport-error)))))))))
     "#;
 
-    const KERNEL_READINESS_IMPORT: &str = r#"
-        (import "wetware:kernel-runtime/readiness@1.0.0" (instance
-            (type $error (enum "stale-generation"))
-            (export "ready-error" (type $ready-error (eq $error)))
-            (export "kernel-ready" (func (result (result (error $ready-error)))))))
-    "#;
-
     fn prepare_kernel_fixture(bytes: &[u8]) -> Result<()> {
         let (engine, _publisher) = crate::engine::runtime_engine()?;
         ValidatedKernel::compile(&engine, bytes)?;
@@ -3633,41 +3549,25 @@ mod tests {
 
     #[test]
     fn static_kernel_validation_requires_imported_members() {
-        for (transport, readiness, required) in [
-            ("", KERNEL_READINESS_IMPORT, "open"),
+        for (transport, required) in [
+            ("", "open"),
             (
                 r#"(import "wetware:transport/connection@0.2.0" (instance))"#,
-                KERNEL_READINESS_IMPORT,
                 "open",
             ),
             (
                 r#"(import "wetware:transport/connection@0.2.0" (instance
                     (type $error (variant (case "failed" string)))
                     (export "transport-error" (type (eq $error)))))"#,
-                KERNEL_READINESS_IMPORT,
                 "open",
-            ),
-            (KERNEL_TRANSPORT_IMPORT, "", "kernel-ready"),
-            (
-                KERNEL_TRANSPORT_IMPORT,
-                r#"(import "wetware:kernel-runtime/readiness@1.0.0" (instance))"#,
-                "kernel-ready",
-            ),
-            (
-                KERNEL_TRANSPORT_IMPORT,
-                r#"(import "wetware:kernel-runtime/readiness@1.0.0" (instance
-                    (type $error (enum "stale-generation"))
-                    (export "ready-error" (type (eq $error)))))"#,
-                "kernel-ready",
             ),
             (
                 r#"(import "wetware:transport/connection@0.2.0" (instance
                     (export "open" (type (sub resource)))))"#,
-                KERNEL_READINESS_IMPORT,
                 "open",
             ),
         ] {
-            let bytes = kernel_fixture(transport, readiness, true, false);
+            let bytes = kernel_fixture(transport, true, false);
             let error = prepare_kernel_fixture(&bytes)
                 .expect_err("a missing function must not satisfy the kernel contract");
             let failure = error.downcast_ref::<KernelValidationError>().unwrap();
@@ -3678,42 +3578,23 @@ mod tests {
 
     #[test]
     fn static_kernel_validation_checks_required_function_signatures() {
-        for (transport, readiness, required) in [
-            (
-                r#"(import "wetware:transport/connection@0.2.0" (instance
-                    (export "open" (func))))"#,
-                KERNEL_READINESS_IMPORT,
-                "open",
-            ),
-            (
-                KERNEL_TRANSPORT_IMPORT,
-                r#"(import "wetware:kernel-runtime/readiness@1.0.0" (instance
-                    (export "kernel-ready" (func))))"#,
-                "kernel-ready",
-            ),
-        ] {
-            let bytes = kernel_fixture(transport, readiness, true, false);
-            let error = prepare_kernel_fixture(&bytes).expect_err("wrong required function type");
-            let failure = error.downcast_ref::<KernelValidationError>().unwrap();
-            assert_eq!(failure.kind(), KernelValidationFailure::Compatibility);
-            assert!(format!("{error:#}").contains(required), "{error:#}");
-        }
+        let transport = r#"(import "wetware:transport/connection@0.2.0" (instance
+                    (export "open" (func))))"#;
+        let bytes = kernel_fixture(transport, true, false);
+        let error = prepare_kernel_fixture(&bytes).expect_err("wrong required function type");
+        let failure = error.downcast_ref::<KernelValidationError>().unwrap();
+        assert_eq!(failure.kind(), KernelValidationFailure::Compatibility);
+        assert!(format!("{error:#}").contains("open"), "{error:#}");
     }
 
     #[test]
     fn static_kernel_validation_requires_native_command_and_supported_imports() {
-        let no_command = kernel_fixture(
-            KERNEL_TRANSPORT_IMPORT,
-            KERNEL_READINESS_IMPORT,
-            false,
-            false,
-        );
+        let no_command = kernel_fixture(KERNEL_TRANSPORT_IMPORT, false, false);
         let unsupported = kernel_fixture(
             &format!(
                 r#"{KERNEL_TRANSPORT_IMPORT}
                     (import "unsupported:host/api@1.0.0" (instance (export "call" (func))))"#,
             ),
-            KERNEL_READINESS_IMPORT,
             true,
             false,
         );
@@ -3730,7 +3611,7 @@ mod tests {
 
     #[test]
     fn static_kernel_validation_does_not_execute_start_and_binds_exact_bytes() {
-        let bytes = kernel_fixture(KERNEL_TRANSPORT_IMPORT, KERNEL_READINESS_IMPORT, true, true);
+        let bytes = kernel_fixture(KERNEL_TRANSPORT_IMPORT, true, true);
         let (engine, _publisher) = crate::engine::runtime_engine().unwrap();
         let validated = ValidatedKernel::compile(&engine, &bytes)
             .expect("static preparation must not run the trapping start function");
@@ -3743,7 +3624,7 @@ mod tests {
         let engine = runtime.engine();
         let bytes = wat::parse_str(P3_NOOP_COMMAND).unwrap();
         let component = crate::engine::compile_component(&engine, &bytes).unwrap();
-        let linker = production_linker(&engine, false, false).unwrap();
+        let linker = production_linker(&engine, false).unwrap();
         validate_command(&component, &linker, false)
             .expect("ordinary P3 command has no kernel-only import requirements");
         assert_eq!(
@@ -3811,12 +3692,7 @@ mod tests {
     fn static_kernel_validation_accepts_exactly_eight_mib() {
         let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
         let bytes = pad_component(
-            kernel_fixture(
-                KERNEL_TRANSPORT_IMPORT,
-                KERNEL_READINESS_IMPORT,
-                true,
-                false,
-            ),
+            kernel_fixture(KERNEL_TRANSPORT_IMPORT, true, false),
             crate::sched::MAX_COMPONENT_BYTES,
         );
         assert_eq!(bytes.len(), 8 * 1024 * 1024);
@@ -3853,12 +3729,7 @@ mod tests {
     #[tokio::test]
     async fn validated_kernel_cannot_be_used_by_an_ordinary_cell() {
         let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
-        let bytes = kernel_fixture(
-            KERNEL_TRANSPORT_IMPORT,
-            KERNEL_READINESS_IMPORT,
-            true,
-            false,
-        );
+        let bytes = kernel_fixture(KERNEL_TRANSPORT_IMPORT, true, false);
         let validated = ValidatedKernel::compile(&runtime, &bytes).unwrap();
         let (builder, _handles) = Builder::ordinary(
             Program::ValidatedKernel(Arc::new(validated)),
@@ -3946,7 +3817,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string()
-            .contains("exited before kernel_ready"));
+            .contains("no current graft"));
         assert!(!gate.is_ready());
         assert_eq!(completion.wait().await, Ok(()));
     }
@@ -3965,63 +3836,6 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("different runtime engine"));
-    }
-
-    #[test]
-    fn private_kernel_import_is_absent_from_ordinary_child_linker() {
-        let engine = crate::engine::wasm_engine().expect("component engine");
-        let component = Component::from_binary(&engine, &private_kernel_import_component())
-            .expect("private import component");
-
-        let mut ordinary = Linker::<ComponentRunStates>::new(&engine);
-        add_p3_wasi_to_linker(&mut ordinary).expect("install ordinary P3 WASI imports");
-        let error = match ordinary.instantiate_pre(&component) {
-            Ok(_) => panic!("ordinary child linker must not satisfy private PID0 import"),
-            Err(error) => error,
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("wetware:kernel-runtime/readiness@1.0.0"),
-            "unexpected missing-import error: {error}"
-        );
-
-        let mut pid0 = Linker::<ComponentRunStates>::new(&engine);
-        add_p3_wasi_to_linker(&mut pid0).expect("install PID0 P3 WASI imports");
-        add_pid0_readiness_to_linker(&mut pid0).expect("install private PID0 import");
-        pid0.instantiate_pre(&component)
-            .expect("PID0 linker satisfies private readiness import");
-    }
-
-    #[test]
-    fn private_kernel_import_maps_gate_results_fail_closed() {
-        use authority::Epoch;
-        fn epoch(seq: u64) -> Epoch {
-            Epoch {
-                seq,
-                head: Vec::new(),
-                root: None,
-            }
-        }
-
-        let (epoch_tx, epoch_rx) = tokio::sync::watch::channel(epoch(1));
-        let gate = authority::KernelReadyGate::new(epoch_rx);
-
-        assert!(matches!(
-            commit_kernel_ready(&gate),
-            Err(pid0_runtime::wetware::kernel_runtime::readiness::ReadyError::StaleGeneration)
-        ));
-        assert!(!gate.is_ready());
-        gate.bind_generation(1);
-        assert_eq!(commit_kernel_ready(&gate), Ok(()));
-        assert!(gate.is_ready());
-
-        epoch_tx.send_replace(epoch(2));
-        assert!(matches!(
-            commit_kernel_ready(&gate),
-            Err(pid0_runtime::wetware::kernel_runtime::readiness::ReadyError::StaleGeneration)
-        ));
-        assert!(!gate.is_ready());
     }
 
     #[test]

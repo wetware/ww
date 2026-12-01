@@ -22,7 +22,7 @@ use ed25519_dalek::SigningKey;
 use libp2p::PeerId;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use axum::body::{to_bytes, Body};
@@ -118,7 +118,7 @@ fn kernel_variant(tag: char) -> Vec<u8> {
 /// executable packaged PID0.
 fn kernel_without_boot_export() -> Vec<u8> {
     let mut bytes = required_artifact(KERNEL_WASM_PATH);
-    let name = b"wetware:kernel-runtime/boot@1.0.0";
+    let name = b"wetware:kernel-runtime/boot@2.0.0";
     let offset = wasmparser::Parser::new(0)
         .parse_all(&bytes)
         .filter_map(|payload| match payload.expect("valid compiled kernel") {
@@ -132,7 +132,7 @@ fn kernel_without_boot_export() -> Vec<u8> {
                 .map(|index| section.start + index)
         })
         .expect("compiled kernel exports the R2 boot interface");
-    bytes[offset + name.len() - 1] = b'1';
+    bytes[offset + name.len() - 5] = b'1';
     bytes
 }
 
@@ -622,22 +622,6 @@ async fn wait_for_phase(
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-}
-
-fn start_kubo_proxy(listener: TcpListener, target: SocketAddr) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut inbound, _)) = listener.accept().await else {
-                return;
-            };
-            tokio::spawn(async move {
-                let Ok(mut outbound) = TcpStream::connect(target).await else {
-                    return;
-                };
-                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
-            });
-        }
-    })
 }
 
 #[derive(Clone)]
@@ -1671,7 +1655,7 @@ async fn frozen_cli_mounts_survive_real_stem_transition_obstruction_recovery_and
 
 /// The Rust PID0 lifecycle contract. Drivers assert host-observable behavior:
 /// admin and data planes, host lifecycle events, exit codes, and the
-/// `INITIAL_INIT_FAILED` failure token.
+/// `PID0 #initialize returned err (code 2)` failure token.
 mod rust_lifecycle {
     use super::*;
 
@@ -2034,7 +2018,17 @@ mod rust_lifecycle {
             );
         }
 
-        let proxy_task = start_kubo_proxy(proxy_listener, kubo_addr);
+        let status_cid = unuploaded_file_cid(&client, kubo_addr, &status_wasm).await;
+        let (proxy_task, mut reached, release) =
+            start_gated_kubo_proxy(proxy_listener, kubo_addr, status_cid.to_string());
+        tokio::time::timeout(BOOT_TIMEOUT, reached.recv())
+            .await
+            .expect("PID0 reached status installation")
+            .unwrap();
+        let response = client.get(&ready_url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.json::<Value>().await.unwrap()["ready"], false);
+        release.send_replace(true);
         let ready = wait_for_ready(&client, &ready_url, &mut node).await;
         assert_eq!(ready["ready"], true);
         assert_eq!(ready["phase"], "ready");
@@ -2173,8 +2167,13 @@ mod rust_lifecycle {
                 count_event_code(&logs, 1) > 0,
                 "the host must classify the initial failure as authoritative\n{logs}"
             );
+            let diagnostic = logs
+                .lines()
+                .find(|line| line.starts_with("PID0 startup failed: "))
+                .expect("Host startup diagnostic");
+            eprintln!("{diagnostic}");
             assert!(
-                logs.contains("INITIAL_INIT_FAILED"),
+                diagnostic.contains("PID0 #initialize returned err (code 2)"),
                 "the guest must fail initialization before committing readiness\n{logs}"
             );
             assert_route_unavailable(&client, http_addr, "/status").await;
@@ -2461,7 +2460,7 @@ mod rust_lifecycle {
             "the host must classify the replacement failure as authoritative\n{logs}"
         );
         assert!(
-            logs.contains("INITIAL_INIT_FAILED"),
+            logs.contains("PID0 #initialize returned err (code 2)"),
             "the fresh replacement instance must fail before committing readiness\n{logs}"
         );
         assert_route_unavailable(&client, http_addr, "/status").await;
@@ -2704,7 +2703,7 @@ async fn invalid_selected_kernel_fails_without_installed_or_embedded_fallback() 
         if case == "missing initialize" {
             assert!(
                 logs.contains(
-                    "kernel must export function wetware:kernel-runtime/boot@1.0.0#initialize"
+                    "kernel must export function wetware:kernel-runtime/boot@2.0.0#initialize"
                 ),
                 "missing ABI diagnostic: {logs}"
             );

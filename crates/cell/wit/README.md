@@ -27,11 +27,10 @@ no object capability or network authority.
 `crates/cell/src/proc.rs` generates the host binding from the canonical source.
 A component that does not import the interface receives no routing-key binding.
 
-## PID0 readiness import
+## PID0 boot export
 
-The canonical readiness WIT source lives in `std/kernel/wit/kernel.wit`. The
-host installs `wetware:kernel-runtime/readiness@1.0.0` only for trusted PID0.
-Ordinary Cell linkers omit the import.
+The Host validates `wetware:kernel-runtime/boot@2.0.0` for trusted PID0.
+The canonical source lives in `std/kernel/wit/kernel.wit`.
 
 ## Linker policy
 

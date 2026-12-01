@@ -76,30 +76,24 @@ The import grants no object-capability authority. A component must declare the
 `wetware:routing/key@0.1.0` import to receive its bindings. Components that do
 not declare it instantiate normally. The Rust wrapper crate is `routing-key`.
 
-### wetware:kernel-runtime/boot@1.0.0 (PID0 export)
+### wetware:kernel-runtime/boot@2.0.0 (PID0 export)
 
-Every R2 kernel exports this component interface with the synchronous WIT
-signature `initialize: func() -> result`. Both result arms have unit payloads.
-The Host checks this exact version and signature before executing component
-start functions. After instantiation the Host invokes the export once. Returning
-`ok` authorizes command entry. Returning `err` or trapping fails startup.
-The 30-second PID0 startup budget includes initial fuel admission, instantiation,
-the export call, and the command's first successful readiness commit.
-Ordinary Cells keep their existing command ABI.
+```wit
+record boot-error {
+    code: u32,
+    message: string,
+}
 
-### wetware:kernel-runtime/readiness@1.0.0 (private PID0 ABI)
+initialize: async func() -> result<_, boot-error>;
+```
 
-This interface is installed only when the host instantiates the trusted PID0
-kernel. It is deliberately absent from ordinary-cell linkers.
-
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `kernel-ready` (`kernel_ready()` in generated Rust) | `() -> result<_, ready-error>` | Commit the generation bound by PID0's process-local graft. `ready-error` currently contains `stale-generation`. The guest supplies no generation or token. |
-
-This host function is not a Cap'n Proto capability. It cannot appear in a
-`Membrane` graft, be delegated to a child, or cross a
-network connection. A stale-generation result makes the PID0 initialization
-fail. The Host owns termination and replacement.
+The Host requires this exact interface version before instantiation. PID0 opens
+its RPC connection, obtains the root graft, and installs configured services
+before returning `ok`. The Host atomically checks the graft against the current
+epoch and commits readiness before calling `wasi:cli/run`. The 30-second startup
+deadline covers fuel admission, instantiation, setup, and the commit. A typed
+error, a trap, or a stale graft ends startup before command entry. The Host
+prints the returned code and up to 256 escaped message characters.
 
 ## Cap'n Proto RPC (over wetware:transport)
 

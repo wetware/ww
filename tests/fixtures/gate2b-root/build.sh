@@ -26,5 +26,4 @@ scripts/build_wasip3_component.sh \
   --allow-import wasi:clocks/monotonic-clock@0.3.0 \
   --allow-import wasi:random/random@0.3.0 \
   --allow-import wasi:random/insecure-seed@0.3.0 \
-  --allow-import wetware:transport/connection@0.2.0 \
-  --allow-import wetware:kernel-runtime/readiness@1.0.0
+  --allow-import wetware:transport/connection@0.2.0
