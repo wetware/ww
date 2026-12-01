@@ -620,6 +620,7 @@ pub struct ComponentRunStates {
     fuel_observer: Option<FuelObserver>,
     /// Present only after explicit trusted-host diagnostic enrollment.
     fuel_inspector: Option<Box<crate::fuel_inspector::Owner>>,
+    late_inspection: Option<crate::fuel_inspector::LateOwner>,
     /// The direct WASI exit binding is synchronous and always raises I32Exit.
     /// Its next return can publish a terminal sample without driving the Store.
     wasi_exit: bool,
@@ -1305,6 +1306,7 @@ async fn handoff_if_due(scheduler: &mut FuelScheduler, consumed: u64) {
 }
 
 async fn on_fuel_refill(mut ctx: StoreContextMut<'_, ComponentRunStates>) -> wasmtime::Result<()> {
+    ctx.data_mut().accept_fuel_selection();
     let slice = ctx
         .data()
         .fuel_scheduler
@@ -1442,7 +1444,9 @@ fn apply_fuel_decision<'a, 'store: 'a>(
                     if ctx.data_mut().open_latest_epoch().is_some() {
                         ctx.set_epoch_deadline(1);
                     } else {
-                        suspended = if ctx.data().fuel_inspector.is_some() {
+                        suspended = if ctx.data().fuel_inspector.is_some()
+                            || ctx.data().late_inspection.is_some()
+                        {
                             wait_for_inspected_epoch(ctx, suspended).await?
                         } else {
                             wait_for_epoch(ctx, suspended).await?
@@ -1460,6 +1464,7 @@ fn exhausted_fuel(
     terminal: Option<TerminalFuel>,
 ) -> wasmtime::Error {
     let state = ctx.data_mut();
+    state.accept_fuel_selection();
     state.fuel_metrics.flush();
     state
         .fuel_metrics
@@ -1621,31 +1626,53 @@ async fn wait_for_inspected_epoch(
     // watch::changed is cancellation-safe. Recreating its future after serving
     // a diagnostic request neither consumes a tick nor opens an allowance.
     loop {
-        let request = {
+        enum Wake {
+            Epoch,
+            Selection,
+            Detached,
+            Request(crate::fuel_inspector::Request),
+        }
+        let wake = {
             let state = ctx.data_mut();
             let shape = state.fuel_scheduler.limits_shape();
-            let owner = state.fuel_inspector.as_mut().expect("inspector attached");
+            let mut owner = state.fuel_inspector.as_mut();
+            let can_detach = state.late_inspection.is_some();
+            let mut selection = std::pin::pin!(async {
+                match &mut state.late_inspection {
+                    Some(late) => late.changed().await,
+                    None => std::future::pending::<()>().await,
+                }
+            });
             let metrics = &state.fuel_metrics;
             let mut changed = std::pin::pin!(state.epoch_clock.changed());
             std::future::poll_fn(|cx| {
                 let has_budget = tokio::task::coop::has_budget_remaining();
                 match changed.as_mut().poll(cx) {
-                    Poll::Ready(result) => Poll::Ready(result.map(|_| None)),
+                    Poll::Ready(result) => Poll::Ready(result.map(|_| Wake::Epoch)),
                     Poll::Pending => {
                         if has_budget {
                             if !suspended {
                                 metrics.record_suspend(shape);
                                 suspended = true;
                             }
-                            owner.state = crate::fuel_inspector::FuelState::Suspended;
+                            if let Some(owner) = &mut owner {
+                                owner.state = crate::fuel_inspector::FuelState::Suspended;
+                            }
                         }
                         // A cooperative-budget yield is not evidence of an
                         // epoch wait. Defer capture until the real wait polls.
                         if !suspended {
                             return Poll::Pending;
                         }
+                        if selection.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(Ok(Wake::Selection));
+                        }
+                        let Some(owner) = &mut owner else {
+                            return Poll::Pending;
+                        };
                         match owner.poll_request(cx) {
-                            Poll::Ready(Some(request)) => Poll::Ready(Ok(Some(request))),
+                            Poll::Ready(Some(request)) => Poll::Ready(Ok(Wake::Request(request))),
+                            Poll::Ready(None) if can_detach => Poll::Ready(Ok(Wake::Detached)),
                             // Closed readers must not turn this wait into a loop.
                             Poll::Ready(None) | Poll::Pending => Poll::Pending,
                         }
@@ -1657,14 +1684,19 @@ async fn wait_for_inspected_epoch(
                 wasmtime::Error::msg("epoch clock closed while one-shot Cell was suspended")
             })?
         };
-        match request {
-            Some(request) => {
+        match wake {
+            Wake::Detached => ctx.data_mut().fuel_inspector = None,
+            Wake::Selection => {
+                let state = ctx.data_mut();
+                state.fuel_inspector = state.late_inspection.as_mut().unwrap().take();
+            }
+            Wake::Request(request) => {
                 respond_to_fuel_inspection(ctx, request);
                 // Bound work per owner poll even under a repeatedly rearmed
                 // reader. This yield is restricted to the enabled wait path.
                 tokio::task::yield_now().await;
             }
-            None => return Ok(suspended),
+            Wake::Epoch => return Ok(suspended),
         }
     }
 }
@@ -1673,6 +1705,7 @@ fn install_epoch_fuel_callback(store: &mut Store<ComponentRunStates>) {
     store.epoch_deadline_callback(|mut ctx| {
         let current_epoch = ctx.data().epoch_clock.engine_epoch();
         if current_epoch > ctx.data().opened_epoch {
+            ctx.data_mut().accept_fuel_selection();
             // In the pinned compiler both epoch-check sites first check fuel.
             // The active interval is positive and no Wasm runs between checks.
             // Opening the new epoch restores a positive epoch allowance.
@@ -1995,12 +2028,35 @@ impl Drop for AdmittedProc<'_> {
     fn drop(&mut self) {
         self.retire();
         // The consumed admission leaves no future boundary to answer requests.
+        self.0.store.data_mut().late_inspection.take();
         self.0.store.data_mut().fuel_inspector.take();
     }
 }
 
 impl ComponentRunStates {
+    fn accept_fuel_selection(&mut self) {
+        let Some(late) = &mut self.late_inspection else {
+            return;
+        };
+        if late.changed_since_last_boundary() {
+            self.fuel_inspector = late.take();
+            if let Some(owner) = &mut self.fuel_inspector {
+                if self.fuel_scheduler.live_slice.is_some() {
+                    owner.state = crate::fuel_inspector::FuelState::Running;
+                }
+            }
+        }
+        if self
+            .fuel_inspector
+            .as_ref()
+            .is_some_and(|owner| owner.detached())
+        {
+            self.fuel_inspector = None;
+        }
+    }
+
     fn retire_terminal_fuel(&mut self, remaining: Option<u64>) -> TerminalFuel {
+        self.accept_fuel_selection();
         let Some(slice) = self.fuel_scheduler.live_slice else {
             return TerminalFuel::NoLiveGrant;
         };
@@ -2147,6 +2203,7 @@ impl Proc {
             opened_epoch,
             fuel_observer,
             fuel_inspector: None,
+            late_inspection: None,
             wasi_exit: false,
             process_polls: Arc::default(),
             calling_host_poll: 0,
@@ -2289,13 +2346,28 @@ impl Proc {
     /// Enrollment is single-use and must precede `run`.
     pub fn fuel_inspector(&mut self) -> Result<crate::fuel_inspector::FuelInspector> {
         anyhow::ensure!(
-            self.store.data().fuel_inspector.is_none(),
+            self.store.data().fuel_inspector.is_none()
+                && self.store.data().late_inspection.is_none(),
             "fuel inspector already attached"
         );
         anyhow::ensure!(self.pre.is_some(), "Cell process already admitted");
         let (owner, inspector) = crate::fuel_inspector::Owner::new();
         self.store.data_mut().fuel_inspector = Some(Box::new(owner));
         Ok(inspector)
+    }
+
+    /// Prepare a dormant, bounded route to this Store. A late selection
+    /// starts collecting decisions only when the owner accepts the request.
+    pub fn late_fuel_inspector(&mut self) -> Result<crate::fuel_inspector::LateFuelInspector> {
+        anyhow::ensure!(self.pre.is_some(), "Cell process already admitted");
+        let state = self.store.data_mut();
+        anyhow::ensure!(
+            state.fuel_inspector.is_none() && state.late_inspection.is_none(),
+            "fuel inspector already attached"
+        );
+        let (owner, handle) = crate::fuel_inspector::LateFuelInspector::new();
+        state.late_inspection = Some(owner);
+        Ok(handle)
     }
 
     async fn run_admitted(
@@ -2336,6 +2408,7 @@ impl Proc {
         if self.store.data_mut().open_latest_epoch().is_some() {
             self.store.set_epoch_deadline(1);
         }
+        self.store.data_mut().accept_fuel_selection();
         let decision = self.store.data().fuel_scheduler.current_decision();
         apply_fuel_decision(&mut self.store.as_context_mut(), decision).await?;
         if let FuelDecision::Grant(grant) = decision {
@@ -2810,6 +2883,7 @@ mod tests {
             opened_epoch,
             fuel_observer,
             fuel_inspector: None,
+            late_inspection: None,
             wasi_exit: false,
             process_polls: Arc::default(),
             calling_host_poll: 0,

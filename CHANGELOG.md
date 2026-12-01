@@ -94,8 +94,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `ww boot --inspect-cell ID --cell-diagnostic-socket PATH` exposes one
-  executor child's lifecycle, filesystem ownership, and Store fuel decisions
+- `ww boot --cell-diagnostic-socket PATH` lets operators select an existing
+  executor child by ID and inspect lifecycle, filesystem ownership, and Store fuel
   through a read-only Unix socket restricted to the Host user.
 - Add `Executor.withLimits` to restrict lifetime and per-epoch fuel independently
   for each Cell. Legacy `spawn` inherits the receiving Executor's ceilings.

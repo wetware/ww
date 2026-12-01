@@ -7,10 +7,10 @@
 use crate::proc::TerminalFuel;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
 /// Maximum deadline interval for one request. Delivery requires caller scheduling.
 pub const MAX_INSPECTION_TIMEOUT: Duration = Duration::from_secs(1);
@@ -149,6 +149,7 @@ impl FuelInspectionSnapshot {
             "store_identity": self.identity, "policy": self.policy, "state": state,
             "desired_quantum": self.desired_quantum, "authority_grant": self.authority_grant,
             "physical_remaining": self.physical_remaining, "yield_reserve": self.yield_reserve,
+            "live_physical_installation": (self.authority_grant > 0).then_some(self.physical_accounting_baseline),
             "opened_epoch": self.opened_epoch, "host_published_epoch": self.published_epoch,
             "total_remaining": self.total_remaining, "epoch_remaining": self.epoch_remaining,
             "epoch_limit": self.epoch_limit, "last_applied_grant": self.last_applied_grant,
@@ -180,6 +181,74 @@ impl fmt::Display for InspectError {
 
 impl std::error::Error for InspectError {}
 
+/// Dormant selection handle. Only selection creates the inspection mailbox.
+#[derive(Clone)]
+pub struct LateFuelInspector {
+    identity: u64,
+    tx: watch::Sender<Weak<Enrollment>>,
+}
+
+pub(crate) struct LateOwner {
+    rx: watch::Receiver<Weak<Enrollment>>,
+}
+
+struct Enrollment {
+    route: LateFuelInspector,
+    owner: Mutex<Option<Box<Owner>>>,
+}
+
+impl LateFuelInspector {
+    pub(crate) fn new() -> (LateOwner, Self) {
+        let (tx, rx) = watch::channel(Weak::new());
+        (
+            LateOwner { rx },
+            Self {
+                identity: Owner::next_identity(),
+                tx,
+            },
+        )
+    }
+
+    /// Enroll at the next owner boundary. Keep this inspector for the current
+    /// selection. Dropping its last handle reclaims an unaccepted mailbox
+    /// immediately. The Store releases an accepted mailbox on its next boundary.
+    pub fn select(&self) -> Option<FuelInspector> {
+        if self.tx.is_closed() {
+            return None;
+        }
+        let (owner, mut inspector) = Owner::with_identity(self.identity);
+        let enrollment = Arc::new(Enrollment {
+            route: self.clone(),
+            owner: Mutex::new(Some(Box::new(owner))),
+        });
+        self.tx.send(Arc::downgrade(&enrollment)).ok()?;
+        inspector.late = Some(enrollment);
+        Some(inspector)
+    }
+}
+
+impl LateOwner {
+    pub(crate) async fn changed(&mut self) {
+        if self.rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    pub(crate) fn changed_since_last_boundary(&self) -> bool {
+        self.rx.has_changed().unwrap_or(false)
+    }
+
+    pub(crate) fn take(&mut self) -> Option<Box<Owner>> {
+        self.rx
+            .borrow_and_update()
+            .upgrade()?
+            .owner
+            .lock()
+            .unwrap()
+            .take()
+    }
+}
+
 /// Host-only read authority for one Store generation.
 ///
 /// Clones share one admission permit and a capacity-one mailbox. Admission never
@@ -187,6 +256,7 @@ impl std::error::Error for InspectError {}
 /// owner discards it, so repeated deadlines cannot accumulate queued work.
 #[derive(Clone)]
 pub struct FuelInspector {
+    late: Option<Arc<Enrollment>>,
     exhaustion: Arc<OnceLock<Exhaustion>>,
     identity: u64,
     tx: mpsc::Sender<Request>,
@@ -200,6 +270,14 @@ impl FuelInspector {
 
     /// Inspect live Store decisions, or report its retained, timestamped exhaustion decision.
     pub async fn diagnostic(&self) -> serde_json::Value {
+        let mut report = self.read_diagnostic().await;
+        if self.late.is_some() {
+            report["history_before_selection"] = "unavailable".into();
+        }
+        report
+    }
+
+    async fn read_diagnostic(&self) -> serde_json::Value {
         if let Some(record) = self.exhaustion.get() {
             return record.snapshot.diagnostic(true, record.terminal);
         }
@@ -209,10 +287,15 @@ impl FuelInspector {
                 if let Some(record) = self.exhaustion.get() {
                     return record.snapshot.diagnostic(true, record.terminal);
                 }
+                let pending = self
+                    .late
+                    .as_ref()
+                    .is_some_and(|late| late.owner.lock().unwrap().is_some());
                 let status = match error {
+                    InspectError::OwnerStopped => "owner_stopped",
+                    _ if pending => "pending",
                     InspectError::Busy => "busy",
                     InspectError::Timeout => "timeout",
-                    InspectError::OwnerStopped => "owner_stopped",
                 };
                 serde_json::json!({"status": status, "store_identity": self.identity})
             }
@@ -228,6 +311,21 @@ impl FuelInspector {
     /// return no cached state. Previously returned snapshots retain their
     /// original identity and capture time.
     pub async fn inspect(&self, timeout: Duration) -> Result<FuelInspectionSnapshot, InspectError> {
+        if let Some(late) = &self.late {
+            tokio::select! {
+                biased;
+                _ = late.route.tx.closed() => Err(InspectError::OwnerStopped),
+                result = self.request_snapshot(timeout) => result,
+            }
+        } else {
+            self.request_snapshot(timeout).await
+        }
+    }
+
+    async fn request_snapshot(
+        &self,
+        timeout: Duration,
+    ) -> Result<FuelInspectionSnapshot, InspectError> {
         if self.tx.is_closed() {
             return Err(InspectError::OwnerStopped);
         }
@@ -307,12 +405,19 @@ pub(crate) struct Owner {
 
 impl Owner {
     pub(crate) fn new() -> (Self, FuelInspector) {
+        Self::with_identity(Self::next_identity())
+    }
+
+    fn next_identity() -> u64 {
         static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);
-        let identity = NEXT_IDENTITY
+        NEXT_IDENTITY
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
-            .expect("fuel inspection generation space exhausted");
+            .expect("fuel inspection generation space exhausted")
+    }
+
+    fn with_identity(identity: u64) -> (Self, FuelInspector) {
         let (tx, rx) = mpsc::channel(1);
         let exhaustion = Arc::new(OnceLock::new());
         (
@@ -325,12 +430,17 @@ impl Owner {
                 rx,
             },
             FuelInspector {
+                late: None,
                 exhaustion,
                 identity,
                 tx,
                 admission: Arc::new(Semaphore::new(1)),
             },
         )
+    }
+
+    pub(crate) fn detached(&self) -> bool {
+        self.rx.is_closed()
     }
 
     pub(crate) fn record_exhaustion(

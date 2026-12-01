@@ -248,7 +248,7 @@ pub struct RuntimeInputs {
     cache_policy: rpc::CachePolicy,
     pinset_cache: Arc<cache::PinsetCache>,
     filesystem_resources: Arc<cache::HostResources>,
-    cell_diagnostics: Option<crate::cell_diagnostics::SelectedCell>,
+    cell_diagnostics: Option<crate::cell_diagnostics::CellDiagnostics>,
 }
 
 impl RuntimeInputs {
@@ -273,9 +273,9 @@ impl RuntimeInputs {
 
     pub fn with_cell_diagnostics(
         mut self,
-        selected: Option<crate::cell_diagnostics::SelectedCell>,
+        diagnostics: Option<crate::cell_diagnostics::CellDiagnostics>,
     ) -> Self {
-        self.cell_diagnostics = selected;
+        self.cell_diagnostics = diagnostics;
         self
     }
 }

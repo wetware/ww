@@ -177,13 +177,9 @@ struct BootArgs {
     )]
     with_http_admin: String,
 
-    /// Enroll this executor child Cell ID for diagnostics before launch.
-    #[arg(long, requires = "cell_diagnostic_socket", value_parser = clap::value_parser!(u64).range(1..))]
-    inspect_cell: Option<u64>,
-
-    /// Serve one read-only JSON snapshot per same-UID Unix socket connection.
+    /// Inspect an existing executor child by ID over a same-UID Unix socket.
     /// The socket parent must be an existing private directory.
-    #[arg(long, requires = "inspect_cell", value_name = "PATH")]
+    #[arg(long, value_name = "PATH")]
     cell_diagnostic_socket: Option<PathBuf>,
 
     /// IPFS HTTP API endpoint
@@ -702,7 +698,6 @@ impl Commands {
                 http_dial,
                 runtime_cache_policy,
                 with_http_admin,
-                inspect_cell,
                 cell_diagnostic_socket,
                 ipfs_url,
             }) => {
@@ -745,7 +740,7 @@ impl Commands {
                     http_dial,
                     runtime_cache_policy,
                     admin_listen_addr(with_http_admin),
-                    inspect_cell.zip(cell_diagnostic_socket),
+                    cell_diagnostic_socket,
                     ipfs_url,
                 )
                 .await
@@ -1402,7 +1397,7 @@ system::export!({iface_name}Guest);
         http_dial: Vec<String>,
         runtime_cache_policy: String,
         with_http_admin: Option<String>,
-        inspect_cell: Option<(u64, PathBuf)>,
+        cell_diagnostic_socket: Option<PathBuf>,
         ipfs_url: String,
     ) -> Result<()> {
         let stem_contract = stem.as_deref().map(parse_contract_address).transpose()?;
@@ -1480,11 +1475,11 @@ system::export!({iface_name}Guest);
         let executor_metrics = ww::services::ExecutorMetrics::default();
         let fuel_metrics = ww::cell::metrics::FuelMetrics::default();
 
-        let selected_cell = if let Some((id, path)) = inspect_cell {
-            let selected = ww::cell_diagnostics::SelectedCell::new(id);
-            let service = ww::cell_diagnostics::CellDiagnosticService::bind(&path, selected.clone())?;
+        let diagnostics = if let Some(path) = cell_diagnostic_socket {
+            let diagnostics = ww::cell_diagnostics::CellDiagnostics::default();
+            let service = ww::cell_diagnostics::CellDiagnosticService::bind(&path, diagnostics.clone())?;
             supervisor.try_spawn("cell-diagnostics", service)?;
-            Some(selected)
+            Some(diagnostics)
         } else {
             None
         };
@@ -1968,7 +1963,7 @@ system::export!({iface_name}Guest);
                 cache_policy,
                 pinset_cache,
                 std::sync::Arc::clone(&filesystem_resources),
-            ).with_cell_diagnostics(selected_cell),
+            ).with_cell_diagnostics(diagnostics),
             ww::kernel::Stdio::Host,
         );
 

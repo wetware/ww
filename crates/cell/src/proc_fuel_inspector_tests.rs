@@ -375,11 +375,26 @@ async fn terminal_exhaustion_mailbox(park_after_result: bool) {
     let command =
         P3_NOOP_COMMAND.replace("call $task-return", &format!("call $task-return {tail}"));
     let command = if park_after_result {
-        command.replace("(core module $noop", "(core func $park (canon thread.yield)) (core module $noop")
-            .replace(r#"(import "" "task-return""#,r#"(import "" "park" (func $park (result i32))) (import "" "task-return""#)
-            .replace(r#"(export "task-return""#,r#"(export "park" (func $park)) (export "task-return""#)
-            .replace(&format!("call $task-return {tail}"), &format!("call $task-return {tail} call $park drop"))
-    } else { command };
+        command
+            .replace(
+                "(core module $noop",
+                "(core func $park (canon thread.yield)) (core module $noop",
+            )
+            .replace(
+                r#"(import "" "task-return""#,
+                r#"(import "" "park" (func $park (result i32))) (import "" "task-return""#,
+            )
+            .replace(
+                r#"(export "task-return""#,
+                r#"(export "park" (func $park)) (export "task-return""#,
+            )
+            .replace(
+                &format!("call $task-return {tail}"),
+                &format!("call $task-return {tail} call $park drop"),
+            )
+    } else {
+        command
+    };
     let (mut proc, inspector) =
         inspector_process(runtime, FuelScheduler::new_oneshot(8, 100, 0), &command).await;
     let mut queued = None;
@@ -414,7 +429,10 @@ async fn terminal_exhaustion_mailbox(park_after_result: bool) {
     }
     let snapshot = metrics.snapshot();
     assert_eq!(snapshot.oneshot.exhausted, 1);
-    assert_eq!(snapshot.oneshot_settled_units, if park_after_result { 0 } else { 15 });
+    assert_eq!(
+        snapshot.oneshot_settled_units,
+        if park_after_result { 0 } else { 15 }
+    );
     let mut request = queued.expect("request queued at initialization");
     assert_eq!(
         fuel_metrics_poll(request.as_mut()),
@@ -660,4 +678,42 @@ async fn inspector_host_epoch_publication_does_not_claim_an_opened_allowance() {
         oneshot_ledgers(&store.data().fuel_scheduler),
         (21_000, 6_000)
     );
+}
+
+#[tokio::test]
+async fn inspector_late_selection_leaves_earlier_decisions_unrecorded() {
+    use crate::fuel_inspector::{LateFuelInspector, MAX_INSPECTION_TIMEOUT};
+
+    let (runtime, _publisher) = crate::engine::runtime_engine().unwrap();
+    let mut store = fuel_metrics_store(&runtime, FuelScheduler::new(INITIAL_FUEL));
+    let (owner, route) = LateFuelInspector::new();
+    store.data_mut().late_inspection = Some(owner);
+
+    let discarded = route.select().unwrap();
+    let identity = discarded.identity();
+    drop(discarded);
+    store.data_mut().accept_fuel_selection();
+    install_fuel_slice(&mut store.as_context_mut(), INITIAL_FUEL).unwrap();
+    assert!(store.data().fuel_inspector.is_none());
+
+    let selected = route.select().unwrap();
+    assert_eq!(selected.identity(), identity);
+    store.data_mut().accept_fuel_selection();
+    let mut request = Box::pin(selected.inspect(MAX_INSPECTION_TIMEOUT));
+    assert!(fuel_metrics_poll(request.as_mut()).is_pending());
+    service_fuel_inspection(&mut store.as_context_mut());
+    let snapshot = request.await.unwrap();
+    assert_eq!(snapshot.state, crate::fuel_inspector::FuelState::Running);
+    assert_eq!(snapshot.last_applied_grant, None);
+    assert_eq!(snapshot.last_settlement, None);
+    assert_eq!(
+        snapshot.physical_accounting_baseline,
+        INITIAL_FUEL + YIELD_RESERVE
+    );
+
+    drop(selected);
+    store.data_mut().accept_fuel_selection();
+    assert!(store.data().fuel_inspector.is_none());
+    drop(store);
+    assert!(route.select().is_none());
 }

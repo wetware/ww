@@ -279,7 +279,7 @@ async fn strict_native_derivation_releases_intermediate_views() {
                 wasm_debug: false,
                 guard,
                 pinset_cache: None,
-                selected: None,
+                diagnostics: None,
                 fuel_observer: None,
                 filesystem_resources: crate::services::test_filesystem_resources(),
                 outbound_registry: OutboundRegistry::default(),
@@ -370,7 +370,7 @@ async fn measure_spawn_after_one_and_one_hundred_derivations() {
                     wasm_debug: false,
                     pinset_cache: None,
                     filesystem_resources: crate::services::test_filesystem_resources(),
-                    selected: None,
+                    diagnostics: None,
                     fuel_observer: None,
                     outbound_registry: OutboundRegistry::default(),
                 }),
@@ -397,6 +397,73 @@ async fn measure_spawn_after_one_and_one_hundred_derivations() {
                         println!(
                             "sample={} depth={depth} spawn_ns={}",
                             sample - 2,
+                            elapsed.as_nanos()
+                        );
+                    }
+                }
+            }
+        })
+        .await;
+}
+
+/// Alternate the same precompiled command between disabled diagnostics and an
+/// empty selection. Time handoff, execution and Process.wait cleanup together.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "opt-in late inspection spawn-through-cleanup measurement"]
+async fn measure_unselected_spawn_through_cleanup() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let bytes = wat::parse_str(COMMAND).unwrap();
+            let (engine, _publisher) = runtime_engine().unwrap();
+            let guard = EpochGuard::fixed(authority::Epoch::zero());
+            let membrane = authority::membrane_client(guard.receiver.clone(), b"test");
+            let resources = crate::services::test_filesystem_resources();
+            let (tx, mut rx) = mpsc::channel::<CompileRequest>(1);
+            let compiler = tokio::task::spawn_local(async move {
+                while let Some(request) = rx.recv().await {
+                    let component =
+                        cell::engine::compile_component(&request.engine, &request.bytecode);
+                    request
+                        .result_tx
+                        .send(component.map_err(|e| anyhow::anyhow!("{e}")))
+                        .unwrap();
+                }
+            });
+            let mut cases = Vec::new();
+            for diagnostics in [None, Some(CellDiagnostics::default())] {
+                let mode = if diagnostics.is_some() {
+                    "unselected"
+                } else {
+                    "disabled"
+                };
+                let runtime = create_runtime_client_with_diagnostics(
+                    false,
+                    guard.clone(),
+                    engine.clone(),
+                    Some(tx.clone()),
+                    CachePolicy::Shared,
+                    None,
+                    resources.clone(),
+                    OutboundRegistry::default(),
+                    diagnostics,
+                );
+                cases.push((mode, load(&runtime, &bytes).await));
+            }
+            drop(tx);
+            compiler.await.unwrap();
+            for round in 0..55 {
+                cases.reverse();
+                for (mode, executor) in &cases {
+                    let start = std::time::Instant::now();
+                    let process = spawn(executor, &membrane, Policy::Omitted, false)
+                        .await
+                        .unwrap();
+                    assert_eq!(exit_code(process).await, 0);
+                    let elapsed = start.elapsed();
+                    if round >= 4 {
+                        println!(
+                            "mode={mode} sample={} elapsed_ns={}",
+                            round - 4,
                             elapsed.as_nanos()
                         );
                     }

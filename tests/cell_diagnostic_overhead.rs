@@ -39,8 +39,9 @@ async fn measure_selected_store_inspection() {
     let component = Arc::new(compile_component(&runtime.engine(), &bytes).unwrap());
     // Rotate order to distribute warmup and drift across modes.
     for round in 0..(WARMUPS + SAMPLES) {
-        for offset in 0..3 {
-            let mode = ["disabled", "enrolled_idle", "querying"][(round + offset) % 3];
+        let modes = ["disabled", "dormant", "selected_idle", "querying"];
+        for offset in 0..modes.len() {
+            let mode = modes[(round + offset) % modes.len()];
             let (builder, _handles) = Builder::ordinary(
                 Program::Precompiled(Arc::clone(&component)),
                 tokio::io::empty(),
@@ -54,7 +55,9 @@ async fn measure_selected_store_inspection() {
                 .build()
                 .await
                 .unwrap();
-            let inspector = (mode != "disabled").then(|| proc.fuel_inspector().unwrap());
+            let route = (mode != "disabled").then(|| proc.late_fuel_inspector().unwrap());
+            let inspector = matches!(mode, "selected_idle" | "querying")
+                .then(|| route.as_ref().unwrap().select().unwrap());
             let mut replies = 0;
             let started = Instant::now();
             let run = proc.run();

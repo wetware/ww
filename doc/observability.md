@@ -357,31 +357,34 @@ label bounds, and operation-to-HTTP coverage before exposing new families.
 
 ## Inspect one executor child
 
-Select the numeric child Cell ID at Host startup. IDs start at 1 for each
-Host process and follow spawn order. Concurrent spawns can change the order.
-This mode suits a reproducible launch with a known child ID. PID0 and children
-already running in a Host started without enrollment are outside its scope.
+Enable the local operator socket when configuring the Host. Once a symptom
+appears, use the numeric `cell_id` from the ordinary executor child's log
+span. Each connection writes one positive decimal ID followed by a newline.
+The Host replies with one newline-terminated JSON object. A later connection
+can inspect the same child or select a different live child. IDs are local to
+one Host process. PID0 uses a different lifecycle.
 
 ```sh
 dir=$(mktemp -d)
-ww boot --inspect-cell 1 --cell-diagnostic-socket "$dir/cell.sock"
-# In another terminal, substitute the same directory.
-python3 - "$dir/cell.sock" <<'PYTHON'
+ww boot --cell-diagnostic-socket "$dir/cell.sock"
+# In another terminal, substitute the same directory and the observed child ID.
+python3 - "$dir/cell.sock" 42 <<'PYTHON'
 import json, socket, sys
 with socket.socket(socket.AF_UNIX) as client:
     client.settimeout(2)
     client.connect(sys.argv[1])
+    client.sendall((sys.argv[2] + "\n").encode("ascii"))
     with client.makefile("rb") as stream:
         print(json.dumps(json.loads(stream.readline(32769)), indent=2))
 PYTHON
 ```
 
-Each connection reads one newline-terminated JSON object. The socket directory
-must be private and owned by the Host user. The Host checks the connecting
-process's effective UID. Processes with the same UID share inspection authority.
-An existing socket path causes startup to fail. After an abnormal Host exit,
-use a new private directory. The regular admin HTTP endpoint, guest Membrane,
-and logging redaction policy do not expose this document.
+Use a private directory owned by the Host user in a location other users
+cannot replace. The Host checks peer credentials before reading the ID.
+Processes with the Host's effective UID share inspection authority. An existing
+socket path causes startup to fail. After an abnormal Host exit, use a new
+private directory. The regular admin HTTP endpoint, guest Membrane and Host
+logger retain their existing access and redaction rules.
 
 **Why hasn't the Cell terminated?** Read `lifecycle.guest` and
 `lifecycle.process_cleanup` separately. During a killed guest's directory
@@ -395,15 +398,20 @@ completion, outbound effects and auxiliary tasks certify cleanup, the process
 publisher can report `Cleaned(137)`. A subsequent read can observe
 `Cleaned` after the filesystem snapshot source has disappeared.
 
-**Why isn't the Cell running?** Read `fuel.state` with `last_applied_grant`
-and `last_settlement`. In the epoch-wait fixture the Store requested 1,000,000
-units, authorized 12,500 and installed 13,524 including a reserve of 1,024.
-At `epoch_wait`, the current grant and epoch allowance are zero. The
-next epoch permits another grant. In the lifetime fixture the Store authorized
-1,337 and installed 2,361. The retained exhaustion decision reports
-`total_remaining: 0`. A later epoch cannot renew lifetime authority.
-The reserve enables physical execution through a yield boundary. It adds
-no logical authority.
+**Why isn't the Cell running?** Read `fuel.state`, the current authority
+ledgers, and the last *observed* grant and settlement when available.
+A Store parked at `epoch_wait` can answer a late request before the next
+epoch. Reading leaves the epoch allowance at zero. Only a new epoch can
+open another allowance. A Store that consumes its remaining lifetime authority
+reports `exhausted`; a later epoch cannot renew that authority. The installed
+physical balance includes a yield reserve, which adds no logical authority.
+
+The Store accepts enrollment at a safe fuel boundary. A request can report
+pending until the Store reaches one. An unselected Store records no diagnostic
+grant or settlement history. A late reader cannot reconstruct a retired
+grant from the desired quantum, remaining physical fuel or aggregate counters.
+An exhausted Store that had already stopped before selection cannot supply
+a retrospective exhaustion receipt.
 
 **Capture boundaries and limits.** The Store answers first, at a supported
 fuel boundary or an epoch wait. An exhaustion record can survive Store
@@ -416,23 +424,44 @@ no zero balance or completed work. Filesystem reads can report contention.
 Only directory builds have individual records, with at most eight per root.
 Check `omitted_directory_builds` for overflow.
 
-The Host keeps one selection and collects one document at a time. An overlapping
-connection can receive a busy response. The fuel mailbox admits one request
-with a deadline of at most one second. Socket writes have a 100 ms timeout.
-Executor scheduling and the kernel accept queue can add latency. Encoded
-responses are limited to 32 KiB. With inspection disabled the Host creates
-no socket, inspection thread or Store mailbox. With inspection enabled the
-selected Store keeps its existing bounded grant history even without a reader.
-Other Stores incur no diagnostic work at fuel-grant boundaries.
+The Host indexes up to 4,096 live executor children while the socket is enabled.
+Selection searches the bounded index by ID. A lookup miss reports
+`omitted_registrations`, the cumulative number of children omitted at
+capacity. A miss can also mean the child has exited. Teardown removes the live index
+entry. The Host retains observation handles for the most recently selected
+child so a second query can observe settlement after execution ends. Selecting
+a different live child replaces those handles. No query retains the Store, a
+filesystem work receipt or a guest capability.
 
-**Measured cost on arm64 macOS.** In the unoptimized Rust test profile,
-31 four-million-iteration P3 runs per mode (after three warmups) gave median
-execution times of 31.18 ms disabled, 31.95 ms enrolled and idle, and 35.84 ms
-with 2,000 successful owner requests per run. Baseline medians were 30.92,
-30.82 and 34.96 ms. These timings exclude compilation, setup, cleanup and
-socket transport. They describe this machine and workload. Reproduce with
-`cargo test --locked --test cell_diagnostic_overhead -- --ignored --nocapture`.
-Separately, 31 sequential socket queries while the backend was held and the
-Store had stopped returned 570 bytes each. Median connect-through-decode time
-was 79 µs and p95 was 92 µs. Set `WW_MEASURE_HELD_QUERIES=1` when running
-the `native_p3_directory_` library tests to repeat that measurement.
+The Host collects one document at a time. An overlapping connection can
+receive a busy response. The Host accepts at most 21 request bytes and waits
+up to 250 ms for an ID. The fuel mailbox admits one request with a deadline
+of at most one second. Socket writes have a 100 ms timeout. Executor
+scheduling and the kernel accept queue can add latency. Encoded responses
+are limited to 32 KiB.
+
+**Measured cost on arm64 macOS.** With the endpoint disabled, the launcher
+creates no diagnostic registration or socket. With the endpoint enabled, each
+indexed child gets lifecycle read handles and a dormant enrollment route.
+At fuel refills, an eligible Store checks for selection. While parked at an
+epoch wait, the Store can wake for selection without opening a new allowance.
+The dormant route creates no diagnostic grant or settlement records. Selecting
+the child activates the existing bounded owner mailbox.
+
+In the debug test profile, 31 four-million-iteration P3 runs per mode had
+median durations of 32.46 ms with diagnostics disabled, 33.14 ms eligible
+but unselected, 33.36 ms selected without requests and 38.56 ms under
+continuous inspection (2,000 successful owner requests per run). These
+timers exclude compilation, setup, the filesystem cleanup wait and socket
+transport. Run `cargo test --locked --test cell_diagnostic_overhead -- --ignored --nocapture`.
+
+Separately, 51 alternating precompiled executor spawns per mode had median
+spawn-through-cleanup times of 634 µs disabled and 647 µs configured but
+unselected. That measurement includes registration and teardown. It excludes
+compilation and socket startup. Run `cargo test --locked -p ww --lib
+measure_unselected_spawn_through_cleanup -- --ignored --nocapture`.
+
+With native work held and the Store already dropped, 31 socket queries each
+returned 592 bytes. Median connection-through-decode time was 105 µs and p95
+was 170 µs while other directory fixtures ran. Set `WW_MEASURE_HELD_QUERIES=1`
+when running the `native_p3_directory_` library tests to repeat the measurement.

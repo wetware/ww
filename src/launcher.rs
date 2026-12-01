@@ -44,7 +44,7 @@ use stderr::ChildStderr;
 
 #[path = "launcher_diagnostics.rs"]
 mod diagnostics;
-use crate::cell_diagnostics::SelectedCell;
+use crate::cell_diagnostics::{CellDiagnostics, Registration};
 pub(crate) use diagnostics::LifecycleReader;
 
 #[cfg(test)]
@@ -106,7 +106,7 @@ pub struct RuntimeImpl {
     outbound_registry: OutboundRegistry,
     /// Optional integration-test observation of production fuel callbacks.
     fuel_observer: Option<FuelObserver>,
-    selected: Option<SelectedCell>,
+    diagnostics: Option<CellDiagnostics>,
 }
 
 impl RuntimeImpl {
@@ -131,7 +131,7 @@ impl RuntimeImpl {
                 pinset_cache: self.pinset_cache.clone(),
                 filesystem_resources: Arc::clone(&self.filesystem_resources),
                 fuel_observer: self.fuel_observer.clone(),
-                selected: self.selected.clone(),
+                diagnostics: self.diagnostics.clone(),
                 outbound_registry: self.outbound_registry.clone(),
             }),
         })
@@ -241,7 +241,7 @@ pub fn create_runtime_client_with_outbound_registry(
     )
 }
 
-/// Construct a native Runtime that enrolls only the child selected by the Host operator.
+/// Construct a native Runtime whose live children can be selected by a Host operator.
 #[allow(clippy::too_many_arguments)]
 pub fn create_runtime_client_with_diagnostics(
     wasm_debug: bool,
@@ -252,7 +252,7 @@ pub fn create_runtime_client_with_diagnostics(
     pinset_cache: Option<Arc<cache::PinsetCache>>,
     filesystem_resources: Arc<cache::HostResources>,
     outbound_registry: OutboundRegistry,
-    selected: Option<SelectedCell>,
+    diagnostics: Option<CellDiagnostics>,
 ) -> system_capnp::runtime::Client {
     create_runtime_client_with_options(
         wasm_debug,
@@ -264,7 +264,7 @@ pub fn create_runtime_client_with_diagnostics(
         RuntimeClientOptions {
             pinset_cache,
             outbound_registry,
-            selected,
+            diagnostics,
             ..RuntimeClientOptions::default()
         },
     )
@@ -299,7 +299,7 @@ pub fn create_runtime_client_with_fuel_observer(
 struct RuntimeClientOptions {
     pinset_cache: Option<Arc<cache::PinsetCache>>,
     fuel_observer: Option<FuelObserver>,
-    selected: Option<SelectedCell>,
+    diagnostics: Option<CellDiagnostics>,
     outbound_registry: OutboundRegistry,
 }
 
@@ -321,7 +321,7 @@ fn create_runtime_client_with_options(
         compile_tx,
         pinset_cache: options.pinset_cache,
         fuel_observer: options.fuel_observer,
-        selected: options.selected,
+        diagnostics: options.diagnostics,
         filesystem_resources,
         outbound_registry: options.outbound_registry,
     };
@@ -441,7 +441,7 @@ struct ExecutorImage {
     guard: EpochGuard,
     pinset_cache: Option<Arc<cache::PinsetCache>>,
     fuel_observer: Option<FuelObserver>,
-    selected: Option<SelectedCell>,
+    diagnostics: Option<CellDiagnostics>,
     filesystem_resources: Arc<cache::HostResources>,
     outbound_registry: OutboundRegistry,
 }
@@ -460,21 +460,21 @@ struct OwnedChildLifecycle {
     bootstrap_control: ProcessBootstrapControl,
     kill_rx: tokio::sync::watch::Receiver<bool>,
     cleanup: Option<CleanupPublisher>,
-    diagnostic: Option<LifecycleReader>,
+    diagnostic: Option<Registration>,
 }
 
-fn attach_diagnostics(
-    selected: &SelectedCell,
+fn register_diagnostics(
+    diagnostics: &CellDiagnostics,
+    id: u64,
     proc: &mut Proc,
     observer: &rpc::CleanupObserver,
     completion: &cache::FsCompletion,
-) -> LifecycleReader {
+) -> Option<Registration> {
     let reader = LifecycleReader::new(observer.clone(), completion.clone());
     let fuel = proc
-        .fuel_inspector()
+        .late_fuel_inspector()
         .expect("new Executor child has no prior fuel inspector");
-    selected.attach(reader.clone(), fuel);
-    reader
+    diagnostics.register(id, reader, fuel)
 }
 
 impl OwnedChildLifecycle {
@@ -831,13 +831,15 @@ impl system_capnp::executor::Server for ExecutorImpl {
                 capnp_rpc::new_client(ByteStreamImpl::new(host_stdout, StreamMode::ReadOnly));
             let stderr =
                 capnp_rpc::new_client(ByteStreamImpl::new(stderr_reader, StreamMode::ReadOnly));
-            let diagnostic = image
-                .selected
-                .as_ref()
-                .filter(|selected| selected.matches(cell_id))
-                .map(|selected| {
-                    attach_diagnostics(selected, &mut proc, &observer, &filesystem_completion)
-                });
+            let diagnostic = image.diagnostics.as_ref().and_then(|registry| {
+                register_diagnostics(
+                    registry,
+                    cell_id,
+                    &mut proc,
+                    &observer,
+                    &filesystem_completion,
+                )
+            });
             let (process_impl, bootstrap_control) = ProcessImpl::with_controlled_bootstrap(
                 stdin,
                 stdout,
@@ -2753,20 +2755,25 @@ mod tests {
                             tokio::task::spawn_local(rpc::local_tasks::track(finalizer.run()));
                         lifecycle.proc = Some(builder.build().await.unwrap());
                         lifecycle.filesystem_completion = completion.clone();
-                        let endpoint =
-                            (case == DirectoryCancellationCase::BeforeCommit).then(|| {
-                                // The guest writes stderr to io::sink(). The loss fixture's
-                                // pending reader would introduce an unrelated cleanup gate.
-                                drop(lifecycle.stderr_task.take());
-                                let selected = SelectedCell::new(1);
-                                lifecycle.diagnostic = Some(attach_diagnostics(
-                                    &selected,
-                                    lifecycle.proc.as_mut().unwrap(),
-                                    &observer,
-                                    &completion,
-                                ));
-                                crate::cell_diagnostics::fixture::Endpoint::new(selected)
-                            });
+                        let endpoint = matches!(
+                            case,
+                            DirectoryCancellationCase::BeforeCommit
+                                | DirectoryCancellationCase::AcceptedCommit
+                        )
+                        .then(|| {
+                            // The guest writes stderr to io::sink(). The loss fixture's
+                            // pending reader would introduce an unrelated cleanup gate.
+                            drop(lifecycle.stderr_task.take());
+                            let registry = CellDiagnostics::default();
+                            lifecycle.diagnostic = register_diagnostics(
+                                &registry,
+                                1,
+                                lifecycle.proc.as_mut().unwrap(),
+                                &observer,
+                                &completion,
+                            );
+                            crate::cell_diagnostics::fixture::Endpoint::new(registry)
+                        });
                         let (reader, writer) = handles.take_host_split().unwrap();
                         let (rpc, _) = graft::build_child_membrane_rpc(
                             reader,
@@ -2836,8 +2843,10 @@ mod tests {
                             Poll::Ready(())
                         })
                         .await;
-                        if let Some(endpoint) = &endpoint {
-                            let output = diagnostics::fixture_query(endpoint).await;
+                        if case == DirectoryCancellationCase::BeforeCommit {
+                            // First selection follows Store drop and a pending Process.wait.
+                            let endpoint = endpoint.as_ref().unwrap();
+                            let output = diagnostics::fixture_query(endpoint, 1).await;
                             let lifecycle = &output["lifecycle"];
                             assert_eq!(lifecycle["guest"]["state"], "StoreDropped");
                             assert_eq!(lifecycle["process_cleanup"]["state"], "Running");
@@ -2850,7 +2859,7 @@ mod tests {
                             assert_eq!(fs["directory_builds"][0]["receipt"], "Outstanding");
                             eprintln!("backend held: {output}");
                             if std::env::var_os("WW_MEASURE_HELD_QUERIES").is_some() {
-                                diagnostics::measure_held_queries(endpoint).await;
+                                diagnostics::measure_held_queries(endpoint, 1).await;
                             }
                         }
                         cancelled_tx.send((temporary, nested.clone())).unwrap();
@@ -2891,11 +2900,22 @@ mod tests {
                         })
                         .await;
                         if let Some(endpoint) = &endpoint {
-                            let output = diagnostics::fixture_query(endpoint).await;
+                            // The accepted-commit case first selects the Cell here, after the
+                            // native cleanup callback entered and both waits returned Pending.
+                            let output = diagnostics::fixture_query(endpoint, 1).await;
+                            assert_eq!(output["lifecycle"]["guest"]["state"], "StoreDropped");
+                            assert_eq!(output["lifecycle"]["process_cleanup"]["state"], "Running");
                             let fs = &output["lifecycle"]["filesystem"];
                             assert_eq!(fs["cleanup"], "Running");
                             assert_eq!(fs["outstanding_receipts"], 0);
-                            assert_eq!(fs["directory_builds"][0]["backend"], "Failed");
+                            assert_eq!(
+                                fs["directory_builds"][0]["backend"],
+                                if commit_accepted {
+                                    "Succeeded"
+                                } else {
+                                    "Failed"
+                                }
+                            );
                             assert_eq!(fs["directory_builds"][0]["receipt"], "Released");
                             eprintln!("cleanup held: {output}");
                         }
@@ -2915,7 +2935,7 @@ mod tests {
                         assert!(!nested.exists());
                         drop(scope);
                         if let Some(endpoint) = &endpoint {
-                            let output = endpoint.query().await;
+                            let output = endpoint.query(1).await;
                             assert_eq!(
                                 output["lifecycle"]["process_cleanup"],
                                 serde_json::json!({"state":"Cleaned","exit_code":137})

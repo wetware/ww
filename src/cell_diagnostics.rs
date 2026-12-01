@@ -1,63 +1,165 @@
 //! Host-only inspection of one explicitly selected Executor child.
 use std::{
+    collections::BTreeMap,
     os::unix::{
         fs::{FileTypeExt, MetadataExt},
         net::UnixListener,
     },
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{ensure, Context, Result};
-use cell::fuel_inspector::FuelInspector;
+use cell::fuel_inspector::{FuelInspector, LateFuelInspector};
 use serde_json::{json, Value};
-use tokio::{io::AsyncWriteExt, net::UnixStream, sync::watch};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    sync::watch,
+};
 
 use crate::{launcher::LifecycleReader, services::Service};
 
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024;
 
-/// Selects a process-local child ID for the lifetime of this Host. The slot
-/// retains observation handles only. No handle grants or owns execution.
-#[derive(Clone)]
-pub struct SelectedCell {
-    id: u64,
-    owners: Arc<OnceLock<(LifecycleReader, FuelInspector)>>,
+// Keep diagnosis bounded even if new children start while older children clean up.
+// This ceiling only limits observation. Registration never claims a Cell work receipt.
+const MAX_LIVE_CELLS: usize = 4096;
+const MAX_REQUEST_BYTES: usize = 21; // 20 decimal u64 digits plus newline
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Host-local read handles indexed until their launcher's lifecycle settles.
+#[derive(Clone, Default)]
+pub struct CellDiagnostics {
+    index: Arc<Mutex<Index>>,
 }
 
-impl SelectedCell {
-    pub fn new(id: u64) -> Self {
-        Self {
-            id,
-            owners: Arc::new(OnceLock::new()),
+#[derive(Default)]
+struct Index {
+    live: BTreeMap<u64, Observation>,
+    omitted_registrations: u64,
+}
+
+#[derive(Clone)]
+struct Observation {
+    lifecycle: LifecycleReader,
+    fuel: LateFuelInspector,
+}
+
+struct Selection {
+    id: u64,
+    lifecycle: LifecycleReader,
+    fuel: Option<FuelInspector>,
+}
+
+/// Owned by the launcher task, never by a diagnostic query.
+pub(crate) struct Registration {
+    index: CellDiagnostics,
+    id: u64,
+    lifecycle: LifecycleReader,
+}
+
+impl Registration {
+    pub(crate) fn store_dropped(&self, code: i32) {
+        self.lifecycle.store_dropped(code);
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.index.index.lock().unwrap().live.remove(&self.id);
+    }
+}
+
+impl CellDiagnostics {
+    pub(crate) fn register(
+        &self,
+        id: u64,
+        lifecycle: LifecycleReader,
+        fuel: LateFuelInspector,
+    ) -> Option<Registration> {
+        let mut index = self.index.lock().unwrap();
+        if index.live.len() >= MAX_LIVE_CELLS {
+            index.omitted_registrations = index.omitted_registrations.saturating_add(1);
+            return None;
         }
+        index.live.insert(
+            id,
+            Observation {
+                lifecycle: lifecycle.clone(),
+                fuel,
+            },
+        );
+        Some(Registration {
+            index: self.clone(),
+            id,
+            lifecycle,
+        })
     }
 
-    pub(crate) fn matches(&self, id: u64) -> bool {
-        self.id == id
-    }
-
-    pub(crate) fn attach(&self, lifecycle: LifecycleReader, fuel: FuelInspector) {
-        let _ = self.owners.set((lifecycle, fuel));
-    }
-
-    async fn snapshot(&self) -> Value {
-        let Some((lifecycle, fuel)) = self.owners.get() else {
-            return json!({"version":1,"cell_id":self.id,"status":"unavailable","reason":"cell_not_attached"});
+    async fn snapshot(&self, id: u64, selected: &mut Option<Selection>) -> Value {
+        // Only the most recently selected child survives removal from the live index.
+        // Unknown IDs never discard the previously selected child's evidence.
+        if selected.as_ref().is_none_or(|selection| selection.id != id) {
+            let observation = {
+                let Ok(index) = self.index.try_lock() else {
+                    return json!({"version":1,"cell_id":id,"status":"busy"});
+                };
+                let Some(observation) = index.live.get(&id) else {
+                    return json!({"version":1,"cell_id":id,"status":"unavailable","reason":"cell_unavailable",
+                        "omitted_registrations":index.omitted_registrations});
+                };
+                observation.clone()
+            };
+            // Release the prior selection before contacting the next Store. Neither
+            // enrollment nor any owner read holds the live-index mutex.
+            *selected = None;
+            *selected = Some(Selection {
+                id,
+                lifecycle: observation.lifecycle,
+                fuel: observation.fuel.select(),
+            });
+        }
+        let selection = selected.as_ref().expect("the requested ID was selected");
+        let fuel = match &selection.fuel {
+            Some(fuel) => fuel.diagnostic().await,
+            None => json!({"status":"owner_stopped","history_before_selection":"unavailable"}),
         };
-        // Ask the Store first because it may need to reach a fuel boundary.
-        // Lifecycle reads have their own capture boundaries.
-        let fuel = fuel.diagnostic().await;
-        json!({"version":1,"cell_id":self.id,"status":"observed",
-               "lifecycle":lifecycle.snapshot(),"fuel":fuel})
+        json!({"version":1,"cell_id":id,"status":"observed",
+               "lifecycle":selection.lifecycle.snapshot(),"fuel":fuel})
     }
+}
+
+// Read exactly one bounded line per connection. Never interpret a partial or overflowing ID.
+async fn read_cell_id(stream: &mut UnixStream) -> Option<u64> {
+    let mut buffer = [0; MAX_REQUEST_BYTES];
+    let mut len = 0;
+    while len < buffer.len() {
+        let n = stream.read(&mut buffer[len..]).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        if let Some(end) = buffer[len..len + n].iter().position(|byte| *byte == b'\n') {
+            let digits = &buffer[..len + end];
+            if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            return std::str::from_utf8(digits)
+                .ok()?
+                .parse()
+                .ok()
+                .filter(|id| *id != 0);
+        }
+        len += n;
+    }
+    None
 }
 
 pub struct CellDiagnosticService {
     listener: UnixListener,
     socket: SocketFile,
-    selected: SelectedCell,
+    diagnostics: CellDiagnostics,
 }
 
 struct SocketFile {
@@ -89,7 +191,7 @@ fn authorized(stream: &UnixStream, uid: u32) -> bool {
 }
 
 impl CellDiagnosticService {
-    pub fn bind(path: &Path, selected: SelectedCell) -> Result<Self> {
+    pub fn bind(path: &Path, diagnostics: CellDiagnostics) -> Result<Self> {
         let parent = path
             .parent()
             .context("missing diagnostic socket directory")?;
@@ -111,7 +213,7 @@ impl CellDiagnosticService {
         Ok(Self {
             listener,
             socket,
-            selected,
+            diagnostics,
         })
     }
 
@@ -123,9 +225,10 @@ impl CellDiagnosticService {
         let Self {
             listener,
             socket: _socket,
-            selected,
+            diagnostics,
         } = self;
         let listener = tokio::net::UnixListener::from_std(listener)?;
+        let mut selected = None;
         loop {
             let (mut stream, _) = tokio::select! {
                 biased;
@@ -139,7 +242,12 @@ impl CellDiagnosticService {
             // Serve at most one snapshot. A second authorized connection gets
             // an immediate small best-effort Busy reply, without an owner read.
             let reply = async {
-                let mut bytes = serde_json::to_vec(&selected.snapshot().await)?;
+                let result =
+                    match tokio::time::timeout(REQUEST_TIMEOUT, read_cell_id(&mut stream)).await {
+                        Ok(Some(id)) => diagnostics.snapshot(id, &mut selected).await,
+                        _ => json!({"version":1,"status":"invalid_request"}),
+                    };
+                let mut bytes = serde_json::to_vec(&result)?;
                 bytes.push(b'\n');
                 ensure!(
                     bytes.len() <= MAX_RESPONSE_BYTES,
@@ -190,15 +298,15 @@ pub(crate) mod fixture {
     }
 
     impl Endpoint {
-        pub(crate) fn new(selected: SelectedCell) -> Self {
-            Self::for_uid(selected, effective_uid())
+        pub(crate) fn new(diagnostics: CellDiagnostics) -> Self {
+            Self::for_uid(diagnostics, effective_uid())
         }
 
-        pub(super) fn for_uid(selected: SelectedCell, uid: u32) -> Self {
+        pub(super) fn for_uid(diagnostics: CellDiagnostics, uid: u32) -> Self {
             let dir = tempfile::tempdir().unwrap();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
             let path = dir.path().join("cell.sock");
-            let service = CellDiagnosticService::bind(&path, selected).unwrap();
+            let service = CellDiagnosticService::bind(&path, diagnostics).unwrap();
             let (stop, rx) = watch::channel(());
             tokio::spawn(service.serve_for_uid(rx, uid));
             Self {
@@ -208,15 +316,17 @@ pub(crate) mod fixture {
             }
         }
 
-        pub(super) async fn bytes(&self) -> Vec<u8> {
+        pub(crate) async fn request(&self, request: &[u8]) -> Vec<u8> {
+            use tokio::io::{AsyncBufReadExt, BufReader};
             tokio::time::timeout(Duration::from_secs(2), async {
-                let stream = UnixStream::connect(&self.path).await.unwrap();
+                let mut stream = UnixStream::connect(&self.path).await.unwrap();
+                // Unauthorized peers can be closed before their request is written.
+                let _ = stream.write_all(request).await;
                 let mut bytes = Vec::new();
-                stream
-                    .take((MAX_RESPONSE_BYTES + 1) as u64)
-                    .read_to_end(&mut bytes)
-                    .await
-                    .unwrap();
+                let mut reader = BufReader::new(stream.take((MAX_RESPONSE_BYTES + 1) as u64));
+                if let Err(error) = reader.read_until(b'\n', &mut bytes).await {
+                    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+                }
                 assert!(bytes.len() <= MAX_RESPONSE_BYTES);
                 bytes
             })
@@ -224,8 +334,8 @@ pub(crate) mod fixture {
             .unwrap()
         }
 
-        pub(crate) async fn query(&self) -> Value {
-            serde_json::from_slice(&self.bytes().await).unwrap()
+        pub(crate) async fn query(&self, id: u64) -> Value {
+            serde_json::from_slice(&self.request(format!("{id}\n").as_bytes()).await).unwrap()
         }
     }
 }
@@ -237,20 +347,39 @@ mod tests {
 
     #[tokio::test]
     async fn inspector_requires_the_host_uid_before_replying() {
-        let selection = SelectedCell::new(73);
+        let selection = CellDiagnostics::default();
         let denied = Endpoint::for_uid(selection.clone(), effective_uid() ^ 1);
-        assert!(denied.bytes().await.is_empty());
+        assert!(denied.request(b"73\n").await.is_empty());
 
         let allowed = Endpoint::new(selection);
         assert_eq!(
-            allowed.query().await,
-            json!({"version":1,"cell_id":73,"status":"unavailable","reason":"cell_not_attached"})
+            allowed.query(73).await,
+            json!({"version":1,"cell_id":73,"status":"unavailable","reason":"cell_unavailable","omitted_registrations":0})
         );
     }
 
     #[tokio::test]
-    async fn concurrent_reader_gets_busy_and_store_teardown_releases_the_first_reader() {
-        let selection = SelectedCell::new(73);
+    async fn rejects_invalid_and_incomplete_selection_frames() {
+        let endpoint = Endpoint::new(CellDiagnostics::default());
+        for request in [
+            &b"0\n"[..],
+            b"18446744073709551616\n",
+            b"012345678901234567890\n",
+            b"-1\n",
+            b"+1\n",
+            b" 1\n",
+            b"\n",
+            b"1",
+        ] {
+            let bytes = endpoint.request(request).await;
+            let response: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(response["status"], "invalid_request", "request {request:?}");
+        }
+        let max = endpoint.query(u64::MAX).await;
+        assert_eq!(max["cell_id"], u64::MAX);
+    }
+
+    async fn dormant_store() -> (cell::Proc, Observation) {
         let filesystem = cell::FilesystemOwnership::try_new(cache::CellResources::new(
             crate::services::test_filesystem_resources(),
             cache::CellLimits::default(),
@@ -271,16 +400,71 @@ mod tests {
         let (engine, _epoch) = cell::engine::runtime_engine().unwrap();
         let mut proc = builder.with_runtime_engine(engine).build().await.unwrap();
         let (_publisher, observer) = rpc::cleanup_channel();
-        selection.attach(
-            LifecycleReader::new(observer, completion),
-            proc.fuel_inspector().unwrap(),
-        );
+        let observation = Observation {
+            lifecycle: LifecycleReader::new(observer, completion),
+            fuel: proc.late_fuel_inspector().unwrap(),
+        };
+        (proc, observation)
+    }
+
+    #[tokio::test]
+    async fn full_index_omits_registration_and_can_reuse_a_vacancy() {
+        let selection = CellDiagnostics::default();
+        let (_proc, observation) = dormant_store().await;
+        let register =
+            |id| selection.register(id, observation.lifecycle.clone(), observation.fuel.clone());
+        let mut registrations: Vec<_> = (1..=MAX_LIVE_CELLS as u64)
+            .map(|id| register(id).unwrap())
+            .collect();
+        let extra = MAX_LIVE_CELLS as u64 + 1;
+        assert!(register(extra).is_none());
+        let endpoint = Endpoint::new(selection.clone());
+        let missing = endpoint.query(extra).await;
+        assert_eq!(missing["reason"], "cell_unavailable");
+        assert_eq!(missing["omitted_registrations"], 1);
+        registrations.pop();
+        let _reused = register(extra).unwrap();
+        assert_eq!(selection.index.lock().unwrap().live.len(), MAX_LIVE_CELLS);
+    }
+
+    #[tokio::test]
+    async fn switching_pending_stores_keeps_only_the_selected_child_after_teardown() {
+        let diagnostics = CellDiagnostics::default();
+        let endpoint = Endpoint::new(diagnostics.clone());
+        let (first, a) = dormant_store().await;
+        let (second, b) = dormant_store().await;
+        let registration_a = diagnostics.register(7, a.lifecycle, a.fuel).unwrap();
+        let registration_b = diagnostics.register(9, b.lifecycle, b.fuel).unwrap();
+        let mut identities = Vec::new();
+        // Both Stores exist, but neither executes a safe fuel boundary.
+        for id in [7, 9, 7] {
+            let report = endpoint.query(id).await;
+            assert_eq!(report["cell_id"], id);
+            assert_eq!(report["fuel"]["status"], "pending");
+            assert_eq!(report["fuel"]["history_before_selection"], "unavailable");
+            identities.push(report["fuel"]["store_identity"].as_u64().unwrap());
+        }
+        assert_eq!(identities[0], identities[2]);
+        assert_ne!(identities[0], identities[1]);
+        assert_eq!(endpoint.query(7).await["fuel"]["status"], "pending");
+        drop((first, second, registration_a, registration_b));
+        assert_eq!(endpoint.query(9).await["status"], "unavailable");
+        assert_eq!(endpoint.query(7).await["fuel"]["status"], "owner_stopped");
+    }
+
+    #[tokio::test]
+    async fn concurrent_reader_gets_busy_and_store_teardown_releases_the_first_reader() {
+        let selection = CellDiagnostics::default();
+        let (proc, observation) = dormant_store().await;
+        let _registration = selection
+            .register(73, observation.lifecycle, observation.fuel)
+            .unwrap();
         let endpoint = Endpoint::new(selection);
 
         // No execution poll can answer the Store mailbox. One client must
         // receive Busy while the accepted query is still waiting for its owner.
-        let left = endpoint.query();
-        let right = endpoint.query();
+        let left = endpoint.query(73);
+        let right = endpoint.query(73);
         tokio::pin!(left, right);
         let (busy, pending) = tokio::select! {
             result = &mut left => (result, &mut right),
@@ -297,11 +481,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cell.sock");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(CellDiagnosticService::bind(&path, SelectedCell::new(1)).is_err());
+        assert!(CellDiagnosticService::bind(&path, CellDiagnostics::default()).is_err());
         assert!(!path.exists());
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(&path, b"existing").unwrap();
-        assert!(CellDiagnosticService::bind(&path, SelectedCell::new(1)).is_err());
+        assert!(CellDiagnosticService::bind(&path, CellDiagnostics::default()).is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"existing");
     }
 }

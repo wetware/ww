@@ -1,4 +1,4 @@
-//! Read handles for one selected child's independent lifecycle boundaries.
+//! Read handles for one live child's independent lifecycle boundaries.
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -26,7 +26,7 @@ impl LifecycleReader {
         }))
     }
 
-    pub(super) fn store_dropped(&self, exit_code: i32) {
+    pub(crate) fn store_dropped(&self, exit_code: i32) {
         let _ = self.0.store_dropped.set((Instant::now(), exit_code));
     }
 
@@ -110,10 +110,13 @@ impl LifecycleReader {
 }
 
 #[cfg(test)]
-pub(super) async fn fixture_query(endpoint: &crate::cell_diagnostics::fixture::Endpoint) -> Value {
+pub(super) async fn fixture_query(
+    endpoint: &crate::cell_diagnostics::fixture::Endpoint,
+    id: u64,
+) -> Value {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
-            let result = endpoint.query().await;
+            let result = endpoint.query(id).await;
             if result["lifecycle"]["filesystem"]["reason"] != "Busy" {
                 return result;
             }
@@ -124,14 +127,20 @@ pub(super) async fn fixture_query(endpoint: &crate::cell_diagnostics::fixture::E
 }
 
 #[cfg(test)]
-pub(super) async fn measure_held_queries(endpoint: &crate::cell_diagnostics::fixture::Endpoint) {
+pub(super) async fn measure_held_queries(
+    endpoint: &crate::cell_diagnostics::fixture::Endpoint,
+    id: u64,
+) {
     let mut samples = Vec::new();
     let mut sizes = Vec::new();
+    let request = format!("{id}\n");
     for _ in 0..31 {
         let start = Instant::now();
-        let value = endpoint.query().await;
+        let bytes = endpoint.request(request.as_bytes()).await;
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
         samples.push(start.elapsed().as_micros());
-        sizes.push(serde_json::to_vec(&value).unwrap().len() + 1);
+        assert_eq!(value["status"], "observed");
+        sizes.push(bytes.len());
     }
     samples.sort_unstable();
     sizes.sort_unstable();

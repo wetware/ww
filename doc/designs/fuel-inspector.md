@@ -50,10 +50,17 @@ receipt for an ordinary return or direct WASI exit.
 
 ## Retained lifetime exhaustion
 
-The [operator socket](../observability.md#inspect-one-executor-child) calls
-`FuelInspector::diagnostic`. The Store records one immutable receipt when it
-commits lifetime exhaustion. Later reads return `retained: true` and the
-receipt's age. A synchronized decision reports the exact prior settlement.
+The [operator socket](../observability.md#inspect-one-executor-child) registers
+a dormant selection handle before execution. An operator selects a live child
+by ID after launch. The Store accepts selection at an eligible boundary,
+including an existing epoch wait. Until the Store accepts selection, the
+reader can receive a pending response. A late snapshot reports
+`history_before_selection: unavailable`. Previous grants and settlements
+are absent. A fresh selection starts a new observation interval.
+
+Once enrolled, the Store records one immutable receipt when it commits lifetime
+exhaustion. Later reads return `retained: true` and the receipt's age. A
+synchronized decision reports the exact prior settlement when observed.
 For a decision reached during invocation finalization, `terminal_charge`
 reports the disposition of the last installation. A lower-bound debit
 leaves `physical_remaining` unavailable. An ordinary return, cancellation,
