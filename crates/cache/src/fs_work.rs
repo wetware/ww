@@ -43,6 +43,7 @@ pub enum FsTestStage {
     StreamOwnerCheck,
     AbandonedErrorRecorded,
     BlockingSubmitted,
+    BeforeNativeEntry,
     DirectoryEntry,
     BeforePublish,
     CommitAccepted,
@@ -1192,7 +1193,86 @@ impl FsBlockingStages {
     }
 }
 
+// A send can succeed just before the builder drops its receiver. Keep a native
+// failure armed in the result envelope until the builder consumes the error.
+struct ProcessSetupFailure {
+    error: Option<anyhow::Error>,
+    scope: FsScope,
+}
+
+impl ProcessSetupFailure {
+    fn into_error(mut self) -> anyhow::Error {
+        let error = self.error.take().expect("native setup returned an error");
+        // A finalizer can close this root independently of its result receiver.
+        if self.scope.cancellation().is_cancelled() {
+            self.scope.state.fail(
+                FsWorkError::new(format!(
+                    "process filesystem setup failed after root closure: {error:#}"
+                )),
+                false,
+            );
+        }
+        error
+    }
+}
+
+impl Drop for ProcessSetupFailure {
+    fn drop(&mut self) {
+        if let Some(error) = &self.error {
+            self.scope.state.fail(
+                FsWorkError::new(format!(
+                    "abandoned process filesystem setup failed: {error:#}"
+                )),
+                false,
+            );
+        }
+    }
+}
+
 impl ForegroundTransaction {
+    /// Claims native process setup on the initiating root after blocking dequeue.
+    /// The transaction covers setup and result disposition, including a builder
+    /// that stops waiting between result delivery and receipt.
+    pub async fn run_process_setup<T>(
+        &self,
+        scope: &FsScope,
+        operation: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<FsResultEnvelope<T>>
+    where
+        T: Send + 'static,
+    {
+        if !self.owns_scope(scope) {
+            return Err(AdmissionError::new(AdmissionKind::Closed).into());
+        }
+        let root = scope.clone();
+        let kind = FilesystemOperation::ProcessSetup;
+        let outcome = self
+            .run_blocking_inner(
+                kind,
+                move || {
+                    #[cfg(feature = "test-support")]
+                    root.test_event(kind, FsTestStage::BeforeNativeEntry, None);
+                    // The accepting read takes the same lifecycle mutex as State::close.
+                    if root.cancellation().is_cancelled() {
+                        return None;
+                    }
+                    Some(operation().map_err(|error| ProcessSetupFailure {
+                        error: Some(error),
+                        scope: root,
+                    }))
+                },
+                self.claim_producer()?,
+                #[cfg(feature = "test-support")]
+                Some(scope.clone()),
+            )
+            .await?;
+        outcome.install(|outcome| {
+            let result = outcome.ok_or_else(|| AdmissionError::new(AdmissionKind::Closed))?;
+            let value = result.map_err(ProcessSetupFailure::into_error)?;
+            Ok(self.own_result(value))
+        })
+    }
+
     /// Runs the selected native P3 directory-build slice with bounded lifecycle evidence.
     /// The scope must belong to this transaction to receive observations. Diagnostic
     /// capacity exhaustion omits observations; it never rejects filesystem execution.
