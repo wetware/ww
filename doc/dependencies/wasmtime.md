@@ -21,11 +21,15 @@ The backport separates backing-content retention from operation admission:
 - Each descriptor retains its attached operation factory. Wetware captures the
   actual `StagedContentLease` and the descriptor's `CellResources`/`FsScope` in
   that factory. Idle descriptors retain their generation without active admission.
-- Each successful factory call returns a `FilesystemOperation` containing both
-  a generation lease clone and the existing admission receipt. Workers retain
-  these owners through native work and native-result cleanup, including after
-  cancellation or Store destruction. Secondary operands retain their complete
-  descriptors without a second admission.
+- Both the direct factory and the factory installed by `open_read_only_path`
+  pass `NativeFsLease` to `FilesystemOperation::with_stream_owner`. Wasmtime
+  calls that lease to accept a native chunk against its initiating root and to
+  report a late error. `FilesystemOperation::new` wraps its argument in
+  `LifetimeOnly`, which would hide those callbacks even if the argument held
+  the correct admission receipt.
+- A materialized descriptor's operation also holds its `StagedContentLease`.
+  Generation backing and capacity drop before the final root work receipt.
+  Secondary operands retain their complete descriptors without a second admission.
 - Custom opens return a native-first `PreparedDescriptor` containing the native
   descriptor and a temporary `WasiFilesystemCtx`. Installation calls
   `push_descriptor` inside `FsResultEnvelope::install`. The temporary context
@@ -98,3 +102,9 @@ teardown. The test retains the unlinked native file through cleanup, releases th
 worker, drains the queue, and verifies that no backend effect appears afterward.
 Wasmtime's private worker gate separately covers entered native execution, late
 success and failure, status loss, and operation release.
+
+The shared-generation P3 regression opens an image file and keeps the Store
+alive while a queued read reaches the closed root. For accepted reads it closes
+the root immediately after the entry decision, then holds terminal settlement
+across Store destruction and eviction. The error case observes the root's
+recorded failure while the native operation still holds its receipt.

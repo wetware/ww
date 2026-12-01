@@ -66,34 +66,59 @@ fn ipfs_filesystem(state: &mut ComponentRunStates) -> IpfsFilesystemView<'_> {
 }
 
 /// Ownership carried by Wasmtime for exactly one native filesystem operation
-/// or P3 stream session. Field order is deliberate: L and F are released
-/// before the final actual-work receipt can make the root cleanup-ready.
+/// or P3 stream session. Generation backing and capacity drop before the final
+/// work receipt can make the initiating root ready for cleanup.
 struct NativeFsLease {
+    _generation: Option<cache::StagedContentLease>,
     _logical: cache::LogicalIoPermit,
     _producer: cache::ForegroundProducerPermit,
     work: cache::FsWorkToken,
     cancellation: cache::FsCancellation,
+    #[cfg(any(test, feature = "test-support"))]
+    test_scope: cache::FsScope,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl NativeFsLease {
+    fn materialized_stream_event(&self, stage: cache::FsTestStage) {
+        if self._generation.is_some() {
+            self.test_scope
+                .test_event(cache::FilesystemOperation::DescriptorOpen, stage, None);
+        }
+    }
 }
 
 impl FilesystemStreamOwner for NativeFsLease {
     fn is_cancelled(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        self.materialized_stream_event(cache::FsTestStage::StreamOwnerCheck);
         self.cancellation.is_cancelled()
     }
 
     fn try_enter(&self) -> bool {
-        self.cancellation.try_accept_commit()
+        let accepted = self.cancellation.try_accept_commit();
+        #[cfg(any(test, feature = "test-support"))]
+        self.materialized_stream_event(if accepted {
+            cache::FsTestStage::NativeEntered
+        } else {
+            cache::FsTestStage::NativeEntryDenied
+        });
+        accepted
     }
 
     fn abandoned_error(&self, error: &str) {
         self.work.record_abandoned_failure(format!(
             "native filesystem stream failed after its result receiver closed: {error}"
         ));
+        #[cfg(any(test, feature = "test-support"))]
+        self.materialized_stream_event(cache::FsTestStage::AbandonedErrorRecorded);
     }
 }
 
 fn admit_native_filesystem_operation(
     resources: &Arc<cache::CellResources>,
     filesystem_scope: &cache::FsScope,
+    generation: Option<cache::StagedContentLease>,
 ) -> Result<WasiFilesystemOperation, FilesystemOperationError> {
     let cancellation = filesystem_scope.cancellation();
     let logical = resources
@@ -107,6 +132,9 @@ fn admit_native_filesystem_operation(
         .try_foreground()
         .map_err(|_| FilesystemOperationError::Rejected)?;
     Ok(WasiFilesystemOperation::with_stream_owner(NativeFsLease {
+        _generation: generation,
+        #[cfg(any(test, feature = "test-support"))]
+        test_scope: filesystem_scope.clone(),
         _logical: logical,
         _producer: producer,
         work,
@@ -122,7 +150,7 @@ pub(crate) fn install_native_filesystem_hook(
     filesystem_scope: cache::FsScope,
 ) {
     builder.filesystem_operation_hook(move || {
-        admit_native_filesystem_operation(&resources, &filesystem_scope)
+        admit_native_filesystem_operation(&resources, &filesystem_scope, None)
     });
 }
 
@@ -305,12 +333,6 @@ impl PreparedDescriptor {
     }
 }
 
-// Release generation ownership before admission's final actual-work receipt.
-struct GenerationOperation {
-    _generation: Option<cache::StagedContentLease>,
-    _admission: WasiFilesystemOperation,
-}
-
 fn open_read_only_path(
     path: &std::path::Path,
     lease: Option<cache::StagedContentLease>,
@@ -324,11 +346,8 @@ fn open_read_only_path(
     // is temporary: only the prepared result and issued descriptors retain it.
     let mut attachment = WasiFilesystemCtx::default();
     attachment.set_operation_hook(move || {
-        let admission = admit_native_filesystem_operation(&resources, &filesystem_scope)?;
-        Ok(WasiFilesystemOperation::new(GenerationOperation {
-            _generation: lease.clone(),
-            _admission: admission,
-        }))
+        // A lifetime-only outer operation would mask the stream owner's callbacks.
+        admit_native_filesystem_operation(&resources, &filesystem_scope, lease.clone())
     });
     let metadata = std::fs::metadata(path).map_err(|_| MaterializeError::Io)?;
     let descriptor = if metadata.is_dir() {
@@ -1674,16 +1693,16 @@ mod tests {
         let (scope, scope_owner, scope_finalizer, completion) =
             host.try_filesystem_scope().unwrap();
 
-        let operation = admit_native_filesystem_operation(&resources, &scope).unwrap();
+        let operation = admit_native_filesystem_operation(&resources, &scope, None).unwrap();
         let native_worker = operation.clone();
         drop(operation);
         assert!(matches!(
-            admit_native_filesystem_operation(&resources, &scope),
+            admit_native_filesystem_operation(&resources, &scope, None),
             Err(FilesystemOperationError::Rejected)
         ));
 
         drop(native_worker);
-        let replacement = admit_native_filesystem_operation(&resources, &scope).unwrap();
+        let replacement = admit_native_filesystem_operation(&resources, &scope, None).unwrap();
         drop(replacement);
         drop(scope_owner);
         drop(scope_finalizer);
@@ -3542,13 +3561,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let operation = admit_native_filesystem_operation(&fs.resources, &fs.scope).unwrap();
+        let operation = admit_native_filesystem_operation(&fs.resources, &fs.scope, None).unwrap();
         assert!(matches!(
-            admit_native_filesystem_operation(&fs.resources, &fs.scope),
+            admit_native_filesystem_operation(&fs.resources, &fs.scope, None),
             Err(FilesystemOperationError::Rejected)
         ));
         drop(operation);
-        let operation = admit_native_filesystem_operation(&fs.resources, &fs.scope).unwrap();
+        let operation = admit_native_filesystem_operation(&fs.resources, &fs.scope, None).unwrap();
         drop(operation);
         let (generation_path, completion) = shared.test_generation(&first).unwrap();
         let cache_completion = shared.completion();

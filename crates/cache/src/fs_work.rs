@@ -38,6 +38,10 @@ pub enum FilesystemOperation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FsTestStage {
     Started,
+    NativeEntered,
+    NativeEntryDenied,
+    StreamOwnerCheck,
+    AbandonedErrorRecorded,
     BlockingSubmitted,
     DirectoryEntry,
     BeforePublish,

@@ -893,6 +893,8 @@ mod tests {
     mod download;
     mod kubo;
     mod listing;
+    #[cfg(unix)]
+    mod materialized_stream;
     mod queued_stream;
 
     use super::*;
