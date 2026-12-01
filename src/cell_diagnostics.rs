@@ -76,14 +76,14 @@ impl CellDiagnostics {
     pub(crate) fn register(
         &self,
         id: u64,
-        lifecycle: LifecycleReader,
-        fuel: LateFuelInspector,
+        observe: impl FnOnce() -> (LifecycleReader, LateFuelInspector),
     ) -> Option<Registration> {
         let mut index = self.index.lock().unwrap();
         if index.live.len() >= MAX_LIVE_CELLS {
             index.omitted_registrations = index.omitted_registrations.saturating_add(1);
             return None;
         }
+        let (lifecycle, fuel) = observe();
         index.live.insert(
             id,
             Observation {
@@ -411,13 +411,18 @@ mod tests {
     async fn full_index_omits_registration_and_can_reuse_a_vacancy() {
         let selection = CellDiagnostics::default();
         let (_proc, observation) = dormant_store().await;
-        let register =
-            |id| selection.register(id, observation.lifecycle.clone(), observation.fuel.clone());
+        let register = |id| {
+            selection.register(id, || {
+                (observation.lifecycle.clone(), observation.fuel.clone())
+            })
+        };
         let mut registrations: Vec<_> = (1..=MAX_LIVE_CELLS as u64)
             .map(|id| register(id).unwrap())
             .collect();
         let extra = MAX_LIVE_CELLS as u64 + 1;
-        assert!(register(extra).is_none());
+        assert!(selection
+            .register(extra, || panic!("a full index must not enroll a Store"))
+            .is_none());
         let endpoint = Endpoint::new(selection.clone());
         let missing = endpoint.query(extra).await;
         assert_eq!(missing["reason"], "cell_unavailable");
@@ -433,8 +438,8 @@ mod tests {
         let endpoint = Endpoint::new(diagnostics.clone());
         let (first, a) = dormant_store().await;
         let (second, b) = dormant_store().await;
-        let registration_a = diagnostics.register(7, a.lifecycle, a.fuel).unwrap();
-        let registration_b = diagnostics.register(9, b.lifecycle, b.fuel).unwrap();
+        let registration_a = diagnostics.register(7, || (a.lifecycle, a.fuel)).unwrap();
+        let registration_b = diagnostics.register(9, || (b.lifecycle, b.fuel)).unwrap();
         let mut identities = Vec::new();
         // Both Stores exist, but neither executes a safe fuel boundary.
         for id in [7, 9, 7] {
@@ -457,7 +462,7 @@ mod tests {
         let selection = CellDiagnostics::default();
         let (proc, observation) = dormant_store().await;
         let _registration = selection
-            .register(73, observation.lifecycle, observation.fuel)
+            .register(73, || (observation.lifecycle, observation.fuel))
             .unwrap();
         let endpoint = Endpoint::new(selection);
 

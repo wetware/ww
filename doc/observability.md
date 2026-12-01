@@ -451,8 +451,9 @@ the child activates the existing bounded owner mailbox.
 In the debug test profile, 31 four-million-iteration P3 runs per mode had
 median durations of 32.46 ms with diagnostics disabled, 33.14 ms eligible
 but unselected, 33.36 ms selected without requests and 38.56 ms under
-continuous inspection (2,000 successful owner requests per run). These
-timers exclude compilation, setup, the filesystem cleanup wait and socket
+continuous inspection (2,000 successful owner requests per run). A repeat
+measured 31.70, 31.54, 32.42 and 38.43 ms respectively. The dormant median
+varied on either side of the disabled median. These timers exclude compilation, setup, the filesystem cleanup wait and socket
 transport. Run `cargo test --locked --test cell_diagnostic_overhead -- --ignored --nocapture`.
 
 Separately, 51 alternating precompiled executor spawns per mode had median

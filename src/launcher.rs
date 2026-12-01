@@ -470,11 +470,13 @@ fn register_diagnostics(
     observer: &rpc::CleanupObserver,
     completion: &cache::FsCompletion,
 ) -> Option<Registration> {
-    let reader = LifecycleReader::new(observer.clone(), completion.clone());
-    let fuel = proc
-        .late_fuel_inspector()
-        .expect("new Executor child has no prior fuel inspector");
-    diagnostics.register(id, reader, fuel)
+    diagnostics.register(id, || {
+        let reader = LifecycleReader::new(observer.clone(), completion.clone());
+        let fuel = proc
+            .late_fuel_inspector()
+            .expect("new Executor child has no prior fuel inspector");
+        (reader, fuel)
+    })
 }
 
 impl OwnedChildLifecycle {
