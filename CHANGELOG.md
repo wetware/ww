@@ -19,6 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Build the native P3 launcher test fixture with the PID0 boot interface so
+  filesystem lifecycle tests reach their native and Kubo client witnesses (#785).
 - Skip queued process filesystem setup when the initiating Cell closes before
   native entry. Entered setup retains ownership through result disposal and
   rollback. Late setup errors reach the initiating filesystem root (#908).
