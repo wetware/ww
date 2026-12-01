@@ -12,12 +12,18 @@ use libp2p_swarm::{
     handler::{ConnectionEvent, DialUpgradeError, FullyNegotiatedInbound, FullyNegotiatedOutbound},
 };
 
-use crate::{OpenStreamError, queue::RequestQueue, shared::Shared, upgrade::Upgrade};
+use crate::{
+    OpenStreamError,
+    queue::{RequestQueue, lock},
+    shared::{Inbound, Shared},
+    upgrade::Upgrade,
+};
 
 pub struct Handler {
     remote: PeerId,
     connection_id: swarm::ConnectionId,
     shared: Arc<Mutex<Shared>>,
+    inbound: Arc<Mutex<Inbound>>,
 
     receiver: Arc<RequestQueue>,
     pending_upgrade: Option<(
@@ -31,10 +37,12 @@ impl Handler {
         remote: PeerId,
         connection_id: swarm::ConnectionId,
         shared: Arc<Mutex<Shared>>,
+        inbound: Arc<Mutex<Inbound>>,
         receiver: Arc<RequestQueue>,
     ) -> Self {
         Self {
             shared,
+            inbound,
             receiver,
             pending_upgrade: None,
             remote,
@@ -54,7 +62,7 @@ impl ConnectionHandler for Handler {
     fn listen_protocol(&self) -> swarm::SubstreamProtocol<Self::InboundProtocol> {
         swarm::SubstreamProtocol::new(
             Upgrade {
-                supported_protocols: Shared::lock(&self.shared).supported_inbound_protocols(),
+                supported_protocols: lock(&self.inbound).supported_inbound_protocols(),
             },
             (),
         )
@@ -93,7 +101,7 @@ impl ConnectionHandler for Handler {
                 protocol: (stream, protocol),
                 info: (),
             }) => {
-                Shared::lock(&self.shared).on_inbound_stream(self.remote, stream, protocol);
+                lock(&self.inbound).on_inbound_stream(self.remote, stream, protocol);
             }
             ConnectionEvent::FullyNegotiatedOutbound(FullyNegotiatedOutbound {
                 protocol: (stream, actual_protocol),

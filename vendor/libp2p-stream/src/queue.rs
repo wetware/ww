@@ -40,6 +40,16 @@ struct Group {
     queued: HashMap<RequestId, Location>,
 }
 
+impl Group {
+    fn remove(&mut self, id: RequestId) -> Option<Location> {
+        let location = self.queued.remove(&id)?;
+        if self.queued.is_empty() || self.queued.capacity() / 4 > self.queued.len() {
+            self.queued.shrink_to_fit();
+        }
+        Some(location)
+    }
+}
+
 /// Shared withdrawal authority. Sealing the group excludes future enqueue and claim.
 #[derive(Clone, Default)]
 pub struct WithdrawalGroup(Arc<Mutex<Group>>);
@@ -54,7 +64,7 @@ impl WithdrawalGroup {
     }
 
     fn forget(&self, id: RequestId) {
-        lock(&self.0).queued.remove(&id);
+        lock(&self.0).remove(id);
     }
 }
 
@@ -119,7 +129,7 @@ impl WithdrawalHandle {
         let location = {
             let mut group = lock(&self.group.0);
             self.withdrawn.store(true, Ordering::Relaxed);
-            group.queued.remove(&self.id)
+            group.remove(self.id)
         };
         if let Some(location) = location {
             location.withdraw(self.id);
@@ -141,7 +151,7 @@ impl WithdrawalHandle {
             if routing.closed {
                 return Err(OpenStreamError::QueueClosed);
             }
-            let (queue, dial) = routing.queue(peer);
+            let (queue, dial) = routing.queue(peer).ok_or(OpenStreamError::QueueClosed)?;
             lock(&queue.requests).insert(
                 self.id,
                 Queued {
@@ -236,7 +246,7 @@ impl RequestQueue {
                 let Some(request) = unlink(&mut queue, id) else {
                     continue;
                 };
-                let enrolled = group.queued.remove(&id).is_some();
+                let enrolled = group.remove(id).is_some();
                 (request, !group.sealed && enrolled)
             };
             if claimed {
@@ -318,7 +328,7 @@ mod tests {
     #[test]
     fn withdraw_and_seal_before_first_poll_submit_nothing() {
         let shared = routing();
-        let control = Control::new(shared.clone());
+        let control = Control::new(shared.clone(), Default::default());
         let peer = PeerId::random();
         let group = WithdrawalGroup::default();
         let (handle, open) = control.clone().prepare_open(peer, FIRST, &group);
@@ -339,7 +349,7 @@ mod tests {
     #[test]
     fn sealed_queue_transfers_without_claim_and_preserves_ordinary_fifo() {
         let shared = routing();
-        let control = Control::new(shared.clone());
+        let control = Control::new(shared.clone(), Default::default());
         let peer = PeerId::random();
         let group = WithdrawalGroup::default();
         let (_, open) = control.clone().prepare_open(peer, FIRST, &group);
@@ -387,7 +397,7 @@ mod tests {
     #[test]
     fn stopped_peer_dial_frees_nodes_without_polling_the_swarm() {
         let shared = routing();
-        let control = Control::new(shared.clone());
+        let control = Control::new(shared.clone(), Default::default());
         let peer = PeerId::random();
         let group = WithdrawalGroup::default();
         let mut handles = Vec::new();
@@ -417,7 +427,9 @@ mod tests {
         }
         assert_eq!(lock(&queue.requests).len(), 1);
         assert!(lock(&queue.requests).capacity() <= 7);
-        group.seal().finish();
+        assert!(lock(&group.0).queued.capacity() <= 7);
+        handles.pop().unwrap().withdraw();
+        assert_eq!(lock(&group.0).queued.capacity(), 0);
         assert!(matches!(
             waiters.pop().unwrap().now_or_never(),
             Some(Err(OpenStreamError::Withdrawn))
@@ -429,12 +441,12 @@ mod tests {
     #[test]
     fn handler_shutdown_disposes_only_unclaimed_and_preserves_ordinary_errors() {
         let shared = routing();
-        let mut ordinary = Control::new(shared.clone());
+        let mut ordinary = Control::new(shared.clone(), Default::default());
         let peer = PeerId::random();
         let id = ConnectionId::new_unchecked(1);
         let queue = lock(&shared).receiver(peer, id);
         lock(&shared).on_connection_established(id, peer);
-        let mut handler = Handler::new(peer, id, shared, queue);
+        let mut handler = Handler::new(peer, id, shared, Default::default(), queue);
         let group = WithdrawalGroup::default();
         let (claimed_handle, open) = ordinary.clone().prepare_open(peer, FIRST, &group);
         let mut claimed = Box::pin(open);
@@ -460,6 +472,56 @@ mod tests {
         assert_lost(claimed.now_or_never().unwrap());
         assert_lost(legacy.now_or_never().unwrap());
         assert!(lock(&group.0).queued.is_empty());
+    }
+
+    #[test]
+    fn closing_connected_routes_do_not_initiate_another_peer_dial() {
+        let (sender, mut dials) = mpsc::channel(0);
+        let shared = Arc::new(Mutex::new(Shared::new(sender, Arc::default())));
+        let mut control = Control::new(shared.clone(), Default::default());
+        let peer = PeerId::random();
+        let closed_id = ConnectionId::new_unchecked(1);
+        let live_id = ConnectionId::new_unchecked(2);
+        let group = WithdrawalGroup::default();
+
+        let live = {
+            let mut routing = lock(&shared);
+            routing.receiver(peer, closed_id);
+            routing.on_connection_established(closed_id, peer);
+            let live = routing.receiver(peer, live_id);
+            routing.on_connection_established(live_id, peer);
+            routing.remove_handler(closed_id);
+            live
+        };
+        let (_, open) = control.clone().prepare_open(peer, FIRST, &group);
+        let mut sibling = Box::pin(open);
+        assert!(sibling.as_mut().now_or_never().is_none());
+        let cx = &mut Context::from_waker(noop_waker_ref());
+        let Poll::Ready(claim) = live.poll_claim(cx) else {
+            panic!("expected live sibling connection")
+        };
+        // Finish closing both queues while the sibling's claimed request
+        // retains its independent native result.
+        lock(&shared).remove_handler(live_id);
+        let (_, rejected) = control.clone().prepare_open(peer, SECOND, &group);
+        assert!(matches!(
+            rejected.now_or_never(),
+            Some(Err(OpenStreamError::QueueClosed))
+        ));
+        let legacy = control.open_stream(peer, SECOND).now_or_never().unwrap();
+        assert!(
+            matches!(legacy, Err(OpenStreamError::Io(ref error)) if error.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+        assert_lost(legacy);
+        assert!(lock(&shared).take_pending(peer).is_none());
+        assert!(dials.try_recv().is_err());
+        assert!(sibling.as_mut().now_or_never().is_none());
+        let _ = claim
+            .sender
+            .send(Err(OpenStreamError::UnsupportedProtocol(FIRST)));
+        assert!(
+            matches!(sibling.now_or_never(), Some(Err(OpenStreamError::UnsupportedProtocol(p))) if p == FIRST)
+        );
     }
 
     #[test]

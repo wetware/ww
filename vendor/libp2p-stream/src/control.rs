@@ -14,7 +14,10 @@ use libp2p_identity::PeerId;
 use libp2p_swarm::{Stream, StreamProtocol};
 
 use crate::{
-    AlreadyRegistered, WithdrawalGroup, WithdrawalHandle, handler::NewStream, shared::Shared,
+    AlreadyRegistered, WithdrawalGroup, WithdrawalHandle,
+    handler::NewStream,
+    queue::lock,
+    shared::{Inbound, Shared},
 };
 
 /// A (remote) control for opening new streams and registration of inbound protocols.
@@ -23,11 +26,12 @@ use crate::{
 #[derive(Clone)]
 pub struct Control {
     shared: Arc<Mutex<Shared>>,
+    inbound: Arc<Mutex<Inbound>>,
 }
 
 impl Control {
-    pub(crate) fn new(shared: Arc<Mutex<Shared>>) -> Self {
-        Self { shared }
+    pub(crate) fn new(shared: Arc<Mutex<Shared>>, inbound: Arc<Mutex<Inbound>>) -> Self {
+        Self { shared, inbound }
     }
 
     /// Attempt to open a new stream for the given protocol and peer.
@@ -51,16 +55,20 @@ impl Control {
         tracing::debug!(%peer, "Requesting new stream");
 
         let (sender, receiver) = oneshot::channel();
-        let (queue, dial) = {
+        let route = {
             let mut routing = Shared::lock(&self.shared);
-            let (queue, dial) = routing.queue(peer);
-            queue.push_ordinary(NewStream { protocol, sender });
-            (queue, dial)
+            routing.queue(peer).map(|(queue, dial)| {
+                queue.push_ordinary(NewStream { protocol, sender });
+                (queue, dial)
+            })
         };
-        queue.waker.wake();
-        if let Some(dial) = dial {
-            dial.wake();
+        if let Some((queue, dial)) = route {
+            queue.waker.wake();
+            if let Some(dial) = dial {
+                dial.wake();
+            }
         }
+        // A closed route dropped the response sender before queue insertion.
 
         let stream = receiver
             .await
@@ -101,7 +109,7 @@ impl Control {
         &mut self,
         protocol: StreamProtocol,
     ) -> Result<IncomingStreams, AlreadyRegistered> {
-        Shared::lock(&self.shared).accept(protocol)
+        lock(&self.inbound).accept(protocol)
     }
 }
 
