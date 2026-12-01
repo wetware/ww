@@ -90,6 +90,17 @@ impl std::fmt::Display for ResolveError {
 
 impl std::error::Error for ResolveError {}
 
+#[derive(Debug)]
+pub(crate) struct ListingCancelled;
+
+impl std::fmt::Display for ListingCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("directory listing cancelled by filesystem root closure")
+    }
+}
+
+impl std::error::Error for ListingCancelled {}
+
 // ── CidTree ───────────────────────────────────────────────────────
 
 /// A lazy, cached, content-addressed filesystem tree.
@@ -296,7 +307,7 @@ impl CidTree {
             .as_ref()
             .expect("CidTree transaction exists");
         let logical = traversal.logical_retention();
-        self.ls_dir_under_retaining(transaction, cid, Some(logical))
+        self.ls_dir_under_retaining(transaction, &traversal.filesystem_scope, cid, Some(logical))
             .await
     }
 
@@ -306,14 +317,17 @@ impl CidTree {
     pub(crate) async fn ls_dir_under(
         &self,
         transaction: &cache::ForegroundTransaction,
+        scope: &cache::FsScope,
         cid: &Cid,
     ) -> Result<Vec<DirEntry>> {
-        self.ls_dir_under_retaining(transaction, cid, None).await
+        self.ls_dir_under_retaining(transaction, scope, cid, None)
+            .await
     }
 
     async fn ls_dir_under_retaining(
         &self,
         transaction: &cache::ForegroundTransaction,
+        scope: &cache::FsScope,
         cid: &Cid,
         logical: Option<Arc<TraversalLogicalLease>>,
     ) -> Result<Vec<DirEntry>> {
@@ -353,14 +367,29 @@ impl CidTree {
         let ipfs_path = format!("/ipfs/{cid}");
         let ipfs = self.ipfs.clone();
         let network_logical = logical.clone();
+        let cancellation = scope.cancellation();
+        #[cfg(any(test, feature = "test-support"))]
+        let request_scope = scope.clone();
         let raw_entries = transaction
             .run_operation(cache::FilesystemOperation::ListingRead, async move {
                 let _logical = network_logical;
-                ipfs.ls(&ipfs_path).await
+                // Drop the request (including any pending body read) before
+                // releasing the logical lease or returning to the producer.
+                let result = tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => Err(ListingCancelled.into()),
+                    reply = ipfs.ls(&ipfs_path) => reply.with_context(|| format!("ls failed for {ipfs_path}")),
+                };
+                #[cfg(any(test, feature = "test-support"))]
+                request_scope.test_event(
+                    cache::FilesystemOperation::ListingRead,
+                    cache::FsTestStage::Completed,
+                    None,
+                );
+                result
             })
             .await?
-            .into_inner()
-            .with_context(|| format!("ls failed for CID {cid}"))?;
+            .into_inner()?;
 
         let entries: Vec<DirEntry> = raw_entries
             .into_iter()
@@ -377,6 +406,9 @@ impl CidTree {
             .collect();
 
         // Persist to staging disk
+        if scope.cancellation().is_cancelled() {
+            return Err(ListingCancelled.into());
+        }
         let persisted_entries = entries.clone();
         let write_logical = logical;
         transaction
@@ -812,6 +844,77 @@ mod tests {
             Some(cache::AdmissionKind::ForegroundProducer)
         );
         drop(held_foreground);
+    }
+
+    #[tokio::test]
+    async fn admitted_traversal_skips_http_if_its_root_has_closed() {
+        let staging = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cid = fixture_cid(1);
+        let tree = TestTree::new(
+            cid,
+            ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap())),
+            staging.path().into(),
+        );
+        let (scope, owner, finalizer, _) = tree.host.try_filesystem_scope().unwrap();
+        let mut traversal = tree
+            .traversal_in(&scope, tree.host.try_logical_io().unwrap())
+            .unwrap();
+        traversal.ensure_transaction().unwrap();
+        drop(owner);
+
+        tokio::select! {
+            result = tree.ls_dir_in(&mut traversal, &cid) => {
+                assert!(result.unwrap_err().is::<ListingCancelled>());
+            }
+            _ = listener.accept() => panic!("closed root submitted an HTTP request"),
+        }
+        assert!(!tree.dir_cache.lock().unwrap().contains(&cid));
+        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+        drop(traversal);
+        finalizer.run().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closure_after_http_completion_skips_listing_publication() {
+        let staging = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cid = fixture_cid(1);
+        let tree = TestTree::new(
+            cid,
+            ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap())),
+            staging.path().into(),
+        );
+        let (scope, owner, finalizer, _) = tree.host.try_filesystem_scope().unwrap();
+        let owner = Mutex::new(Some(owner));
+        scope.set_test_hook(Arc::new(move |event| {
+            if event.operation == cache::FilesystemOperation::ListingRead
+                && event.stage == cache::FsTestStage::Completed
+            {
+                drop(owner.lock().unwrap().take().unwrap());
+            }
+        }));
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let body = r#"{"Objects":[{"Links":[]}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let mut traversal = tree
+            .traversal_in(&scope, tree.host.try_logical_io().unwrap())
+            .unwrap();
+        let result = tree.ls_dir_in(&mut traversal, &cid).await;
+        assert!(result.unwrap_err().is::<ListingCancelled>());
+        assert!(!tree.dir_cache.lock().unwrap().contains(&cid));
+        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+        server.await.unwrap();
+        drop(traversal);
+        finalizer.run().await.unwrap();
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::proc::ComponentRunStates;
-use crate::vfs::{CidTree, ResolveError, ResolvedNode};
+use crate::vfs::{CidTree, ListingCancelled, ResolveError, ResolvedNode};
 use anyhow::Result;
 use wasmtime::component::{HasData, Linker, Resource};
 use wasmtime_wasi::filesystem::{
@@ -428,6 +428,7 @@ fn resolution_error(error: anyhow::Error) -> MaterializeError {
         Some(ResolveError::NoEntry) => MaterializeError::NoEntry,
         Some(ResolveError::NotDirectory) => MaterializeError::NotDirectory,
         Some(ResolveError::InvalidPath | ResolveError::InvalidCid) => MaterializeError::Invalid,
+        None if error.is::<ListingCancelled>() => MaterializeError::Cancelled,
         None => MaterializeError::Io,
     }
 }
@@ -572,9 +573,12 @@ async fn materialize_resolved_descriptor(
                 .into_inner();
             if !exists {
                 let entries = cid_tree
-                    .ls_dir_under(&transaction, &cid)
+                    .ls_dir_under(&transaction, filesystem_scope, &cid)
                     .await
                     .map_err(|error| {
+                        if error.is::<ListingCancelled>() {
+                            return MaterializeError::Cancelled;
+                        }
                         tracing::warn!(%canonical_cid, %error, "CidTree directory listing failed");
                         materialization_error(error)
                     })?;

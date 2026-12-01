@@ -116,6 +116,7 @@ name = "ww"
 path = "src/cli/main.rs"
 
 [dev-dependencies]
+ipfs = { path = "crates/ipfs", features = ["test-support"] }
 walkdir = "2"
 sha2 = "0.10"
 membrane = { package = "wetware-membrane", path = "crates/membrane" }
