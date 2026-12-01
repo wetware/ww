@@ -1950,15 +1950,44 @@ mod tests {
                 Poll::Ready(())
             })
             .await;
+
+            let queued = snapshot(&completion).await;
+            let build = queued.directory_builds()[0].unwrap();
+            assert_eq!(build.backend(), FsOperationBackend::Queued);
+            assert_eq!(build.waiter(), FsOperationWaiter::Waiting);
+            assert_eq!(build.receipt(), FsOperationReceipt::Outstanding);
+            assert!(!ran.load(Ordering::SeqCst));
+            let logical = host.try_logical_io();
+            let foreground = host.try_foreground();
+            assert!(matches!(
+                logical,
+                Err(error) if error.kind() == AdmissionKind::HostLogical
+            ));
+            assert!(matches!(
+                foreground,
+                Err(error) if error.kind() == AdmissionKind::ForegroundProducer
+            ));
+
             drop(waiter);
             drop(transaction);
             drop(owner);
-            let queued = snapshot(&completion).await;
-            let build = queued.directory_builds()[0].unwrap();
+            let dropped = snapshot(&completion).await;
+            let build = dropped.directory_builds()[0].unwrap();
             assert_eq!(build.backend(), FsOperationBackend::Queued);
             assert_eq!(build.waiter(), FsOperationWaiter::Dropped);
             assert_eq!(build.receipt(), FsOperationReceipt::Outstanding);
             assert!(!ran.load(Ordering::SeqCst));
+            let logical = host.try_logical_io();
+            let foreground = host.try_foreground();
+            assert!(matches!(
+                logical,
+                Err(error) if error.kind() == AdmissionKind::HostLogical
+            ));
+            assert!(matches!(
+                foreground,
+                Err(error) if error.kind() == AdmissionKind::ForegroundProducer
+            ));
+
             release_tx.send(()).unwrap();
             blocker.await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(5), completion.wait())
@@ -1975,6 +2004,9 @@ mod tests {
                 FsOperationReceipt::Released
             );
             assert!(ran.load(Ordering::SeqCst));
+            let logical = host.try_logical_io().unwrap();
+            let foreground = host.try_foreground().unwrap();
+            drop((logical, foreground));
             finalizer.run().await.unwrap();
             host_owner.shutdown().await.unwrap();
         });
