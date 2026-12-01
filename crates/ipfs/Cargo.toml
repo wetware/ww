@@ -3,6 +3,9 @@ name = "ipfs"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+test-support = ["tokio/sync"]
+
 [dependencies]
 http = "1"
 http-body-util = "0.1"

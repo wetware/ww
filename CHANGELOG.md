@@ -137,6 +137,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Terminating a Cell cancels its pending Kubo directory listing and releases
+  its logical permit after the local request is disposed. Sibling Cells and
+  Host prewarm can finish their own listings for the same CID (#785).
+
 - Reject overlapping native filesystem submissions under one foreground transaction.
   Canceling a waiter leaves the producer occupied until native work finishes (#841).
 

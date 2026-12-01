@@ -314,6 +314,8 @@ pub(crate) struct CleanupEntry {
 
 struct Lifecycle {
     accepting: bool,
+    // Dropping the sole sender wakes all async observers of this root's closure.
+    close_tx: Option<watch::Sender<()>>,
     cleanup_admission: bool,
     cleanup_started: bool,
     work: usize,
@@ -352,6 +354,7 @@ impl State {
             obligation: Mutex::new(Some(obligation)),
             lifecycle: Mutex::new(Lifecycle {
                 accepting: true,
+                close_tx: None,
                 cleanup_admission: true,
                 cleanup_started: false,
                 work: 0,
@@ -427,14 +430,18 @@ impl State {
     }
 
     fn close(&self) {
-        let ready = {
+        let (ready, close_tx) = {
             let mut lifecycle = self
                 .lifecycle
                 .lock()
                 .expect("filesystem lifecycle poisoned");
             lifecycle.accepting = false;
-            lifecycle.work == 0 && !lifecycle.cleanup_started
+            (
+                lifecycle.work == 0 && !lifecycle.cleanup_started,
+                lifecycle.close_tx.take(),
+            )
         };
+        drop(close_tx);
         if ready {
             self.notify_reaper();
         }
@@ -656,6 +663,27 @@ impl FsCancellation {
     /// Closure, released state, and poisoned state all fail closed.
     pub fn is_cancelled(&self) -> bool {
         !self.try_accept_commit()
+    }
+
+    /// Wait for this root to close, without retaining its state or a work receipt.
+    pub async fn cancelled(&self) {
+        let mut closed = {
+            let Some(state) = self.state.upgrade() else {
+                return;
+            };
+            let Ok(mut lifecycle) = state.lifecycle.lock() else {
+                return;
+            };
+            if !lifecycle.accepting {
+                return;
+            }
+            // Subscribe under the same lock that closes admission and takes the sender.
+            lifecycle
+                .close_tx
+                .get_or_insert_with(|| watch::channel(()).0)
+                .subscribe()
+        };
+        let _ = closed.changed().await;
     }
 
     /// Accept one non-interruptible publication phase if this root is still open.
@@ -1620,13 +1648,24 @@ mod tests {
         let other_cancellation = other.cancellation();
         let receipt = scope.try_work().unwrap();
         assert!(cancellation.try_accept_commit());
-        drop(owner);
+        let pending = cancellation.cancelled();
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        // Poll two waiters to Pending before closing the root. Both must wake,
+        // including the previously polled waiter held across slot reuse below.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(biased; cancellation.cancelled(), async { drop(owner) });
+        })
+        .await
+        .unwrap();
         assert!(
             cancellation.is_cancelled(),
             "live receipts must not mask root closure"
         );
         assert!(!cancellation.try_accept_commit());
         assert!(!other_cancellation.is_cancelled());
+        assert!(futures::poll!(Box::pin(other_cancellation.cancelled())).is_pending());
+        assert!(futures::poll!(Box::pin(cancellation.cancelled())).is_ready());
         assert_eq!(snapshot(&completion).await.outstanding_work(), 1);
         drop(receipt);
         finalizer.run().await.unwrap();
@@ -1646,6 +1685,8 @@ mod tests {
         assert_eq!(replacement.state.id.slot, original.slot);
         assert_ne!(replacement.state.id.generation, original.generation);
         assert!(cancellation.state.upgrade().is_none());
+        assert!(futures::poll!(&mut pending).is_ready());
+        assert!(futures::poll!(Box::pin(cancellation.cancelled())).is_ready());
         assert!(cancellation.is_cancelled());
         assert!(!replacement.cancellation().is_cancelled());
         drop(replacement_owner);

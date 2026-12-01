@@ -890,6 +890,8 @@ fn read_limit(limit: system_capnp::fuel_limit::Reader<'_>) -> capnp::Result<Opti
 
 #[cfg(test)]
 mod tests {
+    mod listing;
+
     use super::*;
     use futures::FutureExt;
     use std::cell::{Cell, RefCell};
@@ -965,12 +967,11 @@ mod tests {
         fetch_gate: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> (tempfile::TempDir, Arc<cell::vfs::CidTree>, cache::CacheMode) {
         let staging = tempfile::TempDir::new().unwrap();
-        let known: cid::Cid = NATIVE_FIXTURE_CID.parse().unwrap();
         let nested_file = native_fixture_cid(11);
         let root_entries = vec![
             cell::vfs::DirEntry {
                 name: "known.txt".into(),
-                cid: known.to_string(),
+                cid: NATIVE_FIXTURE_CID.to_string(),
                 entry_type: cell::vfs::EntryType::File,
                 size: 16,
             },
@@ -1010,10 +1011,21 @@ mod tests {
             Arc::clone(filesystem.test_resources().host()),
             filesystem.test_scope().clone(),
         ));
+        let cache = native_fixture_cache(filesystem, fetch_gate).await;
+        (staging, tree, cache)
+    }
+
+    async fn native_fixture_cache(
+        filesystem: &cell::FilesystemOwnership,
+        fetch_gate: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> cache::CacheMode {
         let pinner = Arc::new(NativeFixturePinner {
             contents: HashMap::from([
-                (known, b"lazy image bytes".to_vec()),
-                (nested_file, b"nested child".to_vec()),
+                (
+                    NATIVE_FIXTURE_CID.parse().unwrap(),
+                    b"lazy image bytes".to_vec(),
+                ),
+                (native_fixture_cid(11), b"nested child".to_vec()),
             ]),
             fetch_gate,
         });
@@ -1022,12 +1034,11 @@ mod tests {
         let scope = filesystem.test_scope().clone();
         let logical = resources.try_logical_io().unwrap();
         let setup = host.try_cleanup_transaction(logical, &[&scope]).unwrap();
-        let cache = cache::CacheMode::Isolated(
+        cache::CacheMode::Isolated(
             cache::IsolatedPinset::new(pinner, scope, &setup)
                 .await
                 .unwrap(),
-        );
-        (staging, tree, cache)
+        )
     }
 
     fn native_kernel_fixture_component(

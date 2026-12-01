@@ -42,6 +42,8 @@ type RetryObserver = Arc<dyn Fn(&str, u64) + Send + Sync>;
 pub struct HttpClient {
     pub(crate) http_client: reqwest::Client,
     pub(crate) base_url: String,
+    #[cfg(feature = "test-support")]
+    listing_body_pending: Option<Arc<tokio::sync::Notify>>,
 }
 
 enum PumpFailure {
@@ -566,6 +568,8 @@ impl HttpClient {
         Self {
             http_client,
             base_url: ipfs_url.trim_end_matches('/').to_string(),
+            #[cfg(feature = "test-support")]
+            listing_body_pending: None,
         }
     }
 
@@ -1866,6 +1870,13 @@ pub fn parse_kubo_ls_response(response_body: &[u8]) -> Result<Vec<LsEntry>> {
 }
 
 impl HttpClient {
+    /// Signal when a successful listing response still needs body bytes.
+    #[cfg(feature = "test-support")]
+    pub fn with_listing_body_pending(mut self, signal: Arc<tokio::sync::Notify>) -> Self {
+        self.listing_body_pending = Some(signal);
+        self
+    }
+
     /// List directory entries at an IPFS path.
     ///
     /// Calls Kubo's `/api/v0/ls?arg=<path>` and parses the JSON response.
@@ -1887,8 +1898,22 @@ impl HttpClient {
             );
         }
 
-        let response_body = response
-            .bytes()
+        let body = response.bytes();
+        #[cfg(feature = "test-support")]
+        let body = async {
+            tokio::pin!(body);
+            std::future::poll_fn(|cx| {
+                let poll = body.as_mut().poll(cx);
+                if poll.is_pending() {
+                    if let Some(signal) = &self.listing_body_pending {
+                        signal.notify_one();
+                    }
+                }
+                poll
+            })
+            .await
+        };
+        let response_body = body
             .await
             .with_context(|| format!("Failed to read IPFS ls response for {path}"))?;
         parse_kubo_ls_response(&response_body)
