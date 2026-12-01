@@ -11,7 +11,13 @@ interface readiness {
     kernel-ready: func() -> result<_, ready-error>;
 }
 
+/// First call on a fresh PID0 instance. Success permits Host entry into run.
+interface boot {
+    initialize: func() -> result;
+}
+
 world pid0 {
+    export boot;
     import readiness;
     import wasi:cli/stdin@0.3.0;
 }

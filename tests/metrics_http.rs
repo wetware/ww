@@ -1628,7 +1628,12 @@ async fn lifecycle_http_probe() {
     scrape(&client, &admin)
         .await
         .assert_lifecycle([6, 0], [3, 1, 0]);
-    proc.run().await.unwrap();
+    assert!(proc
+        .run()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("exited before kernel_ready"));
     scrape(&client, &admin)
         .await
         .assert_lifecycle([6, 0], [4, 1, 0]);

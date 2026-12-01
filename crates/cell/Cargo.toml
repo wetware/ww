@@ -40,6 +40,7 @@ cache = { package = "ww-cache", path = "../cache" }
 ipfs = { path = "../ipfs" }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 cache = { package = "ww-cache", path = "../cache", features = ["test-support"] }
 capnp = { workspace = true }
 capnp-rpc = { workspace = true }

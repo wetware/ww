@@ -113,6 +113,29 @@ fn kernel_variant(tag: char) -> Vec<u8> {
     bytes
 }
 
+/// Keep the compiled command and its imports intact. Change only the version of
+/// the public boot interface, so static admission must reject an otherwise
+/// executable packaged PID0.
+fn kernel_without_boot_export() -> Vec<u8> {
+    let mut bytes = required_artifact(KERNEL_WASM_PATH);
+    let name = b"wetware:kernel-runtime/boot@1.0.0";
+    let offset = wasmparser::Parser::new(0)
+        .parse_all(&bytes)
+        .filter_map(|payload| match payload.expect("valid compiled kernel") {
+            wasmparser::Payload::ComponentExportSection(exports) => Some(exports.range()),
+            _ => None,
+        })
+        .find_map(|section| {
+            bytes[section.clone()]
+                .windows(name.len())
+                .position(|value| value == name)
+                .map(|index| section.start + index)
+        })
+        .expect("compiled kernel exports the R2 boot interface");
+    bytes[offset + name.len() - 1] = b'1';
+    bytes
+}
+
 fn seed_installed_kernel(home: &Path) {
     let boot = home.join(".ww/fhs/boot");
     std::fs::create_dir_all(&boot).expect("create installed boot directory");
@@ -2662,6 +2685,7 @@ async fn invalid_selected_kernel_fails_without_installed_or_embedded_fallback() 
     for (case, bytes) in [
         ("malformed", b"not a WebAssembly component".to_vec()),
         ("incompatible", incompatible),
+        ("missing initialize", kernel_without_boot_export()),
         ("oversized", vec![0; 8 * 1024 * 1024 + 1]),
     ] {
         let bad_kernel = tempfile::NamedTempFile::new().unwrap();
@@ -2677,6 +2701,14 @@ async fn invalid_selected_kernel_fails_without_installed_or_embedded_fallback() 
         let (exit, _) = wait_for_exit_without_readiness(&client, admin_addr, &mut node).await;
         let logs = node.logs();
         assert!(!exit.success(), "{case} selected kernel booted\n{logs}");
+        if case == "missing initialize" {
+            assert!(
+                logs.contains(
+                    "kernel must export function wetware:kernel-runtime/boot@1.0.0#initialize"
+                ),
+                "missing ABI diagnostic: {logs}"
+            );
+        }
         assert!(
             logs.contains("kernel"),
             "kernel failure not identified: {logs}"

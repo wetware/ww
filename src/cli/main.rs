@@ -1966,6 +1966,9 @@ system::export!({iface_name}Guest);
                         Ok(ww::kernel::Outcome::Exited(code)) => {
                             tracing::error!(code, epoch, "Kernel generation exited with failure");
                         }
+                        Ok(ww::kernel::Outcome::StartupFailed(failure)) => {
+                            eprintln!("PID0 startup failed: {failure}");
+                        }
                         Ok(ww::kernel::Outcome::Terminated) => {
                             tracing::error!(
                                 epoch,

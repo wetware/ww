@@ -60,7 +60,9 @@ The same prepared root and kernel enter generation construction.
 Kernel selection verifies UnixFS blocks and rejects symlinks, unsupported types,
 invalid traversal, and logical components larger than 8 MiB. Static validation
 uses the canonical Wasmtime engine and shared native P3 validator. The validator
-requires transport `open`, readiness `kernel-ready`, and native command exports.
+requires transport `open`, readiness `kernel-ready`, the synchronous
+`wetware:kernel-runtime/boot@1.0.0#initialize: func() -> result` export,
+and the native P3 command export.
 Preparation does not execute guest code, grant root authority, or publish current
 identity. Structural validation does not prove runtime graft or readiness.
 
@@ -77,7 +79,15 @@ Installation consumes authenticated release payloads. A valid image can inherit 
 missing kernel from the baseline through composition. Invalid selected content
 never triggers fallback.
 
-The Rust PID0 follows one straight-line sequence for each generation:
+After generation admission, the Host starts one 30-second monotonic deadline
+before the initial fuel decision. The existing five-second instantiation limit
+also applies. The Host calls `initialize` exactly once in the new Store.
+The packaged kernel initializes logging and parses the optional command grant.
+An `ok` result permits the Host to enter `wasi:cli/run@0.3.0#run` in the same
+Store. The deadline stays active until the first successful readiness commit.
+Termination and timeout use the generation's existing worker and cleanup owners.
+
+Inside `run`, the Rust PID0 follows this sequence:
 
 1. Call `Membrane.graft()` once.
 2. If the graft supplies an HTTP listener, load `$WW_ROOT/bin/status.wasm`
@@ -91,6 +101,25 @@ The Rust PID0 follows one straight-line sequence for each generation:
 
 PID0 does not poll for stale epochs and does not re-graft. The Host owns epoch
 awareness, PID0 termination, and PID0 replacement.
+
+### R2 boot qualification
+
+Build the candidate FHS with `make fhs`. Inspect the staged kernel with
+`wasm-tools component wit target/fhs/boot/kernel.wasm`. With a disposable
+Kubo 0.33.0 at `WW_TEST_KUBO_ADDR`, run
+`cargo test --locked --test pid0_e2e -- --test-threads=1`. The suite covers
+installed boot, failed startup, epoch replacement and recovery. Run
+`python3 tests/test_cli_run.py` for the packaged command grant and recipient
+authentication. The Rust kernel configures these services directly. It does
+not evaluate `init.glia`. The Host does not probe readiness with a second
+`Membrane.graft()` (#524).
+
+For managed native replacement, select two distinct reviewed Host revisions
+that support this boot ABI. Verify the retained installed FHS starts on both.
+Record the Host revisions, kernel digest, cold and repeated time to
+`/readyz`, a successful `/status` request, authenticated command behavior,
+and forward and rollback results. A pre-contract installed kernel fails static
+validation on the R2 Host.
 
 The spawn lattice is deliberately small:
 

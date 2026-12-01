@@ -11,12 +11,16 @@
   (core func $task-return (canon task.return (result (result))))
   (core module $noop
     (import "" "task-return" (func $task-return (param i32)))
+    (func (export "initialize") (result i32) i32.const 0)
     (func (export "run")
       i32.const 0
       call $task-return))
   (core instance $instance
     (instantiate $noop
       (with "" (instance (export "task-return" (func $task-return))))))
+  (func $initialize (result (result)) (canon lift (core func $instance "initialize")))
+  (instance (export (interface "wetware:kernel-runtime/boot@1.0.0"))
+    (export "initialize" (func $initialize)))
   (func $run async (result (result))
     (canon lift (core func $instance "run") async))
   (instance (export (interface "wasi:cli/run@0.3.0"))

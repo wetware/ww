@@ -27,6 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Withdraw queued native P3 file reads, writes, and appends when their initiating
   Cell closes. Entered native work retains ownership through actual completion
   and late failure reporting (#905).
+- Require R2 kernels to export bounded PID0 initialization. The Host checks the
+  component before execution and waits up to 30 seconds for the first generation
+  readiness commit after admission (#903).
 - Withdraw queued Cell-owned VAT negotiations when the Cell closes or its dial
   caller drops. After handler claim, retain the admission charge through native
   completion and worker join. Sibling dials keep their connection (#785).
