@@ -38,6 +38,10 @@ pub enum FilesystemOperation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FsTestStage {
     Started,
+    NativeEntered,
+    NativeEntryDenied,
+    StreamOwnerCheck,
+    AbandonedErrorRecorded,
     BlockingSubmitted,
     DirectoryEntry,
     BeforePublish,
@@ -996,6 +1000,10 @@ impl<T> Drop for FsResultEnvelope<T> {
 }
 
 impl FsScope {
+    pub(crate) fn same_root(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     pub fn cancellation(&self) -> FsCancellation {
         FsCancellation {
             state: Arc::downgrade(&self.state),

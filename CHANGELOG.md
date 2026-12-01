@@ -148,6 +148,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Cancel a Cell's pending Kubo file reads when its filesystem root closes.
+  Settle accepted writes before removing private staging files, and check the
+  root again before publishing a completed file (#906).
+
 - Terminating a Cell cancels its pending Kubo directory listing and releases
   its logical permit after the local request is disposed. Sibling Cells and
   Host prewarm can finish their own listings for the same CID (#785).

@@ -66,34 +66,59 @@ fn ipfs_filesystem(state: &mut ComponentRunStates) -> IpfsFilesystemView<'_> {
 }
 
 /// Ownership carried by Wasmtime for exactly one native filesystem operation
-/// or P3 stream session. Field order is deliberate: L and F are released
-/// before the final actual-work receipt can make the root cleanup-ready.
+/// or P3 stream session. Generation backing and capacity drop before the final
+/// work receipt can make the initiating root ready for cleanup.
 struct NativeFsLease {
+    _generation: Option<cache::StagedContentLease>,
     _logical: cache::LogicalIoPermit,
     _producer: cache::ForegroundProducerPermit,
     work: cache::FsWorkToken,
     cancellation: cache::FsCancellation,
+    #[cfg(any(test, feature = "test-support"))]
+    test_scope: cache::FsScope,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl NativeFsLease {
+    fn materialized_stream_event(&self, stage: cache::FsTestStage) {
+        if self._generation.is_some() {
+            self.test_scope
+                .test_event(cache::FilesystemOperation::DescriptorOpen, stage, None);
+        }
+    }
 }
 
 impl FilesystemStreamOwner for NativeFsLease {
     fn is_cancelled(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        self.materialized_stream_event(cache::FsTestStage::StreamOwnerCheck);
         self.cancellation.is_cancelled()
     }
 
     fn try_enter(&self) -> bool {
-        self.cancellation.try_accept_commit()
+        let accepted = self.cancellation.try_accept_commit();
+        #[cfg(any(test, feature = "test-support"))]
+        self.materialized_stream_event(if accepted {
+            cache::FsTestStage::NativeEntered
+        } else {
+            cache::FsTestStage::NativeEntryDenied
+        });
+        accepted
     }
 
     fn abandoned_error(&self, error: &str) {
         self.work.record_abandoned_failure(format!(
             "native filesystem stream failed after its result receiver closed: {error}"
         ));
+        #[cfg(any(test, feature = "test-support"))]
+        self.materialized_stream_event(cache::FsTestStage::AbandonedErrorRecorded);
     }
 }
 
 fn admit_native_filesystem_operation(
     resources: &Arc<cache::CellResources>,
     filesystem_scope: &cache::FsScope,
+    generation: Option<cache::StagedContentLease>,
 ) -> Result<WasiFilesystemOperation, FilesystemOperationError> {
     let cancellation = filesystem_scope.cancellation();
     let logical = resources
@@ -107,6 +132,9 @@ fn admit_native_filesystem_operation(
         .try_foreground()
         .map_err(|_| FilesystemOperationError::Rejected)?;
     Ok(WasiFilesystemOperation::with_stream_owner(NativeFsLease {
+        _generation: generation,
+        #[cfg(any(test, feature = "test-support"))]
+        test_scope: filesystem_scope.clone(),
         _logical: logical,
         _producer: producer,
         work,
@@ -122,7 +150,7 @@ pub(crate) fn install_native_filesystem_hook(
     filesystem_scope: cache::FsScope,
 ) {
     builder.filesystem_operation_hook(move || {
-        admit_native_filesystem_operation(&resources, &filesystem_scope)
+        admit_native_filesystem_operation(&resources, &filesystem_scope, None)
     });
 }
 
@@ -305,12 +333,6 @@ impl PreparedDescriptor {
     }
 }
 
-// Release generation ownership before admission's final actual-work receipt.
-struct GenerationOperation {
-    _generation: Option<cache::StagedContentLease>,
-    _admission: WasiFilesystemOperation,
-}
-
 fn open_read_only_path(
     path: &std::path::Path,
     lease: Option<cache::StagedContentLease>,
@@ -324,11 +346,8 @@ fn open_read_only_path(
     // is temporary: only the prepared result and issued descriptors retain it.
     let mut attachment = WasiFilesystemCtx::default();
     attachment.set_operation_hook(move || {
-        let admission = admit_native_filesystem_operation(&resources, &filesystem_scope)?;
-        Ok(WasiFilesystemOperation::new(GenerationOperation {
-            _generation: lease.clone(),
-            _admission: admission,
-        }))
+        // A lifetime-only outer operation would mask the stream owner's callbacks.
+        admit_native_filesystem_operation(&resources, &filesystem_scope, lease.clone())
     });
     let metadata = std::fs::metadata(path).map_err(|_| MaterializeError::Io)?;
     let descriptor = if metadata.is_dir() {
@@ -477,10 +496,13 @@ async fn materialize_cache_path(
     ),
     MaterializeError,
 > {
+    let cancellation = filesystem_scope.cancellation();
+    check_filesystem_cancellation(&cancellation)?;
     cache
         .ensure_in(filesystem_scope, &logical, cid)
         .await
         .map_err(materialization_error)?;
+    check_filesystem_cancellation(&cancellation)?;
     match cache {
         cache::CacheMode::Shared(shared) => {
             let staged = shared
@@ -506,11 +528,12 @@ async fn materialize_cache_path(
             let check_path = path.clone();
             let exists = transaction
                 .run_blocking(cache::FilesystemOperation::DescriptorOpen, move || {
-                    check_path.exists()
+                    check_filesystem_cancellation(&cancellation)?;
+                    Ok(check_path.exists())
                 })
                 .await
                 .map_err(|_| MaterializeError::Io)?
-                .into_inner();
+                .into_inner()?;
             if !exists {
                 match subpath {
                     Some(subpath) => {
@@ -562,17 +585,15 @@ async fn materialize_resolved_descriptor(
                 tracing::warn!(%canonical_cid, ?error, "CidTree cache materialization failed");
                 error
             })?;
-            let resources = Arc::clone(resources);
-            let filesystem_scope = filesystem_scope.clone();
-            transaction
-                .run_blocking(cache::FilesystemOperation::DescriptorOpen, move || {
-                    if !staging_path.exists() {
-                        return Err(MaterializeError::Io);
-                    }
-                    open_read_only_path(&staging_path, lease, resources, filesystem_scope)
-                })
-                .await
-                .map_err(|_| MaterializeError::Io)
+            open_materialized_file(
+                transaction,
+                filesystem_scope,
+                resources,
+                staging_path,
+                lease,
+                MaterializeError::Io,
+            )
+            .await
         }
         ResolvedNode::CidDir { cid } => {
             let cancellation = filesystem_scope.cancellation();
@@ -624,14 +645,14 @@ async fn materialize_resolved_descriptor(
                 })
                 .await?;
             }
-            check_directory_cancellation(&cancellation)?;
+            check_filesystem_cancellation(&cancellation)?;
             #[cfg(any(test, feature = "test-support"))]
             let descriptor_scope = filesystem_scope.clone();
             let resources = Arc::clone(resources);
             let filesystem_scope = filesystem_scope.clone();
             transaction
                 .run_blocking(cache::FilesystemOperation::DescriptorOpen, move || {
-                    check_directory_cancellation(&cancellation)?;
+                    check_filesystem_cancellation(&cancellation)?;
                     #[cfg(any(test, feature = "test-support"))]
                     descriptor_scope.test_event(
                         cache::FilesystemOperation::DescriptorOpen,
@@ -652,7 +673,7 @@ async fn submit_directory_build(
     cancellation: &cache::FsCancellation,
     build: impl FnOnce() -> Result<(), MaterializeError> + Send + 'static,
 ) -> Result<(), MaterializeError> {
-    check_directory_cancellation(cancellation)?;
+    check_filesystem_cancellation(cancellation)?;
     transaction
         .run_directory_build(scope, build)
         .await
@@ -660,7 +681,7 @@ async fn submit_directory_build(
         .into_inner()
 }
 
-fn check_directory_cancellation(
+fn check_filesystem_cancellation(
     cancellation: &cache::FsCancellation,
 ) -> Result<(), MaterializeError> {
     if cancellation.is_cancelled() {
@@ -710,9 +731,9 @@ fn build_directory(
     #[cfg(test)] mut build_hook: Option<tests::DirectoryBuildHook>,
     #[cfg(test)] cleanup_hook: Option<tests::DirectoryCleanupHook>,
 ) -> Result<(), MaterializeError> {
-    check_directory_cancellation(&cancellation)?;
+    check_filesystem_cancellation(&cancellation)?;
     std::fs::create_dir_all(&staging_root).map_err(|_| MaterializeError::Io)?;
-    check_directory_cancellation(&cancellation)?;
+    check_filesystem_cancellation(&cancellation)?;
     let temporary = tempfile::Builder::new()
         .prefix(".cid-dir-")
         .tempdir_in(&staging_root)
@@ -724,7 +745,7 @@ fn build_directory(
         cleanup_hook,
     };
     for entry in entries {
-        check_directory_cancellation(&cancellation)?;
+        check_filesystem_cancellation(&cancellation)?;
         if !is_confined_relative_path(&entry.name)
             || std::path::Path::new(&entry.name).components().count() != 1
         {
@@ -738,7 +759,7 @@ fn build_directory(
             }
             _ => {
                 let file = std::fs::File::create(entry_path).map_err(|_| MaterializeError::Io)?;
-                check_directory_cancellation(&cancellation)?;
+                check_filesystem_cancellation(&cancellation)?;
                 file.set_len(entry.size).map_err(|_| MaterializeError::Io)?;
             }
         }
@@ -854,14 +875,43 @@ async fn materialize_ipfs_descriptor_in(
                 tracing::warn!(cid = %ipfs_path.cid, subpath = %ipfs_path.subpath, ?error, "IPFS cache materialization failed");
                 error
             })?;
+    open_materialized_file(
+        transaction,
+        filesystem_scope,
+        resources,
+        target_path,
+        lease,
+        MaterializeError::NoEntry,
+    )
+    .await
+}
+
+async fn open_materialized_file(
+    transaction: cache::ForegroundTransaction,
+    filesystem_scope: &cache::FsScope,
+    resources: &Arc<cache::CellResources>,
+    path: std::path::PathBuf,
+    lease: Option<cache::StagedContentLease>,
+    missing: MaterializeError,
+) -> Result<cache::FsResultEnvelope<Result<PreparedDescriptor, MaterializeError>>, MaterializeError>
+{
+    let cancellation = filesystem_scope.cancellation();
+    check_filesystem_cancellation(&cancellation)?;
     let resources = Arc::clone(resources);
     let filesystem_scope = filesystem_scope.clone();
     transaction
         .run_blocking(cache::FilesystemOperation::DescriptorOpen, move || {
-            if !target_path.exists() {
-                return Err(MaterializeError::NoEntry);
+            check_filesystem_cancellation(&cancellation)?;
+            #[cfg(any(test, feature = "test-support"))]
+            filesystem_scope.test_event(
+                cache::FilesystemOperation::DescriptorOpen,
+                cache::FsTestStage::Started,
+                None,
+            );
+            if !path.exists() {
+                return Err(missing);
             }
-            open_read_only_path(&target_path, lease, resources, filesystem_scope)
+            open_read_only_path(&path, lease, resources, filesystem_scope)
         })
         .await
         .map_err(|_| MaterializeError::Io)
@@ -1643,16 +1693,16 @@ mod tests {
         let (scope, scope_owner, scope_finalizer, completion) =
             host.try_filesystem_scope().unwrap();
 
-        let operation = admit_native_filesystem_operation(&resources, &scope).unwrap();
+        let operation = admit_native_filesystem_operation(&resources, &scope, None).unwrap();
         let native_worker = operation.clone();
         drop(operation);
         assert!(matches!(
-            admit_native_filesystem_operation(&resources, &scope),
+            admit_native_filesystem_operation(&resources, &scope, None),
             Err(FilesystemOperationError::Rejected)
         ));
 
         drop(native_worker);
-        let replacement = admit_native_filesystem_operation(&resources, &scope).unwrap();
+        let replacement = admit_native_filesystem_operation(&resources, &scope, None).unwrap();
         drop(replacement);
         drop(scope_owner);
         drop(scope_finalizer);
@@ -2241,6 +2291,75 @@ mod tests {
             }
             assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 2);
         }
+    }
+
+    #[test]
+    fn file_descriptor_close_before_entry_or_after_acceptance() {
+        use futures::FutureExt;
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            for close_before_entry in [true, false] {
+                let fs = TestFilesystem::new();
+                let transaction = fs
+                    .resources
+                    .host()
+                    .try_cleanup_transaction(fs.resources.try_logical_io().unwrap(), &[&fs.scope])
+                    .unwrap();
+                let owner = Arc::new(std::sync::Mutex::new(Some(fs._scope_owner)));
+                let at_entry = Arc::clone(&owner);
+                fs.scope.set_test_hook(Arc::new(move |event| {
+                    if event.operation == cache::FilesystemOperation::DescriptorOpen
+                        && event.stage == cache::FsTestStage::Started
+                    {
+                        drop(at_entry.lock().unwrap().take());
+                    }
+                }));
+                // Occupy the sole blocking worker before the caller queues the open.
+                let (entered, waiting) = tokio::sync::oneshot::channel();
+                let (release, gate) = std::sync::mpsc::channel();
+                let worker = tokio::task::spawn_blocking(move || {
+                    entered.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                });
+                waiting.await.unwrap();
+                let call = open_materialized_file(
+                    transaction,
+                    &fs.scope,
+                    &fs.resources,
+                    file.path().to_owned(),
+                    None,
+                    MaterializeError::NoEntry,
+                );
+                tokio::pin!(call);
+                assert!(futures::poll!(&mut call).is_pending());
+                if close_before_entry {
+                    drop(owner.lock().unwrap().take());
+                }
+                release.send(()).unwrap();
+                worker.await.unwrap();
+                let envelope = call.await.unwrap();
+                assert!(fs.scope.cancellation().is_cancelled());
+                assert!(fs.completion.wait().now_or_never().is_none());
+                envelope.install(|result| {
+                    if close_before_entry {
+                        assert!(matches!(result, Err(MaterializeError::Cancelled)));
+                    } else {
+                        assert!(result.is_ok());
+                    }
+                });
+                tokio::time::timeout(Duration::from_secs(10), fs.completion.wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        });
     }
 
     #[test]
@@ -3442,13 +3561,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let operation = admit_native_filesystem_operation(&fs.resources, &fs.scope).unwrap();
+        let operation = admit_native_filesystem_operation(&fs.resources, &fs.scope, None).unwrap();
         assert!(matches!(
-            admit_native_filesystem_operation(&fs.resources, &fs.scope),
+            admit_native_filesystem_operation(&fs.resources, &fs.scope, None),
             Err(FilesystemOperationError::Rejected)
         ));
         drop(operation);
-        let operation = admit_native_filesystem_operation(&fs.resources, &fs.scope).unwrap();
+        let operation = admit_native_filesystem_operation(&fs.resources, &fs.scope, None).unwrap();
         drop(operation);
         let (generation_path, completion) = shared.test_generation(&first).unwrap();
         let cache_completion = shared.completion();

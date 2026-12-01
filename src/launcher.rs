@@ -890,7 +890,11 @@ fn read_limit(limit: system_capnp::fuel_limit::Reader<'_>) -> capnp::Result<Opti
 
 #[cfg(test)]
 mod tests {
+    mod download;
+    mod kubo;
     mod listing;
+    #[cfg(unix)]
+    mod materialized_stream;
     mod queued_stream;
 
     use super::*;
@@ -967,6 +971,14 @@ mod tests {
         filesystem: &cell::FilesystemOwnership,
         fetch_gate: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> (tempfile::TempDir, Arc<cell::vfs::CidTree>, cache::CacheMode) {
+        let (staging, tree) = native_fixture_tree(filesystem);
+        let cache = native_fixture_cache(filesystem, fetch_gate).await;
+        (staging, tree, cache)
+    }
+
+    fn native_fixture_tree(
+        filesystem: &cell::FilesystemOwnership,
+    ) -> (tempfile::TempDir, Arc<cell::vfs::CidTree>) {
         let staging = tempfile::TempDir::new().unwrap();
         let nested_file = native_fixture_cid(11);
         let root_entries = vec![
@@ -1012,8 +1024,7 @@ mod tests {
             Arc::clone(filesystem.test_resources().host()),
             filesystem.test_scope().clone(),
         ));
-        let cache = native_fixture_cache(filesystem, fetch_gate).await;
-        (staging, tree, cache)
+        (staging, tree)
     }
 
     async fn native_fixture_cache(

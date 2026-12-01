@@ -439,6 +439,24 @@ impl exports::wasi::cli::run::Guest for Fixture {
                     return Err(());
                 }
             }
+            Some(mode @ ("materialized-read" | "materialized-read-error")) => {
+                let preopens = wasip3::filesystem::preopens::get_directories();
+                let root = &preopens.iter().find(|(_, path)| path == "/").unwrap().0;
+                let file = open_file(root, "known.txt").await;
+                signal_ready_and_wait();
+                // The invalid offset drives a real read error on the Unix fixture.
+                let offset = if mode == "materialized-read-error" {
+                    u64::MAX
+                } else {
+                    0
+                };
+                let (reader, status) = file.read_via_stream(offset);
+                let (bytes, result) = futures::join!(read_to_end(reader), async { status.await });
+                result.map_err(|_| ())?;
+                if bytes != b"lazy image bytes" {
+                    return Err(());
+                }
+            }
             Some(
                 mode @ ("queued-write" | "queued-append" | "queued-read" | "before-read"
                 | "before-write" | "before-append"),

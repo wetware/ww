@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use cache::{PathWriteNotOwned, PathWriteSourcePanic};
+use cache::{FsCancellation, PathWriteNotOwned, PathWriteScope, PathWriteSourcePanic};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 pub mod car;
@@ -44,6 +44,8 @@ pub struct HttpClient {
     pub(crate) base_url: String,
     #[cfg(feature = "test-support")]
     listing_body_pending: Option<Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    cat_error_response: Option<Arc<tokio::sync::Notify>>,
 }
 
 enum PumpFailure {
@@ -69,28 +71,73 @@ trait LocalFilePump: Send {
 struct HttpFilePump<'a> {
     client: &'a HttpClient,
     path: &'a str,
+    cancellation: Option<&'a FsCancellation>,
+}
+
+fn file_transfer_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "file transfer root closed")
+}
+
+// Only use this for reads. Dropping a local file operation can discard the
+// evidence required to determine whether it created a path or submitted I/O.
+async fn read_while_open<T, E: Into<anyhow::Error>>(
+    cancellation: Option<&FsCancellation>,
+    read: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    if let Some(cancellation) = cancellation {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(file_transfer_closed().into()),
+            result = read => result.map_err(Into::into),
+        }
+    } else {
+        read.await.map_err(Into::into)
+    }
+}
+
+async fn write_file_chunk(
+    file: &mut tokio::fs::File,
+    mut chunk: &[u8],
+    cancellation: Option<&FsCancellation>,
+) -> io::Result<()> {
+    // Limit the bytes one acceptance can authorize, including when Tokio is
+    // still waiting for the preceding write on this file.
+    const MAX_WRITE_BYTES: usize = 64 * 1024;
+    let Some(cancellation) = cancellation else {
+        return file.write_all(chunk).await;
+    };
+    while !chunk.is_empty() {
+        if !cancellation.try_accept_commit() {
+            return Err(file_transfer_closed());
+        }
+        let count = file
+            .write(&chunk[..chunk.len().min(MAX_WRITE_BYTES)])
+            .await?;
+        if count == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        chunk = &chunk[count..];
+    }
+    Ok(())
 }
 
 #[async_trait]
 impl LocalFilePump for HttpFilePump<'_> {
     async fn pump(self, file: &mut tokio::fs::File) -> std::result::Result<u64, PumpFailure> {
-        let mut response = self.client.cat_response(self.path).await.map_err(|error| {
-            PumpFailure::Source(error.context(format!(
-                "Failed to start streaming IPFS content from {}",
-                self.path
-            )))
-        })?;
+        let mut response = read_while_open(self.cancellation, self.client.cat_response(self.path))
+            .await
+            .with_context(|| format!("Failed to start streaming IPFS content from {}", self.path))
+            .map_err(PumpFailure::Source)?;
         let mut total = 0u64;
         loop {
-            let chunk = response
-                .chunk()
+            let chunk = read_while_open(self.cancellation, response.chunk())
                 .await
                 .with_context(|| format!("Failed to read streaming chunk from {}", self.path))
                 .map_err(PumpFailure::Source)?;
             let Some(chunk) = chunk else {
                 return Ok(total);
             };
-            file.write_all(&chunk)
+            write_file_chunk(file, &chunk, self.cancellation)
                 .await
                 .with_context(|| format!("Failed writing streaming chunk from {}", self.path))
                 .map_err(PumpFailure::Sink)?;
@@ -209,18 +256,31 @@ where
     }
 }
 
-async fn open_exclusive_write_only(dst: &Path) -> Result<tokio::fs::File> {
+async fn open_exclusive_write_only(
+    dst: &Path,
+    write: Option<&PathWriteScope>,
+) -> Result<tokio::fs::File> {
     if let Some(parent) = dst.parent() {
+        if let Some(write) = write {
+            write.try_accept_create()?;
+        }
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|error| PathWriteNotOwned::new(anyhow::Error::from(error)))?;
     }
-    tokio::fs::OpenOptions::new()
+    if let Some(write) = write {
+        write.try_accept_create()?;
+    }
+    let file = tokio::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(dst)
         .await
-        .map_err(|error| PathWriteNotOwned::new(anyhow::Error::from(error)).into())
+        .map_err(|error| PathWriteNotOwned::new(anyhow::Error::from(error)))?;
+    if let Some(write) = write {
+        write.created();
+    }
+    Ok(file)
 }
 
 /// A non-success response from Kubo's HTTP API.
@@ -570,6 +630,8 @@ impl HttpClient {
             base_url: ipfs_url.trim_end_matches('/').to_string(),
             #[cfg(feature = "test-support")]
             listing_body_pending: None,
+            #[cfg(test)]
+            cat_error_response: None,
         }
     }
 
@@ -588,6 +650,11 @@ impl HttpClient {
             .with_context(|| format!("Failed to connect to IPFS node at {}", self.base_url))?;
 
         if !response.status().is_success() {
+            #[cfg(test)]
+            if let Some(entered) = &self.cat_error_response {
+                entered.notify_one();
+            }
+
             return Err(
                 KuboApiError::from_response(format!("IPFS cat (path: {path})"), response)
                     .await
@@ -644,9 +711,17 @@ impl HttpClient {
     /// Exclusively creates `dst` and returns only after every accepted local
     /// write reaches terminal state. This does not provide `fsync` durability.
     pub async fn cat_to_path(&self, path: &str, dst: &Path) -> Result<()> {
-        let file = open_exclusive_write_only(dst).await?;
-        let mut terminal = TokioFileTerminal;
-        finish_local_file_write(file, HttpFilePump { client: self, path }, &mut terminal).await
+        self.cat_file(path, dst, None).await
+    }
+
+    async fn cat_file(&self, path: &str, dst: &Path, write: Option<&PathWriteScope>) -> Result<()> {
+        let file = open_exclusive_write_only(dst, write).await?;
+        let pump = HttpFilePump {
+            client: self,
+            path,
+            cancellation: write.map(PathWriteScope::cancellation),
+        };
+        finish_local_file_write(file, pump, &mut TokioFileTerminal).await
     }
 
     /// Fetch an IPFS directory and extract it to a local path.
@@ -1598,6 +1673,260 @@ mod tests {
         assert_eq!(std::fs::read(destination).unwrap(), body.as_bytes());
     }
 
+    #[tokio::test]
+    async fn scoped_cat_cancels_with_headers_or_error_body_withheld() {
+        use cache::Pinner;
+        let cid: cid::Cid = "bafkreigh2akiscaildcw453gm7nmiv5df6b5u3rtmw3klhyxqqzkjureme"
+            .parse()
+            .unwrap();
+        let (driver, host) = cache::HostFsOwner::start(
+            tokio::runtime::Handle::current(),
+            cache::HostLimits::default(),
+        )
+        .unwrap();
+        for (with_error_body, subpath) in [(false, None), (true, Some("dir/file"))] {
+            let (scope, owner, finalizer, _) = host.try_filesystem_scope().unwrap();
+            let write = cache::PathWriteScope::new(scope.cancellation());
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("part");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
+            let response = Arc::new(tokio::sync::Notify::new());
+            client.cat_error_response = Some(Arc::clone(&response));
+            let (release, released) = oneshot::channel();
+            let (received, request) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut stream).await;
+                let path = match subpath {
+                    None => format!("/ipfs/{cid}"),
+                    Some(subpath) => format!("/ipfs/{cid}/{subpath}"),
+                };
+                assert_eq!(
+                    request.lines().next().unwrap(),
+                    format!("POST /api/v0/cat?arg={path} HTTP/1.1"),
+                );
+                received.send(()).unwrap();
+                if with_error_body {
+                    stream
+                        .write_all(b"HTTP/1.1 500 Error\r\nContent-Length: 2\r\n\r\nx")
+                        .await
+                        .unwrap();
+                }
+                released.await.unwrap();
+            });
+
+            let transfer = match subpath {
+                None => client.fetch_to_path_scoped(&cid, &path, &write),
+                Some(subpath) => client.fetch_path_to_path_scoped(&cid, subpath, &path, &write),
+            };
+            tokio::pin!(transfer);
+            let backend_ready = async {
+                request.await.unwrap();
+                if with_error_body {
+                    response.notified().await;
+                }
+            };
+            tokio::select! {
+                () = backend_ready => {},
+                result = &mut transfer => panic!("transfer returned before gate: {result:?}"),
+                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("backend did not reach gate"),
+            }
+            assert!(write.owns_path());
+            drop(owner);
+            let error = tokio::time::timeout(Duration::from_secs(5), transfer)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(error.chain().any(|cause| cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::Interrupted)));
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+            release.send(()).unwrap();
+            server.await.unwrap();
+            finalizer.run().await.unwrap();
+        }
+        driver.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preclosed_cat_reports_unowned_and_skips_parent_creation() {
+        let (driver, host) = cache::HostFsOwner::start(
+            tokio::runtime::Handle::current(),
+            cache::HostLimits::default(),
+        )
+        .unwrap();
+        let (scope, owner, finalizer, _) = host.try_filesystem_scope().unwrap();
+        let write = cache::PathWriteScope::new(scope.cancellation());
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("absent");
+        drop(owner);
+
+        let client = HttpClient::new("http://127.0.0.1:1".into());
+        let error = client
+            .cat_file("/ipfs/test", &parent.join("part"), Some(&write))
+            .await
+            .unwrap_err();
+        assert!(error.is::<PathWriteNotOwned>());
+        assert!(!write.owns_path());
+        assert!(!parent.exists());
+        finalizer.run().await.unwrap();
+        driver.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn accepted_exclusive_create_observes_ownership_after_closure() {
+        use cache::Pinner;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (driver, host) = cache::HostFsOwner::start(
+                tokio::runtime::Handle::current(),
+                cache::HostLimits::default(),
+            )
+            .unwrap();
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let client = HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
+            let cid = "bafkreigh2akiscaildcw453gm7nmiv5df6b5u3rtmw3klhyxqqzkjureme"
+                .parse()
+                .unwrap();
+
+            for preexisting in [false, true] {
+                let (scope, owner, finalizer, _) = host.try_filesystem_scope().unwrap();
+                let write = cache::PathWriteScope::new(scope.cancellation());
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("part");
+                if preexisting {
+                    std::fs::write(&path, b"foreign").unwrap();
+                }
+                let transfer = client.fetch_to_path_scoped(&cid, &path, &write);
+                tokio::pin!(transfer);
+
+                // Queue parent setup behind the first blocker. The second
+                // blocker runs after setup returns, before we poll the writer
+                // again. That next poll accepts and queues the exclusive open.
+                let timeout = Duration::from_secs(5);
+                let (setup_release, setup_wait) = std::sync::mpsc::channel();
+                let (setup_enter, setup_entered) = oneshot::channel();
+                let setup_blocker = tokio::task::spawn_blocking(move || {
+                    setup_enter.send(()).unwrap();
+                    setup_wait.recv_timeout(timeout).unwrap();
+                });
+                tokio::time::timeout(timeout, setup_entered)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(futures::poll!(&mut transfer).is_pending());
+                let (open_release, open_wait) = std::sync::mpsc::channel();
+                let (open_enter, open_entered) = oneshot::channel();
+                let open_blocker = tokio::task::spawn_blocking(move || {
+                    open_enter.send(()).unwrap();
+                    open_wait.recv_timeout(timeout).unwrap();
+                });
+                setup_release.send(()).unwrap();
+                setup_blocker.await.unwrap();
+                tokio::time::timeout(timeout, open_entered)
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+                assert!(futures::poll!(&mut transfer).is_pending());
+                drop(owner);
+                assert!(futures::poll!(&mut transfer).is_pending());
+                assert_eq!(path.exists(), preexisting);
+                assert!(!write.owns_path());
+
+                open_release.send(()).unwrap();
+                let error = tokio::time::timeout(timeout, transfer)
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                open_blocker.await.unwrap();
+                assert_eq!(write.owns_path(), !preexisting);
+                assert_eq!(error.is::<PathWriteNotOwned>(), preexisting);
+                let cause = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<io::Error>())
+                    .unwrap();
+                if preexisting {
+                    assert_eq!(cause.kind(), io::ErrorKind::AlreadyExists);
+                    assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
+                } else {
+                    assert_eq!(cause.kind(), io::ErrorKind::Interrupted);
+                    assert!(std::fs::read(&path).unwrap().is_empty());
+                }
+                assert_eq!(
+                    listener.accept().unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                finalizer.run().await.unwrap();
+            }
+            driver.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn scoped_file_write_orders_each_short_write_against_root_closure() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (driver, host) = cache::HostFsOwner::start(
+                tokio::runtime::Handle::current(),
+                cache::HostLimits::default(),
+            )
+            .unwrap();
+
+            for close_first in [true, false] {
+                let (scope, owner, finalizer, _) = host.try_filesystem_scope().unwrap();
+                let cancellation = scope.cancellation();
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("part");
+                let mut file = fresh_exclusive_file(&path);
+                file.set_max_buf_size(1);
+
+                let (entered_tx, entered_rx) = oneshot::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let worker = tokio::task::spawn_blocking(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+                entered_rx.await.unwrap();
+                assert_eq!(file.write(b"A").await.unwrap(), 1);
+                {
+                    let write = super::write_file_chunk(&mut file, b"BC", Some(&cancellation));
+                    tokio::pin!(write);
+                    if !close_first {
+                        // B is accepted, pending the preceding native write of A.
+                        assert!(futures::poll!(&mut write).is_pending());
+                    }
+                    drop(owner);
+                    if close_first {
+                        assert!(futures::poll!(&mut write).is_ready());
+                    }
+                    assert!(std::fs::read(&path).unwrap().is_empty());
+                    release_tx.send(()).unwrap();
+                    if !close_first {
+                        write.await.unwrap_err();
+                    }
+                }
+                file.flush().await.unwrap();
+                let expected: &[u8] = if close_first { b"A" } else { b"AB" };
+                assert_eq!(std::fs::read(path).unwrap(), expected);
+                worker.await.unwrap();
+                finalizer.run().await.unwrap();
+            }
+            driver.shutdown().await.unwrap();
+        });
+    }
+
     #[test]
     fn source_error_waits_for_an_accepted_real_tokio_file_write() {
         let error = run_accepted_write_failure(AcceptedPumpEnd::SourceError);
@@ -2311,6 +2640,30 @@ impl cache::Pinner for HttpClient {
             format!("/ipfs/{cid}/{subpath}")
         };
         self.cat_to_path(&path, dst).await
+    }
+
+    async fn fetch_to_path_scoped(
+        &self,
+        cid: &cid::Cid,
+        dst: &Path,
+        write: &PathWriteScope,
+    ) -> Result<()> {
+        self.cat_file(&format!("/ipfs/{cid}"), dst, Some(write))
+            .await
+    }
+
+    async fn fetch_path_to_path_scoped(
+        &self,
+        cid: &cid::Cid,
+        subpath: &str,
+        dst: &Path,
+        write: &PathWriteScope,
+    ) -> Result<()> {
+        if subpath.is_empty() {
+            return self.fetch_to_path_scoped(cid, dst, write).await;
+        }
+        self.cat_file(&format!("/ipfs/{cid}/{subpath}"), dst, Some(write))
+            .await
     }
 
     async fn size(&self, cid: &cid::Cid) -> Result<u64> {

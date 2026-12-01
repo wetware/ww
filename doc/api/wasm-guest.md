@@ -146,6 +146,12 @@ Host-internal Kubo operations and provider routing remain separate from guest
 content reads. `routing.finder` and `routing.announcer` exchange provider
 records; they do not read content bytes.
 
+When a Cell's filesystem root closes, the Host cancels that Cell's pending
+Kubo file reads. The Host settles accepted writes before removing private
+staging files. A file can still publish if the Host accepted its final rename
+before the root closed. Other Cells and Host callers can complete their own
+requests for the same CID.
+
 Host-derived capabilities retain their **epoch guards** and become invalid when
 the host advances its epoch. Repeated graft calls return the same authority
 surface; fresh authority requires explicit ancestor re-delegation

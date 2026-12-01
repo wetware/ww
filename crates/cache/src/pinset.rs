@@ -8,8 +8,8 @@ use std::time::Duration;
 use crate::arc::ArcInner;
 use crate::pinner::{PathWriteNotOwned, PathWriteSourcePanic, Pinner};
 use crate::{
-    CleanupRegistration, ForegroundTransaction, FsCompletion, FsFinalizer, FsOwner, FsScope,
-    FsWorkError, HostResources, LogicalIoPermit,
+    CleanupRegistration, ForegroundTransaction, FsCancellation, FsCompletion, FsFinalizer, FsOwner,
+    FsScope, FsWorkError, HostResources, LogicalIoPermit,
 };
 use anyhow::{Context, Result};
 use cid::Cid;
@@ -130,7 +130,9 @@ mod tests {
 
     struct NotOwnedPathPinner;
 
-    struct SourcePanicPathPinner;
+    struct SourcePanicPathPinner {
+        unwind_writer: bool,
+    }
 
     struct CancelledFetchPinner {
         started: Notify,
@@ -225,6 +227,9 @@ mod tests {
 
         async fn fetch_to_path(&self, _cid: &Cid, dst: &Path) -> Result<()> {
             std::fs::write(dst, b"partial")?;
+            if self.unwind_writer {
+                panic!("writer unwound without terminal return");
+            }
             let payload: &(dyn std::any::Any + Send) = &"source panic";
             Err(PathWriteSourcePanic::new(payload).into())
         }
@@ -889,7 +894,13 @@ mod tests {
 
     #[tokio::test]
     async fn path_source_panic_preserves_primary_rolls_back_and_poisons_root() {
-        let fixture = test_cache(Arc::new(SourcePanicPathPinner), 64).await;
+        let fixture = test_cache(
+            Arc::new(SourcePanicPathPinner {
+                unwind_writer: false,
+            }),
+            64,
+        )
+        .await;
         let directory = TempDir::new().unwrap();
         let destination = directory.path().join("rolled-back");
         let error = fixture
@@ -908,6 +919,42 @@ mod tests {
         drop(cache);
         assert!(completion.wait().await.is_err());
         drop(_host_owner);
+    }
+
+    #[tokio::test]
+    async fn missing_writer_return_fails_origin_without_unlinking_the_part() {
+        let TestCache { cache, _host_owner } = test_cache(
+            Arc::new(SourcePanicPathPinner {
+                unwind_writer: true,
+            }),
+            64,
+        )
+        .await;
+        let (origin, owner, finalizer, completion) = cache.host.try_filesystem_scope().unwrap();
+        let directory = TempDir::new().unwrap();
+        let destination = directory.path().join("unpublished");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let hook_attempts = Arc::clone(&attempts);
+        let _hook = MaterializationCleanupHookGuard::install(move |_| {
+            hook_attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let transaction = cache
+            .try_materialization_transaction(&origin, cache.host.try_logical_io().unwrap())
+            .unwrap();
+        assert!(cache
+            .fetch_to_path_in(&origin, &transaction, &cid(11), &destination)
+            .await
+            .is_err());
+        drop(transaction);
+        drop(owner);
+        assert!(finalizer.run().await.is_err());
+        assert!(completion.wait().await.is_err());
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        drop(cache);
+        _host_owner.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -1148,6 +1195,130 @@ mod tests {
         completion.wait().await.unwrap();
         assert!(pinner.finished.load(Ordering::SeqCst));
         assert!(!generation_path.exists());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn file_publication_is_ordered_against_exact_origin_close() {
+        for close_at in [
+            crate::FsTestStage::BeforePublish,
+            crate::FsTestStage::CommitAccepted,
+        ] {
+            let fixture = test_cache(MockPinner::new(&[(52, 4)]), 64).await;
+            let (origin, owner, finalizer, completion) =
+                fixture.cache.host.try_filesystem_scope().unwrap();
+            let staged = fixture
+                .cache
+                .staged_content_in(
+                    &origin,
+                    fixture.cache.host.try_logical_io().unwrap(),
+                    &cid(52),
+                )
+                .await
+                .unwrap();
+            let path = staged.content_path("");
+            let parts = staged.parts_path();
+            let owner = Mutex::new(Some(owner));
+            origin.set_test_hook(Arc::new(move |event| {
+                if event.operation == crate::FilesystemOperation::FileStage
+                    && event.stage == close_at
+                {
+                    drop(owner.lock().unwrap().take());
+                }
+            }));
+            let result = fixture.cache.materialize_staged(&staged, None).await;
+            let accepted = close_at == crate::FsTestStage::CommitAccepted;
+            assert_eq!(accepted, result.is_ok());
+            assert!(origin.cancellation().is_cancelled());
+            assert_eq!(accepted, path.exists());
+            if accepted {
+                assert_eq!(std::fs::read(path).unwrap(), vec![0; 4]);
+            }
+            assert_eq!(std::fs::read_dir(parts).unwrap().count(), 0);
+            drop(staged);
+            finalizer.run().await.unwrap();
+            completion.wait().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_failure_after_origin_closes_reports_failure_and_drains() {
+        let pinner = Arc::new(CancelledFetchPinner {
+            started: Notify::new(),
+            release: Notify::new(),
+            finished: AtomicBool::new(false),
+        });
+        let TestCache { cache, _host_owner } =
+            test_cache_with_backend_limit(pinner.clone(), 1, 3).await;
+        let (origin, owner, finalizer, completion) = cache.host.try_filesystem_scope().unwrap();
+        cache.ensure(&cid(50)).await.unwrap();
+        let resources =
+            crate::CellResources::new(Arc::clone(&cache.host), crate::CellLimits::new(1).unwrap());
+        let staged = cache
+            .staged_content_in(&origin, resources.try_logical_io().unwrap(), &cid(50))
+            .await
+            .unwrap();
+        let generation = staged.completion();
+        let generation_path = staged.lease.0.path.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let hook_attempts = Arc::clone(&attempts);
+        let (entered, rollback_entered) = tokio::sync::oneshot::channel();
+        let mut entered = Some(entered);
+        let (release, rollback_release) = std::sync::mpsc::channel();
+        let _hook = MaterializationCleanupHookGuard::install(move |_| {
+            if hook_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered.take().unwrap().send(()).unwrap();
+                rollback_release
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                Err(io::Error::other("injected inline rollback failure"))
+            } else {
+                Ok(())
+            }
+        });
+        let started = pinner.started.notified();
+        let waiter_cache = Arc::clone(&cache);
+        let waiter =
+            tokio::spawn(async move { waiter_cache.materialize_staged(&staged, None).await });
+        started.await;
+        cache.ensure(&cid(51)).await.unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        drop(owner);
+        assert!(futures::poll!(Box::pin(completion.wait())).is_pending());
+        pinner.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            rollback_entered.await.unwrap();
+            assert!(pinner.finished.load(Ordering::SeqCst));
+            assert_eq!(
+                resources.try_logical_io().unwrap_err().kind(),
+                crate::AdmissionKind::CellLogical
+            );
+            // The fixture admits two foreground producers. Rollback retains one.
+            let spare = cache.host.try_foreground().unwrap();
+            assert_eq!(
+                cache.host.try_foreground().unwrap_err().kind(),
+                crate::AdmissionKind::ForegroundProducer
+            );
+            drop(spare);
+            assert!(futures::poll!(Box::pin(completion.wait())).is_pending());
+            release.send(()).unwrap();
+            let error = completion.wait().await.unwrap_err();
+            assert!(resources.try_logical_io().is_ok());
+            assert!(error
+                .to_string()
+                .contains("injected inline rollback failure"));
+            assert!(finalizer.run().await.is_err());
+            generation.wait().await.unwrap();
+            assert!(!generation_path.exists());
+            let cache_completion = cache.completion();
+            drop(cache);
+            assert!(cache_completion.wait().await.is_err());
+            _host_owner.shutdown().await.unwrap();
+        })
+        .await
+        .expect("failed rollback must release generation, receipts and reaper");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -1726,6 +1897,7 @@ struct StagedContentGeneration {
 
 /// An accepted materialization publisher and its admitted filesystem work.
 pub struct StagedContent {
+    origin: FsScope,
     lease: StagedContentLease,
     transaction: ForegroundTransaction,
 }
@@ -1766,7 +1938,6 @@ impl StagedContentLease {
 
 struct MaterializationGuard {
     temporary_path: std::path::PathBuf,
-    committed: bool,
     #[cfg(test)]
     cleanup_hook: Option<tests::MaterializationCleanupHook>,
 }
@@ -1792,7 +1963,6 @@ impl MaterializationGuard {
         let seq = MATERIALIZATION_SEQ.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             temporary_path: parent.join(format!(".{name}.ww-part-{seq}")),
-            committed: false,
             #[cfg(test)]
             cleanup_hook,
         })
@@ -1808,10 +1978,7 @@ impl MaterializationGuard {
             destination,
             RenameFlags::NOREPLACE,
         ) {
-            Ok(()) => {
-                self.committed = true;
-                Ok(MaterializationCommit::Published)
-            }
+            Ok(()) => Ok(MaterializationCommit::Published),
             Err(rustix::io::Errno::EXIST) => Ok(MaterializationCommit::Existing),
             Err(error) => {
                 Err(io::Error::from_raw_os_error(error.raw_os_error())).with_context(|| {
@@ -1829,13 +1996,7 @@ impl MaterializationGuard {
         if let Some(hook) = self.cleanup_hook.as_mut() {
             hook(&self.temporary_path)?;
         }
-        let result = remove_materialized_path(&self.temporary_path);
-        self.committed = result.is_ok();
-        result
-    }
-
-    fn disarm(&mut self) {
-        self.committed = true;
+        remove_materialized_path(&self.temporary_path)
     }
 }
 
@@ -1858,157 +2019,48 @@ fn remove_materialized_path(path: &Path) -> io::Result<()> {
     }
 }
 
-async fn fetch_to_path_atomically(
-    filesystem_scope: &FsScope,
-    stages: crate::fs_work::FsBlockingStages,
-    pinner: &dyn Pinner,
-    cid: &Cid,
-    subpath: Option<&str>,
-    destination: &Path,
-    parts: Option<&Path>,
-) -> Result<()> {
-    let destination = destination.to_owned();
-    let setup_destination = destination.clone();
-    #[cfg(test)]
-    let cleanup_hook = tests::take_materialization_cleanup_hook();
-    let guard = Arc::new(Mutex::new(Some(MaterializationGuard::new(
-        &setup_destination,
-        parts,
-        #[cfg(test)]
-        cleanup_hook,
-    )?)));
-    let cleanup_guard = Arc::clone(&guard);
-    let cleanup = filesystem_scope.own_cleanup_in(
-        stages.transaction(),
-        crate::FilesystemOperation::FileStage,
-        move || {
-            let mut guard = cleanup_guard
-                .lock()
-                .expect("materialization cleanup lock poisoned");
-            cleanup_materialization_slot(&mut guard)
-        },
-    )?;
-    let parent = destination
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("materialization destination has no parent"))?
-        .to_owned();
-    let (stages, parent_result) = stages
-        .run_blocking(crate::FilesystemOperation::FileStage, move || {
-            std::fs::create_dir_all(parent)
-        })
-        .await?;
-    if let Err(primary) = parent_result.into_inner() {
-        if let Err(cleanup_error) = cleanup.resolve() {
-            filesystem_scope.record_cleanup_failure(&cleanup_error);
-        }
-        return Err(primary.into());
-    }
-    let temporary_path = guard
-        .lock()
-        .expect("materialization guard lock poisoned")
-        .as_ref()
-        .expect("materialization guard already consumed")
-        .temporary_path
-        .clone();
-    let fetch_result = match subpath {
-        Some(subpath) => {
-            pinner
-                .fetch_path_to_path(cid, subpath, &temporary_path)
-                .await
-        }
-        None => pinner.fetch_to_path(cid, &temporary_path).await,
-    };
-    if let Err(error) = fetch_result {
-        if error.chain().any(|cause| cause.is::<PathWriteNotOwned>()) {
-            guard
-                .lock()
-                .expect("materialization guard lock poisoned")
-                .as_mut()
-                .expect("materialization guard already consumed")
-                .disarm();
-            guard
-                .lock()
-                .expect("materialization guard lock poisoned")
-                .take();
-            if let Err(cleanup_error) = cleanup.resolve() {
-                filesystem_scope.record_cleanup_failure(cleanup_error);
-            }
-            return Err(error);
-        }
-        if error
-            .chain()
-            .any(|cause| cause.is::<PathWriteSourcePanic>())
-        {
-            filesystem_scope.record_cleanup_failure(&error);
-        }
-        let cleanup_guard = Arc::clone(&guard);
-        let (_, cleanup_result) = stages
-            .run_blocking(crate::FilesystemOperation::FileStage, move || {
-                let mut guard = cleanup_guard
-                    .lock()
-                    .expect("materialization guard lock poisoned");
-                cleanup_materialization_slot(&mut guard)
-            })
-            .await?;
-        if let Err(cleanup_error) = cleanup_result.into_inner() {
-            filesystem_scope.record_cleanup_failure(cleanup_error);
-        } else {
-            if let Err(cleanup_error) = cleanup.resolve() {
-                filesystem_scope.record_cleanup_failure(cleanup_error);
-            }
-        }
-        return Err(error);
-    }
-    let commit_scope = filesystem_scope.clone();
-    let commit_guard = Arc::clone(&guard);
-    let (_, commit_result) = stages
-        .run_blocking(crate::FilesystemOperation::FileStage, move || {
-            let mut guard = commit_guard
-                .lock()
-                .expect("materialization guard lock poisoned");
-            let commit = guard
-                .as_mut()
-                .expect("materialization guard already consumed")
-                .commit(&destination);
-            match commit {
-                Ok(MaterializationCommit::Published) => {
-                    guard.take();
-                    Ok(())
-                }
-                Ok(MaterializationCommit::Existing) => {
-                    if let Err(error) = cleanup_materialization_slot(&mut guard) {
-                        let error = anyhow::Error::from(error);
-                        commit_scope.record_cleanup_failure(&error);
-                        return Err(error);
-                    }
-                    Ok(())
-                }
-                Err(error) => {
-                    if let Err(cleanup_error) = cleanup_materialization_slot(&mut guard) {
-                        commit_scope.record_cleanup_failure(cleanup_error);
-                    }
-                    Err(error)
-                }
-            }
-        })
-        .await?;
-    if let Err(primary) = commit_result.into_inner() {
-        let cleanup_finished = guard
-            .lock()
-            .expect("materialization guard lock poisoned")
-            .is_none();
-        if cleanup_finished {
-            if let Err(cleanup_error) = cleanup.resolve() {
-                filesystem_scope.record_cleanup_failure(&cleanup_error);
-            }
-        }
-        return Err(primary);
-    }
-    if let Err(error) = cleanup.resolve() {
-        filesystem_scope.record_cleanup_failure(&error);
-        return Err(error.into());
+fn accept_file_phase(cancellation: &FsCancellation) -> Result<()> {
+    if !cancellation.try_accept_commit() {
+        return Err(crate::AdmissionError::new(crate::AdmissionKind::Closed).into());
     }
     Ok(())
+}
+
+// The retained producer owns the evidence. A lost task or an unwinding custom
+// writer can drop it without returning any result to the guest.
+struct MaterializationProof<'a> {
+    origin: &'a FsScope,
+    cleanup_scope: &'a FsScope,
+    pending: bool,
+}
+
+impl MaterializationProof<'_> {
+    fn record_failure(&self, error: impl std::fmt::Display) {
+        self.origin.record_cleanup_failure(&error);
+        if !self.origin.same_root(self.cleanup_scope) {
+            self.cleanup_scope.record_cleanup_failure(error);
+        }
+    }
+
+    fn finish(mut self, primary: Result<()>, cleanup: Option<CleanupRegistration>) -> Result<()> {
+        let result = match cleanup.map(CleanupRegistration::resolve) {
+            Some(Err(error)) => {
+                self.record_failure(&error);
+                primary.and(Err(error.into()))
+            }
+            _ => primary,
+        };
+        self.pending = false;
+        result
+    }
+}
+
+impl Drop for MaterializationProof<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.record_failure("lost terminal file materialization evidence");
+        }
+    }
 }
 
 struct OwnedMaterialization {
@@ -2019,10 +2071,11 @@ struct OwnedMaterialization {
     publisher: Option<StagedContentLease>,
 }
 
-async fn fetch_to_path_owned(
-    filesystem_scope: FsScope,
-    transaction: ForegroundTransaction,
-    pinner: Arc<dyn Pinner>,
+async fn fetch_to_path_atomically(
+    origin: &FsScope,
+    cleanup_scope: &FsScope,
+    stages: crate::fs_work::FsBlockingStages,
+    pinner: &dyn Pinner,
     materialization: OwnedMaterialization,
 ) -> Result<()> {
     let OwnedMaterialization {
@@ -2030,24 +2083,149 @@ async fn fetch_to_path_owned(
         subpath,
         destination,
         parts,
-        publisher,
+        publisher: _publisher,
     } = materialization;
-    let operation_scope = filesystem_scope.clone();
+    let cancellation = origin.cancellation();
+    accept_file_phase(&cancellation)?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("materialization destination has no parent"))?
+        .to_owned();
+    let part = MaterializationGuard::new(
+        &destination,
+        parts.as_deref(),
+        #[cfg(test)]
+        tests::take_materialization_cleanup_hook(),
+    )?;
+    // No origin, transaction, or publisher may be captured by this callback:
+    // the generation itself holds a cache receipt until its cleanup runs.
+    let slot = Arc::new(Mutex::new(None));
+    let fallback = Arc::clone(&slot);
+    let cleanup = cleanup_scope.own_cleanup_in(
+        stages.transaction(),
+        crate::FilesystemOperation::FileStage,
+        move || {
+            cleanup_materialization_slot(
+                &mut fallback.lock().expect("materialization lock poisoned"),
+            )
+        },
+    )?;
+    let proof = MaterializationProof {
+        origin,
+        cleanup_scope,
+        pending: true,
+    };
+    let setup_cancel = cancellation.clone();
+    let (stages, parent_result) = stages
+        .run_blocking(
+            crate::FilesystemOperation::FileStage,
+            move || -> Result<()> {
+                accept_file_phase(&setup_cancel)?;
+                Ok(std::fs::create_dir_all(parent)?)
+            },
+        )
+        .await?;
+    if let Err(error) = parent_result.into_inner() {
+        return proof.finish(Err(error), Some(cleanup));
+    }
+
+    let write = crate::PathWriteScope::new(cancellation.clone());
+    let fetch = match subpath.as_deref() {
+        Some(path) => {
+            pinner
+                .fetch_path_to_path_scoped(&cid, path, &part.temporary_path, &write)
+                .await
+        }
+        None => {
+            pinner
+                .fetch_to_path_scoped(&cid, &part.temporary_path, &write)
+                .await
+        }
+    };
+    if fetch
+        .as_ref()
+        .is_err_and(|error| error.chain().any(|cause| cause.is::<PathWriteNotOwned>()))
+    {
+        if write.owns_path() {
+            proof.record_failure("path writer reported conflicting private path ownership");
+        }
+        return proof.finish(fetch, Some(cleanup));
+    }
+    if !write.owns_path() {
+        let error = anyhow::anyhow!("path writer returned without private path ownership evidence");
+        proof.record_failure(&error);
+        return proof.finish(fetch.and(Err(error)), Some(cleanup));
+    }
+    if let Err(error) = &fetch {
+        if error
+            .chain()
+            .any(|cause| cause.is::<PathWriteSourcePanic>())
+        {
+            proof.record_failure(error);
+        }
+    }
+    // A normal writer return certifies settlement. Only this combination of
+    // ownership and settlement authorizes a fallback unlink.
+    *slot.lock().expect("materialization lock poisoned") = Some(part);
+    let finish_slot = Arc::clone(&slot);
+    #[cfg(feature = "test-support")]
+    let test_origin = origin.clone();
+    let (_, outcome) = stages
+        .run_blocking(crate::FilesystemOperation::FileStage, move || {
+            let mut slot = finish_slot.lock().expect("materialization lock poisoned");
+            let commit = fetch.and_then(|()| {
+                #[cfg(feature = "test-support")]
+                test_origin.test_event(
+                    crate::FilesystemOperation::FileStage,
+                    crate::FsTestStage::BeforePublish,
+                    Some(destination.clone()),
+                );
+                accept_file_phase(&cancellation)?;
+                #[cfg(feature = "test-support")]
+                test_origin.test_event(
+                    crate::FilesystemOperation::FileStage,
+                    crate::FsTestStage::CommitAccepted,
+                    Some(destination.clone()),
+                );
+                slot.as_mut()
+                    .expect("owned part must exist")
+                    .commit(&destination)
+            });
+            match commit {
+                Ok(MaterializationCommit::Published) => {
+                    slot.take();
+                    (Ok(()), Ok(()))
+                }
+                other => {
+                    let rollback = cleanup_materialization_slot(&mut slot);
+                    (other.map(|_| ()), rollback)
+                }
+            }
+        })
+        .await?;
+    let (result, rollback) = outcome.into_inner();
+    if let Err(error) = rollback {
+        proof.record_failure(&error);
+        // Keep the cache registration armed for a retry of the settled part.
+        return proof.finish(result.and(Err(error.into())), None);
+    }
+    proof.finish(result, Some(cleanup))
+}
+
+async fn fetch_to_path_owned(
+    origin: FsScope,
+    cleanup_scope: FsScope,
+    transaction: ForegroundTransaction,
+    pinner: Arc<dyn Pinner>,
+    materialization: OwnedMaterialization,
+) -> Result<()> {
+    accept_file_phase(&origin.cancellation())?;
     transaction
         .run_staged_operation(
             crate::FilesystemOperation::FileStage,
             move |stages| async move {
-                let _publisher = publisher;
-                fetch_to_path_atomically(
-                    &operation_scope,
-                    stages,
-                    &*pinner,
-                    &cid,
-                    subpath.as_deref(),
-                    &destination,
-                    parts.as_deref(),
-                )
-                .await
+                fetch_to_path_atomically(&origin, &cleanup_scope, stages, &*pinner, materialization)
+                    .await
             },
         )
         .await?
@@ -2229,7 +2407,9 @@ impl PinsetCache {
         cid: &Cid,
     ) -> Result<StagedContent> {
         let mut logical = Some(logical);
+        let cancellation = origin.cancellation();
         loop {
+            accept_file_phase(&cancellation)?;
             enum Decision {
                 Existing(Arc<StagedContentGeneration>),
                 Wait(Arc<GenerationFlight>),
@@ -2260,14 +2440,22 @@ impl PinsetCache {
                     )?;
                     let lease = StagedContentLease(generation);
                     self.retain_resident_generation(cid, &lease);
-                    return Ok(StagedContent { lease, transaction });
+                    return Ok(StagedContent {
+                        origin: origin.clone(),
+                        lease,
+                        transaction,
+                    });
                 }
                 Decision::Wait(flight) => {
                     let notified = flight.changed.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     if !flight.done.load(Ordering::Acquire) {
-                        notified.await;
+                        tokio::select! {
+                            biased;
+                            _ = cancellation.cancelled() => return Err(crate::AdmissionError::new(crate::AdmissionKind::Closed).into()),
+                            _ = notified => {}
+                        }
                     }
                 }
                 Decision::Owner(flight) => {
@@ -2367,17 +2555,26 @@ impl PinsetCache {
         #[cfg(not(any(test, feature = "test-support")))]
         drop(completion);
         let setup_path = path;
+        let cancellation = origin.cancellation();
+        accept_file_phase(&cancellation)?;
         transaction
-            .run_blocking(crate::FilesystemOperation::FileStage, move || {
-                std::fs::create_dir(&setup_path)?;
-                owns_path.store(true, Ordering::Release);
-                std::fs::create_dir(setup_path.join("content"))?;
-                std::fs::create_dir(setup_path.join("parts"))
-            })
+            .run_blocking(
+                crate::FilesystemOperation::FileStage,
+                move || -> Result<()> {
+                    accept_file_phase(&cancellation)?;
+                    std::fs::create_dir(&setup_path)?;
+                    owns_path.store(true, Ordering::Release);
+                    accept_file_phase(&cancellation)?;
+                    std::fs::create_dir(setup_path.join("content"))?;
+                    accept_file_phase(&cancellation)?;
+                    Ok(std::fs::create_dir(setup_path.join("parts"))?)
+                },
+            )
             .await?
             .into_inner()
             .context("failed to create staged CID generation")?;
         Ok(StagedContent {
+            origin: origin.clone(),
             lease: StagedContentLease(generation),
             transaction,
         })
@@ -2396,15 +2593,22 @@ impl PinsetCache {
         }
         let destination = staged.lease.content_path(subpath.unwrap_or_default());
         let check_path = destination.clone();
+        let cancellation = staged.origin.cancellation();
+        accept_file_phase(&cancellation)?;
         let exists = staged
             .transaction
-            .run_blocking(crate::FilesystemOperation::DescriptorOpen, move || {
-                check_path.exists()
-            })
+            .run_blocking(
+                crate::FilesystemOperation::DescriptorOpen,
+                move || -> Result<bool> {
+                    accept_file_phase(&cancellation)?;
+                    Ok(check_path.exists())
+                },
+            )
             .await?
-            .into_inner();
+            .into_inner()?;
         if !exists {
             fetch_to_path_owned(
+                staged.origin.clone(),
                 self.scope.clone(),
                 staged.transaction.continuation(),
                 Arc::clone(&self.pinner),
@@ -2642,6 +2846,7 @@ impl PinsetCache {
         }
         fetch_to_path_owned(
             filesystem_scope.clone(),
+            filesystem_scope.clone(),
             transaction.continuation(),
             Arc::clone(&self.pinner),
             OwnedMaterialization {
@@ -2677,6 +2882,7 @@ impl PinsetCache {
             return Err(crate::AdmissionError::new(crate::AdmissionKind::Closed).into());
         }
         fetch_to_path_owned(
+            filesystem_scope.clone(),
             filesystem_scope.clone(),
             transaction.continuation(),
             Arc::clone(&self.pinner),
@@ -3164,6 +3370,7 @@ impl IsolatedPinset {
         }
         fetch_to_path_owned(
             filesystem_scope.clone(),
+            filesystem_scope.clone(),
             transaction.continuation(),
             Arc::clone(&self.pinner),
             OwnedMaterialization {
@@ -3199,6 +3406,7 @@ impl IsolatedPinset {
             return Err(crate::AdmissionError::new(crate::AdmissionKind::Closed).into());
         }
         fetch_to_path_owned(
+            filesystem_scope.clone(),
             filesystem_scope.clone(),
             transaction.continuation(),
             Arc::clone(&self.pinner),

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use cache::Pinner;
+use cache::{PathWriteScope, Pinner};
 use cid::Cid;
 
 /// Deployment cache adapter that retains Kubo pins on cache eviction.
@@ -49,6 +49,27 @@ impl Pinner for RetainedPinner {
 
     async fn fetch_path_to_path(&self, cid: &Cid, subpath: &str, dst: &Path) -> Result<()> {
         self.client.fetch_path_to_path(cid, subpath, dst).await
+    }
+
+    async fn fetch_to_path_scoped(
+        &self,
+        cid: &Cid,
+        dst: &Path,
+        write: &PathWriteScope,
+    ) -> Result<()> {
+        self.client.fetch_to_path_scoped(cid, dst, write).await
+    }
+
+    async fn fetch_path_to_path_scoped(
+        &self,
+        cid: &Cid,
+        subpath: &str,
+        dst: &Path,
+        write: &PathWriteScope,
+    ) -> Result<()> {
+        self.client
+            .fetch_path_to_path_scoped(cid, subpath, dst, write)
+            .await
     }
 
     async fn size(&self, cid: &Cid) -> Result<u64> {
