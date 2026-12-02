@@ -19,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Cover recipient revocation through a real guest RPC connection. A child
+  admitted before revocation remains live, while a later spawn prepared before
+  revocation and sent afterward is rejected before `Executor` dispatch (#932).
 - Build the Host, FHS and examples with plain `make` without publishing the
   std namespace. Use `make publish-std` to publish it explicitly (#847).
 - Require PID0 to export `wetware:kernel-runtime/boot@2.0.0`. The Host commits
