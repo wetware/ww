@@ -202,10 +202,17 @@ async fn assemble_file(
         limit,
     };
     let logical_size = assembly.logical_size(cid)?;
-    ensure!(
-        logical_size <= limit as u64,
-        CompositionError::ResourceLimit("file exceeds logical byte limit")
-    );
+    if logical_size > limit as u64 {
+        return Err(CompositionError::ResourceLimit(
+            "file exceeds logical byte limit",
+        ))
+        .with_context(|| {
+            format!(
+                "declared file size {logical_size} exceeds the {} MiB limit",
+                limit / (1024 * 1024)
+            )
+        });
+    }
     assembly.bytes.reserve(logical_size as usize);
     assembly.file(cid).await?;
     ensure!(
