@@ -24,6 +24,7 @@ pub mod cid_identity;
 mod composed;
 pub mod ipns;
 pub mod map;
+pub mod routing;
 pub mod snapshot;
 
 pub use composed::{parse_kubo_dag_import_response, KuboResponseLimit};
@@ -414,6 +415,9 @@ pub fn is_retryable_kubo_error(error: &anyhow::Error) -> bool {
             || cause
                 .downcast_ref::<KuboApiError>()
                 .is_some_and(KuboApiError::is_retryable)
+            || cause
+                .downcast_ref::<routing::RoutingError>()
+                .is_some_and(|error| error.kind() == routing::RoutingErrorKind::Temporary)
             || cause.is::<KuboOperationTimeout>()
     })
 }
@@ -434,6 +438,7 @@ pub fn is_kubo_unavailable_error(error: &anyhow::Error) -> bool {
 #[derive(Clone)]
 pub struct BootClient {
     client: HttpClient,
+    ipns_routing: Option<routing::RoutingClient>,
     retry_deadline: Option<Duration>,
     operation_timeout: Option<Duration>,
     retry_observer: Option<RetryObserver>,
@@ -447,6 +452,7 @@ impl BootClient {
     pub fn new(client: HttpClient, retry_max_secs: u64, operation_timeout_secs: u64) -> Self {
         Self {
             client,
+            ipns_routing: None,
             retry_deadline: (retry_max_secs > 0).then(|| Duration::from_secs(retry_max_secs)),
             operation_timeout: (operation_timeout_secs > 0)
                 .then(|| Duration::from_secs(operation_timeout_secs)),
@@ -460,6 +466,7 @@ impl BootClient {
     pub fn one_attempt(client: HttpClient, operation_timeout: Duration) -> Self {
         Self {
             client,
+            ipns_routing: None,
             retry_deadline: None,
             operation_timeout: Some(operation_timeout),
             retry_observer: None,
@@ -588,6 +595,37 @@ impl BootClient {
                 .map_err(|_| KuboOperationTimeout::new("IPFS pin add", timeout))?,
             None => self.client.pin_add(cid).await,
         }
+    }
+
+    pub fn with_ipns_routing(mut self, routing: routing::RoutingClient) -> Self {
+        self.ipns_routing = Some(routing);
+        self
+    }
+
+    /// Fetch the requested key's raw record and verify its signature and EOL
+    /// locally at selection time. Callers validate the signed value for their
+    /// use and own any durable sequence or rollback policy.
+    pub async fn verified_ipns_record(&self, name: &str) -> Result<ipns::SignedRecord> {
+        let key = ipns::parse_boot_name(name)
+            .context("privileged IPNS sources require a key name (DNSLink is unsupported)")?;
+        let routing = self
+            .ipns_routing
+            .as_ref()
+            .context("missing IPNS routing endpoint")?;
+        let fetched = self
+            .retry("signed IPNS record retrieval", || async {
+                Ok(routing.get(key).await?)
+            })
+            .await?;
+        let routing::Fetch::Record(bytes) = fetched else {
+            anyhow::bail!("no signed IPNS record for {name}");
+        };
+        let record = ipns::SignedRecord::decode(key, bytes)?;
+        anyhow::ensure!(
+            !record.is_expired_at(chrono::Utc::now()),
+            "expired signed IPNS record for {name}"
+        );
+        Ok(record)
     }
 
     pub async fn name_resolve(&self, name: &str) -> Result<String> {

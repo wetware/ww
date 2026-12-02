@@ -4,6 +4,7 @@ import argparse
 from contextlib import closing, nullcontext
 import hashlib
 import http.client
+import http.server
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 from kubo_fixture import isolated_kubo
 from release_auth_fixture import bootstrap_arguments, packaged_bootstrap
 
@@ -400,6 +402,41 @@ def wait_http(port, path, process, log, timeout=90):
     raise RuntimeError(f'no readiness at {url}: {log.read_text()}')
 
 
+def reject_wrong_signer(command, wanted, other_record, env, cwd):
+    """Offer a real record for another signer under the configured IPNS name."""
+    requests = []
+
+    class WrongSigner(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/vnd.ipfs.ipns-record')
+            self.send_header('Content-Length', str(len(other_record)))
+            self.end_headers()
+            self.wfile.write(other_record)
+
+        def log_message(self, *_):
+            pass
+
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), WrongSigner) as routing:
+        thread = threading.Thread(target=routing.serve_forever)
+        thread.start()
+        try:
+            rejected = list(command)
+            rejected[rejected.index('--ipns-routing-url') + 1] = (
+                f'http://127.0.0.1:{routing.server_port}')
+            result = subprocess.run(rejected, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=30, text=True)
+        finally:
+            routing.shutdown()
+            thread.join()
+    assert requests == [f'/routing/v1/ipns/{wanted}'], requests
+    assert result.returncode != 0, 'boot accepted a record signed by another key'
+    assert "Namespace 'ww' IPNS resolution failed" in result.stderr, result.stderr
+    assert "verify IPNS record signer and signature" in result.stderr, result.stderr
+    print('PASS: installed ww namespace rejected wrong-signer record before image preparation')
+
+
 def main(argv=None):
     args = parse_args(argv)
     binary, fhs = args.binary.resolve(strict=True), args.fhs.resolve(strict=True)
@@ -458,7 +495,15 @@ def main(argv=None):
             peer_id = None
             default_kernel_cid = None
             override_kernel_cid = None
-            for mode in ('configured', 'bare', 'local-target', 'immutable-target', 'explicit-root'):
+
+            def kubo_command(*arguments):
+                return subprocess.check_output(
+                    [ipfs, '--api', kubo_api, *arguments], env=env, text=True, timeout=30).strip()
+
+            modes = ['configured', 'bare', 'local-target', 'immutable-target', 'explicit-root']
+            if not args.authenticated:
+                modes.extend(['owned-namespace', 'signed-namespace'])
+            for mode in modes:
 
                 admin, http = port(), port()
                 command = list(argv)
@@ -483,6 +528,21 @@ def main(argv=None):
                 elif mode == 'explicit-root':
                     # Only the explicitly named directory becomes a root layer.
                     command += [str(fhs)]
+                elif mode == 'owned-namespace':
+                    # The trusted local CID supplies a different executable kernel.
+                    layer = root / 'namespace-layer'
+                    (layer / 'boot').mkdir(parents=True)
+                    shutil.copyfile(local_kernel, layer / 'boot/kernel.wasm')
+                    overlay = kubo_command('add', '-Qr', '--cid-version=1', str(layer))
+                    subprocess.run([str(installed), 'ns', 'add', 'ww', '--ipns', peer_id,
+                                    '--bootstrap', overlay], env=env, check=True, timeout=30)
+                elif mode == 'signed-namespace':
+                    # Give the external signer and the immutable fallback different kernels.
+                    signer = kubo_command('key', 'gen', '--type=ed25519', 'external')
+                    kubo_command('name', 'publish', '--allow-offline', '--key=external', overlay)
+                    fallback = kubo_command('add', '-Qr', '--cid-version=1', str(fhs))
+                    subprocess.run([str(installed), 'ns', 'add', 'ww', '--ipns', signer,
+                                    '--bootstrap', fallback], env=env, check=True, timeout=30)
                 if args.authenticated:
                     metadata_before = startup_metadata_case(home, mode)
                     record_launch(command, cwd, host_env, evidence, mode)
@@ -526,9 +586,10 @@ def main(argv=None):
                     selected = subprocess.check_output(
                         [ipfs, '--api', kubo_api, 'cat', f'/ipfs/{effective}/boot/kernel.wasm'],
                         env=env, timeout=30)
-                    expected = local_kernel.read_bytes() if mode in ('local-target', 'immutable-target') else kernel.read_bytes()
+                    overridden = mode in ('local-target', 'immutable-target', 'owned-namespace', 'signed-namespace')
+                    expected = (local_kernel if overridden else kernel).read_bytes()
                     assert selected == expected
-                    if mode in ('local-target', 'immutable-target'):
+                    if overridden:
                         if override_kernel_cid is None:
                             override_kernel_cid = version['kernel_cid']
                         assert version['kernel_cid'] == override_kernel_cid
@@ -569,6 +630,14 @@ def main(argv=None):
                             evidence.save()
                     else:
                         stop(host)
+                if mode == 'signed-namespace':
+                    other = kubo_command('key', 'gen', '--type=ed25519', 'other')
+                    kubo_command('name', 'publish', '--allow-offline', '--key=other', fallback)
+                    with urllib.request.urlopen(
+                            f'{kubo["IPFS_ROUTING_API"]}/routing/v1/ipns/{other}', timeout=10) as response:
+                        other_record = response.read(10241)
+                    assert 0 < len(other_record) <= 10240
+                    reject_wrong_signer(command, signer, other_record, host_env, cwd)
 
 
 if __name__ == '__main__':

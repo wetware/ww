@@ -72,8 +72,7 @@ impl RuntimeStatus {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_degraded(&self) -> bool {
+    pub fn is_degraded(&self) -> bool {
         self.snapshot().degraded
     }
 
