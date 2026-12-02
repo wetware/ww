@@ -193,7 +193,6 @@ async fn fetch_prices(
     let resp = req.send().promise.await?;
     let reader = resp.get()?;
     let status = reader.get_status();
-    let body = reader.get_body()?;
 
     if status != 200 {
         return Err(capnp::Error::failed(format!(
@@ -201,8 +200,27 @@ async fn fetch_prices(
         )));
     }
 
+    // Gas-price responses fit in memory. Bound the JSON document before parsing it.
+    const MAX_JSON_BYTES: usize = 1024 * 1024;
+    let body = reader.get_body()?;
+    let mut json = Vec::new();
+    loop {
+        let mut read = body.read_request();
+        read.get().set_max_bytes(16 * 1024);
+        let chunk = read.send().promise.await?;
+        let data = chunk.get()?.get_data()?;
+        if data.is_empty() {
+            break;
+        }
+        if data.len() > MAX_JSON_BYTES - json.len() {
+            return Err(capnp::Error::failed(
+                "gas-price response exceeds 1 MiB".into(),
+            ));
+        }
+        json.extend_from_slice(data);
+    }
     let parsed: BlocknativeResponse =
-        serde_json::from_slice(body).map_err(|e| capnp::Error::failed(format!("JSON: {e}")))?;
+        serde_json::from_slice(&json).map_err(|e| capnp::Error::failed(format!("JSON: {e}")))?;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

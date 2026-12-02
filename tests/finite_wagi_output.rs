@@ -251,6 +251,27 @@ struct FixedHttpResponse {
     body: Vec<u8>,
 }
 
+struct FixedBody(std::cell::RefCell<std::io::Cursor<Vec<u8>>>);
+
+#[allow(refining_impl_trait)]
+impl http_capnp::response_body::Server for FixedBody {
+    fn read(
+        self: capnp::capability::Rc<Self>,
+        params: http_capnp::response_body::ReadParams,
+        mut results: http_capnp::response_body::ReadResults,
+    ) -> Promise<(), capnp::Error> {
+        use std::io::BufRead;
+        let size = capnp_rpc::pry!(params.get()).get_max_bytes() as usize;
+        assert!(size > 0);
+        let mut body = self.0.borrow_mut();
+        let data = body.fill_buf().unwrap();
+        let len = size.min(data.len());
+        results.get().set_data(&data[..len]);
+        body.consume(len);
+        Promise::ok(())
+    }
+}
+
 #[allow(refining_impl_trait)]
 impl http_capnp::http_client::Server for FixedHttpResponse {
     fn get(
@@ -261,7 +282,9 @@ impl http_capnp::http_client::Server for FixedHttpResponse {
         let mut response = results.get();
         response.set_status(self.status);
         response.reborrow().init_headers(0);
-        response.set_body(&self.body);
+        response.set_body(capnp_rpc::new_client(FixedBody(std::cell::RefCell::new(
+            std::io::Cursor::new(self.body.clone()),
+        ))));
         Promise::ok(())
     }
 }

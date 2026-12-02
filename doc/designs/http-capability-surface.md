@@ -210,6 +210,19 @@ WASI Guest --Cap'n Proto RPC--> EpochGuardedHttpProxy (reqwest) --> Internet
 - The root `Membrane` exposes the client as `network.http.dialer`; without
   `--http-dial`, that field is null. A parent can omit it from a child `Membrane`.
 
+GET and POST return status, headers, and a read-only `ResponseBody` capability
+when the upstream sends headers. Call `read(maxBytes)` with a positive size.
+An empty chunk marks EOF. A failed read reports a body error. A Cell can close
+the body explicitly or release the capability when it needs only the status.
+POST still takes the request body as `Data`.
+
+The streaming contract has a new `HttpClient` interface ID. Rebuild guests
+that call the HTTP dialer against the new schema. The Oracle example reads
+bounded chunks into a JSON document with a 1 MiB limit. The authority probe
+reads only the status. Both use the generated guest bindings. The finite WAGI
+test server implements the streaming contract. The Atom HTTP stub returns an
+error without a response body.
+
 ### Membrane Integration
 
 `--http-listen <ADDR>` enables the WAGI server and root
