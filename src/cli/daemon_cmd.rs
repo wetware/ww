@@ -74,6 +74,11 @@ impl super::BootArgs {
                 ),
                 "--stem must be a 0x-prefixed 20-byte address"
             );
+            super::configured_atom_source(
+                &self.rpc_url,
+                super::parse_contract_address(stem)?,
+                self.chain_id,
+            )?;
         }
         ensure!(
             matches!(self.runtime_cache_policy.as_str(), "shared" | "isolated"),
@@ -106,7 +111,9 @@ impl super::BootArgs {
         pair("--ipns-routing-url", self.ipns_routing_url);
         pair("--rpc-url", self.rpc_url);
         pair("--ws-url", self.ws_url);
-        pair("--confirmation-depth", self.confirmation_depth.to_string());
+        if let Some(chain_id) = self.chain_id {
+            pair("--chain-id", chain_id.to_string());
+        }
         pair("--executor-threads", self.executor_threads.to_string());
         if let Some(listener) = self.http_listen {
             pair("--http-listen", listener);

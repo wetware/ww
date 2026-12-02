@@ -112,7 +112,7 @@ PATH edit, open a new terminal to use `ww boot`.
 | `ww daemon uninstall` | Stop/unload, disable, verify, back up configuration, then remove owned registration. |
 
 `perform` and all four former subcommands are removed without aliases. There is
-no top-level `update`. Deployment following remains `boot --stem` or
+no top-level `update`. Deployment following remains `boot --stem ADDR --chain-id ID` or
 `boot --ipns-stem`; publishers retain authority to advance those sources.
 
 For native upgrade discovery, independently configure the `ww-release` IPNS identity with

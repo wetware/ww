@@ -125,17 +125,13 @@ the configured Stem as the deployment source.
 
 ## Layer 4: On-chain finality (Stem contract)
 
-The Atom Source polls the canonical chain tip and reads `Atom.head()` at
-`tip - confirmation_depth`. The default confirmation depth is six blocks.
-Bootstrap and follow mode apply this same rule. `HeadUpdated` delivery is not
-required for correctness. This mechanism provides:
-
-- **Depth-bounded reorg handling**: only state at the configured chain depth
-  becomes authoritative.
-- **Canonical reconciliation**: polling observes the current canonical state
-  after transport failures or missed events.
-- **Contract progression**: each non-duplicate `setHead` call increments Atom's
-  contract-local sequence, and polling reads the selected state directly.
+The Atom Source checks the operator's expected chain ID and reads
+`Atom.head()` at the trusted Ethereum node's finalized block hash. Bootstrap
+and follow mode use the same checks. The node must accept the hash as
+canonical when serving the call. A transport or RPC verification error leaves
+the last accepted deployment active. Polling can observe the current head
+after missed `HeadUpdated` events. For the operator's trust assumptions,
+see [Stem coordination](images.md#stem-coordination).
 
 The contract revision remains private to the Atom Source. `Epoch.seq` is a
 host-local counter that starts at zero on each process start.

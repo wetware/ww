@@ -3,7 +3,7 @@
 //! - **AtomIndexer**: observed-only indexing of HeadUpdated events (WebSocket + HTTP backfill;
 //!   no reorg safety or confirmations in the indexer itself).
 //!
-//! The host's `stem::atom::Source` owns authoritative finalized-depth polling.
+//! The host's `stem::atom::Source` owns authoritative polling at the trusted node's finalized block hash.
 
 pub use authority::auth_capnp;
 pub use authority::system_capnp;

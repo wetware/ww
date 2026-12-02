@@ -63,7 +63,7 @@
       "subtitle": "Turns optional Stem state into one rooted kernel generation.",
       "files": ["src/stem/mod.rs", "src/stem/atom.rs", "src/stem/ipns.rs", "src/deployment/mod.rs", "crates/atom/src/indexer.rs", "crates/authority/src/epoch.rs"],
       "what": "Deployment prepares one coherent effective root and verified kernel. Advisory Atom preparation grants no authority. Authoritative Source updates allocate epochs and revoke old authority before replacement preparation. Invalid selected kernels leave the epoch unrooted and unready; later valid heads can recover.",
-      "built": "`src/stem` defines the Atom finalized-depth and signed IPNS adapters. `src/deployment` owns preparation, retry, supersession, retention, teardown, activation, and final launch admission. The prepared kernel comes from `/boot/kernel.wasm` at the explicit effective root. Old PID0 and filesystem ownership finish teardown before replacement activation. `crates/authority` enforces the local epoch."
+      "built": "`src/stem` defines the Atom finalized-block and signed IPNS adapters. `src/deployment` owns preparation, retry, supersession, retention, teardown, activation, and final launch admission. The prepared kernel comes from `/boot/kernel.wasm` at the explicit effective root. Old PID0 and filesystem ownership finish teardown before replacement activation. `crates/authority` enforces the local epoch."
     },
     {
       "key": "kernel",

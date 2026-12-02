@@ -693,6 +693,8 @@ async fn finalized_atom_head_matches_preparation_and_invalid_head_cannot_fall_ba
         encoded[88..96].copy_from_slice(&(selected.len() as u64).to_be_bytes());
         encoded[96..96 + selected.len()].copy_from_slice(&selected);
         let encoded = format!("0x{}", hex::encode(encoded));
+        const BLOCK_HASH: &str =
+            "0xabababababababababababababababababababababababababababababababab";
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = requests.clone();
         let app = axum::Router::new().fallback(move |axum::Json(request): axum::Json<Value>| {
@@ -701,10 +703,17 @@ async fn finalized_atom_head_matches_preparation_and_invalid_head_cannot_fall_ba
             async move {
                 observed.lock().unwrap().push(request.clone());
                 let result = match request["method"].as_str().unwrap() {
-                    "eth_blockNumber" => "0xa".to_owned(),
+                    "eth_chainId" => serde_json::json!("0x1"),
+                    "eth_getBlockByNumber" => {
+                        assert_eq!(request["params"], serde_json::json!(["finalized", false]));
+                        serde_json::json!({"hash": BLOCK_HASH})
+                    }
                     "eth_call" => {
-                        assert_eq!(request["params"][1], "0x4");
-                        encoded
+                        assert_eq!(
+                            request["params"][1],
+                            serde_json::json!({"blockHash": BLOCK_HASH, "requireCanonical": true})
+                        );
+                        serde_json::json!(encoded)
                     }
                     method => panic!("unexpected Atom request {method}"),
                 };
@@ -720,6 +729,8 @@ async fn finalized_atom_head_matches_preparation_and_invalid_head_cannot_fall_ba
             command(&home, &kubo.url, Some(&home.join("baseline"))).args([
                 "--stem",
                 "0x1111111111111111111111111111111111111111",
+                "--chain-id",
+                "1",
                 "--rpc-url",
                 &rpc,
             ]),
@@ -728,7 +739,7 @@ async fn finalized_atom_head_matches_preparation_and_invalid_head_cannot_fall_ba
         server.abort();
         assert_eq!(
             requests.lock().unwrap().len(),
-            2,
+            3,
             "check must resolve only one finalized head"
         );
         if valid {
@@ -884,7 +895,7 @@ async fn sigint_cancels_stalled_head_and_namespace_resolution() {
             let count = stream.read(&mut request).await.unwrap();
             let request = String::from_utf8_lossy(&request[..count]);
             if stage == "head" {
-                assert!(request.contains("eth_blockNumber"), "{request}");
+                assert!(request.contains("eth_chainId"), "{request}");
             } else {
                 assert!(request.starts_with("GET /routing/v1/ipns/"), "{request}");
             }
@@ -896,6 +907,8 @@ async fn sigint_cancels_stalled_head_and_namespace_resolution() {
             check.args([
                 "--stem",
                 "0x1111111111111111111111111111111111111111",
+                "--chain-id",
+                "1",
                 "--rpc-url",
                 &url,
             ]);
