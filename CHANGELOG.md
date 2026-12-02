@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Direct node-key creation to `ww keygen --output ~/.ww/identity`. On Unix,
+  reject key files with group or other permissions and explain how to repair the mode.
+
 - Keep live Vat connections charged across Host listener replacement. An
   authenticated connection holds its slot through RPC teardown.
 
