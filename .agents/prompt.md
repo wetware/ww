@@ -21,7 +21,7 @@ ww boot . --http-listen 0.0.0.0:2080   # WAGI HTTP endpoint
 ww boot . --http-dial api.example.com # allow outbound HTTP to host
 ww boot . --with-http-admin 127.0.0.1:2026  # admin endpoint (default; use off to disable)
 ww boot . --identity ~/.ww/identity    # Ed25519 key
-ww boot . --stem 0xAddr --rpc-url http://... --ws-url ws://...
+ww boot . --stem 0xAddr --chain-id 1 --rpc-url https://rpc.example.com
                                   # on-chain epoch pipeline
 ```
 

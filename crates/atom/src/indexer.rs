@@ -3,7 +3,7 @@
 //! Subscribes via WebSocket, backfills via HTTP on startup/reconnect, maintains
 //! in-memory cursor and current HEAD. No reorg safety or confirmations in the indexer
 //! itself. The host's Atom Stem adapter derives authoritative state by polling
-//! `Atom.head()` at finalized chain depth.
+//! `Atom.head()` at the trusted node's finalized block hash.
 
 use crate::abi::{decode_log_to_observed, CurrentHead, HeadUpdatedObserved, HEAD_UPDATED_TOPIC0};
 use crate::config::IndexerConfig;
@@ -100,6 +100,7 @@ async fn eth_block_number(client: &reqwest::Client, http_url: &str) -> Result<u6
 /// Useful for starting an indexer from "now" (live-only, no backfill of older blocks).
 pub async fn current_block_number(http_url: &str) -> Result<u64> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .expect("reqwest client");
@@ -149,6 +150,7 @@ impl AtomIndexer {
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let config = &self.config;
         let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
             .expect("reqwest client");

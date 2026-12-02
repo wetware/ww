@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use reqwest::Client;
 use serde_json::{json, Value};
 
-const ANVIL_CHAIN_ID: u64 = 31_337;
+pub const ANVIL_CHAIN_ID: u64 = 31_337;
 const ANVIL_DEFAULT_FROM: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 const ANVIL_DEFAULT_PRIVATE_KEY: &str =
     "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
@@ -48,6 +48,8 @@ impl AtomFixture {
                 &address.port().to_string(),
                 "--chain-id",
                 &ANVIL_CHAIN_ID.to_string(),
+                "--slots-in-an-epoch",
+                "1",
                 "--silent",
             ])
             .stdin(Stdio::null())
@@ -159,7 +161,11 @@ impl AtomFixture {
             .as_str()
             .expect("eth_sendTransaction hash")
             .to_string();
-        self.wait_for_receipt(hash).await
+        let receipt = self.wait_for_receipt(hash).await;
+        // Anvil finalizes two epochs behind the tip. Advance two one-slot epochs
+        // so the Host can read this transaction through the finalized tag.
+        self.rpc("anvil_mine", json!(["0x2"])).await;
+        receipt
     }
 
     async fn wait_for_receipt(&self, hash: String) -> TransactionReceipt {

@@ -202,9 +202,14 @@ See [local snapshots](local-snapshots.md) for exclusions, limits, and failure be
 | `--stem <ADDR>` | none | Atom contract address (hex, 0x-prefixed). Enables authoritative deployment following. |
 | `--ipns-stem <IPNS_NAME>` | none | Follow an IPNS name as the authoritative deployment Stem. Conflicts with `--stem`. |
 | `--ipns-routing-url <URL>` | `http://localhost:8080` | Kubo Gateway listener for raw HTTP Routing V1 records. Also reads `IPFS_ROUTING_API`. |
-| `--rpc-url <URL>` | `http://127.0.0.1:8545` | HTTP JSON-RPC for finalized-depth `eth_blockNumber` and `eth_call` polling. |
+| `--rpc-url <URL>` | `http://127.0.0.1:8545` | Trusted Ethereum node. Remote RPC requires HTTPS. HTTP requires a loopback IP address. |
 | `--ws-url <URL>` | `ws://127.0.0.1:8545` | Atom event endpoint for optional advisory pre-finality preparation. Authoritative following uses HTTP polling through `--rpc-url`; event subscriptions are not required for correctness. |
-| `--confirmation-depth <N>` | `6` | Chain depth used when reading authoritative `Atom.head()` state. |
+| `--chain-id <N>` | none | Expected Ethereum chain ID (decimal). Required with `--stem`. |
+
+Existing Atom boot commands and daemon definitions must replace
+`--confirmation-depth` with `--chain-id`. For a managed Atom daemon, use
+`ww daemon uninstall` and `ww daemon install` with the updated boot options.
+See [Stem coordination](images.md#stem-coordination) for the trust model.
 
 ### Examples
 
@@ -234,7 +239,7 @@ ww boot ./kernel.wasm:/boot/kernel.wasm ./config:/etc/myapp
 ww boot /ipfs/<file-cid>:/boot/kernel.wasm
 
 # Atom-backed deployment lifecycle
-ww boot . --stem 0x1234...abcd --rpc-url http://rpc.example.com:8545
+ww boot . --stem 0x1234...abcd --chain-id 1 --rpc-url https://rpc.example.com
 
 # IPNS-backed deployment lifecycle
 ww boot --ipns-stem k51qzi5uqu5... --ipns-routing-url http://localhost:8080
@@ -364,11 +369,11 @@ sources follow the same path, symlink, target, and resource rules as `ww boot`.
 | `--fhs-root <PATH>` | `~/.ww/fhs` | Installed baseline directory; also reads `WW_FHS_ROOT`. |
 | `--namespace-root <PATH>` | startup defaults | Host-only root containing `etc/ns` configuration; repeatable. |
 | `--identity <PATH>` | `~/.ww/identity` | Identify a host-owned `ww` namespace; also reads `WW_IDENTITY`. Read only when publisher ownership must be determined. |
-| `--stem <ADDR>` | none | Read one finalized-depth Atom head; conflicts with `--ipns-stem`. |
+| `--stem <ADDR>` | none | Read one finalized Atom head; conflicts with `--ipns-stem`. |
 | `--ipns-stem <NAME>` | none | Read one verified IPNS head; conflicts with `--stem`. |
 | `--ipns-routing-url <URL>` | `http://localhost:8080` | Routing V1 endpoint; also reads `IPFS_ROUTING_API`. |
-| `--rpc-url <URL>` | `http://127.0.0.1:8545` | Atom JSON-RPC endpoint. |
-| `--confirmation-depth <N>` | `6` | Depth used to read the Atom head. |
+| `--rpc-url <URL>` | `http://127.0.0.1:8545` | Trusted Ethereum node. Remote RPC requires HTTPS. HTTP requires a loopback IP address. |
+| `--chain-id <N>` | none | Expected Ethereum chain ID (decimal). Required with `--stem`. |
 | `--ipfs-url <URL>` | `http://localhost:5001` | Kubo API endpoint; also reads `IPFS_API`. |
 | `--json` | off | Print the complete successful result as JSON. |
 
@@ -385,7 +390,7 @@ ww image check /ipfs/<directory-cid> --json
 ww image check /ipfs/<file-cid>:/boot/kernel.wasm
 
 # Check the composition for one authoritative head
-ww image check --stem 0x1234...abcd --rpc-url http://127.0.0.1:8545
+ww image check --stem 0x1234...abcd --chain-id 1 --rpc-url http://127.0.0.1:8545
 ww image check --ipns-stem <name> --ipns-routing-url http://localhost:8080
 ```
 

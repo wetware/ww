@@ -1,12 +1,12 @@
 //! Atom-backed [`super::Source`] implementation.
 //!
-//! The adapter reads `Atom.head()` at finalized chain depth. Contract events
+//! The adapter reads `Atom.head()` at the configured node's finalized block hash. Contract events
 //! are not part of the correctness path. Chain progress alone can therefore
 //! make a head authoritative.
 
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 
 use super::{Head, InvalidHead, Source as SourceContract, Update};
@@ -16,7 +16,7 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug)]
 struct Snapshot {
     revision: u64,
-    finalized_block: u64,
+    finalized_hash: String,
     update: Update,
 }
 
@@ -25,16 +25,16 @@ struct Snapshot {
 pub struct Config {
     pub http_url: String,
     pub contract_address: [u8; 20],
-    pub confirmation_depth: u64,
+    pub chain_id: u64,
     pub poll_interval: Duration,
 }
 
 impl Config {
-    pub fn new(http_url: String, contract_address: [u8; 20], confirmation_depth: u64) -> Self {
+    pub fn new(http_url: String, contract_address: [u8; 20], chain_id: u64) -> Self {
         Self {
             http_url,
             contract_address,
-            confirmation_depth,
+            chain_id,
             poll_interval: DEFAULT_POLL_INTERVAL,
         }
     }
@@ -51,12 +51,31 @@ pub struct Source {
     http: reqwest::Client,
     last_update: Option<Update>,
     last_revision: Option<u64>,
-    last_finalized_block: Option<u64>,
+    last_finalized_hash: Option<String>,
 }
 
 impl Source {
     pub fn new(config: Config) -> Result<Self> {
-        let http = reqwest::Client::builder()
+        Self::with_http_client(config, reqwest::Client::builder())
+    }
+
+    fn with_http_client(config: Config, http: reqwest::ClientBuilder) -> Result<Self> {
+        let url = reqwest::Url::parse(&config.http_url).context("invalid Atom RPC URL")?;
+        let loopback = url
+            .host_str()
+            .and_then(|host| {
+                host.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .ok()
+            })
+            .is_some_and(|ip| ip.is_loopback());
+        ensure!(
+            url.scheme() == "https" || (url.scheme() == "http" && loopback),
+            "Atom RPC requires HTTPS or an HTTP loopback IP address"
+        );
+        let http = http
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
             .context("building Atom source HTTP client")?;
@@ -65,34 +84,37 @@ impl Source {
             http,
             last_update: None,
             last_revision: None,
-            last_finalized_block: None,
+            last_finalized_hash: None,
         })
     }
 
-    async fn rpc(
-        &self,
-        method: &str,
-        params: serde_json::Value,
-        id: u64,
-    ) -> Result<serde_json::Value> {
+    async fn rpc(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
         let response = self
             .http
             .post(&self.config.http_url)
             .json(&serde_json::json!({
                 "jsonrpc": "2.0",
-                "id": id,
+                "id": 1,
                 "method": method,
                 "params": params,
             }))
             .send()
             .await
-            .with_context(|| format!("Atom source {method} request failed"))?
-            .error_for_status()
-            .with_context(|| format!("Atom source {method} returned an HTTP failure"))?;
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Atom source {method} request failed"))?;
+        ensure!(
+            response.status().is_success(),
+            "Atom source {method} returned HTTP {}",
+            response.status()
+        );
         let response: serde_json::Value = response
             .json()
             .await
             .with_context(|| format!("Atom source {method} response was malformed"))?;
+        ensure!(
+            response["jsonrpc"] == "2.0" && response["id"] == 1,
+            "Atom source {method} returned an invalid RPC envelope"
+        );
         if let Some(error) = response.get("error") {
             bail!("Atom source {method} RPC error: {error}");
         }
@@ -103,27 +125,43 @@ impl Source {
     }
 
     async fn snapshot(&self) -> Result<Snapshot> {
-        let tip = self
-            .rpc("eth_blockNumber", serde_json::json!([]), 1)
-            .await?
+        let chain = self.rpc("eth_chainId", serde_json::json!([])).await?;
+        let chain_id = chain
             .as_str()
-            .context("Atom source eth_blockNumber result was not a string")
-            .and_then(parse_hex_u64)?;
-        let finalized_block = tip.checked_sub(self.config.confirmation_depth).with_context(|| {
-            format!(
-                "Atom source finalized depth is unavailable: chain tip {tip} is below confirmation depth {}",
-                self.config.confirmation_depth
+            .and_then(|id| id.strip_prefix("0x"))
+            .filter(|id| {
+                !id.is_empty()
+                    && (id.len() == 1 || !id.starts_with('0'))
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .and_then(|id| u64::from_str_radix(id, 16).ok())
+            .context("Atom source returned an invalid chain ID")?;
+        ensure!(
+            chain_id == self.config.chain_id,
+            "Atom source chain ID {chain_id} differs from expected {}",
+            self.config.chain_id
+        );
+        let header = self
+            .rpc(
+                "eth_getBlockByNumber",
+                serde_json::json!(["finalized", false]),
             )
-        })?;
-        let block = format!("0x{finalized_block:x}");
+            .await?;
+        let finalized_hash = header["hash"]
+            .as_str()
+            .filter(|hash| {
+                hash.strip_prefix("0x").is_some_and(|hex| {
+                    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            })
+            .context("Atom source finalized block hash unavailable or malformed")?;
         let result = self
             .rpc(
                 "eth_call",
                 serde_json::json!([{
                     "to": format!("0x{}", hex::encode(self.config.contract_address)),
                     "data": format!("0x{}", hex::encode(::atom::abi::HEAD_SELECTOR)),
-                }, block]),
-                2,
+                }, {"blockHash": finalized_hash, "requireCanonical": true}]),
             )
             .await?;
         let encoded = result
@@ -142,7 +180,7 @@ impl Source {
         };
         Ok(Snapshot {
             revision: head.seq,
-            finalized_block,
+            finalized_hash: finalized_hash.to_owned(),
             update,
         })
     }
@@ -150,11 +188,11 @@ impl Source {
     fn accept(&mut self, snapshot: Snapshot) -> Update {
         tracing::debug!(
             atom_revision = snapshot.revision,
-            finalized_block = snapshot.finalized_block,
+            finalized_hash = %snapshot.finalized_hash,
             "Atom source established authoritative state"
         );
         self.last_revision = Some(snapshot.revision);
-        self.last_finalized_block = Some(snapshot.finalized_block);
+        self.last_finalized_hash = Some(snapshot.finalized_hash);
         self.last_update = Some(snapshot.update.clone());
         snapshot.update
     }
@@ -173,7 +211,7 @@ impl SourceContract for Source {
             let snapshot = self.snapshot().await?;
             if self.last_update.as_ref() == Some(&snapshot.update) {
                 self.last_revision = Some(snapshot.revision);
-                self.last_finalized_block = Some(snapshot.finalized_block);
+                self.last_finalized_hash = Some(snapshot.finalized_hash);
                 continue;
             }
             // `accept` and the return have no cancellation point between them.
@@ -182,11 +220,6 @@ impl SourceContract for Source {
             return Ok(self.accept(snapshot));
         }
     }
-}
-
-fn parse_hex_u64(value: &str) -> Result<u64> {
-    let value = value.strip_prefix("0x").unwrap_or(value);
-    u64::from_str_radix(value, 16).context("parsing Atom source block number")
 }
 
 #[cfg(test)]
@@ -205,14 +238,28 @@ mod tests {
         format!("0x{}", hex::encode(encoded))
     }
 
-    async fn request(stream: &mut tokio::net::TcpStream) -> serde_json::Value {
-        let mut bytes = vec![0_u8; 8192];
-        let read = stream.read(&mut bytes).await.unwrap();
-        let text = String::from_utf8_lossy(&bytes[..read]);
-        serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    async fn request(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> serde_json::Value {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut reader = BufReader::new(stream);
+        let mut size = None;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    size = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+        }
+        let mut body = vec![0; size.unwrap()];
+        reader.read_exact(&mut body).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
     }
 
-    async fn respond(stream: &mut tokio::net::TcpStream, result: serde_json::Value) {
+    async fn respond(stream: &mut (impl tokio::io::AsyncWrite + Unpin), result: serde_json::Value) {
         let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -221,8 +268,133 @@ mod tests {
         stream.write_all(response.as_bytes()).await.unwrap();
     }
 
+    const HASH: &str = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+
+    async fn exchange(
+        listener: &tokio::net::TcpListener,
+        method: &str,
+        params: serde_json::Value,
+        result: serde_json::Value,
+    ) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let received = request(&mut stream).await;
+        assert_eq!(received["method"], method);
+        assert_eq!(received["params"], params);
+        respond(&mut stream, result).await;
+    }
+
+    async fn chain_id(listener: &tokio::net::TcpListener, id: &str) {
+        exchange(
+            listener,
+            "eth_chainId",
+            serde_json::json!([]),
+            serde_json::json!(id),
+        )
+        .await;
+    }
+
+    async fn finalized_header(listener: &tokio::net::TcpListener, header: serde_json::Value) {
+        exchange(
+            listener,
+            "eth_getBlockByNumber",
+            serde_json::json!(["finalized", false]),
+            header,
+        )
+        .await;
+    }
+
+    async fn poll(listener: &tokio::net::TcpListener, encoded: String) {
+        let hash = format!("0x{}", blake3::hash(encoded.as_bytes()).to_hex());
+        chain_id(listener, "0x6").await;
+        finalized_header(listener, serde_json::json!({"hash": hash})).await;
+        let call = serde_json::json!([{
+            "to": format!("0x{}", "00".repeat(20)),
+            "data": format!("0x{}", hex::encode(::atom::abi::HEAD_SELECTOR))
+        }, {"blockHash": hash, "requireCanonical": true}]);
+        exchange(listener, "eth_call", call, serde_json::json!(encoded)).await;
+    }
+
     #[tokio::test]
-    async fn chain_depth_advances_without_a_second_contract_event() {
+    async fn rpc_transport_requires_https_or_loopback_ip() {
+        for url in [
+            "https://rpc.example",
+            "http://127.0.0.1:8545",
+            "http://[::1]:8545",
+        ] {
+            Source::new(Config::new(url.into(), [0; 20], 6)).unwrap();
+        }
+        for url in [
+            "http://rpc.example",
+            "http://127.0.0.1.example",
+            "http://0.0.0.0",
+            "file:///tmp/rpc",
+        ] {
+            assert!(
+                Source::new(Config::new(url.into(), [0; 20], 6)).is_err(),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn untrusted_tls_certificate_retains_last_accepted_head() {
+        use tokio_rustls::{rustls, TlsAcceptor};
+
+        fn endpoint_certificate() -> (reqwest::Certificate, TlsAcceptor) {
+            let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+            let certificate = pair.cert.der();
+            let root = reqwest::Certificate::from_der(certificate).unwrap();
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(pair.key_pair.serialize_der());
+            let server = rustls::ServerConfig::builder_with_provider(
+                rustls::crypto::ring::default_provider().into(),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key.into())
+            .unwrap();
+            (root, TlsAcceptor::from(std::sync::Arc::new(server)))
+        }
+
+        let cid: Cid = "bafkreibm6jg3ux5qugqkmfqt5uj5rxszb4sa4e3u7jj4c5ukv5s4xvcc7a"
+            .parse()
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (trusted_root, trusted) = endpoint_certificate();
+        let (_, untrusted) = endpoint_certificate();
+        let server = tokio::spawn(async move {
+            for result in [
+                serde_json::json!("0x6"),
+                serde_json::json!({"hash": HASH}),
+                serde_json::json!(encode_head(1, &cid.to_bytes())),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = trusted.accept(stream).await.unwrap();
+                request(&mut stream).await;
+                respond(&mut stream, result).await;
+                stream.shutdown().await.unwrap();
+            }
+            let (stream, _) = listener.accept().await.unwrap();
+            assert!(untrusted.accept(stream).await.is_err());
+        });
+        let config = Config::new(format!("https://{address}"), [0; 20], 6)
+            .with_poll_interval(Duration::from_millis(1));
+        let client = reqwest::Client::builder().add_root_certificate(trusted_root);
+        let mut source = Source::with_http_client(config, client).unwrap();
+        let head = source.current().await.unwrap();
+        assert_eq!(head, Update::Head(Head { cid }));
+        let error = source.next().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("invalid peer certificate"),
+            "{error:#}"
+        );
+        assert_eq!(source.last_update, Some(head));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finalized_updates_retain_last_head_through_failed_checks() {
         let old: Cid = "bafkreibm6jg3ux5qugqkmfqt5uj5rxszb4sa4e3u7jj4c5ukv5s4xvcc7a"
             .parse()
             .unwrap();
@@ -231,49 +403,34 @@ mod tests {
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let old_bytes = old.to_bytes();
-        let new_bytes = new.to_bytes();
         let server = tokio::spawn(async move {
-            let script = [
-                ("eth_blockNumber", serde_json::json!("0x2"), None),
-                (
-                    "eth_call",
-                    serde_json::json!(encode_head(1, &old_bytes)),
-                    Some("0x0"),
-                ),
-                ("eth_blockNumber", serde_json::json!("0x3"), None),
-                (
-                    "eth_call",
-                    serde_json::json!(encode_head(1, &old_bytes)),
-                    Some("0x1"),
-                ),
-                ("eth_blockNumber", serde_json::json!("0x4"), None),
-                (
-                    "eth_call",
-                    // A lower backend revision still represents newer
-                    // authoritative chain state after a depth-bounded reorg.
-                    serde_json::json!(encode_head(0, &new_bytes)),
-                    Some("0x2"),
-                ),
-            ];
-            for (method, result, block) in script {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let received = request(&mut stream).await;
-                assert_eq!(received["method"], method);
-                if let Some(block) = block {
-                    assert_eq!(received["params"][1], block);
-                }
-                respond(&mut stream, result).await;
+            poll(&listener, encode_head(1, &old.to_bytes())).await;
+            chain_id(&listener, "0x7").await;
+            for header in [serde_json::Value::Null, serde_json::json!({"hash":"0x01"})] {
+                chain_id(&listener, "0x6").await;
+                finalized_header(&listener, header).await;
             }
+            poll(&listener, encode_head(2, &new.to_bytes())).await;
         });
-        let config = Config::new(format!("http://{address}"), [0; 20], 2)
+        let config = Config::new(format!("http://{address}"), [0; 20], 6)
             .with_poll_interval(Duration::from_millis(1));
         let mut source = Source::new(config).unwrap();
-
-        assert_eq!(
-            source.current().await.unwrap(),
-            Update::Head(Head { cid: old })
-        );
+        let accepted = source.current().await.unwrap();
+        assert_eq!(accepted, Update::Head(Head { cid: old }));
+        for message in [
+            "differs from expected",
+            "finalized block hash",
+            "finalized block hash",
+        ] {
+            assert!(source
+                .next()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(message));
+            assert_eq!(source.last_update.as_ref(), Some(&accepted));
+            assert_eq!(source.last_revision, Some(1));
+        }
         assert_eq!(
             source.next().await.unwrap(),
             Update::Head(Head { cid: new })
@@ -303,14 +460,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let selected = bytes.clone();
             let server = tokio::spawn(async move {
-                for result in [
-                    serde_json::json!("0x6"),
-                    serde_json::json!(encode_head(1, &selected)),
-                ] {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    request(&mut stream).await;
-                    respond(&mut stream, result).await;
-                }
+                poll(&listener, encode_head(1, &selected)).await;
             });
             let mut source =
                 Source::new(Config::new(format!("http://{address}"), [0; 20], 6)).unwrap();
@@ -328,18 +478,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for (method, result) in [
-                ("eth_blockNumber", serde_json::json!("0x6")),
-                ("eth_call", serde_json::json!(encode_head(9, b"not-a-cid"))),
-            ] {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let received = request(&mut stream).await;
-                assert_eq!(received["method"], method);
-                if method == "eth_call" {
-                    assert_eq!(received["params"][1], "0x0");
-                }
-                respond(&mut stream, result).await;
-            }
+            poll(&listener, encode_head(9, b"not-a-cid")).await;
         });
         let mut source = Source::new(
             Config::new(format!("http://{address}"), [0; 20], 6)
@@ -363,55 +502,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for result in [
-                serde_json::json!("0x6"),
-                serde_json::json!(format!("0x{}", hex::encode(malformed))),
-                serde_json::json!("0x6"),
-                serde_json::json!(encode_head(8, &cid.to_bytes())),
-            ] {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                request(&mut stream).await;
-                respond(&mut stream, result).await;
-            }
+            poll(&listener, format!("0x{}", hex::encode(malformed))).await;
+            poll(&listener, encode_head(8, &cid.to_bytes())).await;
         });
         let mut source = Source::new(Config::new(format!("http://{address}"), [0; 20], 6)).unwrap();
 
         assert!(source.current().await.is_err());
         assert_eq!(source.current().await.unwrap(), Update::Head(Head { cid }));
         server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn tip_below_confirmation_depth_is_not_authoritative() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let received = request(&mut stream).await;
-            assert_eq!(received["method"], "eth_blockNumber");
-            respond(&mut stream, serde_json::json!("0x5")).await;
-
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                .await
-                .is_err()
-        });
-        let mut source = Source::new(
-            Config::new(format!("http://{address}"), [0; 20], 6)
-                .with_poll_interval(Duration::from_millis(1)),
-        )
-        .unwrap();
-
-        let error = source.current().await.unwrap_err();
-        assert!(
-            format!("{error:#}").contains(
-                "Atom source finalized depth is unavailable: chain tip 5 is below confirmation depth 6"
-            ),
-            "unexpected error: {error:#}"
-        );
-        assert!(
-            server.await.unwrap(),
-            "Atom source queried a block before the configured depth was available"
-        );
     }
 
     #[tokio::test]
@@ -428,28 +526,13 @@ mod tests {
         let new_bytes = new.to_bytes();
         let (response_ready_tx, response_ready_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let mut response_ready_tx = Some(response_ready_tx);
-            for (index, (method, result)) in [
-                ("eth_blockNumber", serde_json::json!("0x1")),
-                ("eth_call", serde_json::json!(encode_head(1, &old_bytes))),
-                ("eth_blockNumber", serde_json::json!("0x2")),
-                ("eth_call", serde_json::json!(encode_head(2, &new_bytes))),
-                ("eth_blockNumber", serde_json::json!("0x2")),
-                ("eth_call", serde_json::json!(encode_head(2, &new_bytes))),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                assert_eq!(request(&mut stream).await["method"], method);
-                respond(&mut stream, result).await;
-                if index == 3 {
-                    response_ready_tx.take().unwrap().send(()).unwrap();
-                }
-            }
+            poll(&listener, encode_head(1, &old_bytes)).await;
+            poll(&listener, encode_head(2, &new_bytes)).await;
+            response_ready_tx.send(()).unwrap();
+            poll(&listener, encode_head(2, &new_bytes)).await;
         });
         let mut source = Source::new(
-            Config::new(format!("http://{address}"), [0; 20], 0)
+            Config::new(format!("http://{address}"), [0; 20], 6)
                 .with_poll_interval(Duration::from_millis(1)),
         )
         .unwrap();
