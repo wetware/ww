@@ -367,6 +367,18 @@ jobs:
           --exact "$case_name" --format pretty --color never | tee "$log"
         grep -Fxq "test $case_name ... ok" "$log"
 
+    - name: Test outbound HTTP streaming through real Wasm
+      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      shell: bash
+      env:
+        WW_USE_PREBUILT_AUTHORITY_PROBE: "1"
+      run: |
+        set -euo pipefail
+        case_name=wasm_guest_reads_first_http_chunk_before_upstream_finishes
+        cargo test --locked -p ww --test child_authority_confinement -- \
+          --exact "$case_name" --format pretty --color never | tee "$RUNNER_TEMP/http-stream.log"
+        grep -Fxq "test $case_name ... ok" "$RUNNER_TEMP/http-stream.log"
+
   test:
     name: Test
     needs: [lockfiles, fmt, clippy, solidity, fast-rust, fast-p3, fuzz-corpus, test-stdlib, test-architecture-map]

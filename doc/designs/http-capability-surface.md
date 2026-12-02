@@ -216,6 +216,13 @@ An empty chunk marks EOF. A failed read reports a body error. A Cell can close
 the body explicitly or release the capability when it needs only the status.
 POST still takes the request body as `Data`.
 
+The Host charges each request to the initiating Cell's outbound effect budget
+before contacting the upstream. The response worker owns the upstream response
+and its admission until EOF or teardown. The five-second request deadline
+includes time spent waiting for the Cell to read. The Host polls the response
+body on demand, retains at most one upstream frame (512 KiB limit), and returns
+at most 64 KiB per read. The total limit is 16 MiB per response.
+
 The streaming contract has a new `HttpClient` interface ID. Rebuild guests
 that call the HTTP dialer against the new schema. The Oracle example reads
 bounded chunks into a JSON document with a 1 MiB limit. The authority probe
