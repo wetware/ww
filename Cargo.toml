@@ -117,6 +117,8 @@ name = "ww"
 path = "src/cli/main.rs"
 
 [dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 ipfs = { path = "crates/ipfs", features = ["test-support"] }
 walkdir = "2"
 sha2 = "0.10"

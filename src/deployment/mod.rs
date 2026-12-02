@@ -2984,6 +2984,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finalized_atom_update_is_retained_after_rpc_authentication_and_state_errors() {
+        use serde_json::json;
+
+        let root: Cid = ROOT.parse().unwrap();
+        let cid = root.to_bytes();
+        let mut encoded = vec![0u8; 96 + cid.len().div_ceil(32) * 32];
+        encoded[31] = 1; // Atom sequence.
+        encoded[63] = 64; // ABI offset to the CID.
+        encoded[95] = cid.len().try_into().unwrap();
+        encoded[96..96 + cid.len()].copy_from_slice(&cid);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc_url = format!("http://{}", listener.local_addr().unwrap());
+        let hash = format!("0x{}", "ab".repeat(32));
+        let (activated, activation) = oneshot::channel();
+        let rpc_server = tokio::spawn(async move {
+            let mut activation = Some(activation);
+            for (method, status, result) in [
+                ("eth_chainId", "200 OK", json!("0x1")),
+                ("eth_getBlockByNumber", "200 OK", json!({"hash": hash})),
+                (
+                    "eth_call",
+                    "200 OK",
+                    json!(format!("0x{}", hex::encode(encoded))),
+                ),
+                ("eth_chainId", "401 Unauthorized", json!(null)),
+                ("eth_chainId", "200 OK", json!("0x2")),
+                ("eth_chainId", "200 OK", json!("0x1")),
+                ("eth_getBlockByNumber", "200 OK", json!(null)),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut stream).await;
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                let rpc: serde_json::Value = serde_json::from_str(body).unwrap();
+                assert_eq!(rpc["method"], method);
+                if method == "eth_call" {
+                    assert_eq!(
+                        rpc["params"][1],
+                        json!({"blockHash": hash, "requireCanonical": true})
+                    );
+                }
+                if status.starts_with("401") {
+                    activation.take().unwrap().await.unwrap();
+                }
+                let body = json!({"jsonrpc": "2.0", "id": rpc["id"], "result": result}).to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let source = crate::stem::atom::Source::new(
+            crate::stem::atom::Config::new(rpc_url, [0x11; 20], 1)
+                .with_poll_interval(Duration::from_millis(1)),
+        )
+        .unwrap();
+        let (source_rx, follower) = spawn_source_follower(Box::new(source));
+        let (client, calls, _requests, shutdown, server) = recording_kubo().await;
+        let staging = tempfile::tempdir().unwrap();
+        let (_candidates, candidate_rx) = watch::channel(None);
+        let (mut deployment, tree, mut epoch) =
+            test_deployment(client, staging.path().to_owned(), source_rx, candidate_rx);
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let update = deployment.next_update().await.unwrap();
+            deployment
+                .replace_generation(None, vec![update], None)
+                .await
+                .unwrap();
+            assert_eq!(epoch.borrow().seq, 1);
+            assert_eq!(epoch.borrow().root, Some(root));
+            assert_eq!(epoch.borrow().head, cid);
+            epoch.borrow_and_update();
+            activated.send(()).unwrap();
+            rpc_server.await.unwrap();
+            // The follower queues each error before retrying. Drain the same
+            // queue that the Host checks before launching a generation.
+            while deployment.source_rx.as_ref().unwrap().len() < 3 {
+                tokio::task::yield_now().await;
+            }
+            assert!(deployment
+                .replace_queued_before_launch()
+                .await
+                .unwrap()
+                .is_none());
+        })
+        .await
+        .expect("Atom deployment did not process the scripted RPC responses");
+
+        assert!(!epoch.has_changed().unwrap());
+        assert_eq!(*tree.root_cid(), root);
+        assert_eq!(calls.load(Ordering::SeqCst), PREPARATION_REQUESTS.len());
+        follower.abort();
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn later_valid_update_recovers_an_invalid_boot_head() {
         let (ipfs_client, server) = single_root_kubo().await;
         let valid = Head {

@@ -108,7 +108,7 @@ struct BootArgs {
 
     /// Atom contract address (hex, 0x-prefixed). Enables authoritative
     /// deployment following and authority revocation on head changes.
-    #[arg(long, conflicts_with = "ipns_stem")]
+    #[arg(long, conflicts_with = "ipns_stem", requires = "chain_id")]
     stem: Option<String>,
 
     /// IPNS name to follow as the authoritative deployment Stem.
@@ -124,7 +124,7 @@ struct BootArgs {
     )]
     ipns_routing_url: String,
 
-    /// HTTP JSON-RPC URL for finalized-depth Atom polling.
+    /// Trusted Ethereum JSON-RPC endpoint. Remote endpoints require HTTPS.
     #[arg(long, default_value = "http://127.0.0.1:8545")]
     rpc_url: String,
 
@@ -132,9 +132,13 @@ struct BootArgs {
     #[arg(long, default_value = "ws://127.0.0.1:8545")]
     ws_url: String,
 
-    /// Chain depth used when reading authoritative Atom.head() state.
-    #[arg(long, default_value = "6")]
-    confirmation_depth: u64,
+    /// Expected Ethereum chain ID (decimal). Required with --stem.
+    #[arg(long, requires = "stem")]
+    chain_id: Option<u64>,
+
+    // Older daemon definitions include this flag even without an Atom Stem.
+    #[arg(long, hide = true, conflicts_with = "stem")]
+    confirmation_depth: Option<u64>,
 
     /// Number of executor worker threads for cell scheduling.
     /// Each worker runs its own single-threaded tokio runtime.
@@ -597,6 +601,18 @@ fn parse_contract_address(s: &str) -> Result<[u8; 20]> {
     Ok(addr)
 }
 
+fn configured_atom_source(
+    rpc_url: &str,
+    contract: [u8; 20],
+    chain_id: Option<u64>,
+) -> Result<ww::stem::atom::Source> {
+    ww::stem::atom::Source::new(ww::stem::atom::Config::new(
+        rpc_url.to_owned(),
+        contract,
+        chain_id.context("--stem requires --chain-id")?,
+    ))
+}
+
 struct AdvisoryTask(tokio::task::JoinHandle<()>);
 
 impl Drop for AdvisoryTask {
@@ -687,7 +703,8 @@ impl Commands {
                 ipns_routing_url,
                 rpc_url,
                 ws_url,
-                confirmation_depth,
+                chain_id,
+                confirmation_depth: _,
                 executor_threads,
                 http_listen,
                 http_dial,
@@ -728,7 +745,7 @@ impl Commands {
                     ipns_routing_url,
                     rpc_url,
                     ws_url,
-                    confirmation_depth,
+                    chain_id,
                     executor_threads,
                     http_listen,
                     http_dial,
@@ -1384,7 +1401,7 @@ system::export!({iface_name}Guest);
         ipns_routing_url: String,
         rpc_url: String,
         ws_url: String,
-        confirmation_depth: u64,
+        chain_id: Option<u64>,
         executor_threads: usize,
         http_listen: Option<String>,
         http_dial: Vec<String>,
@@ -1393,6 +1410,9 @@ system::export!({iface_name}Guest);
         ipfs_url: String,
     ) -> Result<()> {
         let stem_contract = stem.as_deref().map(parse_contract_address).transpose()?;
+        let atom_source = stem_contract
+            .map(|contract| configured_atom_source(&rpc_url, contract, chain_id))
+            .transpose()?;
         let ipns_stem_name = ipns_stem
             .as_deref()
             .map(ww::ipns::parse_name)
@@ -1836,10 +1856,8 @@ system::export!({iface_name}Guest);
             }
             None => (None, None),
         };
-        let stem_source: Option<Box<dyn ww::stem::Source>> = if let Some(contract) = stem_contract {
-            Some(Box::new(ww::stem::atom::Source::new(
-                ww::stem::atom::Config::new(rpc_url.clone(), contract, confirmation_depth),
-            )?))
+        let stem_source: Option<Box<dyn ww::stem::Source>> = if let Some(source) = atom_source {
+            Some(Box::new(source))
         } else if let Some(name) = ipns_stem_name {
             let routing = ww::ipns::RoutingClient::new(ipns_routing_url.clone())?;
             match routing.probe().await {
@@ -2539,6 +2557,40 @@ mod tests {
     #[test]
     fn boot_admin_defaults_to_localhost() {
         assert_eq!(parse_boot_admin_addr(&["ww", "boot"]), "127.0.0.1:2026");
+    }
+
+    #[test]
+    fn atom_configuration_requires_explicit_chain_id() {
+        for command in [
+            &["ww", "boot"][..],
+            &["ww", "image", "check"],
+            &["ww", "daemon", "install"],
+        ] {
+            let atom = ["--stem", "0x0000000000000000000000000000000000000000"];
+            let without_chain_id = command.iter().chain(&atom);
+            let error = Cli::try_parse_from(without_chain_id.clone()).err().unwrap();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
+            assert!(Cli::try_parse_from(without_chain_id.chain(&["--chain-id", "1"])).is_ok());
+        }
+    }
+
+    #[test]
+    fn legacy_daemon_depth_flag_only_applies_without_atom() {
+        let legacy = ["ww", "boot", "--confirmation-depth", "6"];
+        assert!(Cli::try_parse_from(legacy).is_ok());
+        let atom = [
+            "--stem",
+            "0x0000000000000000000000000000000000000000",
+            "--chain-id",
+            "1",
+        ];
+        let error = Cli::try_parse_from(legacy.iter().chain(&atom))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

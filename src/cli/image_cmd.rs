@@ -32,7 +32,7 @@ pub struct Check {
     #[arg(long, env = "WW_IDENTITY", value_name = "PATH")]
     identity: Option<PathBuf>,
     /// Read one finalized Atom head; do not follow changes.
-    #[arg(long, conflicts_with = "ipns_stem")]
+    #[arg(long, conflicts_with = "ipns_stem", requires = "chain_id")]
     stem: Option<String>,
     /// Read one signed IPNS head using the existing follower watermark.
     #[arg(long, conflicts_with = "stem")]
@@ -45,8 +45,9 @@ pub struct Check {
     ipns_routing_url: String,
     #[arg(long, default_value = "http://127.0.0.1:8545")]
     rpc_url: String,
-    #[arg(long, default_value = "6")]
-    confirmation_depth: u64,
+    /// Expected Ethereum chain ID (decimal). Required with --stem.
+    #[arg(long, requires = "stem")]
+    chain_id: Option<u64>,
     #[arg(long, default_value = "http://localhost:5001", env = "IPFS_API")]
     ipfs_url: String,
     /// Emit a machine-readable success result. Errors go to stderr.
@@ -184,11 +185,11 @@ fn validate_resolution(
 impl Check {
     async fn head(&self) -> Result<Option<cid::Cid>> {
         let update = if let Some(address) = &self.stem {
-            let mut source = ww::stem::atom::Source::new(ww::stem::atom::Config::new(
-                self.rpc_url.clone(),
+            let mut source = super::configured_atom_source(
+                &self.rpc_url,
                 super::parse_contract_address(address)?,
-                self.confirmation_depth,
-            ))?;
+                self.chain_id,
+            )?;
             source.current().await?
         } else if let Some(name) = &self.ipns_stem {
             ww::stem::ipns::Source::snapshot(ww::stem::ipns::Config::new(

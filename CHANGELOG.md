@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Require an expected chain ID for Atom deployments. The Host authenticates remote
+  RPC with HTTPS and reads `Atom.head()` at the trusted node's finalized block hash.
+  RPC authentication or state-check errors preserve the last accepted deployment.
 - Check the Vat registration epoch before handing a bootstrap capability to a
   new connection. A Terminal from a retired registration rejects new logins.
 - Pin release workflow actions and cross-build inputs. Verify the Cap’n Proto
