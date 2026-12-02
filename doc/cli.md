@@ -249,7 +249,7 @@ signed record changes and revokes the deployment at signed EOL when no valid
 replacement exists.
 
 Kubo 0.33 does not expose Routing V1 on the Gateway by default. Configure and
-restart Kubo before using an IPNS Stem or an explicitly configured Host-owned publisher:
+restart Kubo before using a named boot mount, an IPNS namespace, an IPNS Stem, or a Host-owned publisher:
 
 ```sh
 ipfs config --json Gateway.ExposeRoutingAPI true
@@ -427,7 +427,7 @@ validation of identical frozen inputs.
 For a `ww` namespace with a Peer ID and bootstrap CID, the check reads the Host
 identity to determine publisher ownership. If the Host owns that name, the
 resolved namespace must already match the configured bootstrap. Otherwise the
-check fails because `ww boot` would publish the bootstrap before resolution.
+check fails because `ww boot` selects the immutable CID configured for publication.
 The check does not perform that publication. Use explicit immutable mounts when
 the required publisher state is unavailable.
 
@@ -661,13 +661,21 @@ List configured namespaces.
 Add or update a namespace.
 
 ```
-ww ns add <NAME> [--ipns KEY]
+ww ns add <NAME> [--ipns KEY] [--bootstrap /ipfs/CID]
 ```
 
 Writes a config file to `~/.ww/etc/ns/<name>`. Selection changes on the next
 Host invocation. Configuring `ww` with the Host's own IPNS name and a bootstrap
 CID enables publication of that target at startup; the edit does not publish or
 restart the current Host.
+
+### ww ns resolve
+
+`ww ns resolve <NAME> [--ipns-routing-url URL]` verifies the signed namespace
+record using the same lookup and bootstrap policy as the namespace resolver.
+The gateway defaults to `http://localhost:8080`; `IPFS_ROUTING_API` overrides
+that default. See [named boot layers](images.md#named-boot-layers) for the trust
+anchor and replay policy.
 
 ## ww oci import
 

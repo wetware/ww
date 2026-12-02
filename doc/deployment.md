@@ -206,9 +206,10 @@ namespace configuration remains intact.
 
 An operator can explicitly configure the `ww` namespace with the Host's own
 IPNS name and an immutable bootstrap CID. On startup, the Host signs that
-configured target before namespace resolution. If initial publication has a
-temporary failure, the Host uses the immutable bootstrap for that boot and
-retries publication in the background. Software installation does not grant
+configured target and selects the same immutable CID for the image layer.
+A subsequent gateway response cannot change that selection. If initial
+publication has a temporary failure, the Host still uses the configured CID
+and retries publication in the background. Software installation does not grant
 this publication authority.
 
 The publisher stores its canonical raw record at

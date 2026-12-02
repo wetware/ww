@@ -88,7 +88,7 @@ pub(super) async fn ns_remove(name: String) -> Result<()> {
 }
 
 /// Resolve a namespace to its current IPFS CID.
-pub(super) async fn ns_resolve(name: String) -> Result<()> {
+pub(super) async fn ns_resolve(name: String, ipns_routing_url: String) -> Result<()> {
     ww::ns::validate_name(&name)?;
     let home = dirs::home_dir().context("Cannot determine home directory")?;
     let ns_path = home.join(".ww/etc/ns").join(&name);
@@ -97,30 +97,21 @@ pub(super) async fn ns_resolve(name: String) -> Result<()> {
     }
     let content = std::fs::read_to_string(&ns_path)?;
     let config = ww::ns::NamespaceConfig::parse(&name, &content);
-    config.validate()?;
-
-    // Try IPNS resolution
-    if !config.ipns.is_empty() {
-        let ipfs_client = ww::ipfs::HttpClient::new("http://localhost:5001".into());
-        let ipns_path = format!("/ipns/{}", config.ipns);
-        match ipfs_client.name_resolve(&ipns_path).await {
-            Ok(resolved) => {
-                println!("{resolved}");
-                return Ok(());
-            }
-            Err(e) => {
-                eprintln!("IPNS resolution failed: {e}");
-                eprintln!("Falling back to bootstrap CID...");
-            }
-        }
+    let client = ww::ipfs::BootClient::one_attempt(
+        ww::ipfs::HttpClient::new("http://localhost:5001".into()),
+        ww::ipns::ROUTING_REQUEST_TIMEOUT,
+    )
+    .with_ipns_routing(ww::ipns::RoutingClient::new(ipns_routing_url)?);
+    let status = ww::metrics::RuntimeStatus::starting();
+    let resolved = ww::ns::resolve_namespaces(&[config], &client, &status).await?;
+    let (_, path) = resolved
+        .first()
+        .context("namespace has no available authenticated root")?;
+    if status.is_degraded() {
+        eprintln!(
+            "Namespace '{name}' used its configured bootstrap after a temporary routing failure"
+        );
     }
-
-    // Fall back to bootstrap
-    if let Some(path) = config.bootstrap_ipfs_path()? {
-        println!("{path}");
-    } else {
-        bail!("Namespace '{name}' has no IPNS name or bootstrap CID");
-    }
-
+    println!("{path}");
     Ok(())
 }

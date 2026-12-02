@@ -128,9 +128,28 @@ special files fail. Root snapshots exclude `target`, `.git`, `.gitignore`, and
 `Cargo.lock`; targeted directory snapshots include those names. The `ww push`
 importer described above remains separate.
 
-An `/ipns/...` mount resolves once and freezes the selected immutable CID.
-It is distinct from `--ipns-stem`, which follows signed changes and replaces
-the active deployment generation. Each generation applies the installed baseline,
+### Named boot layers
+
+A privileged `/ipns/KEY[/path]` mount and a namespace's `ipns=KEY` trust
+the public key identified by the operator's configured Peer ID or libp2p-key
+CID. The Host fetches the raw IPNS record from HTTP Routing V1 and checks its
+signature, signer and signed end-of-life (EOL) against the Host clock.
+Namespace records must select one immutable `/ipfs/CID`. A CLI mount can
+select a path within the signed immutable tree. DNSLink names and recursive
+IPNS bindings are rejected for these layers. To use content discovered through
+DNSLink, configure its independently authenticated immutable CID.
+
+Selection occurs once per startup. The frozen CID remains selected through
+later epoch changes. Expiry at selection fails the lookup. TTL does not extend
+the signed EOL. Namespace and CLI mount selection keep no persistent sequence
+floor, so a gateway can replay an older signed record until its EOL. Configure
+an immutable CID when boot must select one particular revision. A temporary
+routing outage permits a namespace's locally configured immutable bootstrap.
+Invalid signatures, expired records and invalid bindings fail boot even when
+a bootstrap exists.
+
+`--ipns-stem` follows signed changes and retains its separate ordering floor
+and expiry policy. Each generation applies the installed baseline,
 authoritative head, namespace images, and original ordered CLI operations. CLI operations
 keep highest precedence, including when their source paths change or disappear.
 
