@@ -219,7 +219,7 @@ POST still takes the request body as `Data`.
 The streaming contract has a new `HttpClient` interface ID. Rebuild guests
 that call the HTTP dialer against the new schema. The Oracle example reads
 bounded chunks into a JSON document with a 1 MiB limit. The authority probe
-reads only the status. Both use the generated guest bindings. The finite WAGI
+reads the status and the first body byte for GET and POST. Both use the generated guest bindings. The finite WAGI
 test server implements the streaming contract. The Atom HTTP stub returns an
 error without a response body.
 

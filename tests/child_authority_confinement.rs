@@ -1799,6 +1799,78 @@ fn listener_presence_check_rejects_a_leak_without_bound_executor() {
     });
 }
 
+fn probe_http_dialer() -> ww::http_capnp::http_client::Client {
+    capnp_rpc::new_client(
+        ww::rpc::http_client::EpochGuardedHttpProxy::new(
+            vec!["127.0.0.1".into()],
+            fixed_epoch_zero_guard(),
+        )
+        .with_outbound_registry(ww::rpc::outbound::OutboundRegistry::default()),
+    )
+}
+
+#[test]
+fn wasm_guest_reads_first_http_chunk_before_upstream_finishes() {
+    let wasm = probe_bytes();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&tokio::runtime::Runtime::new().unwrap(), async move {
+        let harness = harness(&wasm).await;
+        for (cap, method) in [("http-dialer", "GET"), ("http-post", "POST")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (release, gate) = tokio::sync::oneshot::channel::<()>();
+            let upstream = tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    line.trim_end(),
+                    format!("{method} /authority-probe HTTP/1.1")
+                );
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if method == "POST" {
+                    let mut body = [0; 5];
+                    reader.read_exact(&mut body).await.unwrap();
+                    assert_eq!(&body, b"probe");
+                }
+                let mut stream = reader.into_inner();
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\na")
+                    .await
+                    .unwrap();
+                gate.await.unwrap();
+                // The guest may already have released its body capability.
+                let _ = stream.write_all(b"b").await;
+            });
+            let fixed = FixedAuthority {
+                http_dialer: Some(probe_http_dialer()),
+                ..FixedAuthority::default()
+            };
+            let report = probe_report_with_authority(
+                &harness.executor,
+                "invoke",
+                &[("WW_PROBE_CAP", cap), ("WW_PROBE_HTTP_URL", &url)],
+                fixed,
+                &[],
+            )
+            .await;
+            assert_eq!(report["ok"], true, "{method}: {report}");
+            assert_eq!(report["detail"]["status"], 200);
+            assert_eq!(report["detail"]["first_chunk"], serde_json::json!([b'a']));
+            release.send(()).unwrap();
+            upstream.await.unwrap();
+        }
+    });
+}
+
 #[test]
 fn typed_network_capabilities_are_callable_through_real_wasm() {
     let wasm = probe_bytes();
@@ -1822,12 +1894,7 @@ fn typed_network_capabilities_are_callable_through_real_wasm() {
             http_listener: Some(capnp_rpc::new_client(RecordingHttpListener {
                 calls: calls.clone(),
             })),
-            http_dialer: Some(capnp_rpc::new_client(
-                ww::rpc::http_client::EpochGuardedHttpProxy::new(
-                    vec!["*".into()],
-                    fixed_epoch_zero_guard(),
-                ),
-            )),
+            http_dialer: Some(probe_http_dialer()),
             ..FixedAuthority::default()
         };
         let executor: system_capnp::executor::Client = capnp_rpc::new_client(BytecodeCidExecutor {
