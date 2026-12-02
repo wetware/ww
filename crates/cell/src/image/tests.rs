@@ -61,6 +61,7 @@ enum ResponseMode {
 
 struct FakeKubo {
     client: ipfs::BootClient,
+    name: String,
     requests: Arc<Mutex<Vec<Request>>>,
     stalled: Arc<Notify>,
     server: tokio::task::JoinHandle<()>,
@@ -76,6 +77,23 @@ impl FakeKubo {
     async fn new(blocks: HashMap<Cid, Vec<u8>>, root: Cid, mode: ResponseMode) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let key = libp2p_identity::Keypair::generate_ed25519();
+        let name = ipfs::ipns::canonical_name(key.public().to_peer_id());
+        let record_path = format!("/routing/v1/ipns/{name}");
+        let record = if let ResponseMode::Named(suffix) = mode {
+            rust_ipns::Record::new(
+                &key,
+                format!("/ipfs/{root}{suffix}"),
+                chrono::Utc::now() + chrono::Duration::hours(1),
+                0,
+                Duration::from_secs(60),
+            )
+            .unwrap()
+            .encode()
+            .unwrap()
+        } else {
+            Vec::new()
+        };
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
         let stalled = Arc::new(Notify::new());
@@ -121,7 +139,12 @@ impl FakeKubo {
                     .unwrap();
                 let (endpoint, query) = target.split_once('?').unwrap_or((target, ""));
                 let request = Request {
-                    endpoint: endpoint.strip_prefix("/api/v0/").unwrap().to_owned(),
+                    endpoint: if endpoint == record_path {
+                        assert!(header.starts_with("GET "));
+                        "ipns-record".to_owned()
+                    } else {
+                        endpoint.strip_prefix("/api/v0/").unwrap().to_owned()
+                    },
                     query: query
                         .split('&')
                         .filter(|part| !part.is_empty())
@@ -203,17 +226,17 @@ impl FakeKubo {
                                 .into_bytes()
                         }
                         "pin/add" => b"{}".to_vec(),
-                        "name/resolve" if matches!(mode, ResponseMode::Named(_)) => {
-                            let ResponseMode::Named(suffix) = mode else {
-                                unreachable!()
-                            };
-                            format!(r#"{{"Path":"/ipfs/{root}{suffix}"}}"#).into_bytes()
-                        }
+                        "ipns-record" if matches!(mode, ResponseMode::Named(_)) => record.clone(),
                         endpoint => panic!("composition requested forbidden endpoint {endpoint}"),
                     }
                 };
+                let content_type = if request.endpoint == "ipns-record" {
+                    "application/vnd.ipfs.ipns-record"
+                } else {
+                    "application/octet-stream"
+                };
                 let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 if stream.write_all(header.as_bytes()).await.is_ok() {
@@ -225,7 +248,11 @@ impl FakeKubo {
             client: ipfs::BootClient::one_attempt(
                 ipfs::HttpClient::new(format!("http://{address}")),
                 Duration::from_secs(2),
+            )
+            .with_ipns_routing(
+                ipfs::routing::RoutingClient::new(format!("http://{address}")).unwrap(),
             ),
+            name,
             requests,
             stalled,
             server,
@@ -237,7 +264,7 @@ impl FakeKubo {
         assert!(
             requests.iter().all(|request| matches!(
                 request.endpoint.as_str(),
-                "block/get" | "dag/import" | "name/resolve" | "pin/add" | "add"
+                "block/get" | "dag/import" | "ipns-record" | "pin/add" | "add"
             )),
             "{requests:?}"
         );
@@ -782,16 +809,16 @@ async fn resolution_names_resolve_once_and_append_components_structurally() {
         ResponseMode::Named("/child"),
     )
     .await;
-    let mounts = crate::mount::parse_args(&["/ipns/example.com/leaf:/etc/file".into()]).unwrap();
+    let mounts =
+        crate::mount::parse_args(&[format!("/ipns/{}/leaf:/etc/file", kubo.name)]).unwrap();
     let resolved = resolve_fixture(&kubo, &mounts, false).await.unwrap();
     assert_eq!(resolved.mounts[0].source().cid(), selected);
     let requests = kubo.requests();
     let names = requests
         .iter()
-        .filter(|request| request.endpoint == "name/resolve")
+        .filter(|request| request.endpoint == "ipns-record")
         .collect::<Vec<_>>();
     assert_eq!(names.len(), 1);
-    assert_eq!(names[0].argument(), "example.com");
 }
 
 #[tokio::test]
@@ -925,10 +952,10 @@ async fn resolution_cancels_pending_name_lookup_without_frozen_operations() {
     let kubo = FakeKubo::new(
         HashMap::from([(root, block)]),
         root,
-        ResponseMode::Stall("name/resolve"),
+        ResponseMode::Stall("ipns-record"),
     )
     .await;
-    let mounts = crate::mount::parse_args(&["/ipns/example.com".into()]).unwrap();
+    let mounts = crate::mount::parse_args(&[format!("/ipns/{}", kubo.name)]).unwrap();
     let (tx, mut cancel) = tokio::sync::watch::channel(false);
     let resolution = resolve_fixture_with_cancel(&kubo, &mounts, false, &mut cancel);
     tokio::pin!(resolution);
@@ -959,7 +986,7 @@ async fn resolution_rejects_noncanonical_name_results_before_retention() {
         ResponseMode::Named("/../escape"),
     )
     .await;
-    let mounts = crate::mount::parse_args(&["/ipns/example.com".into()]).unwrap();
+    let mounts = crate::mount::parse_args(&[format!("/ipns/{}", kubo.name)]).unwrap();
     assert!(resolve_fixture(&kubo, &mounts, false).await.is_err());
     assert_eq!(kubo.requests().len(), 1);
 }

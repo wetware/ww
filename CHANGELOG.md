@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Authenticate named boot layers against the configured IPNS key and signed
+  expiry before selecting privileged image content. Host-owned `ww` namespaces
+  select their configured immutable publication target.
 - Limit concurrent login proofs to two per Terminal and 64 per process.
   Excess logins return `overloaded` before the Terminal calls the signer.
 

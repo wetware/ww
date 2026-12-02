@@ -417,6 +417,13 @@ enum NsAction {
         /// Namespace name to resolve
         #[arg(value_name = "NAME")]
         name: String,
+        /// HTTP Routing V1 gateway for signed IPNS records.
+        #[arg(
+            long,
+            default_value = "http://localhost:8080",
+            env = "IPFS_ROUTING_API"
+        )]
+        ipns_routing_url: String,
     },
 }
 
@@ -802,7 +809,10 @@ impl Commands {
                     bootstrap,
                 } => Self::ns_add(name, ipns, bootstrap).await,
                 NsAction::Remove { name } => Self::ns_remove(name).await,
-                NsAction::Resolve { name } => Self::ns_resolve(name).await,
+                NsAction::Resolve {
+                    name,
+                    ipns_routing_url,
+                } => ns_cmd::ns_resolve(name, ipns_routing_url).await,
             },
         };
         if let (Some(operation), Err(error)) = (json_failure, &result) {
@@ -1529,6 +1539,7 @@ system::export!({iface_name}Guest);
             kubo_boot_retry_max_secs,
             kubo_operation_timeout_secs,
         )
+        .with_ipns_routing(ww::ipns::RoutingClient::new(&ipns_routing_url)?)
         .with_retry_observer(std::sync::Arc::new(move |operation, attempt| {
             retry_status.mark_degraded(format!("Kubo boot operation {operation} is retrying"));
             tracing::debug!(operation, attempt, "Kubo boot retry status updated");
@@ -1548,20 +1559,11 @@ system::export!({iface_name}Guest);
 
         let has_baseline = installed_baseline.is_some();
         let mut all_mounts: Vec<ww::cell::mount::Mount> = installed_baseline.into_iter().collect();
-        // The installed `ww` namespace uses the host identity as its default
-        // IPNS signer. Publish before namespace resolution so a newly migrated
-        // name exists before Kubo resolves it. The republisher then becomes
-        // the only writer for this state directory in the running process.
-        let mut runtime_ns_configs = ns_configs.clone();
-        if let Some(config) = ns_configs.iter().find(|config| config.name == "ww") {
-            let configured_name = if config.ipns.is_empty() {
-                None
-            } else {
-                // Namespace IPNS values may also be DNSLink names. Only a
-                // PeerID-form value can identify the host-owned publisher.
-                ww::ipns::parse_name(&config.ipns).ok()
-            };
-            if configured_name == Some(peer_id) {
+        // A host-owned ww namespace publishes the immutable target from its
+        // local configuration. Use that same target for this boot.
+        let mut runtime_ns_configs = ns_configs;
+        if let Some(config) = runtime_ns_configs.iter_mut().find(|config| config.name == "ww") {
+            if !config.ipns.is_empty() && ipfs::ipns::parse_boot_name(&config.ipns)? == peer_id {
                 if let Some(path) = config.bootstrap_ipfs_path()? {
                     let desired: cid::Cid = path
                         .strip_prefix("/ipfs/")
@@ -1608,17 +1610,9 @@ system::export!({iface_name}Guest);
                     } else {
                         false
                     };
-                    if !initial_publish_succeeded {
-                        if let Some(runtime_config) = runtime_ns_configs
-                            .iter_mut()
-                            .find(|runtime_config| runtime_config.name == config.name)
-                        {
-                            // Until the signed record is visible, select the
-                            // immutable bootstrap instead of treating a 404 as
-                            // a terminal namespace-resolution error.
-                            runtime_config.ipns.clear();
-                        }
-                    }
+                    // A gateway can replay an older, still-valid record after PUT.
+                    // The configured bootstrap is the publisher's desired binding.
+                    config.ipns.clear();
                     supervisor.try_spawn(
                         "ipns-republisher",
                         ww::ipns::Republisher::new(publisher, desired, initial_publish_succeeded),
@@ -2178,11 +2172,6 @@ system::export!({iface_name}Guest);
         ns_cmd::ns_remove(name).await
     }
 
-    /// Resolve a namespace to its current IPFS CID.
-    async fn ns_resolve(name: String) -> Result<()> {
-        ns_cmd::ns_resolve(name).await
-    }
-
     /// Check the development environment.
     #[allow(clippy::unused_async)]
     async fn doctor() -> Result<()> {
@@ -2375,7 +2364,12 @@ mod tests {
     fn boot_preserves_bare_startup_and_ordered_mounts() {
         let cid = "bafkreibm6jg3ux5quy7flfgn5gmxk5ubm6yur3apcu3to3d6tmjzptm2ye";
         let ipfs_path = format!("/ipfs/{cid}/config:/etc");
-        let sources = [cid, "./override:/etc", &ipfs_path, "/ipns/example.com/app"];
+        let sources = [
+            cid,
+            "./override:/etc",
+            &ipfs_path,
+            "/ipns/12D3KooWGuR5BdSqp23UeoeesuwYwW3ebQ9rZ8aVwfWEDU8kvCYJ/app",
+        ];
         for mounts in [&[][..], &sources[..]] {
             let cli = Cli::try_parse_from(["ww", "boot"].into_iter().chain(mounts.iter().copied()))
                 .unwrap();

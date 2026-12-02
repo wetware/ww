@@ -77,6 +77,10 @@ pub fn classify_source(source: &str) -> Result<MountSource> {
         "colon is not permitted in a mount source"
     );
     let resource = classify_resource(source)?;
+    if let MountSource::Named { name, .. } = &resource {
+        ipfs::ipns::parse_boot_name(name)
+            .context("privileged IPNS mounts require a key name (DNSLink is unsupported)")?;
+    }
     if !matches!(resource, MountSource::Local) {
         return Ok(resource);
     }
@@ -239,7 +243,7 @@ mod tests {
             "./file",
             "~/data",
             "/absolute/path",
-            "/ipns/example.com/a",
+            "/ipns/QmYwAPJzv5CZsnN625s3Xf2nemtYgPpHdWEz79ojWnPbdG/a",
         ] {
             assert!(parse_one(source).unwrap().is_root());
             let mount = parse_one(&format!("{source}:/é/with space/a:b\\c")).unwrap();
@@ -274,6 +278,7 @@ mod tests {
             "/ipns",
             "/ipns/",
             "/ipns//child",
+            "/ipns/example.com/a",
             "/ipns/name/",
             "/ipns/name/../a",
         ] {

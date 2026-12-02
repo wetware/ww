@@ -150,7 +150,7 @@ fn publisher_baseline(
     let Some(bootstrap) = config.bootstrap_ipfs_path()? else {
         return Ok(None);
     };
-    let Ok(name) = ww::ipns::parse_name(&config.ipns) else {
+    let Ok(name) = ipfs::ipns::parse_boot_name(&config.ipns) else {
         return Ok(None);
     };
     // Boot reads this key before deciding whether to publish the ww namespace.
@@ -176,7 +176,7 @@ fn validate_resolution(
     if let Some(expected) = published_baseline {
         anyhow::ensure!(
                     resolved.iter().any(|(name, path)| name == "ww" && path == expected),
-                    "host-owned ww namespace does not resolve to its configured bootstrap {expected}; ww boot publishes this bootstrap before resolving names. Image check cannot reproduce that publication; check explicit immutable mounts or resolve the publisher state first"
+                    "host-owned ww namespace does not resolve to its configured bootstrap {expected}; ww boot selects this immutable publication target. Image check cannot reproduce that publication; check explicit immutable mounts or resolve the publisher state first"
                 );
     }
     Ok(())
@@ -277,7 +277,8 @@ impl Check {
         let (scope, scope_owner, finalizer, completion) = resources.try_filesystem_scope()?;
         let outcome: Result<Report> = async {
             let client = ipfs::HttpClient::new(self.ipfs_url.clone());
-            let boot = ipfs::BootClient::one_attempt(client, TIMEOUT);
+            let boot = ipfs::BootClient::one_attempt(client, TIMEOUT)
+                .with_ipns_routing(ww::ipns::RoutingClient::new(&self.ipns_routing_url)?);
             let head = cancellable(cancel, self.head()).await.context("authoritative head resolution")?;
             let resolved = resolve_namespaces(&namespaces, &boot, cancel)
                 .await.context("namespace resolution (image check does not publish names)")?;
@@ -354,7 +355,10 @@ mod tests {
     fn config() -> ww::ns::NamespaceConfig {
         ww::ns::NamespaceConfig {
             name: "ww".into(),
-            ipns: "example.test".into(),
+            ipns: libp2p::identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id()
+                .to_string(),
             bootstrap: format!("/ipfs/{ROOT}"),
         }
     }
@@ -365,6 +369,10 @@ mod tests {
         let boot = ipfs::BootClient::one_attempt(
             ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap())),
             Duration::from_millis(20),
+        )
+        .with_ipns_routing(
+            ww::ipns::RoutingClient::new(format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap(),
         );
         // Leave the listener open without serving a response: name resolution stalls.
         let (tx, mut cancel) = watch::channel(false);

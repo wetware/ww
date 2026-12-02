@@ -25,6 +25,20 @@ pub fn parse_name(value: &str) -> Result<PeerId> {
     let cid = value
         .parse::<Cid>()
         .with_context(|| format!("invalid IPNS name: {value}"))?;
+    peer_id_from_cid(cid)
+}
+
+/// Decode one bare key for boot layer selection. Reject path wrappers and
+/// malformed encodings before issuing a raw-record request.
+pub fn parse_boot_name(value: &str) -> Result<PeerId> {
+    if let Ok(peer) = value.parse::<PeerId>() {
+        anyhow::ensure!(value == peer.to_string(), "noncanonical base58 Peer ID");
+        return Ok(peer);
+    }
+    peer_id_from_cid(crate::cid_identity::parse_cid(value)?)
+}
+
+fn peer_id_from_cid(cid: Cid) -> Result<PeerId> {
     if cid.codec() != LIBP2P_KEY_CODEC {
         bail!(
             "invalid IPNS name codec 0x{:x}; expected libp2p-key (0x72)",
@@ -139,6 +153,22 @@ mod tests {
         assert!(name.starts_with("k51"));
         assert_eq!(parse_name(&name).unwrap(), peer_id);
         assert_eq!(parse_name(&peer_id.to_string()).unwrap(), peer_id);
+    }
+
+    #[test]
+    fn boot_names_require_one_complete_key_identity() {
+        let key = Keypair::generate_ed25519().public().to_peer_id();
+        let name = canonical_name(key);
+        assert_eq!(parse_boot_name(&name).unwrap(), key);
+        assert_eq!(parse_boot_name(&key.to_string()).unwrap(), key);
+        assert!(parse_boot_name(&format!("/ipns/{name}")).is_err());
+        let mut bytes = name.parse::<Cid>().unwrap().to_bytes();
+        assert_eq!(
+            parse_boot_name(&cid::multibase::encode(Base::Base32Lower, &bytes)).unwrap(),
+            key
+        );
+        bytes.push(0);
+        assert!(parse_boot_name(&cid::multibase::encode(Base::Base36Lower, bytes)).is_err());
     }
 
     #[test]

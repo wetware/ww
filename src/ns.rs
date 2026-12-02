@@ -12,7 +12,7 @@
 //! bootstrap=/ipfs/bafyrei...
 //! ```
 //!
-//! - `ipns`: IPNS name for live resolution (updates on publish)
+//! - `ipns`: IPNS publisher key (libp2p-key CID or legacy Peer ID)
 //! - `bootstrap`: fallback CID from build time (works offline after first pin)
 //!
 //! Lines starting with `#` are comments. Unknown keys are ignored (forward compat).
@@ -72,7 +72,19 @@ impl NamespaceConfig {
     pub fn validate(&self) -> Result<()> {
         validate_name(&self.name)?;
         let _ = self.bootstrap_ipfs_path()?;
+        if !self.ipns.is_empty() {
+            self.publisher()?;
+        }
         Ok(())
+    }
+
+    fn publisher(&self) -> Result<libp2p::PeerId> {
+        crate::ipfs::ipns::parse_boot_name(&self.ipns).with_context(|| {
+            format!(
+                "Namespace '{}' requires an IPNS publisher key (DNSLink is unsupported)",
+                self.name
+            )
+        })
     }
 
     /// Return the bootstrap as a canonical `/ipfs/<cid>` path.
@@ -97,7 +109,10 @@ impl NamespaceConfig {
     /// Prefers IPNS (for live updates), falls back to a validated bootstrap CID.
     pub fn ipfs_path(&self) -> Result<Option<String>> {
         if !self.ipns.is_empty() {
-            Ok(Some(format!("/ipns/{}", self.ipns)))
+            Ok(Some(format!(
+                "/ipns/{}",
+                crate::ipns::canonical_name(self.publisher()?)
+            )))
         } else {
             self.bootstrap_ipfs_path()
         }
@@ -141,9 +156,9 @@ pub fn scan_namespace_configs(mount_paths: &[&Path]) -> Result<Vec<NamespaceConf
 
 /// Resolve namespace configs into IPFS mount paths.
 ///
-/// For each namespace, tries IPNS resolution first (via the provided resolver),
-/// then falls back to the bootstrap CID only when Kubo is unavailable. Invalid
-/// configuration and terminal Kubo responses are returned to the caller.
+/// Accept a direct immutable root from a current signed record for the configured
+/// publisher. Each startup resolves independently. A namespace has no persisted
+/// sequence floor. Only temporary routing failures permit the configured bootstrap.
 pub async fn resolve_namespaces(
     configs: &[NamespaceConfig],
     ipfs_client: &crate::ipfs::BootClient,
@@ -170,37 +185,32 @@ pub async fn resolve_namespaces(
     for config in configs {
         // Try IPNS resolution first
         if !config.ipns.is_empty() {
-            let ipns_path = format!("/ipns/{}", config.ipns);
-            let result =
-                match tokio::time::timeout(resolve_timeout, ipfs_client.name_resolve(&ipns_path))
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(_) => {
-                        tracing::warn!(
-                            ns = %config.name,
-                            ipns = %config.ipns,
-                            timeout_secs = resolve_timeout.as_secs(),
-                            "IPNS resolution made no progress, trying bootstrap CID"
-                        );
-                        Err(crate::ipfs::KuboOperationTimeout::new(
-                            "IPNS namespace resolution",
-                            resolve_timeout,
-                        )
-                        .into())
-                    }
-                };
+            let result = match tokio::time::timeout(
+                resolve_timeout,
+                ipfs_client.verified_ipns_record(&config.ipns),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!(
+                        ns = %config.name,
+                        ipns = %config.ipns,
+                        timeout_secs = resolve_timeout.as_secs(),
+                        "IPNS resolution made no progress, trying bootstrap CID"
+                    );
+                    Err(crate::ipfs::KuboOperationTimeout::new(
+                        "IPNS namespace resolution",
+                        resolve_timeout,
+                    )
+                    .into())
+                }
+            };
             match result {
-                Ok(resolved_path) => {
-                    let value = resolved_path.strip_prefix("/ipfs/").with_context(|| {
+                Ok(record) => {
+                    let cid = record.deployment_cid().with_context(|| {
                         format!(
-                            "Namespace '{}' IPNS resolution must return an /ipfs/ CID",
-                            config.name
-                        )
-                    })?;
-                    let cid = crate::ipfs::cid_identity::parse_cid(value).with_context(|| {
-                        format!(
-                            "Namespace '{}' IPNS resolution returned an invalid root CID",
+                            "Namespace '{}' signed IPNS record must bind one /ipfs/<cid> root",
                             config.name
                         )
                     })?;
@@ -303,6 +313,39 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    const TEST_PUBLISHER: &str = "12D3KooWGuR5BdSqp23UeoeesuwYwW3ebQ9rZ8aVwfWEDU8kvCYJ";
+
+    fn client_at(
+        address: std::net::SocketAddr,
+        retry: u64,
+        timeout: u64,
+    ) -> crate::ipfs::BootClient {
+        let endpoint = format!("http://{address}");
+        crate::ipfs::BootClient::new(
+            crate::ipfs::HttpClient::new(endpoint.clone()),
+            retry,
+            timeout,
+        )
+        .with_ipns_routing(crate::ipfs::routing::RoutingClient::new(endpoint).unwrap())
+    }
+
+    fn signed(
+        key: &libp2p::identity::Keypair,
+        path: &str,
+        eol: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<u8> {
+        rust_ipns::Record::new(key, path.as_bytes(), eol, 1, crate::ipns::RECORD_TTL)
+            .unwrap()
+            .encode()
+            .unwrap()
+    }
+
+    async fn send_record(stream: &mut tokio::net::TcpStream, bytes: &[u8]) {
+        let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", crate::ipns::IPNS_RECORD_MEDIA_TYPE, bytes.len());
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(bytes).await.unwrap();
+    }
+
     async fn read_request(stream: &mut tokio::net::TcpStream) {
         let mut request = [0u8; 4096];
         let _ = stream.read(&mut request).await.unwrap();
@@ -324,34 +367,74 @@ mod tests {
         std::future::pending::<()>().await;
     }
 
-    async fn resolve_successful_kubo_path(path: String) -> Result<Vec<(String, String)>> {
+    async fn resolve_record(
+        publisher: libp2p::PeerId,
+        bytes: Vec<u8>,
+    ) -> Result<Vec<(String, String)>> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let name = crate::ipns::canonical_name(publisher);
+        let expected = format!("GET /routing/v1/ipns/{name} ");
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            read_request(&mut stream).await;
-            let body = serde_json::json!({ "Path": path }).to_string();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            use tokio::io::AsyncBufReadExt;
+            tokio::io::BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            assert!(line.starts_with(&expected), "{line}");
+            send_record(&mut stream, &bytes).await;
         });
         let config = NamespaceConfig {
             name: "ww".into(),
-            ipns: "k51-test".into(),
+            ipns: name,
             bootstrap: format!("/ipfs/{}", test_cid()),
         };
-        let runtime_status = crate::metrics::RuntimeStatus::starting();
-        let client = crate::ipfs::BootClient::new(
-            crate::ipfs::HttpClient::new(format!("http://{address}")),
-            1,
-            1,
-        );
-        let result = resolve_namespaces(&[config], &client, &runtime_status).await;
+        let status = crate::metrics::RuntimeStatus::starting();
+        let result = resolve_namespaces(&[config], &client_at(address, 1, 1), &status).await;
         server.await.unwrap();
-        assert!(!runtime_status.is_degraded());
+        assert!(!status.is_degraded());
         result
+    }
+
+    async fn resolve_signed_path(path: String) -> Result<Vec<(String, String)>> {
+        let key = libp2p::identity::Keypair::generate_ed25519();
+        let bytes = signed(&key, &path, chrono::Utc::now() + chrono::Duration::hours(1));
+        resolve_record(key.public().to_peer_id(), bytes).await
+    }
+
+    #[tokio::test]
+    async fn namespace_rejects_wrong_signer_expired_record_and_unsigned_path() {
+        let key = libp2p::identity::Keypair::generate_ed25519();
+        let other = libp2p::identity::Keypair::generate_ed25519();
+        let path = format!("/ipfs/{}", test_cid());
+        let now = chrono::Utc::now();
+        for bytes in [
+            signed(&other, &path, now + chrono::Duration::hours(1)),
+            signed(&key, &path, now - chrono::Duration::hours(1)),
+            serde_json::to_vec(&serde_json::json!({"Path":path})).unwrap(),
+        ] {
+            resolve_record(key.public().to_peer_id(), bytes)
+                .await
+                .expect_err(
+                    "an invalid record cannot select a namespace root or activate bootstrap",
+                );
+        }
+    }
+
+    #[test]
+    fn namespace_rejects_dnslink_even_with_an_immutable_bootstrap() {
+        let config = NamespaceConfig {
+            name: "ww".into(),
+            ipns: "example.com".into(),
+            bootstrap: test_cid(),
+        };
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("DNSLink"));
     }
 
     #[tokio::test]
@@ -369,9 +452,11 @@ mod tests {
             format!("/ipfs//ipfs/{cid}"),
             format!("/ipfs/{cid}/child"),
             format!("/ipfs/{cid}/"),
+            format!("/ipns/{TEST_PUBLISHER}"),
+            "/ipns/example.com".into(),
         ] {
             assert!(
-                resolve_successful_kubo_path(path.clone()).await.is_err(),
+                resolve_signed_path(path.clone()).await.is_err(),
                 "malformed resolved root must not become a namespace path or select bootstrap: {path}"
             );
         }
@@ -393,9 +478,7 @@ mod tests {
                 assert!(alias.contains('/'));
             }
             assert_eq!(
-                resolve_successful_kubo_path(format!("/ipfs/{alias}"))
-                    .await
-                    .unwrap(),
+                resolve_signed_path(format!("/ipfs/{alias}")).await.unwrap(),
                 vec![("ww".into(), format!("/ipfs/{cid}"))]
             );
         }
@@ -408,7 +491,7 @@ mod tests {
         let server = tokio::spawn(accept_identity_then_stall(listener));
         let config = NamespaceConfig {
             name: "ww".into(),
-            ipns: "k51-test".into(),
+            ipns: TEST_PUBLISHER.into(),
             bootstrap: format!("/ipfs/{}", test_cid()),
         };
         let runtime_status = crate::metrics::RuntimeStatus::starting();
@@ -418,7 +501,7 @@ mod tests {
             .kubo_info()
             .await
             .expect("the fake Kubo identity endpoint must succeed first");
-        let client = crate::ipfs::BootClient::new(raw_client, 1, 1);
+        let client = client_at(address, 1, 1);
 
         let resolved = resolve_namespaces(&[config], &client, &runtime_status)
             .await
@@ -437,6 +520,12 @@ mod tests {
         const RECOVERED_CID: &str = "bafkreibm6jg3ux5quy7flfgn5gmxk5ubm6yur3apcu3to3d6tmjzptm2ye";
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let signer = libp2p::identity::Keypair::generate_ed25519();
+        let raw = signed(
+            &signer,
+            &format!("/ipfs/{RECOVERED_CID}"),
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        );
         let server = tokio::spawn(async move {
             let (mut first, _) = listener.accept().await.unwrap();
             read_request(&mut first).await;
@@ -447,24 +536,15 @@ mod tests {
 
             let (mut second, _) = listener.accept().await.unwrap();
             read_request(&mut second).await;
-            let body = format!(r#"{{"Path":"/ipfs/{RECOVERED_CID}"}}"#);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            second.write_all(response.as_bytes()).await.unwrap();
+            send_record(&mut second, &raw).await;
         });
         let config = NamespaceConfig {
             name: "ww".into(),
-            ipns: "k51-test".into(),
+            ipns: crate::ipns::canonical_name(signer.public().to_peer_id()),
             bootstrap: format!("/ipfs/{}", test_cid()),
         };
         let runtime_status = crate::metrics::RuntimeStatus::starting();
-        let client = crate::ipfs::BootClient::new(
-            crate::ipfs::HttpClient::new(format!("http://{address}")),
-            2,
-            1,
-        );
+        let client = client_at(address, 2, 1);
 
         let resolved = resolve_namespaces(&[config], &client, &runtime_status)
             .await
@@ -482,7 +562,7 @@ mod tests {
     async fn resolver_rejects_invalid_direct_config_before_kubo_resolution() {
         let config = NamespaceConfig {
             name: "ww".into(),
-            ipns: "k51-test".into(),
+            ipns: TEST_PUBLISHER.into(),
             bootstrap: "/ipfs/not-a-cid".into(),
         };
         let runtime_status = crate::metrics::RuntimeStatus::starting();
@@ -506,7 +586,10 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_ipns_4xx_does_not_fallback_to_bootstrap() {
-        for (status, reason) in [(400, "Bad Request"), (404, "Not Found")] {
+        for (status, reason, expected) in [
+            (400, "Bad Request", "400"),
+            (404, "Not Found", "no signed IPNS record"),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
@@ -519,21 +602,17 @@ mod tests {
             });
             let config = NamespaceConfig {
                 name: "ww".into(),
-                ipns: "k51-test".into(),
+                ipns: TEST_PUBLISHER.into(),
                 bootstrap: format!("/ipfs/{}", test_cid()),
             };
             let runtime_status = crate::metrics::RuntimeStatus::starting();
-            let client = crate::ipfs::BootClient::new(
-                crate::ipfs::HttpClient::new(format!("http://{address}")),
-                1,
-                1,
-            );
+            let client = client_at(address, 1, 1);
 
             let error = resolve_namespaces(&[config], &client, &runtime_status)
                 .await
                 .expect_err("terminal Kubo response must not select bootstrap");
 
-            assert!(format!("{error:#}").contains(&status.to_string()));
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
             assert!(!runtime_status.is_degraded());
             server.await.unwrap();
         }
@@ -581,10 +660,16 @@ mod tests {
     fn ipfs_path_prefers_ipns() {
         let config = NamespaceConfig {
             name: "ww".into(),
-            ipns: "k51abc".into(),
+            ipns: TEST_PUBLISHER.into(),
             bootstrap: format!("/ipfs/{}", test_cid()),
         };
-        assert_eq!(config.ipfs_path().unwrap(), Some("/ipns/k51abc".into()));
+        assert_eq!(
+            config.ipfs_path().unwrap(),
+            Some(format!(
+                "/ipns/{}",
+                crate::ipns::canonical_name(TEST_PUBLISHER.parse().unwrap())
+            ))
+        );
     }
 
     #[test]
@@ -625,13 +710,13 @@ mod tests {
         let cid = test_cid();
         let config = NamespaceConfig {
             name: "myns".into(),
-            ipns: "k51abc".into(),
+            ipns: TEST_PUBLISHER.into(),
             bootstrap: format!("/ipfs/{cid}"),
         };
         config.write_to(tmp.path()).unwrap();
         let content = std::fs::read_to_string(tmp.path()).unwrap();
         let reparsed = NamespaceConfig::parse("myns", &content);
-        assert_eq!(reparsed.ipns, "k51abc");
+        assert_eq!(reparsed.ipns, TEST_PUBLISHER);
         assert_eq!(reparsed.bootstrap, format!("/ipfs/{cid}"));
     }
 
@@ -643,7 +728,7 @@ mod tests {
         let cid = test_cid();
         std::fs::write(
             ns_dir.join("ww"),
-            format!("ipns=k51abc\nbootstrap=/ipfs/{cid}\n"),
+            format!("ipns={TEST_PUBLISHER}\nbootstrap=/ipfs/{cid}\n"),
         )
         .unwrap();
         std::fs::write(ns_dir.join("org"), format!("bootstrap={cid}\n")).unwrap();
@@ -658,7 +743,7 @@ mod tests {
     fn bootstrap_rejects_invalid_cid_before_kubo_resolution() {
         let config = NamespaceConfig {
             name: "ww".into(),
-            ipns: "k51abc".into(),
+            ipns: TEST_PUBLISHER.into(),
             bootstrap: "/ipfs/not-a-cid".into(),
         };
         let err = config.validate().unwrap_err();

@@ -40,6 +40,9 @@ cache = { package = "ww-cache", path = "../cache" }
 ipfs = { path = "../ipfs" }
 
 [dev-dependencies]
+chrono = "0.4.42"
+libp2p-identity = { workspace = true, features = ["ed25519", "rand"] }
+rust-ipns = { git = "https://github.com/wetware/rust-ipfs", rev = "c6770c290e4aa03f5cf6e550f44ac518308b7094", default-features = false, features = ["ed25519"] }
 tokio = { workspace = true, features = ["test-util"] }
 cache = { package = "ww-cache", path = "../cache", features = ["test-support"] }
 capnp = { workspace = true }
