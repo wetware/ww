@@ -10,6 +10,13 @@ use capnp_rpc::pry;
 
 use authority::http_capnp;
 
+mod response_body;
+#[cfg(test)]
+mod stream_tests;
+
+use crate::outbound::OutboundRegistry;
+use response_body::{ResponseBody, RESPONSE_TIMEOUT};
+
 const MAX_REDIRECTS: usize = 10;
 
 /// Epoch-guarded HTTP proxy that enforces domain scoping.
@@ -19,6 +26,7 @@ const MAX_REDIRECTS: usize = 10;
 /// and `*` for unrestricted access.
 pub struct EpochGuardedHttpProxy {
     client: reqwest::Client,
+    outbound: Option<OutboundRegistry>,
     guard: EpochGuard,
     allowed_hosts: Vec<String>,
 }
@@ -27,7 +35,7 @@ impl EpochGuardedHttpProxy {
     pub fn new(allowed_hosts: Vec<String>, guard: EpochGuard) -> Self {
         let redirect_allowed_hosts = allowed_hosts.clone();
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
+            .timeout(RESPONSE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 if attempt.previous().len() > MAX_REDIRECTS {
                     return attempt.error(std::io::Error::other("too many redirects"));
@@ -51,6 +59,7 @@ impl EpochGuardedHttpProxy {
             .expect("failed to build reqwest client");
         Self {
             client,
+            outbound: None,
             guard,
             allowed_hosts,
         }
@@ -58,6 +67,11 @@ impl EpochGuardedHttpProxy {
 }
 
 impl EpochGuardedHttpProxy {
+    pub fn with_outbound_registry(mut self, registry: OutboundRegistry) -> Self {
+        self.outbound = Some(registry);
+        self
+    }
+
     /// Validate epoch, parse URL, and enforce domain scoping.
     fn validate_request(&self, url_str: &str) -> Result<reqwest::Url, capnp::Error> {
         self.guard.check()?;
@@ -127,35 +141,23 @@ impl EpochGuardedHttpProxy {
         Ok(out)
     }
 
-    /// Execute a request and serialize the response into Cap'n Proto results.
-    async fn execute_and_serialize<T>(
-        client: reqwest::Client,
+    fn execute<T: ResponseBuilder + 'static>(
+        &self,
+        origin: Option<capnp::private::capability::InvocationOrigin>,
         request: reqwest::Request,
         mut results: T,
-    ) -> Result<(), capnp::Error>
-    where
-        T: ResponseBuilder,
-    {
-        let response = client.execute(request).await.map_err(|e| {
-            capnp::Error::failed(format!(
-                "HTTP request failed: {}",
-                Self::format_reqwest_error(&e)
-            ))
-        })?;
-
-        let status = response.status().as_u16();
-        let resp_headers: Vec<(String, String)> = response
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-            .collect();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|e| capnp::Error::failed(format!("failed to read body: {e}")))?;
-
-        results.set_response(status, &resp_headers, &body);
-        Ok(())
+    ) -> Promise<(), capnp::Error> {
+        let registry = pry!(self.outbound.as_ref().ok_or_else(|| {
+            capnp::Error::failed("outbound ownership registry unavailable".into())
+        }));
+        let admission = pry!(registry.admit(origin));
+        let opening =
+            ResponseBody::open(self.client.clone(), request, admission, self.guard.clone());
+        Promise::from_future(async move {
+            let (head, body) = opening.await?;
+            results.set_response(head.status, &head.headers, body);
+            Ok(())
+        })
     }
 
     fn format_reqwest_error(error: &reqwest::Error) -> String {
@@ -172,11 +174,21 @@ impl EpochGuardedHttpProxy {
 
 /// Trait to abstract over GetResults and PostResults for response serialization.
 trait ResponseBuilder {
-    fn set_response(&mut self, status: u16, headers: &[(String, String)], body: &[u8]);
+    fn set_response(
+        &mut self,
+        status: u16,
+        headers: &[(String, String)],
+        body: http_capnp::response_body::Client,
+    );
 }
 
 impl ResponseBuilder for http_capnp::http_client::GetResults {
-    fn set_response(&mut self, status: u16, headers: &[(String, String)], body: &[u8]) {
+    fn set_response(
+        &mut self,
+        status: u16,
+        headers: &[(String, String)],
+        body: http_capnp::response_body::Client,
+    ) {
         let mut res = self.get();
         res.set_status(status);
         res.set_body(body);
@@ -190,7 +202,12 @@ impl ResponseBuilder for http_capnp::http_client::GetResults {
 }
 
 impl ResponseBuilder for http_capnp::http_client::PostResults {
-    fn set_response(&mut self, status: u16, headers: &[(String, String)], body: &[u8]) {
+    fn set_response(
+        &mut self,
+        status: u16,
+        headers: &[(String, String)],
+        body: http_capnp::response_body::Client,
+    ) {
         let mut res = self.get();
         res.set_status(status);
         res.set_body(body);
@@ -210,6 +227,7 @@ impl http_capnp::http_client::Server for EpochGuardedHttpProxy {
         params: http_capnp::http_client::GetParams,
         results: http_capnp::http_client::GetResults,
     ) -> Promise<(), capnp::Error> {
+        let origin = params.hook.invocation_origin();
         let reader = pry!(params.get());
         let url_str = pry!(pry!(reader.get_url())
             .to_str()
@@ -226,11 +244,7 @@ impl http_capnp::http_client::Server for EpochGuardedHttpProxy {
         let request = pry!(builder
             .build()
             .map_err(|e| capnp::Error::failed(format!("failed to build request: {e}"))));
-        let client = self.client.clone();
-
-        Promise::from_future(
-            async move { Self::execute_and_serialize(client, request, results).await },
-        )
+        self.execute(origin, request, results)
     }
 
     fn post(
@@ -238,6 +252,7 @@ impl http_capnp::http_client::Server for EpochGuardedHttpProxy {
         params: http_capnp::http_client::PostParams,
         results: http_capnp::http_client::PostResults,
     ) -> Promise<(), capnp::Error> {
+        let origin = params.hook.invocation_origin();
         let reader = pry!(params.get());
         let url_str = pry!(pry!(reader.get_url())
             .to_str()
@@ -256,11 +271,7 @@ impl http_capnp::http_client::Server for EpochGuardedHttpProxy {
         let request = pry!(builder
             .build()
             .map_err(|e| capnp::Error::failed(format!("failed to build request: {e}"))));
-        let client = self.client.clone();
-
-        Promise::from_future(
-            async move { Self::execute_and_serialize(client, request, results).await },
-        )
+        self.execute(origin, request, results)
     }
 }
 
@@ -426,78 +437,83 @@ mod tests {
 
     #[tokio::test]
     async fn rpc_authority_and_application_headers_follow_each_authorized_url() {
-        let (seen, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let final_seen = seen.clone();
-        let target = TestServer::spawn(move |_, head| {
-            final_seen.send(head.to_owned()).unwrap();
-            TestResponse::ok("done")
-        })
-        .await
-        .unwrap();
-        let location = target.url("/final");
-        let start = TestServer::spawn(move |_, head| {
-            seen.send(head.to_owned()).unwrap();
-            TestResponse::redirect(location.clone())
-        })
-        .await
-        .unwrap();
-
-        let client: http_capnp::http_client::Client =
-            capnp_rpc::new_client(test_proxy(vec!["127.0.0.1".into()]));
-        let url = start.url("/start");
-        let mut get = client.get_request();
-        get.get().set_url(&url);
-        set_fixture_headers(get.get().init_headers(2));
-        assert_eq!(
-            get.send()
-                .promise
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (seen, mut received) = tokio::sync::mpsc::unbounded_channel();
+                let final_seen = seen.clone();
+                let target = TestServer::spawn(move |_, head| {
+                    final_seen.send(head.to_owned()).unwrap();
+                    TestResponse::ok("done")
+                })
                 .await
-                .unwrap()
-                .get()
-                .unwrap()
-                .get_status(),
-            200
-        );
-
-        let mut post = client.post_request();
-        post.get().set_url(&url);
-        post.get().set_body(b"request");
-        set_fixture_headers(post.get().init_headers(2));
-        assert_eq!(
-            post.send()
-                .promise
+                .unwrap();
+                let location = target.url("/final");
+                let start = TestServer::spawn(move |_, head| {
+                    seen.send(head.to_owned()).unwrap();
+                    TestResponse::redirect(location.clone())
+                })
                 .await
-                .unwrap()
-                .get()
-                .unwrap()
-                .get_status(),
-            200
-        );
+                .unwrap();
 
-        // A 302 changes POST to GET. The production client enables HTTP/1.1.
-        for (server, request_line) in [
-            (&start, "GET /start HTTP/1.1"),
-            (&target, "GET /final HTTP/1.1"),
-            (&start, "POST /start HTTP/1.1"),
-            (&target, "GET /final HTTP/1.1"),
-        ] {
-            let head = received.try_recv().unwrap();
-            assert_eq!(head.lines().next(), Some(request_line));
-            let fields: Vec<_> = head
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .collect();
-            let hosts: Vec<_> = fields
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
-                .map(|(_, value)| value.trim())
-                .collect();
-            assert_eq!(hosts, [server.base_url.strip_prefix("http://").unwrap()]);
-            assert!(fields
-                .iter()
-                .any(|(name, value)| name.eq_ignore_ascii_case("x-trace-id")
-                    && value.trim() == "fixture"));
-        }
+                let registry = OutboundRegistry::default();
+                let (client, _owner) =
+                    stream_tests::proxy_client(test_proxy(vec!["127.0.0.1".into()]), &registry);
+                let url = start.url("/start");
+                let mut get = client.get_request();
+                get.get().set_url(&url);
+                set_fixture_headers(get.get().init_headers(2));
+                assert_eq!(
+                    get.send()
+                        .promise
+                        .await
+                        .unwrap()
+                        .get()
+                        .unwrap()
+                        .get_status(),
+                    200
+                );
+
+                let mut post = client.post_request();
+                post.get().set_url(&url);
+                post.get().set_body(b"request");
+                set_fixture_headers(post.get().init_headers(2));
+                assert_eq!(
+                    post.send()
+                        .promise
+                        .await
+                        .unwrap()
+                        .get()
+                        .unwrap()
+                        .get_status(),
+                    200
+                );
+
+                // A 302 changes POST to GET. The production client enables HTTP/1.1.
+                for (server, request_line) in [
+                    (&start, "GET /start HTTP/1.1"),
+                    (&target, "GET /final HTTP/1.1"),
+                    (&start, "POST /start HTTP/1.1"),
+                    (&target, "GET /final HTTP/1.1"),
+                ] {
+                    let head = received.try_recv().unwrap();
+                    assert_eq!(head.lines().next(), Some(request_line));
+                    let fields: Vec<_> = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .collect();
+                    let hosts: Vec<_> = fields
+                        .iter()
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+                        .map(|(_, value)| value.trim())
+                        .collect();
+                    assert_eq!(hosts, [server.base_url.strip_prefix("http://").unwrap()]);
+                    assert!(fields
+                        .iter()
+                        .any(|(name, value)| name.eq_ignore_ascii_case("x-trace-id")
+                            && value.trim() == "fixture"));
+                }
+            })
+            .await;
     }
 
     fn set_fixture_headers(

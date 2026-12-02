@@ -365,10 +365,14 @@ impl RootMembraneBuilder {
             };
         let http_dialer: Option<http_capnp::http_client::Client> = (!self.allowed_hosts.is_empty())
             .then(|| {
-                capnp_rpc::new_client(super::http_client::EpochGuardedHttpProxy::new(
+                let mut proxy = super::http_client::EpochGuardedHttpProxy::new(
                     self.allowed_hosts.clone(),
                     guard.clone(),
-                ))
+                );
+                if let Some(registry) = &self.outbound_registry {
+                    proxy = proxy.with_outbound_registry(registry.clone());
+                }
+                capnp_rpc::new_client(proxy)
             });
 
         {
