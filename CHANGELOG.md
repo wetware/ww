@@ -8,9 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
-- Require an expected chain ID for Atom deployments. The Host authenticates remote
-  RPC with HTTPS and reads `Atom.head()` at the trusted node's finalized block hash.
-  RPC authentication or state-check errors preserve the last accepted deployment.
+- Limit concurrent login proofs to two per Terminal and 64 per process.
+  Excess logins return `overloaded` before the Terminal calls the signer.
+
 - Check the Vat registration epoch before handing a bootstrap capability to a
   new connection. A Terminal from a retired registration rejects new logins.
 - Pin release workflow actions and cross-build inputs. Verify the Cap’n Proto
@@ -18,6 +18,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Verify UnixFS blocks before returning image directory entries or file bytes to a
   Cell. Disk-cached listings undergo the same verification as live listings.
 
+- Require an expected chain ID for Atom deployments. The Host authenticates remote
+  RPC with HTTPS and reads `Atom.head()` at the trusted node's finalized block hash.
+  RPC authentication or state-check errors preserve the last accepted deployment.
 - Bind raw outbound negotiations and established `ByteStream` pumps to the
   invoking Cell. Cell cleanup withdraws queued opens, waits for claimed
   negotiations, and joins both pumps even when another holder retains the
