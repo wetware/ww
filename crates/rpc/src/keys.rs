@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use base58::{FromBase58, ToBase58};
 use ed25519_dalek::SigningKey;
 use libp2p::identity::Keypair;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 /// Generate a new random Ed25519 signing key using the OS CSPRNG.
@@ -59,8 +59,18 @@ fn decode(s: &str) -> Result<SigningKey> {
 
 /// Load an Ed25519 private key from a local filesystem path (base58btc).
 pub fn load(path: &str) -> Result<SigningKey> {
-    let contents =
-        std::fs::read_to_string(path).with_context(|| format!("read key file: {path}"))?;
+    let mut file = std::fs::File::open(path).with_context(|| format!("open key file: {path}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata()?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            bail!("key file {path} has group or other permissions (mode {mode:04o}). Run `chmod 600 FILE` on this key file, then retry with the same identity");
+        }
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .with_context(|| format!("read key file: {path}"))?;
     decode(contents.trim()).with_context(|| format!("invalid key in {path}"))
 }
 
@@ -177,6 +187,7 @@ mod tests {
         let encoded = encode(&key);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("identity");
+        save(&key, &path).unwrap();
         for text in [
             format!(" {encoded} "),
             format!("\t{encoded}\r\n"),
@@ -184,9 +195,33 @@ mod tests {
         ] {
             std::fs::write(&path, text).unwrap();
             assert_eq!(
-                load(path.to_str().unwrap()).unwrap().to_bytes(),
-                key.to_bytes()
+                load(path.to_str().unwrap()).unwrap().verifying_key(),
+                key.verifying_key()
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_repair_preserves_identity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node key");
+        let key = generate().unwrap();
+        save(&key, &path).unwrap();
+        for mode in [0o640, 0o606] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let err = load(path.to_str().unwrap()).unwrap_err().to_string();
+            assert!(err.contains("chmod 600 FILE"));
+            assert!(err.contains(path.to_str().unwrap()));
+            assert!(!err.contains(&encode(&key)));
+        }
+        for mode in [0o600, 0o400] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let loaded = load(path.to_str().unwrap()).unwrap();
+            assert_eq!(loaded.verifying_key(), key.verifying_key());
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, mode);
         }
     }
 

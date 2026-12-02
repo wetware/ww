@@ -533,7 +533,6 @@ Without `--output`, prints the base58btc secret key to stdout and peer ID to
 stderr. `--output` creates a private key file and refuses an existing path.
 
 ```sh
-ww keygen                          # secret on stdout
 ww keygen --output ~/.ww/identity   # create only; never replace an existing key
 ```
 

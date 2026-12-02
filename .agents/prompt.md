@@ -35,7 +35,7 @@ ww boot . --stem 0xAddr --chain-id 1 --rpc-url https://rpc.example.com
 | `ww boot [MOUNT...]` | Boot a node; mounts are `source[:target]` |
 | `ww image check [MOUNT...]` | Check static PID0 compatibility without guest execution; imports content and retains Kubo pins |
 | `ww push [PATH]` | Snapshot an FHS tree to IPFS; does not promote a deployment head |
-| `ww keygen` | Generate Ed25519 identity (prints to stdout) |
+| `ww keygen --output ~/.ww/identity` | Create a private Ed25519 identity file |
 | `ww doctor` | Check dev environment (Rust, wasm target, Kubo) |
 | `ww install --release CID` | Install signed Host, baseline FHS, and identity; no daemon or publication |
 | `ww image update --release CID` | Update the managed FHS without restarting the Host |

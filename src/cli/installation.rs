@@ -425,7 +425,7 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
     let key = if read_regular(&identity)?.is_some() {
         Some(
             ww::keys::load(identity.to_str().context("identity path is non-UTF-8")?)
-                .context("existing identity is malformed; refusing to replace it")?,
+                .context("cannot use existing identity; refusing to replace it")?,
         )
     } else {
         None
