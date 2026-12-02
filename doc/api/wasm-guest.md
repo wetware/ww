@@ -342,6 +342,15 @@ requires both pumps to terminate.
 | `serveRaw` | `(cap: Capability, protocol: Text) -> ()` | Accept unauthenticated connections on `/ww/0.1.0/vat/{protocol}` and bootstrap each connection with the provided capability. |
 | `serveAuthenticated` | `(cap: Capability, protocol: Text, policy: AuthorityPolicy) -> ()` | Create a fresh `Terminal` for each connection and expose the capability only after login satisfies `policy`. |
 
+An epoch advance retires the registration. An established authenticated
+connection can stay open, but calls through its old session fail with
+`staleEpoch`. The peer must log in on a new connection to obtain a session
+for the current epoch.
+
+Vat listeners issued by the same Host share the configured connection budget
+across grafts and epochs. An authenticated connection occupies one slot from
+admission through RPC teardown, including while its session is stale.
+
 ### VatClient (capability mode)
 
 | Method | Signature | Description |

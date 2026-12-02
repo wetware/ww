@@ -119,6 +119,15 @@ impl ManagedRpc {
     /// Its root span identifies the worker; a causal link records the opening
     /// context without retaining that context as the worker's parent.
     pub fn spawn<VatId: 'static>(system: ManagedRpcSystem<VatId>) -> Self {
+        Self::spawn_with_permit(system, None)
+    }
+
+    /// The worker owns the admission permit through disconnect and driver
+    /// teardown, even if the connection supervisor drops its handle.
+    pub(crate) fn spawn_with_permit<VatId: 'static>(
+        system: ManagedRpcSystem<VatId>,
+        permit: Option<crate::ConnectionPermit>,
+    ) -> Self {
         let ManagedRpcSystem { rpc, bootstrap } = system;
         // Capture before spawning, including before the worker's first poll.
         let disconnector = rpc.get_disconnector();
@@ -129,6 +138,7 @@ impl ManagedRpc {
         let span = tracing::info_span!(parent: None, "rpc", rpc_id);
         span.follows_from(tracing::Span::current());
         let worker = crate::local_tasks::track(async move {
+            let _permit = permit;
             let rpc = AssertUnwindSafe(rpc).catch_unwind();
             tokio::pin!(rpc);
             let result = tokio::select! {
@@ -503,6 +513,47 @@ mod tests {
                     );
                     terminated(kill).await;
                 }
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_owner_keeps_connection_slot_until_worker_finishes() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let scope = crate::local_tasks::LocalTaskScope::enter();
+                let budget = crate::ConnectionBudget::new(1).unwrap();
+                let (finish, done) = oneshot::channel();
+                let network = ControlledNetwork(Some(Box::pin(async move {
+                    done.await.unwrap();
+                    Ok(())
+                })));
+                let (process, _, _cleanup, _) = process();
+                let (cleared, clearing) = oneshot::channel();
+                let bootstrap: system_capnp::membrane::Client = capnp_rpc::new_client(OnClear {
+                    _process: process,
+                    action: Some(Box::new(move || cleared.send(()).unwrap())),
+                });
+                let bootstrap = membrane::RpcBootstrap::new(bootstrap.client);
+                let rpc = capnp_rpc::RpcSystem::new(Box::new(network), Some(bootstrap.client()));
+                let owner = ManagedRpc::spawn_with_permit(
+                    RpcSystem {
+                        rpc,
+                        bootstrap: Some(bootstrap),
+                    },
+                    Some(budget.try_acquire().unwrap()),
+                );
+
+                drop(owner);
+                watchdog(clearing).await.unwrap();
+                assert!(
+                    budget.try_acquire().is_err(),
+                    "disconnect still owns the slot"
+                );
+                finish.send(()).unwrap();
+                scope.shutdown();
+                watchdog(scope.wait()).await;
+                assert!(budget.try_acquire().is_ok());
             })
             .await;
     }

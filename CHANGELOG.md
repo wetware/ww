@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Keep live Vat connections charged across Host listener replacement. An
+  authenticated connection holds its slot through RPC teardown.
+
 - Authenticate named boot layers against the configured IPNS key and signed
   expiry before selecting privileged image content. Host-owned `ww` namespaces
   select their configured immutable publication target.

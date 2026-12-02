@@ -340,7 +340,8 @@ impl RootMembraneBuilder {
         let stream_dialer: system_capnp::stream_dialer::Client =
             capnp_rpc::new_client(stream_dialer);
         let vat_listener: system_capnp::vat_listener::Client = capnp_rpc::new_client(
-            super::vat_listener::VatListenerImpl::new(self.stream_control.clone(), guard.clone()),
+            self.network_state
+                .vat_listener(self.stream_control.clone(), guard.clone()),
         );
         let mut vat_dialer =
             super::vat_client::VatClientImpl::new(self.stream_control.clone(), guard.clone());
