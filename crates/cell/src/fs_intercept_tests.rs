@@ -1,12 +1,15 @@
 //! Tests call the P3 interceptor with a real resource table and WASI descriptors.
 use super::*;
+use crate::vfs::test_blocks::{cid as block_cid, directory};
+use cid::Cid;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use wasmtime::component::ResourceTable;
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::filesystem::Descriptor;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder};
 
 type Fd = Resource<Descriptor>;
-const ROOT: &str = "QmYwAPJzv5CZsnN625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const NESTED: &str = "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const DEEPER: &str = "bafkreibaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SIBLING: &str = "bafkreicaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -23,6 +26,7 @@ struct Harness {
     _filesystem_owner: cache::FsOwner,
     _filesystem_finalizer: cache::FsFinalizer,
     _host_owner: cache::HostFsOwner,
+    blocks: BlockFixture,
     staging: tempfile::TempDir,
     scratch: tempfile::TempDir,
 }
@@ -55,26 +59,98 @@ impl FilesystemHostState for Harness {
     }
 }
 
-fn listing(staging: &std::path::Path, cid: &str, children: &[(&str, &str, bool)]) {
-    let entries: Vec<_> = children
-        .iter()
-        .map(|(name, cid, directory)| crate::vfs::DirEntry {
-            name: name.to_string(),
-            cid: cid.to_string(),
-            size: 3,
-            entry_type: if *directory {
-                crate::vfs::EntryType::Dir
-            } else {
-                crate::vfs::EntryType::File
-            },
-        })
-        .collect();
-    std::fs::write(
-        staging.join(format!("{cid}.dirlist.json")),
-        serde_json::to_vec(&entries).unwrap(),
-    )
-    .unwrap();
+/// A Kubo block endpoint serving the image used by descriptor tests.
+struct BlockFixture {
+    root: Cid,
+    nested: Cid,
+    deeper: Cid,
+    sibling: Cid,
+    client: ipfs::HttpClient,
+    blocks: Arc<Mutex<HashMap<Cid, Vec<u8>>>>,
+    requests: Arc<Mutex<Vec<Cid>>>,
+    server: tokio::task::JoinHandle<()>,
 }
+
+impl Drop for BlockFixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+fn directory_block(
+    blocks: &mut HashMap<Cid, Vec<u8>>,
+    contents: &[u8],
+    dirs: &[(&str, (Cid, u64))],
+) -> (Cid, u64) {
+    let file = block_cid(0x55, contents);
+    blocks.insert(file, contents.to_vec());
+    let mut links = vec![("child", file, contents.len() as u64)];
+    links.extend(dirs.iter().map(|(name, (cid, size))| (*name, *cid, *size)));
+    let (cid, bytes) = directory(&links);
+    let size = bytes.len() as u64 + links.iter().map(|(_, _, size)| size).sum::<u64>();
+    blocks.insert(cid, bytes);
+    (cid, size)
+}
+
+impl BlockFixture {
+    async fn new() -> Self {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut blocks = HashMap::new();
+        let deeper = directory_block(&mut blocks, b"deeper", &[]);
+        let sibling = directory_block(&mut blocks, b"sibling", &[]);
+        let nested = directory_block(&mut blocks, b"nested", &[("deeper", deeper)]);
+        let root = directory_block(
+            &mut blocks,
+            b"root",
+            &[("nested", nested), ("sibling", sibling)],
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let blocks = Arc::new(Mutex::new(blocks));
+        let served = Arc::clone(&blocks);
+        let recorded = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut line = String::new();
+                let mut reader = BufReader::new(&mut socket);
+                reader.read_line(&mut line).await.unwrap();
+                let cid: Cid = line
+                    .strip_prefix("POST /api/v0/block/get?arg=")
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                }
+                recorded.lock().unwrap().push(cid);
+                let body = served.lock().unwrap()[&cid].clone();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+            }
+        });
+        Self {
+            root: root.0,
+            nested: nested.0,
+            deeper: deeper.0,
+            sibling: sibling.0,
+            client,
+            blocks,
+            requests,
+            server,
+        }
+    }
+}
+
 async fn harness() -> (Store<Harness>, u32, u32) {
     harness_with_limits(cache::CellLimits::default()).await
 }
@@ -82,22 +158,7 @@ async fn harness() -> (Store<Harness>, u32, u32) {
 async fn harness_with_limits(limits: cache::CellLimits) -> (Store<Harness>, u32, u32) {
     let staging = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    listing(
-        staging.path(),
-        ROOT,
-        &[
-            ("nested", NESTED, true),
-            ("sibling", SIBLING, true),
-            ("child", ROOT, false),
-        ],
-    );
-    listing(
-        staging.path(),
-        NESTED,
-        &[("deeper", DEEPER, true), ("child", NESTED, false)],
-    );
-    listing(staging.path(), DEEPER, &[("child", DEEPER, false)]);
-    listing(staging.path(), SIBLING, &[("child", SIBLING, false)]);
+    let blocks = BlockFixture::new().await;
     let (host_owner, host) = cache::HostFsOwner::start(
         tokio::runtime::Handle::current(),
         cache::HostLimits::default(),
@@ -107,8 +168,8 @@ async fn harness_with_limits(limits: cache::CellLimits) -> (Store<Harness>, u32,
     let (filesystem_scope, filesystem_owner, filesystem_finalizer, _) =
         host.try_filesystem_scope().unwrap();
     let tree = Arc::new(CidTree::new(
-        ipfs::cid_identity::parse_cid(ROOT).unwrap(),
-        ipfs::HttpClient::new("http://127.0.0.1:1".into()),
+        blocks.root,
+        blocks.client.clone(),
         staging.path().into(),
         Arc::clone(&host),
         filesystem_scope.clone(),
@@ -147,6 +208,7 @@ async fn harness_with_limits(limits: cache::CellLimits) -> (Store<Harness>, u32,
         _filesystem_owner: filesystem_owner,
         _filesystem_finalizer: filesystem_finalizer,
         _host_owner: host_owner,
+        blocks,
         staging,
         scratch,
     };
@@ -346,14 +408,14 @@ async fn directory_type_is_constant_but_file_queries_and_identity_stay_charged()
 #[tokio::test]
 async fn alias_root_routes_through_own_tree() {
     let (mut store, _, _) = harness().await;
-    let cid: cid::Cid = NESTED.parse().unwrap();
+    let cid = store.data().blocks.nested;
     let alias = cid
         .to_string_of_base(cid::multibase::Base::Base58Btc)
         .unwrap();
     let tree = test_tree(
         &store,
         ipfs::cid_identity::parse_cid(&alias).unwrap(),
-        ipfs::HttpClient::new("http://127.0.0.1:1".into()),
+        store.data().blocks.client.clone(),
         store.data().staging.path().into(),
     );
     store.data_mut().tree = Some(tree);
@@ -403,7 +465,7 @@ async fn slash_bearing_bare_alias_does_not_change_single_segment_path_grammar() 
     let tree = test_tree(
         &store,
         cid,
-        ipfs::HttpClient::new("http://127.0.0.1:1".into()),
+        store.data().blocks.client.clone(),
         store.data().staging.path().into(),
     );
     store.data_mut().tree = Some(tree);
@@ -531,13 +593,7 @@ impl cache::Pinner for CountingPinner {
     }
     async fn fetch(&self, cid: &cid::Cid) -> Result<Vec<u8>> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(match cid.to_string().as_str() {
-            ROOT => b"root".to_vec(),
-            NESTED => b"nested".to_vec(),
-            DEEPER => b"deeper".to_vec(),
-            SIBLING => b"sibling".to_vec(),
-            _ => anyhow::bail!("unexpected CID {cid}"),
-        })
+        anyhow::bail!("unexpected unverified fetch for {cid}")
     }
 }
 fn read_contents(store: &Store<Harness>, fd: &Fd) -> String {
@@ -680,12 +736,8 @@ async fn simultaneous_descriptors_select_distinct_same_name_children() {
 async fn descriptors_retain_root_snapshot_and_namespace_after_swap() {
     let (mut store, root, _) = harness().await;
     let nested = read_open(&mut store, root, "nested").await.unwrap();
-    store
-        .data()
-        .tree
-        .as_ref()
-        .unwrap()
-        .swap_root(ipfs::cid_identity::parse_cid(SIBLING).unwrap());
+    let sibling = store.data().blocks.sibling;
+    store.data().tree.as_ref().unwrap().swap_root(sibling);
     let file = read_open(&mut store, nested.rep(), "child").await.unwrap();
     assert_eq!(read_contents(&store, &file), "nested");
     let file = read_open(&mut store, root, "child").await.unwrap();
@@ -697,8 +749,8 @@ async fn descriptors_retain_root_snapshot_and_namespace_after_swap() {
     assert_eq!(read_contents(&store, &file), "sibling");
     let tree = test_tree(
         &store,
-        ipfs::cid_identity::parse_cid(DEEPER).unwrap(),
-        ipfs::HttpClient::new("http://127.0.0.1:1".into()),
+        store.data().blocks.deeper,
+        store.data().blocks.client.clone(),
         store.data().staging.path().into(),
     );
     store.data_mut().tree = Some(tree);
@@ -768,7 +820,13 @@ async fn nested_paths_stay_in_namespace_and_preserve_literal_spellings() {
     ] {
         assert_error(read_open(&mut store, nested.rep(), path).await, E::Invalid);
     }
-    for path in [".", "%2e%2e", "%2f", "\\", &format!("ipfs/{ROOT}/child")] {
+    for path in [
+        ".",
+        "%2e%2e",
+        "%2f",
+        "\\",
+        &format!("ipfs/{}/child", store.data().blocks.root),
+    ] {
         assert_error(read_open(&mut store, nested.rep(), path).await, E::NoEntry);
     }
     let file = read_open(&mut store, nested.rep(), "deeper//child")
@@ -878,7 +936,7 @@ async fn mutation_on_uncached_root_does_not_request_a_listing() {
     let staging = tempfile::tempdir().unwrap();
     let tree = test_tree(
         &store,
-        ipfs::cid_identity::parse_cid(ROOT).unwrap(),
+        store.data().blocks.root,
         ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap())),
         staging.path().into(),
     );
@@ -914,4 +972,237 @@ async fn mutation_on_uncached_root_does_not_request_a_listing() {
             .load(std::sync::atomic::Ordering::SeqCst),
         0
     );
+}
+
+fn replace_tree(store: &mut Store<Harness>, root: Cid, client: ipfs::HttpClient) -> u32 {
+    store.data_mut().tree = Some(test_tree(
+        store,
+        root,
+        client,
+        store.data().staging.path().into(),
+    ));
+    p3_preopens::Host::get_directories(&mut store.data_mut().intercepted_filesystem())
+        .unwrap()
+        .into_iter()
+        .find(|(_, path)| path == "/")
+        .unwrap()
+        .0
+        .rep()
+}
+
+#[tokio::test]
+async fn live_cidtree_read_and_offline_cached_directory_reach_guest_descriptors() {
+    let (mut store, root_fd, _) = harness().await;
+    let file = read_open(&mut store, root_fd, "nested/child")
+        .await
+        .unwrap();
+    assert_eq!(read_contents(&store, &file), "nested");
+    let image = &store.data().blocks;
+    let requests = image.requests.lock().unwrap().clone();
+    assert_eq!(requests.first(), Some(&image.root));
+    assert!(requests.contains(&image.nested));
+    assert!(requests.contains(&block_cid(0x55, b"nested")));
+
+    // A fresh tree starts with an empty LRU. The listing must work offline.
+    let root = image.root;
+    let root_fd = replace_tree(
+        &mut store,
+        root,
+        ipfs::HttpClient::new("http://127.0.0.1:1".into()),
+    );
+    let fd = read_open(&mut store, root_fd, "nested").await.unwrap();
+    let Descriptor::Dir(dir) = store.data().table.get(&fd).unwrap() else {
+        panic!("expected directory");
+    };
+    let opened = cap_std::fs::Dir::from_std_file(dir.dir.try_clone().unwrap());
+    let mut names: Vec<_> = opened
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["child", "deeper"]);
+}
+
+#[tokio::test]
+async fn corrupt_linked_file_chunk_returns_no_guest_descriptor() {
+    // UnixFS File with inline "ro" and one linked raw block "ot".
+    let (mut store, _, _) = harness().await;
+    let chunk = block_cid(0x55, b"ot");
+    let file_block = ipld_dagpb::PbNode {
+        links: vec![ipld_dagpb::PbLink {
+            cid: chunk,
+            name: None,
+            size: Some(2),
+        }],
+        data: Some(bytes::Bytes::from_static(&[
+            8, 2, 18, 2, b'r', b'o', 24, 4, 32, 2,
+        ])),
+    }
+    .into_bytes();
+    let file = block_cid(0x70, &file_block);
+    let (root, root_bytes) = directory(&[("chunked", file, file_block.len() as u64 + 2)]);
+    let image = &store.data().blocks;
+    image.blocks.lock().unwrap().extend([
+        (root, root_bytes),
+        (file, file_block),
+        (chunk, b"ot".to_vec()),
+    ]);
+    let client = image.client.clone();
+    let root_fd = replace_tree(&mut store, root, client);
+    let fd = read_open(&mut store, root_fd, "chunked").await.unwrap();
+    assert_eq!(read_contents(&store, &fd), "root");
+    drop_descriptor(&mut store, fd);
+    store
+        .data()
+        .blocks
+        .blocks
+        .lock()
+        .unwrap()
+        .insert(chunk, b"xx".to_vec());
+    assert_error(
+        read_open(&mut store, root_fd, "chunked").await,
+        p3_types::ErrorCode::Io,
+    );
+}
+
+#[tokio::test]
+async fn corrupt_cached_directory_cannot_redirect_guest_open() {
+    let (mut store, _, _) = harness().await;
+    let image = &store.data().blocks;
+    let root = image.root;
+    let replacement = image.blocks.lock().unwrap()[&image.sibling].clone();
+    std::fs::write(
+        store
+            .data()
+            .staging
+            .path()
+            .join(format!("{root}.unixfs-block")),
+        replacement,
+    )
+    .unwrap();
+    let client = image.client.clone();
+    let root_fd = replace_tree(&mut store, root, client);
+    assert_error(
+        read_open(&mut store, root_fd, "child").await,
+        p3_types::ErrorCode::Io,
+    );
+}
+
+#[tokio::test]
+async fn cidtree_rejects_overlong_guest_traversal_before_lookup() {
+    let (mut store, root_fd, _) = harness().await;
+    let path = vec!["nested"; 129].join("/");
+    assert!(read_open(&mut store, root_fd, &path).await.is_err());
+    assert!(store.data().blocks.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stale_directory_stub_cannot_publish_extra_guest_entries() {
+    let (mut store, root_fd, _) = harness().await;
+    let nested = store.data().blocks.nested;
+    let stub = store.data().staging.path().join(format!("dir-{nested}"));
+    std::fs::create_dir(&stub).unwrap();
+    std::fs::write(stub.join("forged"), b"").unwrap();
+    assert_error(
+        read_open(&mut store, root_fd, "nested").await,
+        p3_types::ErrorCode::Io,
+    );
+}
+
+#[tokio::test]
+async fn root_preopen_readdir_streams_verified_names_and_types() {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use wasmtime::component::{Source, StreamConsumer, StreamResult};
+    use wasmtime::{AsContextMut, StoreContextMut};
+
+    struct Entries(tokio::sync::mpsc::UnboundedSender<p3_types::DirectoryEntry>);
+    impl StreamConsumer<Harness> for Entries {
+        type Item = p3_types::DirectoryEntry;
+        fn poll_consume(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            mut store: StoreContextMut<'_, Harness>,
+            mut source: Source<'_, Self::Item>,
+            _: bool,
+        ) -> Poll<wasmtime::Result<StreamResult>> {
+            let mut entries = Vec::with_capacity(source.remaining(&mut store));
+            source.read(store, &mut entries)?;
+            for entry in entries {
+                self.0.send(entry).unwrap();
+            }
+            Poll::Ready(Ok(StreamResult::Completed))
+        }
+    }
+
+    let (mut store, root, _) = harness().await;
+    std::fs::write(store.data().staging.path().join("private"), b"").unwrap();
+    let mut entries = store
+        .run_concurrent(async |access| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            access.with(|mut store| {
+                let view = Access::<Harness, IpfsFilesystem>::new(
+                    store.as_context_mut(),
+                    Harness::intercepted_filesystem,
+                );
+                let (entries, mut status) = <IpfsFilesystem as p3_types::HostDescriptorWithStore<
+                    Harness,
+                >>::read_directory(
+                    view, Resource::new_borrow(root)
+                )
+                .unwrap();
+                entries.pipe(&mut store, Entries(tx)).unwrap();
+                status.close(&mut store).unwrap();
+            });
+            let mut entries = Vec::new();
+            while let Some(entry) = rx.recv().await {
+                entries.push((entry.name, entry.type_));
+            }
+            entries
+        })
+        .await
+        .unwrap();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    use p3_types::DescriptorType::{Directory, RegularFile};
+    assert!(
+        matches!(entries.as_slice(), [(a, RegularFile), (b, Directory), (c, Directory)] if a == "child" && b == "nested" && c == "sibling")
+    );
+}
+
+#[tokio::test]
+async fn raw_file_length_must_match_parent_link_before_guest_open() {
+    let (mut store, _, _) = harness().await;
+    let file = block_cid(0x55, b"nested");
+    let (root, bytes) = directory(&[("short", file, 1)]);
+    let image = &store.data().blocks;
+    image.blocks.lock().unwrap().insert(root, bytes);
+    let client = image.client.clone();
+    let root_fd = replace_tree(&mut store, root, client);
+    assert_error(
+        read_open(&mut store, root_fd, "short").await,
+        p3_types::ErrorCode::Io,
+    );
+}
+
+#[tokio::test]
+async fn directory_link_limit_applies_before_child_block_reads() {
+    let (mut store, _, _) = harness().await;
+    let image = &store.data().blocks;
+    let names = (0..4097).map(|i| format!("dir-{i}")).collect::<Vec<_>>();
+    let links = names
+        .iter()
+        .map(|name| (name.as_str(), image.nested, 1))
+        .collect::<Vec<_>>();
+    let (root, block) = directory(&links);
+    image.blocks.lock().unwrap().insert(root, block);
+    let client = image.client.clone();
+    let root_fd = replace_tree(&mut store, root, client);
+    assert_error(
+        read_open(&mut store, root_fd, "dir-0").await,
+        p3_types::ErrorCode::Io,
+    );
+    assert_eq!(*store.data().blocks.requests.lock().unwrap(), [root]);
 }

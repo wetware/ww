@@ -80,7 +80,6 @@ async fn run_case(
                     (cid, b"lazy image bytes".to_vec()),
                     (native_fixture_cid(11), b"nested child".to_vec()),
                 ]),
-                fetch_gate: None,
             }),
             16,
             host.clone(),
@@ -114,7 +113,7 @@ async fn run_case(
         "materialized-read"
     };
     let mut builder = builder
-        .with_args(vec!["fixture".into(), mode.into()])
+        .with_args(vec!["fixture".into(), mode.into(), format!("ipfs/{cid}")])
         .with_runtime_engine(engine.clone())
         .with_cache(cache::CacheMode::Shared(shared.clone()));
     let finalizer = builder.take_filesystem_finalizer().unwrap();

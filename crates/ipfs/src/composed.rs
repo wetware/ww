@@ -93,13 +93,24 @@ impl HttpClient {
             .send()
             .await
             .with_context(|| format!("Failed to fetch IPFS block {cid}"))?;
-        read_response_with_error_limit(
-            response,
-            max_bytes,
-            error_bytes,
-            &format!("IPFS block get ({cid})"),
-        )
-        .await
+        let operation = format!("IPFS block get ({cid})");
+        let body = read_response_with_error_limit(response, max_bytes, error_bytes, &operation);
+        #[cfg(feature = "test-support")]
+        let body = async {
+            use std::future::Future;
+            tokio::pin!(body);
+            std::future::poll_fn(|cx| {
+                let poll = body.as_mut().poll(cx);
+                if poll.is_pending() {
+                    if let Some(signal) = &self.block_body_pending {
+                        signal.notify_one();
+                    }
+                }
+                poll
+            })
+            .await
+        };
+        body.await
     }
 
     /// Capture-only single request with one bound for success and error bodies.

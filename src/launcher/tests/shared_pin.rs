@@ -44,7 +44,7 @@ async fn shared_pin_case(
         cache::CellResources::new(Arc::clone(&host), cache::CellLimits::new(1).unwrap());
     let fs = cell::FilesystemOwnership::try_new(Arc::clone(&resources)).unwrap();
     let completion = fs.completion();
-    let (_staging, tree, _unused) = native_filesystem_fixture(&fs, None).await;
+    let (_staging, tree, _unused) = native_filesystem_fixture(&fs).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pinner = crate::deployment::RetainedPinner::new(ipfs::HttpClient::new(format!(
         "http://{}",
@@ -136,12 +136,6 @@ async fn shared_pin_case(
             respond(&mut size_socket, "200 OK", &size_body).await;
             respond(&mut receive_request(&listener, &pin).await, "200 OK", "{}").await;
             if let Some(b) = sibling {
-                respond(
-                    &mut receive_request(&listener, &format!("cat?arg=/ipfs/{cid}")).await,
-                    "200 OK",
-                    "nested child",
-                )
-                .await;
                 assert_eq!(
                     b.process
                         .wait_request()

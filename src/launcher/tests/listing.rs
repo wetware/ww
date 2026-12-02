@@ -14,22 +14,27 @@ async fn exercise_listing_cancellation(
         cache::CellResources::new(Arc::clone(&host), cache::CellLimits::new(1).unwrap());
     let filesystem = cell::FilesystemOwnership::try_new(Arc::clone(&resources)).unwrap();
     let completion = filesystem.completion();
-    let (staging, _, cache_a) = native_filesystem_fixture(&filesystem, None).await;
+    let (staging, _, cache_a) = native_filesystem_fixture(&filesystem).await;
     let cid = native_fixture_cid(if cold_root { 1 } else { 2 });
-    let listing_path = staging.path().join(format!("{cid}.dirlist.json"));
-    std::fs::remove_file(&listing_path).unwrap();
+    let listing_path = staging.path().join(format!("{cid}.unixfs-block"));
     let (tree_root, tree_owner, tree_finalizer, _) = host.try_filesystem_scope().unwrap();
     let body_pending = Arc::new(tokio::sync::Notify::new());
     let tree = Arc::new(cell::vfs::CidTree::new(
         native_fixture_cid(1),
         ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap()))
-            .with_listing_body_pending(Arc::clone(&body_pending)),
+            .with_block_body_pending(Arc::clone(&body_pending)),
         staging.path().to_owned(),
         Arc::clone(&host),
         tree_root,
     ));
 
-    // The local ls future has been destroyed at this checkpoint, but its retained
+    if !cold_root {
+        tree.pre_warm(&tree.root_cid()).await.unwrap();
+    }
+    let body = std::fs::read(&listing_path).unwrap();
+    std::fs::remove_file(&listing_path).unwrap();
+
+    // The block request future has been destroyed at this checkpoint, but its retained
     // producer has not yet returned. Hold the producer to observe receipt order.
     let (disposed_tx, disposed_rx) = oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -53,30 +58,24 @@ async fn exercise_listing_cancellation(
         cache_a,
     )
     .await;
-    let listing_request = format!("ls?arg=%2Fipfs%2F{cid}");
+    let listing_request = format!("block/get?arg={cid}");
     let mut a_socket = receive_request(&listener, &listing_request).await;
-    let (name, target, kind, size) = if cold_root {
-        ("nested", native_fixture_cid(2), 1, 0)
-    } else {
-        ("child", native_fixture_cid(11), 2, 12)
-    };
-    let body = format!(
-        r#"{{"Objects":[{{"Links":[{{"Name":"{name}","Hash":"{target}","Type":{kind},"Size":{size}}}]}}]}}"#
-    );
-    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend(body);
     // Withhold all headers on traversal, and only the final byte on descriptor open.
     let split = if cold_root { 0 } else { response.len() - 1 };
-    a_socket
-        .write_all(&response.as_bytes()[..split])
-        .await
-        .unwrap();
+    a_socket.write_all(&response[..split]).await.unwrap();
 
     if !cold_root {
         body_pending.notified().await;
     }
 
     let fs_b = test_filesystem_ownership();
-    let cache_b = native_fixture_cache(&fs_b, None).await;
+    let cache_b = native_fixture_cache(&fs_b).await;
     let b = start_directory_cell(engine, component, Arc::clone(&tree), fs_b, cache_b).await;
     let mut b_socket = receive_request(&listener, &listing_request).await;
     let warm_tree = Arc::clone(&tree);
@@ -104,7 +103,7 @@ async fn exercise_listing_cancellation(
     assert_eq!(a.cleanup.state(), rpc::CleanupState::Cleaned(137));
     assert!(resources.try_logical_io().is_ok());
     // A late peer write can succeed in the kernel or report a closed socket.
-    let _ = a_socket.write_all(&response.as_bytes()[split..]).await;
+    let _ = a_socket.write_all(&response[split..]).await;
     assert!(!listing_path.exists());
     assert!(!staging
         .path()
@@ -114,11 +113,19 @@ async fn exercise_listing_cancellation(
     let mut wait_b = Box::pin(b.process.wait_request().send().promise);
     assert!(futures::poll!(&mut wait_b).is_pending());
     assert!(futures::poll!(&mut prewarm).is_pending());
-    b_socket.write_all(response.as_bytes()).await.unwrap();
+    b_socket.write_all(&response).await.unwrap();
+    let child_request = format!("block/get?arg={}", native_fixture_cid(11));
+    let mut file_socket = receive_request(&listener, &child_request).await;
+    file_socket
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 12\r\n\r\nnested child",
+        )
+        .await
+        .unwrap();
     assert_eq!(wait_b.await.unwrap().get().unwrap().get_exit_code(), 0);
     assert_eq!(b.cleanup.state(), rpc::CleanupState::Cleaned(0));
     assert!(futures::poll!(&mut prewarm).is_pending());
-    host_socket.write_all(response.as_bytes()).await.unwrap();
+    host_socket.write_all(&response).await.unwrap();
     prewarm.await.unwrap().unwrap();
     assert!(listing_path.is_file());
     drop(tree_owner);

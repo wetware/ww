@@ -18,7 +18,7 @@ fn native_p3_kill_cancels_only_its_file_download() {
         let client = ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
         let shared = Arc::new(
             cache::PinsetCache::new(
-                Arc::new(crate::deployment::RetainedPinner::new(client)),
+                Arc::new(crate::deployment::RetainedPinner::new(client.clone())),
                 1024,
                 Arc::clone(&host),
             )
@@ -30,7 +30,7 @@ fn native_p3_kill_cancels_only_its_file_download() {
             cache::CellResources::new(Arc::clone(&host), cache::CellLimits::new(1).unwrap());
         let fs_a = cell::FilesystemOwnership::try_new(Arc::clone(&resources)).unwrap();
         let completion_a = fs_a.completion();
-        let (_staging, tree) = native_fixture_tree(&fs_a);
+        let (_staging, tree) = native_fixture_tree_with_client(&fs_a, client);
         let a = start_directory_cell(
             engine.clone(),
             Arc::clone(&component),
@@ -49,18 +49,10 @@ fn native_p3_kill_cancels_only_its_file_download() {
         send_response(&mut pin, b"", 0).await;
 
         let cat = format!("cat?arg=/ipfs/{cid}");
-        let mut a_socket = receive_request(&listener, &cat).await;
-        let (generation, _) = shared.test_generation(&cid).unwrap();
-        let mut parts = std::fs::read_dir(generation.join("parts")).unwrap();
-        let a_part = parts.next().unwrap().unwrap().path();
-        assert!(parts.next().is_none());
-        let prefix = &bytes[..6];
-        send_response(&mut a_socket, prefix, bytes.len()).await;
-        // Observe actual staged bytes before closing A. The peer holds the rest
-        // of the body until all three consumers have reached terminal results.
-        while tokio::fs::read(&a_part).await.unwrap() != prefix {
-            tokio::task::yield_now().await;
-        }
+        let block = format!("block/get?arg={cid}");
+        let mut a_socket = receive_request(&listener, &block).await;
+        // A holds an incomplete verified block read while B and the Host start.
+        send_response(&mut a_socket, &bytes[..6], bytes.len()).await;
 
         let b = start_directory_cell(
             engine,
@@ -70,9 +62,10 @@ fn native_p3_kill_cancels_only_its_file_download() {
             cache::CacheMode::Shared(Arc::clone(&shared)),
         )
         .await;
-        let mut b_socket = receive_request(&listener, &cat).await;
+        let mut b_socket = receive_request(&listener, &block).await;
 
         let host_staged = shared.staged_content(&cid).await.unwrap();
+        let (generation, _) = shared.test_generation(&cid).unwrap();
         let destination = host_staged.content_path("");
         let mut host_file = Box::pin(shared.materialize_staged(&host_staged, None));
         let host_request = receive_request(&listener, &cat);
@@ -88,7 +81,6 @@ fn native_p3_kill_cancels_only_its_file_download() {
         assert_eq!(a.cleanup.state(), rpc::CleanupState::Cleaned(137));
         completion_a.wait().await.unwrap();
         assert!(resources.try_logical_io().is_ok());
-        assert!(!a_part.exists());
         assert!(!destination.exists());
 
         let mut wait_b = Box::pin(b.process.wait_request().send().promise);

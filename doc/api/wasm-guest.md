@@ -151,6 +151,18 @@ Host-internal Kubo operations and provider routing remain separate from guest
 content reads. `routing.finder` and `routing.announcer` exchange provider
 records; they do not read content bytes.
 
+For image paths, the Host captures the root CID on the WASI directory descriptor.
+The Host reads each directory's DAG-PB block by CID and verifies its SHA-256
+digest before decoding UnixFS links. The in-memory cache holds verified listings.
+A disk cache hit repeats block verification. The Host checks a staged directory's
+names, types, and file sizes before issuing its descriptor. For files, the Host
+verifies the selected file DAG and assembles its bytes before issuing a read-only
+descriptor. A block mismatch fails the operation.
+
+Image paths allow 128 components and up to 16 symlink expansions. Each listing
+allows 4,096 links and 64 MiB of metadata, with a 1 MiB limit per block.
+File assembly uses the Composer DAG traversal limits and caps output at 64 MiB.
+
 When a Cell's filesystem root closes, the Host cancels that Cell's pending
 Kubo file reads. The Host settles accepted writes before removing private
 staging files. A file can still publish if the Host accepted its final rename

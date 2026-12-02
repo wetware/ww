@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::mount::Mount;
 
 mod capture;
-mod codec;
+pub(crate) mod codec;
 mod composer;
 mod operation;
 mod resolution;
@@ -28,6 +28,7 @@ pub use capture::{
 };
 pub use operation::{CompositionError, FrozenMount, FrozenSource, GuestTarget, SourceKind};
 pub use resolution::{resolve_frozen_mounts_with_cancel, MountResolutionFailure, ResolvedMounts};
+pub(crate) use selection::read_verified_file;
 pub use selection::{select_kernel_file, KernelFileError, KernelFileFailure, VerifiedKernelFile};
 pub use snapshot::{PublishedSources, SnapshotPublicationFailure};
 

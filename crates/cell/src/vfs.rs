@@ -2,9 +2,9 @@
 //!
 //! `CidTree` resolves guest filesystem paths through an IPFS directory DAG
 //! without materializing the entire image upfront. Directory listings are
-//! cached in a 3-tier stack: in-memory LRU → persisted JSON on staging disk
-//! → live IPFS `ls()` call. File content is fetched on demand via the
-//! existing `PinsetCache` infrastructure.
+//! derived from verified UnixFS blocks. The in-memory LRU retains decoded
+//! listings. Disk cache hits pass through the same CID and UnixFS checks as
+//! live block reads.
 //!
 //! The root CID can be atomically swapped (via `arc_swap::ArcSwap`) for
 //! epoch updates. Open file descriptors are unaffected because they hold
@@ -20,16 +20,17 @@ use cid::Cid;
 use lru::LruCache;
 use std::num::NonZeroUsize;
 
-use ipfs;
-
 /// Maximum depth for symlink resolution to prevent infinite loops.
 const MAX_SYMLINK_DEPTH: usize = 16;
 
 /// Default capacity for the in-memory directory listing LRU cache.
 const DIR_CACHE_CAPACITY: usize = 1024;
 
-/// Filename used for persisted directory listings on staging disk.
-const DIRLIST_SUFFIX: &str = ".dirlist.json";
+/// Raw DAG-PB blocks. Legacy decoded JSON listings have no CID proof.
+const DIRLIST_SUFFIX: &str = ".unixfs-block";
+const MAX_PATH_DEPTH: usize = 128;
+const MAX_DIRECTORY_LINKS: usize = 4096;
+const MAX_LISTING_METADATA_BYTES: usize = 64 * 1024 * 1024;
 
 // ── Directory entry types ─────────────────────────────────────────
 
@@ -55,7 +56,7 @@ pub struct DirEntry {
 /// The result of resolving a guest path through the CID tree.
 #[derive(Debug)]
 pub enum ResolvedNode {
-    /// File backed by a CID. Content must be fetched via PinsetCache.
+    /// File backed by a CID. Verify and assemble its blocks before issuing a descriptor.
     CidFile { cid: Cid, size: u64 },
     /// Directory backed by a CID. Listing via `ls_dir()`.
     CidDir { cid: Cid },
@@ -111,7 +112,7 @@ impl std::error::Error for ListingCancelled {}
 pub struct CidTree {
     /// The current root CID, swapped atomically on epoch updates.
     root: ArcSwap<Cid>,
-    /// IPFS HTTP client for `ls()` calls (directory metadata).
+    /// IPFS HTTP client for immutable directory metadata blocks.
     ipfs: ipfs::HttpClient,
     /// In-memory LRU cache for directory listings, keyed by versioned CID.
     dir_cache: Mutex<LruCache<Cid, Vec<DirEntry>>>,
@@ -188,6 +189,8 @@ impl CidTreeTraversal {
             .map_err(|_| anyhow::anyhow!("CidTree traversal is still active"))
     }
 }
+
+mod listing;
 
 impl CidTree {
     /// Create a new CidTree with the given root CID.
@@ -279,8 +282,8 @@ impl CidTree {
     /// List directory entries for a CID, using the 3-tier cache.
     ///
     /// 1. In-memory LRU cache (hit → return immediately)
-    /// 2. Staging disk (hit → populate LRU, return)
-    /// 3. IPFS daemon `ls()` (populate both caches, return)
+    /// 2. Read and verify cached UnixFS metadata blocks.
+    /// 3. Fetch missing blocks by CID and persist verified bytes.
     pub async fn ls_dir(&self, cid: &Cid) -> Result<Vec<DirEntry>> {
         let mut traversal = self.standalone_traversal();
         self.ls_dir_in(&mut traversal, cid).await
@@ -342,87 +345,7 @@ impl CidTree {
             return Ok(entries);
         }
 
-        // Tier 2: staging disk
-        let disk_path = self.staging_dir.join(format!("{cid}{DIRLIST_SUFFIX}"));
-        let read_path = disk_path.clone();
-        let read_logical = logical.clone();
-        if let Some(entries) = transaction
-            .run_blocking(cache::FilesystemOperation::ListingRead, move || {
-                let _logical = read_logical;
-                std::fs::read_to_string(read_path)
-                    .ok()
-                    .and_then(|data| serde_json::from_str::<Vec<DirEntry>>(&data).ok())
-            })
-            .await?
-            .into_inner()
-        {
-            // Populate LRU from disk
-            if let Ok(mut cache) = self.dir_cache.lock() {
-                cache.put(*cid, entries.clone());
-            }
-            return Ok(entries);
-        }
-
-        // Tier 3: IPFS daemon
-        let ipfs_path = format!("/ipfs/{cid}");
-        let ipfs = self.ipfs.clone();
-        let network_logical = logical.clone();
-        let cancellation = scope.cancellation();
-        #[cfg(any(test, feature = "test-support"))]
-        let request_scope = scope.clone();
-        let raw_entries = transaction
-            .run_operation(cache::FilesystemOperation::ListingRead, async move {
-                let _logical = network_logical;
-                // Drop the request (including any pending body read) before
-                // releasing the logical lease or returning to the producer.
-                let result = tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => Err(ListingCancelled.into()),
-                    reply = ipfs.ls(&ipfs_path) => reply.with_context(|| format!("ls failed for {ipfs_path}")),
-                };
-                #[cfg(any(test, feature = "test-support"))]
-                request_scope.test_event(
-                    cache::FilesystemOperation::ListingRead,
-                    cache::FsTestStage::Completed,
-                    None,
-                );
-                result
-            })
-            .await?
-            .into_inner()?;
-
-        let entries: Vec<DirEntry> = raw_entries
-            .into_iter()
-            .map(|e| DirEntry {
-                name: e.name,
-                cid: e.hash,
-                entry_type: match e.entry_type {
-                    1 => EntryType::Dir,
-                    // TODO: handle symlinks if IPFS ls ever exposes them
-                    _ => EntryType::File,
-                },
-                size: e.size,
-            })
-            .collect();
-
-        // Persist to staging disk
-        if scope.cancellation().is_cancelled() {
-            return Err(ListingCancelled.into());
-        }
-        let persisted_entries = entries.clone();
-        let write_logical = logical;
-        transaction
-            .run_blocking(cache::FilesystemOperation::ListingWrite, move || {
-                let _logical = write_logical;
-                if let Ok(json) = serde_json::to_string(&persisted_entries) {
-                    if let Some(parent) = disk_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&disk_path, json);
-                }
-            })
-            .await?
-            .into_inner();
+        let entries = listing::read(self, transaction, scope, cid, logical).await?;
 
         // Populate LRU
         if let Ok(mut cache) = self.dir_cache.lock() {
@@ -531,7 +454,15 @@ impl CidTree {
             return Err(ResolveError::InvalidPath.into());
         }
 
-        let components: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        let components: Vec<&str> = path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .take(MAX_PATH_DEPTH + 1)
+            .collect();
+        anyhow::ensure!(
+            components.len() <= MAX_PATH_DEPTH,
+            "CidTree path depth exceeded"
+        );
         let mut current_cid = *root_cid;
 
         for (i, component) in components.iter().enumerate() {
@@ -607,15 +538,14 @@ impl CidTree {
     /// `CidTree::resolve_at_in`. The directory's actual on-disk contents
     /// are dir-listing stubs (sparse files with correct sizes, populated
     /// by `fs_intercept` on demand
-    /// for `cap_std::fs::Dir::readdir`) plus persisted JSON dir listings
-    /// keyed by CID. Raw file bytes live in `PinsetCache`'s tempdir, not
-    /// here.
+    /// for `cap_std::fs::Dir::readdir`) plus persisted UnixFS metadata blocks
+    /// keyed by CID.
     ///
     /// Callers outside `fs_intercept` should not read this directory's
     /// contents directly: it is not a stable view of the guest's
     /// filesystem (entries appear/disappear as `fs_intercept` materializes
     /// stubs) and the layout is an implementation detail of the
-    /// readdir-stub trick.
+    /// readdir-stub implementation.
     pub fn staging_dir(&self) -> &Path {
         &self.staging_dir
     }
@@ -641,8 +571,12 @@ impl std::fmt::Debug for CidTree {
 
 // ── Tests ─────────────────────────────────────────────────────────
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_blocks;
+
 #[cfg(test)]
 mod tests {
+    use super::test_blocks::{directory, persist};
     use super::*;
     use std::ops::Deref;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -694,43 +628,56 @@ mod tests {
         )
     }
 
-    fn fixture_entry(name: &str, tag: u8, entry_type: EntryType) -> DirEntry {
-        DirEntry {
-            name: name.to_string(),
-            cid: fixture_cid(tag).to_string(),
-            entry_type,
-            size: 7,
-        }
+    fn file(tag: u8) -> Cid {
+        test_blocks::cid(0x55, &[tag; 7])
     }
 
-    fn fixture_listing(staging: &Path, tag: u8, entries: &[DirEntry]) {
-        std::fs::write(
-            staging.join(format!("{}{DIRLIST_SUFFIX}", fixture_cid(tag))),
-            serde_json::to_vec(entries).unwrap(),
-        )
-        .unwrap();
+    fn symlink(target: &[u8]) -> (Cid, Vec<u8>) {
+        let mut metadata = vec![8, 4, 18, u8::try_from(target.len()).unwrap()];
+        metadata.extend(target);
+        let block = ipld_dagpb::PbNode {
+            data: Some(metadata.into()),
+            links: vec![],
+        }
+        .into_bytes();
+        (test_blocks::cid(0x70, &block), block)
     }
 
     fn fixture_tree(staging: &Path) -> TestTree {
-        fixture_listing(
-            staging,
-            1,
-            &[
-                fixture_entry("child", 10, EntryType::File),
-                fixture_entry("nested", 2, EntryType::Dir),
-            ],
-        );
-        fixture_listing(
-            staging,
-            2,
-            &[
-                fixture_entry("child", 11, EntryType::File),
-                fixture_entry("deeper", 3, EntryType::Dir),
-            ],
-        );
-        fixture_listing(staging, 3, &[fixture_entry("child", 12, EntryType::File)]);
+        let deeper = directory(&[("child", file(12), 7)]);
+        let deeper_cid = persist(staging, &deeper);
+        let deeper_size = deeper.1.len() as u64 + 7;
+        let alias = symlink(b"deeper");
+        let nested = directory(&[
+            ("alias", persist(staging, &alias), alias.1.len() as u64),
+            ("child", file(11), 7),
+            ("deeper", deeper_cid, deeper_size),
+            ("%2e%2e", file(30), 7),
+            ("%2f", file(31), 7),
+            (r"..\child", file(32), 7),
+            ("ipfs", deeper_cid, deeper_size),
+        ]);
+        let nested_size = nested.1.len() as u64 + alias.1.len() as u64 + 4 * 7 + 2 * deeper_size;
+        let nested_cid = persist(staging, &nested);
+        let relative = symlink(b"nested//deeper");
+        let absolute = symlink(b"/nested/deeper");
+        let root = directory(&[
+            ("child", file(10), 7),
+            ("nested", nested_cid, nested_size),
+            (
+                "relative",
+                persist(staging, &relative),
+                relative.1.len() as u64,
+            ),
+            (
+                "absolute",
+                persist(staging, &absolute),
+                absolute.1.len() as u64,
+            ),
+        ]);
+
         TestTree::new(
-            fixture_cid(1),
+            persist(staging, &root),
             ipfs::HttpClient::new("http://127.0.0.1:1".to_string()),
             staging.to_path_buf(),
         )
@@ -797,7 +744,7 @@ mod tests {
             let resolved = tree.resolve_at(&root, base, "child").await.unwrap();
             assert_eq!(resolved.path, expected_path);
             assert!(
-                matches!(resolved.node, ResolvedNode::CidFile { cid, .. } if cid == fixture_cid(expected_tag))
+                matches!(resolved.node, ResolvedNode::CidFile { cid, .. } if cid == file(expected_tag))
             );
         }
     }
@@ -805,34 +752,20 @@ mod tests {
     #[tokio::test]
     async fn one_foreground_lease_spans_a_traversal_and_memory_hits_need_none() {
         let staging = tempfile::TempDir::new().unwrap();
-        fixture_listing(
-            staging.path(),
-            1,
-            &[fixture_entry("nested", 2, EntryType::Dir)],
-        );
-        fixture_listing(
-            staging.path(),
-            2,
-            &[fixture_entry("deeper", 3, EntryType::Dir)],
-        );
-        fixture_listing(
-            staging.path(),
-            3,
-            &[fixture_entry("child", 12, EntryType::File)],
-        );
-        fixture_listing(staging.path(), 99, &[]);
+        let fixture = fixture_tree(staging.path());
+        let root = *fixture.root_cid();
         let tree = TestTree::with_limits(
-            fixture_cid(1),
+            root,
             ipfs::HttpClient::new("http://127.0.0.1:1".to_string()),
             staging.path().to_path_buf(),
             cache::HostLimits::new(4, 2, 4).unwrap(),
         );
 
         let resolved = tree.resolve_path("nested/deeper/child").await.unwrap();
-        assert!(matches!(resolved, ResolvedNode::CidFile { cid, .. } if cid == fixture_cid(12)));
+        assert!(matches!(resolved, ResolvedNode::CidFile { cid, .. } if cid == file(12)));
 
         let held_foreground = tree.host.try_foreground().unwrap();
-        assert_eq!(tree.ls_dir(&fixture_cid(1)).await.unwrap().len(), 1);
+        assert_eq!(tree.ls_dir(&root).await.unwrap().len(), 4);
         let error = tree
             .ls_dir(&fixture_cid(99))
             .await
@@ -879,7 +812,7 @@ mod tests {
     async fn closure_after_http_completion_skips_listing_publication() {
         let staging = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let cid = fixture_cid(1);
+        let (cid, body) = directory(&[]);
         let tree = TestTree::new(
             cid,
             ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap())),
@@ -898,12 +831,9 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0; 4096];
             assert!(stream.read(&mut request).await.unwrap() > 0);
-            let body = r#"{"Objects":[{"Links":[]}]}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
         });
         let mut traversal = tree
             .traversal_in(&scope, tree.host.try_logical_io().unwrap())
@@ -983,46 +913,9 @@ mod tests {
     async fn resolve_at_preserves_snapshot_and_canonical_symlink_targets() {
         let staging = tempfile::TempDir::new().unwrap();
         let tree = fixture_tree(staging.path());
-        fixture_listing(
-            staging.path(),
-            1,
-            &[
-                fixture_entry("nested", 2, EntryType::Dir),
-                fixture_entry(
-                    "relative",
-                    20,
-                    EntryType::Symlink {
-                        target: "nested//deeper".to_string(),
-                    },
-                ),
-                fixture_entry(
-                    "absolute",
-                    21,
-                    EntryType::Symlink {
-                        target: "/nested/deeper".to_string(),
-                    },
-                ),
-            ],
-        );
-        fixture_listing(staging.path(), 4, &[]);
-        fixture_listing(
-            staging.path(),
-            2,
-            &[
-                fixture_entry("child", 11, EntryType::File),
-                fixture_entry("deeper", 3, EntryType::Dir),
-                fixture_entry(
-                    "alias",
-                    22,
-                    EntryType::Symlink {
-                        target: "deeper".to_string(),
-                    },
-                ),
-            ],
-        );
         let root = tree.root_cid();
         let nested = tree.resolve_at(&root, "", "nested").await.unwrap();
-        tree.swap_root(fixture_cid(4));
+        tree.swap_root(persist(staging.path(), &directory(&[])));
 
         for path in ["relative", "absolute", "nested/alias"] {
             let directory = tree.resolve_at(&root, "", path).await.unwrap();
@@ -1032,12 +925,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(child.path, "nested/deeper/child");
-            assert!(
-                matches!(child.node, ResolvedNode::CidFile { cid, .. } if cid == fixture_cid(12))
-            );
+            assert!(matches!(child.node, ResolvedNode::CidFile { cid, .. } if cid == file(12)));
         }
         let child = tree.resolve_at(&root, &nested.path, "child").await.unwrap();
-        assert!(matches!(child.node, ResolvedNode::CidFile { cid, .. } if cid == fixture_cid(11)));
+        assert!(matches!(child.node, ResolvedNode::CidFile { cid, .. } if cid == file(11)));
         assert!(tree.resolve_path("nested/child").await.is_err());
     }
 
@@ -1054,16 +945,6 @@ mod tests {
                 "{path}: {error:#}"
             );
         }
-        fixture_listing(
-            staging.path(),
-            2,
-            &[
-                fixture_entry("%2e%2e", 30, EntryType::File),
-                fixture_entry("%2f", 31, EntryType::File),
-                fixture_entry("..\\child", 32, EntryType::File),
-                fixture_entry("ipfs", 3, EntryType::Dir),
-            ],
-        );
         for (path, tag) in [
             ("%2e%2e", 30),
             ("%2f", 31),
@@ -1071,9 +952,7 @@ mod tests {
             ("ipfs//child", 12),
         ] {
             let resolved = tree.resolve_at(&root, "nested", path).await.unwrap();
-            assert!(
-                matches!(resolved.node, ResolvedNode::CidFile { cid, .. } if cid == fixture_cid(tag))
-            );
+            assert!(matches!(resolved.node, ResolvedNode::CidFile { cid, .. } if cid == file(tag)));
         }
         let error = tree.resolve_at(&root, "nested", ".").await.unwrap_err();
         assert_eq!(
@@ -1104,7 +983,7 @@ mod tests {
         }
         let directory = tree.resolve_at(&root, "nested", "").await.unwrap();
         assert_eq!(directory.path, "nested");
-        assert!(matches!(directory.node, ResolvedNode::CidDir { cid } if cid == fixture_cid(2)));
+        assert!(matches!(directory.node, ResolvedNode::CidDir { .. }));
     }
 
     #[test]
@@ -1144,12 +1023,6 @@ mod tests {
             entry_type: EntryType::Dir,
             size: 0,
         }];
-        std::fs::write(
-            staging.join(format!("{root_cid}{DIRLIST_SUFFIX}")),
-            serde_json::to_vec(&entries).unwrap(),
-        )
-        .unwrap();
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let lookups = Arc::new(AtomicUsize::new(0));
@@ -1173,6 +1046,10 @@ mod tests {
             staging.clone(),
         );
 
+        tree.dir_cache
+            .lock()
+            .unwrap()
+            .put(*tree.root_cid(), entries);
         let error = tree
             .resolve_path("hostile/child")
             .await
@@ -1188,10 +1065,7 @@ mod tests {
             "an invalid CID must not reach Kubo"
         );
         assert!(
-            !root
-                .path()
-                .join(format!("escaped{DIRLIST_SUFFIX}"))
-                .exists(),
+            !root.path().join("escaped.unixfs-block").exists(),
             "an invalid CID must not create a cache file outside staging"
         );
         assert_eq!(
@@ -1206,22 +1080,14 @@ mod tests {
 
     #[tokio::test]
     async fn valid_cid_representations_share_canonical_directory_cache_identity() {
-        let canonical = "bafkreibm6jg3ux5quy7flfgn5gmxk5ubm6yur3apcu3to3d6tmjzptm2ye";
-        let parsed = canonical.parse::<cid::Cid>().unwrap();
+        let staging = tempfile::TempDir::new().unwrap();
+        let block = directory(&[("child", file(7), 7)]);
+        let parsed = persist(staging.path(), &block);
         let alternate = parsed
             .to_string_of_base(cid::multibase::Base::Base58Btc)
             .unwrap();
-        assert_ne!(alternate, canonical);
-
-        let staging = tempfile::TempDir::new().unwrap();
-        let entries = vec![DirEntry {
-            name: "child".to_string(),
-            cid: canonical.to_string(),
-            entry_type: EntryType::File,
-            size: 7,
-        }];
-        let disk_path = staging.path().join(format!("{canonical}{DIRLIST_SUFFIX}"));
-        std::fs::write(&disk_path, serde_json::to_vec(&entries).unwrap()).unwrap();
+        assert_ne!(alternate, parsed.to_string());
+        let disk_path = staging.path().join(format!("{parsed}.unixfs-block"));
         let tree = TestTree::new(
             ipfs::cid_identity::parse_cid(&alternate).unwrap(),
             ipfs::HttpClient::new("http://127.0.0.1:1".to_string()),
@@ -1231,7 +1097,7 @@ mod tests {
         let resolved = tree.resolve_path("child").await.unwrap();
         assert!(matches!(
             resolved,
-            ResolvedNode::CidFile { cid, size: 7 } if cid == parsed
+            ResolvedNode::CidFile { cid, size: 7 } if cid == file(7)
         ));
 
         std::fs::remove_file(disk_path).unwrap();
