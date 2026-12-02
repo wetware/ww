@@ -252,6 +252,7 @@ pub struct TerminalServer<Session: capnp::traits::Owned> {
     template: SessionTemplate<Session>,
     domain: SigningDomain,
     epoch_rx: watch::Receiver<Epoch>,
+    registration_seq: Option<u64>,
     proof_timeout: Duration,
     policy_timeout: Duration,
     grant_notifier: RefCell<Option<oneshot::Sender<()>>>,
@@ -312,12 +313,19 @@ where
             template: SessionTemplate::new(session),
             domain,
             epoch_rx,
+            registration_seq: None,
             proof_timeout: DEFAULT_PROOF_TIMEOUT,
             policy_timeout,
             grant_notifier: RefCell::new(None),
             single_use: false,
             granted: Cell::new(false),
         }
+    }
+
+    /// Restrict new logins to the issuing Vat registration's epoch.
+    pub fn bound_to_epoch(mut self, issued_seq: u64) -> Self {
+        self.registration_seq = Some(issued_seq);
+        self
     }
 
     /// Bound the caller-controlled signing round trip.
@@ -391,8 +399,15 @@ where
 
         // Read current epoch — the seq is bound into the signed challenge
         // so that a captured signature from epoch N is garbage during epoch N+1.
-        let epoch = self.epoch_rx.borrow().clone();
-        let epoch_seq = epoch.seq;
+        let epoch_seq = self.epoch_rx.borrow().seq;
+        if self.registration_seq.is_some_and(|seq| seq != epoch_seq) {
+            set_login_outcome(
+                &mut results,
+                auth_capnp::LoginStatus::StaleEpoch,
+                "Vat registration epoch no longer current",
+            );
+            return Promise::ok(());
+        }
 
         let nonce: u64 = rand::random();
         let mut sign_req = signer.sign_request();
@@ -503,9 +518,9 @@ where
                 }
             };
 
-            // Recheck after all asynchronous policy work and immediately before
-            // the synchronous one-shot commit.
-            if self.epoch_rx.borrow().seq != epoch_seq {
+            // Hold the watch borrow through commit so retirement cannot race the grant.
+            let current = self.epoch_rx.borrow();
+            if current.seq != epoch_seq {
                 set_login_outcome(
                     &mut results,
                     auth_capnp::LoginStatus::StaleEpoch,

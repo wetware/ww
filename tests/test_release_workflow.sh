@@ -13,6 +13,22 @@ fail() {
 
 bash -n "$0"
 
+# Check reusable workflows and composite steps as well as direct workflow steps.
+ruby -ryaml - "$ROOT_DIR" <<'RUBY'
+Dir.chdir(ARGV.fetch(0))
+Dir['.github/workflows/*.{yml,yaml}', '.github/actions/**/action.{yml,yaml}'].each do |file|
+  doc = YAML.safe_load(File.read(file))
+  jobs = doc.fetch('jobs', {}).values
+  steps = jobs.flat_map { |job| job.fetch('steps', []) } + doc.fetch('runs', {}).fetch('steps', [])
+  (jobs + steps).each do |entry|
+    ref = entry['uses']
+    next unless ref
+    next if ref.start_with?('./') || ref.match?(/\A[^@]+@[0-9a-f]{40}\z/)
+    abort "#{file}: external action requires a full commit SHA: #{ref}"
+  end
+end
+RUBY
+
 release_job="$({
   awk '
     /^  release_image:/ { in_job = 1 }

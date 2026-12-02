@@ -2006,7 +2006,7 @@ mod tests {
         "/api/v0/block/get",
         "/api/v0/block/get",
     ];
-    const ROOT: &str = "bafybeib2uokf3qczq2liemzd5rdvyuzyyl2g7c4sqvuxg7vrodwhbk7lru";
+    const ROOT: &str = kernel::test_support::ROOT;
 
     async fn frozen_root(cid: &str) -> FrozenMount {
         let (client, _, _requests, shutdown, server) = recording_kubo().await;
@@ -3476,6 +3476,13 @@ mod tests {
                 "#initialize",
             ),
             (
+                "unsupported-boot-v1",
+                PREPARATION_TRANSPORT,
+                r#"(instance (export (interface "wetware:kernel-runtime/boot@1.0.0")))"#,
+                PREPARATION_COMMAND,
+                "boot@2.0.0#initialize",
+            ),
+            (
                 "wrong-initialize-result",
                 PREPARATION_TRANSPORT,
                 r#"(func $initialize async (result u32) (canon lift (core func $instance "initialize") async))
@@ -4317,9 +4324,7 @@ mod tests {
             test_deployment(client, staging.path().to_owned(), source_rx, candidate_rx);
         let (running, result_tx, terminate_rx) = test_running_generation();
         let speculative = Head {
-            cid: "bafybeibinmd5cgaswcn2y6or6esaunpduljvz4acszk4jxhbpcugcfpnyy"
-                .parse()
-                .unwrap(),
+            cid: DIRECTORY_BLOCKS[1].0.parse().unwrap(),
         };
         let authoritative = Head {
             cid: ROOT.parse().unwrap(),
@@ -4499,14 +4504,10 @@ mod tests {
             test_deployment(client, staging.path().to_owned(), source_rx, candidate_rx);
         let (running, result_tx, terminate_rx) = test_running_generation();
         let first = Head {
-            cid: "bafybeibinmd5cgaswcn2y6or6esaunpduljvz4acszk4jxhbpcugcfpnyy"
-                .parse()
-                .unwrap(),
+            cid: DIRECTORY_BLOCKS[1].0.parse().unwrap(),
         };
         let intermediate = Head {
-            cid: "bafybeigsrelpddz2mt272jruqxgv4tqhrcgrtocpu5hfdl3dcc626qvlpy"
-                .parse()
-                .unwrap(),
+            cid: DIRECTORY_BLOCKS[2].0.parse().unwrap(),
         };
         let newest = Head {
             cid: ROOT.parse().unwrap(),

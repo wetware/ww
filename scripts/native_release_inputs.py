@@ -22,7 +22,7 @@ MAX_SIDECAR = 64 * 1024
 GENERATED_COMPONENTS = {"std/kernel/bin/main.wasm", "std/status/bin/status.wasm"}
 SOURCE_PATHS = ("src", "crates", "capnp", "std", "wit", ".cargo", "Cargo*",
                 "build.rs", "Cross.toml", "rust-toolchain*", "VERSION", ".gitmodules",
-                ".github/actions/setup-capnp", "examples/discovery/greeter.capnp")
+                ".github/actions/setup-capnp", "scripts/install-capnp.sh", "examples/discovery/greeter.capnp")
 
 
 def require(condition, message):
@@ -75,7 +75,7 @@ def protected_source(name):
     top = name.split("/", 1)[0]
     return (top in {"src", "crates", "capnp", "std", "wit", ".cargo"}
             or name in {"build.rs", "Cross.toml", "VERSION", ".gitmodules",
-                        "examples/discovery/greeter.capnp"}
+                        "examples/discovery/greeter.capnp", "scripts/install-capnp.sh"}
             or ("/" not in name and (fnmatch.fnmatch(name, "Cargo*") or fnmatch.fnmatch(name, "rust-toolchain*")))
             or name.startswith(".github/actions/setup-capnp/"))
 

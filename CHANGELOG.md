@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Check the Vat registration epoch before handing a bootstrap capability to a
+  new connection. A Terminal from a retired registration rejects new logins.
+- Pin release workflow actions and cross-build inputs. Verify the Cap’n Proto
+  source archive before extracting it on native and cross-build paths.
 - Verify UnixFS blocks before returning image directory entries or file bytes to a
   Cell. Disk-cached listings undergo the same verification as live listings.
 
@@ -22,6 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Regenerate the static deployment-test kernel fixture with
+  `wetware:kernel-runtime/boot@2.0.0` and retain explicit boot-v1 rejection coverage.
 - Cover recipient revocation through a real guest RPC connection. A child
   admitted before revocation remains live, while a later spawn prepared before
   revocation and sent afterward is rejected before `Executor` dispatch (#932).

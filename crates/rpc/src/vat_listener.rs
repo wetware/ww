@@ -26,6 +26,39 @@ use crate::observability::EventCode;
 use crate::{inbound_connection_budget, terminal_login_timeout, ConnectionBudget};
 use authority::system_capnp;
 
+/// The guard and capability selected by the listener at publication.
+struct VatRegistration<T> {
+    guard: EpochGuard,
+    bootstrap: T,
+}
+
+impl<T: Clone> VatRegistration<T> {
+    fn admit(&self) -> Result<T, capnp::Error> {
+        self.guard.check()?;
+        Ok(self.bootstrap.clone())
+    }
+}
+
+impl VatRegistration<auth_capnp::opaque_session::Client> {
+    fn admit_terminal(
+        &self,
+        authorization: &KeyMethodAuthorization,
+        granted: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<auth_capnp::terminal::Client<auth_capnp::opaque_session::Owned>, capnp::Error> {
+        let session = self.admit()?;
+        let terminal = TerminalServer::with_policy(
+            Box::new(authorization.clone()),
+            session,
+            SigningDomain::terminal_membrane(),
+            self.guard.receiver.clone(),
+        )
+        .bound_to_epoch(self.guard.issued_seq)
+        .single_use()
+        .with_grant_notifier(granted);
+        Ok(capnp_rpc::new_client(terminal))
+    }
+}
+
 pub struct VatListenerImpl {
     stream_control: libp2p_stream::Control,
     guard: EpochGuard,
@@ -88,7 +121,10 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
         );
 
         let mut epoch_rx = self.guard.receiver.clone();
-        let issued_seq = self.guard.issued_seq;
+        let registration = VatRegistration {
+            guard: self.guard.clone(),
+            bootstrap: bootstrap_cap,
+        };
         let budget = self.budget.clone();
         tokio::task::spawn_local(async move {
             loop {
@@ -120,7 +156,7 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                                 continue;
                             }
                         };
-                        let cap = bootstrap_cap.clone();
+                        let Ok(cap) = registration.admit() else { break };
                         let protocol = protocol_name.clone();
                         let handle_span = tracing::info_span!(
                             "vat.handle",
@@ -139,7 +175,7 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                         }.instrument(handle_span.or_current()));
                     }
                     _ = epoch_rx.changed() => {
-                        if epoch_rx.borrow().seq != issued_seq {
+                        if registration.guard.check().is_err() {
                             tracing::trace!(
                                 "epoch became stale, closing vat accept loop"
                             );
@@ -196,7 +232,10 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
         );
 
         let mut epoch_rx = self.guard.receiver.clone();
-        let issued_seq = self.guard.issued_seq;
+        let registration = VatRegistration {
+            guard: self.guard.clone(),
+            bootstrap: session,
+        };
         let budget = self.budget.clone();
         let login_timeout = self.login_timeout;
         tokio::task::spawn_local(async move {
@@ -230,17 +269,9 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                         };
 
                         let (granted_tx, granted_rx) = tokio::sync::oneshot::channel();
-                        let terminal = TerminalServer::with_policy(
-                            Box::new(authorization.clone()),
-                            session.clone(),
-                            SigningDomain::terminal_membrane(),
-                            epoch_rx.clone(),
-                        )
-                        .single_use()
-                        .with_grant_notifier(granted_tx);
-                        let terminal: auth_capnp::terminal::Client<
-                            auth_capnp::opaque_session::Owned,
-                        > = capnp_rpc::new_client(terminal);
+                        let Ok(terminal) = registration.admit_terminal(&authorization, granted_tx) else {
+                            break;
+                        };
                         let protocol = protocol_name.clone();
                         let handle_span = tracing::info_span!(
                             "vat.authenticated.handle",
@@ -272,7 +303,7 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                         }.instrument(handle_span.or_current()));
                     }
                     _ = epoch_rx.changed() => {
-                        if epoch_rx.borrow().seq != issued_seq {
+                        if registration.guard.check().is_err() {
                             tracing::trace!(
                                 "epoch became stale, closing authenticated vat accept loop"
                             );
@@ -352,6 +383,66 @@ mod tests {
     use authority::Epoch;
     use tokio::sync::{oneshot, watch};
     use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    #[tokio::test]
+    async fn admission_uses_the_registration_epoch() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (tx, rx) = watch::channel(Epoch::zero());
+                let guard = EpochGuard {
+                    issued_seq: 0,
+                    receiver: rx.clone(),
+                };
+                // The application's own capability remains valid across registration retirement.
+                let fixed = EpochGuard::fixed(Epoch::zero());
+                let bootstrap = authority::membrane_client(fixed.receiver.clone(), b"test-peer");
+                let raw = VatRegistration {
+                    guard: guard.clone(),
+                    bootstrap: bootstrap.clone(),
+                };
+                let admitted = raw.admit().unwrap();
+                let authenticated = VatRegistration {
+                    guard,
+                    bootstrap: auth_capnp::opaque_session::Client {
+                        client: bootstrap.client,
+                    },
+                };
+                let (key, signer) = crate::graft::terminal_test_signer(fixed);
+                let policy =
+                    KeyMethodAuthorization::new(rx, [(key, "fixture".into(), Default::default())]);
+                let (granted, confirmed) = oneshot::channel();
+                let terminal = authenticated.admit_terminal(&policy, granted).unwrap();
+                let mut login = terminal.login_request();
+                login.get().set_signer(signer.clone());
+                let reply = login.send().promise.await.unwrap();
+                assert_eq!(
+                    reply.get().unwrap().get_status().unwrap(),
+                    auth_capnp::LoginStatus::Granted
+                );
+                reply.get().unwrap().get_session().unwrap();
+                confirmed.await.unwrap();
+
+                let (granted, mut pending) = oneshot::channel();
+                let delayed = authenticated.admit_terminal(&policy, granted).unwrap();
+                tx.send_modify(|epoch| epoch.seq += 1);
+
+                assert!(raw.admit().is_err());
+                assert!(authenticated
+                    .admit_terminal(&policy, oneshot::channel().0)
+                    .is_err());
+                let mut login = delayed.login_request();
+                login.get().set_signer(signer);
+                let reply = login.send().promise.await.unwrap();
+                assert_eq!(
+                    reply.get().unwrap().get_status().unwrap(),
+                    auth_capnp::LoginStatus::StaleEpoch
+                );
+                assert!(!reply.get().unwrap().has_session());
+                assert_eq!(pending.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                admitted.graft_request().send().promise.await.unwrap();
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn committed_login_wins_a_deadline_tie() {

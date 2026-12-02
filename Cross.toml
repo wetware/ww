@@ -1,7 +1,4 @@
 [target.aarch64-unknown-linux-gnu]
-pre-build = [
-    "apt-get update && apt-get install -y g++ cmake curl",
-    "curl -fsSL https://capnproto.org/capnproto-c++-1.1.0.tar.gz | tar xz",
-    "cd capnproto-c++-1.1.0 && ./configure --prefix=/usr/local && make -j$(nproc) && make install",
-    "cd .. && rm -rf capnproto-c++-1.1.0"
-]
+# The image contains g++, CMake, curl and the AArch64 GNU toolchain.
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-gnu@sha256:236220a11de176071bcd8d34f3e29eb57bef4de47e936c2469da1a71084d908b"
+pre-build = "scripts/install-capnp.sh"
