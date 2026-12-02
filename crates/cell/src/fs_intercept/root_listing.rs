@@ -42,13 +42,15 @@ impl<D> wasmtime::component::StreamProducer<D> for RootListing {
     }
 }
 
+type DirectoryStream = (
+    StreamReader<p3_types::DirectoryEntry>,
+    FutureReader<Result<(), p3_types::ErrorCode>>,
+);
+
 pub(super) fn read<T: 'static>(
     mut store: Access<'_, T, IpfsFilesystem>,
     context: CidDirectoryContext,
-) -> wasmtime::Result<(
-    StreamReader<p3_types::DirectoryEntry>,
-    FutureReader<Result<(), p3_types::ErrorCode>>,
-)> {
+) -> wasmtime::Result<DirectoryStream> {
     let scope = store.get().filesystem_scope.clone();
     let logical = store.get().filesystem_resources.try_logical_io();
     let (tx, rx) = tokio::sync::oneshot::channel();

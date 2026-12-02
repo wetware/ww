@@ -1826,7 +1826,7 @@ mod tests {
             ipfs::HttpClient::new("http://127.0.0.1:1".to_string()),
             staging.path().to_path_buf(),
         );
-        tree.seed_test_listing(entries.to_vec());
+        tree.seed_test_listing(entries);
 
         let result = materialize_cid_tree_descriptor(None, &tree, "", false).await;
         assert!(matches!(result, Err(MaterializeError::Invalid)));
@@ -1857,7 +1857,7 @@ mod tests {
             ipfs::HttpClient::new("http://127.0.0.1:1".to_string()),
             staging.path().to_path_buf(),
         );
-        tree.seed_test_listing(entries.to_vec());
+        tree.seed_test_listing(entries);
         let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let observed_in_hook = observed.clone();
         let final_path = staging.path().join(format!("dir-{cid}"));
@@ -1926,7 +1926,7 @@ mod tests {
             ipfs::HttpClient::new("http://127.0.0.1:1".to_string()),
             staging.clone(),
         );
-        tree.seed_test_listing(entries.to_vec());
+        tree.seed_test_listing(entries);
 
         let result = materialize_cid_tree_descriptor(None, &tree, "hostile", false).await;
         assert!(matches!(result, Err(MaterializeError::Invalid)));
@@ -1956,7 +1956,7 @@ mod tests {
             ipfs::HttpClient::new("http://127.0.0.1:1".to_string()),
             tree_staging.path().to_path_buf(),
         );
-        tree.seed_test_listing(entries.to_vec());
+        tree.seed_test_listing(entries);
         let cache = fs.isolated_cache(pinner).await;
         let canonical_path = cache.staging_dir().join(cid.to_string());
 
@@ -1985,7 +1985,7 @@ mod tests {
         let alias = cid.to_string_of_base(cid::multibase::Base::Base64).unwrap();
         assert_ne!(alias, cid.to_string());
         let staging = tempfile::tempdir().unwrap();
-        let entries = [crate::vfs::DirEntry {
+        let entries = vec![crate::vfs::DirEntry {
             name: "child".into(),
             cid: alias,
             entry_type: crate::vfs::EntryType::File,
@@ -1996,7 +1996,7 @@ mod tests {
             crate::vfs::test_blocks::serve(HashMap::from([(cid, content.to_vec())])),
             staging.path().into(),
         );
-        tree.seed_test_listing(entries.to_vec());
+        tree.seed_test_listing(entries);
         let pinner = Arc::new(MockPinner {
             data: HashMap::from([(cid, content.to_vec())]),
             path_data: HashMap::new(),
