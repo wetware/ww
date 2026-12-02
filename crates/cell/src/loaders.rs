@@ -31,7 +31,9 @@ impl Loader for IpfsLoader {
         if !is_ipfs_path(path) {
             return Err(anyhow::anyhow!("Not an IPFS path: {path}"));
         }
-        self.client.cat(path).await
+        self.client
+            .cat_bounded(path, crate::sched::MAX_COMPONENT_BYTES)
+            .await
     }
 }
 

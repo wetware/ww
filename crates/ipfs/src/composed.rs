@@ -2,10 +2,9 @@
 
 use anyhow::{ensure, Context, Result};
 use cid::Cid;
-use http_body_util::BodyExt;
 use serde::Deserialize;
 
-use crate::{BootClient, HttpClient, KuboApiError, KuboOperationTimeout};
+use crate::{BootClient, BoundedResponse, HttpClient, KuboOperationTimeout};
 
 const MAX_IMPORT_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_IMPORT_BYTES: usize = 64 * 1024 * 1024;
@@ -38,15 +37,15 @@ impl BootClient {
     /// Read one UnixFS file with bounded success and error response bodies.
     pub async fn cat_bounded(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
         self.retry("IPFS file retrieval", || async {
-            let response = self
+            let request = self
                 .client
                 .http_client
                 .post(format!("{}/api/v0/cat", self.client.base_url))
-                .query(&[("arg", path)])
-                .send()
+                .query(&[("arg", path)]);
+            BoundedResponse::send(request, max_bytes, "IPFS file retrieval")
+                .await?
+                .collect()
                 .await
-                .with_context(|| format!("fetching IPFS file {path}"))?;
-            read_response(response, max_bytes, "IPFS file retrieval").await
         })
         .await
     }
@@ -86,15 +85,18 @@ impl HttpClient {
         max_bytes: usize,
         error_bytes: usize,
     ) -> Result<Vec<u8>> {
-        let response = self
+        let request = self
             .http_client
             .post(format!("{}/api/v0/block/get", self.base_url))
-            .query(&[("arg", cid.to_string())])
-            .send()
-            .await
-            .with_context(|| format!("Failed to fetch IPFS block {cid}"))?;
-        let operation = format!("IPFS block get ({cid})");
-        let body = read_response_with_error_limit(response, max_bytes, error_bytes, &operation);
+            .query(&[("arg", cid.to_string())]);
+        let response = BoundedResponse::start_default(
+            request,
+            max_bytes,
+            error_bytes,
+            &format!("IPFS block get ({cid})"),
+        )
+        .await?;
+        let body = async { response.success().await?.collect().await };
         #[cfg(feature = "test-support")]
         let body = async {
             use std::future::Future;
@@ -137,7 +139,7 @@ impl HttpClient {
             "file",
             reqwest::multipart::Part::bytes(car).file_name("composed.car"),
         );
-        let response = self
+        let request = self
             .http_client
             .post(format!("{}/api/v0/dag/import", self.base_url))
             .query(&[
@@ -145,15 +147,14 @@ impl HttpClient {
                 ("stats", "false"),
                 ("silent", "false"),
             ])
-            .multipart(form)
-            .send()
-            .await
-            .context("Failed to import composed IPFS DAG")?;
-        let body = read_response(
-            response,
+            .multipart(form);
+        let body = BoundedResponse::send(
+            request,
             MAX_IMPORT_RESPONSE_BYTES,
             "IPFS composed DAG import",
         )
+        .await?
+        .collect()
         .await?;
         parse_kubo_dag_import_response(&body, root)
     }
@@ -203,85 +204,6 @@ pub fn parse_kubo_dag_import_response(response_body: &[u8], expected_root: &Cid)
     }
     ensure!(confirmed, "DAG import did not confirm the root pin");
     Ok(())
-}
-
-pub(super) async fn read_response(
-    response: reqwest::Response,
-    max_bytes: usize,
-    operation: &str,
-) -> Result<Vec<u8>> {
-    read_response_with_error_limit(response, max_bytes, MAX_IMPORT_RESPONSE_BYTES, operation).await
-}
-
-async fn read_response_with_error_limit(
-    response: reqwest::Response,
-    max_bytes: usize,
-    error_bytes: usize,
-    operation: &str,
-) -> Result<Vec<u8>> {
-    let status = response.status();
-    ensure!(
-        response
-            .headers()
-            .get_all("X-Stream-Error")
-            .iter()
-            .all(|value| value.as_bytes().is_empty()),
-        "{operation} returned a streaming error header"
-    );
-    let limit = if status.is_success() {
-        max_bytes
-    } else {
-        error_bytes
-    };
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|length| length <= limit as u64),
-        KuboResponseLimit {
-            operation: operation.to_owned(),
-            status,
-            limit
-        }
-    );
-    let response: http::Response<reqwest::Body> = response.into();
-    let mut frames = response.into_body();
-    let mut body = Vec::new();
-    while let Some(frame) = frames.frame().await {
-        let frame = frame.with_context(|| format!("Failed to read {operation} response"))?;
-        let chunk = match frame.into_data() {
-            Ok(chunk) => chunk,
-            Err(frame) => {
-                if let Some(trailers) = frame.trailers_ref() {
-                    ensure!(
-                        trailers
-                            .get_all("X-Stream-Error")
-                            .iter()
-                            .all(|value| value.as_bytes().is_empty()),
-                        "{operation} returned a streaming error trailer"
-                    );
-                }
-                continue;
-            }
-        };
-        ensure!(
-            chunk.len() <= limit.saturating_sub(body.len()),
-            KuboResponseLimit {
-                operation: operation.to_owned(),
-                status,
-                limit
-            }
-        );
-        body.extend_from_slice(&chunk);
-    }
-    if !status.is_success() {
-        return Err(KuboApiError {
-            operation: operation.to_owned(),
-            status,
-            message: String::from_utf8_lossy(&body).into_owned(),
-        }
-        .into());
-    }
-    Ok(body)
 }
 
 #[derive(Deserialize)]

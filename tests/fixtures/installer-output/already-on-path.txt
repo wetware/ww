@@ -9,7 +9,7 @@
 ✓ Wetware installed successfully!
 
   Location  ~/.ww
-  Release   bafybeid3rced2tilxswelc5qfic7oeeezjtprua6xtw467xfyywwql4fbe
+  Release   bafybeicewho7nsfyvtusuotumqh6ujzc42r7efwc5mh3l34eoneirzduze
 
 Next steps
   ww boot                      Start Wetware

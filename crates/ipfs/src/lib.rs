@@ -26,6 +26,13 @@ pub mod ipns;
 pub mod map;
 pub mod routing;
 pub mod snapshot;
+pub mod transfer;
+
+use transfer::BoundedResponse;
+
+const BUFFERED_FILE_BYTES: usize = 64 * 1024 * 1024;
+const STREAM_FILE_BYTES: usize = 1024 * 1024 * 1024;
+const LISTING_BYTES: usize = 4 * 1024 * 1024;
 
 pub use composed::{parse_kubo_dag_import_response, KuboResponseLimit};
 
@@ -125,13 +132,16 @@ async fn write_file_chunk(
 #[async_trait]
 impl LocalFilePump for HttpFilePump<'_> {
     async fn pump(self, file: &mut tokio::fs::File) -> std::result::Result<u64, PumpFailure> {
-        let mut response = read_while_open(self.cancellation, self.client.cat_response(self.path))
-            .await
-            .with_context(|| format!("Failed to start streaming IPFS content from {}", self.path))
-            .map_err(PumpFailure::Source)?;
+        let mut response = read_while_open(
+            self.cancellation,
+            self.client.cat_response(self.path, STREAM_FILE_BYTES),
+        )
+        .await
+        .with_context(|| format!("Failed to start streaming IPFS content from {}", self.path))
+        .map_err(PumpFailure::Source)?;
         let mut total = 0u64;
         loop {
-            let chunk = read_while_open(self.cancellation, response.chunk())
+            let chunk = read_while_open(self.cancellation, response.next_chunk())
                 .await
                 .with_context(|| format!("Failed to read streaming chunk from {}", self.path))
                 .map_err(PumpFailure::Source)?;
@@ -297,16 +307,6 @@ pub struct KuboApiError {
 }
 
 impl KuboApiError {
-    async fn from_response(operation: impl Into<String>, response: reqwest::Response) -> Self {
-        let status = response.status();
-        let message = response.text().await.unwrap_or_default();
-        Self {
-            operation: operation.into(),
-            status,
-            message,
-        }
-    }
-
     /// Kubo uses 500 for ordinary caller/content errors, so only rate limiting
     /// and gateway failures are safe to retry without inspecting unstable
     /// diagnostic prose.
@@ -345,30 +345,44 @@ impl std::fmt::Display for KuboApiError {
 
 impl std::error::Error for KuboApiError {}
 
-/// A boot-operation watchdog elapsed before Kubo made progress.
+/// A Kubo operation exceeded a progress or total transfer deadline.
 #[derive(Debug)]
 pub struct KuboOperationTimeout {
     operation: String,
-    timeout: Duration,
+    idle: Option<Duration>,
 }
 
 impl KuboOperationTimeout {
     pub fn new(operation: impl Into<String>, timeout: Duration) -> Self {
         Self {
             operation: operation.into(),
-            timeout,
+            idle: Some(timeout),
+        }
+    }
+
+    pub fn total(operation: &str) -> Self {
+        Self {
+            operation: operation.into(),
+            idle: None,
         }
     }
 }
 
 impl std::fmt::Display for KuboOperationTimeout {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "{} made no progress within {}s",
-            self.operation,
-            self.timeout.as_secs_f64()
-        )
+        match self.idle {
+            Some(idle) => write!(
+                formatter,
+                "{} made no progress within {}s",
+                self.operation,
+                idle.as_secs_f64()
+            ),
+            None => write!(
+                formatter,
+                "{} exceeded total transfer deadline",
+                self.operation
+            ),
+        }
     }
 }
 
@@ -433,8 +447,8 @@ pub fn is_kubo_unavailable_error(error: &anyhow::Error) -> bool {
 }
 
 /// Retry policy used only while the host is resolving its initial boot image.
-/// The ordinary [`HttpClient`] remains deadline-free for content and DHT work
-/// after startup.
+/// The ordinary [`HttpClient`] enforces per-transfer limits independently of
+/// the boot retry policy.
 #[derive(Clone)]
 pub struct BootClient {
     client: HttpClient,
@@ -678,42 +692,33 @@ impl HttpClient {
         &self.base_url
     }
 
-    async fn cat_response(&self, path: &str) -> Result<reqwest::Response> {
-        let url = format!("{}/api/v0/cat?arg={}", self.base_url, path);
-        let response = self
+    async fn cat_response(&self, path: &str, max_bytes: usize) -> Result<BoundedResponse> {
+        let request = self
             .http_client
-            .post(&url)
-            .send()
-            .await
-            .with_context(|| format!("Failed to connect to IPFS node at {}", self.base_url))?;
-
+            .post(format!("{}/api/v0/cat?arg={}", self.base_url, path));
+        let response = BoundedResponse::start_default(
+            request,
+            max_bytes,
+            transfer::ERROR_BYTES,
+            &format!("IPFS cat (path: {path})"),
+        )
+        .await?;
+        #[cfg(test)]
         if !response.status().is_success() {
-            #[cfg(test)]
             if let Some(entered) = &self.cat_error_response {
                 entered.notify_one();
             }
-
-            return Err(
-                KuboApiError::from_response(format!("IPFS cat (path: {path})"), response)
-                    .await
-                    .into(),
-            );
         }
-
-        Ok(response)
+        response.success().await
     }
 
-    /// Fetch file content from an IPFS path (calls `/api/v0/cat`).
-    ///
-    /// Accepts IPFS-family paths: `/ipfs/<cid>`, `/ipns/...`, `/ipld/...`.
+    /// Fetch file content subject to the runtime's buffered file ceiling.
     pub async fn cat(&self, path: &str) -> Result<Vec<u8>> {
-        let response = self.cat_response(path).await?;
+        self.cat_bounded(path, BUFFERED_FILE_BYTES).await
+    }
 
-        response
-            .bytes()
-            .await
-            .with_context(|| format!("Failed to read IPFS content from {path}"))
-            .map(|b| b.to_vec())
+    pub async fn cat_bounded(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.cat_response(path, max_bytes).await?.collect().await
     }
 
     /// Stream file content from an IPFS path into an [`AsyncWrite`] sink.
@@ -723,24 +728,10 @@ impl HttpClient {
     where
         W: AsyncWrite + Unpin,
     {
-        let mut response = self.cat_response(path).await?;
-        let mut total = 0u64;
-
-        while let Some(chunk) = response
-            .chunk()
+        self.cat_response(path, STREAM_FILE_BYTES)
+            .await?
+            .copy_to(dst)
             .await
-            .with_context(|| format!("Failed to read streaming chunk from {path}"))?
-        {
-            dst.write_all(&chunk)
-                .await
-                .with_context(|| format!("Failed writing streaming chunk from {path}"))?;
-            total += chunk.len() as u64;
-        }
-
-        dst.flush()
-            .await
-            .with_context(|| format!("Failed to flush streaming sink for {path}"))?;
-        Ok(total)
     }
 
     /// Stream file content from an IPFS path directly to `dst`.
@@ -749,7 +740,35 @@ impl HttpClient {
     /// Exclusively creates `dst` and returns only after every accepted local
     /// write reaches terminal state. This does not provide `fsync` durability.
     pub async fn cat_to_path(&self, path: &str, dst: &Path) -> Result<()> {
-        self.cat_file(path, dst, None).await
+        let destination = dst.to_owned();
+        let (file, temporary) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            if destination.try_exists()? {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            let parent = destination
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            Ok(tempfile::NamedTempFile::new_in(parent)?.into_parts())
+        })
+        .await?
+        .map_err(PathWriteNotOwned::new)?;
+        let pump = HttpFilePump {
+            client: self,
+            path,
+            cancellation: None,
+        };
+        finish_local_file_write(
+            tokio::fs::File::from_std(file),
+            pump,
+            &mut TokioFileTerminal,
+        )
+        .await?;
+        temporary
+            .persist_noclobber(dst)
+            .map_err(|error| PathWriteNotOwned::new(error.error))?;
+        Ok(())
     }
 
     async fn cat_file(&self, path: &str, dst: &Path, write: Option<&PathWriteScope>) -> Result<()> {
@@ -772,27 +791,24 @@ impl HttpClient {
             "{}/api/v0/get?arg={}&archive=true",
             self.base_url, ipfs_path
         );
-        let response =
-            self.http_client.post(&url).send().await.with_context(|| {
-                format!("Failed to fetch IPFS directory from {}", self.base_url)
-            })?;
-
-        if !response.status().is_success() {
-            return Err(KuboApiError::from_response(
-                format!("IPFS directory fetch (path: {ipfs_path})"),
-                response,
-            )
-            .await
-            .into());
+        let bytes = BoundedResponse::send(
+            self.http_client.post(url),
+            BUFFERED_FILE_BYTES,
+            "IPFS directory archive",
+        )
+        .await?
+        .collect()
+        .await?;
+        // A sparse TAR entry can expand past the wire budget. Validate the
+        // full declared output before creating any destination files.
+        let mut remaining = BUFFERED_FILE_BYTES as u64;
+        for entry in tar::Archive::new(bytes.as_slice()).entries()? {
+            let entry = entry?;
+            remaining = remaining
+                .checked_sub(entry.size())
+                .context("IPFS directory archive exceeds extracted file byte limit")?;
         }
-
-        let bytes = response
-            .bytes()
-            .await
-            .with_context(|| format!("Failed to read IPFS archive from {ipfs_path}"))?;
-
-        let cursor = std::io::Cursor::new(bytes);
-        let mut archive = tar::Archive::new(cursor);
+        let mut archive = tar::Archive::new(bytes.as_slice());
 
         // Kubo wraps the directory in a top-level entry named after the CID.
         // Strip that prefix so files land directly under dst.
@@ -828,14 +844,14 @@ impl HttpClient {
     /// Returns the resolved path (e.g., "/ipfs/QmHash...").
     pub async fn name_resolve(&self, name: &str) -> anyhow::Result<String> {
         let url = format!("{}/api/v0/name/resolve", self.base_url);
-        let response = self
+        let request = self
             .http_client
-            .post(&url)
-            .query(&[("arg", name), ("nocache", "true")])
-            .send()
-            .await
-            .context("IPNS name resolve request failed")?;
-        let bytes = composed::read_response(response, 64 * 1024, "IPNS name resolve").await?;
+            .post(url)
+            .query(&[("arg", name), ("nocache", "true")]);
+        let bytes = BoundedResponse::send(request, transfer::ERROR_BYTES, "IPNS name resolve")
+            .await?
+            .collect()
+            .await?;
         let body: serde_json::Value =
             serde_json::from_slice(&bytes).context("Failed to parse name resolve response")?;
         body["Path"]
@@ -847,25 +863,13 @@ impl HttpClient {
     /// Resolve an IPFS path, including a subpath, to its canonical CID path.
     pub async fn resolve(&self, path: &str) -> anyhow::Result<String> {
         let url = format!("{}/api/v0/resolve", self.base_url);
-        let response = self
-            .http_client
-            .post(&url)
-            .query(&[("arg", path)])
-            .send()
-            .await
-            .with_context(|| format!("Failed to resolve IPFS path {path}"))?;
-        if !response.status().is_success() {
-            return Err(KuboApiError::from_response(
-                format!("IPFS resolve (path: {path})"),
-                response,
-            )
-            .await
-            .into());
-        }
-        let body: serde_json::Value = response
-            .json()
-            .await
-            .with_context(|| format!("Failed to parse IPFS resolve response for {path}"))?;
+        let request = self.http_client.post(url).query(&[("arg", path)]);
+        let bytes = BoundedResponse::send(request, transfer::ERROR_BYTES, "IPFS resolve")
+            .await?
+            .collect()
+            .await?;
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).context("Failed to parse IPFS resolve response")?;
         body["Path"]
             .as_str()
             .map(str::to_owned)
@@ -1680,6 +1684,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_or_dropped_unscoped_cat_removes_private_staging() {
+        for reject in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let dst = directory.path().join("download");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
+            let output = dst.clone();
+            let transfer =
+                tokio::spawn(async move { client.cat_to_path("/ipfs/test", &output).await });
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request(&mut stream).await;
+            assert!(!dst.exists());
+            if reject {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1073741825\r\n\r\n")
+                    .await
+                    .unwrap();
+                assert!(transfer
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .is::<crate::KuboResponseLimit>());
+            } else {
+                transfer.abort();
+                assert!(transfer.await.unwrap_err().is_cancelled());
+            }
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn cat_to_path_flushes_streamed_bytes_before_success() {
         let body = "streamed-path-content";
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2249,26 +2284,11 @@ impl HttpClient {
     /// Calls Kubo's `/api/v0/ls?arg=<path>` and parses the JSON response.
     pub async fn ls(&self, path: &str) -> Result<Vec<LsEntry>> {
         let url = format!("{}/api/v0/ls", self.base_url);
-        let response = self
-            .http_client
-            .post(&url)
-            .query(&[("arg", path)])
-            .send()
-            .await
-            .with_context(|| format!("Failed to ls IPFS path {path}"))?;
-
-        if !response.status().is_success() {
-            return Err(
-                KuboApiError::from_response(format!("IPFS ls (path: {path})"), response)
-                    .await
-                    .into(),
-            );
-        }
-
-        let body = response.bytes();
-        let response_body = body
-            .await
-            .with_context(|| format!("Failed to read IPFS ls response for {path}"))?;
+        let request = self.http_client.post(url).query(&[("arg", path)]);
+        let response_body = BoundedResponse::send(request, LISTING_BYTES, "IPFS ls")
+            .await?
+            .collect()
+            .await?;
         parse_kubo_ls_response(&response_body)
             .map_err(|error| anyhow::anyhow!("Malformed IPFS ls response for {path}: {error}"))
     }
@@ -2278,23 +2298,14 @@ impl HttpClient {
     /// Calls Kubo's `/api/v0/pin/add?arg=<cid>`.
     pub async fn pin_add(&self, cid: &str) -> Result<()> {
         let url = format!("{}/api/v0/pin/add", self.base_url);
-        let response = self
-            .http_client
-            .post(&url)
-            .query(&[("arg", cid)])
-            .send()
-            .await
-            .with_context(|| format!("Failed to pin {cid}"))?;
-
-        if !response.status().is_success() {
-            return Err(KuboApiError::from_response(
-                format!("IPFS pin add (cid: {cid})"),
-                response,
-            )
-            .await
-            .into());
-        }
-
+        BoundedResponse::send(
+            self.http_client.post(url).query(&[("arg", cid)]),
+            transfer::ERROR_BYTES,
+            "IPFS pin_add",
+        )
+        .await?
+        .collect()
+        .await?;
         Ok(())
     }
 
@@ -2303,21 +2314,14 @@ impl HttpClient {
     /// Calls Kubo's `/api/v0/pin/rm?arg=<cid>`.
     pub async fn pin_rm(&self, cid: &str) -> Result<()> {
         let url = format!("{}/api/v0/pin/rm?arg={}", self.base_url, cid);
-        let response = self
-            .http_client
-            .post(&url)
-            .send()
-            .await
-            .with_context(|| format!("Failed to unpin {cid}"))?;
-
-        if !response.status().is_success() {
-            return Err(
-                KuboApiError::from_response(format!("IPFS pin rm (cid: {cid})"), response)
-                    .await
-                    .into(),
-            );
-        }
-
+        BoundedResponse::send(
+            self.http_client.post(url),
+            transfer::ERROR_BYTES,
+            "IPFS pin_rm",
+        )
+        .await?
+        .collect()
+        .await?;
         Ok(())
     }
 
@@ -2394,22 +2398,12 @@ impl HttpClient {
             form = form.part("file".to_string(), part.file_name(path));
         }
 
-        let response = self
-            .http_client
-            .post(&url)
-            .multipart(form)
-            .send()
-            .await
-            .context("Failed to add directory to IPFS")?;
-
-        if !response.status().is_success() {
-            return Err(KuboApiError::from_response("IPFS add directory", response)
-                .await
-                .into());
-        }
-
-        let body = response.text().await?;
-
+        let request = self.http_client.post(&url).multipart(form);
+        let bytes = BoundedResponse::send(request, LISTING_BYTES, "IPFS add directory")
+            .await?
+            .collect()
+            .await?;
+        let body = std::str::from_utf8(&bytes).context("invalid UTF-8 in add response")?;
         // Parse all lines and find the wrapped root directory
         // With wrap-with-directory=true, the last entry is the wrapping directory
         for line in body.lines().rev() {
@@ -2452,21 +2446,11 @@ impl HttpClient {
     async fn kubo_info_with_timeout(&self, request_timeout: Duration) -> Result<KuboInfo> {
         let url = format!("{}/api/v0/id", self.base_url);
         let response = tokio::time::timeout(request_timeout, async {
-            let response = self
-                .http_client
-                .post(&url)
-                .send()
-                .await
-                .with_context(|| format!("kubo id failed: {}", self.base_url))?;
-
-            if !response.status().is_success() {
-                anyhow::bail!("kubo id failed: {}", response.status());
-            }
-
-            response
-                .json()
-                .await
-                .context("kubo id: failed to parse JSON response")
+            let bytes = BoundedResponse::send(self.http_client.post(url), LISTING_BYTES, "kubo id")
+                .await?
+                .collect()
+                .await?;
+            serde_json::from_slice(&bytes).context("kubo id: failed to parse JSON response")
         })
         .await
         .map_err(|_| {
@@ -2504,22 +2488,13 @@ impl HttpClient {
     /// queries have enough peers to converge.
     pub async fn swarm_peers(&self) -> Result<Vec<(String, String)>> {
         let url = format!("{}/api/v0/swarm/peers", self.base_url);
-        let response = self
-            .http_client
-            .post(&url)
-            .send()
-            .await
-            .with_context(|| format!("kubo swarm/peers failed: {}", self.base_url))?;
-
-        if !response.status().is_success() {
-            anyhow::bail!("kubo swarm/peers failed: {}", response.status());
-        }
-
-        let body: serde_json::Value = response
-            .json()
-            .await
+        let request = self.http_client.post(&url);
+        let bytes = BoundedResponse::send(request, LISTING_BYTES, "kubo swarm/peers")
+            .await?
+            .collect()
+            .await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)
             .context("kubo swarm/peers: failed to parse JSON response")?;
-
         let peers = body["Peers"]
             .as_array()
             .map(|arr| {
@@ -2544,20 +2519,12 @@ impl HttpClient {
         let part = reqwest::multipart::Part::bytes(data.to_vec()).file_name("data");
         let form = reqwest::multipart::Form::new().part("file", part);
 
-        let response = self
-            .http_client
-            .post(&url)
-            .multipart(form)
-            .send()
-            .await
-            .context("ipfs add failed")?;
-
-        if !response.status().is_success() {
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("ipfs add failed: {body}");
-        }
-
-        let body: serde_json::Value = response.json().await?;
+        let request = self.http_client.post(&url).multipart(form);
+        let bytes = BoundedResponse::send(request, transfer::ERROR_BYTES, "ipfs add")
+            .await?
+            .collect()
+            .await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
         body.get("Hash")
             .and_then(|h| h.as_str())
             .map(|s| s.to_string())
@@ -2578,22 +2545,12 @@ impl HttpClient {
             "{}/api/v0/routing/findprovs?arg={}&num-providers={}",
             self.base_url, cid, num_providers
         );
-        let response = self
-            .http_client
-            .post(&url)
-            .send()
-            .await
-            .with_context(|| format!("kubo routing/findprovs failed: {}", self.base_url))?;
-
-        if !response.status().is_success() {
-            anyhow::bail!("kubo routing/findprovs failed: {}", response.status());
-        }
-
-        let body = response
-            .text()
-            .await
-            .context("kubo routing/findprovs: failed to read response")?;
-
+        let request = self.http_client.post(&url);
+        let bytes = BoundedResponse::send(request, LISTING_BYTES, "kubo routing/findprovs")
+            .await?
+            .collect()
+            .await?;
+        let body = std::str::from_utf8(&bytes).context("invalid UTF-8 in provider response")?;
         let mut providers = Vec::new();
         for line in body.lines() {
             let entry: serde_json::Value = match serde_json::from_str(line) {
@@ -2799,124 +2756,79 @@ impl MFS<'_> {
     /// Create a directory in MFS.
     pub async fn files_mkdir(&self, path: &str, parents: bool) -> Result<()> {
         let url = format!("{}/api/v0/files/mkdir", self.client.base_url);
-        let response = self
+        let request = self
             .client
             .http_client
             .post(&url)
             .query(&[("arg", path)])
-            .query(&[("parents", parents)])
-            .send()
-            .await
-            .with_context(|| format!("MFS mkdir failed for {path}"))?;
-
-        if !response.status().is_success() {
-            return Err(
-                KuboApiError::from_response(format!("MFS mkdir (path: {path})"), response)
-                    .await
-                    .into(),
-            );
-        }
+            .query(&[("parents", parents)]);
+        BoundedResponse::send(request, transfer::ERROR_BYTES, "MFS mkdir")
+            .await?
+            .collect()
+            .await?;
         Ok(())
     }
 
     /// Copy a file or directory in MFS. Source can be `/ipfs/<cid>`.
     pub async fn files_cp(&self, src: &str, dst: &str) -> Result<()> {
         let url = format!("{}/api/v0/files/cp", self.client.base_url);
-        let response = self
+        let request = self
             .client
             .http_client
             .post(&url)
-            .query(&[("arg", src), ("arg", dst)])
-            .send()
-            .await
-            .with_context(|| format!("MFS cp failed: {src} -> {dst}"))?;
-
-        if !response.status().is_success() {
-            return Err(KuboApiError::from_response(
-                format!("MFS copy ({src} -> {dst})"),
-                response,
-            )
-            .await
-            .into());
-        }
+            .query(&[("arg", src), ("arg", dst)]);
+        BoundedResponse::send(request, transfer::ERROR_BYTES, "MFS copy")
+            .await?
+            .collect()
+            .await?;
         Ok(())
     }
 
     /// List entries in an MFS directory.
     pub async fn files_ls(&self, path: &str) -> Result<Vec<MfsEntry>> {
         let url = format!("{}/api/v0/files/ls", self.client.base_url);
-        let response = self
+        let request = self
             .client
             .http_client
             .post(&url)
-            .query(&[("arg", path), ("long", "true")])
-            .send()
-            .await
-            .with_context(|| format!("MFS ls failed for {path}"))?;
-
-        if !response.status().is_success() {
-            return Err(
-                KuboApiError::from_response(format!("MFS ls (path: {path})"), response)
-                    .await
-                    .into(),
-            );
-        }
-
-        let response_body = response
-            .bytes()
-            .await
-            .with_context(|| format!("Failed to read MFS ls response for {path}"))?;
-        parse_kubo_mfs_ls_response(&response_body)
+            .query(&[("arg", path), ("long", "true")]);
+        let bytes = BoundedResponse::send(request, LISTING_BYTES, "MFS ls")
+            .await?
+            .collect()
+            .await?;
+        parse_kubo_mfs_ls_response(&bytes)
             .map_err(|error| anyhow::anyhow!("Malformed MFS ls response for {path}: {error}"))
     }
 
     /// Stat an MFS path, optionally computing its hash.
     pub async fn files_stat(&self, path: &str, hash: bool) -> Result<MfsStat> {
         let url = format!("{}/api/v0/files/stat", self.client.base_url);
-        let response = self
+        let request = self
             .client
             .http_client
             .post(&url)
             .query(&[("arg", path)])
-            .query(&[("hash", hash)])
-            .send()
-            .await
-            .with_context(|| format!("MFS stat failed for {path}"))?;
-
-        if !response.status().is_success() {
-            return Err(
-                KuboApiError::from_response(format!("MFS stat (path: {path})"), response)
-                    .await
-                    .into(),
-            );
-        }
-
-        response
-            .json()
-            .await
-            .with_context(|| format!("Failed to parse MFS stat response for {path}"))
+            .query(&[("hash", hash)]);
+        let bytes = BoundedResponse::send(request, transfer::ERROR_BYTES, "MFS stat")
+            .await?
+            .collect()
+            .await?;
+        serde_json::from_slice(&bytes).context("Failed to parse MFS stat response")
     }
 
     /// Remove an MFS path.
     pub async fn files_rm(&self, path: &str, recursive: bool) -> Result<()> {
         let url = format!("{}/api/v0/files/rm", self.client.base_url);
-        let response = self
+        let request = self
             .client
             .http_client
             .post(&url)
             .query(&[("arg", path)])
-            .query(&[("recursive", recursive)])
-            .send()
-            .await
-            .with_context(|| format!("MFS rm failed for {path}"))?;
-
-        if !response.status().is_success() {
-            return Err(
-                KuboApiError::from_response(format!("MFS rm (path: {path})"), response)
-                    .await
-                    .into(),
-            );
-        }
+            .query(&[("recursive", recursive)]);
+        BoundedResponse::send(request, transfer::ERROR_BYTES, "MFS rm")
+            .await?
+            .collect()
+            .await?;
         Ok(())
     }
 }

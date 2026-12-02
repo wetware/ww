@@ -228,7 +228,7 @@ mod tests {
     struct Store(HashMap<Cid, Vec<u8>>);
     #[async_trait]
     impl composer::BlockSource for Store {
-        async fn get(&self, cid: &Cid) -> Result<Vec<u8>> {
+        async fn get(&self, cid: &Cid, _: usize) -> Result<Vec<u8>> {
             self.0.get(cid).cloned().context("missing block")
         }
     }

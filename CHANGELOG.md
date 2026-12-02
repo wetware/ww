@@ -23,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   source archive before extracting it on native and cross-build paths.
 - Verify UnixFS blocks before returning image directory entries or file bytes to a
   Cell. Disk-cached listings undergo the same verification as live listings.
+- Bound Kubo downloads during installation and runtime reads. Check each chunk
+  against its byte limit and stop transfers that stall or exceed their deadline.
 
 - Require an expected chain ID for Atom deployments. The Host authenticates remote
   RPC with HTTPS and reads `Atom.head()` at the trusted node's finalized block hash.

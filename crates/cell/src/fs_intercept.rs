@@ -599,7 +599,7 @@ async fn materialize_resolved_descriptor(
                     tokio::select! {
                         biased;
                         () = read_cancellation.cancelled() => Err(MaterializeError::Cancelled),
-                        result = crate::image::read_verified_file(&client, cid) => result.map_err(|error| {
+                        result = crate::image::read_verified_file(&client, cid, size) => result.map_err(|error| {
                             tracing::warn!(%cid, %error, "CidTree file verification failed");
                             materialization_error(error)
                         }),

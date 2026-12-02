@@ -25,7 +25,7 @@ struct Memory {
 
 #[async_trait]
 impl BlockSource for Memory {
-    async fn get(&self, cid: &Cid) -> Result<Vec<u8>> {
+    async fn get(&self, cid: &Cid, _: usize) -> Result<Vec<u8>> {
         self.reads.lock().unwrap().push(*cid);
         self.blocks
             .get(cid)
@@ -751,8 +751,15 @@ async fn rejects_actual_kubo_hamt_even_below_wholesale_reused_directory() {
         0x70,
         cid::multihash::Multihash::wrap(0x12, &Sha256::digest(&bytes)).unwrap(),
     );
+    let node = PbNode::from_bytes(Bytes::copy_from_slice(&bytes)).unwrap();
+    let size = bytes.len() as u64
+        + node
+            .links
+            .iter()
+            .map(|link| link.size.unwrap())
+            .sum::<u64>();
     memory.blocks.insert(cid, bytes);
-    let root = memory.dir(&[("sharded", Link { cid, size: 1 })]);
+    let root = memory.dir(&[("sharded", Link { cid, size })]);
     for layers in [vec![cid], vec![root.cid], vec![root.cid, root.cid]] {
         assert!(format!("{:#}", compose(&memory, &layers).await.unwrap_err()).contains("HAMT"));
     }
@@ -763,7 +770,7 @@ async fn cancellation_can_interrupt_block_read_without_writes() {
     struct Pending(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
     #[async_trait]
     impl BlockSource for Pending {
-        async fn get(&self, _: &Cid) -> Result<Vec<u8>> {
+        async fn get(&self, _: &Cid, _: usize) -> Result<Vec<u8>> {
             self.0.lock().unwrap().take().unwrap().send(()).unwrap();
             std::future::pending().await
         }
@@ -963,6 +970,43 @@ async fn standalone_validation_distinguishes_invalid_content_profile_and_transpo
         deterministic_error(&error),
         CompositionError::InvalidDag(_)
     ));
+}
+
+#[tokio::test]
+async fn ordinary_and_capture_reads_apply_verified_child_tsize_before_fetch() {
+    struct Recording {
+        memory: Memory,
+        requests: Mutex<Vec<(Cid, usize)>>,
+    }
+    #[async_trait]
+    impl BlockSource for Recording {
+        async fn get(&self, cid: &Cid, limit: usize) -> Result<Vec<u8>> {
+            self.requests.lock().unwrap().push((*cid, limit));
+            self.memory.get(cid, limit).await
+        }
+    }
+
+    let mut memory = Memory::default();
+    let raw = memory.raw_block(b"chunk");
+    let file = memory.file(&[], vec![raw.size], std::slice::from_ref(&raw));
+    let root = memory.dir(&[("file", file.clone())]);
+    let source = Recording {
+        memory,
+        requests: Mutex::default(),
+    };
+    let expected = vec![
+        (root.cid, codec::MAX_BLOCK_BYTES),
+        (file.cid, file.size as usize),
+        (raw.cid, raw.size as usize),
+    ];
+
+    compose(&source, &[root.cid]).await.unwrap();
+    assert_eq!(*source.requests.lock().unwrap(), expected);
+    source.requests.lock().unwrap().clear();
+    inspect_capture(&source, root.cid, &mut InspectionBudget::default())
+        .await
+        .unwrap();
+    assert_eq!(*source.requests.lock().unwrap(), expected);
 }
 
 #[tokio::test]
@@ -1410,7 +1454,7 @@ async fn targeted_composition_and_standalone_inspection_are_cancellable_during_r
     struct Pending(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
     #[async_trait]
     impl BlockSource for Pending {
-        async fn get(&self, _: &Cid) -> Result<Vec<u8>> {
+        async fn get(&self, _: &Cid, _: usize) -> Result<Vec<u8>> {
             self.0.lock().unwrap().take().unwrap().send(()).unwrap();
             std::future::pending().await
         }

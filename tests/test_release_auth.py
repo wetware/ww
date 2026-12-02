@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Exercise real shell authentication with ephemeral keys and isolated transport."""
 import base64
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 from release_auth_fixture import (cid_bytes, cid_text, generate_key, manifest_root,
-                                  pb_field, pin_fixture_verifiers, R1_ROOT, sign_manifest, varint)
+                                  pb_field, pin_fixture_verifiers, R1_ROOT, ReleaseMetadataServer, sign_manifest, varint)
 
 from test_install_path import piped_terminal
 
@@ -62,7 +64,7 @@ name)
   [ -n "$IPFS_PATH" ] || exit 91
   shift
   case "$*" in
-    "name inspect --verify=$TEST_RELEASE_NAME --dump=false --enc=json") cat ;;
+    "name inspect --verify=${TEST_RELEASE_NAME:-} --dump=false --enc=json") cat ;;
     "init --profile=test") mkdir "$IPFS_PATH" ;;
     "block put --cid-codec=dag-cbor")
       cmp -s - "$TEST_DESCRIPTOR_BLOCK" || exit 91
@@ -93,6 +95,7 @@ esac
         binary = b'''#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$TEST_EXECUTIONS"
+if [ -n "${TEST_NATIVE_PROBE:-}" ] && [ "$1" = upgrade ]; then "$TEST_NATIVE_PROBE"; fi
 case "$*" in
 '--version') echo 'ww fixture version' ;;
 'upgrade --recover-only '*) exit "${TEST_RECOVERY_EXIT:-0}" ;;
@@ -109,6 +112,7 @@ esac
 set -eu
 printf 'verifier %s\n' "$*" >> "$TEST_VERIFIER_CALLS"
 [ "$1" = install ] || exit 91
+if [ -n "${{TEST_NATIVE_PROBE:-}}" ]; then "$TEST_NATIVE_PROBE"; fi
 if [ -n "${{TEST_VERIFIER_FAILURE:-}}" ]; then
   echo "$TEST_VERIFIER_FAILURE" >&2
   exit 27
@@ -251,7 +255,8 @@ fi
     def test_substituted_bootstrap_verifier_never_executes(self):
         verifier = Path(self.env['TEST_VERIFIERS']) / 'bin/ww/linux/x86_64/ww'
         verifier.write_bytes(verifier.read_bytes() + b'\n# corrupted verifier\n')
-        self.run_installer()
+        result = self.run_installer()
+        self.assertIn('Kubo response exceeds byte limit', result.stderr)
         self.assertFalse(self.verifier_calls.exists())
 
     def test_root_bytes_must_match_requested_cid_before_candidate_fetch(self):
@@ -333,7 +338,7 @@ fi
                 # hashing alone must not make an ambiguous membership valid.
                 self.set_root(block)
                 result = self.run_installer()
-                self.assertIn('Release root exceeds' if name == 'oversized-root'
+                self.assertIn('Kubo response exceeds byte limit' if name == 'oversized-root'
                               else 'manifest binding', result.stderr)
                 self.run_recovery(['--release', self.release_cid], expected_exit=1)
                 self.assertFalse(self.calls.exists())
@@ -390,17 +395,48 @@ fi
         self.assertEqual(after, before)
         return result
 
-    def automatic_descriptor(self, channel):
-        # Real Map/DAG-CBOR envelope [1, {"channel": NAME}]. This transport
-        # fixture isolates channel binding. test_install.py uses a full descriptor.
-        text = channel.encode()
-        assert 23 < len(text) < 256
-        block = bytes.fromhex('8201a1676368616e6e656c78') + bytes([len(text)]) + text
+    def automatic_descriptor(self, channel, sizes=None):
+        # Encode the small DAG-CBOR fixture and serve the same value as DAG-JSON
+        # through the offline Kubo stub. The shell checks the signed CID first.
+        def artifact(path):
+            data = (self.release / path).read_bytes()
+            size = (sizes or {}).get(path, len(data))
+            return {'path': path, 'size': size, 'root': {'/': cid_text(data, 0x55)}}
+
+        hosts = [{'artifact': artifact(f'bin/ww/{path}/ww')} for _, _, path in PLATFORMS]
+        fields = {'channel': channel, 'hosts': hosts, 'deployment': {
+            'kernel': artifact('fhs/boot/kernel.wasm'), 'status': artifact('fhs/bin/status.wasm')}}
+
+        def header(major, value):
+            if value < 24:
+                return bytes([major * 32 + value])
+            if value <= 255:
+                return bytes([major * 32 + 24, value])
+            if value <= 65535:
+                return bytes([major * 32 + 25]) + value.to_bytes(2, 'big')
+            return bytes([major * 32 + 26]) + value.to_bytes(4, 'big')
+
+        def encode(value):
+            if isinstance(value, int):
+                return header(0, value)
+            if isinstance(value, str):
+                text = value.encode()
+                return header(3, len(text)) + text
+            if isinstance(value, list):
+                return header(4, len(value)) + b''.join(map(encode, value))
+            if set(value) == {'/'}:
+                cid = value['/'][1:].upper()
+                raw = b'\0' + base64.b32decode(cid + '=' * (-len(cid) % 8))
+                return header(6, 42) + header(2, len(raw)) + raw
+            keys = sorted(value, key=lambda key: (len(key), key))
+            return header(5, len(keys)) + b''.join(encode(key) + encode(value[key]) for key in keys)
+
+        block = encode([1, fields])
         cid = cid_text(block, 0x71)
         descriptor = self.root / 'descriptor.cbor'
         descriptor.write_bytes(block)
         dag_json = self.root / 'descriptor.json'
-        dag_json.write_text(json.dumps([1, {'channel': channel}]))
+        dag_json.write_text(json.dumps([1, fields]))
         (self.release / 'RELEASE-DESCRIPTOR').write_text(cid + '\n')
         self.env.update(TEST_DESCRIPTOR_CID=cid, TEST_DESCRIPTOR_JSON=str(dag_json),
                         TEST_DESCRIPTOR_BLOCK=str(descriptor))
@@ -552,7 +588,6 @@ fi
         self.assertEqual(result.stderr.splitlines(), [
             'Installing Wetware...', 'Resolving signed release...',
             'Error: Cannot fetch ww-release. Check Kubo connectivity and support for ipfs name get.',
-            'Error: Could not authenticate ww-release IPNS record',
         ])
         self.assertNotIn('cat ', self.transport.read_text())
 
@@ -570,8 +605,109 @@ fi
         installer = self.automatic_fixture()
         (self.release / 'RELEASE-DESCRIPTOR').write_bytes(b'x' * 129)
         result = self.auto_install(installer)
-        self.assertIn('exceeds metadata size limit', result.stderr)
+        self.assertIn('Kubo response exceeds byte limit', result.stderr)
         self.assertFalse(self.verifier_calls.exists())
+
+    def test_shell_enforces_signed_artifact_size_before_execution(self):
+        self.automatic_descriptor(RELEASE_NAME)
+        path = self.release / 'bin/ww/linux/x86_64/ww'
+        original = path.read_bytes()
+        for data, reason in ((original + b'x', 'Kubo response exceeds byte limit'),
+                             (original[:-1], 'Authenticated size mismatch')):
+            with self.subTest(reason=reason):
+                path.write_bytes(data)
+                result = self.run_installer()
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(self.verifier_calls.exists())
+
+    def test_shell_refuses_signed_size_above_local_host_limit_before_fetch(self):
+        path = 'bin/ww/linux/x86_64/ww'
+        self.automatic_descriptor(RELEASE_NAME, sizes={path: 1073741825})
+        result = self.run_installer()
+        self.assertIn('Invalid authenticated artifact size for ' + path, result.stderr)
+        self.assertNotIn('/' + path, self.transport.read_text())
+
+    def test_shell_enforces_signature_byte_limit(self):
+        self.signature.write_bytes(self.signature.read_bytes() + b'x')
+        result = self.run_installer()
+        self.assertIn('Kubo response exceeds byte limit', result.stderr)
+        self.assertNotIn('block get', self.transport.read_text())
+
+    def slow_manifest(self, deadline=None):
+        stage = self.root / 'temp'
+        stage.mkdir()
+        self.env['TMPDIR'] = str(stage)
+        self.env['TEST_PID'] = str(self.root / 'ipfs.pid')
+        if deadline:
+            # Shorten only the fixture transfer. Kubo preflight and unrelated
+            # reads still use the normal deadline on a loaded test machine.
+            setting = {'total': 'total_seconds = 300', 'idle': 'idle_seconds = 30'}[deadline]
+            self.installer.write_text(self.installer.read_text().replace(
+                setting, setting + f'\nif sys.argv[4:6] == ["cat", "/ipfs/{self.release_cid}/CHECKSUMS.txt"]:\n'
+                f'    {deadline}_seconds = 1', 1))
+        responder = self.root / 'manifest.py'
+        responder.write_text(
+            'import fcntl, os, time\n'
+            'from pathlib import Path\n'
+            'marker = Path(os.environ["TEST_PID"])\n'
+            'lock = marker.with_suffix(".lock").open("w")\n'
+            'fcntl.flock(lock, fcntl.LOCK_EX)\n'
+            'if os.fork() == 0:\n'
+            '    time.sleep(20)\n'
+            '    os._exit(0)\n'
+            'marker.write_text(str(os.getpid()))\n'
+            'while True:\n'
+            '    if os.environ.get("TEST_TRICKLE"): os.write(1, b"x")\n'
+            '    time.sleep(0.05)\n')
+        original = self.stubs / 'fixture-ipfs'
+        (self.stubs / 'ipfs').rename(original)
+        self.env.update(TEST_ORIGINAL_IPFS=str(original), TEST_RESPONDER=str(responder))
+        self.script('ipfs', """
+if [ "$1" = cat ] && [ "$2" = "/ipfs/$TEST_CID/CHECKSUMS.txt" ]; then
+  exec python3 "$TEST_RESPONDER"
+fi
+exec "$TEST_ORIGINAL_IPFS" "$@"
+""")
+
+    def assert_transfer_cleanup(self):
+        self.assertEqual(list(Path(self.env['TMPDIR']).iterdir()), [])
+        marker = Path(self.env['TEST_PID'])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(marker.read_text()), 0)
+        # Both the command and its helper held this open file description.
+        with marker.with_suffix('.lock').open() as released:
+            fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertFalse(self.verifier_calls.exists())
+
+    def test_shell_idle_deadline_reaps_kubo_and_removes_staging(self):
+        self.slow_manifest('idle')
+        self.assertIn('no-progress deadline', self.run_installer().stderr)
+        self.assert_transfer_cleanup()
+
+    def test_shell_total_deadline_reaps_progressing_kubo_and_removes_staging(self):
+        self.slow_manifest('total')
+        self.env['TEST_TRICKLE'] = '1'
+        self.assertIn('total deadline', self.run_installer().stderr)
+        self.assert_transfer_cleanup()
+
+    def test_cancelled_shell_reaps_kubo_and_removes_staging(self):
+        self.slow_manifest()
+        with subprocess.Popen(['sh', str(self.installer), '--release', self.release_cid,
+                               '--trusted-release-keys', str(self.keys)], env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as installer:
+            try:
+                end = time.monotonic() + 10
+                while not Path(self.env['TEST_PID']).exists():
+                    self.assertIsNone(installer.poll())
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(.025)
+                installer.terminate()
+                installer.communicate(timeout=5)
+                self.assertNotEqual(installer.returncode, 0)
+            finally:
+                installer.kill()
+        self.assert_transfer_cleanup()
+        self.assertEqual(list(self.home.iterdir()), [self.home / 'sentinel'])
 
     def test_changed_descriptor_cannot_start_verifier(self):
         installer = self.automatic_fixture()
@@ -635,7 +771,8 @@ fi
             'Error: Release manifest authentication failed',
         ])
         self.signature.write_bytes(signature)
-        (self.release / 'bin/ww/linux/x86_64/ww').write_bytes(b'changed executable')
+        binary = self.release / 'bin/ww/linux/x86_64/ww'
+        binary.write_bytes(bytes(binary.stat().st_size))
         result = self.auto_install(installer)
         self.assertIn('Checksum mismatch', result.stderr)
         self.assertNotIn('/release-keys', self.transport.read_text())
@@ -668,11 +805,79 @@ fi
                 result = self.refuse_before_transport(['--recover', '--release', self.release_cid, *flags])
                 self.assertIn('--timeout-secs', result.stderr)
 
+    def native_endpoint(self, resource='CHECKSUMS.txt'):
+        server = ReleaseMetadataServer()
+        self.addCleanup(server.close)
+        request = ('/api/v0/cat', f'/ipfs/{self.release_cid}/{resource}')
+        self.env['TEST_NATIVE_RESOURCE'] = resource
+        server.routes[request] = b'fixture'
+        probe = self.stubs / 'probe'
+        probe.write_text("""#!/usr/bin/env python3
+import os, urllib.request
+path = '/api/v0/cat?arg=/ipfs/' + os.environ['TEST_CID'] + '/' + os.environ['TEST_NATIVE_RESOURCE']
+req = urllib.request.Request(os.environ['IPFS_API'] + path, method='POST')
+with urllib.request.urlopen(req, timeout=10) as response:
+    assert response.read() == b'fixture'
+""")
+        probe.chmod(0o755)
+        self.env['TEST_NATIVE_PROBE'] = str(probe)
+        return server, request
+
     def test_install_forwards_configured_ipfs_endpoint(self):
-        self.env['IPFS_API'] = 'http://127.0.0.1:41003'
+        server, request = self.native_endpoint()
+        self.env['IPFS_API'] = server.endpoint
         self.run_installer(success=True)
-        for call in self.verifier_calls.read_text().splitlines():
-            self.assertIn('--ipfs-url http://127.0.0.1:41003', call)
+        self.assertEqual(server.requests, [request])
+
+    def test_native_reread_rejects_oversize_and_cleans_up(self):
+        server, request = self.native_endpoint('CHECKSUMS.txt.sig')
+        stage = self.root / 'native-stage'
+        stage.mkdir()
+        self.env.update(IPFS_API=server.endpoint, TMPDIR=str(stage))
+        server.routes[request] = b'x' * 65
+        self.assertIn('native Kubo response exceeds byte limit', self.run_installer().stderr)
+        self.assertEqual(list(stage.iterdir()), [])
+        server.routes[request] = b'fixture'
+        self.run_installer(success=True)
+        self.assertEqual(server.requests, [request, request])
+
+    def test_native_reread_stall_and_total_deadlines(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+
+        # The pinned verifier reads the same immutable resource through a
+        # separate endpoint after shell staging has completed.
+        self.native_endpoint()
+        self.installer.write_text(self.installer.read_text().replace(
+            'total_seconds, idle_seconds = 300, 30', 'total_seconds, idle_seconds = 2, 1'))
+        for progressing in (False, True):
+            with self.subTest(progressing=progressing):
+                class Handler(BaseHTTPRequestHandler):
+                    def do_POST(self):
+                        self.send_response(200)
+                        self.end_headers()
+                        try:
+                            for _ in range(80):
+                                if progressing:
+                                    self.wfile.write(b'x')
+                                time.sleep(0.06)
+                        except OSError:
+                            pass
+
+                    def log_message(self, *_):
+                        pass
+
+                with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+                    thread = Thread(target=server.serve_forever)
+                    thread.start()
+                    try:
+                        self.env['IPFS_API'] = f'http://127.0.0.1:{server.server_port}'
+                        result = self.run_installer()
+                        deadline = 'total' if progressing else 'no-progress'
+                        self.assertIn(f'native Kubo transfer exceeded {deadline} deadline', result.stderr)
+                    finally:
+                        server.shutdown()
+                        thread.join()
 
     def prepare_recovery(self, pointer=None):
         root = self.home / '.ww'
@@ -730,7 +935,7 @@ fi
                 self.run_recovery()
                 self.assertEqual(self.calls.read_text().splitlines(), [
                     f'upgrade --recover-only --release {self.release_cid} '
-                    f'--ipfs-url http://localhost:5001 --timeout-secs 15 --trusted-release-keys {self.keys}'])
+                    f'--timeout-secs 15 --trusted-release-keys {self.keys}'])
                 self.assertEqual(self.transport.read_text().splitlines(), [
                     'id', f'cat /ipfs/{self.release_cid}/CHECKSUMS.txt --progress=false',
                     f'cat /ipfs/{self.release_cid}/CHECKSUMS.txt.sig --progress=false',
@@ -742,16 +947,18 @@ fi
     def test_recovery_explicit_release_propagates_native_refusal_and_endpoint(self):
         self.prepare_recovery(b'invalid pointer bypassed by explicit selection')
         self.env['TEST_RECOVERY_EXIT'] = '43'
-        self.run_recovery(['--release', self.release_cid, '--ipfs-url', 'http://127.0.0.1:41001'],
+        server, request = self.native_endpoint()
+        self.run_recovery(['--release', self.release_cid, '--ipfs-url', server.endpoint],
                           expected_exit=43)
-        self.assertIn('--ipfs-url http://127.0.0.1:41001', self.calls.read_text())
+        self.assertEqual(server.requests, [request])
         self.assertEqual(len(self.calls.read_text().splitlines()), 1)
 
     def test_recovery_explicit_release_uses_ipfs_api_without_local_pointer(self):
         self.prepare_recovery()
-        self.env['IPFS_API'] = 'http://127.0.0.1:41002'
+        server, request = self.native_endpoint()
+        self.env['IPFS_API'] = server.endpoint
         self.run_recovery(['--release', self.release_cid])
-        self.assertIn('--ipfs-url http://127.0.0.1:41002', self.calls.read_text())
+        self.assertEqual(server.requests, [request])
 
     def test_recovery_authentication_failure_does_not_execute(self):
         self.prepare_recovery()

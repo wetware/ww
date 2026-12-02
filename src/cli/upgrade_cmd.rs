@@ -151,42 +151,15 @@ fn http_client() -> Result<reqwest::Client> {
         .context("create bounded release download client")
 }
 
-async fn cat(
-    client: &reqwest::Client,
-    endpoint: &str,
-    path: &str,
-    limit: usize,
-) -> Result<Vec<u8>> {
-    let mut response = client
-        .post(format!("{}/api/v0/cat", endpoint.trim_end_matches('/')))
-        .query(&[("arg", path)])
-        .send()
+async fn cat(client: &ww::ipfs::HttpClient, path: &str, limit: usize) -> Result<Vec<u8>> {
+    client
+        .cat_bounded(path, limit)
         .await
-        .with_context(|| format!("fetch release content {path}"))?
-        .error_for_status()?;
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|size| size <= limit as u64),
-        "release response exceeds size limit: {path}"
-    );
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            bytes
-                .len()
-                .checked_add(chunk.len())
-                .is_some_and(|size| size <= limit),
-            "release response exceeds size limit: {path}"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+        .with_context(|| format!("fetch release content {path}"))
 }
 
 async fn artifact(
-    client: &reqwest::Client,
-    endpoint: &str,
+    client: &ww::ipfs::HttpClient,
     selected: &ww::release::descriptor::Artifact,
     limit: usize,
 ) -> Result<Vec<u8>> {
@@ -198,7 +171,7 @@ async fn artifact(
         selected.path
     );
     // Fetch by the authenticated artifact CID, never an unsigned tree path.
-    let bytes = cat(client, endpoint, &format!("/ipfs/{}", selected.root), size).await?;
+    let bytes = cat(client, &format!("/ipfs/{}", selected.root), size).await?;
     selected.verify(&bytes)?;
     Ok(bytes)
 }
@@ -279,32 +252,18 @@ async fn select_release_with_consumer(
     let root = release_cid(selected)?;
     let trust = IndependentTrustSource::from_path(&args.trusted_release_keys)?;
     let keys = TrustedKeys::from_bytes(trust.keyring())?;
-    let client = http_client()?;
-    let ipfs = ww::ipfs::HttpClient::with_http_client(args.ipfs_url.clone(), client.clone());
+    let ipfs = ww::ipfs::HttpClient::with_http_client(args.ipfs_url.clone(), http_client()?);
     tokio::time::timeout(DOWNLOAD_TIMEOUT, async {
         let manifest = cat(
-            &client,
-            &args.ipfs_url,
+            &ipfs,
             &format!("/ipfs/{root}/CHECKSUMS.txt"),
             MAX_MANIFEST_BYTES,
         )
         .await?;
-        let signature = cat(
-            &client,
-            &args.ipfs_url,
-            &format!("/ipfs/{root}/CHECKSUMS.txt.sig"),
-            64,
-        )
-        .await?;
+        let signature = cat(&ipfs, &format!("/ipfs/{root}/CHECKSUMS.txt.sig"), 64).await?;
         // Authenticate before consuming even the descriptor locator.
         let authenticated_manifest = keys.authenticate(&manifest, &signature)?;
-        let binding = cat(
-            &client,
-            &args.ipfs_url,
-            &format!("/ipfs/{root}/RELEASE-DESCRIPTOR"),
-            128,
-        )
-        .await?;
+        let binding = cat(&ipfs, &format!("/ipfs/{root}/RELEASE-DESCRIPTOR"), 128).await?;
         authenticated_manifest.verify_artifact("RELEASE-DESCRIPTOR", &binding)?;
         let descriptor_cid = binding_cid(&binding)?;
         let descriptor = ipfs
@@ -333,38 +292,14 @@ async fn select_release_with_consumer(
             authenticated.select(platform()?, COMPATIBILITY_PROFILE)?
         };
         let host = if matches!(scope, Scope::Host | Scope::Both) {
-            Some(
-                artifact(
-                    &client,
-                    &args.ipfs_url,
-                    &selection.host().artifact,
-                    MAX_HOST_BYTES,
-                )
-                .await?,
-            )
+            Some(artifact(&ipfs, &selection.host().artifact, MAX_HOST_BYTES).await?)
         } else {
             None
         };
         let (kernel, status) = if matches!(scope, Scope::Fhs | Scope::Both) {
             (
-                Some(
-                    artifact(
-                        &client,
-                        &args.ipfs_url,
-                        &selection.deployment().kernel,
-                        MAX_FHS_BYTES,
-                    )
-                    .await?,
-                ),
-                Some(
-                    artifact(
-                        &client,
-                        &args.ipfs_url,
-                        &selection.deployment().status,
-                        MAX_FHS_BYTES,
-                    )
-                    .await?,
-                ),
+                Some(artifact(&ipfs, &selection.deployment().kernel, MAX_FHS_BYTES).await?),
+                Some(artifact(&ipfs, &selection.deployment().status, MAX_FHS_BYTES).await?),
             )
         } else {
             (None, None)

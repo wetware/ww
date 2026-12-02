@@ -15,6 +15,7 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-tls", "json", "stream", "multipart"] }
 tar = "0.4"
+tempfile = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 cid = { workspace = true, features = ["serde"] }
@@ -32,5 +33,4 @@ rust-ipns = { git = "https://github.com/wetware/rust-ipfs", rev = "c6770c290e4aa
 [dev-dependencies]
 hex = { workspace = true }
 libp2p-identity = { workspace = true, features = ["ed25519", "rand"] }
-tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time", "test-util"] }

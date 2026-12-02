@@ -35,10 +35,10 @@ latest release. Shell installation creates no IPNS or release sequence floor.
 If `~/.ww/release-consumer` exists, use native discovery to enforce its floors.
 
 The shell authenticates the manifest, binds it to the requested transport root,
-and verifies SHA-256 for the staged Host, kernel, and status files. Automatic
-installation also checks the signed descriptor binding, descriptor block, and
-channel against the selected root. The HTTPS
-installer pins the SHA-256 of an independently verified R1 verifier for each
+and verifies SHA-256 for the staged Host, kernel, and status files. When the
+root links a release descriptor, the shell authenticates its binding and uses
+the selected artifacts' sizes as exact streaming limits. Automatic installation
+also checks the descriptor channel. The HTTPS installer pins the size and SHA-256 of an independently verified R1 verifier for each
 platform. For a subsequent release, the installer retrieves the verifier from
 the immutable R1 root. R1 must therefore remain available. The pinned verifier
 runs `ww install --release`, authenticates the typed descriptor, selects the
@@ -63,14 +63,22 @@ shared release descriptor and installs its selected platform Host and FHS.
 
 The shell stages bytes with the configured `ipfs` CLI. Native installation and
 recovery use the Kubo HTTP endpoint selected by `--ipfs-url`, then `IPFS_API`,
-then `http://localhost:5001`. The shell's `--ipfs-url` is forwarded to those
-native calls; it does not reconfigure the shell's `ipfs` CLI. Configure both
-paths when using a nondefault Kubo, for example:
+then `http://localhost:5001`. During shell installation or recovery, a temporary
+loopback listener forwards native release reads to that endpoint. This also applies
+the deadlines to the independently pinned R1 verifier. Configure the shell's
+`ipfs` CLI separately when using a nondefault Kubo:
 
 ```sh
 # First configure the ipfs CLI to reach the intended Kubo daemon.
 sh scripts/install.sh --release <CID> --ipfs-url http://127.0.0.1:55001
 ```
+
+Each shell Kubo transfer has five minutes to finish and 30 seconds to make
+progress. The native installer also limits the combined metadata and artifact
+download to five minutes. The shell checks each chunk before writing it to its
+private staging directory. The Host ceiling is 1 GiB. Each FHS component has a
+256 MiB ceiling. A smaller authenticated size takes precedence. An interrupted
+transfer stops its worker and the shell removes the staging directory.
 
 ## Find `ww` on PATH
 

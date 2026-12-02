@@ -92,9 +92,25 @@ fn directory_block(
     (cid, size)
 }
 
+async fn receive_request(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, String) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut reader = BufReader::new(&mut socket);
+    let mut request = String::new();
+    reader.read_line(&mut request).await.unwrap();
+    let mut header = String::new();
+    loop {
+        header.clear();
+        assert!(reader.read_line(&mut header).await.unwrap() > 0);
+        if header == "\r\n" {
+            return (socket, request);
+        }
+    }
+}
+
 impl BlockFixture {
     async fn new() -> Self {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let mut blocks = HashMap::new();
         let deeper = directory_block(&mut blocks, b"deeper", &[]);
         let sibling = directory_block(&mut blocks, b"sibling", &[]);
@@ -112,10 +128,7 @@ impl BlockFixture {
         let recorded = Arc::clone(&requests);
         let server = tokio::spawn(async move {
             loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut line = String::new();
-                let mut reader = BufReader::new(&mut socket);
-                reader.read_line(&mut line).await.unwrap();
+                let (mut socket, line) = receive_request(&listener).await;
                 let cid: Cid = line
                     .strip_prefix("POST /api/v0/block/get?arg=")
                     .unwrap()
@@ -124,10 +137,6 @@ impl BlockFixture {
                     .unwrap()
                     .parse()
                     .unwrap();
-                while line != "\r\n" {
-                    line.clear();
-                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
-                }
                 recorded.lock().unwrap().push(cid);
                 let body = served.lock().unwrap()[&cid].clone();
                 let headers = format!(
@@ -1205,4 +1214,74 @@ async fn directory_link_limit_applies_before_child_block_reads() {
         p3_types::ErrorCode::Io,
     );
     assert_eq!(*store.data().blocks.requests.lock().unwrap(), [root]);
+}
+
+#[tokio::test]
+async fn oversized_kubo_file_releases_staging_and_guest_can_retry() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let (mut store, root, _) = harness_with_limits(cache::CellLimits::new(1).unwrap()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let shared = Arc::new(
+        cache::PinsetCache::new(
+            Arc::new(client),
+            1024,
+            Arc::clone(store.data().resources.host()),
+        )
+        .await
+        .unwrap(),
+    );
+    store.data_mut().cache = Some(Arc::new(cache::CacheMode::Shared(Arc::clone(&shared))));
+    let cid = block_cid(0x55, b"payload");
+    let path = format!("ipfs/{cid}");
+    let cat = format!("cat?arg=/ipfs/{cid}");
+    let server = tokio::spawn(async move {
+        // Keep the oversized response open until the retry. A body EOF cannot
+        // cause the rejection, and the second open must issue a fresh request.
+        let mut held = None;
+        let oversized = u64::MAX / 2;
+        let listing = r#"{"Objects":[{"Links":[]}]}"#;
+        for (request, length, body) in [
+            (
+                format!("ls?arg=%2Fipfs%2F{cid}"),
+                listing.len() as u64,
+                listing,
+            ),
+            (format!("pin/add?arg={cid}"), 0, ""),
+            (cat.clone(), oversized, "p"),
+            (cat, 7, "payload"),
+        ] {
+            let (mut socket, line) = receive_request(&listener).await;
+            assert_eq!(line, format!("POST /api/v0/{request} HTTP/1.1\r\n"));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{body}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            if length == oversized {
+                held = Some(socket);
+            }
+        }
+        drop(held);
+    });
+
+    let rejected = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_open(&mut store, root, &path),
+    )
+    .await
+    .expect("oversized response must fail before the body completes");
+    assert_error(rejected, p3_types::ErrorCode::Io);
+    assert!(store.data().resources.try_logical_io().is_ok());
+    let (generation, _) = shared.test_generation(&cid).unwrap();
+    assert_eq!(
+        std::fs::read_dir(generation.join("parts")).unwrap().count(),
+        0
+    );
+    assert!(!generation.join("content/root").exists());
+
+    let file = read_open(&mut store, root, &path).await.unwrap();
+    assert_eq!(read_contents(&store, &file), "payload");
+    server.await.unwrap();
 }

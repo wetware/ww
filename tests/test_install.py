@@ -117,8 +117,23 @@ set -eu
 case "$1" in
   id) exit 0 ;;
   block)
-    [ "$2" = get ] && [ "$3" = "$TEST_RELEASE_CID" ] || exit 91
-    cat "$TEST_ROOT_BLOCK" ;;
+    [ "$2" = get ] || exit 91
+    if [ "$3" = "$(cat "$TEST_RELEASE/RELEASE-DESCRIPTOR")" ]; then
+      cat "$TEST_RELEASE/RELEASE-DESCRIPTOR.cbor"
+    else
+      [ "$3" = "$TEST_RELEASE_CID" ] || exit 91
+      cat "$TEST_ROOT_BLOCK"
+    fi ;;
+  --offline)
+    shift
+    case "$*" in
+      "init --profile=test") mkdir "$IPFS_PATH" ;;
+      "block put --cid-codec=dag-cbor")
+        cmp -s - "$TEST_RELEASE/RELEASE-DESCRIPTOR.cbor" || exit 91
+        cat "$TEST_RELEASE/RELEASE-DESCRIPTOR" ;;
+      "dag get $(cat "$TEST_RELEASE/RELEASE-DESCRIPTOR")") cat "$TEST_DESCRIPTOR_JSON" ;;
+      *) exit 91 ;;
+    esac ;;
   cat)
     if [ "$2" = "/ipfs/$TEST_VERIFIER_ROOT/$TEST_HOST_PATH" ]; then cat "$TEST_VERIFIER"; exit; fi
     prefix=/ipfs/$TEST_RELEASE_CID/
@@ -138,6 +153,7 @@ esac
                     if not k.startswith(('WW_', 'IPFS_'))}
         self.env.update(HOME=str(self.home), TEST_RELEASE=str(self.release), TEST_RELEASE_CID=self.release_cid,
                         TEST_ROOT_BLOCK=str(self.root / 'root.block'),
+                        TEST_DESCRIPTOR_JSON=str(self.root / 'descriptor.json'),
                         TEST_VERIFIER_ROOT=R1_ROOT, TEST_HOST_PATH=HOST_PATH, TEST_VERIFIER=str(BINARY),
                         PATH=str(self.stubs) + os.pathsep + os.environ['PATH'],
                         NO_COLOR='1', WW_CWASM_DIR=str(self.root / 'cwasm'),
@@ -150,7 +166,17 @@ esac
         self.release_cid = self.seed_cid
         self.artifact_cids = {name: package_file_cid(self.seed / 'spool', self.release_cid, name)
                               for name in PAYLOADS}
+        self.write_descriptor_json()
         self.publish_metadata()
+
+    def write_descriptor_json(self):
+        # The offline dag-get fixture describes the package at creation time.
+        # Subsequent corruption of any payload must not change its signed size.
+        artifacts = [{'path': name, 'root': {'/': self.artifact_cids[name]},
+                      'size': (self.release / name).stat().st_size} for name in PAYLOADS]
+        fields = {'hosts': [{'artifact': artifacts[0]}],
+                  'deployment': {'kernel': artifacts[1], 'status': artifacts[2]}}
+        (self.root / 'descriptor.json').write_text(json.dumps([1, fields]))
 
     def checksums(self, valid_payload=True):
         if valid_payload:
@@ -162,11 +188,11 @@ esac
                                   for name in PAYLOADS}
             (self.root / 'root.block').write_bytes(
                 (self.root / 'spool/blocks' / self.release_cid).read_bytes())
+            self.write_descriptor_json()
             self.publish_metadata()
         else:
-            # Preserve the valid descriptor while signing the corrupted bytes.
-            # The shell must pass its hash checks; native metadata must refuse
-            # the disagreement. Separate direct tests below reach FHS validation.
+            # Keep the original signed sizes while signing altered payload hashes.
+            # Direct native tests below exercise FHS validation separately.
             manifest = self.release / 'CHECKSUMS.txt'
             records = [line.split('  ', 1)[1] for line in manifest.read_text().splitlines()[1:]]
             manifest.write_text('# sha256\n' + ''.join(
@@ -303,9 +329,7 @@ esac
                         self.checksums(valid_payload=False)
                         before = self.snapshot()
                         result = self.install(False)
-                        expected = ('Mandatory payload is empty: ' + name if not content else
-                                    'descriptor and signed manifest disagree: ' + name)
-                        self.assertIn(expected, result.stderr)
+                        self.assertIn('Authenticated size mismatch: ' + name, result.stderr)
                         self.assert_native_refusal_preserved(before)
                         bootstrap = bootstrap_arguments(self.root / 'corrupt-bootstrap', BINARY,
                                                         self.release / 'fhs')
