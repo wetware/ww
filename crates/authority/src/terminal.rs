@@ -20,13 +20,20 @@ use libp2p_core::SignedEnvelope;
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Semaphore};
 
 /// Default upper bound for authorization backend work during a login.
 pub const DEFAULT_POLICY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default upper bound for the caller-controlled signing round trip.
 pub const DEFAULT_PROOF_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Allow overlapping retries on a Terminal while bounding work across all
+// Terminals, including those created by different Vat registrations.
+const PROOFS_PER_TERMINAL: usize = 2;
+static PROCESS_PROOF_SLOTS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(64)));
 
 /// An identity whose challenge proof has already been verified by Terminal.
 #[derive(Clone, Debug)]
@@ -253,6 +260,8 @@ pub struct TerminalServer<Session: capnp::traits::Owned> {
     domain: SigningDomain,
     epoch_rx: watch::Receiver<Epoch>,
     registration_seq: Option<u64>,
+    proof_slots: Arc<Semaphore>,
+    aggregate_proof_slots: Arc<Semaphore>,
     proof_timeout: Duration,
     policy_timeout: Duration,
     grant_notifier: RefCell<Option<oneshot::Sender<()>>>,
@@ -314,6 +323,8 @@ where
             domain,
             epoch_rx,
             registration_seq: None,
+            proof_slots: Arc::new(Semaphore::new(PROOFS_PER_TERMINAL)),
+            aggregate_proof_slots: Arc::clone(&PROCESS_PROOF_SLOTS),
             proof_timeout: DEFAULT_PROOF_TIMEOUT,
             policy_timeout,
             grant_notifier: RefCell::new(None),
@@ -394,9 +405,6 @@ where
             }
         };
 
-        let template = self.template.clone();
-        let domain = self.domain.clone();
-
         // Read current epoch — the seq is bound into the signed challenge
         // so that a captured signature from epoch N is garbage during epoch N+1.
         let epoch_seq = self.epoch_rx.borrow().seq;
@@ -408,6 +416,25 @@ where
             );
             return Promise::ok(());
         }
+
+        let permits = self
+            .proof_slots
+            .clone()
+            .try_acquire_owned()
+            .and_then(|local| {
+                self.aggregate_proof_slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map(|global| (local, global))
+            });
+        let Ok(proof_permits) = permits else {
+            set_login_outcome(
+                &mut results,
+                auth_capnp::LoginStatus::Overloaded,
+                "proof capacity exhausted",
+            );
+            return Promise::ok(());
+        };
 
         let nonce: u64 = rand::random();
         let mut sign_req = signer.sign_request();
@@ -444,9 +471,10 @@ where
 
             // Verify signature and extract payload + signing key.
             // This checks domain separation and payload type in one step.
-            let (payload, pubkey) = match envelope
-                .payload_and_signing_key(domain.as_str().to_string(), domain.payload_type())
-            {
+            let (payload, pubkey) = match envelope.payload_and_signing_key(
+                self.domain.as_str().to_string(),
+                self.domain.payload_type(),
+            ) {
                 Ok(verified) => verified,
                 Err(error) => {
                     set_login_outcome(
@@ -494,11 +522,12 @@ where
                     return Ok(());
                 }
             };
+            drop(proof_permits);
             let identity = AuthenticatedIdentity { verifying_key };
 
             let grant = match tokio::time::timeout(
                 self.policy_timeout,
-                self.policy.authorize(identity, template),
+                self.policy.authorize(identity, self.template.clone()),
             )
             .await
             {
@@ -771,6 +800,123 @@ mod tests {
                 assert!(result.get_session().is_err());
             })
             .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proof_limits_refuse_excess_logins_and_release_capacity() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let key = SigningKey::generate(&mut rand::rngs::OsRng);
+                let signer: auth_capnp::signer::Client =
+                    capnp_rpc::new_client(TestSigner::from_ed25519(&key));
+                let started = Rc::new(tokio::sync::Notify::new());
+                let calls = Rc::new(Cell::new(0));
+                let hanging: auth_capnp::signer::Client = capnp_rpc::new_client(SignallingSigner {
+                    started: started.clone(),
+                    calls: calls.clone(),
+                });
+                let shared = Arc::new(Semaphore::new(2));
+                let (_tx, rx) = watch::channel(test_epoch(1));
+                let timeout = Duration::from_secs(5);
+
+                let make_terminal = || {
+                    let mut server = TerminalServer::<system_capnp::membrane::Owned>::new(
+                        key.verifying_key(),
+                        crate::membrane::membrane_client(rx.clone(), b"test-peer"),
+                        SigningDomain::terminal_membrane(),
+                        rx.clone(),
+                    )
+                    .single_use()
+                    .with_proof_timeout(timeout);
+                    server.proof_slots = Arc::new(Semaphore::new(1));
+                    server.aggregate_proof_slots = shared.clone();
+                    capnp_rpc::new_client(server)
+                };
+                let first = make_terminal();
+                let second = make_terminal();
+                let third = make_terminal();
+
+                let login =
+                    |terminal: &auth_capnp::terminal::Client<system_capnp::membrane::Owned>,
+                     signer: &auth_capnp::signer::Client| {
+                        let mut request = terminal.login_request();
+                        request.get().set_signer(signer.clone());
+                        request.send().promise
+                    };
+                let mut cancelled = login(&first, &hanging);
+                tokio::select! {
+                    _ = started.notified() => {}
+                    _ = &mut cancelled => panic!("first proof must stay pending"),
+                }
+
+                // Only the first Terminal is full.
+                let response = login(&first, &hanging).await.unwrap();
+                let result = response.get().unwrap();
+                assert_eq!(
+                    result.get_status().unwrap(),
+                    auth_capnp::LoginStatus::Overloaded
+                );
+                assert!(!result.has_session());
+
+                assert_eq!(calls.get(), 1);
+                let mut timed_out = login(&second, &hanging);
+                tokio::select! {
+                    _ = started.notified() => {}
+                    _ = &mut timed_out => panic!("second proof must stay pending"),
+                }
+
+                // The third Terminal has a free local slot, but the shared budget is full.
+                let response = login(&third, &hanging).await.unwrap();
+                let result = response.get().unwrap();
+                assert_eq!(
+                    result.get_status().unwrap(),
+                    auth_capnp::LoginStatus::Overloaded
+                );
+                assert!(!result.has_session());
+
+                assert_eq!(calls.get(), 2);
+                drop(cancelled);
+                let response = login(&first, &signer).await.unwrap();
+                assert!(response.get().unwrap().has_session());
+
+                tokio::time::advance(timeout).await;
+                let response = timed_out.await.unwrap();
+                let result = response.get().unwrap();
+                assert_eq!(
+                    result.get_status().unwrap(),
+                    auth_capnp::LoginStatus::TimedOut
+                );
+                assert!(!result.has_session());
+                assert_eq!(shared.available_permits(), 2);
+                for terminal in [&second, &third] {
+                    let response = login(terminal, &signer).await.unwrap();
+                    let result = response.get().unwrap();
+                    assert_eq!(
+                        result.get_status().unwrap(),
+                        auth_capnp::LoginStatus::Granted
+                    );
+                    assert!(result.has_session());
+                }
+            })
+            .await;
+    }
+
+    struct SignallingSigner {
+        started: Rc<tokio::sync::Notify>,
+        calls: Rc<Cell<usize>>,
+    }
+
+    #[allow(refining_impl_trait)]
+    impl auth_capnp::signer::Server for SignallingSigner {
+        fn sign(
+            self: CapRc<Self>,
+            _params: auth_capnp::signer::SignParams,
+            _results: auth_capnp::signer::SignResults,
+        ) -> Promise<(), Error> {
+            self.calls.set(self.calls.get() + 1);
+            self.started.notify_one();
+            Promise::from_future(std::future::pending())
+        }
     }
 
     #[tokio::test]
