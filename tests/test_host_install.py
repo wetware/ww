@@ -139,6 +139,7 @@ class HostInstall(unittest.TestCase):
         identity = self.home / '.ww/identity'
         identity.parent.mkdir()
         identity.write_bytes(b'malformed identity')
+        identity.chmod(0o600)
         result = self.install()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('identity', result.stderr)

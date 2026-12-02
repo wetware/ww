@@ -365,9 +365,10 @@ esac
     def test_malformed_identity_preserved(self):
         (self.home / '.ww').mkdir()
         (self.home / '.ww/identity').write_text('malformed identity')
+        (self.home / '.ww/identity').chmod(0o600)
         before = self.snapshot()
         result = self.install(False)
-        self.assertIn('existing identity is malformed', result.stderr)
+        self.assertIn('cannot use existing identity', result.stderr)
         self.assert_native_refusal_preserved(before)
 
     def test_unknown_kernel_collision_preserved(self):

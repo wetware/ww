@@ -99,9 +99,6 @@ For daemon/service mode, pass identity through the same host flags/env:
 ## Usage
 
 ```sh
-# Print a new secret to stdout (metadata on stderr)
-ww keygen
-
 # Save to an absent file; an existing file is never replaced
 ww keygen --output ~/.ww/identity
 
@@ -109,21 +106,11 @@ ww keygen --output ~/.ww/identity
 ww boot --identity ~/.ww/identity ./images/my-app
 ```
 
-## File format
+On Unix, if the identity file has group or other permissions, correct the mode
+in place and retry the original command. This preserves the Peer ID.
 
-```
-# ~/.ww/identity — base58btc, ~44 chars
-6MRyAjQq8ud7hVNYcfnVPJqcVpscN5So8BhtHuGYqET5
+```sh
+chmod 600 ~/.ww/identity
 ```
 
-`ww keygen` prints the secret to stdout and metadata to stderr:
-
-```
-$ ww keygen 2>/dev/null
-6MRyAjQq8ud7hVNYcfnVPJqcVpscN5So8BhtHuGYqET5
-
-$ ww keygen --output ~/.ww/identity
-Secret written to: /home/user/.ww/identity
-Peer ID:        12D3KooWAbcDef...
-Verifying key:  <64 hexadecimal digits>
-```
+For a custom identity path, use that path in the `chmod` command.
