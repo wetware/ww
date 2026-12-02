@@ -6,7 +6,7 @@
 # This recipe builds the Host and consumes those exact canonical producer bytes.
 
 # ── Stage 1: Builder ─────────────────────────────────────────────────
-FROM rust:bookworm AS builder
+FROM rust:bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -17,13 +17,8 @@ RUN apt-get update \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-# Cap'n Proto 1.1.0 from source (must match capnpc crate version)
-RUN curl -fsSL https://capnproto.org/capnproto-c++-1.1.0.tar.gz | tar xz \
-    && cd capnproto-c++-1.1.0 \
-    && ./configure --prefix=/usr/local \
-    && make -j"$(nproc)" \
-    && make install \
-    && cd .. && rm -rf capnproto-c++-1.1.0
+COPY scripts/install-capnp.sh /tmp/install-capnp.sh
+RUN bash /tmp/install-capnp.sh && rm /tmp/install-capnp.sh
 
 WORKDIR /usr/src/app
 
@@ -54,7 +49,7 @@ RUN --mount=type=cache,id=wetware-cargo-registry,target=/usr/local/cargo/registr
     && chown -R 1000:1000 /out/home
 
 # ── Stage 2: Runtime ─────────────────────────────────────────────────
-FROM gcr.io/distroless/cc-debian12
+FROM gcr.io/distroless/cc-debian12@sha256:e5d81ddde149641e2a9ba55be4545bc125c67de07508b03ba4c22e6eb0ded5aa
 
 COPY --from=builder /out/ww /usr/local/bin/ww
 

@@ -9,21 +9,17 @@ runs:
   steps:
     - name: Cache Cap'n Proto
       id: capnp-cache
-      uses: actions/cache@v5
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: /tmp/capnp-install
-        key: capnp-1.1.0-${{ runner.os }}-${{ inputs.cache-key-suffix || runner.arch }}
+        key: capnp-${{ hashFiles('scripts/install-capnp.sh') }}-${{ runner.os }}-${{ inputs.cache-key-suffix || runner.arch }}
 
     - name: Build Cap'n Proto
       if: steps.capnp-cache.outputs.cache-hit != 'true'
       shell: bash
-      run: |
-        curl -fsSL "https://capnproto.org/capnproto-c++-1.1.0.tar.gz" | tar xz
-        cd capnproto-c++-1.1.0
-        ./configure --prefix=/tmp/capnp-install
-        make -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
-        make install
-        cd .. && rm -rf capnproto-c++-1.1.0
+      env:
+        CAPNP_INSTALL_PREFIX: /tmp/capnp-install
+      run: bash scripts/install-capnp.sh
 
     - name: Install Cap'n Proto
       shell: bash

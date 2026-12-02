@@ -1,0 +1,15 @@
+name: Set up Foundry
+description: Install the verified Foundry v1.7.1 Linux amd64 release
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        archive="$RUNNER_TEMP/foundry_v1.7.1_linux_amd64.tar.gz"
+        curl -fsSL --retry 5 \
+          "https://github.com/foundry-rs/foundry/releases/download/v1.7.1/${archive##*/}" -o "$archive"
+        echo "cf7e688ed0c4c48adffca788b496076e31060b67ac5afe1e43dbb5499c20c88b  $archive" | sha256sum --check --strict
+        mkdir -p "$RUNNER_TEMP/foundry-bin"
+        tar -xzf "$archive" -C "$RUNNER_TEMP/foundry-bin"
+        echo "$RUNNER_TEMP/foundry-bin" >> "$GITHUB_PATH"

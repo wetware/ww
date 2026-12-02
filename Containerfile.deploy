@@ -1,8 +1,8 @@
 # Artifact runtime. Supply canonical fhs/ and the statically linked Linux Host.
-FROM busybox:1.37 AS home
+FROM busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec AS home
 RUN mkdir -p /home/ww/.ww && chown -R 1000:1000 /home/ww
 
-FROM gcr.io/distroless/static-debian12
+FROM gcr.io/distroless/static-debian12@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2
 
 COPY ww /usr/local/bin/ww
 COPY fhs/ /usr/share/wetware/kernel/

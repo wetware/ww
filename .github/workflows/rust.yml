@@ -20,6 +20,9 @@ concurrency:
   cancel-in-progress: false
   queue: max
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -43,7 +46,7 @@ jobs:
         else
           [[ "$GITHUB_REF" == refs/heads/* && "$VALIDATION_ONLY" == true ]]
         fi
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
     - uses: ./.github/actions/check-lockfiles
 
   checks:
@@ -66,18 +69,18 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@1.99.1
+      uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
       with:
         targets: x86_64-unknown-linux-gnu
 
     - uses: ./.github/actions/setup-capnp
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         # `key` is job-specific; share dependency artifacts with the test job.
         shared-key: build-test-no-debuginfo
@@ -90,13 +93,13 @@ jobs:
     needs: admission
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
 
     - uses: ./.github/actions/setup-wasi-p3
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         key: wasm-p3
 
@@ -116,7 +119,7 @@ jobs:
     - name: Compile WASI P3 command fixture
       run: make target/run-command.wasm
 
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: wasm-artifacts
         path: |
@@ -144,23 +147,18 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@1.99.1
+      uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
       with:
         targets: x86_64-unknown-linux-gnu
 
     - uses: ./.github/actions/setup-capnp
 
-    - name: Install Foundry
-      uses: foundry-rs/foundry-toolchain@v1
-      with:
-        # See note in the `solidity` job above: pin to avoid 403 rate
-        # limits on the unauthenticated `releases/latest` API call.
-        version: v1.7.1
+    - uses: ./.github/actions/setup-foundry
 
     - uses: ./.github/actions/setup-kubo
 
@@ -191,12 +189,12 @@ jobs:
       env:
         IPFS_PEER_ADDR: ${{ secrets.IPFS_PEER_ADDR }}
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         shared-key: build-test-no-debuginfo
 
     - name: Download validated P3 components
-      uses: actions/download-artifact@v8
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         name: wasm-artifacts
 
@@ -350,12 +348,12 @@ jobs:
             install_musl: true
 
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@1.99.1
+      uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
       with:
         targets: ${{ matrix.target }}
 
@@ -370,13 +368,16 @@ jobs:
 
     - name: Install cross
       if: ${{ matrix.use_cross }}
-      run: cargo install cross --git https://github.com/cross-rs/cross
+      run: cargo install --locked --git https://github.com/cross-rs/cross --rev a9301e91f72bba3850460512685f6b16062015ff cross
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
+        # A cache restored after installation must not replace the pinned cross binary.
+        cache-bin: false
+        prefix-key: pinned-producer-v1
         key: master-${{ matrix.target }}
 
-    - uses: actions/download-artifact@v8
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         name: wasm-artifacts
 
@@ -408,7 +409,7 @@ jobs:
       if: ${{ matrix.install_musl }}
       run: file ${{ matrix.bin_path }}/ww | grep -qE "static(ally|-pie) linked"
 
-    - uses: actions/upload-artifact@v7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: ${{ matrix.artifact }}
         path: ${{ matrix.bin_path }}/
@@ -423,8 +424,8 @@ jobs:
     outputs:
       qualified_attempt: ${{ steps.qualification.outputs.attempt }}
     steps:
-    - uses: actions/checkout@v5
-    - uses: actions/download-artifact@v8
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         name: wasm-artifacts
         path: artifacts/wasm-artifacts
@@ -470,9 +471,9 @@ jobs:
         test "$TEST_RESULT" = success
         test "$PRODUCER_RESULT" = success
         test "$WASM_RESULT" = success
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
     - uses: ./.github/actions/setup-kubo
-    - uses: actions/download-artifact@v8
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         path: artifacts
     - name: Validate all five producer Host and FHS artifacts
@@ -553,7 +554,7 @@ jobs:
     - name: Load the tested image
       run: docker load -i tested-image.tar
     - name: Login to GHCR
-      uses: docker/login-action@v4
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
       with:
         registry: ghcr.io
         username: ${{ github.actor }}

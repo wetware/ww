@@ -34,8 +34,8 @@ jobs:
     outputs:
       architecture_map: ${{ steps.filter.outputs.architecture_map }}
     steps:
-    - uses: actions/checkout@v5
-    - uses: dorny/paths-filter@v4
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+    - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
       id: filter
       with:
         filters: |
@@ -59,7 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     # The dispatch caller executes these checks in admission before calling fast.yml.
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       if: github.event_name != 'workflow_dispatch'
     - uses: ./.github/actions/check-lockfiles
       if: github.event_name != 'workflow_dispatch'
@@ -68,12 +68,12 @@ jobs:
     name: Test architecture map
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
     - name: Set up Node.js
-      uses: actions/setup-node@v6
+      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
       with:
-        node-version: 24
+        node-version: 24.23.0
         package-manager-cache: false
 
     - name: Test map generator
@@ -83,13 +83,13 @@ jobs:
     name: Check formatting
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
         fetch-depth: 0
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@1.99.1
+      uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
       with:
         components: rustfmt
 
@@ -116,6 +116,7 @@ jobs:
         bash tests/test_deploy_context.sh
         bash tests/test_deploy_verify.sh
         bash tests/test_release_workflow.sh
+        bash tests/test_install_capnp.sh
         python3 tests/test_fast_selection.py
         python3 tests/test_install_path.py
         python3 tests/test_release_auth.py
@@ -135,9 +136,9 @@ jobs:
         python3 tests/test_native_development_boot.py
         python3 tests/test_native_qualification_boundary.py
 
-    - uses: actions/setup-go@v6
+    - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
       with:
-        go-version-file: tests/publication-negative-control/go.mod
+        go-version: 1.23.12
         cache-dependency-path: tests/publication-negative-control/go.sum
 
     - name: Reproduce delayed older Boxo writes
@@ -151,14 +152,14 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-08-30
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
     - name: Install pinned Rust nightly
-      uses: dtolnay/rust-toolchain@nightly
+      uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
       with:
         toolchain: nightly-2026-08-30
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         key: fuzz-corpus
         workspaces: fuzz -> target
@@ -211,18 +212,18 @@ jobs:
     needs: lockfiles
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@1.99.1
+      uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
       with:
         components: clippy
 
     - uses: ./.github/actions/setup-capnp
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
     - name: cargo clippy (host workspace)
       run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -231,20 +232,11 @@ jobs:
     name: Solidity (Foundry)
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
 
-    - name: Install Foundry
-      uses: foundry-rs/foundry-toolchain@v1
-      with:
-        # Pin a specific Foundry version so foundryup skips the
-        # `api.github.com/repos/foundry-rs/foundry/releases/latest` API
-        # call (the `latest`/`stable` channels hit it unconditionally
-        # and get 403 rate-limited on shared Actions IPs). The action
-        # does not accept a `token` input, so this is the canonical
-        # workaround. Bump periodically.
-        version: v1.7.1
+    - uses: ./.github/actions/setup-foundry
 
     - name: Check formatting
       working-directory: contracts/stem
@@ -264,16 +256,16 @@ jobs:
     needs: lockfiles
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@1.99.1
+      uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
     - uses: ./.github/actions/setup-capnp
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         key: stdlib
         workspaces: |
@@ -296,18 +288,18 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         submodules: recursive
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@1.99.1
+      uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
       with:
         targets: x86_64-unknown-linux-gnu
 
     - uses: ./.github/actions/setup-capnp
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         key: fast-rust
 
@@ -326,7 +318,7 @@ jobs:
       P3_SESSION_TARGET_DIR: ${{ github.workspace }}/target/p3
     steps:
     # Full dispatch executes both targets in the required build-wasm producer.
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       if: github.event_name != 'workflow_dispatch'
       with:
         submodules: recursive
@@ -334,7 +326,7 @@ jobs:
     - uses: ./.github/actions/setup-wasi-p3
       if: github.event_name != 'workflow_dispatch'
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       if: github.event_name != 'workflow_dispatch'
       with:
         key: fast-p3
