@@ -199,25 +199,27 @@ root because Kubo can store, pin, and provide every imported file.
 
 ## Stem coordination
 
-The `--stem` flag connects to an Atom contract on an EVM chain.
-The contract holds a monotonic head pointer (an IPFS CID). When the
-head is updated:
+The operator selects an Atom contract with `--stem`, the expected Ethereum
+chain ID with `--chain-id`, and a trusted Ethereum node with `--rpc-url`.
+The operator can run the node or delegate chain reads to a provider. Remote
+RPC requires HTTPS with certificate and hostname verification. HTTP requires
+a loopback IP address such as `127.0.0.1` or `[::1]`.
 
-1. The Atom Source reads the chain tip.
-2. It reads `Atom.head()` at `tip - confirmation_depth`.
-3. Deployment advances its host-local epoch and publishes `root: None`.
-4. Deployment terminates PID0 while it composes the baseline, head, and frozen
-   layers and validates the kernel selected from the resulting root.
-5. Deployment waits for teardown, swaps `CidTree`, publishes the rooted epoch,
-   and starts the replacement.
+On each poll, including boot, the Host checks `eth_chainId` against
+`--chain-id`. The Host requests the node's `finalized` block and calls
+`Atom.head()` on the configured contract at that block hash with
+`requireCanonical: true`. The node vouches for finality, canonicality, and
+the call result. R2 performs no independent consensus or state-proof
+verification. A node without these RPC features cannot supply a deployment.
+Authentication and RPC verification failures produce an error. On a
+running Host, deployment retries and keeps the last accepted deployment.
 
-Contract events are not required for correctness. The boot head and later
-updates use the same finalized-depth rule. Atom's contract sequence remains
-private to the Source and does not become `Epoch.seq`.
-
-This provides a coordination primitive across trust boundaries:
-multiple independent nodes watching the same contract will
-synchronize their agent lifecycle to the same on-chain state.
+When the Atom Source returns a changed head, deployment advances its host-local
+epoch and publishes `root: None`. Deployment terminates PID0 while it composes
+the baseline, head, and frozen layers and validates the selected kernel.
+Deployment waits for teardown, swaps `CidTree`, publishes the rooted epoch,
+and starts the replacement. Contract events can prewarm a candidate.
+The Atom contract sequence remains private to the Source.
 
 `--ipns-stem <name>` selects an IPNS record instead of an Atom contract. The
 two flags are mutually exclusive. Wetware fetches the raw signed record through

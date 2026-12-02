@@ -202,9 +202,9 @@ provenance do not become `Epoch.seq` and do not survive a process restart.
 
 An optional `stem::Source` establishes the authoritative mutable base head.
 The backend adapter applies its consistency rule before returning an update.
-The Atom adapter polls `Atom.head()` at `tip - confirmation_depth`; contract
-events are not part of its correctness path. The IPNS adapter fetches raw
-signed records through Kubo HTTP Routing V1, validates them locally, and
+The Atom adapter checks the expected chain ID and reads `Atom.head()` at the
+trusted Ethereum node's finalized block hash. Contract events are advisory.
+The IPNS adapter fetches raw signed records through Kubo HTTP Routing V1, validates them locally, and
 maps an exact `/ipfs/<cid>` binding with no subpath to `Head`. Another validly
 signed value maps to `InvalidHead`. Atom revision and IPNS sequence remain
 private Source state. Neither value becomes `Epoch.seq`.
