@@ -16,7 +16,7 @@ pub const PROFILE: &str = "wetware-composer-v1";
 const MAX_LAYERS: usize = 128;
 const MAX_DEPTH: usize = 128;
 const MAX_NODES: usize = 100_000;
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WORK: usize = 1_000_000;
 
 #[derive(Clone, Copy)]
@@ -46,6 +46,17 @@ pub(super) trait BlockSource: Sync {
             CompositionError::ResourceLimit("capture block read allowance exceeded")
         );
         Ok(bytes)
+    }
+}
+
+#[async_trait]
+impl BlockSource for ipfs::HttpClient {
+    async fn get(&self, cid: &Cid) -> Result<Vec<u8>> {
+        self.get_capture(cid, codec::MAX_BLOCK_BYTES).await
+    }
+
+    async fn get_capture(&self, cid: &Cid, limit: usize) -> Result<Vec<u8>> {
+        self.snapshot_block_get(cid, limit).await
     }
 }
 

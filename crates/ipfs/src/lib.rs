@@ -43,7 +43,7 @@ pub struct HttpClient {
     pub(crate) http_client: reqwest::Client,
     pub(crate) base_url: String,
     #[cfg(feature = "test-support")]
-    listing_body_pending: Option<Arc<tokio::sync::Notify>>,
+    block_body_pending: Option<Arc<tokio::sync::Notify>>,
     #[cfg(test)]
     cat_error_response: Option<Arc<tokio::sync::Notify>>,
 }
@@ -629,7 +629,7 @@ impl HttpClient {
             http_client,
             base_url: ipfs_url.trim_end_matches('/').to_string(),
             #[cfg(feature = "test-support")]
-            listing_body_pending: None,
+            block_body_pending: None,
             #[cfg(test)]
             cat_error_response: None,
         }
@@ -2199,10 +2199,10 @@ pub fn parse_kubo_ls_response(response_body: &[u8]) -> Result<Vec<LsEntry>> {
 }
 
 impl HttpClient {
-    /// Signal when a successful listing response still needs body bytes.
+    /// Signal when a block response still needs body bytes.
     #[cfg(feature = "test-support")]
-    pub fn with_listing_body_pending(mut self, signal: Arc<tokio::sync::Notify>) -> Self {
-        self.listing_body_pending = Some(signal);
+    pub fn with_block_body_pending(mut self, signal: Arc<tokio::sync::Notify>) -> Self {
+        self.block_body_pending = Some(signal);
         self
     }
 
@@ -2228,20 +2228,6 @@ impl HttpClient {
         }
 
         let body = response.bytes();
-        #[cfg(feature = "test-support")]
-        let body = async {
-            tokio::pin!(body);
-            std::future::poll_fn(|cx| {
-                let poll = body.as_mut().poll(cx);
-                if poll.is_pending() {
-                    if let Some(signal) = &self.listing_body_pending {
-                        signal.notify_one();
-                    }
-                }
-                poll
-            })
-            .await
-        };
         let response_body = body
             .await
             .with_context(|| format!("Failed to read IPFS ls response for {path}"))?;

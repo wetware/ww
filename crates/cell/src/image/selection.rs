@@ -165,39 +165,61 @@ async fn select_from(
         );
         // Retain only verified selected-file blocks. Both inspection passes share
         // the existing cumulative DAG allowance; assembly has separate budgets.
-        let verified = composer::inspect_capture(source, selected.cid(), &mut inspection).await?;
-        let mut assembly = Assembly {
-            blocks: &verified.blocks,
-            bytes: Vec::new(),
-            work: InspectionBudget::default(),
-        };
-        let logical_size = assembly.logical_size(selected.cid())?;
-        ensure!(
-            logical_size <= MAX_COMPONENT_BYTES as u64,
-            CompositionError::ResourceLimit("kernel file exceeds 8 MiB logical component limit")
-        );
-        assembly.bytes.reserve(logical_size as usize);
-        assembly.file(selected.cid()).await?;
-        ensure!(
-            assembly.bytes.len() as u64 == logical_size,
-            CompositionError::InvalidDag(
-                "assembled kernel file length differs from declared length".into()
-            )
-        );
+        let bytes =
+            assemble_file(source, selected.cid(), &mut inspection, MAX_COMPONENT_BYTES).await?;
         Ok(VerifiedKernelFile {
             effective_root,
             source_file: selected.cid(),
-            bytes: assembly.bytes.into(),
+            bytes: bytes.into(),
         })
     }
     .await
     .map_err(KernelFileError::selection)
 }
 
+/// Assemble an image file under the Composer input and expanded-output limits.
+pub(crate) async fn read_verified_file(client: &ipfs::HttpClient, cid: Cid) -> Result<Vec<u8>> {
+    assemble_file(
+        client,
+        cid,
+        &mut InspectionBudget::default(),
+        composer::MAX_BYTES,
+    )
+    .await
+}
+
+async fn assemble_file(
+    source: &impl BlockSource,
+    cid: Cid,
+    inspection: &mut InspectionBudget,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let verified = composer::inspect_capture(source, cid, inspection).await?;
+    let mut assembly = Assembly {
+        blocks: &verified.blocks,
+        bytes: Vec::new(),
+        work: InspectionBudget::default(),
+        limit,
+    };
+    let logical_size = assembly.logical_size(cid)?;
+    ensure!(
+        logical_size <= limit as u64,
+        CompositionError::ResourceLimit("file exceeds logical byte limit")
+    );
+    assembly.bytes.reserve(logical_size as usize);
+    assembly.file(cid).await?;
+    ensure!(
+        assembly.bytes.len() as u64 == logical_size,
+        CompositionError::InvalidDag("assembled file length differs from declared length".into())
+    );
+    Ok(assembly.bytes)
+}
+
 struct Assembly<'a> {
     blocks: &'a HashMap<Cid, Vec<u8>>,
     bytes: Vec<u8>,
     work: InspectionBudget,
+    limit: usize,
 }
 
 fn invalid_dag(error: anyhow::Error) -> anyhow::Error {
@@ -212,7 +234,7 @@ impl Assembly<'_> {
     fn block(&self, cid: Cid) -> Result<&Vec<u8>> {
         self.blocks
             .get(&cid)
-            .context("missing verified kernel file block")
+            .context("missing verified file block")
             .map_err(invalid_dag)
     }
 
@@ -224,17 +246,16 @@ impl Assembly<'_> {
         match codec::decode(&cid, bytes.clone()).map_err(invalid_dag)? {
             Node::File { file, .. } => Ok(file.logical_size),
             Node::Raw { logical_size, .. } => Ok(logical_size),
-            _ => Err(CompositionError::InvalidSource(
-                "selected kernel is not a regular file".into(),
-            )
-            .into()),
+            _ => Err(
+                CompositionError::InvalidSource("selected CID is not a regular file".into()).into(),
+            ),
         }
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<()> {
         ensure!(
-            bytes.len() <= MAX_COMPONENT_BYTES.saturating_sub(self.bytes.len()),
-            CompositionError::ResourceLimit("assembled kernel file exceeds 8 MiB component limit")
+            bytes.len() <= self.limit.saturating_sub(self.bytes.len()),
+            CompositionError::ResourceLimit("assembled file exceeds byte limit")
         );
         self.bytes.extend_from_slice(bytes);
         Ok(())
@@ -258,10 +279,9 @@ impl Assembly<'_> {
                 }
                 Node::Raw { .. } => (),
                 _ => {
-                    return Err(CompositionError::InvalidDag(
-                        "unsupported kernel file child".into(),
+                    return Err(
+                        CompositionError::InvalidDag("unsupported file child".into()).into(),
                     )
-                    .into())
                 }
             }
             Ok(())
@@ -648,6 +668,7 @@ mod tests {
                 blocks: &inspected.blocks,
                 bytes: Vec::new(),
                 work: InspectionBudget::default(),
+                limit: MAX_COMPONENT_BYTES,
             };
             let result = assembly.file(entry.cid).await;
             assert!(assembly.bytes.len() <= MAX_COMPONENT_BYTES);

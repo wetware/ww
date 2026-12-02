@@ -1,9 +1,9 @@
 //! WASI filesystem interceptor for `/ipfs/` paths and CidTree-backed virtual FS.
 //!
 //! When a `CidTree` is present (virtual mode), `open-at` resolves paths lazily
-//! through the content-addressed tree. File content is materialized to a staging
-//! directory on demand, then opened as a real `cap-std` file descriptor so all
-//! subsequent descriptor operations delegate to wasmtime-wasi's standard impl.
+//! through the content-addressed tree. Each file open verifies and assembles
+//! the selected UnixFS file into private staging. Wasmtime-WASI reads the
+//! resulting anonymous file through a read-only descriptor.
 //!
 //! When no CidTree is present, falls back to the original behavior: intercepts
 //! only explicit `/ipfs/<CID>/…` paths via the pinset cache.
@@ -342,13 +342,6 @@ fn open_read_only_path(
     use wasmtime_wasi::filesystem::{Descriptor, Dir, File};
     use wasmtime_wasi::{FsPerms, OpenMode};
 
-    // Install backing ownership before constructing native state. The context
-    // is temporary: only the prepared result and issued descriptors retain it.
-    let mut attachment = WasiFilesystemCtx::default();
-    attachment.set_operation_hook(move || {
-        // A lifetime-only outer operation would mask the stream owner's callbacks.
-        admit_native_filesystem_operation(&resources, &filesystem_scope, lease.clone())
-    });
     let metadata = std::fs::metadata(path).map_err(|_| MaterializeError::Io)?;
     let descriptor = if metadata.is_dir() {
         let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
@@ -374,10 +367,28 @@ fn open_read_only_path(
             false,
         ))
     };
-    Ok(PreparedDescriptor {
+    Ok(attach_read_only_descriptor(
+        descriptor,
+        lease,
+        resources,
+        filesystem_scope,
+    ))
+}
+
+fn attach_read_only_descriptor(
+    descriptor: wasmtime_wasi::filesystem::Descriptor,
+    lease: Option<cache::StagedContentLease>,
+    resources: Arc<cache::CellResources>,
+    filesystem_scope: cache::FsScope,
+) -> PreparedDescriptor {
+    let mut attachment = WasiFilesystemCtx::default();
+    attachment.set_operation_hook(move || {
+        admit_native_filesystem_operation(&resources, &filesystem_scope, lease.clone())
+    });
+    PreparedDescriptor {
         descriptor,
         attachment,
-    })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -570,30 +581,69 @@ async fn materialize_resolved_descriptor(
 ) -> Result<cache::FsResultEnvelope<Result<PreparedDescriptor, MaterializeError>>, MaterializeError>
 {
     match resolved {
-        ResolvedNode::CidFile { cid, .. } => {
+        ResolvedNode::CidFile { cid, size } => {
             let cache = cache.ok_or(MaterializeError::Io)?;
-            let canonical_cid = cid.to_string();
-            let (transaction, staging_path, lease) = materialize_cache_path(
-                filesystem_scope,
-                logical,
-                cache,
-                &cid,
-                None,
-            )
-            .await
-            .map_err(|error| {
-                tracing::warn!(%canonical_cid, ?error, "CidTree cache materialization failed");
-                error
-            })?;
-            open_materialized_file(
-                transaction,
-                filesystem_scope,
-                resources,
-                staging_path,
-                lease,
-                MaterializeError::Io,
-            )
-            .await
+            let cancellation = filesystem_scope.cancellation();
+            check_filesystem_cancellation(&cancellation)?;
+            cache
+                .ensure_in(filesystem_scope, &logical, &cid)
+                .await
+                .map_err(materialization_error)?;
+            let transaction = cache
+                .try_materialization_transaction(filesystem_scope, logical)
+                .map_err(materialization_error)?;
+            let client = cid_tree.ipfs().clone();
+            let read_cancellation = cancellation.clone();
+            let bytes = transaction
+                .run_operation(cache::FilesystemOperation::FileStage, async move {
+                    tokio::select! {
+                        biased;
+                        () = read_cancellation.cancelled() => Err(MaterializeError::Cancelled),
+                        result = crate::image::read_verified_file(&client, cid) => result.map_err(|error| {
+                            tracing::warn!(%cid, %error, "CidTree file verification failed");
+                            materialization_error(error)
+                        }),
+                    }
+                })
+                .await
+                .map_err(|_| MaterializeError::Io)?
+                .into_inner()?;
+            if bytes.len() as u64 != size {
+                return Err(MaterializeError::Io);
+            }
+            let staging_root = cid_tree.staging_dir().to_owned();
+            let resources = Arc::clone(resources);
+            let filesystem_scope = filesystem_scope.clone();
+            transaction
+                .run_blocking(cache::FilesystemOperation::FileStage, move || {
+                    use std::io::{Seek, Write};
+                    use wasmtime_wasi::filesystem::{Descriptor, File};
+                    use wasmtime_wasi::{FsPerms, OpenMode};
+
+                    check_filesystem_cancellation(&cancellation)?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    filesystem_scope.test_event(
+                        cache::FilesystemOperation::FileStage,
+                        cache::FsTestStage::Started,
+                        None,
+                    );
+                    let mut file =
+                        tempfile::tempfile_in(staging_root).map_err(|_| MaterializeError::Io)?;
+                    file.write_all(&bytes)
+                        .and_then(|_| file.rewind())
+                        .map_err(|_| MaterializeError::Io)?;
+                    check_filesystem_cancellation(&cancellation)?;
+                    let descriptor =
+                        Descriptor::File(File::new(file, FsPerms::ReadOnly, OpenMode::READ, false));
+                    Ok(attach_read_only_descriptor(
+                        descriptor,
+                        None,
+                        resources,
+                        filesystem_scope,
+                    ))
+                })
+                .await
+                .map_err(|_| MaterializeError::Io)
         }
         ResolvedNode::CidDir { cid } => {
             let cancellation = filesystem_scope.cancellation();
@@ -611,17 +661,19 @@ async fn materialize_resolved_descriptor(
                 .await
                 .map_err(|_| MaterializeError::Io)?
                 .into_inner();
+            let entries = cid_tree
+                .ls_dir_under(&transaction, filesystem_scope, &cid)
+                .await
+                .map_err(|error| {
+                    if error.is::<ListingCancelled>() {
+                        return MaterializeError::Cancelled;
+                    }
+                    tracing::warn!(%canonical_cid, %error, "CidTree directory listing failed");
+                    materialization_error(error)
+                })?;
+            let entries = Arc::new(entries);
             if !exists {
-                let entries = cid_tree
-                    .ls_dir_under(&transaction, filesystem_scope, &cid)
-                    .await
-                    .map_err(|error| {
-                        if error.is::<ListingCancelled>() {
-                            return MaterializeError::Cancelled;
-                        }
-                        tracing::warn!(%canonical_cid, %error, "CidTree directory listing failed");
-                        materialization_error(error)
-                    })?;
+                let build_entries = entries.clone();
                 let staging_root = cid_tree.staging_dir().to_owned();
                 let publish_path = staging_dir.clone();
                 #[cfg(test)]
@@ -634,7 +686,7 @@ async fn materialize_resolved_descriptor(
                     build_directory(
                         staging_root,
                         publish_path,
-                        entries,
+                        build_entries.as_slice(),
                         build_scope,
                         build_cancellation,
                         #[cfg(test)]
@@ -659,12 +711,51 @@ async fn materialize_resolved_descriptor(
                         cache::FsTestStage::Started,
                         None,
                     );
+                    verify_directory_stub(&staging_dir, &entries)?;
                     open_read_only_path(&staging_dir, None, resources, filesystem_scope)
                 })
                 .await
                 .map_err(|_| MaterializeError::Io)
         }
     }
+}
+
+// A published stub can outlive the process that built it. Check its observable
+// entries against the authenticated listing before issuing a descriptor.
+fn verify_directory_stub(
+    path: &std::path::Path,
+    entries: &[crate::vfs::DirEntry],
+) -> Result<(), MaterializeError> {
+    let kind = std::fs::symlink_metadata(path).map_err(|_| MaterializeError::Io)?;
+    if !kind.is_dir() {
+        return Err(MaterializeError::Io);
+    }
+    let mut count = 0;
+    for item in std::fs::read_dir(path).map_err(|_| MaterializeError::Io)? {
+        let item = item.map_err(|_| MaterializeError::Io)?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| MaterializeError::Io)?;
+        // The UnixFS decoder emits entries in name order.
+        let index = entries
+            .binary_search_by(|entry| entry.name.cmp(&name))
+            .map_err(|_| MaterializeError::Io)?;
+        let entry = &entries[index];
+        let metadata = std::fs::symlink_metadata(item.path()).map_err(|_| MaterializeError::Io)?;
+        let matches = match entry.entry_type {
+            crate::vfs::EntryType::Dir => metadata.is_dir(),
+            _ => metadata.is_file() && metadata.len() == entry.size,
+        };
+        if !matches {
+            return Err(MaterializeError::Io);
+        }
+        count += 1;
+    }
+    if count != entries.len() {
+        return Err(MaterializeError::Io);
+    }
+    Ok(())
 }
 
 async fn submit_directory_build(
@@ -725,7 +816,7 @@ impl Drop for DirectoryTemporary<'_> {
 fn build_directory(
     staging_root: std::path::PathBuf,
     staging_dir: std::path::PathBuf,
-    entries: Vec<crate::vfs::DirEntry>,
+    entries: &[crate::vfs::DirEntry],
     filesystem_scope: cache::FsScope,
     cancellation: cache::FsCancellation,
     #[cfg(test)] mut build_hook: Option<tests::DirectoryBuildHook>,
@@ -946,6 +1037,8 @@ use wasmtime_wasi::p3::filesystem::{
     FilesystemError as P3FilesystemError, FilesystemResult as P3FilesystemResult,
 };
 
+mod root_listing;
+
 fn p3_wasi_accessor<T: FilesystemHostState>(
     store: &Accessor<T, IpfsFilesystem>,
 ) -> Accessor<T, WasiFilesystem> {
@@ -1133,6 +1226,13 @@ impl<T: FilesystemHostState> p3_types::HostDescriptorWithStore<T> for IpfsFilesy
         StreamReader<p3_types::DirectoryEntry>,
         FutureReader<Result<(), p3_types::ErrorCode>>,
     )> {
+        let view = store.get();
+        if view.descriptors.roots.contains(&descriptor.rep()) {
+            if let Some(context) = view.descriptors.directories.get(&descriptor.rep()).cloned() {
+                view.table.get(&descriptor)?;
+                return root_listing::read(store, context);
+            }
+        }
         let wasi = p3_wasi_access(store.as_context_mut());
         <WasiFilesystem as p3_types::HostDescriptorWithStore<T>>::read_directory(wasi, descriptor)
     }
@@ -1721,16 +1821,12 @@ mod tests {
             entry_type: crate::vfs::EntryType::File,
             size: 1,
         }];
-        std::fs::write(
-            staging.path().join(format!("{cid}.dirlist.json")),
-            serde_json::to_vec(&entries).unwrap(),
-        )
-        .unwrap();
         let tree = fs.tree(
             ipfs::cid_identity::parse_cid(cid).unwrap(),
             ipfs::HttpClient::new("http://127.0.0.1:1".to_string()),
             staging.path().to_path_buf(),
         );
+        tree.seed_test_listing(entries.to_vec());
 
         let result = materialize_cid_tree_descriptor(None, &tree, "", false).await;
         assert!(matches!(result, Err(MaterializeError::Invalid)));
@@ -1756,16 +1852,12 @@ mod tests {
                 size: 1,
             },
         ];
-        std::fs::write(
-            staging.path().join(format!("{cid}.dirlist.json")),
-            serde_json::to_vec(&entries).unwrap(),
-        )
-        .unwrap();
         let tree = fs.tree(
             ipfs::cid_identity::parse_cid(cid).unwrap(),
             ipfs::HttpClient::new("http://127.0.0.1:1".to_string()),
             staging.path().to_path_buf(),
         );
+        tree.seed_test_listing(entries.to_vec());
         let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let observed_in_hook = observed.clone();
         let final_path = staging.path().join(format!("dir-{cid}"));
@@ -1784,7 +1876,7 @@ mod tests {
         );
         assert!(matches!(result, Err(MaterializeError::Invalid)));
         assert!(!staging.path().join(format!("dir-{cid}")).exists());
-        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -1829,21 +1921,17 @@ mod tests {
             entry_type: crate::vfs::EntryType::Dir,
             size: 0,
         }];
-        std::fs::write(
-            staging.join(format!("{root_cid}.dirlist.json")),
-            serde_json::to_vec(&entries).unwrap(),
-        )
-        .unwrap();
         let tree = fs.tree(
             ipfs::cid_identity::parse_cid(root_cid).unwrap(),
             ipfs::HttpClient::new("http://127.0.0.1:1".to_string()),
             staging.clone(),
         );
+        tree.seed_test_listing(entries.to_vec());
 
         let result = materialize_cid_tree_descriptor(None, &tree, "hostile", false).await;
         assert!(matches!(result, Err(MaterializeError::Invalid)));
         assert!(!root.path().join("escaped").exists());
-        assert_eq!(std::fs::read_dir(staging).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -1863,16 +1951,12 @@ mod tests {
             entry_type: crate::vfs::EntryType::File,
             size: content.len() as u64,
         }];
-        std::fs::write(
-            tree_staging.path().join(format!("{cid}.dirlist.json")),
-            serde_json::to_vec(&entries).unwrap(),
-        )
-        .unwrap();
         let tree = fs.tree(
             cid,
             ipfs::HttpClient::new("http://127.0.0.1:1".to_string()),
             tree_staging.path().to_path_buf(),
         );
+        tree.seed_test_listing(entries.to_vec());
         let cache = fs.isolated_cache(pinner).await;
         let canonical_path = cache.staging_dir().join(cid.to_string());
 
@@ -1894,15 +1978,12 @@ mod tests {
     const DIRECTORY_CID: &str = "QmYwAPJzv5CZsnN625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 
     #[tokio::test]
-    async fn valid_alternate_child_cid_stages_canonical_file() {
+    async fn valid_alternate_child_cid_reads_verified_file() {
         let fs = TestFilesystem::new();
         let content = b"alias file";
-        let cid = cid::Cid::new_v1(
-            0x55,
-            cid::multihash::Multihash::<64>::wrap(0x12, &[255; 32]).unwrap(),
-        );
+        let cid = crate::vfs::test_blocks::cid(0x55, content);
         let alias = cid.to_string_of_base(cid::multibase::Base::Base64).unwrap();
-        assert!(alias.contains('/'));
+        assert_ne!(alias, cid.to_string());
         let staging = tempfile::tempdir().unwrap();
         let entries = [crate::vfs::DirEntry {
             name: "child".into(),
@@ -1910,29 +1991,27 @@ mod tests {
             entry_type: crate::vfs::EntryType::File,
             size: content.len() as u64,
         }];
-        std::fs::write(
-            staging.path().join(format!("{cid}.dirlist.json")),
-            serde_json::to_vec(&entries).unwrap(),
-        )
-        .unwrap();
         let tree = fs.tree(
             cid,
-            ipfs::HttpClient::new("http://127.0.0.1:1".into()),
+            crate::vfs::test_blocks::serve(HashMap::from([(cid, content.to_vec())])),
             staging.path().into(),
         );
+        tree.seed_test_listing(entries.to_vec());
         let pinner = Arc::new(MockPinner {
             data: HashMap::from([(cid, content.to_vec())]),
             path_data: HashMap::new(),
         });
         let cache = fs.isolated_cache(pinner).await;
-        materialize_cid_tree_descriptor(Some(&cache), &tree, "child", false)
+        let descriptor = materialize_cid_tree_descriptor(Some(&cache), &tree, "child", false)
             .await
             .unwrap();
-        assert_eq!(
-            std::fs::read(cache.staging_dir().join(cid.to_string())).unwrap(),
-            content
-        );
-        assert_eq!(std::fs::read_dir(cache.staging_dir()).unwrap().count(), 1);
+        let wasmtime_wasi::filesystem::Descriptor::File(file) = descriptor else {
+            panic!("expected verified file")
+        };
+        use std::os::unix::fs::FileExt;
+        let mut bytes = vec![0; content.len()];
+        file.file.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(bytes, content);
     }
 
     struct BuildHookGuard;
@@ -1994,17 +2073,31 @@ mod tests {
         ]
     }
 
-    fn cached_directory_tree(
-        staging: &std::path::Path,
-        entries: &[crate::vfs::DirEntry],
-    ) -> TestTree {
-        std::fs::write(
-            staging.join(format!("{DIRECTORY_CID}.dirlist.json")),
-            serde_json::to_vec(entries).unwrap(),
-        )
-        .unwrap();
+    fn directory_blocks(empty: bool) -> [crate::vfs::test_blocks::Block; 2] {
+        use crate::vfs::test_blocks::{cid, directory};
+        let child = directory(&[]);
+        let root = if empty {
+            directory(&[])
+        } else {
+            directory(&[
+                ("first", cid(0x55, b"1234567"), 7),
+                ("nested", child.0, child.1.len() as u64),
+            ])
+        };
+        [root, child]
+    }
+
+    fn persist_directory(path: &std::path::Path, empty: bool) -> cid::Cid {
+        use crate::vfs::test_blocks::persist;
+        let [root, child] = directory_blocks(empty);
+        persist(path, &child);
+        persist(path, &root)
+    }
+
+    fn cached_directory_tree(staging: &std::path::Path, empty: bool) -> TestTree {
+        let cid = persist_directory(staging, empty);
         test_tree(
-            ipfs::cid_identity::parse_cid(DIRECTORY_CID).unwrap(),
+            cid,
             ipfs::HttpClient::new("http://127.0.0.1:1".into()),
             staging.to_path_buf(),
         )
@@ -2023,8 +2116,8 @@ mod tests {
     #[tokio::test]
     async fn cid_tree_population_failure_is_unpublished_and_retryable() {
         let staging = tempfile::TempDir::new().unwrap();
-        let tree = cached_directory_tree(staging.path(), &directory_entries());
-        let final_path = staging.path().join(format!("dir-{DIRECTORY_CID}"));
+        let tree = cached_directory_tree(staging.path(), false);
+        let final_path = staging.path().join(format!("dir-{}", tree.root_cid()));
         let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let observed_in_hook = observed.clone();
         let final_in_hook = final_path.clone();
@@ -2043,7 +2136,7 @@ mod tests {
         assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
         assert!(matches!(result, Err(MaterializeError::Io)));
         assert!(!final_path.exists());
-        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 2);
 
         // The same tree retries from its valid cached listing, in new state.
         let final_in_hook = final_path.clone();
@@ -2061,7 +2154,7 @@ mod tests {
         assert_eq!(dir.perms, wasmtime_wasi::FsPerms::ReadOnly);
         assert_eq!(dir.open_mode, wasmtime_wasi::OpenMode::READ);
         assert_complete_directory(&final_path, false);
-        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 3);
     }
 
     // Regressions for the distinct admission/driver/blocking execution boundaries.
@@ -2127,7 +2220,7 @@ mod tests {
                         build_directory(
                             work_root,
                             destination,
-                            directory_entries(),
+                            &directory_entries(),
                             scope,
                             build_cancellation,
                             None,
@@ -2199,7 +2292,7 @@ mod tests {
                     build_directory(
                         root,
                         final_path,
-                        directory_entries(),
+                        &directory_entries(),
                         scope.clone(),
                         scope.cancellation(),
                         Some(Box::new(move |_, stage| {
@@ -2251,8 +2344,8 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         for winner_exists in [false, true] {
             let staging = tempfile::tempdir().unwrap();
-            let tree = cached_directory_tree(staging.path(), &directory_entries());
-            let final_path = staging.path().join(format!("dir-{DIRECTORY_CID}"));
+            let tree = cached_directory_tree(staging.path(), false);
+            let final_path = staging.path().join(format!("dir-{}", tree.root_cid()));
             let destination = final_path.clone();
             let TestTree {
                 tree,
@@ -2289,7 +2382,7 @@ mod tests {
             } else {
                 assert_complete_directory(&final_path, false);
             }
-            assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 2);
+            assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 3);
         }
     }
 
@@ -2380,13 +2473,9 @@ mod tests {
                 cache::CellLimits::new(1).unwrap(),
             );
             let staging = tempfile::tempdir().unwrap();
-            std::fs::write(
-                staging.path().join(format!("{DIRECTORY_CID}.dirlist.json")),
-                serde_json::to_vec(&directory_entries()).unwrap(),
-            ).unwrap();
-            let cid = ipfs::cid_identity::parse_cid(DIRECTORY_CID).unwrap();
+            let cid = persist_directory(staging.path(), false);
             let tree = fs.tree(cid, ipfs::HttpClient::new("http://127.0.0.1:1".into()), staging.path().to_owned());
-            let final_path = staging.path().join(format!("dir-{DIRECTORY_CID}"));
+            let final_path = staging.path().join(format!("dir-{}", tree.root_cid()));
             let descriptor_entered = Arc::new(AtomicBool::new(false));
             let entry_witness = Arc::clone(&descriptor_entered);
             fs.scope.set_test_hook(Arc::new(move |event| {
@@ -2460,7 +2549,7 @@ mod tests {
             assert!(fs.resources.try_logical_io().is_ok());
             assert!(fs.resources.host().try_foreground().is_ok());
             assert_complete_directory(&final_path, false);
-            assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 2);
+            assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 3);
         });
     }
 
@@ -2494,7 +2583,7 @@ mod tests {
                         build_directory(
                             root,
                             destination,
-                            directory_entries(),
+                            &directory_entries(),
                             scope.clone(),
                             scope.cancellation(),
                             Some(Box::new(move |path, stage| {
@@ -2547,8 +2636,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn dropped_waiter_with_live_root_retains_complete_publication_and_retry() {
         let staging = tempfile::TempDir::new().unwrap();
-        let tree = cached_directory_tree(staging.path(), &directory_entries());
-        let final_path = staging.path().join(format!("dir-{DIRECTORY_CID}"));
+        let tree = cached_directory_tree(staging.path(), false);
+        let final_path = staging.path().join(format!("dir-{}", tree.root_cid()));
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let entered_tx = std::sync::Mutex::new(Some(entered_tx));
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -2596,8 +2685,8 @@ mod tests {
             .unwrap();
 
         assert_complete_directory(&final_path, false);
-        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 2);
-        let retry_tree = cached_directory_tree(staging.path(), &directory_entries());
+        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 3);
+        let retry_tree = cached_directory_tree(staging.path(), false);
         materialize_cid_tree_descriptor(None, &retry_tree, "", false)
             .await
             .unwrap();
@@ -2607,8 +2696,8 @@ mod tests {
     #[tokio::test]
     async fn cid_tree_loser_cleanup_failure_poisons_completion_and_preserves_winner() {
         let staging = tempfile::TempDir::new().unwrap();
-        let tree = cached_directory_tree(staging.path(), &directory_entries());
-        let final_path = staging.path().join(format!("dir-{DIRECTORY_CID}"));
+        let tree = cached_directory_tree(staging.path(), false);
+        let final_path = staging.path().join(format!("dir-{}", tree.root_cid()));
         let temporary_path = Arc::new(std::sync::Mutex::new(None));
         let temporary_in_hook = Arc::clone(&temporary_path);
         let winner_in_hook = final_path.clone();
@@ -2622,12 +2711,11 @@ mod tests {
         });
         let _cleanup_hook = CleanupHookGuard::install(|_| Err(MaterializeError::Io));
         let completion = tree.filesystem.completion.clone();
-        let descriptor = materialize_cid_tree_descriptor(None, &tree, "", false)
-            .await
-            .unwrap();
-        let wasmtime_wasi::filesystem::Descriptor::Dir(_) = descriptor else {
-            panic!("expected the competing winner directory");
-        };
+        let result = materialize_cid_tree_descriptor(None, &tree, "", false).await;
+        assert!(
+            result.is_err(),
+            "directory with a mismatched winner must not be opened"
+        );
         assert_eq!(std::fs::read(final_path.join("winner")).unwrap(), b"winner");
 
         drop(tree);
@@ -2648,14 +2736,15 @@ mod tests {
         use std::time::Duration;
 
         let staging = tempfile::TempDir::new().unwrap();
-        let entries = if empty { vec![] } else { directory_entries() };
-        let first_tree = cached_directory_tree(staging.path(), &entries);
+        let first_tree = cached_directory_tree(staging.path(), empty);
         let second_tree = test_tree(
-            ipfs::cid_identity::parse_cid(DIRECTORY_CID).unwrap(),
+            *first_tree.root_cid(),
             ipfs::HttpClient::new("http://127.0.0.1:1".into()),
             staging.path().to_path_buf(),
         );
-        let final_path = staging.path().join(format!("dir-{DIRECTORY_CID}"));
+        let final_path = staging
+            .path()
+            .join(format!("dir-{}", first_tree.root_cid()));
         let (events_tx, events_rx) = mpsc::channel();
         let mut gates = Vec::new();
         let mut workers = Vec::new();
@@ -2734,7 +2823,10 @@ mod tests {
         for temporary in temporary_paths {
             assert!(!temporary.exists());
         }
-        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read_dir(staging.path()).unwrap().count(),
+            if empty { 2 } else { 3 }
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2751,17 +2843,15 @@ mod tests {
     async fn cid_tree_reuses_published_directory_without_population() {
         use std::os::unix::fs::MetadataExt;
         let staging = tempfile::TempDir::new().unwrap();
-        let tree = cached_directory_tree(staging.path(), &directory_entries());
+        let tree = cached_directory_tree(staging.path(), false);
         materialize_cid_tree_descriptor(None, &tree, "", false)
             .await
             .unwrap();
-        let final_path = staging.path().join(format!("dir-{DIRECTORY_CID}"));
+        let final_path = staging.path().join(format!("dir-{}", tree.root_cid()));
         let inode = std::fs::metadata(&final_path).unwrap().ino();
-        std::fs::remove_file(staging.path().join(format!("{DIRECTORY_CID}.dirlist.json"))).unwrap();
-        // A new tree has no LRU; its backend is unavailable. Final reuse must
-        // not require listing or touch any published entry.
+        // A fresh tree verifies the persisted blocks before reusing the stub.
         let tree = test_tree(
-            ipfs::cid_identity::parse_cid(DIRECTORY_CID).unwrap(),
+            *tree.root_cid(),
             ipfs::HttpClient::new("http://127.0.0.1:1".into()),
             staging.path().into(),
         );
@@ -2783,7 +2873,7 @@ mod tests {
     #[tokio::test]
     async fn cid_tree_success_does_not_clean_reused_temporary_name() {
         let staging = tempfile::TempDir::new().unwrap();
-        let tree = cached_directory_tree(staging.path(), &directory_entries());
+        let tree = cached_directory_tree(staging.path(), false);
         let reused_path = Arc::new(std::sync::Mutex::new(None));
         let reused_in_hook = reused_path.clone();
         let _hook = BuildHookGuard::install(move |temporary, stage| {
@@ -2808,23 +2898,20 @@ mod tests {
             std::fs::read(reused.join("other-builder")).unwrap(),
             b"in progress"
         );
-        assert_complete_directory(&staging.path().join(format!("dir-{DIRECTORY_CID}")), false);
+        assert_complete_directory(
+            &staging.path().join(format!("dir-{}", tree.root_cid())),
+            false,
+        );
     }
 
     #[tokio::test]
     async fn cid_tree_directory_materialization_uses_canonical_cid_path() {
-        let canonical = "bafkreibm6jg3ux5quy7flfgn5gmxk5ubm6yur3apcu3to3d6tmjzptm2ye";
-        let alternate = canonical
-            .parse::<cid::Cid>()
-            .unwrap()
+        let staging = tempfile::TempDir::new().unwrap();
+        let cid = persist_directory(staging.path(), true);
+        let canonical = cid.to_string();
+        let alternate = cid
             .to_string_of_base(cid::multibase::Base::Base58Btc)
             .unwrap();
-        let staging = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            staging.path().join(format!("{canonical}.dirlist.json")),
-            b"[]",
-        )
-        .unwrap();
         let tree = test_tree(
             ipfs::cid_identity::parse_cid(&alternate).unwrap(),
             ipfs::HttpClient::new("http://127.0.0.1:1".into()),
@@ -2839,9 +2926,8 @@ mod tests {
         let inode = std::fs::metadata(staging.path().join(format!("dir-{canonical}")))
             .unwrap()
             .ino();
-        std::fs::remove_file(staging.path().join(format!("{canonical}.dirlist.json"))).unwrap();
         let tree = test_tree(
-            ipfs::cid_identity::parse_cid(canonical).unwrap(),
+            ipfs::cid_identity::parse_cid(&canonical).unwrap(),
             ipfs::HttpClient::new("http://127.0.0.1:1".into()),
             staging.path().into(),
         );
@@ -2853,7 +2939,7 @@ mod tests {
             panic!("expected directory")
         };
         assert_eq!(dir.dir.metadata().unwrap().ino(), inode);
-        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 2);
     }
 
     #[tokio::test]
@@ -2861,28 +2947,27 @@ mod tests {
         let staging = tempfile::TempDir::new().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let [root, child] = directory_blocks(false);
+        let cid = root.0;
         let server = tokio::spawn(async move {
             for (status, body) in [
-                ("500 Internal Server Error", "failure".to_string()),
-                (
-                    "200 OK",
-                    format!(
-                        r#"{{"Objects":[{{"Links":[{{"Name":"first","Hash":"{DIRECTORY_CID}","Size":7,"Type":2}},{{"Name":"nested","Hash":"{DIRECTORY_CID}","Size":0,"Type":1}}]}}]}}"#
-                    ),
-                ),
+                ("500 Internal Server Error", b"failure".to_vec()),
+                ("200 OK", root.1),
+                ("200 OK", child.1),
             ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = [0u8; 4096];
                 assert!(stream.read(&mut request).await.unwrap() > 0);
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                let headers = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
             }
         });
         let tree = test_tree(
-            ipfs::cid_identity::parse_cid(DIRECTORY_CID).unwrap(),
+            cid,
             ipfs::HttpClient::new(format!("http://{address}")),
             staging.path().into(),
         );
@@ -2892,7 +2977,10 @@ mod tests {
         materialize_cid_tree_descriptor(None, &tree, "", false)
             .await
             .unwrap();
-        assert_complete_directory(&staging.path().join(format!("dir-{DIRECTORY_CID}")), false);
+        assert_complete_directory(
+            &staging.path().join(format!("dir-{}", tree.root_cid())),
+            false,
+        );
         server.await.unwrap();
     }
 

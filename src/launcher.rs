@@ -906,7 +906,7 @@ mod tests {
     use std::rc::{Rc, Weak};
     use std::time::Duration;
 
-    const NATIVE_FIXTURE_CID: &str = "QmYwAPJzv5CZsnN625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    const NATIVE_FIXTURE_CID: &str = "bafkreiggmquthdxy4zuntl5rkcjgj7qfestafesojo4mz5nfkbptdh7pha";
 
     fn test_filesystem_host() -> Arc<cache::HostResources> {
         crate::services::test_filesystem_resources()
@@ -920,7 +920,6 @@ mod tests {
 
     struct NativeFixturePinner {
         contents: HashMap<cid::Cid, Vec<u8>>,
-        fetch_gate: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
     #[async_trait::async_trait]
@@ -934,9 +933,6 @@ mod tests {
         }
 
         async fn fetch(&self, cid: &cid::Cid) -> anyhow::Result<Vec<u8>> {
-            if let Some(gate) = &self.fetch_gate {
-                gate();
-            }
             self.contents
                 .get(cid)
                 .cloned()
@@ -962,65 +958,64 @@ mod tests {
     }
 
     fn native_fixture_cid(seed: u8) -> cid::Cid {
-        cid::Cid::new_v1(
-            0x55,
-            cid::multihash::Multihash::wrap(0x12, &[seed; 32]).unwrap(),
-        )
+        match seed {
+            1 => native_directory_blocks()[0].0,
+            2 => native_directory_blocks()[1].0,
+            11 => cell::vfs::test_blocks::cid(0x55, b"nested child"),
+            _ => panic!("unknown native fixture seed {seed}"),
+        }
+    }
+
+    fn native_directory_blocks() -> [cell::vfs::test_blocks::Block; 2] {
+        use cell::vfs::test_blocks::{cid, directory};
+        let child = cid(0x55, b"nested child");
+        let names: Vec<_> = (0..2048).map(|i| format!("stub-{i:04}")).collect();
+        let mut links = vec![("child", child, 12)];
+        links.extend(names.iter().map(|name| (name.as_str(), child, 12)));
+        let nested = directory(&links);
+        let root = directory(&[
+            ("known.txt", NATIVE_FIXTURE_CID.parse().unwrap(), 16),
+            (
+                "nested",
+                nested.0,
+                nested.1.len() as u64 + links.len() as u64 * 12,
+            ),
+        ]);
+        [root, nested]
     }
 
     async fn native_filesystem_fixture(
         filesystem: &cell::FilesystemOwnership,
-        fetch_gate: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> (tempfile::TempDir, Arc<cell::vfs::CidTree>, cache::CacheMode) {
         let (staging, tree) = native_fixture_tree(filesystem);
-        let cache = native_fixture_cache(filesystem, fetch_gate).await;
+        let cache = native_fixture_cache(filesystem).await;
         (staging, tree, cache)
     }
 
     fn native_fixture_tree(
         filesystem: &cell::FilesystemOwnership,
     ) -> (tempfile::TempDir, Arc<cell::vfs::CidTree>) {
+        let client = cell::vfs::test_blocks::serve(HashMap::from([
+            (
+                NATIVE_FIXTURE_CID.parse().unwrap(),
+                b"lazy image bytes".to_vec(),
+            ),
+            (native_fixture_cid(11), b"nested child".to_vec()),
+        ]));
+        native_fixture_tree_with_client(filesystem, client)
+    }
+
+    fn native_fixture_tree_with_client(
+        filesystem: &cell::FilesystemOwnership,
+        client: ipfs::HttpClient,
+    ) -> (tempfile::TempDir, Arc<cell::vfs::CidTree>) {
         let staging = tempfile::TempDir::new().unwrap();
-        let nested_file = native_fixture_cid(11);
-        let root_entries = vec![
-            cell::vfs::DirEntry {
-                name: "known.txt".into(),
-                cid: NATIVE_FIXTURE_CID.to_string(),
-                entry_type: cell::vfs::EntryType::File,
-                size: 16,
-            },
-            cell::vfs::DirEntry {
-                name: "nested".into(),
-                cid: native_fixture_cid(2).to_string(),
-                entry_type: cell::vfs::EntryType::Dir,
-                size: 0,
-            },
-        ];
-        let mut nested_entries = vec![cell::vfs::DirEntry {
-            name: "child".into(),
-            cid: nested_file.to_string(),
-            entry_type: cell::vfs::EntryType::File,
-            size: 12,
-        }];
-        nested_entries.extend((0..2_048).map(|index| cell::vfs::DirEntry {
-            name: format!("stub-{index:04}"),
-            cid: nested_file.to_string(),
-            entry_type: cell::vfs::EntryType::File,
-            size: (index % 17) as u64,
-        }));
-        for (cid, entries) in [
-            (native_fixture_cid(1), root_entries),
-            (native_fixture_cid(2), nested_entries),
-        ] {
-            std::fs::write(
-                staging.path().join(format!("{cid}.dirlist.json")),
-                serde_json::to_vec(&entries).unwrap(),
-            )
-            .unwrap();
-        }
+        let [root, nested] = native_directory_blocks();
+        cell::vfs::test_blocks::persist(staging.path(), &root);
+        cell::vfs::test_blocks::persist(staging.path(), &nested);
         let tree = Arc::new(cell::vfs::CidTree::new(
-            native_fixture_cid(1),
-            ipfs::HttpClient::new("http://127.0.0.1:1".into()),
+            root.0,
+            client,
             staging.path().to_owned(),
             Arc::clone(filesystem.test_resources().host()),
             filesystem.test_scope().clone(),
@@ -1028,10 +1023,7 @@ mod tests {
         (staging, tree)
     }
 
-    async fn native_fixture_cache(
-        filesystem: &cell::FilesystemOwnership,
-        fetch_gate: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> cache::CacheMode {
+    async fn native_fixture_cache(filesystem: &cell::FilesystemOwnership) -> cache::CacheMode {
         let pinner = Arc::new(NativeFixturePinner {
             contents: HashMap::from([
                 (
@@ -1040,7 +1032,6 @@ mod tests {
                 ),
                 (native_fixture_cid(11), b"nested child".to_vec()),
             ]),
-            fetch_gate,
         });
         let resources = filesystem.test_resources();
         let host = Arc::clone(resources.host());
@@ -1179,7 +1170,7 @@ mod tests {
                         }
                         let filesystem = test_filesystem_ownership();
                         let (_tree_staging, tree, cache) =
-                            native_filesystem_fixture(&filesystem, None).await;
+                            native_filesystem_fixture(&filesystem).await;
                         let (_epoch_tx, epoch_rx) = tokio::sync::watch::channel(authority::Epoch {
                             seq: 1,
                             head: Vec::new(),
@@ -2067,7 +2058,12 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
-        let fetch_gate: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let stage_hook = Arc::new(move |event: cache::FsTestEvent| {
+            if event.operation != cache::FilesystemOperation::FileStage
+                || event.stage != cache::FsTestStage::Started
+            {
+                return;
+            }
             if let Some(receiver) = release_rx.lock().unwrap().take() {
                 entered_tx.send(()).unwrap();
                 let _ = receiver.recv();
@@ -2081,8 +2077,9 @@ mod tests {
                 factory: Box::new(move |_| {
                     Box::pin(async move {
                         let filesystem = test_filesystem_ownership();
+                        filesystem.test_scope().set_test_hook(stage_hook);
                         let (_tree_staging, tree, cache) =
-                            native_filesystem_fixture(&filesystem, Some(fetch_gate)).await;
+                            native_filesystem_fixture(&filesystem).await;
                         let (_epoch_tx, epoch_rx) = tokio::sync::watch::channel(authority::Epoch {
                             seq: 1,
                             head: Vec::new(),
@@ -2169,7 +2166,7 @@ mod tests {
                     Box::pin(async move {
                         let filesystem = test_filesystem_ownership();
                         let (tree_staging, tree, cache) =
-                            native_filesystem_fixture(&filesystem, None).await;
+                            native_filesystem_fixture(&filesystem).await;
                         let nested = tree_staging
                             .path()
                             .join(format!("dir-{}", native_fixture_cid(2)));
@@ -2625,7 +2622,7 @@ mod tests {
                         let scope = filesystem.test_scope().clone();
                         let cancellation = scope.cancellation();
                         let (tree_staging, tree, cache) =
-                            native_filesystem_fixture(&filesystem, None).await;
+                            native_filesystem_fixture(&filesystem).await;
                         let nested = tree_staging
                             .path()
                             .join(format!("dir-{}", native_fixture_cid(2)));

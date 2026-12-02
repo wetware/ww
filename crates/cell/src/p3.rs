@@ -420,7 +420,7 @@ mod tests {
     use crate::fs_intercept::{
         override_p3_filesystem_linker, FilesystemHostState, IpfsFilesystemView,
     };
-    use crate::vfs::{CidTree, DirEntry, EntryType};
+    use crate::vfs::{test_blocks, CidTree};
     use anyhow::{Context as _, Result};
     use async_trait::async_trait;
     use cache::{CacheMode, IsolatedPinset, Pinner};
@@ -1057,31 +1057,21 @@ mod tests {
         fetches: AtomicUsize,
     }
 
-    fn fixture_cid(seed: u8) -> Cid {
-        Cid::new_v1(
-            0x55,
-            cid::multihash::Multihash::wrap(0x12, &[seed; 32]).unwrap(),
-        )
-    }
-
     fn filesystem_contents() -> std::collections::HashMap<Cid, Vec<u8>> {
-        let mut contents = std::collections::HashMap::from([(
-            TEST_CID.parse().unwrap(),
-            b"lazy image bytes".to_vec(),
-        )]);
-        for (seed, bytes) in [
-            (10, b"root child".as_slice()),
-            (11, b"nested child".as_slice()),
-            (12, b"deep child".as_slice()),
-            (13, b"sibling child".as_slice()),
-            (14, b"nested ipfs child".as_slice()),
-            (15, b"literal dot escape".as_slice()),
-            (16, b"literal slash escape".as_slice()),
-            (17, b"literal backslash".as_slice()),
-        ] {
-            contents.insert(fixture_cid(seed), bytes.to_vec());
-        }
-        contents
+        [
+            b"lazy image bytes".as_slice(),
+            b"root child",
+            b"nested child",
+            b"deep child",
+            b"sibling child",
+            b"nested ipfs child",
+            b"literal dot escape",
+            b"literal slash escape",
+            b"literal backslash",
+        ]
+        .into_iter()
+        .map(|bytes| (test_blocks::cid(0x55, bytes), bytes.to_vec()))
+        .collect()
     }
 
     #[async_trait]
@@ -1111,7 +1101,6 @@ mod tests {
         scratch: PathBuf,
         tree_staging: PathBuf,
         cache_staging: PathBuf,
-        materialized: PathBuf,
     }
 
     async fn filesystem_state(
@@ -1128,54 +1117,42 @@ mod tests {
             cache::CellResources::new(Arc::clone(&host), cache::CellLimits::default());
         let (filesystem_scope, filesystem_owner, filesystem_finalizer, _) =
             host.try_filesystem_scope()?;
-        let cid: Cid = TEST_CID.parse()?;
-        let entry = |name: &str, cid: Cid, entry_type: EntryType| DirEntry {
-            name: name.to_string(),
-            cid: cid.to_string(),
-            size: pinner
-                .contents
-                .get(&cid)
-                .map_or(0, |bytes| bytes.len() as u64),
-            entry_type,
+        let file = |name, bytes: &[u8]| (name, test_blocks::cid(0x55, bytes), bytes.len() as u64);
+        let dir = |name, links: &[(&str, Cid, u64)]| {
+            let block = test_blocks::directory(links);
+            let size = block.1.len() as u64 + links.iter().map(|link| link.2).sum::<u64>();
+            (
+                name,
+                test_blocks::persist(tree_staging.path(), &block),
+                size,
+            )
         };
-        let file = |name: &str, seed| entry(name, fixture_cid(seed), EntryType::File);
-        let dir = |name: &str, seed| entry(name, fixture_cid(seed), EntryType::Dir);
-        for (seed, entries) in [
-            (
-                1,
-                vec![
-                    entry("known.txt", cid, EntryType::File),
-                    file("child", 10),
-                    dir("nested", 2),
-                    dir("sibling", 4),
-                ],
-            ),
-            (
-                2,
-                vec![
-                    file("child", 11),
-                    dir("deeper", 3),
-                    dir("ipfs", 5),
-                    file("%2e%2e", 15),
-                    file("%2f", 16),
-                    file(r"back\slash", 17),
-                ],
-            ),
-            (3, vec![file("child", 12)]),
-            (4, vec![file("child", 13)]),
-            (5, vec![dir(TEST_CID, 6)]),
-            (6, vec![file("child", 14)]),
-        ] {
-            std::fs::write(
-                tree_staging
-                    .path()
-                    .join(format!("{}.dirlist.json", fixture_cid(seed))),
-                serde_json::to_vec(&entries)?,
-            )?;
-        }
+        let deeper = dir("deeper", &[file("child", b"deep child")]);
+        let nested_ipfs = dir(TEST_CID, &[file("child", b"nested ipfs child")]);
+        let nested = dir(
+            "nested",
+            &[
+                file("child", b"nested child"),
+                deeper,
+                dir("ipfs", &[nested_ipfs]),
+                file("%2e%2e", b"literal dot escape"),
+                file("%2f", b"literal slash escape"),
+                file(r"back\slash", b"literal backslash"),
+            ],
+        );
+        let sibling = dir("sibling", &[file("child", b"sibling child")]);
+        let root = dir(
+            "",
+            &[
+                file("known.txt", b"lazy image bytes"),
+                file("child", b"root child"),
+                nested,
+                sibling,
+            ],
+        );
         let tree = Arc::new(CidTree::new(
-            fixture_cid(1),
-            ipfs::HttpClient::new("http://127.0.0.1:1".to_string()),
+            root.1,
+            test_blocks::serve(pinner.contents.clone()),
             tree_staging.path().to_path_buf(),
             Arc::clone(&host),
             filesystem_scope.clone(),
@@ -1190,7 +1167,6 @@ mod tests {
         let paths = FilesystemPaths {
             scratch: scratch.path().to_path_buf(),
             tree_staging: tree_staging.path().to_path_buf(),
-            materialized: cache_staging.join(cid.to_string()),
             cache_staging,
         };
         let mut builder = WasiCtxBuilder::new();
@@ -1232,7 +1208,6 @@ mod tests {
             fetches: AtomicUsize::new(0),
         });
         let (state, paths) = filesystem_state(grant, Arc::clone(&pinner)).await?;
-        assert!(!paths.materialized.exists());
         assert_eq!(pinner.fetches.load(Ordering::Acquire), 0);
         let (mut store, instance) = instantiate(state).await?;
         let observed = store
@@ -1248,22 +1223,13 @@ mod tests {
         assert!(observed.traversal_rejected);
         assert!(observed.image_write_rejected);
         assert_eq!(observed.scratch, b"scratch-data");
-        // Every unique file is fetched once despite repeated descriptor opens.
-        assert_eq!(
-            pinner.fetches.load(Ordering::Acquire),
-            pinner.contents.len()
-        );
-        for (cid, expected) in &pinner.contents {
-            assert_eq!(
-                &std::fs::read(paths.cache_staging.join(cid.to_string()))?,
-                expected
-            );
-        }
+        // CidTree files come from verified block reads. The Pinner only retains them.
+        assert_eq!(pinner.fetches.load(Ordering::Acquire), 0);
+        assert_eq!(std::fs::read_dir(&paths.cache_staging)?.count(), 0);
         assert_eq!(
             std::fs::read(paths.scratch.join("nested/raw-probe.txt"))?,
             b"nested raw scratch appended"
         );
-        assert_eq!(std::fs::read(&paths.materialized)?, b"lazy image bytes");
         assert_eq!(
             std::fs::read(paths.scratch.join("probe.txt"))?,
             b"scratch-data"
