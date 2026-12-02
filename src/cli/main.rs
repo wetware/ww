@@ -272,11 +272,11 @@ enum Commands {
 
     /// Generate a new Ed25519 identity secret.
     ///
-    /// Prints a base58btc-encoded secret key to stdout.  Metadata (Peer ID)
-    /// is printed to stderr so stdout stays pipeable:
+    /// Create a private identity file without replacing an existing key:
     ///
-    ///     ww keygen > ~/.ww/identity
-    ///     ww keygen --output ~/.ww/identity   # equivalent
+    ///     ww keygen --output ~/.ww/identity
+    ///
+    /// Omitting --output sends the secret to stdout.
     Keygen {
         /// Write the secret to a file instead of stdout.
         #[arg(long, value_name = "PATH")]
@@ -1207,9 +1207,14 @@ system::export!({iface_name}Guest);
             bail!(
                 "Identity file not found: {}\n\
                  `ww boot` requires a persistent identity by default.\n\
-                 Create one with: ww keygen > ~/.ww/identity\n\
+                 Create the missing file with: ww keygen --output {}\n\
                  Or bypass (insecure, ephemeral) with: --insecure-ephemeral",
-                path.display()
+                path.display(),
+                if identity_path.is_some() {
+                    "PATH (use the path above)"
+                } else {
+                    "~/.ww/identity"
+                }
             );
         }
 
@@ -1376,8 +1381,6 @@ system::export!({iface_name}Guest);
     /// Generate a new Ed25519 identity secret.
     async fn keygen(output: Option<PathBuf>) -> Result<()> {
         let sk = ww::keys::generate()?;
-        let encoded = ww::keys::encode(&sk);
-
         let kp = ww::keys::to_libp2p(&sk)?;
         let peer_id = kp.public().to_peer_id();
 
@@ -1385,7 +1388,7 @@ system::export!({iface_name}Guest);
             installation::persist_identity(&path, &sk)?;
             eprintln!("Secret written to: {}", path.display());
         } else {
-            println!("{encoded}");
+            println!("{}", ww::keys::encode(&sk));
         }
 
         eprintln!("Peer ID:        {peer_id}");
@@ -2314,7 +2317,7 @@ mod tests {
             "unexpected error: {msg}"
         );
         assert!(
-            msg.contains("ww keygen > ~/.ww/identity"),
+            msg.contains("ww keygen --output PATH"),
             "missing keygen remediation in error: {msg}"
         );
         assert!(
@@ -2337,13 +2340,12 @@ mod tests {
         let id_path = dir.path().join("identity");
         // Write a known key.
         let sk = ww::keys::generate().unwrap();
-        let encoded = ww::keys::encode(&sk);
-        std::fs::write(&id_path, &encoded).unwrap();
+        installation::persist_identity(&id_path, &sk).unwrap();
 
         let (loaded_sk, _, source) =
             Commands::resolve_identity(Some(id_path.as_path()), false).unwrap();
         assert_eq!(source, "file");
-        assert_eq!(ww::keys::encode(&loaded_sk), encoded);
+        assert_eq!(loaded_sk.verifying_key(), sk.verifying_key());
     }
 
     #[test]
@@ -2351,13 +2353,12 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let id_path = dir.path().join("identity");
         let sk = ww::keys::generate().unwrap();
-        let encoded = ww::keys::encode(&sk);
-        std::fs::write(&id_path, &encoded).unwrap();
+        installation::persist_identity(&id_path, &sk).unwrap();
 
         let (loaded_sk, _, source) =
             Commands::resolve_identity(Some(id_path.as_path()), true).unwrap();
         assert_eq!(source, "file");
-        assert_eq!(ww::keys::encode(&loaded_sk), encoded);
+        assert_eq!(loaded_sk.verifying_key(), sk.verifying_key());
     }
 
     #[test]

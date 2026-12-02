@@ -36,16 +36,18 @@ fn keygen_relative_filename_is_private_and_never_replaced() {
             // SAFETY: umask is async-signal-safe and affects only this child.
             unsafe {
                 command.pre_exec(|| {
-                    libc::umask(0o002);
+                    libc::umask(0);
                     Ok(())
                 });
             }
             command.output().unwrap()
         };
         let output = generate();
-        assert!(output.status.success(), "{output:?}");
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
         let path = home.path().join(relative);
         let original = std::fs::read(&path).unwrap();
+        assert!(!output.stderr.windows(original.len()).any(|w| w == original));
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         for parent in path
             .parent()
@@ -57,7 +59,7 @@ fn keygen_relative_filename_is_private_and_never_replaced() {
         }
         let again = generate();
         assert!(!again.status.success());
-        assert_eq!(std::fs::read(path).unwrap(), original);
+        assert!(std::fs::read(path).unwrap() == original);
         assert_eq!(
             std::fs::metadata(home.path()).unwrap().mode() & 0o777,
             0o770
