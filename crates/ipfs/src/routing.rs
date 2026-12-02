@@ -76,6 +76,7 @@ impl RoutingClient {
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(timeout)
+            .read_timeout(timeout.min(ROUTING_REQUEST_TIMEOUT))
             .build()
             .context("build Routing V1 HTTP client")?;
         Ok(Self {
@@ -270,15 +271,9 @@ impl RoutingClient {
             ));
         }
         if !status.is_success() {
-            let detail = response.text().await.unwrap_or_default();
-            let detail = detail.trim();
             return Err(RoutingError::new(
                 RoutingErrorKind::Rejected,
-                if detail.is_empty() {
-                    format!("Routing V1 PUT rejected the record with {status}")
-                } else {
-                    format!("Routing V1 PUT rejected the record with {status}: {detail}")
-                },
+                format!("Routing V1 PUT rejected the record with {status}"),
             ));
         }
         Ok(())

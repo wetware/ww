@@ -20,6 +20,8 @@ VERIFY_SIGNATURE=""
 WW_HOME="${HOME}/.ww"
 # The cleanup trap owns only directories created by this invocation.
 WW_TMPDIR=""
+KUBO_WORKER_PID=""
+KUBO_INPUT=/dev/null
 
 # --- TTY detection & output helpers ---
 
@@ -61,27 +63,92 @@ die() {
 }
 
 cleanup() {
+  if [ -n "$KUBO_WORKER_PID" ]; then
+    kill -TERM "$KUBO_WORKER_PID" 2>/dev/null || :
+    wait "$KUBO_WORKER_PID" 2>/dev/null || :
+  fi
   rm -rf "${WW_TMPDIR:-}"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# Bound only the returned metadata. A process-wide file size limit also
-# affects unrelated writes by the Kubo CLI, including diagnostics.
+# Limit each Kubo response while streaming it to its private destination.
+# The shell can interrupt wait and terminate the worker and its Kubo process group.
 fetch_bounded() {
-  python3 -I - "$@" <<'PYTHON'
+  transfer_limit=$1
+  shift
+  python3 -I - "$transfer_limit" "$KUBO_INPUT" "$$" "$@" <<'PYTHON' &
+import os
+import selectors
+import signal
 import subprocess
 import sys
+import time
 
-limit = int(sys.argv[1])
-with subprocess.Popen(["ipfs", *sys.argv[2:]], stdout=subprocess.PIPE) as command:
-    data = command.stdout.read(limit + 1)
-    if len(data) > limit:
-        command.kill()
-        sys.exit("Kubo response exceeds metadata size limit")
-    if command.wait() != 0:
-        sys.exit(1)
-sys.stdout.buffer.write(data)
+limit, input_path, parent = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+total_seconds = 300
+idle_seconds = 30
+
+cancelled = 0
+
+def cancel(signum, frame):
+    global cancelled
+    cancelled = signum
+
+for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(sig, cancel)
+
+start = time.monotonic()
+idle_until = start + idle_seconds
+with open(input_path, "rb") as source, selectors.DefaultSelector() as selector:
+    command = subprocess.Popen(["ipfs", *sys.argv[4:]], stdin=source,
+                               stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        selector.register(command.stdout, selectors.EVENT_READ)
+        received = 0
+        while True:
+            if cancelled:
+                sys.exit(128 + cancelled)
+            if os.getppid() != parent:
+                sys.exit("Installer stopped during Kubo transfer")
+            now = time.monotonic()
+            if now >= start + total_seconds:
+                sys.exit("Kubo transfer exceeded total deadline")
+            if now >= idle_until:
+                sys.exit("Kubo transfer exceeded no-progress deadline")
+            timeout = min(start + total_seconds - now, idle_until - now, 1)
+            # A command can close stdout before exiting or stall after EOF.
+            if not selector.get_map():
+                try:
+                    sys.exit(command.wait(timeout=timeout))
+                except subprocess.TimeoutExpired:
+                    continue
+            if not selector.select(timeout):
+                continue
+            data = os.read(command.stdout.fileno(), min(65536, limit - received + 1))
+            if not data:
+                selector.unregister(command.stdout)
+                continue
+            received += len(data)
+            if received > limit:
+                sys.exit("Kubo response exceeds byte limit")
+            sys.stdout.buffer.write(data)
+            idle_until = time.monotonic() + idle_seconds
+    finally:
+        try:
+            os.killpg(command.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        command.stdout.close()
+        command.wait()
 PYTHON
+  KUBO_WORKER_PID=$!
+  kubo_result=0
+  wait "$KUBO_WORKER_PID" || kubo_result=$?
+  KUBO_WORKER_PID=""
+  return "$kubo_result"
 }
 
 # Fetch the wire record through the configured Kubo CLI. Inspect it with the
@@ -91,13 +158,13 @@ discover_release() {
     || die "Cannot fetch ww-release. Check Kubo connectivity and support for ipfs name get."
   [ -s "$WW_TMPDIR/ipns-record" ] && [ "$(wc -c < "$WW_TMPDIR/ipns-record")" -le 10240 ] \
     || die "Invalid ww-release IPNS record size"
-  IPFS_PATH="$WW_TMPDIR/inspect-repo" ipfs --offline name inspect \
-    --verify="$RELEASE_IPNS" --dump=false --enc=json < "$WW_TMPDIR/ipns-record" \
+  KUBO_INPUT="$WW_TMPDIR/ipns-record" IPFS_PATH="$WW_TMPDIR/inspect-repo" fetch_bounded 131072 --offline name inspect \
+    --verify="$RELEASE_IPNS" --dump=false --enc=json \
     > "$WW_TMPDIR/ipns-inspection" || die "Cannot inspect ww-release IPNS record"
 
   # A successful inspect command can report an invalid signature or expired
   # record. Read the verdict and target from the same local inspection.
-  python3 -I - "$RELEASE_IPNS" "$WW_TMPDIR/ipns-inspection" <<'PY' || die "Invalid ww-release IPNS record or release CID"
+  python3 -I - "$RELEASE_IPNS" "$WW_TMPDIR/ipns-inspection" > "$WW_TMPDIR/discovered-cid" <<'PY' || die "Invalid ww-release IPNS record or release CID"
 import json
 import re
 import sys
@@ -236,7 +303,7 @@ verify_manifest() {
 # any downloaded Host. This is a flat directory membership check, not a general
 # IPLD decoder or a substitute for native typed-descriptor verification.
 verify_release_binding() {
-  if ! ipfs block get "$RELEASE_CID" > "$WW_TMPDIR/release-root"; then
+  if ! fetch_bounded 2097152 block get "$RELEASE_CID" > "$WW_TMPDIR/release-root"; then
     die "Could not fetch release root block"
   fi
   [ "$(wc -c < "$WW_TMPDIR/release-root")" -le 2097152 ] \
@@ -424,7 +491,7 @@ if ! command -v ipfs >/dev/null 2>&1; then
     "  https://docs.ipfs.tech/install/"
 fi
 
-if ! ipfs id >/dev/null 2>&1; then
+if ! fetch_bounded 1048576 id >/dev/null 2>&1; then
   die "IPFS daemon not running" \
     "Start it with: ipfs daemon &" \
     "Install Kubo:  https://docs.ipfs.tech/install/"
@@ -444,7 +511,8 @@ if [ -z "$RELEASE_CID" ]; then
   expected_channel=$RELEASE_IPNS
   # Resolve and validate the official signed record before selecting any bytes.
   status '>' 'Resolving signed release...'
-  RELEASE_CID=$(discover_release) || die "Could not authenticate ww-release IPNS record"
+  discover_release
+  RELEASE_CID=$(cat "$WW_TMPDIR/discovered-cid")
   if ! "$KEYS_EXPLICIT" && [ ! -e "$TRUSTED_RELEASE_KEYS" ] && [ ! -L "$TRUSTED_RELEASE_KEYS" ]; then
     key_directory=${TRUSTED_RELEASE_KEYS%/*}
     if [ -e "$key_directory" ] || [ -L "$key_directory" ]; then
@@ -459,11 +527,11 @@ IPFS_BASE="/ipfs/${RELEASE_CID}"
 # Authenticate all staged bytes before executing the selected Host.
 BIN_PATH="bin/ww/${OS_NAME}/${ARCH_NAME}/ww"
 status '>' 'Verifying release manifest...'
-if ! ipfs cat "${IPFS_BASE}/CHECKSUMS.txt" --progress="$show_progress" > "${WW_TMPDIR}/CHECKSUMS.txt"; then
+if ! fetch_bounded 1048576 cat "${IPFS_BASE}/CHECKSUMS.txt" --progress="$show_progress" > "${WW_TMPDIR}/CHECKSUMS.txt"; then
   die "Could not fetch required CHECKSUMS.txt"
 fi
 
-if ! ipfs cat "${IPFS_BASE}/CHECKSUMS.txt.sig" --progress="$show_progress" > "${WW_TMPDIR}/CHECKSUMS.txt.sig"; then
+if ! fetch_bounded 64 cat "${IPFS_BASE}/CHECKSUMS.txt.sig" --progress="$show_progress" > "${WW_TMPDIR}/CHECKSUMS.txt.sig"; then
   die "Could not fetch required CHECKSUMS.txt.sig"
 fi
 verify_manifest "${WW_TMPDIR}/CHECKSUMS.txt" "${WW_TMPDIR}/CHECKSUMS.txt.sig"
@@ -473,11 +541,17 @@ status '✓' 'Release manifest verified'
 fetch_verified() {
   package_path="$1"
   staged_path="$2"
-  if [ "$#" -eq 3 ]; then
-    fetch_bounded "$3" cat "${IPFS_BASE}/${package_path}" --progress=false
-  else
-    ipfs cat "${IPFS_BASE}/${package_path}" --progress="$show_progress"
-  fi > "$staged_path" || die "Could not fetch mandatory payload: ${package_path}"
+  ceiling=$3
+  exact_size=""
+  if [ -f "$WW_TMPDIR/artifact-budgets.json" ]; then
+    exact_size=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["size"])' \
+      "$WW_TMPDIR/artifact-budgets.json" "$package_path") || die "Missing authenticated size for $package_path"
+    [ "$exact_size" -le "$ceiling" ] || die "Authenticated payload size exceeds byte limit: $package_path"
+    ceiling=$exact_size
+  fi
+  fetch_bounded "$ceiling" cat "${IPFS_BASE}/${package_path}" --progress="$show_progress" \
+    > "$staged_path" || die "Could not fetch mandatory payload: ${package_path}"
+  [ -z "$exact_size" ] || [ "$(wc -c < "$staged_path")" -eq "$exact_size" ] || die "Authenticated size mismatch: $package_path"
   [ -s "$staged_path" ] || die "Mandatory payload is empty: ${package_path}"
   expected=$(awk -v path="$package_path" '
     NR > 1 && $2 == path { count++; hash=$1 }
@@ -516,7 +590,7 @@ if (stage / "binding").read_bytes() != (cid + "\n").encode():
 print(cid)
 PY
   ) || die "Invalid release descriptor binding"
-  fetch_bounded 1048576 block get "$descriptor_cid" > "$WW_TMPDIR/descriptor.cbor" \
+  fetch_bounded "$(awk '{print $2}' "$WW_TMPDIR/descriptor-link")" block get "$descriptor_cid" > "$WW_TMPDIR/descriptor.cbor" \
     || die "Cannot fetch release descriptor block"
   [ "$(wc -c < "$WW_TMPDIR/descriptor.cbor")" -eq "$(awk '{print $2}' "$WW_TMPDIR/descriptor-link")" ] \
     || die "Release descriptor size mismatch"
@@ -527,27 +601,191 @@ PY
     # The verified R1 descriptor names ww-release and the four supported Hosts.
     [ "$descriptor_cid" = bafyreiavqux4s2baztgqwnvyqeh6ytxccpns5drvjunzkm5u76wx6mxuam ] \
       || die "Unexpected R1 descriptor"
-    return
   fi
   # Decode only the block whose local CID matches the signed binding. Kubo's
   # temporary repository uses offline commands for every operation.
-  (
-    export IPFS_PATH="$WW_TMPDIR/inspect-repo"
-    ipfs --offline init --profile=test > /dev/null &&
-      ipfs --offline block put --cid-codec=dag-cbor < "$WW_TMPDIR/descriptor.cbor" > "$WW_TMPDIR/local-cid" &&
-      cmp -s "$WW_TMPDIR/binding" "$WW_TMPDIR/local-cid" &&
-      ipfs --offline dag get "$descriptor_cid" > "$WW_TMPDIR/descriptor.json"
-  ) || die "Cannot authenticate or decode release descriptor"
+  IPFS_PATH="$WW_TMPDIR/inspect-repo" fetch_bounded 65536 --offline init --profile=test > /dev/null \
+    || die "Cannot initialize offline descriptor repository"
+  KUBO_INPUT="$WW_TMPDIR/descriptor.cbor" IPFS_PATH="$WW_TMPDIR/inspect-repo" \
+    fetch_bounded 128 --offline block put --cid-codec=dag-cbor > "$WW_TMPDIR/local-cid" \
+    || die "Cannot import release descriptor into offline repository"
+  cmp -s "$WW_TMPDIR/binding" "$WW_TMPDIR/local-cid" || die "Offline release descriptor CID mismatch"
+  IPFS_PATH="$WW_TMPDIR/inspect-repo" fetch_bounded 8388608 --offline dag get "$descriptor_cid" > "$WW_TMPDIR/descriptor.json" \
+    || die "Cannot decode release descriptor"
 
-  python3 -I - "$WW_TMPDIR/descriptor.json" "$RELEASE_IPNS" <<'PY' || die "Release descriptor channel mismatch"
+  python3 -I - "$WW_TMPDIR/descriptor.json" "$expected_channel" "$BIN_PATH" > "$WW_TMPDIR/artifact-budgets.json" <<'PY' || die "Invalid release descriptor channel or artifact sizes"
 import json
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as descriptor:
     version, fields = json.load(descriptor)
-if type(version) is not int or version != 1 or fields["channel"] != sys.argv[2]:
+if type(version) is not int or version != 1 or (sys.argv[2] and fields["channel"] != sys.argv[2]):
     sys.exit(1)
+host_path = sys.argv[3]
+required = {host_path: 1073741824, "fhs/boot/kernel.wasm": 268435456, "fhs/bin/status.wasm": 268435456}
+selected = {}
+for artifact in [*(h["artifact"] for h in fields["hosts"]), fields["deployment"]["kernel"], fields["deployment"]["status"]]:
+    path = artifact["path"]
+    if path in required:
+        size = artifact["size"]
+        if path in selected or type(size) is not int or not 0 < size <= required[path]:
+            sys.exit("Invalid authenticated artifact size for " + path)
+        selected[path] = {"root": artifact["root"]["/"], "size": size}
+if selected.keys() != required.keys():
+    sys.exit("Descriptor omits a required artifact")
+json.dump(selected, sys.stdout)
 PY
+}
+
+# The independently pinned verifier predates the no-progress deadline. Forward
+# only its release reads to the operator's native endpoint. The verifier still
+# authenticates each response independently of the shell's staging directory.
+run_native() {
+  python3 -I - "$BOOTSTRAP_IPFS_URL" "$RELEASE_CID" "$WW_TMPDIR" "$@" <<'PY_NATIVE' &
+import base64
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import time
+from urllib.parse import parse_qs, unquote, urlsplit
+
+upstream, release, stage, *command = sys.argv[1:]
+base = urlsplit(upstream)
+if base.scheme not in ("http", "https") or not base.hostname or base.query or base.fragment:
+    sys.exit("Invalid native Kubo HTTP endpoint")
+prefix = "/" + secrets.token_hex(24)
+budgets = Path(stage, "artifact-budgets.json")
+sizes = {"/ipfs/" + item["root"]: item["size"] for item in
+         json.loads(budgets.read_text()).values()} if budgets.exists() else {}
+metadata = {f"/ipfs/{release}/{name}": limit for name, limit in
+            (("CHECKSUMS.txt", 1048576), ("CHECKSUMS.txt.sig", 64), ("RELEASE-DESCRIPTOR", 128))}
+total_seconds, idle_seconds = 300, 30
+
+def expired(signum, frame):
+    raise TimeoutError("native Kubo transfer deadline exceeded")
+
+class KuboReply(http.client.HTTPResponse):
+    # HTTPResponse normally discards chunked trailers. Kubo can report an error
+    # here after sending a successful status and a prefix of the file.
+    def _read_and_discard_trailer(self):
+        trailers = http.client.parse_headers(self.fp)
+        if any(trailers.get_all("X-Stream-Error", [])):
+            raise ValueError("native Kubo response contains a stream error trailer")
+
+class ReleaseReads(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        target = urlsplit(self.path)
+        args = parse_qs(target.query)
+        if set(args) != {"arg"} or len(args["arg"]) != 1:
+            return self.send_error(400)
+        arg = args["arg"][0]
+        if target.path == prefix + "/api/v0/block/get" and re.fullmatch(r"b[a-z2-7]+", arg):
+            limit = 2097152 if arg == release else 1048576
+        elif target.path == prefix + "/api/v0/cat" and arg in metadata:
+            limit = metadata[arg]
+        elif target.path == prefix + "/api/v0/cat" and arg in sizes:
+            limit = sizes[arg]
+        elif not sizes and target.path == prefix + "/api/v0/cat" and re.fullmatch(
+                r"/ipfs/(b[a-z2-7]+|Qm[1-9A-HJ-NP-Za-km-z]{44})", arg):
+            # Legacy roots without shell size metadata still undergo native
+            # artifact selection and verification.
+            limit = 1073741824
+        else:
+            return self.send_error(404)
+        end = time.monotonic() + total_seconds
+        def arm():
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("native Kubo transfer exceeded total deadline")
+            signal.setitimer(signal.ITIMER_REAL, min(idle_seconds, remaining))
+
+        conn_type = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
+        conn = conn_type(base.hostname, base.port, timeout=idle_seconds)
+        conn.response_class = KuboReply
+        sent = False
+        try:
+            arm()
+            headers = {}
+            if base.username is not None:
+                auth = unquote(base.username) + ":" + unquote(base.password or "")
+                headers["Authorization"] = "Basic " + base64.b64encode(auth.encode()).decode()
+            conn.request("POST", base.path.rstrip("/") + self.path[len(prefix):], headers=headers)
+            response = conn.getresponse()
+            if not 200 <= response.status < 300:
+                return self.send_error(502, "Native Kubo request failed")
+            if response.length is not None and response.length > limit:
+                raise ValueError("native Kubo response exceeds byte limit")
+            if response.getheader("X-Stream-Error"):
+                raise ValueError("native Kubo response contains a stream error")
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            sent = True
+            arm()
+            while True:
+                data = response.read1(min(65536, limit + 1))
+                if not data:
+                    if response.length:
+                        raise ValueError("truncated native Kubo response")
+                    break
+                limit -= len(data)
+                if limit < 0:
+                    raise ValueError("native Kubo response exceeds byte limit")
+                self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+                arm()
+            self.wfile.write(b"0\r\n\r\n")
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            print(f"Native Kubo transfer failed: {error}", file=sys.stderr)
+            # A missing final chunk makes a failure after headers visible to R1.
+            if not sent:
+                self.send_error(502, "Native Kubo transfer failed")
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            conn.close()
+
+    protocol_version = "HTTP/1.1"
+
+def stop(signum, frame):
+    raise SystemExit(128 + signum)
+
+for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(sig, stop)
+with http.server.HTTPServer(("127.0.0.1", 0), ReleaseReads) as server:
+    child = os.fork()
+    if child == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGALRM, expired)
+        server.serve_forever()
+        os._exit(0)
+    try:
+        local = f"http://127.0.0.1:{server.server_port}{prefix}"
+        native = subprocess.Popen(command, env={**os.environ, "IPFS_API": local})
+        try:
+            sys.exit(native.wait())
+        finally:
+            if native.poll() is None:
+                native.terminate()
+                native.wait()
+    finally:
+        os.kill(child, signal.SIGTERM)
+        os.waitpid(child, 0)
+PY_NATIVE
+  KUBO_WORKER_PID=$!
+  native_status=0
+  wait "$KUBO_WORKER_PID" || native_status=$?
+  KUBO_WORKER_PID=""
+  return "$native_status"
 }
 
 # Keep this post-install step independent of the signed installation result.
@@ -823,45 +1061,46 @@ configure()
 PYTHON
 }
 
+if [ -n "$expected_channel" ] || [ -s "$WW_TMPDIR/descriptor-link" ] || [ "$RELEASE_CID" = "$BOOTSTRAP_CID" ]; then
+  verify_descriptor
+fi
 status '>' 'Fetching Host...'
-fetch_verified "$BIN_PATH" "${WW_TMPDIR}/ww"
+fetch_verified "$BIN_PATH" "${WW_TMPDIR}/ww" 1073741824
 status '✓' 'Host verified'
 
 if "$RECOVER"; then
   chmod +x "${WW_TMPDIR}/ww"
-  "${WW_TMPDIR}/ww" upgrade --recover-only --release "$RELEASE_CID" \
-    --ipfs-url "$BOOTSTRAP_IPFS_URL" --timeout-secs "$RECOVERY_TIMEOUT_SECS" \
+  run_native "${WW_TMPDIR}/ww" upgrade --recover-only --release "$RELEASE_CID" \
+    --timeout-secs "$RECOVERY_TIMEOUT_SECS" \
     --trusted-release-keys "$TRUSTED_RELEASE_KEYS"
   exit 0
 fi
 
 mkdir -p "${WW_TMPDIR}/fhs/boot" "${WW_TMPDIR}/fhs/bin"
-fetch_verified "fhs/boot/kernel.wasm" "${WW_TMPDIR}/fhs/boot/kernel.wasm"
-fetch_verified "fhs/bin/status.wasm" "${WW_TMPDIR}/fhs/bin/status.wasm"
-if [ -n "$expected_channel" ] || [ "$RELEASE_CID" = "$BOOTSTRAP_CID" ]; then
-  verify_descriptor
-fi
+fetch_verified "fhs/boot/kernel.wasm" "${WW_TMPDIR}/fhs/boot/kernel.wasm" 268435456
+fetch_verified "fhs/bin/status.wasm" "${WW_TMPDIR}/fhs/bin/status.wasm" 268435456
 status '✓' 'FHS verified'
 
-# These hashes come from the independently verified R1 manifest. The
+# These hashes and byte counts match the pinned R1 descriptor. The
 # selected release cannot choose the executable that validates its descriptor.
 case "$OS_NAME/$ARCH_NAME" in
-  linux/aarch64) verifier_hash=b69bc0047fad1e69de8b3cf55f0c4b66cfbd6c54d7973a3e89b4db485227b927 ;;
-  linux/x86_64) verifier_hash=edb12cd48e34cf13d60eeb9ac3b3789196a1f6d5e26a8b52a269a0952e42a9d8 ;;
-  macos/aarch64) verifier_hash=1fd3a88757d8a1068c0ead50b4b2b535af580ad3c51375ea423d7d069e473e84 ;;
-  macos/x86_64) verifier_hash=34d105775e63b9c6223414c8ee18b2f0ab1153ab51994ef37cbd6b2a13df4fb0 ;;
+  linux/aarch64) verifier_size=41957528; verifier_hash=b69bc0047fad1e69de8b3cf55f0c4b66cfbd6c54d7973a3e89b4db485227b927 ;;
+  linux/x86_64) verifier_size=41652968; verifier_hash=edb12cd48e34cf13d60eeb9ac3b3789196a1f6d5e26a8b52a269a0952e42a9d8 ;;
+  macos/aarch64) verifier_size=33857712; verifier_hash=1fd3a88757d8a1068c0ead50b4b2b535af580ad3c51375ea423d7d069e473e84 ;;
+  macos/x86_64) verifier_size=36847256; verifier_hash=34d105775e63b9c6223414c8ee18b2f0ab1153ab51994ef37cbd6b2a13df4fb0 ;;
 esac
 verifier=$WW_TMPDIR/ww
 if [ "$RELEASE_CID" != "$BOOTSTRAP_CID" ]; then
   verifier=$WW_TMPDIR/r1-verifier
-  ipfs cat "/ipfs/$BOOTSTRAP_CID/$BIN_PATH" --progress="$show_progress" > "$verifier" || die "Could not fetch R1 verifier"
+  fetch_bounded "$verifier_size" cat "/ipfs/$BOOTSTRAP_CID/$BIN_PATH" --progress="$show_progress" > "$verifier" || die "Could not fetch R1 verifier"
 fi
+[ "$(wc -c < "$verifier")" -eq "$verifier_size" ] || die "R1 verifier size mismatch"
 [ "$(file_sha256 "$verifier")" = "$verifier_hash" ] || die "R1 verifier checksum mismatch"
 chmod +x "$verifier"
 # The pinned verifier reports warnings separately from changed files and digests.
 report=$WW_TMPDIR/install-report.json
-"$verifier" install --release "$RELEASE_CID" --trusted-release-keys "$TRUSTED_RELEASE_KEYS" \
-  --ipfs-url "$BOOTSTRAP_IPFS_URL" --json > "$report" || {
+run_native "$verifier" install --release "$RELEASE_CID" --trusted-release-keys "$TRUSTED_RELEASE_KEYS" \
+  --json > "$report" || {
     result=$?
     cat "$report" >&2
     exit "$result"

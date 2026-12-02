@@ -20,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   source archive before extracting it on native and cross-build paths.
 - Verify UnixFS blocks before returning image directory entries or file bytes to a
   Cell. Disk-cached listings undergo the same verification as live listings.
+- Bound Kubo downloads during installation and runtime reads. Check each chunk
+  against its byte limit and stop transfers that stall or exceed their deadline.
 
 - Bind raw outbound negotiations and established `ByteStream` pumps to the
   invoking Cell. Cell cleanup withdraws queued opens, waits for claimed

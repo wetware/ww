@@ -22,8 +22,9 @@ pub(super) async fn read(
         scope,
         logical,
         remaining_bytes: MAX_LISTING_METADATA_BYTES,
+        deadline: tokio::time::Instant::now() + ipfs::transfer::TOTAL_TIMEOUT,
     };
-    let (_, node) = source.read(*cid).await?;
+    let (_, node) = source.read(*cid, u64::MAX).await?;
     let Node::Directory(directory) = node else {
         bail!("expected UnixFS directory at {cid}");
     };
@@ -40,7 +41,7 @@ pub(super) async fn read(
             );
             (EntryType::File, link.size)
         } else {
-            let (bytes, child) = source.read(link.cid).await?;
+            let (bytes, child) = source.read(link.cid, link.size).await?;
             match child {
                 Node::Directory(_) => (EntryType::Dir, 0),
                 Node::File { file, .. } => (EntryType::File, file.logical_size),
@@ -72,17 +73,22 @@ struct ListingBlocks<'a> {
     scope: &'a cache::FsScope,
     logical: Option<Arc<TraversalLogicalLease>>,
     remaining_bytes: usize,
+    deadline: tokio::time::Instant,
 }
 
 impl ListingBlocks<'_> {
-    async fn read(&mut self, cid: Cid) -> Result<(Vec<u8>, Node)> {
+    async fn read(&mut self, cid: Cid, max_wire_bytes: u64) -> Result<(Vec<u8>, Node)> {
         anyhow::ensure!(cid.codec() == 0x70, "unsupported directory metadata codec");
         let cancellation = self.scope.cancellation();
         if cancellation.is_cancelled() {
             return Err(ListingCancelled.into());
         }
         let path = self.tree.staging_dir.join(format!("{cid}{DIRLIST_SUFFIX}"));
-        let limit = self.remaining_bytes.min(codec::MAX_BLOCK_BYTES);
+        let deadline = self.deadline;
+        let limit = self
+            .remaining_bytes
+            .min(codec::MAX_BLOCK_BYTES)
+            .min(usize::try_from(max_wire_bytes).unwrap_or(usize::MAX));
         anyhow::ensure!(limit > 0, "directory metadata byte limit exceeded");
         let read_path = path.clone();
         let lease = self.logical.clone();
@@ -118,7 +124,7 @@ impl ListingBlocks<'_> {
                 let result = tokio::select! {
                     biased;
                     () = cancellation.cancelled() => Err(ListingCancelled.into()),
-                    result = ipfs.block_get(&cid, limit) => result,
+                    result = tokio::time::timeout_at(deadline, ipfs.block_get(&cid, limit)) => result.map_err(|_| ipfs::KuboOperationTimeout::total("directory listing"))?,
                 };
                 #[cfg(any(test, feature = "test-support"))]
                 request_scope.test_event(

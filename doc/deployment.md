@@ -300,9 +300,12 @@ readiness or production qualification.
 Kubo TCP connection attempts are bounded to five seconds. The small local `/api/v0/id`
 readiness probe is additionally bounded to 30 seconds, so a listener that
 accepts connections but fails to answer cannot wedge the startup wait loop.
-Bulk content transfer and ordinary runtime DHT operations deliberately do not
-inherit that 30-second deadline: they can make legitimate progress for longer
-than a readiness interval.
+Runtime Kubo reads have a 15-minute total deadline and a 30-second
+no-progress deadline. Buffered file reads accept up to 64 MiB. Streaming file
+reads accept up to 1 GiB. Directory metadata responses accept up to 4 MiB.
+Verified UnixFS reads apply their smaller block and graph limits, including
+the sizes authenticated by parent links. A file read or directory listing
+shares one total deadline across its block requests.
 
 `ww boot` uses a 120-second Kubo wait by default so a local development
 invocation fails clearly when Kubo is absent. A production deployment that

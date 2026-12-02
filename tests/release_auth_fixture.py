@@ -31,8 +31,10 @@ def pin_fixture_verifiers(source, destination, verifiers):
     content = source.read_text()
     for platform_name, binary in verifiers.items():
         original = R1_VERIFIERS[platform_name]
-        assert content.count(original) == 1, platform_name
-        content = content.replace(original, hashlib.sha256(binary.read_bytes()).hexdigest())
+        pattern = rf'verifier_size=[0-9]+; verifier_hash={original}'
+        assert len(re.findall(pattern, content)) == 1, platform_name
+        content = re.sub(pattern, f'verifier_size={binary.stat().st_size}; '
+                         f'verifier_hash={hashlib.sha256(binary.read_bytes()).hexdigest()}', content)
     destination.write_text(content)
     return destination
 

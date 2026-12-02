@@ -142,7 +142,8 @@ async fn select_with_cancel(
     tokio::select! {
         biased;
         _ = cancel.changed() => Err(KernelFileError::cancelled()),
-        result = select_from(source, effective_root) => result,
+        result = tokio::time::timeout(ipfs::transfer::TOTAL_TIMEOUT, select_from(source, effective_root)) =>
+            result.map_err(|_| KernelFileError::selection(ipfs::KuboOperationTimeout::total("kernel file selection").into()))?,
     }
 }
 
@@ -178,14 +179,28 @@ async fn select_from(
 }
 
 /// Assemble an image file under the Composer input and expanded-output limits.
-pub(crate) async fn read_verified_file(client: &ipfs::HttpClient, cid: Cid) -> Result<Vec<u8>> {
-    assemble_file(
-        client,
-        cid,
-        &mut InspectionBudget::default(),
-        composer::MAX_BYTES,
+pub(crate) async fn read_verified_file(
+    client: &ipfs::HttpClient,
+    cid: Cid,
+    size: u64,
+) -> Result<Vec<u8>> {
+    ensure!(
+        size <= composer::MAX_BYTES as u64,
+        CompositionError::ResourceLimit("file exceeds logical byte limit")
+    );
+    if cid.codec() == 0x55 {
+        let bytes = client
+            .snapshot_block_get(&cid, (size as usize).min(codec::MAX_BLOCK_BYTES))
+            .await?;
+        codec::verify_cid(&cid, &bytes)?;
+        return Ok(bytes);
+    }
+    tokio::time::timeout(
+        ipfs::transfer::TOTAL_TIMEOUT,
+        assemble_file(client, cid, &mut InspectionBudget::default(), size as usize),
     )
     .await
+    .map_err(|_| ipfs::KuboOperationTimeout::total("UnixFS file"))?
 }
 
 async fn assemble_file(
@@ -319,7 +334,7 @@ mod tests {
 
     #[async_trait]
     impl composer::BlockSource for Store {
-        async fn get(&self, cid: &Cid) -> Result<Vec<u8>> {
+        async fn get(&self, cid: &Cid, _: usize) -> Result<Vec<u8>> {
             self.reads.lock().unwrap().push(*cid);
             self.blocks.get(cid).cloned().ok_or_else(|| {
                 ipfs::KuboOperationTimeout::new(
@@ -645,7 +660,7 @@ mod tests {
         struct Blocked(tokio::sync::Notify);
         #[async_trait]
         impl composer::BlockSource for Blocked {
-            async fn get(&self, _: &Cid) -> Result<Vec<u8>> {
+            async fn get(&self, _: &Cid, _: usize) -> Result<Vec<u8>> {
                 self.0.notify_one();
                 std::future::pending().await
             }

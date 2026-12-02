@@ -36,48 +36,25 @@ const LIMITS: Limits = Limits {
 
 #[async_trait]
 pub(super) trait BlockSource: Sync {
-    async fn get(&self, cid: &Cid) -> Result<Vec<u8>>;
+    async fn get(&self, cid: &Cid, limit: usize) -> Result<Vec<u8>>;
 
     /// Capture verification makes one attempt with its remaining byte allowance.
     async fn get_capture(&self, cid: &Cid, limit: usize) -> Result<Vec<u8>> {
-        let bytes = self.get(cid).await?;
-        ensure!(
-            bytes.len() <= limit,
-            CompositionError::ResourceLimit("capture block read allowance exceeded")
-        );
-        Ok(bytes)
+        self.get(cid, limit).await
     }
 }
 
 #[async_trait]
 impl BlockSource for ipfs::HttpClient {
-    async fn get(&self, cid: &Cid) -> Result<Vec<u8>> {
-        self.get_capture(cid, codec::MAX_BLOCK_BYTES).await
-    }
-
-    async fn get_capture(&self, cid: &Cid, limit: usize) -> Result<Vec<u8>> {
+    async fn get(&self, cid: &Cid, limit: usize) -> Result<Vec<u8>> {
         self.snapshot_block_get(cid, limit).await
     }
 }
 
 #[async_trait]
 impl BlockSource for ipfs::BootClient {
-    async fn get(&self, cid: &Cid) -> Result<Vec<u8>> {
-        self.block_get(cid, codec::MAX_BLOCK_BYTES)
-            .await
-            .map_err(|error| {
-                if error
-                    .downcast_ref::<ipfs::KuboResponseLimit>()
-                    .is_some_and(|limit| limit.status.is_success())
-                {
-                    anyhow::Error::new(CompositionError::ResourceLimit(
-                        "Composer v1 block exceeds 1048576 bytes",
-                    ))
-                    .context(error)
-                } else {
-                    error
-                }
-            })
+    async fn get(&self, cid: &Cid, limit: usize) -> Result<Vec<u8>> {
+        self.block_get(cid, limit).await
     }
 
     async fn get_capture(&self, cid: &Cid, limit: usize) -> Result<Vec<u8>> {
@@ -93,19 +70,6 @@ impl BlockSource for ipfs::BootClient {
             })?,
             None => fetch.await,
         }
-        .map_err(|error| {
-            if error
-                .downcast_ref::<ipfs::KuboResponseLimit>()
-                .is_some_and(|limit| limit.status.is_success())
-            {
-                anyhow::Error::new(CompositionError::ResourceLimit(
-                    "capture verification block exceeds remaining byte allowance",
-                ))
-                .context(error)
-            } else {
-                error
-            }
-        })
     }
 }
 
@@ -162,7 +126,9 @@ async fn compose_with_limits(
 }
 
 pub(super) async fn inspect_source(source: &impl BlockSource, cid: Cid) -> Result<FrozenSource> {
-    Composer::new(source, LIMITS).inspect(cid, 0, false).await
+    Composer::new(source, LIMITS)
+        .inspect(cid, 0, false, u64::MAX)
+        .await
 }
 
 /// Validate immutable traversal with the same cumulative allowance as local
@@ -188,7 +154,9 @@ pub(super) async fn inspect_path(
         let mut selected_size = None;
         for (depth, component) in components.iter().enumerate() {
             inspector.charge_work(1)?;
-            let node = inspector.load(selected, depth).await?;
+            let node = inspector
+                .load(selected, depth, selected_size.unwrap_or(u64::MAX))
+                .await?;
             let CachedKind::Directory(directory) = node.kind else {
                 return Err(CompositionError::InvalidSource(format!(
                     "immutable source component {component:?} has a file or symlink ancestor"
@@ -203,7 +171,14 @@ pub(super) async fn inspect_path(
             selected = link.cid;
             selected_size = Some(link.size);
         }
-        let inspected = inspector.inspect(selected, components.len(), false).await?;
+        let inspected = inspector
+            .inspect(
+                selected,
+                components.len(),
+                false,
+                selected_size.unwrap_or(u64::MAX),
+            )
+            .await?;
         // Ordinary directory raw links stay opaque during whole-DAG inspection.
         // Selecting that raw file measures its bytes and validates its own link.
         ensure!(
@@ -258,7 +233,7 @@ pub(super) async fn inspect_capture(
         },
     );
     inspector.capture_blocks = Some(HashMap::new());
-    let result = inspector.inspect(cid, 0, false).await;
+    let result = inspector.inspect(cid, 0, false, u64::MAX).await;
     // Preserve aggregate charges on failure. The caller cannot retry with fresh limits.
     budget.nodes += inspector
         .nodes
@@ -327,6 +302,7 @@ async fn compose_operations<'a>(
                 cid,
                 target.components().len(),
                 target.components().is_empty(),
+                u64::MAX,
             )
             .await?;
         validated.push((
@@ -400,14 +376,20 @@ impl<S: BlockSource> Composer<'_, S> {
         }
     }
 
-    async fn inspect(&mut self, cid: Cid, depth: usize, root_only: bool) -> Result<FrozenSource> {
-        let node = self.load(cid, depth).await?;
+    async fn inspect(
+        &mut self,
+        cid: Cid,
+        depth: usize,
+        root_only: bool,
+        max_wire_bytes: u64,
+    ) -> Result<FrozenSource> {
+        let node = self.load(cid, depth, max_wire_bytes).await?;
         // Preserve root-only rejection before fetching an opaque raw payload.
         ensure!(
             !root_only || matches!(node.kind, CachedKind::Directory(_)),
             CompositionError::InvalidSource(format!("merge layer {cid} is not a directory"))
         );
-        let node = self.measure_raw(cid, node).await?;
+        let node = self.measure_raw(cid, node, max_wire_bytes).await?;
         let kind = match node.kind {
             CachedKind::Directory(_) => SourceKind::Directory,
             CachedKind::File { .. } | CachedKind::Raw { .. } => SourceKind::File,
@@ -421,11 +403,11 @@ impl<S: BlockSource> Composer<'_, S> {
         Ok(FrozenSource::inspected(cid, kind, node.size))
     }
 
-    async fn measure_raw(&mut self, cid: Cid, node: Cached) -> Result<Cached> {
+    async fn measure_raw(&mut self, cid: Cid, node: Cached, max_wire_bytes: u64) -> Result<Cached> {
         if !matches!(node.kind, CachedKind::Raw { logical_size: None }) {
             return Ok(node);
         }
-        let bytes = self.read_block(&cid).await?;
+        let bytes = self.read_block(&cid, max_wire_bytes).await?;
         codec::verify_cid(&cid, &bytes).map_err(invalid_dag)?;
         let size = bytes.len() as u64;
         let node = Cached {
@@ -570,34 +552,51 @@ impl<S: BlockSource> Composer<'_, S> {
         Ok(())
     }
 
-    async fn read_block(&mut self, cid: &Cid) -> Result<Vec<u8>> {
-        let bytes = if self.capture_blocks.is_some() || self.bounded_source_reads {
-            let allowance = codec::MAX_BLOCK_BYTES
-                .min(self.limits.max_read_bytes.saturating_sub(self.read_bytes));
+    async fn read_block(&mut self, cid: &Cid, max_wire_bytes: u64) -> Result<Vec<u8>> {
+        let remaining = self.limits.max_read_bytes.saturating_sub(self.read_bytes);
+        let wire_limit = usize::try_from(max_wire_bytes).unwrap_or(usize::MAX);
+        let allowance = codec::MAX_BLOCK_BYTES.min(wire_limit).min(remaining);
+        let bounded = self.capture_blocks.is_some() || self.bounded_source_reads;
+        let result = if bounded {
             ensure!(
                 self.capture_blocks.as_ref().map_or(0, HashMap::len) < self.limits.max_nodes,
                 CompositionError::ResourceLimit("capture verification node limit exceeded")
             );
-            // Reserve before I/O. A failed request keeps the reservation because
-            // the transport cannot report bytes consumed before failure.
+            // On failure the transport cannot report how many bytes it consumed.
             self.read_bytes += allowance;
-            let bytes = self.source.get_capture(cid, allowance).await?;
-            ensure!(
-                bytes.len() <= allowance,
-                CompositionError::ResourceLimit("capture block exceeds reserved allowance")
-            );
-            self.read_bytes -= allowance;
-            bytes
+            self.source.get_capture(cid, allowance).await
         } else {
-            self.source
-                .get(cid)
-                .await
-                .with_context(|| format!("reading composition block {cid}"))?
+            self.source.get(cid, allowance).await
         };
-        ensure!(
-            bytes.len() <= codec::MAX_BLOCK_BYTES,
-            CompositionError::ResourceLimit("Composer v1 block exceeds 1048576 bytes")
-        );
+        let limit_error = || {
+            if wire_limit < codec::MAX_BLOCK_BYTES && wire_limit < remaining {
+                CompositionError::InvalidDag(format!("incorrect Tsize for {cid}"))
+            } else if bounded {
+                CompositionError::ResourceLimit(
+                    "capture verification block exceeds remaining byte allowance",
+                )
+            } else if allowance == codec::MAX_BLOCK_BYTES {
+                CompositionError::ResourceLimit("Composer v1 block exceeds 1048576 bytes")
+            } else {
+                CompositionError::ResourceLimit("Composer v1 input byte limit exceeded")
+            }
+        };
+        let bytes = result
+            .map_err(|error| {
+                if error
+                    .downcast_ref::<ipfs::KuboResponseLimit>()
+                    .is_some_and(|e| e.status.is_success())
+                {
+                    anyhow::Error::new(limit_error()).context(error)
+                } else {
+                    error
+                }
+            })
+            .with_context(|| format!("reading composition block {cid}"))?;
+        ensure!(bytes.len() <= allowance, limit_error());
+        if bounded {
+            self.read_bytes -= allowance;
+        }
         self.read_bytes =
             self.read_bytes
                 .checked_add(bytes.len())
@@ -614,13 +613,18 @@ impl<S: BlockSource> Composer<'_, S> {
         Ok(bytes)
     }
 
-    fn load_file_child(&mut self, cid: Cid, depth: usize) -> BoxFuture<'_, Result<Cached>> {
+    fn load_file_child(
+        &mut self,
+        cid: Cid,
+        depth: usize,
+        max_wire_bytes: u64,
+    ) -> BoxFuture<'_, Result<Cached>> {
         Box::pin(async move {
             let mut child = self
-                .load(cid, depth)
+                .load(cid, depth, max_wire_bytes)
                 .await
                 .with_context(|| format!("validating UnixFS file child {cid}"))?;
-            child = self.measure_raw(cid, child).await?;
+            child = self.measure_raw(cid, child, max_wire_bytes).await?;
             ensure!(
                 matches!(
                     &child.kind,
@@ -635,7 +639,12 @@ impl<S: BlockSource> Composer<'_, S> {
         })
     }
 
-    fn load(&mut self, cid: Cid, depth: usize) -> BoxFuture<'_, Result<Cached>> {
+    fn load(
+        &mut self,
+        cid: Cid,
+        depth: usize,
+        max_wire_bytes: u64,
+    ) -> BoxFuture<'_, Result<Cached>> {
         Box::pin(async move {
             tokio::task::yield_now().await;
             if self.capture_blocks.is_some() {
@@ -670,7 +679,7 @@ impl<S: BlockSource> Composer<'_, S> {
                 };
                 self.nodes.insert(cid, node.clone());
                 return if self.capture_blocks.is_some() {
-                    self.measure_raw(cid, node).await
+                    self.measure_raw(cid, node, max_wire_bytes).await
                 } else {
                     Ok(node)
                 };
@@ -682,7 +691,7 @@ impl<S: BlockSource> Composer<'_, S> {
                     cid.codec()
                 ))
             );
-            let bytes = self.read_block(&cid).await?;
+            let bytes = self.read_block(&cid, max_wire_bytes).await?;
             let block_size = bytes.len() as u64;
             let node = match codec::decode(&cid, bytes).map_err(invalid_dag)? {
                 Node::Raw { logical_size, size } => Cached {
@@ -702,7 +711,7 @@ impl<S: BlockSource> Composer<'_, S> {
                     let mut logical_size = file.inline_size;
                     let mut height = 0;
                     for link in file.links {
-                        let child = self.load_file_child(link.cid, depth + 1).await?;
+                        let child = self.load_file_child(link.cid, depth + 1, link.size).await?;
                         ensure!(
                             link.size == child.size,
                             CompositionError::InvalidDag(format!(
@@ -750,7 +759,7 @@ impl<S: BlockSource> Composer<'_, S> {
                     let mut size = block_size;
                     let mut height = 0;
                     for link in directory.entries.values() {
-                        let child = self.load(link.cid, depth + 1).await?;
+                        let child = self.load(link.cid, depth + 1, link.size).await?;
                         if link.cid.codec() != 0x55 || self.capture_blocks.is_some() {
                             ensure!(
                                 link.size == child.size,

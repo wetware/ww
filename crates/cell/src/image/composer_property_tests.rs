@@ -195,7 +195,7 @@ struct Fixture {
 
 #[async_trait]
 impl BlockSource for Fixture {
-    async fn get(&self, cid: &Cid) -> Result<Vec<u8>> {
+    async fn get(&self, cid: &Cid, _: usize) -> Result<Vec<u8>> {
         self.blocks
             .get(cid)
             .cloned()
