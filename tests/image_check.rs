@@ -582,19 +582,37 @@ async fn host_owned_namespace_mismatch_fails_without_publication() {
         "etc/ns/ww",
         format!("ipns={name}\nbootstrap=/ipfs/{expected}\n").as_bytes(),
     );
+    let signed = rust_ipns::Record::new(
+        &ww::keys::to_libp2p(&key).unwrap(),
+        format!("/ipfs/{observed}").as_bytes(),
+        chrono::Utc::now() + chrono::Duration::hours(1),
+        1,
+        ww::ipns::RECORD_TTL,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
     let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed_requests = requests.clone();
     let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
         let requests = observed_requests.clone();
+        let body = signed.clone();
         async move {
             requests.lock().unwrap().push(uri.path().to_owned());
-            axum::Json(serde_json::json!({ "Path": format!("/ipfs/{observed}") }))
+            (
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    ww::ipns::IPNS_RECORD_MEDIA_TYPE,
+                )],
+                body,
+            )
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let output = run(command(&home, &url, Some(&baseline))
+        .args(["--ipns-routing-url", &url])
         .arg("--namespace-root")
         .arg(&config)
         .arg("--identity")
@@ -605,7 +623,13 @@ async fn host_owned_namespace_mismatch_fails_without_publication() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("host-owned ww namespace does not resolve"));
-    assert_eq!(*requests.lock().unwrap(), ["/api/v0/name/resolve"]);
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [format!(
+            "/routing/v1/ipns/{}",
+            ww::ipns::canonical_name(name)
+        )]
+    );
     assert_eq!(std::fs::read(identity).unwrap(), key_before);
     assert!(!home.join(".ww/ipns").exists());
 }
@@ -639,6 +663,7 @@ async fn unavailable_namespace_cannot_succeed_with_baseline_only() {
     });
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let output = run(command(&home, &url, Some(&baseline))
+        .args(["--ipns-routing-url", &url])
         .arg("--namespace-root")
         .arg(&config))
     .await;
@@ -861,7 +886,7 @@ async fn sigint_cancels_stalled_head_and_namespace_resolution() {
             if stage == "head" {
                 assert!(request.contains("eth_blockNumber"), "{request}");
             } else {
-                assert!(request.contains("/api/v0/name/resolve"), "{request}");
+                assert!(request.starts_with("GET /routing/v1/ipns/"), "{request}");
             }
             arrived.send(()).unwrap();
             std::future::pending::<()>().await;
@@ -884,7 +909,10 @@ async fn sigint_cancels_stalled_head_and_namespace_resolution() {
                 "etc/ns/application",
                 format!("ipns={name}\n").as_bytes(),
             );
-            check.arg("--namespace-root").arg(config);
+            check
+                .args(["--ipns-routing-url", &url])
+                .arg("--namespace-root")
+                .arg(config);
         }
         let child = check
             .stdout(Stdio::piped())
