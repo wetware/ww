@@ -1446,6 +1446,84 @@ async fn run_stateful_graft() -> Result<(), capnp::Error> {
     .await
 }
 
+async fn run_recipient_revoked_spawn() -> Result<(), capnp::Error> {
+    system::run(|membrane: Membrane| async move {
+        let result: Result<Value, capnp::Error> = async {
+            let caps = read_extras(&membrane).await?;
+            let executor: system_capnp::executor::Client = find_cap(&caps, "bound-executor")?;
+            let gate: system_capnp::runtime::Client = find_cap(&caps, "request-gate")?;
+            let child_gate = caps
+                .iter()
+                .find(|entry| entry.name == "child-gate")
+                .ok_or_else(|| capnp::Error::failed("capability 'child-gate' not found".into()))?;
+
+            let mut first = executor.spawn_request();
+            {
+                let mut args = first.get().init_args(2);
+                args.set(0, "authority-probe");
+                args.set(1, "recipient-held-child");
+            }
+            first.get().init_env(0);
+            first.get().set_membrane(extras_membrane(vec![NamedCap {
+                name: "child-gate".into(),
+                cap: child_gate.cap.clone(),
+            }]));
+            let first_process = first.send().promise.await?.get()?.get_process()?;
+
+            let mut second = executor.spawn_request();
+            second.get().init_args(0);
+            second.get().init_env(0);
+            second.get().set_membrane(extras_membrane(Vec::new()));
+
+            let mut ready = gate.load_request();
+            ready.get().set_wasm(&[]);
+            ready.send().promise.await?;
+
+            let second = second.send().promise.await;
+            let (second_spawn, error) = match second {
+                Ok(_) => (true, Value::Null),
+                Err(error) => (false, Value::String(text_error(error))),
+            };
+
+            let mut observed = gate.load_request();
+            observed.get().set_wasm(&[]);
+            observed.send().promise.await?;
+
+            drop(first_process);
+            Ok(json!({
+                "mode": "recipient-revoked-spawn",
+                "first_spawn": true,
+                "second_spawn": second_spawn,
+                "error": error,
+            }))
+        }
+        .await;
+        emit(match result {
+            Ok(report) => report,
+            Err(error) => json!({
+                "mode": "recipient-revoked-spawn",
+                "first_spawn": false,
+                "second_spawn": false,
+                "error": text_error(error),
+            }),
+        });
+        Ok(())
+    })
+    .await
+}
+
+async fn run_recipient_held_child() -> Result<(), capnp::Error> {
+    system::run(|membrane: Membrane| async move {
+        let caps = read_extras(&membrane).await?;
+        let gate: system_capnp::runtime::Client = find_cap(&caps, "child-gate")?;
+        let mut started = gate.load_request();
+        started.get().set_wasm(&[]);
+        started.send().promise.await?;
+        Ok(())
+    })
+    .await
+}
+
 struct AuthorityProbe;
 
 impl Guest for AuthorityProbe {
@@ -1473,6 +1551,8 @@ impl Guest for AuthorityProbe {
             Some("gate2b-sessions") => run_gate2b_sessions().await,
             Some("no-graft") => run_no_graft().await,
             Some("stateful-graft") => run_stateful_graft().await,
+            Some("recipient-revoked-spawn") => run_recipient_revoked_spawn().await,
+            Some("recipient-held-child") => run_recipient_held_child().await,
             _ => {
                 #[cfg(feature = "gate2b-root")]
                 {
