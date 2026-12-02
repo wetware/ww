@@ -633,11 +633,18 @@ fi
         self.assertIn('Kubo response exceeds byte limit', result.stderr)
         self.assertNotIn('block get', self.transport.read_text())
 
-    def slow_manifest(self):
+    def slow_manifest(self, deadline=None):
         stage = self.root / 'temp'
         stage.mkdir()
         self.env['TMPDIR'] = str(stage)
         self.env['TEST_PID'] = str(self.root / 'ipfs.pid')
+        if deadline:
+            # Shorten only the fixture transfer. Kubo preflight and unrelated
+            # reads still use the normal deadline on a loaded test machine.
+            setting = {'total': 'total_seconds = 300', 'idle': 'idle_seconds = 30'}[deadline]
+            self.installer.write_text(self.installer.read_text().replace(
+                setting, setting + f'\nif sys.argv[4:6] == ["cat", "/ipfs/{self.release_cid}/CHECKSUMS.txt"]:\n'
+                f'    {deadline}_seconds = 1', 1))
         responder = self.root / 'manifest.py'
         responder.write_text(
             'import fcntl, os, time\n'
@@ -673,15 +680,13 @@ exec "$TEST_ORIGINAL_IPFS" "$@"
         self.assertFalse(self.verifier_calls.exists())
 
     def test_shell_idle_deadline_reaps_kubo_and_removes_staging(self):
-        self.slow_manifest()
-        self.installer.write_text(self.installer.read_text().replace('idle_seconds = 30', 'idle_seconds = 1'))
+        self.slow_manifest('idle')
         self.assertIn('no-progress deadline', self.run_installer().stderr)
         self.assert_transfer_cleanup()
 
     def test_shell_total_deadline_reaps_progressing_kubo_and_removes_staging(self):
-        self.slow_manifest()
+        self.slow_manifest('total')
         self.env['TEST_TRICKLE'] = '1'
-        self.installer.write_text(self.installer.read_text().replace('total_seconds = 300', 'total_seconds = 1'))
         self.assertIn('total deadline', self.run_installer().stderr)
         self.assert_transfer_cleanup()
 
@@ -811,7 +816,7 @@ exec "$TEST_ORIGINAL_IPFS" "$@"
 import os, urllib.request
 path = '/api/v0/cat?arg=/ipfs/' + os.environ['TEST_CID'] + '/' + os.environ['TEST_NATIVE_RESOURCE']
 req = urllib.request.Request(os.environ['IPFS_API'] + path, method='POST')
-with urllib.request.urlopen(req, timeout=3) as response:
+with urllib.request.urlopen(req, timeout=10) as response:
     assert response.read() == b'fixture'
 """)
         probe.chmod(0o755)
@@ -844,7 +849,7 @@ with urllib.request.urlopen(req, timeout=3) as response:
         # separate endpoint after shell staging has completed.
         self.native_endpoint()
         self.installer.write_text(self.installer.read_text().replace(
-            'total_seconds, idle_seconds = 300, 30', 'total_seconds, idle_seconds = 0.6, 0.25'))
+            'total_seconds, idle_seconds = 300, 30', 'total_seconds, idle_seconds = 2, 1'))
         for progressing in (False, True):
             with self.subTest(progressing=progressing):
                 class Handler(BaseHTTPRequestHandler):
@@ -852,7 +857,7 @@ with urllib.request.urlopen(req, timeout=3) as response:
                         self.send_response(200)
                         self.end_headers()
                         try:
-                            for _ in range(20):
+                            for _ in range(80):
                                 if progressing:
                                     self.wfile.write(b'x')
                                 time.sleep(0.06)
@@ -868,7 +873,8 @@ with urllib.request.urlopen(req, timeout=3) as response:
                     try:
                         self.env['IPFS_API'] = f'http://127.0.0.1:{server.server_port}'
                         result = self.run_installer()
-                        self.assertIn('native Kubo transfer deadline exceeded', result.stderr)
+                        deadline = 'total' if progressing else 'no-progress'
+                        self.assertIn(f'native Kubo transfer exceeded {deadline} deadline', result.stderr)
                     finally:
                         server.shutdown()
                         thread.join()

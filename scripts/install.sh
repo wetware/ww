@@ -669,7 +669,7 @@ metadata = {f"/ipfs/{release}/{name}": limit for name, limit in
 total_seconds, idle_seconds = 300, 30
 
 def expired(signum, frame):
-    raise TimeoutError("native Kubo transfer deadline exceeded")
+    raise TimeoutError()
 
 class KuboReply(http.client.HTTPResponse):
     # HTTPResponse normally discards chunked trailers. Kubo can report an error
@@ -706,7 +706,7 @@ class ReleaseReads(http.server.BaseHTTPRequestHandler):
         def arm():
             remaining = end - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("native Kubo transfer exceeded total deadline")
+                raise TimeoutError()
             signal.setitimer(signal.ITIMER_REAL, min(idle_seconds, remaining))
 
         conn_type = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
@@ -746,6 +746,9 @@ class ReleaseReads(http.server.BaseHTTPRequestHandler):
                 arm()
             self.wfile.write(b"0\r\n\r\n")
         except (OSError, ValueError, http.client.HTTPException) as error:
+            if isinstance(error, TimeoutError):
+                deadline = "total" if time.monotonic() >= end else "no-progress"
+                error = f"native Kubo transfer exceeded {deadline} deadline"
             print(f"Native Kubo transfer failed: {error}", file=sys.stderr)
             # A missing final chunk makes a failure after headers visible to R1.
             if not sent:
