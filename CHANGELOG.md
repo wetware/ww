@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Limit WAGI ingress to 64 concurrent requests and 64 MiB of buffered request
+  bodies. A disconnected request retains its slot through Cell cleanup.
+
 - Keep live Vat connections charged across Host listener replacement. An
   authenticated connection holds its slot through RPC teardown.
 

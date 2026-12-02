@@ -51,7 +51,14 @@ impl ConnectionBudget {
     }
 }
 
-pub struct ConnectionPermit(#[allow(dead_code)] OwnedSemaphorePermit);
+pub struct ConnectionPermit(OwnedSemaphorePermit);
+
+impl ConnectionPermit {
+    /// Retire the slot when a child can no longer certify cleanup.
+    pub(crate) fn forget(self) {
+        self.0.forget();
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidConnectionLimit;

@@ -7,7 +7,7 @@
 //!   HttpListener.listen(executor, "/status", membrane)
 //!     └─ registers route in RouteRegistry
 //!         └─ dispatch_loop receives CgiRequest via mpsc
-//!             └─ spawn_and_run calls executor.spawn(env, membrane)
+//!             └─ spawn_process calls executor.spawn(env, membrane)
 //!                 └─ WAGI cell grafts membrane, returns JSON
 //!
 //! The test supplies the narrow peerId+Stat Membrane that status requires.
@@ -178,6 +178,10 @@ async fn status_cell_via_http_listener_with_narrow_membrane_returns_status() {
                 query: String::new(),
                 headers: Vec::new(),
                 body: Vec::new(),
+                work: rpc::ConnectionBudget::default().try_acquire().unwrap(),
+                body_reservation: std::sync::Arc::new(tokio::sync::Semaphore::new(0))
+                    .try_acquire_many_owned(0)
+                    .unwrap(),
                 response_tx,
             };
             tx.send(cgi_req)

@@ -18,6 +18,8 @@ pub struct CgiRequest {
     pub query: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub work: crate::ConnectionPermit,
+    pub body_reservation: tokio::sync::OwnedSemaphorePermit,
     pub response_tx: oneshot::Sender<CgiResponse>,
 }
 
