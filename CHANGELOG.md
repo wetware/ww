@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Check the Vat registration epoch before handing a bootstrap capability to a
+  new connection. A Terminal from a retired registration rejects new logins.
 - Bind raw outbound negotiations and established `ByteStream` pumps to the
   invoking Cell. Cell cleanup withdraws queued opens, waits for claimed
   negotiations, and joins both pumps even when another holder retains the
