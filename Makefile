@@ -29,7 +29,7 @@ P3_ROUTING := --allow-import wetware:routing/key@0.1.0
 .PHONY: agent-skills
 .PHONY: fhs verify-fhs package-check
 
-all: try-publish-std examples
+all: examples
 	$(MAKE) host
 
 # --- Host --------------------------------------------------------------------
@@ -213,8 +213,7 @@ p3-snap-hello-rs:
 		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK)
 
 # --- Publish std namespace to IPFS ------------------------------------------
-# CI-only: assembles the ww namespace tree, publishes to IPFS, writes CID.
-# Local builds skip this — empty CID triggers HostPathLoader fallback.
+# Explicit developer target to import the namespace tree and write its CID.
 #
 # Usage:
 #   make publish-std                    # publish and write CID, without pinning
@@ -225,10 +224,7 @@ p3-snap-hello-rs:
 
 IPNS_KEY ?=
 
-# Best-effort publish: runs as part of `make all`. If Kubo isn't running,
-# the build continues without a CID (HostPathLoader fallback).
-# IPNS publication is Host-owned and requires explicit namespace configuration
-# plus the daemon republisher. This build target only imports the tree.
+# Best-effort wrapper for callers that allow publication to fail.
 try-publish-std: fhs
 	@$(MAKE) publish-std 2>/dev/null \
 		&& echo "  std namespace published to IPFS (host IPNS publish is daemon-owned)" \
