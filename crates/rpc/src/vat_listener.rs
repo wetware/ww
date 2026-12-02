@@ -66,12 +66,30 @@ pub struct VatListenerImpl {
     login_timeout: Duration,
 }
 
+impl crate::NetworkState {
+    pub(crate) fn vat_listener(
+        &self,
+        stream_control: libp2p_stream::Control,
+        guard: EpochGuard,
+    ) -> VatListenerImpl {
+        VatListenerImpl::new_with_budget(stream_control, guard, self.vat_budget.clone())
+    }
+}
+
 impl VatListenerImpl {
     pub fn new(stream_control: libp2p_stream::Control, guard: EpochGuard) -> Self {
+        Self::new_with_budget(stream_control, guard, inbound_connection_budget())
+    }
+
+    fn new_with_budget(
+        stream_control: libp2p_stream::Control,
+        guard: EpochGuard,
+        budget: ConnectionBudget,
+    ) -> Self {
         Self {
             stream_control,
             guard,
-            budget: inbound_connection_budget(),
+            budget,
             login_timeout: terminal_login_timeout(),
         }
     }
@@ -279,13 +297,13 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                             service = protocol.as_str(),
                         );
                         tokio::task::spawn_local(async move {
-                            let _permit = permit;
                             match handle_authenticated_vat_connection(
                                 terminal.client,
                                 stream,
                                 &protocol,
                                 granted_rx,
                                 login_timeout,
+                                permit,
                             )
                             .await
                             {
@@ -331,11 +349,13 @@ async fn handle_authenticated_vat_connection(
     protocol: &str,
     granted_rx: tokio::sync::oneshot::Receiver<()>,
     login_timeout: Duration,
+    permit: crate::ConnectionPermit,
 ) -> AuthenticatedConnectionOutcome {
     let (reader, writer) = Box::pin(stream).split();
     let network = VatNetwork::new(reader, writer, Side::Server, Default::default());
     let rpc_system = RpcSystem::new(Box::new(network), Some(bootstrap_cap));
-    let mut rpc_system = crate::managed_rpc::ManagedRpc::spawn(rpc_system);
+    let mut rpc_system =
+        crate::managed_rpc::ManagedRpc::spawn_with_permit(rpc_system, Some(permit));
     let deadline = tokio::time::sleep(login_timeout);
     tokio::pin!(deadline);
 
@@ -466,6 +486,7 @@ mod tests {
                     "deadline-tie",
                     granted_rx,
                     Duration::ZERO,
+                    ConnectionBudget::new(1).unwrap().try_acquire().unwrap(),
                 )
                 .await;
 
@@ -478,3 +499,6 @@ mod tests {
             .await;
     }
 }
+
+#[cfg(test)]
+mod replacement_tests;

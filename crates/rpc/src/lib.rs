@@ -173,6 +173,8 @@ pub enum NatReachability {
 
 #[derive(Clone, Debug)]
 pub struct NetworkState {
+    // Root grafts and replacement epochs share the Host's Vat admission budget.
+    vat_budget: ConnectionBudget,
     local_peer_id: Arc<[u8]>,
     inner: Arc<RwLock<NetworkSnapshot>>,
     listen_addr_notify: Arc<Notify>,
@@ -202,6 +204,7 @@ impl NetworkState {
             nat_probe_events: Vec::new(),
         };
         Self {
+            vat_budget: inbound_connection_budget(),
             local_peer_id: peer_id.into(),
             inner: Arc::new(RwLock::new(snapshot)),
             listen_addr_notify: Arc::new(Notify::new()),

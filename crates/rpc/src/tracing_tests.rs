@@ -334,7 +334,7 @@ async fn tracing_interleaved_pumps_keep_task_context_through_cancellation() {
     assert!(state.entered.is_empty());
 }
 
-fn memory_swarm() -> libp2p::Swarm<libp2p_stream::Behaviour> {
+pub(super) fn memory_swarm() -> libp2p::Swarm<libp2p_stream::Behaviour> {
     use libp2p::Transport;
     let identity = libp2p::identity::Keypair::generate_ed25519();
     let transport = libp2p::core::transport::MemoryTransport::default()

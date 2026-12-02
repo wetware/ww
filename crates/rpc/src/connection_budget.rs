@@ -9,7 +9,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub const DEFAULT_MAX_INBOUND_CONNECTIONS: usize = 64;
 pub const DEFAULT_TERMINAL_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ConnectionBudget {
     semaphore: Arc<Semaphore>,
     capacity: usize,
