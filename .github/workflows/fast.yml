@@ -347,6 +347,20 @@ jobs:
       if: github.event_name != 'workflow_dispatch'
       run: make test-guest-session-cancel
 
+    - name: Test recursive attenuation through real Wasm
+      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      shell: bash
+      env:
+        WW_USE_PREBUILT_AUTHORITY_PROBE: "1"
+      run: |
+        set -euo pipefail
+        make authority-probe
+        case_name=attenuated_runtime_recursively_denies_returned_executor_through_real_wasm
+        log="$RUNNER_TEMP/recursive-attenuation.log"
+        cargo test --locked -p ww --test child_authority_confinement -- \
+          --exact "$case_name" --format pretty --color never | tee "$log"
+        grep -Fxq "test $case_name ... ok" "$log"
+
   test:
     name: Test
     needs: [lockfiles, fmt, clippy, solidity, fast-rust, fast-p3, fuzz-corpus, test-stdlib, test-architecture-map]
