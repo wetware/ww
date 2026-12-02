@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Keep live Vat connections charged across Host listener replacement. An
+  authenticated connection holds its slot through RPC teardown.
+
 - Limit concurrent login proofs to two per Terminal and 64 per process.
   Excess logins return `overloaded` before the Terminal calls the signer.
 
