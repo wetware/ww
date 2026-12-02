@@ -19,6 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Build the Host, FHS and examples with plain `make` without publishing the
+  std namespace. Use `make publish-std` to publish it explicitly (#847).
 - Require PID0 to export `wetware:kernel-runtime/boot@2.0.0`. The Host commits
   readiness after service installation succeeds and reports typed boot errors (#903).
 - Verify that queued filesystem work retains Host logical and foreground
