@@ -1,9 +1,9 @@
 # Artifact runtime. Supply canonical fhs/ and ww-amd64 / ww-arm64.
 # The cc runtime supports both GNU release targets and the x86_64 musl binary.
-FROM busybox:1.37 AS home
+FROM busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec AS home
 RUN mkdir -p /home/ww/.ww && chown -R 1000:1000 /home/ww
 
-FROM gcr.io/distroless/cc-debian13
+FROM gcr.io/distroless/cc-debian13@sha256:e8343d4a7da8bb210df0c3ea29de38bbadbba6c773bed0cd8bde506fca3a5c44
 
 ARG TARGETARCH
 

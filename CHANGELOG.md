@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Pin release workflow actions and cross-build inputs. Verify the Cap’n Proto
+  source archive before extracting it on native and cross-build paths.
+
 - Bind raw outbound negotiations and established `ByteStream` pumps to the
   invoking Cell. Cell cleanup withdraws queued opens, waits for claimed
   negotiations, and joins both pumps even when another holder retains the
