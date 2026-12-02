@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   new connection. A Terminal from a retired registration rejects new logins.
 - Pin release workflow actions and cross-build inputs. Verify the Cap’n Proto
   source archive before extracting it on native and cross-build paths.
+- Verify UnixFS blocks before returning image directory entries or file bytes to a
+  Cell. Disk-cached listings undergo the same verification as live listings.
 
 - Bind raw outbound negotiations and established `ByteStream` pumps to the
   invoking Cell. Cell cleanup withdraws queued opens, waits for claimed

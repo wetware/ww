@@ -1994,12 +1994,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const PREPARATION_REQUESTS: [&str; 9] = [
+    const PREPARATION_REQUESTS: [&str; 10] = [
         "/api/v0/pin/add",
         "/api/v0/block/get",
         "/api/v0/block/get",
         "/api/v0/dag/import",
-        "/api/v0/ls",
+        "/api/v0/block/get", // prewarm root
+        "/api/v0/block/get", // classify boot directory
         "/api/v0/block/get",
         "/api/v0/block/get",
         "/api/v0/block/get",
@@ -2305,11 +2306,12 @@ mod tests {
                 "/api/v0/block/get",
                 "/api/v0/block/get",
                 "/api/v0/dag/import",
-                "/api/v0/ls",
+                "/api/v0/block/get",
                 "/api/v0/block/get",
                 "/api/v0/block/get",
                 "/api/v0/dag/import",
-                "/api/v0/ls",
+                "/api/v0/block/get",
+                "/api/v0/block/get",
                 "/api/v0/block/get",
                 "/api/v0/block/get",
                 "/api/v0/block/get",
@@ -2406,7 +2408,7 @@ mod tests {
                 ("/api/v0/block/get", Some(KERNEL_BLOCKS[0].0)),
                 ("/api/v0/block/get", Some(frozen)),
                 ("/api/v0/dag/import", None),
-                ("/api/v0/ls", Some(old_effective)),
+                ("/api/v0/block/get", Some(old_effective)),
                 ("/api/v0/pin/rm", Some(old_head)),
                 ("/api/v0/pin/rm", Some(old_effective)),
                 ("/api/v0/pin/add", Some(next_root)),
@@ -2414,7 +2416,8 @@ mod tests {
                 ("/api/v0/block/get", Some(KERNEL_BLOCKS[0].0)),
                 ("/api/v0/block/get", Some(frozen)),
                 ("/api/v0/dag/import", None),
-                ("/api/v0/ls", Some(frozen)),
+                ("/api/v0/block/get", Some(frozen)),
+                ("/api/v0/block/get", Some(KERNEL_BLOCKS[0].0)),
                 ("/api/v0/block/get", Some(frozen)),
                 ("/api/v0/block/get", Some(KERNEL_BLOCKS[0].0)),
                 ("/api/v0/block/get", Some(KERNEL_BLOCKS[1].0)),
@@ -2617,10 +2620,6 @@ mod tests {
                 })
                 .expect("CAR header must contain a known fixture root");
             serde_json::json!({"Root":{"Cid":{"/":root},"PinErrorMsg":""}})
-                .to_string()
-                .into_bytes()
-        } else if path.starts_with("/api/v0/ls") {
-            serde_json::json!({"Objects":[{"Links":[]}]})
                 .to_string()
                 .into_bytes()
         } else {
@@ -2838,7 +2837,7 @@ mod tests {
         assert_eq!(epoch_rx.borrow().head, head.bytes());
         assert_eq!(epoch_rx.borrow().root, Some(head.cid));
         assert_eq!(*tree.root_cid(), head.cid);
-        assert_eq!(calls.load(Ordering::SeqCst), 9);
+        assert_eq!(calls.load(Ordering::SeqCst), PREPARATION_REQUESTS.len());
         assert!(deployment
             .replace_queued_before_launch()
             .await
@@ -3369,8 +3368,6 @@ mod tests {
                             .windows(root.to_bytes().len())
                             .any(|part| part == root.to_bytes()));
                         ("200 OK", serde_json::json!({"Root":{"Cid":{"/":root.to_string()},"PinErrorMsg":""}}).to_string().into_bytes())
-                    } else if path.starts_with("/api/v0/ls") {
-                        ("200 OK", br#"{"Objects":[{"Links":[]}]}"#.to_vec())
                     } else {
                         assert!(
                             path.starts_with("/api/v0/pin/add"),
@@ -4089,7 +4086,7 @@ mod tests {
         assert!(matches!(outcome, Outcome::Replaced { new_epoch: 1, .. }));
         assert_eq!(tree.root_cid().as_ref(), &ROOT.parse::<Cid>().unwrap());
         assert_eq!(deployment.current_epoch().root, Some(ROOT.parse().unwrap()));
-        assert_eq!(calls.load(Ordering::SeqCst), 9);
+        assert_eq!(calls.load(Ordering::SeqCst), PREPARATION_REQUESTS.len());
         shutdown_tx.send(()).unwrap();
         server.await.unwrap();
     }
@@ -4163,7 +4160,7 @@ mod tests {
         };
 
         assert!(matches!(outcome, Outcome::Authoritative { epoch: 0, .. }));
-        assert_eq!(calls.load(Ordering::SeqCst), 10);
+        assert_eq!(calls.load(Ordering::SeqCst), PREPARATION_REQUESTS.len() + 1);
 
         let (running, _result_tx, _terminate_rx) = test_running_generation();
         {
@@ -4176,7 +4173,7 @@ mod tests {
             }
         }
         assert!(deployment.speculation.is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 10);
+        assert_eq!(calls.load(Ordering::SeqCst), PREPARATION_REQUESTS.len() + 1);
 
         shutdown_tx.send(()).unwrap();
         server.await.unwrap();
@@ -4192,7 +4189,7 @@ mod tests {
         let (release_first_tx, release_first_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let mut release_first_rx = Some(release_first_rx);
-            for index in 1..=9 {
+            for index in 1..=PREPARATION_REQUESTS.len() {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request = read_request(&mut stream).await;
                 let path = request
@@ -4257,7 +4254,7 @@ mod tests {
 
         assert!(matches!(outcome, Outcome::Replaced { new_epoch: 1, .. }));
         assert_eq!(tree.root_cid().as_ref(), &ROOT.parse::<Cid>().unwrap());
-        assert_eq!(calls.load(Ordering::SeqCst), 9);
+        assert_eq!(calls.load(Ordering::SeqCst), PREPARATION_REQUESTS.len());
         server.await.unwrap();
     }
 
@@ -4337,7 +4334,7 @@ mod tests {
             let transition = deployment.await_generation(running);
             tokio::pin!(transition);
             candidate_tx.send_replace(Some(speculative.bytes()));
-            for _ in 0..9 {
+            for _ in 0..PREPARATION_REQUESTS.len() {
                 tokio::select! {
                     _ = &mut transition => panic!("speculation changed kernel outcome"),
                     _ = next_request(&mut requests) => {}
@@ -4366,13 +4363,18 @@ mod tests {
             };
             assert!(unpin.starts_with("/api/v0/pin/rm"), "{unpin}");
             assert!(unpin.contains(&speculative.cid.to_string()), "{unpin}");
-            for expected in PREPARATION_REQUESTS {
+            // Both roots link to the same boot directory. Prewarm verifies its cached block.
+            for (index, expected) in PREPARATION_REQUESTS
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != 5)
+            {
                 let request = tokio::select! {
                     _ = &mut transition => panic!("replacement activated before teardown"),
                     request = next_request(&mut requests) => request,
                 };
-                assert!(request.starts_with(expected), "{request}");
-                if expected == "/api/v0/pin/add" || expected == "/api/v0/ls" {
+                assert!(request.starts_with(*expected), "{request}");
+                if index == 0 || index == 4 {
                     assert!(request.contains(ROOT), "{request}");
                 }
             }
@@ -4382,7 +4384,7 @@ mod tests {
 
         assert!(matches!(outcome, Outcome::Replaced { new_epoch: 1, .. }));
         assert_eq!(tree.root_cid().as_ref(), &ROOT.parse::<Cid>().unwrap());
-        assert_eq!(calls.load(Ordering::SeqCst), 19);
+        assert_eq!(calls.load(Ordering::SeqCst), 2 * PREPARATION_REQUESTS.len());
         shutdown_tx.send(()).unwrap();
         server.await.unwrap();
     }
@@ -4395,7 +4397,7 @@ mod tests {
         let server_calls = calls.clone();
         let (request_tx, mut requests) = mpsc::unbounded_channel();
         let server = tokio::spawn(async move {
-            for index in 1..=12 {
+            for index in 1..=PREPARATION_REQUESTS.len() + 3 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request = read_request(&mut stream).await;
                 let path = request
@@ -4463,7 +4465,7 @@ mod tests {
 
         assert!(matches!(outcome, Outcome::Replaced { new_epoch: 1, .. }));
         assert_eq!(tree.root_cid().as_ref(), &ROOT.parse::<Cid>().unwrap());
-        assert_eq!(calls.load(Ordering::SeqCst), 12);
+        assert_eq!(calls.load(Ordering::SeqCst), PREPARATION_REQUESTS.len() + 3);
         server.await.unwrap();
     }
 
@@ -4477,7 +4479,7 @@ mod tests {
         let (release_first_tx, release_first_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let mut release_first_rx = Some(release_first_rx);
-            for index in 1..=12 {
+            for index in 1..=PREPARATION_REQUESTS.len() + 3 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request = read_request(&mut stream).await;
                 let path = request
@@ -4531,13 +4533,13 @@ mod tests {
             };
             assert!(old_unpin.starts_with("/api/v0/pin/rm"), "{old_unpin}");
             assert!(old_unpin.contains(&first.cid.to_string()), "{old_unpin}");
-            for expected in PREPARATION_REQUESTS {
+            for (index, expected) in PREPARATION_REQUESTS.into_iter().enumerate() {
                 let request = tokio::select! {
                     _ = &mut transition => panic!("candidate changed kernel outcome"),
                     request = next_request(&mut requests) => request,
                 };
                 assert!(request.starts_with(expected), "{request}");
-                if expected == "/api/v0/pin/add" || expected == "/api/v0/ls" {
+                if index == 0 || index == 4 {
                     assert!(request.contains(ROOT), "{request}");
                 }
             }
@@ -4561,7 +4563,7 @@ mod tests {
         let newest_unpin = next_request(&mut requests).await;
         assert!(newest_unpin.starts_with("/api/v0/pin/rm"), "{newest_unpin}");
         assert!(newest_unpin.contains(ROOT), "{newest_unpin}");
-        assert_eq!(calls.load(Ordering::SeqCst), 12);
+        assert_eq!(calls.load(Ordering::SeqCst), PREPARATION_REQUESTS.len() + 3);
         server.await.unwrap();
     }
 

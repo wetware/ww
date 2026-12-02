@@ -8,31 +8,31 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub(super) const MAX_BLOCK_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_BLOCK_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Directory {
+pub(crate) struct Directory {
     pub data: Bytes,
     pub entries: BTreeMap<String, Link>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Link {
+pub(crate) struct Link {
     pub cid: Cid,
     pub size: u64,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct File {
+pub(crate) struct File {
     pub inline_size: u64,
     pub logical_size: u64,
     pub links: Vec<FileLink>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct FileLink {
+pub(crate) struct FileLink {
     pub cid: Cid,
     pub size: u64,
     pub logical_size: u64,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum Node {
+pub(crate) enum Node {
     Directory(Directory),
     File { file: File, size: u64 },
     Raw { logical_size: u64, size: u64 },
@@ -180,7 +180,7 @@ fn inline_metadata(bytes: &[u8]) -> Result<UnixFs> {
 }
 
 /// Read inline content after strict DAG-PB validation, allowing UnixFS metadata.
-pub(super) fn file_inline(bytes: &[u8]) -> Result<Bytes> {
+pub(crate) fn file_inline(bytes: &[u8]) -> Result<Bytes> {
     Ok(inline_metadata(bytes)?.data.unwrap_or_default())
 }
 
@@ -221,7 +221,7 @@ pub(super) fn verify_cid(cid: &Cid, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn decode(cid: &Cid, bytes: Vec<u8>) -> Result<Node> {
+pub(crate) fn decode(cid: &Cid, bytes: Vec<u8>) -> Result<Node> {
     verify_cid(cid, &bytes)?;
     if cid.codec() != 0x70 {
         bail!("expected DAG-PB UnixFS block, got codec {}", cid.codec());
