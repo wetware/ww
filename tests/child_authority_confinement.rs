@@ -12,6 +12,7 @@ mod ticked_executor;
 mod support;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -19,6 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use capnp::capability::{FromClientHook, Promise};
+use capnp::traits::HasTypeId;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
@@ -861,6 +863,191 @@ struct CancellationTrackedRuntime {
 struct GatedBytecodeCidExecutor {
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+}
+
+struct RecipientSigner(libp2p::identity::Keypair);
+
+#[allow(refining_impl_trait)]
+impl authority::auth_capnp::signer::Server for RecipientSigner {
+    async fn sign(
+        self: capnp::capability::Rc<Self>,
+        params: authority::auth_capnp::signer::SignParams,
+        mut results: authority::auth_capnp::signer::SignResults,
+    ) -> capnp::Result<()> {
+        let params = params.get()?;
+        let payload = [
+            params.get_nonce().to_be_bytes(),
+            params.get_epoch_seq().to_be_bytes(),
+        ]
+        .concat();
+        let domain = auth::SigningDomain::terminal_membrane();
+        let envelope = libp2p::core::SignedEnvelope::new(
+            &self.0,
+            domain.as_str().into(),
+            domain.payload_type().to_vec(),
+            payload,
+        )
+        .map_err(|error| capnp::Error::failed(error.to_string()))?;
+        results.get().set_sig(&envelope.into_protobuf_encoding());
+        Ok(())
+    }
+}
+
+fn recipient_signer() -> ([u8; 32], authority::auth_capnp::signer::Client) {
+    let keypair = libp2p::identity::Keypair::generate_ed25519();
+    let key = keypair
+        .public()
+        .try_into_ed25519()
+        .expect("generated Ed25519 key")
+        .to_bytes();
+    (key, capnp_rpc::new_client(RecipientSigner(keypair)))
+}
+
+struct SpawnRequestHandshake {
+    calls: Rc<Cell<u32>>,
+    request_ready: Arc<tokio::sync::Notify>,
+    release_request: Arc<tokio::sync::Notify>,
+    post_revoke_ready: Arc<tokio::sync::Notify>,
+    release_post_revoke: Arc<tokio::sync::Notify>,
+}
+
+struct CountingExecutor {
+    inner: system_capnp::executor::Client,
+    spawns: Rc<Cell<u32>>,
+}
+
+#[allow(refining_impl_trait)]
+impl system_capnp::executor::Server for CountingExecutor {
+    fn spawn(
+        self: capnp::capability::Rc<Self>,
+        params: system_capnp::executor::SpawnParams,
+        mut results: system_capnp::executor::SpawnResults,
+    ) -> Promise<(), capnp::Error> {
+        self.spawns.set(self.spawns.get() + 1);
+        let inner = self.inner.clone();
+        Promise::from_future(async move {
+            let params = params.get()?;
+            let mut request = inner.spawn_request();
+            request.get().set_args(params.get_args()?)?;
+            request.get().set_env(params.get_env()?)?;
+            request.get().set_membrane(params.get_membrane()?);
+            request.get().set_fuel_policy(params.get_fuel_policy()?)?;
+            request.get().set_pipe_stderr(params.get_pipe_stderr());
+            let response = request.send().promise.await?;
+            results.get().set_process(response.get()?.get_process()?);
+            Ok(())
+        })
+    }
+}
+
+#[allow(refining_impl_trait)]
+impl system_capnp::runtime::Server for SpawnRequestHandshake {
+    async fn load(
+        self: capnp::capability::Rc<Self>,
+        _params: system_capnp::runtime::LoadParams,
+        _results: system_capnp::runtime::LoadResults,
+    ) -> Result<(), capnp::Error> {
+        let call = self.calls.get() + 1;
+        self.calls.set(call);
+        if call == 1 {
+            self.request_ready.notify_one();
+            self.release_request.notified().await;
+        } else {
+            self.post_revoke_ready.notify_one();
+            self.release_post_revoke.notified().await;
+        }
+        Ok(())
+    }
+}
+
+struct HeldChildHandshake {
+    child_started: Arc<tokio::sync::Notify>,
+    child_call_active: Rc<Cell<bool>>,
+}
+
+struct ChildCallGuard {
+    active: Rc<Cell<bool>>,
+}
+
+impl Drop for ChildCallGuard {
+    fn drop(&mut self) {
+        self.active.set(false);
+    }
+}
+
+#[allow(refining_impl_trait)]
+impl system_capnp::runtime::Server for HeldChildHandshake {
+    async fn load(
+        self: capnp::capability::Rc<Self>,
+        _params: system_capnp::runtime::LoadParams,
+        _results: system_capnp::runtime::LoadResults,
+    ) -> Result<(), capnp::Error> {
+        self.child_call_active.set(true);
+        let _active = ChildCallGuard {
+            active: self.child_call_active.clone(),
+        };
+        self.child_started.notify_one();
+        std::future::pending::<()>().await;
+        unreachable!("the retained child handshake ends only when the child stops")
+    }
+}
+
+async fn issue_recipient_executor(
+    executor: system_capnp::executor::Client,
+    epoch_rx: watch::Receiver<authority::Epoch>,
+) -> (
+    authority::KeyMethodAuthorization,
+    [u8; 32],
+    system_capnp::executor::Client,
+) {
+    let session = test_membrane(
+        FixedAuthority::default(),
+        &[Grant {
+            name: "bound-executor".into(),
+            cap: executor.client,
+        }],
+    )
+    .expect("recipient session membrane");
+    let (key, signer) = recipient_signer();
+    let methods = HashSet::from([
+        membrane::MethodKey::new(system_capnp::membrane::Client::TYPE_ID, 0),
+        membrane::MethodKey::new(system_capnp::executor::Client::TYPE_ID, 0),
+    ]);
+    let authorization = authority::KeyMethodAuthorization::new(
+        epoch_rx.clone(),
+        [(key, "executor".into(), methods)],
+    );
+    let terminal: authority::auth_capnp::terminal::Client<
+        authority::auth_capnp::opaque_session::Owned,
+    > = capnp_rpc::new_client(authority::TerminalServer::with_policy(
+        Box::new(authorization.clone()),
+        session.cast_to(),
+        auth::SigningDomain::terminal_membrane(),
+        epoch_rx,
+    ));
+    let mut login = terminal.login_request();
+    login.get().set_signer(signer);
+    let login = login.send().promise.await.expect("recipient login RPC");
+    let login = login.get().expect("recipient login results");
+    assert_eq!(
+        login.get_status().expect("known login status"),
+        authority::auth_capnp::LoginStatus::Granted
+    );
+    let session: system_capnp::membrane::Client =
+        login.get_session().expect("recipient session").cast_to();
+    let graft = session
+        .graft_request()
+        .send()
+        .promise
+        .await
+        .expect("recipient graft RPC");
+    let graft = graft.get().expect("recipient graft results");
+    let executor = authority::get_extra(
+        &graft.get_extras().expect("recipient extras"),
+        "bound-executor",
+    )
+    .expect("guarded recipient Executor");
+    (authorization, key, executor)
 }
 
 #[allow(refining_impl_trait)]
@@ -1913,6 +2100,141 @@ fn epoch_revocation_rejects_an_in_flight_production_p3_capability_call() {
         assert!(
             registry.read().expect("route registry lock").is_empty(),
             "stale in-flight listen call installed a route"
+        );
+    });
+}
+
+#[test]
+fn recipient_revocation_rejects_spawn_prepared_before_revoke_through_real_wasm() {
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&tokio::runtime::Runtime::new().unwrap(), async {
+        let harness = harness(&probe_bytes()).await;
+        let spawns = Rc::new(Cell::new(0));
+        let counting_executor: system_capnp::executor::Client =
+            capnp_rpc::new_client(CountingExecutor {
+                inner: harness.executor.clone(),
+                spawns: spawns.clone(),
+            });
+        let recipient_epoch = authority::Epoch {
+            seq: 7,
+            head: b"recipient-host".to_vec(),
+            root: None,
+        };
+        let (_recipient_epoch_tx, recipient_epoch_rx) = watch::channel(recipient_epoch);
+        let (authorization, recipient_key, guarded_executor) =
+            issue_recipient_executor(counting_executor, recipient_epoch_rx).await;
+
+        let request_ready = Arc::new(tokio::sync::Notify::new());
+        let release_request = Arc::new(tokio::sync::Notify::new());
+        let post_revoke_ready = Arc::new(tokio::sync::Notify::new());
+        let release_post_revoke = Arc::new(tokio::sync::Notify::new());
+        let handshake_calls = Rc::new(Cell::new(0));
+        let handshake: system_capnp::runtime::Client =
+            capnp_rpc::new_client(SpawnRequestHandshake {
+                calls: handshake_calls.clone(),
+                request_ready: request_ready.clone(),
+                release_request: release_request.clone(),
+                post_revoke_ready: post_revoke_ready.clone(),
+                release_post_revoke: release_post_revoke.clone(),
+            });
+        let child_started = Arc::new(tokio::sync::Notify::new());
+        let child_call_active = Rc::new(Cell::new(false));
+        let child_handshake: system_capnp::runtime::Client =
+            capnp_rpc::new_client(HeldChildHandshake {
+                child_started: child_started.clone(),
+                child_call_active: child_call_active.clone(),
+            });
+        let grants = [
+            Grant {
+                name: "bound-executor".into(),
+                cap: guarded_executor.client,
+            },
+            Grant {
+                name: "request-gate".into(),
+                cap: handshake.client,
+            },
+            Grant {
+                name: "child-gate".into(),
+                cap: child_handshake.client,
+            },
+        ];
+
+        let ready = request_ready.notified();
+        let started = child_started.notified();
+        let guest = spawn_probe(&harness.executor, "recipient-revoked-spawn", &[], &grants)
+            .await
+            .expect("spawn recipient revocation probe");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(ready, started)
+        })
+        .await
+        .expect("guest did not start its child and prepare the second spawn request");
+        assert_eq!(
+            spawns.get(),
+            1,
+            "the active recipient grant must dispatch the first spawn"
+        );
+        assert!(
+            child_call_active.get(),
+            "the first child must be running before recipient revocation"
+        );
+
+        assert!(
+            authorization.revoke(&recipient_key),
+            "recipient grant must remain registered until explicit revocation"
+        );
+        release_request.notify_one();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            post_revoke_ready.notified(),
+        )
+        .await
+        .expect("guest did not acknowledge second-spawn revocation");
+        assert_eq!(
+            spawns.get(),
+            1,
+            "the revoked second spawn must not reach the underlying Executor"
+        );
+        assert!(
+            child_call_active.get(),
+            "the first child must continue while the guest retains its Process"
+        );
+        release_post_revoke.notify_one();
+
+        let stdout = guest
+            .stdout_request()
+            .send()
+            .promise
+            .await
+            .expect("probe stdout RPC")
+            .get()
+            .expect("probe stdout results")
+            .get_stream()
+            .expect("probe stdout stream");
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), read_all(stdout))
+            .await
+            .expect("recipient revocation probe timed out")
+            .expect("read recipient revocation probe");
+        let report: Value = serde_json::from_slice(&output).expect("revocation probe JSON");
+        assert_eq!(report["mode"], "recipient-revoked-spawn");
+        assert_eq!(report["first_spawn"], true);
+        assert_eq!(report["second_spawn"], false);
+        assert!(
+            report["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(membrane::REVOKED_MARKER)),
+            "guest did not receive the revocation error: {report}"
+        );
+        assert_eq!(
+            handshake_calls.get(),
+            2,
+            "guest must acknowledge the rejected spawn while retaining the first Process"
+        );
+        assert_eq!(
+            spawns.get(),
+            1,
+            "no second child may be created after recipient revocation"
         );
     });
 }
