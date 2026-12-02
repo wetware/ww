@@ -102,7 +102,7 @@ impl EpochGuardedHttpProxy {
         })
     }
 
-    /// Extract headers from a Cap'n Proto header list into a vec of (name, value) pairs.
+    /// Omit Host so the HTTP transport derives authority from each authorized URI.
     fn extract_headers(
         headers: capnp::struct_list::Reader<'_, http_capnp::header::Owned>,
     ) -> Result<Vec<(String, String)>, capnp::Error> {
@@ -114,6 +114,9 @@ impl EpochGuardedHttpProxy {
                 .to_str()
                 .map_err(|e| capnp::Error::failed(e.to_string()))?
                 .to_string();
+            if name.eq_ignore_ascii_case("host") {
+                continue;
+            }
             let value = h
                 .get_value()?
                 .to_str()
@@ -212,10 +215,10 @@ impl http_capnp::http_client::Server for EpochGuardedHttpProxy {
             .to_str()
             .map_err(|e| capnp::Error::failed(e.to_string())));
 
-        pry!(self.validate_request(url_str));
+        let url = pry!(self.validate_request(url_str));
 
         let req_headers = pry!(Self::extract_headers(pry!(reader.get_headers())));
-        let mut builder = self.client.get(url_str);
+        let mut builder = self.client.get(url);
         for (name, value) in &req_headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
@@ -240,12 +243,12 @@ impl http_capnp::http_client::Server for EpochGuardedHttpProxy {
             .to_str()
             .map_err(|e| capnp::Error::failed(e.to_string())));
 
-        pry!(self.validate_request(url_str));
+        let url = pry!(self.validate_request(url_str));
 
         let req_headers = pry!(Self::extract_headers(pry!(reader.get_headers())));
         let body_bytes = pry!(reader.get_body()).to_vec();
 
-        let mut builder = self.client.post(url_str).body(body_bytes);
+        let mut builder = self.client.post(url).body(body_bytes);
         for (name, value) in &req_headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
@@ -267,7 +270,7 @@ mod tests {
     use authority::epoch::Epoch;
     use std::error::Error;
     use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::watch;
     use tokio::task::JoinHandle;
@@ -331,7 +334,7 @@ mod tests {
 
     impl TestServer {
         async fn spawn(
-            handler: impl Fn(String) -> TestResponse + Send + Sync + 'static,
+            handler: impl Fn(&str, &str) -> TestResponse + Send + Sync + 'static,
         ) -> std::io::Result<Self> {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let base_url = format!("http://{}", listener.local_addr()?);
@@ -364,18 +367,22 @@ mod tests {
 
     async fn serve_connection<F>(mut stream: TcpStream, handler: Arc<F>) -> std::io::Result<()>
     where
-        F: Fn(String) -> TestResponse + Send + Sync + 'static,
+        F: Fn(&str, &str) -> TestResponse + Send + Sync + 'static,
     {
-        let mut buf = [0_u8; 2048];
-        let n = stream.read(&mut buf).await?;
-        let request = String::from_utf8_lossy(&buf[..n]);
+        let mut reader = BufReader::new(&mut stream);
+        let mut request = String::new();
+        loop {
+            let count = reader.read_line(&mut request).await?;
+            if count == 0 || request.ends_with("\r\n\r\n") {
+                break;
+            }
+        }
         let path = request
             .lines()
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or("/")
-            .to_string();
-        let response = handler(path);
+            .unwrap_or("/");
+        let response = handler(path, &request);
         let reason = match response.status {
             200 => "OK",
             302 => "Found",
@@ -418,8 +425,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rpc_authority_and_application_headers_follow_each_authorized_url() {
+        let (seen, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let final_seen = seen.clone();
+        let target = TestServer::spawn(move |_, head| {
+            final_seen.send(head.to_owned()).unwrap();
+            TestResponse::ok("done")
+        })
+        .await
+        .unwrap();
+        let location = target.url("/final");
+        let start = TestServer::spawn(move |_, head| {
+            seen.send(head.to_owned()).unwrap();
+            TestResponse::redirect(location.clone())
+        })
+        .await
+        .unwrap();
+
+        let client: http_capnp::http_client::Client =
+            capnp_rpc::new_client(test_proxy(vec!["127.0.0.1".into()]));
+        let url = start.url("/start");
+        let mut get = client.get_request();
+        get.get().set_url(&url);
+        set_fixture_headers(get.get().init_headers(2));
+        assert_eq!(
+            get.send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_status(),
+            200
+        );
+
+        let mut post = client.post_request();
+        post.get().set_url(&url);
+        post.get().set_body(b"request");
+        set_fixture_headers(post.get().init_headers(2));
+        assert_eq!(
+            post.send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_status(),
+            200
+        );
+
+        // A 302 changes POST to GET. The production client enables HTTP/1.1.
+        for (server, request_line) in [
+            (&start, "GET /start HTTP/1.1"),
+            (&target, "GET /final HTTP/1.1"),
+            (&start, "POST /start HTTP/1.1"),
+            (&target, "GET /final HTTP/1.1"),
+        ] {
+            let head = received.try_recv().unwrap();
+            assert_eq!(head.lines().next(), Some(request_line));
+            let fields: Vec<_> = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .collect();
+            let hosts: Vec<_> = fields
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+                .map(|(_, value)| value.trim())
+                .collect();
+            assert_eq!(hosts, [server.base_url.strip_prefix("http://").unwrap()]);
+            assert!(fields
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("x-trace-id")
+                    && value.trim() == "fixture"));
+        }
+    }
+
+    fn set_fixture_headers(
+        mut headers: capnp::struct_list::Builder<'_, http_capnp::header::Owned>,
+    ) {
+        let mut host = headers.reborrow().get(0);
+        host.set_name("hOsT");
+        host.set_value("guest.invalid");
+        let mut trace = headers.get(1);
+        trace.set_name("x-trace-id");
+        trace.set_value("fixture");
+    }
+
+    #[tokio::test]
     async fn follows_allowed_redirect() {
-        let server = TestServer::spawn(|path| match path.as_str() {
+        let server = TestServer::spawn(|path, _| match path {
             "/start" => TestResponse::redirect("/final"),
             "/final" => TestResponse::ok("final body"),
             _ => TestResponse {
@@ -440,7 +534,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_redirect_to_disallowed_host() {
-        let server = TestServer::spawn(|path| match path.as_str() {
+        let server = TestServer::spawn(|path, _| match path {
             "/start" => TestResponse::redirect("http://127.0.0.2/blocked"),
             _ => TestResponse::ok("unexpected"),
         })
@@ -463,7 +557,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_redirects_after_max_depth() {
-        let server = TestServer::spawn(|_| TestResponse::redirect("/loop"))
+        let server = TestServer::spawn(|_, _| TestResponse::redirect("/loop"))
             .await
             .unwrap();
         let proxy = test_proxy(vec!["127.0.0.1".into()]);
@@ -483,7 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_redirect_to_non_http_scheme() {
-        let server = TestServer::spawn(|path| match path.as_str() {
+        let server = TestServer::spawn(|path, _| match path {
             "/start" => TestResponse::redirect("ftp://127.0.0.1/blocked"),
             _ => TestResponse::ok("unexpected"),
         })

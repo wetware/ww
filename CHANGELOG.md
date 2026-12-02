@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Derive the outbound HTTP request authority from the grant-checked URL on
+  the initial request and each redirect. The Host ignores guest `Host` headers.
+
 - Keep live Vat connections charged across Host listener replacement. An
   authenticated connection holds its slot through RPC teardown.
 
