@@ -19,6 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Regenerate the static deployment-test kernel fixture with
+  `wetware:kernel-runtime/boot@2.0.0` and retain explicit boot-v1 rejection coverage.
 - Cover recipient revocation through a real guest RPC connection. A child
   admitted before revocation remains live, while a later spawn prepared before
   revocation and sent afterward is rejected before `Executor` dispatch (#932).
