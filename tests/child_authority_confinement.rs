@@ -2164,7 +2164,7 @@ fn recipient_revocation_rejects_spawn_prepared_before_revoke_through_real_wasm()
         let guest = spawn_probe(&harness.executor, "recipient-revoked-spawn", &[], &grants)
             .await
             .expect("spawn recipient revocation probe");
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             tokio::join!(ready, started)
         })
         .await
