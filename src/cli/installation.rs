@@ -323,7 +323,7 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
     };
     let state = Receipt::read(&root)?;
     let _fhs = lock.exclusive_fhs()?;
-    ensure!(selected.is_some() || args.payload.is_some() || state.is_some(), "automatic release discovery awaits trusted channel provisioning; use ww install --release <CID> or the authenticated shell bootstrap");
+    ensure!(args.release.release.is_some() || args.payload.is_some() || state.is_some(), "automatic release discovery awaits trusted channel provisioning; use ww install --release <CID> or the authenticated shell bootstrap");
     let current = std::env::current_exe()?.canonicalize()?;
     let native = if args.release.release.is_some() {
         selected
@@ -343,16 +343,11 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
         let kernel = ww::packaging::read_payload(&payload.join("boot/kernel.wasm"))?;
         let status = ww::packaging::read_payload(&payload.join("bin/status.wasm"))?;
         (kernel, status)
-    } else if state.is_some() {
+    } else {
         installed_fhs(&root)?;
         (
             std::fs::read(root.join(SOFTWARE[1]))?,
             std::fs::read(root.join(SOFTWARE[2]))?,
-        )
-    } else {
-        (
-            super::EMBEDDED_KERNEL.to_vec(),
-            super::EMBEDDED_STATUS.to_vec(),
         )
     };
     let bytes = [native, kernel, status];

@@ -31,8 +31,6 @@ Rust/Cargo 1.100 migration is separate follow-up work:
   `crates/rpc/src/managed_rpc.rs`.
 - Resolve the `NetworkBehaviour` derive's unreachable conversion in `src/host.rs`
   without suppressing diagnostics or removing connection limits.
-- Update `tests/test_build_payloads.py` to locate the current build-script
-  executable across the Cargo build-layout change.
 
 Validate that migration with strict workspace Clippy, the workspace test-binary
 build, and `make package-check`. Retain `--locked` and `-D warnings`.

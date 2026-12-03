@@ -103,59 +103,6 @@ fn main() {
     };
     println!("cargo:rustc-env=WW_STD_CID={std_cid_value}");
     println!("cargo:rerun-if-changed={}", std_cid_file.display());
-
-    // Check for WASM files that will be embedded via include_bytes!() in release builds.
-    // In debug mode, emit a warning but don't fail (allows iterating on non-WASM code).
-    // In release mode, fail with a clear error message.
-    let embedded_wasm = ["std/kernel/bin/main.wasm", "std/status/bin/status.wasm"];
-    let mut missing = Vec::new();
-    for wasm_path in &embedded_wasm {
-        let full = manifest_path.join(wasm_path);
-        println!("cargo:rerun-if-changed={}", full.display());
-        if !fs::symlink_metadata(&full)
-            .map(|metadata| metadata.file_type().is_file() && metadata.len() > 0)
-            .unwrap_or(false)
-        {
-            missing.push(*wasm_path);
-        }
-    }
-    // Declare expected cfg flags so rustc doesn't warn about unexpected cfgs.
-    for wasm_path in &embedded_wasm {
-        let flag = wasm_path.replace(['/', '.'], "_");
-        println!("cargo:rustc-check-cfg=cfg(has_wasm_{flag})");
-    }
-
-    // Set a cfg flag for each WASM file that exists, so the CLI can
-    // conditionally include_bytes!() only when the files are available.
-    // This avoids writing empty stubs to the source tree (which would
-    // break tests that check file existence to decide whether to skip).
-    for wasm_path in &embedded_wasm {
-        let full = manifest_path.join(wasm_path);
-        if fs::symlink_metadata(&full)
-            .map(|metadata| metadata.file_type().is_file() && metadata.len() > 0)
-            .unwrap_or(false)
-        {
-            // Convert path to a valid cfg identifier: replace / and . with _
-            let flag = wasm_path.replace(['/', '.'], "_");
-            println!("cargo:rustc-cfg=has_wasm_{flag}");
-        }
-    }
-    if !missing.is_empty() {
-        let profile = env::var("PROFILE").unwrap_or_default();
-        let msg = format!(
-            "Missing, empty, or non-regular WASM files for embedding:\n{}\n\nRun `make std` to build them.",
-            missing
-                .iter()
-                .map(|p| format!("  {p}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        if profile == "release" {
-            panic!("{msg}");
-        } else {
-            println!("cargo:warning={msg}");
-        }
-    }
 }
 
 fn emit_git_commit(manifest_path: &Path) {

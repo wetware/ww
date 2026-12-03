@@ -22,19 +22,6 @@ use ww::cell::image;
 use ww::host;
 use ww::ipfs;
 
-// Embedded installation seeds. Runtime PID0 selection reads the effective FHS.
-// build.rs sets cfg flags (has_wasm_*) when each file exists and is non-empty.
-// Debug builds without canonical assets need an explicit installation payload.
-#[cfg(has_wasm_std_kernel_bin_main_wasm)]
-const EMBEDDED_KERNEL: &[u8] = include_bytes!("../../std/kernel/bin/main.wasm");
-#[cfg(not(has_wasm_std_kernel_bin_main_wasm))]
-const EMBEDDED_KERNEL: &[u8] = b"";
-
-#[cfg(has_wasm_std_status_bin_status_wasm)]
-const EMBEDDED_STATUS: &[u8] = include_bytes!("../../std/status/bin/status.wasm");
-#[cfg(not(has_wasm_std_status_bin_status_wasm))]
-const EMBEDDED_STATUS: &[u8] = b"";
-
 /// Return the configured local admin listener, or `None` for the explicit
 /// opt-out sentinel. Keep this normalization separate from socket parsing so
 /// CLI and environment input share one tested disable path.

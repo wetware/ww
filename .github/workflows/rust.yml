@@ -198,7 +198,7 @@ jobs:
       with:
         name: wasm-artifacts
 
-    - name: Check embedded WASI std and test fixtures
+    - name: Check WASI std and test fixtures
       run: |
         test -s std/kernel/bin/main.wasm
         test -s std/status/bin/status.wasm
@@ -377,10 +377,6 @@ jobs:
         prefix-key: pinned-producer-v1
         key: master-${{ matrix.target }}
 
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-      with:
-        name: wasm-artifacts
-
     - name: Build (native)
       if: ${{ !matrix.use_cross }}
       run: cargo build --release --locked --bin ww --target ${{ matrix.target }}
@@ -391,6 +387,10 @@ jobs:
       run: |
         cargo metadata --locked --format-version 1 --manifest-path Cargo.toml > /dev/null
         cross build --release --locked --bin ww --target ${{ matrix.target }}
+
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: wasm-artifacts
 
     - name: Package binary
       run: |
