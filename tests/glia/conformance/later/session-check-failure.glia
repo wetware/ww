@@ -1,0 +1,5 @@
+let keep ignored x = x
+let id = keep ()
+let bad = let _ = id () in id 7
+id (1, 2)
+bad

@@ -149,6 +149,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Support authenticated native Host upgrades and rollback for explicitly
   bootstrapped, receipt-owned ARM64 macOS LaunchAgents. Recovery restores the
   original running or stopped disposition (#740).
+- Record the ratified Glia command ABI, byte I/O and frontend contracts. Add handwritten ABI fixtures and check the source corpus structure in CI (#865, #866).
 - Document the Glia language and first-command subset, with conformance fixtures and archived Banjul evidence (#864).
 - Run a command Cell on an already-running Host with `ww run SOURCE [ARG...]`.
   Stock PID0 grants one configured recipient an image-bound Executor. The Unix

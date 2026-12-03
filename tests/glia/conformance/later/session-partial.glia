@@ -1,0 +1,5 @@
+let keep ignored x = x
+let id = keep ()
+id ()
+id 7
+id ()

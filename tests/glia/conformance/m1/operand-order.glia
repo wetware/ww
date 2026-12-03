@@ -1,0 +1,3 @@
+let mark n = let _ = perform IO::write_i32 n in n
+let start () = let _ = mark 1 in func a -> let _ = mark 3 in func b -> ()
+let main () = start () (mark 2) (mark 4)
