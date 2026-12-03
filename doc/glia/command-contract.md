@@ -1,15 +1,15 @@
 # First command contract for #865 and #866
 
-**For maintainer decision.** The language requires explicit I/O and a successful, silent unit return. The following byte API and the [version 1 core ABI](core-abi.md) are proposals. The [frontend contract](frontend-contract.md) covers grammar, evaluation order and phrase checking.
+The first command profile uses explicit byte I/O and the [version 1 core ABI](core-abi.md). Returning unit from `main ()` succeeds without implicit output. The [frontend contract](frontend-contract.md) covers grammar, evaluation order and phrase checking.
 
 ## Source operations
 
 | Declared operation | Success | Effects and failure |
 |---|---|---|
 | `IO::read_byte : unit → Option Byte` | `Some b` consumes the next octet, including 0 or 255. `None` means clean EOF and stays EOF on later reads. | Input, possible suspension, typed `ReadError`. Wait when the producer can still send data. |
-| `IO::write_byte : Byte → unit` | Write one octet to stdout, in program order. No encoding, delimiter or newline. | Output, possible suspension, typed `WriteError`. Report completion of the write before returning unit. |
+| `IO::write_byte : Byte → unit` | Write one octet to stdout, in program order. No encoding, delimiter or newline. | Output, possible suspension, typed `WriteError`. Return unit only after transfer and host completion both succeed. |
 
-`Byte` ranges from 0 to 255. The proposed prelude supplies pure `Byte::of_i32 : i32 → Option Byte` (out of range gives `None`) and `Byte::to_i32 : Byte → i32`. The ordinary function `Option::fold fallback f value` returns the supplied fallback for `None` and calls `f b` once for `Some b`. Its callback's latent effects propagate. These predeclared types and functions let a first command consume binary input without requiring general pattern matching.
+`Byte` ranges from 0 to 255. The first command prelude supplies pure `Byte::of_i32 : i32 → Option Byte` (out of range gives `None`) and `Byte::to_i32 : Byte → i32`. The ordinary function `Option::fold fallback f value` returns the supplied fallback for `None` and calls `f b` once for `Some b`. Its callback's latent effects propagate. These predeclared types and functions let a first command consume binary input without requiring general pattern matching.
 
 This command copies at most one byte. Invoke the same component twice, first with a zero byte and then with byte 255, each supplied **after** its spawn returns. Expect hex `00` and `ff`, respectively, and status 0. A third spawn with closed, empty stdin produces empty stdout and status 0.
 
@@ -24,7 +24,7 @@ For an error oracle, inject a stream that delivers one byte then closes with an 
 
 Keep `IO::read_digit` and `IO::write_i32` as declared operations of the existing digit fixtures. Their valid-digit inputs and ASCII formatting stay as specified in the corpus. Their deterministic fixture signatures stay specific to that prelude. A library wrapper over raw I/O must expose its residual effects, including unhandled typed failures.
 
-A counted buffer API could transfer a large input in fewer calls. The byte API keeps the first core boundary free of shared memory and pointer ownership. Revisit batching if #912 measures a material cost on representative commands.
+This byte interface is the first command baseline. Its adapter can require stream, future and completion work per byte. Its cost on substantial compiler or service I/O is unmeasured. Under #912, compare counted-buffer reads and writes with this baseline on representative workloads. Returning success for a buffered write before host completion changes which call can report a failure. Any bulk operation needs explicit transfer, completion and partial-failure semantics.
 
 ## Stage interfaces and ownership
 

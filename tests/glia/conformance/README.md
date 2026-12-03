@@ -14,20 +14,15 @@ replay results have [separate provenance](../../../doc/glia/evidence/README.md).
   recursive values and checked failures. #871 owns shell sessions. #873 owns
   handlers and RPC. #698 tracks shared maps. Checked arithmetic cases apply as
   soon as an implementation supports the corresponding operations.
-- `proposed/` holds candidate oracles pending maintainer ratification. The
-  validator checks their structure. Adopt an oracle as a conformance requirement
-  only after its decision is recorded. The [frontend contract](../../../doc/glia/frontend-contract.md)
-  covers sibling evaluation order and failed-check rollback. The byte echo case
-  exercises the proposed raw command I/O operations.
 - A target profile limits required features. A valid program beyond the target
   may need an unsupported-feature diagnostic. A source rejection case describes
   a language error in a supported feature.
 
-Outside `proposed/`, the outcomes express requirements. The sources use proposed ML notation for
-those requirements. For example, `let f x y = ...` takes two arguments,
-`func x -> ...` constructs a function, and `!pure` pins the body of a definition.
-When the parser grammar and library signatures are approved, align spellings in
-the fixtures and span anchors while preserving the observable cases.
+The outcomes express requirements. M1 sources use the ratified first-profile
+grammar. Later features such as handlers and patterns still use proposed
+notation. The frontend contract defines grouped parameters, `!pure` after the
+final parameter, staged left-to-right evaluation and atomic phrase checking.
+[Frontend contract](../../../doc/glia/frontend-contract.md)
 
 ## Reading and running a case
 
@@ -58,9 +53,11 @@ metadata check does not establish language conformance.
 
 ## Fixture operations and values
 
-These names bind deterministic fixture operations or ordinary library functions.
-They do not prescribe a production library, effect-row labels, error constructor
-names, representation or core ABI.
+`m1/echo-byte.glia` uses the ratified byte prelude. Its three spawns distinguish
+byte 0, byte 255 and EOF. [First command contract](../../../doc/glia/command-contract.md)
+
+The names below denote deterministic fixture operations or ordinary library
+functions. Their spellings and representations apply to the corresponding cases.
 
 - `IO::read_digit ()` consumes one ASCII decimal digit from stdin and returns
   its numeric i32 value. The corpus supplies only valid digits where the program
@@ -68,8 +65,8 @@ names, representation or core ABI.
   whitespace and returns unit. `input` and `output` describe those effects.
 - `(x, y)`, `Pair::first` and `Pair::second` construct and project a homogeneous
   pair in these examples. The user-defined helper invokes its callback twice.
-  Explicit `let` bindings order the calls. General sibling argument evaluation
-  order plays no part in the expected bytes.
+  Explicit `let` bindings order the callback calls in the map cases.
+  `m1/operand-order.glia` checks left-to-right staged application directly.
 - `Arithmetic::checked_add` and `Arithmetic::divide` are ordinary library
   functions exposing the appropriate typed failures. `Ok` and `Err` observe
   the two arms of a `Result`. `Overflow` and `ZeroDivisor` denote distinct

@@ -557,7 +557,7 @@
     ]
   },
   {
-    "source": "proposed/operand-order.glia",
+    "source": "m1/operand-order.glia",
     "runs": [
       {
         "stdin": "",
@@ -567,7 +567,7 @@
     ]
   },
   {
-    "source": "proposed/session-check-failure.glia",
+    "source": "later/session-check-failure.glia",
     "shell": [
       {
         "line": 1,
@@ -598,7 +598,7 @@
     ]
   },
   {
-    "source": "proposed/echo-byte.glia",
+    "source": "m1/echo-byte.glia",
     "scenarios": [
       {
         "given": "Compile the source once. Use the same component bytes for three separately granted spawns.",

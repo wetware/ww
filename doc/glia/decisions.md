@@ -17,26 +17,24 @@ The maintainer's pre-M1 brief restated the source-language decisions below. Duri
 | Persist evaluated bindings and process identity in each shell session. | [#871](https://github.com/wetware/ww/issues/871) requires one spawn, subsequent wait on the original process, and preservation of prior bindings on failure. Evaluation strategy is an implementation choice. |
 | Keep ordinary executable checks independent of the implementation. | [#874](https://github.com/wetware/ww/issues/874) reuses source and diagnostics across compiler generations. The parser and KV state machine exercise the language independently. [#875](https://github.com/wetware/ww/issues/875), [#876](https://github.com/wetware/ww/issues/876) and [#877](https://github.com/wetware/ww/issues/877) own durability, multi-host correctness and history checking respectively. [#878](https://github.com/wetware/ww/issues/878) explicitly separates pure computation from totality and optional proofs. |
 
-## Decisions at the implementation boundary
+## Ratified first-command decisions
 
-The November 29 [pre-M1 scope clarification](https://github.com/wetware/ww/issues/864) authorizes specification work. No contradiction in the reviewed evidence requires a new semantic decision **before starting** the first handwritten #865 fixture or the #866 parser and inference work after the sprint handoff. The following boundaries matter before claiming conformance:
+On December 3, 2026 the maintainer ratified the following five decisions for #865/#866. Decision 5 also governs checking in #871. Production implementation awaits the separate sprint handoff.
 
-| When | Decision still needed | Constraint |
-|---|---|---|
-| Before freezing the shared command ABI (#865, with #866) | Document the declared source stdio operations and their types, command failure mapping, EOF and I/O failure behavior for supported operations. Select actual signatures/imports and a version for the positive and invalid ABI fixtures. | Read after spawn, emit only explicit output, surface diagnostics, keep binary output clean and map normal unit return to P3 command success. The sample's single ASCII digit and decimal writer define a fixture, not the entire stdio contract. |
-| Before requiring exact source files to parse across implementations (#866) | Ratify the grammar for the corpus notation, including parameter grouping, effect annotations and operation declarations. | Preserve the specified evaluation and generalization rules across source spellings. |
-| When defining the arithmetic library (#866/#870) | Name the public checked operations and typed failure alternatives. | The source arithmetic outcomes above apply regardless of library spelling or Wasm lowering. |
-| Before specifying additional observable evaluation order | Fix the relative order where multiple sibling operands with effects are evaluated, if the language intends to promise one. | Eager supplied arguments, sequencing through bindings, and delayed body execution are already required. Examples use explicit sequencing when order matters. |
-| When adding handlers and asynchronous service bindings (#873) | Specify handler and cancellation details outside the tested cases, including how duplicate resume attempts are diagnosed and how cancellation is represented to the caller. | At most one resumption. A handler cannot conceal external work. The application decides how to recover from a declined or indeterminate payment. |
+1. The [first ML grammar](frontend-contract.md) groups parameters by juxtaposition and places an optional `!pure` after the final parameter. The initial operation declaration grammar defers compound arguments. Ordinary pair expressions and higher-order functions remain available.
+2. Evaluate the callee first. Evaluate each argument once, then apply it before evaluating the next. Evaluate pair fields and arithmetic operands left to right. An escaping failure skips the remaining evaluation.
+3. The [byte I/O prelude](command-contract.md) treats all 256 octets as data. A read waits for input and delivers buffered bytes before persistent EOF or typed failure. A successful write requires ordered byte transfer and successful host completion. Never retry a failed write implicitly.
+4. The [v1 core ABI](core-abi.md) fixes the entry export, allowed imports, signatures and scalar tags. Normal unit completion maps to P3 command success. Uncaught typed failure maps to the P3 error result. Traps and cancellation follow their distinct runtime paths.
+5. The [phrase checker](frontend-contract.md) discards all tentative bindings and constraints on rejection, including changes to existing monomorphic type and effect variables. Earlier successful phrases retain their committed refinements.
 
-## Candidate decisions for the first command
+## Later decisions
 
-The maintainer can adjudicate each proposal separately. The existing semantic decisions above still govern the corpus.
+#871 owns the policy for evaluation failure after successful checking. The [session contract](frontend-contract.md) records the recommendation for review. #866/#870 own the public names of checked arithmetic operations and their failure alternatives. #873 owns handler and cancellation details beyond the specified cases, including duplicate-resume diagnostics.
 
-1. Adopt the [first grammar](frontend-contract.md) and its declaration and annotation spellings.
-2. Adopt the proposed callee-first, left-to-right evaluation order for applications and siblings, including the point at which a saturated body runs.
-3. Adopt the [byte I/O prelude](command-contract.md), including EOF, typed read/write failures and command completion.
-4. Adopt the [v1 core interface](core-abi.md), including entry signature, allowed imports, tag domains and P3 result mapping.
-5. Adopt atomic failed phrase checking, including rollback of constraints on earlier monomorphic bindings, as specified in the [session contract](frontend-contract.md).
+The [Banjul evidence](evidence/README.md) records the historical scalar ABI, fixed promise slots and serialized binding. The production milestones use the accepted language semantics and v1 command interface above.
 
-The [archived evidence](evidence/README.md) records input, output and constraints for the experiments. The handoff's proposed scalar ABI, fixed promise slots and serialized binding are historical implementation choices. The latest roadmap resolves their apparent differences with the intended language. No separate issue or workspace archival follows from this review.
+## Adjacent evidence
+
+Conakry composed the unchanged Banjul program and fixed binding in an ordinary Cell. An independent observer saw the dependent `File.size` call before the `openFile` gate opened. Each explicitly Directory-granted run resumed once, including rejection. Stock `ww run` with its default child membrane reported the missing grant. The method-change probe still required host regeneration and handwritten changes. General-schema bindings and a complete Glia compiler remain implementation work. [Conakry report, #872](https://github.com/wetware/ww/issues/872#issuecomment-7392666614)
+
+Providence's native proxy resolved bounded regions into owner-retaining descriptors. Direct reads in a validated region consumed no additional traversal allowance and survived exhaustion and root release. Resolving descendants remained fallible. Final descriptor release freed the backing once. This supports separating resolution from direct reads. Glia effect and error types, binding generation, dynamic defaults, supported representations, retention limits, WasmGC roots, P3 teardown and revocation still require integration evidence. An empty Glia effect row requires independent proof. [Providence report, #960](https://github.com/wetware/ww/issues/960#issuecomment-7392673880)

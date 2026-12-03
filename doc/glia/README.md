@@ -2,9 +2,9 @@
 
 Glia programs use ML-family source syntax to express typed computations that run in Wetware Cells. This specification defines observable language behavior for the Rust seed and its Glia-written successor. The first command profile covers a subset. The full language also admits programs that require closures, recursive data, scoped handlers, or service bindings.
 
-**Status.** Pre-M1 specification for maintainer review. A requirement here describes what a conforming implementation must do. The repository does not yet ship the ML frontend. The [decision log](decisions.md) records the evidence, unresolved decisions and owners. The [conformance corpus](../../tests/glia/conformance/README.md) records the checks. The [Banjul evidence](evidence/README.md) records what actually ran.
+**Status.** The maintainer ratified the first-command contracts on December 3, 2026. A requirement here describes what a conforming implementation must do. The repository does not yet ship the ML frontend. The [decision log](decisions.md) records the evidence, unresolved decisions and owners. The [conformance corpus](../../tests/glia/conformance/README.md) records the checks. The [Banjul evidence](evidence/README.md) records what actually ran.
 
-The proposed [first command contract](command-contract.md), [core ABI](core-abi.md) and [frontend contract](frontend-contract.md) give #865 and #866 a common review target. The proposals await maintainer ratification.
+The [first command contract](command-contract.md), [core ABI v1](core-abi.md) and [frontend contract](frontend-contract.md) specify the common implementation target for #865 and #866.
 
 ## Source, values and evaluation
 
@@ -21,7 +21,7 @@ let main () =
   write ()
 ```
 
-The ML examples use the corpus notation. Operation names in examples denote declared fixture operations. The spelling of declarations, annotations, standard operations and operators beyond the agreed forms remains subject to grammar review.
+The ML examples use the corpus notation. Operation names in examples denote declared fixture operations. The frontend contract defines the first-profile grammar. Later examples use illustrative syntax for features outside that grammar.
 
 | Expression | Evaluation rule |
 |---|---|

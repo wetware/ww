@@ -1,15 +1,14 @@
-# Proposed core command ABI v1
+# Core command ABI v1
 
 The #866 frontend emits one core module against this #865 builder interface.
-The maintainer must ratify the names, types and scalar encoding before either
-implementation freezes them. The encoded boundary carries bytes and command
+The maintainer ratified these names, signatures and scalar tags for the first command profile. The encoded boundary carries bytes and command
 completion. The checked IR retains source types, failure alternatives and spans.
 
 | Core item | Signature | Meaning |
 |---|---|---|
 | Required function export `glia_main_v1` | `() -> i32` | Invoke source `main ()` once. Return 0 for normal unit completion and 1 for an uncaught typed failure. |
 | Optional function import `"glia.command.v1" "read_byte"` | `() -> i32` | Read the next input byte (0–255). −1 denotes clean EOF. −2 denotes `ReadError`. |
-| Optional function import `"glia.command.v1" "write_byte"` | `(i32) -> i32` | Accept one byte (0–255). Return 0 when the sink accepts the byte, or 1 for `WriteError`. |
+| Optional function import `"glia.command.v1" "write_byte"` | `(i32) -> i32` | Accept one byte (0–255). Return 0 only after successful byte transfer and successful host completion. Return 1 for `WriteError`. |
 
 A module that only returns unit needs no imports. The entry export identifies
 the ABI even in that case. The builder ignores other core exports. They stay

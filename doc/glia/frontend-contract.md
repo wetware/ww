@@ -1,11 +1,11 @@
 # First frontend and persistent phrase checking
 
 [The language specification](README.md) defines HM inference, transitive effect
-inference and the conservative value restriction. The candidate decisions below
-need maintainer ratification. The `proposed/` [fixtures](../../tests/glia/conformance/README.md)
-record their observable consequences.
+inference and the conservative value restriction. The maintainer accepted the first-profile grammar,
+operand order and atomic checking rules below. The [conformance corpus](../../tests/glia/conformance/README.md)
+records the expected observations for the first command and later session profiles.
 
-## Candidate first grammar (#866)
+## First command grammar (#866)
 
 Use the existing ML fixtures as the parser's first input language. This EBNF
 uses braces for repetition and brackets for optional text. The parser consumes
@@ -60,26 +60,26 @@ The deterministic digit corpus can instead declare
 `operation IO::write_i32 : i32 -> unit !{output}`. The profile selects
 the available operation signatures and implementations. A declaration gives
 the checker a type and effect row. It conveys no capability. `perform` takes
-a declared operation and one argument. Use a pair for a compound argument.
+a declared operation and one argument. Declaring an operation that groups
+multiple arguments into a pair requires a later type grammar. The first byte
+operations each take one scalar or unit argument. Ordinary pair expressions
+and higher-order functions over pairs remain available.
 Ordinary bindings, including higher-order helpers, use application. Thus
 `perform double 3` parses, then fails checking because `double` names a
 function. These forms cover the M1 corpus without function annotations on every
 definition. Full type annotations, general effect-row syntax, pattern matching
 and handler grammar remain later work.
 
-## Candidate operand order (#866)
+## Operand order (#866)
 
 Evaluate the callee first. For each argument from left to right, evaluate the
 argument once and apply the current function to its value before evaluating the
 next argument. Evaluate arithmetic operands and pair fields from left to right.
-A failure skips the remaining siblings. This gives effects and failures a
-reproducible order across compiler generations. Leaving the order unspecified
-would permit more reorderings but require explicit bindings to predict the
-bytes from effectful siblings.
+An escaping failure skips subsequent evaluation.
 
-In `proposed/operand-order.glia`, evaluating the callee writes `1`. Its first
+In `m1/operand-order.glia`, evaluating the callee writes `1`. Its first
 argument writes `2`, application writes `3`, and the next argument writes `4`.
-The candidate expects `1234`. Existing `m1/map-output.glia` sequences callback
+The fixture expects `1234`. Existing `m1/map-output.glia` sequences callback
 calls with bindings, and `m1/partial.glia` already requires once-only argument
 evaluation and repeated body effects. Both keep their original observations.
 
@@ -99,21 +99,23 @@ binding records its evaluated value once. Using that binding again reuses the
 same value, including any process identity. Closing a session releases its
 owned handles through the ordinary lifecycle. Checking a phrase runs no effects.
 
-**Candidate failed-check rule.** Check against tentative bindings and
-constraints. If checking fails, discard all changes, including unifications
-of existing monomorphic variables, and return a source diagnostic. Retaining
-such a unification would let a rejected phrase change the type of an existing
-binding. A successful phrase commits its bindings and refinements. If evaluation
-fails after checking succeeds, preserve earlier bindings and external effects.
-The policy for refinements needed by values that escaped during evaluation
-requires separate adjudication with #871.
+**Atomic phrase checking.** Check against tentative bindings and constraints.
+If checking fails, discard all tentative bindings and refinements, including
+changes to existing monomorphic type and effect variables. Return a source
+diagnostic. Preserve all refinements committed by prior successful phrases.
 
-The intended `later/session-partial.glia` case fixes a partial application
-at unit and rejects its i32 use at the next prompt. In the candidate
-`proposed/session-check-failure.glia`, a rejected phrase tries both types,
-then the next phrase successfully fixes the same previously unconstrained
-parameter at a pair. Run both against the first real checked IR. The contract
-does not select an evaluator, shell protocol or serialized IR.
+**Recommendation for #871 implementation review.** Retain successful type and
+effect refinements once evaluation begins. Publish a new binding only after its
+value evaluates successfully. Preserve earlier bindings and effects that already
+occurred. More selective rollback requires a sound account of values that may
+have escaped during evaluation. #871 owns this runtime decision. The first
+command can proceed before #871 adjudicates it.
+
+In `later/session-partial.glia`, one phrase fixes a partial application at
+unit. The next phrase rejects its i32 use. In `later/session-check-failure.glia`,
+a rejected phrase tries both types. The next phrase successfully fixes the same
+previously unconstrained parameter at a pair. Run both cases against the first
+real checked IR.
 
 ## Later typed WAT helpers (#963)
 
