@@ -4,7 +4,7 @@ Two-node chess over libp2p RPC capabilities.
 
 ## What it demonstrates
 
-- Cap'n Proto vat RPC with `WW_CELL_MODE=vat`
+- typed RPC calls on the published `ChessEngine` capability
 - authenticated `VatListener` publication
 - typed `VatClient` calls
 - pure service-name routing-key derivation

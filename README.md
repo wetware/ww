@@ -158,15 +158,13 @@ explicitly re-delegates fresh references or respawns the child.
 
 WASM processes ("cells") have no ambient node-control authority and receive
 the WASI substrate described above. Async RPC Cells use the granted P3
-transport. `WW_CELL_MODE` identifies separate application
-plumbing:
+transport. The Host sets no `WW_CELL_MODE` value. A caller can supply one in the guest environment.
 
-| Mode | stdio carries | Host wiring |
-|------|--------------|-------------|
-| `vat` | application-defined | Serves an existing guest capability |
-| `raw` | raw libp2p stream bytes | Long-lived byte/session listener |
-| `http` | CGI env vars + stdin/stdout | Stateless WAGI request adapter |
-| *(absent)* | process input/output | Process-local P3 RPC; PID0 receives a `Membrane` |
+| Listener | Guest inputs and outputs |
+|----------|--------------------------|
+| HTTP | CGI request metadata in the environment (including `REQUEST_METHOD`), request body on stdin, CGI response on stdout |
+| Raw stream | Incoming stream bytes on stdin, outgoing stream bytes on stdout |
+| Vat | RPC calls on an existing capability supplied at registration. A connection does not spawn a guest. |
 
 ## Standard ports
 
