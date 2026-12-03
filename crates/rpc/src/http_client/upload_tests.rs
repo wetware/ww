@@ -95,6 +95,7 @@ async fn paused_peer_backpressures_upload_then_receives_exact_limit() {
             socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
             let listener = socket.listen(1).unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
+            let (client, _owner) = guest(&limits, &[&url]);
             let (started_tx, started_rx) = oneshot::channel();
             let (release, gate) = oneshot::channel();
             let peer = tokio::spawn(async move {
@@ -115,7 +116,6 @@ async fn paused_peer_backpressures_upload_then_receives_exact_limit() {
                     .unwrap();
             });
             let limits = registry(1);
-            let (client, _owner) = guest(&limits);
             let produced = Rc::new(Cell::new(0));
             let observed = produced.clone();
             let source = capnp_rpc::new_client(Source(move |max| {
@@ -145,10 +145,10 @@ async fn oversized_chunk_and_extra_byte_reject_post_and_release_capacity() {
     LocalSet::new()
         .run_until(async {
             let limits = registry(1);
-            let (client, _owner) = guest(&limits);
             for oversized_chunk in [true, false] {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("http://{}/", listener.local_addr().unwrap());
+                let (client, _owner) = guest(&limits, &[&url]);
                 let peer = tokio::spawn(async move {
                     let (socket, _) = listener.accept().await.unwrap();
                     let mut reader = BufReader::new(socket);
@@ -227,9 +227,9 @@ async fn stalled_read_ends_on_deadline_cell_exit_and_post_cancellation() {
         .run_until(async {
             let limits = registry(1);
             for stop in [Stop::Timeout, Stop::CellExit, Stop::CancelPost] {
-                let (client, owner) = guest(&limits);
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("http://{}/", listener.local_addr().unwrap());
+                let (client, owner) = guest(&limits, &[&url]);
                 let (prefix_tx, prefix_rx) = oneshot::channel();
                 let peer = tokio::spawn(async move {
                     let (socket, _) = listener.accept().await.unwrap();
@@ -281,12 +281,13 @@ async fn stalled_read_ends_on_deadline_cell_exit_and_post_cancellation() {
 async fn replay_redirect_returns_original_status_without_contacting_target() {
     LocalSet::new().run_until(async {
         let limits = registry(1);
-        let (client, _owner) = guest(&limits);
         for status in [307, 308] {
             let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
-            let response = format!("HTTP/1.1 {status} Redirect\r\nLocation: http://{}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", target.local_addr().unwrap());
+            let target_url = format!("http://{}/", target.local_addr().unwrap());
+            let (client, _owner) = guest(&limits, &[&url, &target_url]);
+            let response = format!("HTTP/1.1 {status} Redirect\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             let peer = tokio::spawn(async move {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut reader = BufReader::new(socket);
@@ -311,9 +312,9 @@ async fn guest_framing_headers_reject_post_before_reading_source() {
     LocalSet::new()
         .run_until(async {
             let limits = registry(1);
-            let (client, _owner) = guest(&limits);
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
+            let (client, _owner) = guest(&limits, &[&url]);
             for (name, value) in [("Content-LENGTH", "0"), ("Transfer-EncoDing", "chunked")] {
                 let mut post = client.post_request();
                 post.get().set_url(&url);
@@ -340,10 +341,10 @@ async fn guest_framing_headers_reject_post_before_reading_source() {
 async fn early_success_fails_incomplete_upload_but_early_rejection_returns_status() {
     LocalSet::new().run_until(async {
         let limits = registry(1);
-        let (client, _owner) = guest(&limits);
         for status in [200, 413] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
+            let (client, _owner) = guest(&limits, &[&url]);
             let (source, stalled, released) = stalled_after_prefix();
             let peer = tokio::spawn(async move {
                 let (socket, _) = listener.accept().await.unwrap();
