@@ -4,7 +4,7 @@ A Greeter guest for named vat RPC and service-name DHT discovery.
 
 ## What it demonstrates
 
-- Cap'n Proto vat RPC with `WW_CELL_MODE=vat`
+- default export of the `Greeter` capability with no command arguments
 - explicit ungated `VatListener.serveRaw` publication for this fixture
 - typed `VatClient` dialing
 - pure service-name routing-key derivation

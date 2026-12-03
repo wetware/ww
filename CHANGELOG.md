@@ -202,6 +202,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Correct the guest listener documentation. The Host leaves `WW_CELL_MODE` to the caller (#953).
+
 - Cancel a Cell's pending Kubo file reads when its filesystem root closes.
   Settle accepted writes before removing private staging files, and check the
   root again before publishing a completed file (#906).

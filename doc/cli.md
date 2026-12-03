@@ -287,7 +287,7 @@ RPC listener and does not serve this path. Wetware does not fall back to Kubo's
 | `WW_LISTEN` | user | Comma-separated libp2p listen multiaddresses; also accepted through repeatable `--listen` |
 | `WW_FHS_ROOT` | user | Installed FHS baseline directory; accepts an absolute path or `~/path` |
 | `WW_TTY` | host | Set to `1` when stdin is a terminal (triggers interactive shell mode) |
-| `WW_CELL_MODE` | host | Cell transport mode: `vat`, `raw`, `http`, or absent (kernel) |
+| `WW_CELL_MODE` | guest caller (optional) | Application-defined value. The Host passes it through. See [listener inputs](../README.md#cell-modes). |
 | `IPFS_API` | user | Default IPFS HTTP API endpoint |
 | `IPFS_ROUTING_API` | user | Kubo Gateway listener for HTTP Routing V1. Default: `http://localhost:8080`. |
 | `WW_HTTP_ADMIN` | user | Admin listener address, or `off` to disable it |

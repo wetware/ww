@@ -47,15 +47,13 @@ ww boot . --stem 0xAddr --chain-id 1 --rpc-url https://rpc.example.com
 
 ## Cell modes
 
-Async RPC Cells use the capability-granted P3 transport. `WW_CELL_MODE` tells
-the guest which separate application plumbing the Host configured:
+Async RPC Cells use the capability-granted P3 transport. The Host sets no `WW_CELL_MODE` value. A caller can supply one in the guest environment.
 
-| Mode | stdio carries | Host wiring |
-|------|--------------|-------------|
-| `vat` | application-defined | Serves an existing guest capability |
-| `raw` | raw libp2p stream bytes | Low-level protocols |
-| `http` | CGI env vars + stdin/stdout | HTTP request handlers |
-| *(absent)* | process input/output | Process-local P3 RPC; PID0 receives a `Membrane` |
+| Listener | Guest inputs and outputs |
+|----------|--------------------------|
+| HTTP | CGI request metadata in the environment (including `REQUEST_METHOD`), request body on stdin, CGI response on stdout |
+| Raw stream | Incoming stream bytes on stdin, outgoing stream bytes on stdout |
+| Vat | RPC calls on an existing capability supplied at registration. A connection does not spawn a guest. |
 
 ## Architecture (three layers)
 
