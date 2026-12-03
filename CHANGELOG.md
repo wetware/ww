@@ -208,6 +208,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Restore PID0 lifecycle sentinels after verified Kubo file reads moved from
+  `cat` to `block/get`. Arm the sentinels after image pinning so they retain
+  their runtime-installation race boundary without changing Host deadlines.
+
 - Correct the guest listener documentation. The Host leaves `WW_CELL_MODE` to the caller (#953).
 
 - Cancel a Cell's pending Kubo file reads when its filesystem root closes.
