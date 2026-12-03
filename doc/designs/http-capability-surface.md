@@ -144,7 +144,8 @@ Before requests: register prefix, Executor, and Membrane with HttpListener
     |
 HTTP request arrives through the axum WagiService
     |
-    +-- 1. Dispatch to the current valid prefix registration
+    +-- 1. Select the longest live matching prefix and reserve capacity.
+    |       Collect the admitted body and send it to the route dispatch task.
     |
     +-- 2. build_cgi_env("GET", "/counter", "", headers, ...)
     |       -> ["REQUEST_METHOD=GET", "PATH_INFO=/counter", ...]
@@ -161,13 +162,25 @@ HTTP request arrives through the axum WagiService
     |       +-- Success: parse_cgi_response(stdout) -> HTTP response
     |       +-- Timeout: request best-effort Process.kill() -> 504 Gateway Timeout
     |
-    +-- 5. Return response; release the request's Process reference
+    +-- 5. Return the response. Release work capacity after child cleanup.
 ```
+
+The HTTP handler owns both reservations during body collection. When the
+handler dispatches the request, the route queue and then the RPC task take
+ownership. The RPC task writes the body to stdin in chunks of up to 64 KiB.
+It drops the input buffer and returns its byte reservation after the final
+write, or when input processing stops. A disconnect or registration expiry
+after spawn triggers a kill request. The work slot stays charged until
+`Process.wait` confirms cleanup. If confirmation fails, the listener retires
+the slot.
 
 ### Error-to-HTTP Status Mapping
 
 | Condition | HTTP status |
 |---|---|
+| No live matching prefix | 404 Not Found |
+| WAGI work slots or request-body capacity exhausted | 503 Service Unavailable |
+| Request body exceeds per-request limit | 413 Payload Too Large |
 | Valid CGI response (any exit code) | Status from CGI output |
 | No Status line in stdout | 200 OK (CGI default) |
 | Empty stdout | 502 Bad Gateway |
@@ -191,7 +204,7 @@ for observability only. Intentional deviation from CGI spec.
 | Cell eats all CPU | Store-wide metered-work handoff allowance | Built |
 | Cell eats all memory | wasmtime `StoreLimits` | TODO |
 | Spawned cell hangs | request I/O and wait timeout (30s) | Built |
-| Concurrent request flood | max cells per prefix | TODO (Phase 2) |
+| Concurrent requests and buffered bodies | [Listener-wide work and request-body limits](../cli.md#wagi-request-limits) | Built |
 
 ## Cap'n Proto Schema
 

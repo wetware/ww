@@ -44,6 +44,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Update workspace dependencies affected by RustSec advisories, including Quinn,
   rustls, and zstd. Remove two obsolete `hickory-proto` audit exceptions.
 
+- Limit WAGI ingress to 64 concurrent requests and 64 MiB of buffered request
+  bodies. A disconnected request retains its slot through Cell cleanup.
+
 ### Changed
 
 - Outbound HTTP GET and POST now return a read-only response body capability.

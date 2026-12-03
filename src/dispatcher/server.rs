@@ -13,13 +13,16 @@
 
 use std::collections::HashMap;
 
-use axum::body::Body;
+use std::sync::Arc;
+
+use axum::body::{Body, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::any;
 use axum::Router;
-use tokio::sync::{oneshot, watch};
+use futures::StreamExt;
+use tokio::sync::{oneshot, watch, Semaphore};
 
 pub use rpc::dispatch::{
     new_registry, CgiRequest, CgiResponse, RegistrationId, RequestSender, RouteEntry, RouteRegistry,
@@ -51,7 +54,12 @@ impl crate::services::Service for WagiService {
             let app = Router::new()
                 .route("/{*path}", any(handle_request))
                 .route("/", any(handle_request))
-                .with_state(self.registry);
+                .with_state(WagiState::new(
+                    self.registry,
+                    MAX_WORK,
+                    TOTAL_BODY_BYTES,
+                    MAX_REQUEST_BYTES,
+                ));
 
             let listener = tokio::net::TcpListener::from_std(self.listener)?;
             let local_addr = listener.local_addr()?;
@@ -72,15 +80,42 @@ impl crate::services::Service for WagiService {
 /// Maximum request body size (16 MiB).
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
+const MAX_WORK: usize = rpc::connection_budget::DEFAULT_MAX_INBOUND_CONNECTIONS;
+const TOTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone)]
+struct WagiState {
+    registry: RouteRegistry,
+    work: rpc::ConnectionBudget,
+    body_bytes: Arc<Semaphore>,
+    per_request: usize,
+}
+
+impl WagiState {
+    fn new(
+        registry: RouteRegistry,
+        max_work: usize,
+        total_bytes: usize,
+        per_request: usize,
+    ) -> Self {
+        Self {
+            registry,
+            work: rpc::ConnectionBudget::new(max_work).expect("positive WAGI work limit"),
+            body_bytes: Arc::new(Semaphore::new(total_bytes)),
+            per_request,
+        }
+    }
+}
+
 /// Axum handler: match path prefix, send request through channel, await response.
-async fn handle_request(State(registry): State<RouteRegistry>, request: Request<Body>) -> Response {
+async fn handle_request(State(state): State<WagiState>, request: Request<Body>) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or("").to_string();
     let method = request.method().to_string();
 
     // Find the longest matching prefix in the registry.
     let sender = {
-        let routes = match registry.read() {
+        let routes = match state.registry.read() {
             Ok(r) => r,
             Err(_) => {
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, "route lock poisoned")
@@ -94,6 +129,31 @@ async fn handle_request(State(registry): State<RouteRegistry>, request: Request<
         None => return error_response(StatusCode::NOT_FOUND, &format!("no handler for {path}")),
     };
 
+    let declared = request
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .map(|value| value.to_str().ok().and_then(|s| s.parse::<u64>().ok()));
+    let limit = match declared {
+        Some(Some(n)) if n <= state.per_request as u64 => n as usize,
+        Some(Some(_)) => {
+            return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+        }
+        Some(None) => return error_response(StatusCode::BAD_REQUEST, "invalid Content-Length"),
+        None if request.body().size_hint().exact() == Some(0) => 0,
+        None => state.per_request,
+    };
+    let Ok(work) = state.work.try_acquire() else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "WAGI work limit reached");
+    };
+    let Ok(body_reservation) = state.body_bytes.clone().try_acquire_many_owned(
+        u32::try_from(limit).expect("WAGI request limit fits semaphore count"),
+    ) else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WAGI body budget exhausted",
+        );
+    };
+
     // Extract headers before consuming the body.
     let headers: Vec<(String, String)> = request
         .headers()
@@ -101,11 +161,25 @@ async fn handle_request(State(registry): State<RouteRegistry>, request: Request<
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
 
-    // Read the request body.
-    let body_bytes = match axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES).await {
-        Ok(b) => b.to_vec(),
-        Err(_) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
-    };
+    let mut stream = request.into_body().into_data_stream();
+    let mut body_bytes = Vec::with_capacity(limit);
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = sender.closed() => return error_response(StatusCode::SERVICE_UNAVAILABLE, "route handler closed"),
+            chunk = stream.next() => chunk,
+        };
+        match chunk {
+            None => break,
+            Some(Ok(bytes)) if bytes.len() <= limit - body_bytes.len() => {
+                body_bytes.extend_from_slice(&bytes)
+            }
+            Some(Ok(_)) => {
+                return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+            }
+            Some(Err(_)) => return error_response(StatusCode::BAD_REQUEST, "invalid request body"),
+        }
+    }
 
     // Send request to the RPC event loop and await response.
     let (response_tx, response_rx) = oneshot::channel();
@@ -114,6 +188,8 @@ async fn handle_request(State(registry): State<RouteRegistry>, request: Request<
         path,
         query,
         headers,
+        work,
+        body_reservation,
         body: body_bytes,
         response_tx,
     };
@@ -124,6 +200,9 @@ async fn handle_request(State(registry): State<RouteRegistry>, request: Request<
 
     match response_rx.await {
         Ok(resp) => build_http_response(&resp),
+        Err(_) if sender.is_closed() => {
+            error_response(StatusCode::SERVICE_UNAVAILABLE, "route handler closed")
+        }
         Err(_) => error_response(StatusCode::BAD_GATEWAY, "cell handler dropped response"),
     }
 }
@@ -280,7 +359,8 @@ mod tests {
                     .uri("/status")
                     .body(Body::empty())
                     .expect("dispatch request");
-                let response = handle_request(State(registry.clone()), request).await;
+                let response =
+                    handle_request(State(WagiState::new(registry.clone(), 1, 4, 4)), request).await;
                 assert_eq!(
                     response.status(),
                     StatusCode::NOT_FOUND,
@@ -295,3 +375,6 @@ mod tests {
             .await;
     }
 }
+
+#[cfg(test)]
+mod tests_admission;
