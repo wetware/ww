@@ -12,9 +12,9 @@ struct Header {
 
 # Streaming contract. A new interface ID makes legacy buffered clients fail
 # dispatch before the Host sends their request.
-interface HttpClient @0xffe2126403bda6eb {
+interface HttpClient @0x9dcdf83afec9cf6e {
   get @0 (url :Text, headers :List(Header)) -> (status :UInt16, headers :List(Header), body :ResponseBody);
-  post @1 (url :Text, headers :List(Header), body :Data) -> (status :UInt16, headers :List(Header), body :ResponseBody);
+  post @1 (url :Text, headers :List(Header), body :RequestBody) -> (status :UInt16, headers :List(Header), body :ResponseBody);
 }
 
 interface ResponseBody {
@@ -23,4 +23,11 @@ interface ResponseBody {
   read @0 (maxBytes :UInt32) -> (data :Data);
   # End consumption and release the upstream response. Idempotent.
   close @1 ();
+}
+
+# Guest-supplied, one-shot POST body. The Host issues one read at a time.
+interface RequestBody {
+  # Return at most maxBytes. Empty data ends the upload. A failed read
+  # aborts the HTTP request. The Host drops the capability on teardown.
+  read @0 (maxBytes :UInt32) -> (data :Data);
 }

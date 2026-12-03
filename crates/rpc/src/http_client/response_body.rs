@@ -1,6 +1,6 @@
 //! One pull-driven upstream response. The driver owns the response and drops
 //! it before releasing the initiating Cell's outbound admission.
-use super::EpochGuardedHttpProxy;
+use super::{EpochGuardedHttpProxy, Upload};
 use crate::outbound::{Admission, EffectOutcome};
 use authority::{http_capnp::response_body, EpochGuard};
 use bytes::Bytes;
@@ -48,6 +48,7 @@ impl ResponseBody {
     pub(super) fn open(
         client: reqwest::Client,
         request: reqwest::Request,
+        upload: Option<Upload>,
         admission: Admission,
         guard: EpochGuard,
     ) -> impl Future<Output = capnp::Result<(Head, response_body::Client)>> {
@@ -70,7 +71,7 @@ impl ResponseBody {
                     _ = admission.scope.closed.cancelled() => Err(capnp::Error::failed("outbound Cell scope closed".into())),
                     _ = close.cancelled() => Err(capnp::Error::failed("response body closed".into())),
                     _ = tokio::time::sleep(RESPONSE_TIMEOUT) => Err(capnp::Error::failed("HTTP response timed out".into())),
-                    result = serve(client, request, head_tx, pull_rx) => result,
+                    result = serve(client, request, upload, head_tx, pull_rx) => result,
                 }
             } else {
                 Err(capnp::Error::failed("outbound Cell scope closed".into()))
@@ -104,15 +105,35 @@ impl ResponseBody {
 async fn serve(
     client: reqwest::Client,
     request: reqwest::Request,
+    upload: Option<Upload>,
     head: oneshot::Sender<Head>,
     mut pulls: mpsc::Receiver<Pull>,
 ) -> capnp::Result<()> {
-    let mut response = client.execute(request).await.map_err(|error| {
+    let sending = client.execute(request);
+    tokio::pin!(sending);
+    let (response, complete) = if let Some(upload) = upload {
+        tokio::select! {
+            biased;
+            complete = upload.serve() => {
+                let complete = complete?;
+                (sending.await, complete)
+            }
+            response = &mut sending => (response, false),
+        }
+    } else {
+        (sending.await, true)
+    };
+    let mut response = response.map_err(|error| {
         capnp::Error::failed(format!(
             "HTTP request failed: {}",
             EpochGuardedHttpProxy::format_reqwest_error(&error)
         ))
     })?;
+    if response.status().is_success() && !complete {
+        return Err(capnp::Error::failed(
+            "upstream returned success before POST body EOF".into(),
+        ));
+    }
     let headers = response
         .headers()
         .iter()
