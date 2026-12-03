@@ -283,6 +283,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   cleanup certification. Post-publication descriptor work observes cancellation.
 
 ### Removed
+- Remove the native Rust `cell::Loader` trait and the four implementations in `cell::loaders` (#952).
 - Public `ipfs::release` publication-policy and journal APIs. Official publication
   moves to private `wetware/infra`; public `ww-release` retains formats,
   authentication, offline packages and consumer freshness. Existing protocol,
