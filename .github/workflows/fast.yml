@@ -126,6 +126,9 @@ jobs:
           shellcheck scripts/install.sh scripts/build_wasip3_component.sh scripts/check_first_party_wasip3.sh scripts/check_native_p3_fixture.sh scripts/check_release_ancestry.sh scripts/deploy_verify.sh tests/test_ipfs_release_publish.sh tests/test_ipfs_release_publish_runtime.sh tests/test_native_p3_fixture.sh tests/test_release_ancestry.sh tests/test_deploy_context.sh tests/test_deploy_verify.sh tests/test_release_workflow.sh tests/test_container_boot.sh
         fi
 
+    - name: Check Glia conformance corpus structure
+      run: python3 tests/glia/conformance/validate.py
+
     - name: Check offline native qualification controls
       run: |
         python3 tests/test_native_release_inputs.py
