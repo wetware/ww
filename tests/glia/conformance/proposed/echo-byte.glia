@@ -1,0 +1,2 @@
+let main () =
+  Option::fold () (func b -> perform IO::write_byte b) (perform IO::read_byte ())

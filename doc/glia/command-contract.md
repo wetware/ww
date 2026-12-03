@@ -1,0 +1,44 @@
+# First command contract for #865 and #866
+
+**For maintainer decision.** The language requires explicit I/O and a successful, silent unit return. The following byte API and the [version 1 core ABI](core-abi.md) are proposals. The [frontend contract](frontend-contract.md) covers grammar, evaluation order and phrase checking.
+
+## Source operations
+
+| Declared operation | Success | Effects and failure |
+|---|---|---|
+| `IO::read_byte : unit → Option Byte` | `Some b` consumes the next octet, including 0 or 255. `None` means clean EOF and stays EOF on later reads. | Input, possible suspension, typed `ReadError`. Wait when the producer can still send data. |
+| `IO::write_byte : Byte → unit` | Write one octet to stdout, in program order. No encoding, delimiter or newline. | Output, possible suspension, typed `WriteError`. Report completion of the write before returning unit. |
+
+`Byte` ranges from 0 to 255. The proposed prelude supplies pure `Byte::of_i32 : i32 → Option Byte` (out of range gives `None`) and `Byte::to_i32 : Byte → i32`. The ordinary function `Option::fold fallback f value` returns the supplied fallback for `None` and calls `f b` once for `Some b`. Its callback's latent effects propagate. These predeclared types and functions let a first command consume binary input without requiring general pattern matching.
+
+This command copies at most one byte. Invoke the same component twice, first with a zero byte and then with byte 255, each supplied **after** its spawn returns. Expect hex `00` and `ff`, respectively, and status 0. A third spawn with closed, empty stdin produces empty stdout and status 0.
+
+```ocaml
+let main () =
+  Option::fold () (func b -> perform IO::write_byte b) (perform IO::read_byte ())
+```
+
+The adapter owns the P3 stream and its completion future. Deliver received bytes before reporting the terminal input condition. Return EOF only after the stream ends and the completion result succeeds. A terminal input error yields `ReadError` on the next read after buffered bytes, and on subsequent reads. On output, check the stream transfer and its host completion. A failed transfer can already have made output visible. Never retry a failed write implicitly. Preserve the input or output effect when `attempt` catches its typed failure. The [stdout declaration](../../std/system/wit/deps/cli.wit) and [stdin declaration](../../std/kernel/wit/deps/cli.wit) give the P3 types.
+
+For an error oracle, inject a stream that delivers one byte then closes with an error. Two reads must yield the byte and then a typed failure. Inject a failed stdout completion and require `WriteError` at the write. When the failure escapes `main ()`, require P3 `err` and an unsuccessful process status. `main ()` must type-check with a unit result. Neither returning unit nor propagating a failure serializes a source value to stdout. Traps, cancellation and lost transport follow their own driver error paths. A numeric process status alone cannot identify a typed source failure.
+
+Keep `IO::read_digit` and `IO::write_i32` as declared operations of the existing digit fixtures. Their valid-digit inputs and ASCII formatting stay as specified in the corpus. Their deterministic fixture signatures stay specific to that prelude. A library wrapper over raw I/O must expose its residual effects, including unhandled typed failures.
+
+A counted buffer API could transfer a large input in fewer calls. The byte API keeps the first core boundary free of shared memory and pointer ownership. Revisit batching if #912 measures a material cost on representative commands.
+
+## Stage interfaces and ownership
+
+| Owner | Input | Successful output | Rejection boundary |
+|---|---|---|---|
+| #866 frontend Cell | ML source bytes and the selected prelude | Checked IR lowered to core module WAT for the shared ABI | Source span and diagnostic on stderr. No executable output. |
+| #865 shared builder (may reside in the driver) | Core module WAT | Complete native P3 command component WAT | Diagnose unsupported ABI version, import, export or signature before assembly. |
+| #865 assembler Cell | Complete component WAT | Encoded component, validated for the selected Engine and command profile | Diagnose malformed WAT, incompatible command export or disallowed import. Complete component input bypasses the builder but takes the same validation path. |
+| #865 driver, consumed by #868 | Source or WAT stream and explicitly delegated tools | Validated binary on stdout or successful replacement of the requested file by the CLI | Identify failed stage, relay bounded diagnostics separately, discard incomplete artifact. |
+
+The driver retains an owning `Process` per admitted child until completion or cancellation. Open piped stderr, pump stdin, drain stdout and stderr, and observe `wait` concurrently. Bound each stage's bytes and buffered chunks. Keep draining or cancel when diagnostics exceed the retained limit. Stage final bytes within the existing 8 MiB component limit and check final validation and every stage status before writing binary stdout. For file output, replace the destination only after successful staging. A caller's output-device failure can still interrupt the final copy.
+
+On cancellation, stop new spawns, close streams and request termination of owned children. A dispatched `wait` can observe cleanup across final owner release. Explicit `kill` requires a grant for that method. Report failed cleanup observation separately from confirmed termination. The current native command path waits for spawn admission before sending stdin. Its recipient gets an image-bound `command.executor`. The current command method profile omits `kill`. The [launcher](../../src/cli/run_cmd.rs), [grant](../../std/kernel/src/command.rs) and [Process interface](../../capnp/system.capnp) define the reusable parts.
+
+#867 supplies exact, explicitly granted compiler and assembler Executors from one active effective-FHS generation. Pin that generation for the build or cancel the build on retirement. Report missing, denied, substituted or stale tools before using them. Signed baseline identity and operator-authorized overlay selection are distinct. A tool path supplies no authority. Check tool bytecode identity against the authorized selection. Give each stage only its required streams and scoped child membrane. Compilation grants neither `Runtime.load` nor permission to start the generated bytes. The compile-once/run-twice proof needs a separate image-bound execution grant. #868 owns installed CLI dispatch and file output. The implementation and packaging gates stay with the [roadmap](https://github.com/wetware/ww/issues/864).
+
+#912 can measure frontend, core, adapter/wiring and final component sizes independently. A bundled component is the first target. Optimizer, shared runtime and cache choices need their own measurements.

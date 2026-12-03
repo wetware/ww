@@ -4,6 +4,8 @@ Glia programs use ML-family source syntax to express typed computations that run
 
 **Status.** Pre-M1 specification for maintainer review. A requirement here describes what a conforming implementation must do. The repository does not yet ship the ML frontend. The [decision log](decisions.md) records the evidence, unresolved decisions and owners. The [conformance corpus](../../tests/glia/conformance/README.md) records the checks. The [Banjul evidence](evidence/README.md) records what actually ran.
 
+The proposed [first command contract](command-contract.md), [core ABI](core-abi.md) and [frontend contract](frontend-contract.md) give #865 and #866 a common review target. The proposals await maintainer ratification.
+
 ## Source, values and evaluation
 
 Use immutable `let` bindings, functions (`func`), ordinary application, and an explicit command entry point `main ()`. When `main ()` returns unit normally, the command succeeds. Returning unit emits no output. A binding evaluates its right-hand side once. Each reference denotes the resulting value. A function value captures its lexical bindings. Creating the function delays evaluation of its body until invocation.

@@ -527,5 +527,92 @@
         "spawns": 0
       }
     ]
+  },
+  {
+    "source": "later/session-partial.glia",
+    "shell": [
+      {
+        "line": 1,
+        "expect": "keep bound to a function"
+      },
+      {
+        "line": 2,
+        "expect": "id bound to one monomorphic partial application"
+      },
+      {
+        "line": 3,
+        "expect": "()"
+      },
+      {
+        "line": 4,
+        "reject": {
+          "reason": "id already takes unit from the preceding successful phrase",
+          "span_near": "id 7"
+        }
+      },
+      {
+        "line": 5,
+        "expect": "()"
+      }
+    ]
+  },
+  {
+    "source": "proposed/operand-order.glia",
+    "runs": [
+      {
+        "stdin": "",
+        "stdout": "1234",
+        "exit": 0
+      }
+    ]
+  },
+  {
+    "source": "proposed/session-check-failure.glia",
+    "shell": [
+      {
+        "line": 1,
+        "expect": "keep bound to a function"
+      },
+      {
+        "line": 2,
+        "expect": "id bound to one monomorphic partial application"
+      },
+      {
+        "line": 3,
+        "reject": {
+          "reason": "one monomorphic parameter cannot take both unit and i32",
+          "span_near": "let _ = id () in id 7"
+        }
+      },
+      {
+        "line": 4,
+        "expect": "(1, 2)"
+      },
+      {
+        "line": 5,
+        "reject": {
+          "reason": "a failed phrase introduced no binding for bad",
+          "span_near": "bad"
+        }
+      }
+    ]
+  },
+  {
+    "source": "proposed/echo-byte.glia",
+    "scenarios": [
+      {
+        "given": "Compile the source once. Use the same component bytes for three separately granted spawns.",
+        "steps": [
+          "After the first spawn send byte 0x00 and close stdin.",
+          "After the second spawn send byte 0xff and close stdin.",
+          "After the third spawn close stdin without sending any bytes."
+        ],
+        "expect": [
+          "First stdout is one byte 0x00, exit 0.",
+          "Second stdout is one byte 0xff, exit 0.",
+          "Third stdout is empty, exit 0."
+        ]
+      }
+    ]
   }
 ]

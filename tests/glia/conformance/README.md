@@ -14,11 +14,16 @@ replay results have [separate provenance](../../../doc/glia/evidence/README.md).
   recursive values and checked failures. #871 owns shell sessions. #873 owns
   handlers and RPC. #698 tracks shared maps. Checked arithmetic cases apply as
   soon as an implementation supports the corresponding operations.
+- `proposed/` holds candidate oracles pending maintainer ratification. The
+  validator checks their structure. Adopt an oracle as a conformance requirement
+  only after its decision is recorded. The [frontend contract](../../../doc/glia/frontend-contract.md)
+  covers sibling evaluation order and failed-check rollback. The byte echo case
+  exercises the proposed raw command I/O operations.
 - A target profile limits required features. A valid program beyond the target
   may need an unsupported-feature diagnostic. A source rejection case describes
   a language error in a supported feature.
 
-The outcomes express requirements. The sources use proposed ML notation for
+Outside `proposed/`, the outcomes express requirements. The sources use proposed ML notation for
 those requirements. For example, `let f x y = ...` takes two arguments,
 `func x -> ...` constructs a function, and `!pure` pins the body of a definition.
 When the parser grammar and library signatures are approved, align spellings in

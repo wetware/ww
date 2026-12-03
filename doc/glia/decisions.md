@@ -29,4 +29,14 @@ The November 29 [pre-M1 scope clarification](https://github.com/wetware/ww/issue
 | Before specifying additional observable evaluation order | Fix the relative order where multiple sibling operands with effects are evaluated, if the language intends to promise one. | Eager supplied arguments, sequencing through bindings, and delayed body execution are already required. Examples use explicit sequencing when order matters. |
 | When adding handlers and asynchronous service bindings (#873) | Specify handler and cancellation details outside the tested cases, including how duplicate resume attempts are diagnosed and how cancellation is represented to the caller. | At most one resumption. A handler cannot conceal external work. The application decides how to recover from a declined or indeterminate payment. |
 
+## Candidate decisions for the first command
+
+The maintainer can adjudicate each proposal separately. The existing semantic decisions above still govern the corpus.
+
+1. Adopt the [first grammar](frontend-contract.md) and its declaration and annotation spellings.
+2. Adopt the proposed callee-first, left-to-right evaluation order for applications and siblings, including the point at which a saturated body runs.
+3. Adopt the [byte I/O prelude](command-contract.md), including EOF, typed read/write failures and command completion.
+4. Adopt the [v1 core interface](core-abi.md), including entry signature, allowed imports, tag domains and P3 result mapping.
+5. Adopt atomic failed phrase checking, including rollback of constraints on earlier monomorphic bindings, as specified in the [session contract](frontend-contract.md).
+
 The [archived evidence](evidence/README.md) records input, output and constraints for the experiments. The handoff's proposed scalar ABI, fixed promise slots and serialized binding are historical implementation choices. The latest roadmap resolves their apparent differences with the intended language. No separate issue or workspace archival follows from this review.
