@@ -306,8 +306,9 @@ production activation or publication.
 `make fhs` builds both native P3 components and stages `target/fhs` through one
 validator. The producer remaps checkout, Cargo cache and pinned Rust sysroot
 paths so release WASM does not embed builder-specific absolute paths.
-`make package-check` verifies exact producer bytes, invalid payload
-refusal, and build-script embedding rules. Release artifacts include the same
+`make package-check` verifies exact producer bytes and rejects invalid payloads.
+A Host-only build (`cargo build --release --locked --bin ww`) requires no
+staged kernel or status component. Release artifacts include the same
 FHS next to each Host executable. Standard and std-only releases use Hosts from
 the same workflow revision.
 

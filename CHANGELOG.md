@@ -49,6 +49,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Build the release Host without embedding kernel and status components. Installation
+  reads the FHS from the selected package or an existing installation receipt.
+
 - Outbound HTTP GET and POST now return a read-only response body capability.
   Rebuild Cells that call the HTTP dialer against the new schema.
 
