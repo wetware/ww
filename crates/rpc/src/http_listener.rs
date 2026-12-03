@@ -17,7 +17,7 @@
 use authority::EpochGuard;
 use capnp::capability::Promise;
 use capnp_rpc::pry;
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,9 +28,6 @@ use authority::system_capnp;
 
 /// Maximum response size from a cell process (16 MiB).
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-
-/// Default wall-clock bound for one WAGI request.
-const WAGI_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Best-effort cleanup bound for a kill RPC after the response decision is made.
 const WAGI_KILL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -302,15 +299,7 @@ async fn dispatch_loop(
         tokio::task::spawn_local(async move {
             let expiry =
                 wait_for_registration_expiry(&mut epoch_rx, issued_seq, &mut registration_scope);
-            handle_one_request(
-                &executor,
-                &membrane,
-                req,
-                bytecode_cid,
-                expiry,
-                WAGI_REQUEST_TIMEOUT,
-            )
-            .await;
+            handle_one_request(&executor, &membrane, req, bytecode_cid, expiry).await;
         });
     }
 }
@@ -369,7 +358,6 @@ async fn handle_one_request(
     req: CgiRequest,
     bytecode_cid: String,
     expiry: impl std::future::Future<Output = ()>,
-    timeout: Duration,
 ) {
     tokio::pin!(expiry);
     if req.response_tx.is_closed() {
@@ -384,46 +372,126 @@ async fn handle_one_request(
         return;
     }
 
-    // Complete the handoff even if the client leaves during instantiation.
-    // Once we have the Process we can request termination and observe cleanup.
-    let process = match spawn_process(executor, membrane, &req).await {
-        Ok(process) => process,
-        Err(error) => {
-            send_response(
-                req.response_tx,
-                error_response(502, format!("cell error: {error}")),
-                bytecode_cid,
-            );
-            return;
-        }
-    };
+    if tokio::time::Instant::now() >= req.deadline {
+        send_response(req.response_tx, request_timeout_response(), bytecode_cid);
+        return;
+    }
+
+    let (server_name, server_port) = dispatch::extract_server_info(&req.headers);
+    let env = crate::wagi::build_cgi_env(
+        &req.method,
+        &req.path,
+        &req.query,
+        &req.headers,
+        &server_name,
+        server_port,
+    );
     let CgiRequest {
         body,
         body_reservation,
         work,
+        deadline,
         mut response_tx,
         ..
     } = req;
+
+    // Complete the handoff even if the client leaves during instantiation.
+    // Once we have the Process we can request termination and observe cleanup.
+    let spawn = spawn_process(executor, membrane, env);
+    tokio::pin!(spawn);
+    let process = tokio::select! {
+        biased;
+        () = response_tx.closed() => {
+            drop(response_tx);
+            drop(body);
+            drop(body_reservation);
+            finish_late_spawn(spawn, work).await;
+            return;
+        }
+        () = &mut expiry => {
+            send_response(response_tx, error_response(503, "route expired".into()), bytecode_cid);
+            drop(body);
+            drop(body_reservation);
+            finish_late_spawn(spawn, work).await;
+            return;
+        }
+        () = tokio::time::sleep_until(deadline) => {
+            send_response(response_tx, request_timeout_response(), bytecode_cid);
+            drop(body);
+            drop(body_reservation);
+            finish_late_spawn(spawn, work).await;
+            return;
+        }
+        result = &mut spawn => match result {
+            Ok(process) => process,
+            Err(error) => {
+                send_response(
+                    response_tx,
+                    error_response(502, format!("cell error: {error}")),
+                    bytecode_cid,
+                );
+                return;
+            }
+        },
+    };
     let response = tokio::select! {
         biased;
         () = response_tx.closed() => None,
         () = &mut expiry => Some(error_response(503, "route expired".into())),
-        result = tokio::time::timeout(timeout, run_spawned_process(&process, body, body_reservation)) => match result {
-            Ok(Ok(stdout)) => {
+        () = tokio::time::sleep_until(deadline) => Some(request_timeout_response()),
+        result = run_spawned_process(&process, body, body_reservation) => match result {
+            Ok(stdout) => {
                 // run_spawned_process observed cleanup through Process.wait.
                 send_response(response_tx, parse_response(&stdout), bytecode_cid);
                 return;
             }
-            Ok(Err(error)) => Some(error_response(502, format!("cell error: {error}"))),
-            Err(_) => Some(error_response(504, format!("cell timed out after {}s", timeout.as_secs()))),
+            Err(WagiProcessError::BodyTooLarge) => {
+                Some(error_response(413, "request body too large".into()))
+            }
+            Err(WagiProcessError::InvalidBody) => {
+                Some(error_response(400, "invalid request body".into()))
+            }
+            Err(WagiProcessError::Cell(error)) => {
+                Some(error_response(502, format!("cell error: {error}")))
+            }
         },
     };
     if let Some(response) = response {
         send_response(response_tx, response, bytecode_cid);
     }
-    kill_process_best_effort(&process).await;
+    terminate_and_reap(&process, work).await;
+}
+
+fn request_timeout_response() -> CgiResponse {
+    error_response(
+        504,
+        format!(
+            "cell timed out after {}s",
+            dispatch::WAGI_REQUEST_TIMEOUT.as_secs()
+        ),
+    )
+}
+
+async fn finish_late_spawn(
+    spawn: impl std::future::Future<Output = Result<system_capnp::process::Client, capnp::Error>>,
+    work: crate::ConnectionPermit,
+) {
+    // Dropping a pending spawn cannot prove that the Executor did not create a
+    // child. Keep the work slot charged until the result supplies an owner.
+    if let Ok(process) = spawn.await {
+        terminate_and_reap(&process, work).await;
+    }
+}
+
+async fn terminate_and_reap(
+    process: &system_capnp::process::Client,
+    work: crate::ConnectionPermit,
+) {
+    kill_process_best_effort(process).await;
     // kill acknowledges a termination request. Only wait observes the
     // child's joined workers and completed filesystem and outbound effects.
+    // A pending wait must keep the work slot charged; a timeout would not
+    // establish cleanup.
     if let Err(error) = process.wait_request().send().promise.await {
         tracing::warn!(
             event_code = crate::observability::EventCode::RpcCleanupFailed as u16,
@@ -467,18 +535,8 @@ fn error_response(status: u16, message: String) -> CgiResponse {
 async fn spawn_process(
     executor: &system_capnp::executor::Client,
     membrane: &system_capnp::membrane::Client,
-    req: &CgiRequest,
+    env: Vec<String>,
 ) -> Result<system_capnp::process::Client, capnp::Error> {
-    let (server_name, server_port) = dispatch::extract_server_info(&req.headers);
-    let env = crate::wagi::build_cgi_env(
-        &req.method,
-        &req.path,
-        &req.query,
-        &req.headers,
-        &server_name,
-        server_port,
-    );
-
     let mut spawn_req = executor.spawn_request();
     {
         let mut builder = spawn_req.get();
@@ -510,40 +568,19 @@ async fn kill_process_best_effort(process: &system_capnp::process::Client) {
 
 async fn run_spawned_process(
     process: &system_capnp::process::Client,
-    body: Vec<u8>,
+    body: dispatch::CgiBody,
     body_reservation: tokio::sync::OwnedSemaphorePermit,
-) -> Result<Vec<u8>, capnp::Error> {
-    // Write request body to stdin, then close.
+) -> Result<Vec<u8>, WagiProcessError> {
     let stdin_resp = process.stdin_request().send().promise.await?;
     let stdin = stdin_resp.get()?.get_stream()?;
-    for chunk in body.chunks(64 * 1024) {
-        let mut write_req = stdin.write_request();
-        write_req.get().set_data(chunk);
-        write_req.send().promise.await?;
-    }
-    drop(body);
-    drop(body_reservation);
-    stdin.close_request().send().promise.await?;
-
-    // Read stdout until EOF.
     let stdout_resp = process.stdout_request().send().promise.await?;
     let stdout = stdout_resp.get()?.get_stream()?;
-    let mut response = Vec::new();
-    loop {
-        let mut read_req = stdout.read_request();
-        read_req.get().set_max_bytes(64 * 1024);
-        let read_resp = read_req.send().promise.await?;
-        let chunk = read_resp.get()?.get_data()?;
-        if chunk.is_empty() {
-            break;
-        }
-        response.extend_from_slice(chunk);
-        if response.len() > MAX_RESPONSE_BYTES {
-            return Err(capnp::Error::failed(format!(
-                "cell response exceeded {MAX_RESPONSE_BYTES} bytes"
-            )));
-        }
-    }
+
+    // Drive both bounded Cell pipes together. A guest can write stdout before
+    // it has consumed all stdin without creating a circular wait in the Host.
+    let upload = write_request_body(stdin, body, body_reservation);
+    let download = read_response_body(stdout);
+    let ((), response) = tokio::try_join!(upload, download)?;
 
     // Collect exit code for observability.
     let wait_resp = process.wait_request().send().promise.await?;
@@ -559,6 +596,67 @@ async fn run_spawned_process(
     Ok(response)
 }
 
+#[derive(Debug)]
+enum WagiProcessError {
+    BodyTooLarge,
+    InvalidBody,
+    Cell(capnp::Error),
+}
+
+impl From<capnp::Error> for WagiProcessError {
+    fn from(error: capnp::Error) -> Self {
+        Self::Cell(error)
+    }
+}
+
+async fn write_request_body(
+    stdin: system_capnp::byte_stream::Client,
+    mut body: dispatch::CgiBody,
+    body_reservation: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(), WagiProcessError> {
+    let limit = body_reservation.num_permits();
+    let mut received = 0usize;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|()| WagiProcessError::InvalidBody)?;
+        if chunk.len() > limit - received {
+            return Err(WagiProcessError::BodyTooLarge);
+        }
+        received += chunk.len();
+        for part in chunk.chunks(64 * 1024) {
+            let mut write_req = stdin.write_request();
+            write_req.get().set_data(part);
+            write_req.send().promise.await?;
+        }
+    }
+    drop(body);
+    drop(body_reservation);
+    stdin.close_request().send().promise.await?;
+    Ok(())
+}
+
+async fn read_response_body(
+    stdout: system_capnp::byte_stream::Client,
+) -> Result<Vec<u8>, WagiProcessError> {
+    let mut response = Vec::new();
+    loop {
+        let mut read_req = stdout.read_request();
+        read_req.get().set_max_bytes(64 * 1024);
+        let read_resp = read_req.send().promise.await?;
+        let chunk = read_resp.get()?.get_data()?;
+        if chunk.is_empty() {
+            break;
+        }
+        response.extend_from_slice(chunk);
+        if response.len() > MAX_RESPONSE_BYTES {
+            return Err(capnp::Error::failed(format!(
+                "cell response exceeded {MAX_RESPONSE_BYTES} bytes"
+            ))
+            .into());
+        }
+    }
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,6 +664,7 @@ mod tests {
     use crate::{ByteStreamImpl, ProcessImpl, StreamMode};
     use authority::{GraftBuilder, MembraneServer};
     use capnp::private::capability::ResponseHook;
+    use futures::{stream, StreamExt};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use tokio::io::{self, AsyncWriteExt};
@@ -1002,7 +1101,8 @@ mod tests {
             path: "/status".to_string(),
             query: String::new(),
             headers: vec![("host".to_string(), "localhost:2080".to_string())],
-            body: Vec::new(),
+            body: stream::empty().boxed(),
+            deadline: tokio::time::Instant::now() + dispatch::WAGI_REQUEST_TIMEOUT,
             work: crate::ConnectionBudget::default().try_acquire().unwrap(),
             body_reservation: Arc::new(tokio::sync::Semaphore::new(0))
                 .try_acquire_many_owned(0)
@@ -1116,6 +1216,7 @@ mod tests {
         let (response_tx, response_rx) = oneshot::channel();
         let req = CgiRequest {
             response_tx,
+            deadline: tokio::time::Instant::now() + timeout,
             ..test_request()
         };
         tokio::task::spawn_local(async move {
@@ -1125,7 +1226,6 @@ mod tests {
                 req,
                 TEST_BYTECODE_CID.into(),
                 std::future::pending(),
-                timeout,
             )
             .await;
         });
@@ -1145,7 +1245,7 @@ mod tests {
                 let (response_tx, response_rx) = oneshot::channel();
                 let req = CgiRequest {
                     work: budget.try_acquire().unwrap(),
-                    body: vec![42],
+                    body: stream::iter([Ok(bytes::Bytes::from_static(&[42]))]).boxed(),
                     body_reservation: bytes.clone().try_acquire_owned().unwrap(),
                     response_tx,
                     ..test_request()
@@ -1156,12 +1256,80 @@ mod tests {
                     req,
                     TEST_BYTECODE_CID.into(),
                     std::future::pending(),
-                    WAGI_REQUEST_TIMEOUT,
                 )
                 .await;
                 assert_eq!(response_rx.await.unwrap().status, 502);
                 assert!(budget.try_acquire().is_err());
                 assert_eq!(bytes.available_permits(), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_during_spawn_keeps_ownership_of_late_child() {
+        struct DelayedExecutor {
+            process: system_capnp::process::Client,
+            gate: RefCell<Option<oneshot::Receiver<()>>>,
+        }
+
+        impl system_capnp::executor::Server for DelayedExecutor {
+            async fn spawn(
+                self: Rc<Self>,
+                _params: system_capnp::executor::SpawnParams,
+                mut results: system_capnp::executor::SpawnResults,
+            ) -> capnp::Result<()> {
+                let gate = self.gate.take().unwrap();
+                gate.await.unwrap();
+                results.get().set_process(self.process.clone());
+                Ok(())
+            }
+        }
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (stdout, _writer) = io::duplex(16);
+                let (kill_tx, kill_rx) = watch::channel(false);
+                let process = process_with_stdout(stdout, kill_tx);
+                // Keep a separate owner so dropping the RPC task cannot signal kill.
+                let _retained = process.clone();
+                let (release, gate) = oneshot::channel();
+                let executor = capnp_rpc::new_client(DelayedExecutor {
+                    process,
+                    gate: RefCell::new(Some(gate)),
+                });
+                let budget = crate::ConnectionBudget::new(1).unwrap();
+                let (response_tx, response_rx) = oneshot::channel();
+                let req = CgiRequest {
+                    response_tx,
+                    work: budget.try_acquire().unwrap(),
+                    ..test_request()
+                };
+                let task = tokio::task::spawn_local(async move {
+                    handle_one_request(
+                        &executor,
+                        &minimal_membrane(),
+                        req,
+                        TEST_BYTECODE_CID.into(),
+                        std::future::pending(),
+                    )
+                    .await;
+                });
+                let response = tokio::time::timeout(
+                    dispatch::WAGI_REQUEST_TIMEOUT + Duration::from_secs(1),
+                    response_rx,
+                )
+                .await
+                .expect("the deadline must cover pending spawn")
+                .unwrap();
+                assert_eq!(response.status, 504);
+                assert!(budget.try_acquire().is_err());
+                release.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(1), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(*kill_rx.borrow());
+                assert!(budget.try_acquire().is_ok());
             })
             .await;
     }
@@ -1414,7 +1582,6 @@ mod tests {
                             path: "/fixed".into(),
                             query: String::new(),
                             headers: Vec::new(),
-                            body: Vec::new(),
                             response_tx,
                             ..test_request()
                         })
@@ -1583,7 +1750,6 @@ mod tests {
                                 path: "/guarded".into(),
                                 query: String::new(),
                                 headers: Vec::new(),
-                                body: Vec::new(),
                                 response_tx,
                                 ..test_request()
                             })

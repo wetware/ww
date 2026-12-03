@@ -21,6 +21,7 @@ mod ticked_executor;
 mod support;
 
 use capnp::capability::Promise;
+use futures::{stream, StreamExt};
 use tokio::sync::{oneshot, watch};
 
 use ww::dispatcher::server::{new_registry, CgiRequest};
@@ -177,7 +178,8 @@ async fn status_cell_via_http_listener_with_narrow_membrane_returns_status() {
                 path: "/status".into(),
                 query: String::new(),
                 headers: Vec::new(),
-                body: Vec::new(),
+                body: stream::empty().boxed(),
+                deadline: tokio::time::Instant::now() + rpc::dispatch::WAGI_REQUEST_TIMEOUT,
                 work: rpc::ConnectionBudget::default().try_acquire().unwrap(),
                 body_reservation: std::sync::Arc::new(tokio::sync::Semaphore::new(0))
                     .try_acquire_many_owned(0)

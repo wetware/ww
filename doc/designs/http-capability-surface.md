@@ -145,7 +145,7 @@ Before requests: register prefix, Executor, and Membrane with HttpListener
 HTTP request arrives through the axum WagiService
     |
     +-- 1. Select the longest live matching prefix and reserve capacity.
-    |       Collect the admitted body and send it to the route dispatch task.
+    |       Send the admitted body stream to the route dispatch task.
     |
     +-- 2. build_cgi_env("GET", "/counter", "", headers, ...)
     |       -> ["REQUEST_METHOD=GET", "PATH_INFO=/counter", ...]
@@ -156,23 +156,31 @@ HTTP request arrives through the axum WagiService
     |       -> Schedules the child lifecycle on the executor worker
     |       -> Returns Process client
     |
-    +-- 4. tokio::time::timeout(30s, run_spawned_process)
+    +-- 4. Continue the admission-time 30s deadline through execution.
     |       |
-    |       +-- Write body to stdin, close stdin, read stdout, wait for cleanup
+    |       +-- Stream body to stdin while draining stdout, then wait for cleanup
     |       +-- Success: parse_cgi_response(stdout) -> HTTP response
     |       +-- Timeout: request best-effort Process.kill() -> 504 Gateway Timeout
     |
     +-- 5. Return the response. Release work capacity after child cleanup.
 ```
 
-The HTTP handler owns both reservations during body collection. When the
-handler dispatches the request, the route queue and then the RPC task take
-ownership. The RPC task writes the body to stdin in chunks of up to 64 KiB.
-It drops the input buffer and returns its byte reservation after the final
-write, or when input processing stops. A disconnect or registration expiry
-after spawn triggers a kill request. The work slot stays charged until
-`Process.wait` confirms cleanup. If confirmation fails, the listener retires
-the slot.
+The request deadline starts when the HTTP handler reserves admission. It covers
+route dispatch, pending spawn, body reads, Cell execution, and response
+collection. The HTTP handler transfers the body stream and both reservations to
+the route queue and then the RPC task without collecting the body.
+
+The RPC task writes each body chunk to stdin in pieces of up to 64 KiB while it
+drains stdout. The bounded P3 pipes apply backpressure in both directions. The
+RPC task returns the byte reservation after input completes or stops. For an
+unknown-length body, the task reserves the per-request maximum and omits the
+`CONTENT_LENGTH` CGI variable. The guest can consume a prefix before a later
+size violation or disconnect.
+
+A disconnect, body failure, registration expiry, or deadline after spawn
+triggers a kill request. The work slot stays charged until `Process.wait`
+confirms cleanup. If `Process.wait` reports an error, the listener retires the
+slot. A pending cleanup continues to hold the slot.
 
 ### Error-to-HTTP Status Mapping
 
@@ -180,7 +188,8 @@ the slot.
 |---|---|
 | No live matching prefix | 404 Not Found |
 | WAGI work slots or request-body capacity exhausted | 503 Service Unavailable |
-| Request body exceeds per-request limit | 413 Payload Too Large |
+| Invalid request body | 400 Bad Request |
+| Declared or observed request body exceeds per-request limit | 413 Payload Too Large |
 | Valid CGI response (any exit code) | Status from CGI output |
 | No Status line in stdout | 200 OK (CGI default) |
 | Empty stdout | 502 Bad Gateway |
