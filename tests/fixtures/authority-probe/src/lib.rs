@@ -721,7 +721,7 @@ async fn invoke_named(membrane: Membrane, requested: String) -> Value {
                 request.send().promise.await?;
                 Ok(json!({"rpc_reached": true}))
             }
-            "http-dialer" => {
+            "http-dialer" | "http-post" => {
                 let network = graft.get_network()?;
                 let http_group = network.get_http();
                 if !http_group.has_dialer() {
@@ -730,15 +730,29 @@ async fn invoke_named(membrane: Membrane, requested: String) -> Value {
                     ));
                 }
                 let http = http_group.get_dialer()?;
-                let mut request = http.get_request();
-                let url = std::env::var("WW_PROBE_HTTP_URL")
+                let base = std::env::var("WW_PROBE_HTTP_URL")
                     .map_err(|error| capnp::Error::failed(error.to_string()))?;
-                request
-                    .get()
-                    .set_url(format!("{url}/authority-probe").as_str());
-                request.get().init_headers(0);
-                let response = request.send().promise.await?;
-                Ok(json!({"rpc_reached": true, "status": response.get()?.get_status()}))
+                let url = format!("{base}/authority-probe");
+                let (status, body) = if requested == "http-post" {
+                    let mut request = http.post_request();
+                    request.get().set_url(&url);
+                    request.get().set_body(b"probe");
+                    let response = request.send().promise.await?;
+                    (response.get()?.get_status(), response.get()?.get_body()?)
+                } else {
+                    let mut request = http.get_request();
+                    request.get().set_url(&url);
+                    let response = request.send().promise.await?;
+                    (response.get()?.get_status(), response.get()?.get_body()?)
+                };
+                let mut read = body.read_request();
+                read.get().set_max_bytes(1);
+                let first = read.send().promise.await?;
+                Ok(json!({
+                    "rpc_reached": true,
+                    "status": status,
+                    "first_chunk": first.get()?.get_data()?,
+                }))
             }
             other => {
                 let runtime: system_capnp::runtime::Client = find_cap(&extras, other)?;

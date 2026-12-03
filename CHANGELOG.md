@@ -49,6 +49,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Outbound HTTP GET and POST now return a read-only response body capability.
+  Rebuild Cells that call the HTTP dialer against the new schema.
+
 - Regenerate the static deployment-test kernel fixture with
   `wetware:kernel-runtime/boot@2.0.0` and retain explicit boot-v1 rejection coverage.
 - Cover recipient revocation through a real guest RPC connection. A child
