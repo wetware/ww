@@ -63,6 +63,8 @@ impl super::BootArgs {
             authoritative,
             baseline.is_some(),
         )?;
+        super::HttpDialGrants::new(self.http_dial.clone(), self.http_dial_internal.clone())
+            .map_err(anyhow::Error::msg)?;
         // Use the shared parser to reject invalid input before any service write.
         if let Some(name) = &self.ipns_stem {
             ww::ipns::parse_name(name)?;
@@ -120,6 +122,9 @@ impl super::BootArgs {
         }
         for dial in self.http_dial {
             pair("--http-dial", dial);
+        }
+        for grant in self.http_dial_internal {
+            pair("--http-dial-internal", grant.to_string());
         }
         pair("--runtime-cache-policy", self.runtime_cache_policy);
         pair("--with-http-admin", self.with_http_admin);

@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Apply outbound HTTP grants to the actual connection address on the initial
+  request and each redirect. External grants exclude Host-local, link-local,
+  and private addresses. Grant deliberate access with
+  `--http-dial-internal HOST:PORT=IP`. HTTPS retains the URL hostname.
+
 - Direct node-key creation to `ww keygen --output ~/.ww/identity`. On Unix,
   reject key files with group or other permissions and explain how to repair the mode.
 

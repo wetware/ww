@@ -192,7 +192,8 @@ See [local snapshots](local-snapshots.md) for exclusions, limits, and failure be
 | `--identity <PATH>` | `~/.ww/identity` | Ed25519 identity file path. Also reads `WW_IDENTITY` env. |
 | `--insecure-ephemeral` | off | Allow ephemeral identity fallback if identity file is missing (insecure; for quick trial runs). |
 | `--http-listen <ADDR>` | none | Enable WAGI HTTP server (e.g. `127.0.0.1:2080`) |
-| `--http-dial <HOST>` | none | Allow outbound HTTP to host. Repeatable. Supports exact hosts, `*.example.com`, or `*`. Without this flag, `network.http.dialer` is null. |
+| `--http-dial <HOST>` | none | Allow outbound HTTP to external addresses for this host pattern. Repeatable. Accepts exact hosts, `*.example.com`, or `*`. Excludes Host-local, link-local, and private addresses. |
+| `--http-dial-internal <HOST:PORT=IP>` | none | Allow outbound HTTP to the exact host and effective port at this IP. Repeatable. Example: `metrics.internal:8443=10.4.3.2`. HTTPS verifies the certificate against the URL hostname. |
 | `--with-http-admin <ADDR>` | `127.0.0.1:2026` | Local HTTP admin endpoint (`/healthz`, `/readyz`, `/version`, `/metrics`, `/host/id`, `/host/addrs`); set `off` to disable (case-insensitive). Also reads `WW_HTTP_ADMIN`. A non-loopback address exposes unauthenticated host diagnostics. |
 | `--fhs-root <PATH>` | `~/.ww/fhs` | Installed baseline directory, captured once below Stem, namespace, and CLI content. Requires an absolute path or `~/path`. Also reads `WW_FHS_ROOT`. |
 | `--wasm-debug` | off | Enable WASM debug info for guest processes |
@@ -205,6 +206,11 @@ See [local snapshots](local-snapshots.md) for exclusions, limits, and failure be
 | `--rpc-url <URL>` | `http://127.0.0.1:8545` | Trusted Ethereum node. Remote RPC requires HTTPS. HTTP requires a loopback IP address. |
 | `--ws-url <URL>` | `ws://127.0.0.1:8545` | Atom event endpoint for optional advisory pre-finality preparation. Authoritative following uses HTTP polling through `--rpc-url`; event subscriptions are not required for correctness. |
 | `--chain-id <N>` | none | Expected Ethereum chain ID (decimal). Required with `--stem`. |
+
+`network.http.dialer` is null when both HTTP grant lists are empty.
+To retain access to an internal service, replace its `--http-dial` entry
+with an exact `--http-dial-internal` pin. The Host applies the same
+destination policy to redirects and bypasses HTTP proxy environment settings.
 
 Existing Atom boot commands and daemon definitions must replace
 `--confirmation-depth` with `--chain-id`. For a managed Atom daemon, use

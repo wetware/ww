@@ -21,6 +21,7 @@ mod upgrade_cmd;
 use ww::cell::image;
 use ww::host;
 use ww::ipfs;
+use ww::rpc::http_client::{HttpDialGrants, InternalGrant};
 
 /// Return the configured local admin listener, or `None` for the explicit
 /// opt-out sentinel. Keep this normalization separate from socket parsing so
@@ -144,11 +145,14 @@ struct BootArgs {
     #[arg(long, value_name = "ADDR")]
     http_listen: Option<String>,
 
-    /// Allow cells to make outbound HTTP requests to the given host.
-    /// Repeatable. Without this flag, no http-client capability is granted.
-    /// Supports exact hosts, subdomain globs (*.example.com), or '*' for all.
+    /// Allow outbound HTTP to external addresses for this host pattern.
+    /// Repeat for exact hosts, subdomain globs (*.example.com), or '*'.
     #[arg(long, value_name = "HOST")]
     http_dial: Vec<String>,
+
+    /// Allow outbound HTTP to an exact host and port at a pinned IP. Repeatable.
+    #[arg(long, value_name = "HOST:PORT=IP")]
+    http_dial_internal: Vec<InternalGrant>,
 
     /// Runtime cache policy for `Runtime.load()`.
     /// "shared" (default): same WASM bytes → same Executor server.
@@ -702,10 +706,13 @@ impl Commands {
                 executor_threads,
                 http_listen,
                 http_dial,
+                http_dial_internal,
                 runtime_cache_policy,
                 with_http_admin,
                 ipfs_url,
             }) => {
+                let http_dial = HttpDialGrants::new(http_dial, http_dial_internal)
+                    .map_err(anyhow::Error::msg)?;
                 let (installed_baseline, mounts) = Self::startup_mounts(
                     &mount_args,
                     fhs_root,
@@ -1404,7 +1411,7 @@ system::export!({iface_name}Guest);
         chain_id: Option<u64>,
         executor_threads: usize,
         http_listen: Option<String>,
-        http_dial: Vec<String>,
+        http_dial: HttpDialGrants,
         runtime_cache_policy: String,
         with_http_admin: Option<String>,
         ipfs_url: String,
@@ -2534,6 +2541,24 @@ mod tests {
             }) => with_http_admin,
             _ => panic!("expected boot command"),
         }
+    }
+
+    #[tokio::test]
+    async fn boot_rejects_conflicting_internal_http_grants_before_starting_services() {
+        let cli = Cli::try_parse_from([
+            "ww",
+            "boot",
+            "--http-dial-internal",
+            "metrics.internal:8443=10.4.3.2",
+            "--http-dial-internal",
+            "metrics.internal:8443=10.4.3.3",
+        ])
+        .unwrap();
+        let error = cli.command.run().await.unwrap_err();
+        assert!(
+            error.to_string().contains("conflicting internal pins"),
+            "{error}"
+        );
     }
 
     #[test]

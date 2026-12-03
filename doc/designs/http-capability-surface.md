@@ -217,11 +217,17 @@ explicitly; WASM custom sections do not select HTTP routing.
 WASI Guest --Cap'n Proto RPC--> EpochGuardedHttpProxy (reqwest) --> Internet
 ```
 
-- `--http-dial <HOST>` enables an epoch-guarded `HttpClient` with a host allowlist.
-- The proxy checks `EpochGuard` and the destination host before sending a request.
-  Redirects must also pass the host allowlist.
-- The root `Membrane` exposes the client as `network.http.dialer`; without
-  `--http-dial`, that field is null. A parent can omit it from a child `Membrane`.
+- `--http-dial <HOST>` grants outbound HTTP to external addresses for a host
+  pattern. The Host excludes its own interface addresses and loopback,
+  link-local, and private addresses when selecting a connection address.
+- `--http-dial-internal HOST:PORT=IP` grants an exact endpoint at the pinned IP.
+  The pin takes precedence over external grants for that host and effective port.
+  The URL hostname supplies the HTTP authority and TLS server identity.
+- The proxy checks the initial destination and each redirect. The connector uses
+  the vetted address or pin for that destination.
+- The root `Membrane` exposes the epoch-guarded client as `network.http.dialer`
+  when the operator supplies at least one grant. A parent can omit the dialer
+  from a child `Membrane`.
 
 GET and POST return status, headers, and a read-only `ResponseBody` capability
 when the upstream sends headers. Call `read(maxBytes)` with a positive size.

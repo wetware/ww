@@ -83,8 +83,8 @@ client.
 `Membrane.graft()` returns the typed surface below. Every successful graft has
 a non-empty `peerId`. An ordinary child receives only the authority held by its
 parent-selected `Membrane`; withheld capability pointers are null. `identity`
-requires a configured signing key. The HTTP dialer requires a non-empty
-`--http-dial` allowlist.
+requires a configured signing key. The HTTP dialer requires at least one
+`--http-dial` external host pattern or `--http-dial-internal` endpoint pin.
 
 | Capability | What it does |
 |------------|--------------|

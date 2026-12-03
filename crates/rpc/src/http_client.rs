@@ -10,6 +10,8 @@ use capnp_rpc::pry;
 
 use authority::http_capnp;
 
+mod destination;
+pub use destination::{HttpDialGrants, InternalGrant};
 mod response_body;
 #[cfg(test)]
 mod stream_tests;
@@ -19,101 +21,36 @@ use response_body::{ResponseBody, RESPONSE_TIMEOUT};
 
 const MAX_REDIRECTS: usize = 10;
 
-/// Epoch-guarded HTTP proxy that enforces domain scoping.
-///
-/// Only created when the operator passes `--http-dial` flags.
-/// The allowlist supports exact hosts, subdomain globs (`*.example.com`),
-/// and `*` for unrestricted access.
+/// Epoch-guarded HTTP proxy with operator-selected destination authority.
 pub struct EpochGuardedHttpProxy {
-    client: reqwest::Client,
     outbound: Option<OutboundRegistry>,
     guard: EpochGuard,
-    allowed_hosts: Vec<String>,
+    grants: HttpDialGrants,
 }
 
 impl EpochGuardedHttpProxy {
-    pub fn new(allowed_hosts: Vec<String>, guard: EpochGuard) -> Self {
-        let redirect_allowed_hosts = allowed_hosts.clone();
-        let client = reqwest::Client::builder()
-            .timeout(RESPONSE_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() > MAX_REDIRECTS {
-                    return attempt.error(std::io::Error::other("too many redirects"));
-                }
-
-                if let Err(message) =
-                    Self::validate_url_authorized(attempt.url(), &redirect_allowed_hosts)
-                {
-                    return attempt.error(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        message,
-                    ));
-                }
-
-                // Reqwest removes Authorization, Cookie, Proxy-Authorization, and
-                // related sensitive headers on cross-host redirects after this
-                // policy returns Follow.
-                attempt.follow()
-            }))
-            .build()
-            .expect("failed to build reqwest client");
+    pub fn new(grants: impl Into<HttpDialGrants>, guard: EpochGuard) -> Self {
         Self {
-            client,
             outbound: None,
             guard,
-            allowed_hosts,
+            grants: grants.into(),
         }
     }
-}
 
-impl EpochGuardedHttpProxy {
     pub fn with_outbound_registry(mut self, registry: OutboundRegistry) -> Self {
         self.outbound = Some(registry);
         self
     }
 
-    /// Validate epoch, parse URL, and enforce domain scoping.
     fn validate_request(&self, url_str: &str) -> capnp::Result<(reqwest::Url, reqwest::Client)> {
         self.guard.check()?;
-
-        let parsed = reqwest::Url::parse(url_str)
+        let url = reqwest::Url::parse(url_str)
             .map_err(|e| capnp::Error::failed(format!("invalid URL: {e}")))?;
-
-        Self::validate_url_authorized(&parsed, &self.allowed_hosts)
-            .map_err(capnp::Error::failed)?;
-
-        Ok((parsed, self.client.clone()))
-    }
-
-    fn validate_url_authorized(
-        parsed: &reqwest::Url,
-        allowed_hosts: &[String],
-    ) -> Result<(), String> {
-        if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            return Err(format!("URL scheme {:?} is not allowed", parsed.scheme()));
-        }
-
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| "URL has no host".to_string())?;
-
-        if !Self::host_matches_allowed(host, allowed_hosts) {
-            return Err(format!("host {host:?} not in allowlist"));
-        }
-
-        Ok(())
-    }
-
-    fn host_matches_allowed(host: &str, allowed_hosts: &[String]) -> bool {
-        allowed_hosts.iter().any(|pattern| {
-            if pattern == "*" {
-                true
-            } else if let Some(suffix) = pattern.strip_prefix("*.") {
-                host == suffix || host.ends_with(&format!(".{suffix}"))
-            } else {
-                host == pattern
-            }
-        })
+        let client = self
+            .grants
+            .client(&url, reqwest::Client::builder())
+            .map_err(|e| capnp::Error::failed(e.to_string()))?;
+        Ok((url, client))
     }
 
     /// Omit Host so the HTTP transport derives authority from each authorized URI.
@@ -276,16 +213,21 @@ impl http_capnp::http_client::Server for EpochGuardedHttpProxy {
 }
 
 #[cfg(test)]
-fn fixture_grants(urls: &[&str]) -> Vec<String> {
-    urls.iter()
+fn fixture_grants(urls: &[&str]) -> HttpDialGrants {
+    let internal = urls
+        .iter()
         .map(|url| {
-            reqwest::Url::parse(url)
-                .unwrap()
-                .host_str()
-                .unwrap()
-                .to_owned()
+            let url = reqwest::Url::parse(url).unwrap();
+            format!(
+                "{}:{}=127.0.0.1",
+                url.host_str().unwrap(),
+                url.port().unwrap()
+            )
+            .parse()
+            .unwrap()
         })
-        .collect()
+        .collect();
+    HttpDialGrants::new(vec![], internal).unwrap()
 }
 
 #[cfg(test)]
@@ -299,7 +241,7 @@ mod tests {
     use tokio::sync::watch;
     use tokio::task::JoinHandle;
 
-    fn test_proxy(allowed_hosts: Vec<String>) -> EpochGuardedHttpProxy {
+    fn test_proxy(allowed_hosts: impl Into<HttpDialGrants>) -> EpochGuardedHttpProxy {
         let epoch = Epoch {
             seq: 1,
             head: vec![],
@@ -469,8 +411,10 @@ mod tests {
                 .unwrap();
 
                 let registry = OutboundRegistry::default();
-                let (client, _owner) =
-                    stream_tests::proxy_client(test_proxy(vec!["127.0.0.1".into()]), &registry);
+                let (client, _owner) = stream_tests::proxy_client(
+                    test_proxy(fixture_grants(&[&start.base_url, &target.base_url])),
+                    &registry,
+                );
                 let url = start.url("/start");
                 let mut get = client.get_request();
                 get.get().set_url(&url);
@@ -553,9 +497,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let proxy = test_proxy(vec!["127.0.0.1".into()]);
+        let proxy = test_proxy(fixture_grants(&[&server.base_url]));
+        let (url, client) = proxy.validate_request(&server.url("/start")).unwrap();
 
-        let response = proxy.client.get(server.url("/start")).send().await.unwrap();
+        let response = client.get(url).send().await.unwrap();
 
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         assert_eq!(response.text().await.unwrap(), "final body");
@@ -569,14 +514,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let proxy = test_proxy(vec!["127.0.0.1".into()]);
+        let proxy = test_proxy(fixture_grants(&[&server.base_url]));
+        let (url, client) = proxy.validate_request(&server.url("/start")).unwrap();
 
-        let err = proxy
-            .client
-            .get(server.url("/start"))
-            .send()
-            .await
-            .unwrap_err();
+        let err = client.get(url).send().await.unwrap_err();
 
         assert!(
             error_chain_contains(&err, "not in allowlist"),
@@ -589,14 +530,10 @@ mod tests {
         let server = TestServer::spawn(|_, _| TestResponse::redirect("/loop"))
             .await
             .unwrap();
-        let proxy = test_proxy(vec!["127.0.0.1".into()]);
+        let proxy = test_proxy(fixture_grants(&[&server.base_url]));
+        let (url, client) = proxy.validate_request(&server.url("/loop")).unwrap();
 
-        let err = proxy
-            .client
-            .get(server.url("/loop"))
-            .send()
-            .await
-            .unwrap_err();
+        let err = client.get(url).send().await.unwrap_err();
 
         assert!(
             error_chain_contains(&err, "too many redirects"),
@@ -612,14 +549,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let proxy = test_proxy(vec!["127.0.0.1".into()]);
+        let proxy = test_proxy(fixture_grants(&[&server.base_url]));
+        let (url, client) = proxy.validate_request(&server.url("/start")).unwrap();
 
-        let err = proxy
-            .client
-            .get(server.url("/start"))
-            .send()
-            .await
-            .unwrap_err();
+        let err = client.get(url).send().await.unwrap_err();
 
         assert!(
             error_chain_contains(&err, "not allowed"),
