@@ -49,6 +49,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Build the release Host without embedding kernel and status components. Installation
+  reads the FHS from the selected package or an existing installation receipt.
+
 - Outbound HTTP GET and POST now return a read-only response body capability.
   Rebuild Cells that call the HTTP dialer against the new schema.
 
@@ -202,6 +205,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Correct the guest listener documentation. The Host leaves `WW_CELL_MODE` to the caller (#953).
+
 - Cancel a Cell's pending Kubo file reads when its filesystem root closes.
   Settle accepted writes before removing private staging files, and check the
   root again before publishing a completed file (#906).
@@ -281,6 +286,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   cleanup certification. Post-publication descriptor work observes cancellation.
 
 ### Removed
+- Remove the native Rust `cell::Loader` trait and the four implementations in `cell::loaders` (#952).
 - Public `ipfs::release` publication-policy and journal APIs. Official publication
   moves to private `wetware/infra`; public `ww-release` retains formats,
   authentication, offline packages and consumer freshness. Existing protocol,

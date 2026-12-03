@@ -19,14 +19,13 @@ the execution context's root or cache wiring. See
 **Cells** are the unit of computation. Each Cell is a native
 `wasm32-wasip3` component. Async RPC Cells receive one capability-granted
 `wetware:transport@0.2.0` connection. Byte and HTTP handlers also use stdio.
-The `WW_CELL_MODE` envvar identifies application plumbing:
+The Host sets no `WW_CELL_MODE` value. A caller can supply one in the guest environment.
 
-| `WW_CELL_MODE` | stdio carries | Host wires up |
-|----------------|--------------|---------------|
-| `vat` | application-defined | `/ww/0.1.0/vat/{protocol}` serves an existing guest capability |
-| `raw` | raw libp2p stream bytes | `/ww/0.1.0/stream/{protocol}` listener |
-| `http` | CGI env vars + stdin/stdout | WAGI (CGI for WASM) |
-| absent | process input/output | process-local P3 RPC transport; PID0 receives a `Membrane` |
+| Listener | Guest inputs and outputs |
+|----------|--------------------------|
+| HTTP | CGI request metadata in the environment (including `REQUEST_METHOD`), request body on stdin, CGI response on stdout |
+| Raw stream | Incoming stream bytes on stdin, outgoing stream bytes on stdout |
+| Vat | RPC calls on an existing capability supplied at registration. A connection does not spawn a guest. |
 
 The packaged PID0 implementation is `std/kernel`. For each epoch, the Host selects
 `/boot/kernel.wasm` from the final effective FHS. Installation consumes an

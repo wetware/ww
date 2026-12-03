@@ -4,7 +4,7 @@ A minimal WASI stdin/stdout echo guest for integration testing.
 
 ## What it demonstrates
 
-- raw-cell behavior with `WW_CELL_MODE=raw`
+- raw stream input on stdin and output on stdout
 - WASI P3 `wasi:cli/run@0.3.0`
 - byte-for-byte stdin/stdout forwarding
 - spawn, pipe, and process collection

@@ -106,7 +106,6 @@ verify-fhs:
 
 package-check: fhs
 	cargo test --locked --test canonical_package -- --include-ignored
-	python3 tests/test_build_payloads.py
 
 kernel:
 	$(P3_BUILD) \

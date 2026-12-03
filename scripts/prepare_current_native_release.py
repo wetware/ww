@@ -236,7 +236,7 @@ def build(checkout, output, revision, component_revision, profile, run_id=None, 
     for name, source_name in FHS_SOURCE.items():
         components[name] = file_binding(checkout / "target" / name, inputs.MAX_FHS)
         require(components[name] == file_binding(checkout / source_name, inputs.MAX_FHS),
-                "downloaded and embedded FHS differ: " + name)
+                "staged FHS differs from source component: " + name)
     target = checkout / "target" / ("current-native-" + profile)
     target.mkdir(mode=0o755, parents=True, exist_ok=True)
     require(target.resolve(strict=True) == target, "build target path contains aliases")

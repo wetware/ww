@@ -4,8 +4,8 @@ A gas-price guest with typed vat RPC and HTTP/WAGI execution modes.
 
 ## What it demonstrates
 
-- Cap'n Proto vat RPC with `WW_CELL_MODE=vat`
-- WAGI with `WW_CELL_MODE=http`
+- default export of the `PriceOracle` capability with no CGI request or command arguments
+- WAGI dispatch when the CGI environment contains `REQUEST_METHOD`
 - outbound requests through the typed `network.http.dialer` field
 - pure service-name routing-key derivation
 - Announcer-only provider mode and Finder-only consumer mode
