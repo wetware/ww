@@ -11,8 +11,12 @@ use capnp_rpc::pry;
 use authority::http_capnp;
 
 mod response_body;
+use request_body::Upload;
+mod request_body;
 #[cfg(test)]
 mod stream_tests;
+#[cfg(test)]
+mod upload_tests;
 
 use crate::outbound::OutboundRegistry;
 use response_body::{ResponseBody, RESPONSE_TIMEOUT};
@@ -73,7 +77,7 @@ impl EpochGuardedHttpProxy {
     }
 
     /// Validate epoch, parse URL, and enforce domain scoping.
-    fn validate_request(&self, url_str: &str) -> Result<reqwest::Url, capnp::Error> {
+    fn validate_request(&self, url_str: &str) -> capnp::Result<(reqwest::Url, reqwest::Client)> {
         self.guard.check()?;
 
         let parsed = reqwest::Url::parse(url_str)
@@ -82,7 +86,7 @@ impl EpochGuardedHttpProxy {
         Self::validate_url_authorized(&parsed, &self.allowed_hosts)
             .map_err(capnp::Error::failed)?;
 
-        Ok(parsed)
+        Ok((parsed, self.client.clone()))
     }
 
     fn validate_url_authorized(
@@ -144,15 +148,16 @@ impl EpochGuardedHttpProxy {
     fn execute<T: ResponseBuilder + 'static>(
         &self,
         origin: Option<capnp::private::capability::InvocationOrigin>,
+        client: reqwest::Client,
         request: reqwest::Request,
+        upload: Option<Upload>,
         mut results: T,
     ) -> Promise<(), capnp::Error> {
         let registry = pry!(self.outbound.as_ref().ok_or_else(|| {
             capnp::Error::failed("outbound ownership registry unavailable".into())
         }));
         let admission = pry!(registry.admit(origin));
-        let opening =
-            ResponseBody::open(self.client.clone(), request, admission, self.guard.clone());
+        let opening = ResponseBody::open(client, request, upload, admission, self.guard.clone());
         Promise::from_future(async move {
             let (head, body) = opening.await?;
             results.set_response(head.status, &head.headers, body);
@@ -233,10 +238,10 @@ impl http_capnp::http_client::Server for EpochGuardedHttpProxy {
             .to_str()
             .map_err(|e| capnp::Error::failed(e.to_string())));
 
-        let url = pry!(self.validate_request(url_str));
+        let (url, client) = pry!(self.validate_request(url_str));
 
         let req_headers = pry!(Self::extract_headers(pry!(reader.get_headers())));
-        let mut builder = self.client.get(url);
+        let mut builder = client.get(url);
         for (name, value) in &req_headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
@@ -244,7 +249,7 @@ impl http_capnp::http_client::Server for EpochGuardedHttpProxy {
         let request = pry!(builder
             .build()
             .map_err(|e| capnp::Error::failed(format!("failed to build request: {e}"))));
-        self.execute(origin, request, results)
+        self.execute(origin, client, request, None, results)
     }
 
     fn post(
@@ -258,12 +263,20 @@ impl http_capnp::http_client::Server for EpochGuardedHttpProxy {
             .to_str()
             .map_err(|e| capnp::Error::failed(e.to_string())));
 
-        let url = pry!(self.validate_request(url_str));
+        let (url, client) = pry!(self.validate_request(url_str));
 
         let req_headers = pry!(Self::extract_headers(pry!(reader.get_headers())));
-        let body_bytes = pry!(reader.get_body()).to_vec();
+        if req_headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("transfer-encoding")
+        }) {
+            return Promise::err(capnp::Error::failed(
+                "HTTP transport owns POST body framing".into(),
+            ));
+        }
+        let (upload, body) = Upload::new(pry!(reader.get_body()), self.guard.clone());
 
-        let mut builder = self.client.post(url).body(body_bytes);
+        let mut builder = client.post(url).body(body);
         for (name, value) in &req_headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
@@ -271,8 +284,21 @@ impl http_capnp::http_client::Server for EpochGuardedHttpProxy {
         let request = pry!(builder
             .build()
             .map_err(|e| capnp::Error::failed(format!("failed to build request: {e}"))));
-        self.execute(origin, request, results)
+        self.execute(origin, client, request, Some(upload), results)
     }
+}
+
+#[cfg(test)]
+fn fixture_grants(urls: &[&str]) -> Vec<String> {
+    urls.iter()
+        .map(|url| {
+            reqwest::Url::parse(url)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -388,6 +414,13 @@ mod tests {
                 break;
             }
         }
+        if request.starts_with("POST ") {
+            let mut payload = Vec::new();
+            while let Some(chunk) = upload_tests::read_chunk(&mut reader).await? {
+                payload.extend(chunk);
+            }
+            assert_eq!(payload, b"request");
+        }
         let path = request
             .lines()
             .next()
@@ -475,7 +508,7 @@ mod tests {
 
                 let mut post = client.post_request();
                 post.get().set_url(&url);
-                post.get().set_body(b"request");
+                post.get().set_body(upload_tests::once(b"request"));
                 set_fixture_headers(post.get().init_headers(2));
                 assert_eq!(
                     post.send()

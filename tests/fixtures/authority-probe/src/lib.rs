@@ -10,7 +10,7 @@ use std::rc::Rc;
 use capnp::capability::{Client as AnyClient, FromClientHook, Promise};
 use capnp_rpc::pry;
 use serde_json::{json, Value};
-use system::{auth_capnp, routing_capnp, system_capnp, Guest};
+use system::{auth_capnp, http_capnp, routing_capnp, system_capnp, Guest};
 
 #[cfg(target_arch = "wasm32")]
 mod wasi {
@@ -506,6 +506,49 @@ async fn prepare_gate2b_root() -> capnp::Result<system::PreparedSession> {
     .await
 }
 
+/// The second half of the upload stays in the guest until the upstream
+/// acknowledges the prefix on a separate HTTP request.
+struct ProbeUpload {
+    sent: Cell<usize>,
+    http: http_capnp::http_client::Client,
+    ack_url: String,
+}
+
+#[allow(refining_impl_trait)]
+impl http_capnp::request_body::Server for ProbeUpload {
+    fn read(
+        self: capnp::capability::Rc<Self>,
+        params: http_capnp::request_body::ReadParams,
+        mut results: http_capnp::request_body::ReadResults,
+    ) -> Promise<(), capnp::Error> {
+        let max_bytes = pry!(params.get()).get_max_bytes() as usize;
+        Promise::from_future(async move {
+            let start = self.sent.get();
+            let prefix = b"prefix";
+            let upload = b"prefix-suffix";
+            if start == prefix.len() {
+                let mut ack = self.http.get_request();
+                ack.get().set_url(&self.ack_url);
+                let ack = ack.send().promise.await?;
+                if ack.get()?.get_status() != 204 {
+                    return Err(capnp::Error::failed(
+                        "upload prefix was not acknowledged".into(),
+                    ));
+                }
+            }
+            let limit = if start < prefix.len() {
+                prefix.len()
+            } else {
+                upload.len()
+            };
+            let end = limit.min(start.saturating_add(max_bytes));
+            results.get().set_data(&upload[start..end]);
+            self.sent.set(end);
+            Ok(())
+        })
+    }
+}
+
 async fn invoke_named(membrane: Membrane, requested: String) -> Value {
     let result: Result<Value, capnp::Error> = async {
         let response = membrane.graft_request().send().promise.await?;
@@ -736,7 +779,11 @@ async fn invoke_named(membrane: Membrane, requested: String) -> Value {
                 let (status, body) = if requested == "http-post" {
                     let mut request = http.post_request();
                     request.get().set_url(&url);
-                    request.get().set_body(b"probe");
+                    request.get().set_body(capnp_rpc::new_client(ProbeUpload {
+                        sent: Cell::new(0),
+                        http: http.clone(),
+                        ack_url: format!("{base}/prefix-received"),
+                    }));
                     let response = request.send().promise.await?;
                     (response.get()?.get_status(), response.get()?.get_body()?)
                 } else {

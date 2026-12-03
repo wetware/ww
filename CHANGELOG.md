@@ -55,7 +55,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Build the release Host without embedding kernel and status components. Installation
   reads the FHS from the selected package or an existing installation receipt.
 
-- Outbound HTTP GET and POST now return a read-only response body capability.
+- `HttpClient.post` now pulls a one-shot request body from the Cell in chunks
+  of up to 64 KiB, with a 16 MiB total limit. POST returns 307 and 308
+  responses to the caller. GET and POST retain the streaming response ABI.
   Rebuild Cells that call the HTTP dialer against the new schema.
 
 - Regenerate the static deployment-test kernel fixture with

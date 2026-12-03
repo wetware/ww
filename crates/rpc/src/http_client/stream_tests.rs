@@ -12,7 +12,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::outbound::{with_origin, CellEffects, EffectLimits, OutboundRegistry};
 
-fn registry(max_total_effects: usize) -> OutboundRegistry {
+pub(super) fn registry(max_total_effects: usize) -> OutboundRegistry {
     OutboundRegistry::new(EffectLimits {
         max_effects_per_cell: 1,
         max_total_effects,
@@ -20,14 +20,17 @@ fn registry(max_total_effects: usize) -> OutboundRegistry {
     })
 }
 
-fn guest(registry: &OutboundRegistry) -> (http_client::Client, CellEffects) {
+pub(super) fn guest(
+    registry: &OutboundRegistry,
+    urls: &[&str],
+) -> (http_client::Client, CellEffects) {
     let (_, receiver) = watch::channel(Epoch {
         seq: 1,
         head: vec![],
         root: None,
     });
     let proxy = EpochGuardedHttpProxy::new(
-        vec!["127.0.0.1".into()],
+        fixture_grants(urls),
         EpochGuard {
             issued_seq: 1,
             receiver,
@@ -118,9 +121,11 @@ async fn consume_request(socket: &mut TcpStream, post: bool) -> io::Result<()> {
         }
     }
     if post {
-        let mut bytes = [0; 3];
-        reader.read_exact(&mut bytes).await?;
-        assert_eq!(&bytes, b"abc");
+        let mut bytes = Vec::new();
+        while let Some(chunk) = super::upload_tests::read_chunk(&mut reader).await? {
+            bytes.extend(chunk);
+        }
+        assert_eq!(bytes, b"abc");
     }
     Ok(())
 }
@@ -140,7 +145,7 @@ async fn open(
     if post {
         let mut request = client.post_request();
         request.get().set_url(url);
-        request.get().set_body(b"abc");
+        request.get().set_body(super::upload_tests::once(b"abc"));
         let response = request.send().promise.await?;
         let result = response.get()?;
         check_headers(result.get_status(), result.get_headers()?);
@@ -176,9 +181,9 @@ async fn guest_reads_get_and_post_before_upstream_releases_remainder() {
     LocalSet::new()
         .run_until(async {
             let limits = registry(1);
-            let (client, _owner) = guest(&limits);
             for post in [false, true] {
                 let fixture = Gated::start(post).await;
+                let (client, _owner) = guest(&limits, &[&fixture.url]);
                 let body = timeout(Duration::from_secs(2), open(&client, &fixture.url, post))
                     .await
                     .unwrap()
@@ -225,21 +230,21 @@ async fn peer_closed(peer: JoinHandle<io::Result<()>>) {
 async fn closing_or_dropping_body_releases_upstream_and_both_limits() {
     LocalSet::new().run_until(async {
         let limits = registry(2);
-        let (a, _owner_a) = guest(&limits);
-        let (b, _owner_b) = guest(&limits);
-        let (c, _owner_c) = guest(&limits);
         let first = Gated::start(false).await;
+        let second = Gated::start(false).await;
+        let third = Gated::start(false).await;
+        let (a, _owner_a) = guest(&limits, &[&first.url, &third.url]);
+        let (b, _owner_b) = guest(&limits, &[&second.url]);
+        let (c, _owner_c) = guest(&limits, &[&second.url]);
         let x = open(&a, &first.url, false).await.unwrap();
         // One aggregate slot is free. The first Cell already owns its only slot.
         assert!(matches!(open(&a, &first.url, false).await, Err(e) if e.kind == capnp::ErrorKind::Overloaded));
-        let second = Gated::start(false).await;
         let y = open(&b, &second.url, false).await.unwrap();
         assert_eq!(limits.total_active(), 2);
         assert!(matches!(open(&c, &second.url, false).await, Err(e) if e.kind == capnp::ErrorKind::Overloaded));
         x.close_request().send().promise.await.unwrap();
         peer_closed(first.peer).await;
         assert_eq!(limits.total_active(), 1);
-        let third = Gated::start(false).await;
         let z = open(&a, &third.url, false).await.unwrap();
         drop(y);
         drop(z);
@@ -254,8 +259,8 @@ async fn truncated_body_reports_read_error_and_releases_capacity() {
     LocalSet::new()
         .run_until(async {
             let limits = registry(1);
-            let (client, _owner) = guest(&limits);
             let fixture = Gated::start(false).await;
+            let (client, _owner) = guest(&limits, &[&fixture.url]);
             let body = open(&client, &fixture.url, false).await.unwrap();
             assert_eq!(read_prefix(&body, 3).await, b"one");
             drop(fixture.release);
@@ -271,8 +276,8 @@ async fn idle_reader_deadline_releases_upstream_and_capacity() {
     LocalSet::new()
         .run_until(async {
             let limits = registry(1);
-            let (client, _owner) = guest(&limits);
             let fixture = Gated::start(false).await;
+            let (client, _owner) = guest(&limits, &[&fixture.url]);
             let body = open(&client, &fixture.url, false).await.unwrap();
             assert_eq!(read_prefix(&body, 3).await, b"one");
             timeout(RESPONSE_TIMEOUT + Duration::from_secs(2), fixture.peer)
@@ -291,8 +296,8 @@ async fn cell_cancellation_interrupts_pending_read_and_releases_upstream() {
     LocalSet::new()
         .run_until(async {
             let limits = registry(1);
-            let (client, owner) = guest(&limits);
             let fixture = Gated::start(false).await;
+            let (client, owner) = guest(&limits, &[&fixture.url]);
             let body = open(&client, &fixture.url, false).await.unwrap();
             assert_eq!(read_prefix(&body, 3).await, b"one");
             let mut pending = Box::pin(read(&body, 3));
@@ -339,7 +344,7 @@ async fn paused_guest_backpressures_upstream_and_stream_enforces_byte_limit() {
             socket.write_all(b"0\r\n\r\n").await
         });
         let limits = registry(1);
-        let (client, _owner) = guest(&limits);
+        let (client, _owner) = guest(&limits, &[&url]);
         let body = open(&client, &url, false).await.unwrap();
         started.await.unwrap();
         let first = read(&body, 1).await.unwrap();
@@ -374,8 +379,8 @@ async fn cancelling_guest_read_releases_pending_upstream() {
     LocalSet::new()
         .run_until(async {
             let limits = registry(1);
-            let (client, _owner) = guest(&limits);
             let fixture = Gated::start(false).await;
+            let (client, _owner) = guest(&limits, &[&fixture.url]);
             let body = open(&client, &fixture.url, false).await.unwrap();
             assert_eq!(read_prefix(&body, 3).await, b"one");
             let mut pending = Box::pin(read(&body, 3));
