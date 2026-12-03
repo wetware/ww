@@ -506,7 +506,7 @@ fn parse_response(stdout: &[u8]) -> CgiResponse {
     match crate::wagi::parse_cgi_response(stdout) {
         Ok(cgi) => CgiResponse {
             status: cgi.status_code,
-            headers: cgi.headers.into_iter().collect(),
+            headers: cgi.headers,
             body: cgi.body,
         },
         Err(error) => error_response(502, format!("CGI parse error: {error}")),
@@ -518,9 +518,13 @@ fn send_response(
     mut response: CgiResponse,
     bytecode_cid: String,
 ) {
+    const CELL_HEADER: &str = "X-Wetware-Cell";
     response
         .headers
-        .push(("X-Wetware-Cell".to_owned(), bytecode_cid));
+        .retain(|(name, _)| !name.eq_ignore_ascii_case(CELL_HEADER));
+    response
+        .headers
+        .push((CELL_HEADER.to_owned(), bytecode_cid));
     let _ = tx.send(response);
 }
 
@@ -671,6 +675,28 @@ mod tests {
     use tokio::sync::{oneshot, watch};
 
     const TEST_BYTECODE_CID: &str = "bafkr4if3s6yv23hd3hgfvftj2g2uwdrqazv53p36p5lqyy7n77d5t5p54a";
+
+    #[test]
+    fn response_replaces_guest_cell_headers_and_preserves_cookies() {
+        let cgi = parse_response(
+            b"X-Wetware-Cell: first\r\n\
+              Set-Cookie: a=1\r\n\
+              x-WETWARE-cell: second\r\n\
+              Set-Cookie: b=2\r\n\
+              content-type: text/html\r\n\r\nbody",
+        );
+        let (tx, mut rx) = oneshot::channel();
+        send_response(tx, cgi, TEST_BYTECODE_CID.into());
+        assert_eq!(
+            rx.try_recv().unwrap().headers,
+            [
+                ("Set-Cookie".into(), "a=1".into()),
+                ("Set-Cookie".into(), "b=2".into()),
+                ("content-type".into(), "text/html".into()),
+                ("X-Wetware-Cell".into(), TEST_BYTECODE_CID.into()),
+            ]
+        );
+    }
 
     /// Build an EpochGuard at seq=1 paired with its sender.
     fn test_epoch_guard() -> (
