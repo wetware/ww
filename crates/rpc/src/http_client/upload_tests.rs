@@ -95,7 +95,6 @@ async fn paused_peer_backpressures_upload_then_receives_exact_limit() {
             socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
             let listener = socket.listen(1).unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
-            let (client, _owner) = guest(&limits, &[&url]);
             let (started_tx, started_rx) = oneshot::channel();
             let (release, gate) = oneshot::channel();
             let peer = tokio::spawn(async move {
@@ -116,6 +115,7 @@ async fn paused_peer_backpressures_upload_then_receives_exact_limit() {
                     .unwrap();
             });
             let limits = registry(1);
+            let (client, _owner) = guest(&limits, &[&url]);
             let produced = Rc::new(Cell::new(0));
             let observed = produced.clone();
             let source = capnp_rpc::new_client(Source(move |max| {
