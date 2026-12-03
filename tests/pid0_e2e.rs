@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -640,6 +640,7 @@ enum ProxyControl {
         reached: tokio::sync::mpsc::Sender<()>,
         release: watch::Receiver<bool>,
         block: bool,
+        armed_after_pin: Arc<AtomicBool>,
     },
     CorruptBlock {
         attempts: Arc<AtomicUsize>,
@@ -660,18 +661,16 @@ async fn forward_controlled_kubo(
     if uri.contains(&proxy.path_fragment) {
         match &mut proxy.control {
             ProxyControl::Delay => tokio::time::sleep(Duration::from_secs(2)).await,
-            // Composition reads DAG-PB file headers through block/get before
-            // PID0 starts. Gate the later content read to preserve this test's
-            // PID0-result race boundary.
+            // Composition reads DAG-PB file blocks before PID0 starts, then
+            // pins the completed image. Arm file gates after that pin so the
+            // later runtime block/get preserves the PID0-result race boundary.
             ProxyControl::Gate {
                 reached,
                 release,
                 block,
-            } if uri.contains(if *block {
-                "/api/v0/block/get"
-            } else {
-                "/api/v0/cat"
-            }) =>
+                armed_after_pin,
+            } if uri.contains("/api/v0/block/get")
+                && (*block || armed_after_pin.load(Ordering::SeqCst)) =>
             {
                 let _ = reached.send(()).await;
                 while !*release.borrow() {
@@ -679,6 +678,13 @@ async fn forward_controlled_kubo(
                         break;
                     }
                 }
+            }
+            ProxyControl::Gate {
+                block: false,
+                armed_after_pin,
+                ..
+            } if uri.contains("/api/v0/pin/add") => {
+                armed_after_pin.store(true, Ordering::SeqCst);
             }
             ProxyControl::Gate { .. } => {}
             ProxyControl::CorruptBlock { attempts } if uri.contains("/api/v0/block/get") => {
@@ -809,6 +815,7 @@ fn start_gated_kubo_proxy_for(
             reached: reached_tx,
             release: release_rx,
             block,
+            armed_after_pin: Arc::new(AtomicBool::new(false)),
         },
     };
     let app = Router::new()
@@ -2022,10 +2029,13 @@ mod rust_lifecycle {
         let status_cid = unuploaded_file_cid(&client, kubo_addr, &status_wasm).await;
         let (proxy_task, mut reached, release) =
             start_gated_kubo_proxy(proxy_listener, kubo_addr, status_cid.to_string());
-        tokio::time::timeout(BOOT_TIMEOUT, reached.recv())
-            .await
-            .expect("PID0 reached status installation")
-            .unwrap();
+        match tokio::time::timeout(BOOT_TIMEOUT, reached.recv()).await {
+            Ok(reached) => reached.unwrap(),
+            Err(error) => panic!(
+                "PID0 reached status installation: {error:?}\nHost log:\n{}",
+                node.logs()
+            ),
+        }
         let response = client.get(&ready_url).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.json::<Value>().await.unwrap()["ready"], false);
@@ -3001,10 +3011,15 @@ async fn superseded_pending_generation_converges_to_the_newer_epoch() {
 
             atom.set_head(&pending.cid).await;
             wait_for_log(&mut node, "Advancing deployment epoch", "seq=1").await;
-            tokio::time::timeout(INVALIDATION_TIMEOUT, reached_rx.recv())
-                .await
-                .expect("pending generation did not reach its sentinel")
-                .expect("sentinel channel closed before pending generation arrived");
+            match tokio::time::timeout(INVALIDATION_TIMEOUT, reached_rx.recv()).await {
+                Ok(reached) => {
+                    reached.expect("sentinel channel closed before pending generation arrived")
+                }
+                Err(error) => panic!(
+                    "pending generation did not reach its sentinel: {error:?}\nHost log:\n{}",
+                    node.logs()
+                ),
+            }
 
             let convergence_started = Instant::now();
             atom.set_head(&epoch3.cid).await;
