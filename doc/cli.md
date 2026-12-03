@@ -211,6 +211,21 @@ Existing Atom boot commands and daemon definitions must replace
 `ww daemon uninstall` and `ww daemon install` with the updated boot options.
 See [Stem coordination](images.md#stem-coordination) for the trust model.
 
+### WAGI request limits
+
+The WAGI listener shares 64 in-flight request slots and 64 MiB of request-body
+capacity across all routes. Each request body can contain up to 16 MiB.
+Before reading the body, the listener reserves one slot and the declared body
+length. An empty body needs zero bytes. A body of unknown length reserves
+16 MiB, so four such uploads can exhaust the byte budget.
+
+If either reservation fails, the caller receives `503 Service Unavailable`
+before the listener collects the body or spawns a Cell. A body that exceeds
+the per-request limit receives `413 Payload Too Large`. A client disconnect
+after dispatch leaves the slot with the RPC task until Cell cleanup completes.
+If the Host loses cleanup confirmation, the slot stays unavailable for the
+lifetime of the WAGI listener.
+
 ### Examples
 
 ```sh
