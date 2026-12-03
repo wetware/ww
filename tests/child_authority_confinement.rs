@@ -1820,6 +1820,14 @@ fn probe_http_dialer(url: &str) -> ww::http_capnp::http_client::Client {
 
 #[test]
 fn wasm_guest_reads_first_http_chunk_before_upstream_finishes() {
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use axum::routing::{any, get};
+    use bytes::Bytes;
+    use futures::{stream, StreamExt};
+    use std::convert::Infallible;
+
     let wasm = probe_bytes();
     let local = tokio::task::LocalSet::new();
     local.block_on(&tokio::runtime::Runtime::new().unwrap(), async move {
@@ -1827,38 +1835,48 @@ fn wasm_guest_reads_first_http_chunk_before_upstream_finishes() {
         for (cap, method) in [("http-dialer", "GET"), ("http-post", "POST")] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let (release, gate) = tokio::sync::oneshot::channel::<()>();
-            let upstream = tokio::spawn(async move {
-                use tokio::io::{AsyncBufReadExt, BufReader};
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).await.unwrap();
-                assert_eq!(
-                    line.trim_end(),
-                    format!("{method} /authority-probe HTTP/1.1")
+            let (release, gate) = watch::channel(false);
+            let (prefix_read, prefix_gate) = watch::channel(false);
+            let app = axum::Router::new()
+                .route(
+                    "/prefix-received",
+                    get(move || {
+                        let mut prefix_gate = prefix_gate.clone();
+                        async move {
+                            prefix_gate.wait_for(|read| *read).await.unwrap();
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                )
+                .route(
+                    "/authority-probe",
+                    any(move |request: Request| {
+                        let prefix_read = prefix_read.clone();
+                        let mut gate = gate.clone();
+                        async move {
+                            assert_eq!(request.method().as_str(), method);
+                            if method == "POST" {
+                                let mut body = request.into_body().into_data_stream();
+                                let mut received = Vec::new();
+                                while let Some(chunk) = body.next().await {
+                                    received.extend_from_slice(&chunk.unwrap());
+                                    if received == b"prefix" {
+                                        prefix_read.send(true).unwrap();
+                                    }
+                                }
+                                assert!(*prefix_read.borrow(), "expected a distinct upload prefix");
+                                assert_eq!(received, b"prefix-suffix");
+                            }
+                            let first =
+                                stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"a"))]);
+                            Body::from_stream(first.chain(stream::once(async move {
+                                gate.wait_for(|release| *release).await.unwrap();
+                                Ok(Bytes::from_static(b"b"))
+                            })))
+                        }
+                    }),
                 );
-                loop {
-                    line.clear();
-                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                if method == "POST" {
-                    let mut body = [0; 5];
-                    reader.read_exact(&mut body).await.unwrap();
-                    assert_eq!(&body, b"probe");
-                }
-                let mut stream = reader.into_inner();
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\na")
-                    .await
-                    .unwrap();
-                gate.await.unwrap();
-                // The guest may already have released its body capability.
-                let _ = stream.write_all(b"b").await;
-            });
+            let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let fixed = FixedAuthority {
                 http_dialer: Some(probe_http_dialer(&url)),
                 ..FixedAuthority::default()
@@ -1874,8 +1892,9 @@ fn wasm_guest_reads_first_http_chunk_before_upstream_finishes() {
             assert_eq!(report["ok"], true, "{method}: {report}");
             assert_eq!(report["detail"]["status"], 200);
             assert_eq!(report["detail"]["first_chunk"], serde_json::json!([b'a']));
-            release.send(()).unwrap();
-            upstream.await.unwrap();
+            release.send_replace(true);
+            upstream.abort();
+            assert!(upstream.await.unwrap_err().is_cancelled());
         }
     });
 }

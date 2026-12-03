@@ -60,7 +60,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Build the release Host without embedding kernel and status components. Installation
   reads the FHS from the selected package or an existing installation receipt.
 
-- Outbound HTTP GET and POST now return a read-only response body capability.
+- `HttpClient.post` now pulls a one-shot request body from the Cell in chunks
+  of up to 64 KiB, with a 16 MiB total limit. POST returns 307 and 308
+  responses to the caller. GET and POST retain the streaming response ABI.
   Rebuild Cells that call the HTTP dialer against the new schema.
 
 - Regenerate the static deployment-test kernel fixture with
@@ -154,6 +156,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Support authenticated native Host upgrades and rollback for explicitly
   bootstrapped, receipt-owned ARM64 macOS LaunchAgents. Recovery restores the
   original running or stopped disposition (#740).
+- Record the ratified Glia command ABI, byte I/O and frontend contracts. Add handwritten ABI fixtures and check the source corpus structure in CI (#865, #866).
 - Document the Glia language and first-command subset, with conformance fixtures and archived Banjul evidence (#864).
 - Run a command Cell on an already-running Host with `ww run SOURCE [ARG...]`.
   Stock PID0 grants one configured recipient an image-bound Executor. The Unix

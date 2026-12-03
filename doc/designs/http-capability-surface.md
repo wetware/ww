@@ -233,16 +233,33 @@ GET and POST return status, headers, and a read-only `ResponseBody` capability
 when the upstream sends headers. Call `read(maxBytes)` with a positive size.
 An empty chunk marks EOF. A failed read reports a body error. A Cell can close
 the body explicitly or release the capability when it needs only the status.
-POST still takes the request body as `Data`.
+
+For POST, the Cell supplies a one-shot `RequestBody` capability. The Host
+calls `read(maxBytes)` only when the HTTP transport requests bytes. The Cell
+can return fewer bytes or defer the reply. An empty reply signals EOF.
+The Host requests at most 64 KiB per call and accepts at most 16 MiB per
+upload. It can request one byte at the limit to distinguish EOF from overflow.
+A failed read or an oversized reply aborts the upload. The upstream may
+already have received a prefix. The Host rejects guest `Content-Length` and
+`Transfer-Encoding` headers on POST and lets the transport frame the upload.
+
+A 301, 302, or 303 can change POST to GET and discard the upload. A 307 or
+308 would require replay. The Host returns that redirect and its response
+body to the Cell without following the location. A caller that elects to
+repeat a POST must provide a fresh source. An upstream can respond before
+request EOF. The Host then stops pulling the source. It forwards error and
+redirect responses but rejects a final 2xx if the upload stopped before EOF.
 
 The Host charges each request to the initiating Cell's outbound effect budget
 before contacting the upstream. The response worker owns the upstream response
 and its admission until EOF or teardown. The five-second request deadline
-includes time spent waiting for the Cell to read. The Host polls the response
+includes time spent waiting for either body. The Host polls the response
 body on demand, retains at most one upstream frame (512 KiB limit), and returns
 at most 64 KiB per read. The total limit is 16 MiB per response.
 
-The streaming contract has a new `HttpClient` interface ID. Rebuild guests
+The upload ABI changes the `HttpClient` interface ID from
+`0xffe2126403bda6eb` to `0x9dcdf83afec9cf6e`.
+Legacy method calls fail dispatch before the Host contacts the upstream. Rebuild guests
 that call the HTTP dialer against the new schema. The Oracle example reads
 bounded chunks into a JSON document with a 1 MiB limit. The authority probe
 reads the status and the first body byte for GET and POST. Both use the generated guest bindings. The finite WAGI

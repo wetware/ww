@@ -12,7 +12,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::outbound::{with_origin, CellEffects, EffectLimits, OutboundRegistry};
 
-fn registry(max_total_effects: usize) -> OutboundRegistry {
+pub(super) fn registry(max_total_effects: usize) -> OutboundRegistry {
     OutboundRegistry::new(EffectLimits {
         max_effects_per_cell: 1,
         max_total_effects,
@@ -20,7 +20,10 @@ fn registry(max_total_effects: usize) -> OutboundRegistry {
     })
 }
 
-fn guest(registry: &OutboundRegistry, urls: &[&str]) -> (http_client::Client, CellEffects) {
+pub(super) fn guest(
+    registry: &OutboundRegistry,
+    urls: &[&str],
+) -> (http_client::Client, CellEffects) {
     let (_, receiver) = watch::channel(Epoch {
         seq: 1,
         head: vec![],
@@ -118,9 +121,11 @@ async fn consume_request(socket: &mut TcpStream, post: bool) -> io::Result<()> {
         }
     }
     if post {
-        let mut bytes = [0; 3];
-        reader.read_exact(&mut bytes).await?;
-        assert_eq!(&bytes, b"abc");
+        let mut bytes = Vec::new();
+        while let Some(chunk) = super::upload_tests::read_chunk(&mut reader).await? {
+            bytes.extend(chunk);
+        }
+        assert_eq!(bytes, b"abc");
     }
     Ok(())
 }
@@ -140,7 +145,7 @@ async fn open(
     if post {
         let mut request = client.post_request();
         request.get().set_url(url);
-        request.get().set_body(b"abc");
+        request.get().set_body(super::upload_tests::once(b"abc"));
         let response = request.send().promise.await?;
         let result = response.get()?;
         check_headers(result.get_status(), result.get_headers()?);

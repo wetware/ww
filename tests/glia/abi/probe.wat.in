@@ -1,0 +1,29 @@
+;; Fixture-only component. Bind the core under test to deterministic byte I/O.
+(component
+  (core module $io
+    (global $writes (export "writes") (mut i32) (i32.const 0))
+    (func (export "read_byte") (result i32) i32.const @READ@)
+    (func (export "write_byte") (param $byte i32) (result i32)
+      local.get $byte i32.const @READ@ i32.ne if unreachable end
+      global.get $writes i32.const 1 i32.add global.set $writes
+      i32.const @WRITE_STATUS@))
+  (core instance $io (instantiate $io))
+  @CORE@
+  (core instance $app (instantiate $subject (with "glia.command.v1" (instance
+    (export "read_byte" (func $io "read_byte"))
+    (export "write_byte" (func $io "write_byte"))))))
+  (core func $done (canon task.return (result (result))))
+  (core module $entry
+    (import "" "glia_main_v1" (func $main (result i32)))
+    (import "" "done" (func $done (param i32)))
+    (import "" "writes" (global $writes (mut i32)))
+    (func (export "run")
+      call $main
+      global.get $writes i32.const @EXPECTED_WRITES@ i32.ne if unreachable end
+      call $done))
+  (core instance $command (instantiate $entry (with "" (instance
+    (export "glia_main_v1" (func $app "glia_main_v1"))
+    (export "writes" (global $io "writes"))
+    (export "done" (func $done))))))
+  (func $run async (result (result)) (canon lift (core func $command "run") async))
+  (instance (export (interface "wasi:cli/run@0.3.0")) (export "run" (func $run))))
