@@ -292,23 +292,8 @@ fn create_runtime_client_with_options(
     capnp_rpc::new_client(runtime)
 }
 
-fn read_text_list(list: capnp::text_list::Reader<'_>) -> Vec<String> {
-    let mut out = Vec::with_capacity(list.len() as usize);
-    for idx in 0..list.len() {
-        if let Ok(text) = list.get(idx) {
-            if let Ok(text) = text.to_str() {
-                out.push(text.to_string());
-            }
-        }
-    }
-    out
-}
-
-fn read_text_list_result(list: capnp::Result<capnp::text_list::Reader<'_>>) -> Vec<String> {
-    match list {
-        Ok(reader) => read_text_list(reader),
-        Err(_) => Vec::new(),
-    }
+fn read_text_list(list: capnp::text_list::Reader<'_>) -> capnp::Result<Vec<String>> {
+    list.iter().map(|text| Ok(text?.to_string()?)).collect()
 }
 
 fn read_data_result(data: capnp::Result<capnp::data::Reader<'_>>) -> Vec<u8> {
@@ -639,8 +624,8 @@ impl system_capnp::executor::Server for ExecutorImpl {
         pry!(self.image.guard.check());
 
         let params = pry!(params.get());
-        let args = read_text_list_result(params.get_args());
-        let env = read_text_list_result(params.get_env());
+        let args = pry!(read_text_list(pry!(params.get_args())));
+        let env = pry!(read_text_list(pry!(params.get_env())));
         let pipe_stderr = params.get_pipe_stderr();
 
         // An omitted policy reads as the Cap'n Proto default, scheduled @0.

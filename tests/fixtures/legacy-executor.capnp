@@ -28,3 +28,13 @@ struct RawParams {
 struct RawTag {
   discriminant @0 :UInt16;
 }
+
+# Test-only writer for malformed Executor.spawn inputs. The pointer and data
+# layout matches Executor.spawnParams while permitting invalid pointer kinds.
+struct RawSpawnParams {
+  args @0 :AnyPointer;
+  env @1 :AnyPointer;
+  membrane @2 :Capability;
+  fuelPolicy @3 :FuelPolicy;
+  pipeStderr @4 :Bool = false;
+}

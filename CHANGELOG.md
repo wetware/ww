@@ -49,6 +49,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Reject malformed argument or environment lists at `Executor.spawn` before
+  child admission. Valid omitted, empty, and ordered lists remain accepted (#951).
+
 - Build the release Host without embedding kernel and status components. Installation
   reads the FHS from the selected package or an existing installation receipt.
 

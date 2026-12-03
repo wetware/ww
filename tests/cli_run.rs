@@ -181,6 +181,34 @@ async fn load(runtime: &runtime::Client, bytes: &[u8]) -> executor::Client {
         .unwrap()
 }
 
+async fn process_stdout(process: &ww::system_capnp::process::Client) -> Vec<u8> {
+    let response = process.stdout_request().send().promise.await.unwrap();
+    let stream = response.get().unwrap().get_stream().unwrap();
+    let mut output = Vec::new();
+    loop {
+        let mut request = stream.read_request();
+        request.get().set_max_bytes(64 * 1024);
+        let response = request.send().promise.await.unwrap();
+        let bytes = response.get().unwrap().get_data().unwrap();
+        if bytes.is_empty() {
+            return output;
+        }
+        output.extend_from_slice(bytes);
+    }
+}
+
+async fn process_exit_code(process: &ww::system_capnp::process::Client) -> i32 {
+    process
+        .wait_request()
+        .send()
+        .promise
+        .await
+        .unwrap()
+        .get()
+        .unwrap()
+        .get_exit_code()
+}
+
 fn assert_refused(output: Output, diagnostic: &str) {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
@@ -363,6 +391,54 @@ async fn command_streams_and_lifecycle() {
             let probe = std::fs::read(std::env::var_os("WW_COMMAND_PROBE").unwrap()).unwrap();
             std::fs::write(dir.path().join("probe.wasm"), &probe).unwrap();
             let probe = load(&runtime, &probe).await;
+
+            let control =
+                wat::parse_str(include_str!("fixtures/counted-start-component.wat")).unwrap();
+            let control = load(&runtime, &control).await;
+            for explicit_empty in [false, true] {
+                let mut spawn = control.spawn_request();
+                spawn.get().set_membrane(provision(None));
+                if explicit_empty {
+                    spawn.get().init_args(0);
+                    spawn.get().init_env(0);
+                }
+                let response = spawn.send().promise.await.unwrap();
+                let process = response.get().unwrap().get_process().unwrap();
+                assert_eq!(process_exit_code(&process).await, 0);
+            }
+
+            let mut ordered = probe.spawn_request();
+            ordered.get().set_membrane(provision(None));
+            {
+                let mut args = ordered.get().init_args(3);
+                args.set(0, "authority-probe");
+                args.set(1, "substrate");
+                args.set(2, "last argument");
+            }
+            {
+                let mut env = ordered.get().init_env(3);
+                env.set(0, "FIRST=one");
+                env.set(1, "SECOND=two words");
+                env.set(2, "THIRD=three");
+            }
+            let response = ordered.send().promise.await.unwrap();
+            let process = response.get().unwrap().get_process().unwrap();
+            let report: serde_json::Value =
+                serde_json::from_slice(&process_stdout(&process).await).unwrap();
+            assert_eq!(process_exit_code(&process).await, 0);
+            assert_eq!(
+                report["args"],
+                serde_json::json!(["authority-probe", "substrate", "last argument"])
+            );
+            assert_eq!(
+                report["env"],
+                serde_json::json!([
+                    ["FIRST", "one"],
+                    ["SECOND", "two words"],
+                    ["THIRD", "three"]
+                ])
+            );
+
             for mode in ["inspect-authority", "enumerate"] {
                 let output = invoke(
                     dir.path(),

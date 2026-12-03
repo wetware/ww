@@ -80,17 +80,21 @@ async fn native_executor() -> capnp::Result<(
     system_capnp::executor::Client,
     system_capnp::membrane::Client,
     cell::engine::EpochPublisher,
+    rpc::outbound::OutboundRegistry,
 )> {
     let (engine, publisher) = cell::engine::runtime_engine().unwrap();
     let guard = authority::EpochGuard::fixed(authority::Epoch::zero());
     let membrane = authority::membrane_client(guard.receiver.clone(), b"legacy");
-    let runtime = create_runtime_client(
+    let registry = rpc::outbound::OutboundRegistry::default();
+    let runtime = create_runtime_client_with_outbound_registry(
         false,
         guard,
         engine,
         None,
         CachePolicy::Isolated,
+        None,
         crate::services::test_filesystem_resources(),
+        registry.clone(),
     );
     let mut load = runtime.load_request();
     let wasm = wat::parse_str(include_str!(
@@ -99,7 +103,78 @@ async fn native_executor() -> capnp::Result<(
     .unwrap();
     load.get().set_wasm(&wasm);
     let native = load.send().promise.await?.get()?.get_executor()?;
-    Ok((native, membrane, publisher))
+    Ok((native, membrane, publisher, registry))
+}
+
+#[derive(Clone, Copy)]
+enum MalformedList {
+    List,
+    Element,
+}
+
+#[tokio::test]
+async fn spawn_rejects_malformed_argument_and_environment_lists_before_admission() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use crate::legacy_executor_capnp::raw_spawn_params;
+            use system_capnp::executor;
+
+            let (native, membrane, _publisher, registry) = native_executor().await.unwrap();
+            let root: executor::Client = connect(native.client);
+
+            for (field, malformed) in [
+                ("args", MalformedList::List),
+                ("args", MalformedList::Element),
+                ("env", MalformedList::List),
+                ("env", MalformedList::Element),
+            ] {
+                let mut request = root
+                    .client
+                    .new_call::<raw_spawn_params::Owned, executor::spawn_results::Owned>(
+                        executor::Client::TYPE_ID,
+                        0,
+                        None,
+                    );
+                let mut params = request.get();
+                params
+                    .reborrow()
+                    .get_membrane()
+                    .set_as_capability(membrane.clone().into_client_hook());
+                let mut target = if field == "args" {
+                    params.reborrow().get_args()
+                } else {
+                    params.reborrow().get_env()
+                };
+                match malformed {
+                    MalformedList::List => {
+                        target
+                            .set_as::<capnp::data::Owned>(&b"not a text list"[..])
+                            .unwrap();
+                    }
+                    MalformedList::Element => {
+                        let mut list = target.initn_as::<capnp::text_list::Builder<'_>>(2);
+                        list.set(0, "first");
+                        list.set(1, capnp::text::Reader::from(&[0xff][..]));
+                    }
+                }
+
+                let error = request
+                    .send()
+                    .promise
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{field} malformed input was accepted"));
+                assert!(
+                    matches!(error.kind, capnp::ErrorKind::Failed),
+                    "{field} malformed input returned {error:?}"
+                );
+                assert!(
+                    registry.live_snapshots().is_empty(),
+                    "{field} malformed input admitted a child"
+                );
+            }
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -108,7 +183,7 @@ async fn legacy_spawn_uses_derived_native_executor_over_rpc() -> capnp::Result<(
         .run_until(async {
             use crate::legacy_executor_capnp::{raw_params, raw_tag};
             use system_capnp::{executor, process};
-            let (native, membrane, _publisher) = native_executor().await?;
+            let (native, membrane, _publisher, _registry) = native_executor().await?;
             let root: executor::Client = connect(native.client);
 
             for lifetime in [true, false] {
@@ -209,7 +284,7 @@ async fn legacy_profile_preserves_prederived_native_ceiling_and_process_guards()
 
     tokio::task::LocalSet::new()
         .run_until(async {
-            let (native, child, _publisher) = native_executor().await?;
+            let (native, child, _publisher, _registry) = native_executor().await?;
             let mut limits = native.with_limits_request();
             limits.get().init_lifetime().set_restrict_to(0);
             let derived = limits.send().promise.await?.get()?.get_executor()?;
