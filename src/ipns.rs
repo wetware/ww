@@ -21,6 +21,30 @@ pub use ipfs::routing::{
     IPNS_RECORD_MEDIA_TYPE, ROUTING_REQUEST_TIMEOUT,
 };
 
+pub enum PrivilegedHistory {
+    /// Commit the selected binding before the Host uses it.
+    Commit,
+    /// Compare against a snapshot for a diagnostic command.
+    Inspect,
+}
+
+impl PrivilegedHistory {
+    pub fn configure(self, client: ipfs::BootClient, endpoint: &str) -> Result<ipfs::BootClient> {
+        let state_dir = dirs::home_dir().map(|home| home.join(".ww"));
+        let routing = RoutingClient::new(endpoint)?;
+        Ok(client.with_ipns_routing(routing, move |name, record| {
+            let dir = state_dir
+                .as_deref()
+                .context("privileged IPNS selection requires HOME")?;
+            let store = RecordStore::new(dir, "privileged", name);
+            match self {
+                Self::Commit => accept_privileged_record(&store, name, record),
+                Self::Inspect => check_privileged_floor(&store, name, record).map(|_| ()),
+            }
+        }))
+    }
+}
+
 /// Kubo/Boxo-compatible defaults used by the host-owned publisher.
 pub const RECORD_LIFETIME: Duration = Duration::from_secs(48 * 60 * 60);
 pub const RECORD_TTL: Duration = Duration::from_secs(5 * 60);
@@ -109,6 +133,91 @@ impl RecordStore {
         }
         Ok(())
     }
+}
+
+/// Commit a verified record before either privileged selection path uses its value.
+/// The caller has verified the candidate's signature for `name`.
+fn accept_privileged_record(
+    store: &RecordStore,
+    name: PeerId,
+    record: &SignedRecord,
+) -> Result<()> {
+    use std::fs::{File, OpenOptions};
+
+    let state_dir = store.state_dir.as_path();
+    store.restrict_directories()?;
+    // The lock has a stable inode across replacement of the signed record.
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(store.path.with_extension("lock"))
+        .context("open privileged IPNS publisher lock")?;
+    lock.try_lock()
+        .context("lock privileged IPNS publisher history")?;
+    anyhow::ensure!(
+        !record.is_expired_at(Utc::now()),
+        "expired signed IPNS record for {name}"
+    );
+
+    let floor = check_privileged_floor(store, name, record)?;
+
+    // Only the signed sequence and value are the floor. Expiry applies to
+    // the incoming record even when the stored proof itself has expired.
+    let directory = store.path.parent().expect("record path has a parent");
+    if floor.is_none_or(|floor| record.sequence() > floor.sequence()) {
+        // Sync the new file, rename, and sync its containing directory.
+        crate::keys::atomic_write_private(store.path(), record.raw())?;
+    } else {
+        // Finish a previous rename whose directory sync failed or was interrupted.
+        File::open(directory)?.sync_all()?;
+    }
+    // Commit first-use directory entries, including ~/.ww itself. Repeat on
+    // retry: a directory's presence alone does not establish a successful sync.
+    let ipns_dir = state_dir.join("ipns");
+    let state_parent = state_dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    for parent in [ipns_dir.as_path(), state_dir, state_parent] {
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .with_context(|| {
+                format!("sync privileged IPNS state directory: {}", parent.display())
+            })?;
+    }
+    Ok(())
+}
+
+fn check_privileged_floor(
+    store: &RecordStore,
+    name: PeerId,
+    record: &SignedRecord,
+) -> Result<Option<SignedRecord>> {
+    let floor = store
+        .load()?
+        .map(|raw| SignedRecord::decode(name, raw))
+        .transpose()
+        .context("validate privileged IPNS publisher history")?;
+    if let Some(floor) = &floor {
+        anyhow::ensure!(
+            record.sequence() >= floor.sequence(),
+            "lower IPNS sequence {} for {name}, previously accepted {}",
+            record.sequence(),
+            floor.sequence()
+        );
+        anyhow::ensure!(
+            record.sequence() != floor.sequence() || record.value() == floor.value(),
+            "conflicting IPNS value at sequence {} for {name}",
+            record.sequence()
+        );
+    }
+
+    Ok(floor)
 }
 
 /// Apply the Wetware single-writer publisher policy to durable local state.
@@ -483,6 +592,45 @@ mod tests {
     fn test_cid(byte: u8) -> Cid {
         use cid::multihash::Multihash;
         Cid::new_v1(0x55, Multihash::<64>::wrap(0x00, &[byte]).unwrap())
+    }
+
+    #[test]
+    fn privileged_history_refuses_locked_or_corrupt_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = Keypair::generate_ed25519();
+        let name = key.public().to_peer_id();
+        let raw = Record::new(
+            &key,
+            format!("/ipfs/{}", test_cid(7)),
+            Utc::now() + chrono::Duration::hours(1),
+            7,
+            RECORD_TTL,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let candidate = SignedRecord::decode(name, raw).unwrap();
+        let store = RecordStore::new(directory.path(), "privileged", name);
+
+        accept_privileged_record(&store, name, &candidate).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(store.path().with_extension("lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let error = accept_privileged_record(&store, name, &candidate).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("lock privileged IPNS publisher history"));
+        drop(lock);
+
+        std::fs::write(store.path(), b"corrupt").unwrap();
+        let error = accept_privileged_record(&store, name, &candidate).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("validate privileged IPNS publisher history"));
+        assert_eq!(std::fs::read(store.path()).unwrap(), b"corrupt");
     }
 
     #[test]

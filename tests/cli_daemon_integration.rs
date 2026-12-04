@@ -302,3 +302,151 @@ fn configured_fhs_rejects_private_installation_roots() {
         assert!(!private.join("identity").exists());
     }
 }
+
+#[tokio::test]
+async fn restarted_host_checks_namespace_and_cli_ipns_history() {
+    use axum::{
+        http::StatusCode,
+        routing::{get, post},
+        Router,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let identity = home.join(".ww/identity");
+    let generated = run_ww(&home, &["keygen", "--output", identity.to_str().unwrap()]);
+    assert!(generated.status.success(), "{}", stderr_text(&generated));
+
+    let signer = libp2p::identity::Keypair::generate_ed25519();
+    let publisher = signer.public().to_peer_id();
+    let name = ww::ipns::canonical_name(publisher);
+    let cid = |byte| cid::Cid::new_v1(0x55, cid::multihash::Multihash::wrap(0, &[byte]).unwrap());
+    let (a, b) = (cid(1), cid(2));
+    let namespace = home.join("config");
+    std::fs::create_dir_all(namespace.join("etc/ns")).unwrap();
+    std::fs::write(
+        namespace.join("etc/ns/app"),
+        format!("ipns={publisher}\nbootstrap=/ipfs/{}\n", cid(9)),
+    )
+    .unwrap();
+
+    let now = chrono::Utc::now();
+    let sign = |seq, cid, eol| {
+        rust_ipns::Record::new(
+            &signer,
+            format!("/ipfs/{cid}"),
+            eol,
+            seq,
+            ww::ipns::RECORD_TTL,
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
+    let valid = now + chrono::Duration::hours(1);
+    let before_first = sign(0, b, valid);
+    let old = sign(1, a, valid);
+    let current = sign(2, b, valid);
+    let conflict = sign(2, a, valid);
+    let rollback = sign(3, a, valid);
+    let expired = sign(4, b, now - chrono::Duration::hours(1));
+
+    let served_record = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&served_record);
+    let pins = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::clone(&pins);
+    let app = Router::new()
+        .route(
+            "/api/v0/id",
+            post(|| async { r#"{"ID":"fixture","Addresses":[]}"# }),
+        )
+        .route(
+            &format!("/routing/v1/ipns/{name}"),
+            get(move || {
+                let raw = record.lock().unwrap().clone();
+                async move {
+                    (
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            ww::ipns::IPNS_RECORD_MEDIA_TYPE,
+                        )],
+                        raw,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/v0/pin/add",
+            post(move |uri: axum::http::Uri| {
+                requests
+                    .lock()
+                    .unwrap()
+                    .push(uri.query().unwrap().to_string());
+                // Stop the Host at the first content access after successful selection.
+                async { (StatusCode::BAD_REQUEST, "fixture stopped at selected root") }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    enum Source {
+        Namespace,
+        Mount,
+    }
+    use Source::*;
+    for (source, raw, expected) in [
+        (Namespace, &old, Ok(a)),
+        (Mount, &before_first, Err("lower IPNS sequence")),
+        (Mount, &current, Ok(b)),
+        (Namespace, &old, Err("lower IPNS sequence")),
+        (Mount, &old, Err("lower IPNS sequence")),
+        (
+            Namespace,
+            &conflict,
+            Err("conflicting IPNS value at sequence"),
+        ),
+        (Mount, &conflict, Err("conflicting IPNS value at sequence")),
+        (Namespace, &current, Ok(b)),
+        (Mount, &rollback, Ok(a)),
+        (Namespace, &expired, Err("expired signed IPNS record")),
+        (Mount, &expired, Err("expired signed IPNS record")),
+        (Namespace, &rollback, Ok(a)),
+    ] {
+        served_record.lock().unwrap().clone_from(raw);
+        let mut command = ww_command(
+            &home,
+            &[
+                "boot",
+                "--with-http-admin",
+                "off",
+                "--ipfs-url",
+                &url,
+                "--ipns-routing-url",
+                &url,
+            ],
+        );
+        match source {
+            Namespace => command.arg("--namespace-root").arg(&namespace),
+            Mount => command.arg(format!("/ipns/{name}")),
+        };
+        let mut command = tokio::process::Command::from(command);
+        command.kill_on_drop(true).env("NO_PROXY", "127.0.0.1");
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+            .await
+            .expect("Host selection deadline")
+            .unwrap();
+        assert!(!output.status.success());
+        let diagnostic = stderr_text(&output);
+        let selected = std::mem::take(&mut *pins.lock().unwrap());
+        match expected {
+            Ok(cid) => assert_eq!(selected, [format!("arg={cid}")], "{diagnostic}"),
+            Err(reason) => {
+                assert!(diagnostic.contains(reason), "{diagnostic}");
+                assert!(selected.is_empty(), "rejected record selected {selected:?}");
+            }
+        }
+    }
+    server.abort();
+}

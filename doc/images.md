@@ -141,8 +141,14 @@ DNSLink, configure its independently authenticated immutable CID.
 
 Selection occurs once per startup. The frozen CID remains selected through
 later epoch changes. Expiry at selection fails the lookup. TTL does not extend
-the signed EOL. Namespace and CLI mount selection keep no persistent sequence
-floor, so a gateway can replay an older signed record until its EOL. Configure
+the signed EOL. Namespace and CLI mount selection share a per-publisher record
+under `~/.ww/ipns/privileged/`. The Host locks the publisher's history and
+commits the signed sequence and value before using the selected path. A restart
+or the stored record's expiry does not reset that history. Both paths reject
+lower sequences and conflicting values at the same sequence. A valid record
+can repeat the same binding. To restore an earlier CID, the publisher can sign
+that CID with a higher sequence. `ww ns resolve` and `ww image check` check
+the stored sequence and value without advancing them. Configure
 an immutable CID when boot must select one particular revision. A temporary
 routing outage permits a namespace's locally configured immutable bootstrap.
 Invalid signatures, expired records and invalid bindings fail boot even when
@@ -178,6 +184,7 @@ the local image root:
   run/                   # host runtime state
   ipns/
     follow/*.record      # durable signed follower ordering floors
+    privileged/*.record  # shared namespace and CLI mount history
     publish/*.record     # durable signed records for the default publisher
   fhs/                   # publishable local image root
     boot/kernel.wasm     # PID0 selected through effective-root composition

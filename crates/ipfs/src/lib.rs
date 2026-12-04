@@ -43,6 +43,9 @@ const KUBO_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 // transfer or resolve for much longer than a readiness interval.
 const KUBO_INFO_TIMEOUT: Duration = Duration::from_secs(30);
 
+type AcceptRecord =
+    Arc<dyn Fn(libp2p_identity::PeerId, &ipns::SignedRecord) -> Result<()> + Send + Sync>;
+
 type RetryObserver = Arc<dyn Fn(&str, u64) + Send + Sync>;
 
 /// HTTP client for talking to a Kubo node's `/api/v0/*` endpoints.
@@ -452,7 +455,7 @@ pub fn is_kubo_unavailable_error(error: &anyhow::Error) -> bool {
 #[derive(Clone)]
 pub struct BootClient {
     client: HttpClient,
-    ipns_routing: Option<routing::RoutingClient>,
+    ipns_routing: Option<(routing::RoutingClient, AcceptRecord)>,
     retry_deadline: Option<Duration>,
     operation_timeout: Option<Duration>,
     retry_observer: Option<RetryObserver>,
@@ -611,18 +614,28 @@ impl BootClient {
         }
     }
 
-    pub fn with_ipns_routing(mut self, routing: routing::RoutingClient) -> Self {
-        self.ipns_routing = Some(routing);
+    pub fn with_ipns_routing(
+        mut self,
+        routing: routing::RoutingClient,
+        accept: impl Fn(libp2p_identity::PeerId, &ipns::SignedRecord) -> Result<()>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.ipns_routing = Some((routing, Arc::new(accept)));
         self
     }
 
-    /// Fetch the requested key's raw record and verify its signature and EOL
-    /// locally at selection time. Callers validate the signed value for their
-    /// use and own any durable sequence or rollback policy.
-    pub async fn verified_ipns_record(&self, name: &str) -> Result<ipns::SignedRecord> {
+    /// Validate the signed value before committing its sequence. Expose the
+    /// selected path only after the commit succeeds.
+    pub async fn select_ipns<T>(
+        &self,
+        name: &str,
+        select: impl FnOnce(&ipns::SignedRecord) -> Result<T>,
+    ) -> Result<T> {
         let key = ipns::parse_boot_name(name)
             .context("privileged IPNS sources require a key name (DNSLink is unsupported)")?;
-        let routing = self
+        let (routing, accept) = self
             .ipns_routing
             .as_ref()
             .context("missing IPNS routing endpoint")?;
@@ -639,7 +652,9 @@ impl BootClient {
             !record.is_expired_at(chrono::Utc::now()),
             "expired signed IPNS record for {name}"
         );
-        Ok(record)
+        let selected = select(&record)?;
+        accept(key, &record)?;
+        Ok(selected)
     }
 
     pub async fn name_resolve(&self, name: &str) -> Result<String> {
