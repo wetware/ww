@@ -76,6 +76,13 @@ impl TrustedKeys {
         Ok(Self(keys))
     }
 
+    /// Reserve all candidate keys when the package caller budgets an Ed25519 pass.
+    #[cfg(feature = "package")]
+    pub(crate) fn verification_bytes(&self, manifest: &[u8]) -> u64 {
+        // from_bytes permits at most two keys, each verifying the whole message.
+        self.0.len() as u64 * manifest.len() as u64
+    }
+
     /// Authenticate the exact manifest bytes before parsing any checksum.
     ///
     /// The signature is a raw 64-byte pure Ed25519 detached signature. No

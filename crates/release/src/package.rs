@@ -33,8 +33,12 @@ const MAX_FILES: usize = 1024;
 const MAX_DEPTH: usize = 64;
 const DESCRIPTOR_FILE: &str = "RELEASE-DESCRIPTOR.cbor";
 
+mod admission;
+pub use admission::{Admission, AdmissionExceeded, AdmissionLimits, AdmissionUsage};
+use admission::{BlockCache, BlockInfo, Structure};
+use std::sync::{Arc, Mutex};
 mod transport;
-pub use transport::{pack_tree, read_car, unpack_tree, write_car};
+pub use transport::{pack_tree, read_car, read_car_with_admission, unpack_tree, write_car};
 
 /// Build-process assertions. Each Host retains its actual source revision.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -184,6 +188,13 @@ struct RootIndex {
     root: Cid,
 }
 
+#[derive(Clone, Copy)]
+struct FileDigest {
+    sha256: [u8; 32],
+    size: u64,
+    visits: u64,
+}
+
 /// An immutable candidate graph on disk, validated before it is returned.
 ///
 /// Opening or fetching content does not authenticate release authority. Call
@@ -191,16 +202,30 @@ struct RootIndex {
 pub struct Package {
     spool: PathBuf,
     root: Cid,
+    admission: Admission,
+    cache: Mutex<BlockCache>,
 }
 impl Package {
+    fn at(spool: &Path, root: Cid, admission: &Admission) -> Self {
+        Self {
+            spool: spool.to_owned(),
+            root,
+            admission: admission.clone(),
+            cache: Mutex::default(),
+        }
+    }
     pub fn open(spool: &Path) -> Result<Self> {
-        let bytes = read_bounded(&spool.join("package.json"), 1024)?;
+        Self::open_with_admission(spool, &Admission::unmetered())
+    }
+    pub fn open_with_admission(spool: &Path, admission: &Admission) -> Result<Self> {
+        let bytes = metered_file(&spool.join("package.json"), 1024, admission)?;
+        admission.decode(bytes.len() as u64)?;
         let index: RootIndex = serde_json::from_slice(&bytes)?;
         ensure!(
             index.version == 1 && serde_json::to_vec(&index)? == bytes,
             "invalid package index"
         );
-        Builder::new(spool)?.package(index.root)
+        Builder::new(spool)?.package_with(index.root, admission)
     }
     pub fn root(&self) -> Cid {
         self.root
@@ -217,7 +242,14 @@ impl Package {
     }
     /// Read one bounded block and verify its supported codec and SHA-256 CID.
     pub fn read_block(&self, cid: &Cid) -> Result<Vec<u8>> {
-        read_block(&self.spool, cid)
+        let bytes = metered_file(
+            &self.spool.join("blocks").join(cid.to_string()),
+            BLOCK_BYTES,
+            &self.admission,
+        )?;
+        self.admission.hash(bytes.len() as u64)?;
+        verify_block(cid, &bytes)?;
+        Ok(bytes)
     }
 
     /// Enumerate links from one verified package block.
@@ -225,14 +257,80 @@ impl Package {
     /// DAG-CBOR package blocks must be version-1 Map envelopes. Standalone
     /// inline-profile values accepted by `ipfs::map::inline_v1` are not accepted.
     pub fn links(&self, cid: &Cid) -> Result<Vec<Cid>> {
-        links(cid, &self.read_block(cid)?)
+        Ok(self.block_info(cid)?.1)
+    }
+
+    /// Verified encoded length and ordered children from a single block read.
+    pub fn block_info(&self, cid: &Cid) -> Result<(usize, Vec<Cid>)> {
+        let info = self.structure(cid)?;
+        Ok((info.length, info.links()))
+    }
+
+    fn structure(&self, cid: &Cid) -> Result<Arc<BlockInfo>> {
+        if let Some(info) = self.cache.lock().unwrap().get(cid) {
+            return Ok(info);
+        }
+        let bytes = self.read_block(cid)?;
+        self.decode_structure(cid, &bytes)
+    }
+
+    fn decode_structure(&self, cid: &Cid, bytes: &[u8]) -> Result<Arc<BlockInfo>> {
+        let structure = match cid.codec() {
+            0x55 => Structure::Raw,
+            0x70 => {
+                self.admission.decode(bytes.len() as u64)?;
+                if self.admission.limits().is_some() {
+                    let mut fields = bytes;
+                    let mut count = 0usize;
+                    while let Some((&tag, rest)) = fields.split_first() {
+                        fields = rest;
+                        ensure!(matches!(tag, 0x0a | 0x12), "invalid DAG-PB field");
+                        let size = usize::try_from(read_varint(&mut fields)?)?;
+                        fields = fields.get(size..).context("truncated DAG-PB field")?;
+                        if tag == 0x12 {
+                            count += 1;
+                            ensure!(count <= MAX_FILES, "oversized DAG-PB node");
+                            self.admission.entries(1)?;
+                        }
+                    }
+                }
+                Structure::Pb(pb_node(*cid, bytes)?)
+            }
+            0x71 => {
+                self.admission.decode(bytes.len() as u64)?;
+                Structure::Map(map_links(bytes, &self.admission)?)
+            }
+            _ => bail!("unsupported release codec"),
+        };
+        let info = Arc::new(BlockInfo {
+            length: bytes.len(),
+            structure,
+        });
+        if let Some(limits) = self.admission.limits() {
+            self.cache.lock().unwrap().insert(
+                *cid,
+                info.clone(),
+                limits.cache_bytes - limits.digest_cache_bytes(),
+            );
+        }
+        Ok(info)
     }
 
     /// Acquire candidate blocks from Kubo without claiming retention or authority.
     /// The caller supplies private bounded scratch storage, separate from inputs.
     pub async fn fetch(client: &ipfs::HttpClient, root: Cid, spool: &Path) -> Result<Self> {
+        Self::fetch_with_admission(client, root, spool, &Admission::unmetered()).await
+    }
+    pub async fn fetch_with_admission(
+        client: &ipfs::HttpClient,
+        root: Cid,
+        spool: &Path,
+        admission: &Admission,
+    ) -> Result<Self> {
         let mut builder = Builder::new(spool)?;
+        let package = Self::at(spool, root, admission);
         let mut seen = BTreeSet::new();
+        admission.visit(1)?;
         let mut pending = vec![(root, 0)];
         let mut total = 0u64;
         while let Some((cid, depth)) = pending.pop() {
@@ -244,8 +342,13 @@ impl Package {
                 seen.len() <= MAX_BLOCKS,
                 "release graph block count exceeded"
             );
-            let bytes = client.block_get(&cid, BLOCK_BYTES).await?;
-            verify_block(&cid, &bytes)?;
+            admission.start_read()?;
+            let limit = admission.limits().map_or(BLOCK_BYTES, |limits| {
+                (limits.read_bytes - admission.usage().read_bytes).min(BLOCK_BYTES as u64) as usize
+            });
+            let bytes = client.block_get(&cid, limit).await?;
+            admission.read(bytes.len() as u64)?;
+            builder.store_with(cid, &bytes, admission)?;
             total = total
                 .checked_add(bytes.len() as u64)
                 .context("release graph size overflow")?;
@@ -253,15 +356,15 @@ impl Package {
                 total <= MAX_GRAPH_BYTES,
                 "release graph byte limit exceeded"
             );
-            let children = links(&cid, &bytes)?;
+            let children = package.decode_structure(&cid, &bytes)?.links();
+            admission.visit(children.len() as u64)?;
             ensure!(
                 pending.len() + children.len() <= MAX_BLOCKS * 2,
                 "release graph traversal bound exceeded"
             );
             pending.extend(children.into_iter().map(|child| (child, depth + 1)));
-            builder.store(cid, &bytes)?;
         }
-        let package = builder.package(root)?;
+        GraphValidation::default().walk(&package, root, 0)?;
         package.save()?;
         Ok(package)
     }
@@ -274,6 +377,14 @@ impl Package {
         let binding = self.file_bytes(BINDING_PATH, 256)?;
         let descriptor_cid = self.resolve(DESCRIPTOR_LINK_NAME)?;
         let descriptor_bytes = self.read_block(&descriptor_cid)?;
+        self.admission.decode(descriptor_bytes.len() as u64)?;
+        // The descriptor and manifest paths each verify the signature. A
+        // rotating keyring can consume every key on each pass.
+        self.admission.hash(
+            2 * keys.verification_bytes(&manifest)
+                + descriptor_bytes.len() as u64
+                + binding.len() as u64,
+        )?;
         let release = AuthenticatedRelease::authenticate(
             keys,
             &manifest,
@@ -296,13 +407,14 @@ impl Package {
             self.resolve("fhs")? == descriptor.deployment.root,
             "FHS root differs from descriptor"
         );
+        let mut digests = BTreeMap::new();
         for artifact in descriptor
             .hosts
             .iter()
             .map(|host| &host.artifact)
             .chain([&descriptor.deployment.kernel, &descriptor.deployment.status])
         {
-            self.verify_artifact(artifact)?;
+            self.verify_artifact(artifact, &mut digests)?;
         }
         let authenticated = keys.authenticate(&manifest, &signature)?;
         let mut verified_bytes = 0u64;
@@ -313,55 +425,93 @@ impl Package {
                 .split_once("  ")
                 .context("invalid authenticated manifest")?;
             let root = self.resolve(path)?;
-            let mut hash = Sha256::new();
-            self.visit_file(root, |bytes| {
-                verified_bytes += bytes.len() as u64;
-                ensure!(
-                    verified_bytes <= MAX_GRAPH_BYTES,
-                    "manifest logical payload size exceeded"
-                );
-                hash.update(bytes);
-                Ok(())
-            })?;
+            let digest = self.file_digest(root, MAX_GRAPH_BYTES - verified_bytes, &mut digests)?;
+            verified_bytes += digest.size;
             ensure!(
-                hash.finalize().as_slice() == authenticated.sha256_for(path)?,
+                &digest.sha256 == authenticated.sha256_for(path)?,
                 "manifest payload mismatch: {path}"
             );
         }
         Ok(release)
     }
 
-    fn verify_artifact(&self, artifact: &Artifact) -> Result<()> {
+    fn verify_artifact(
+        &self,
+        artifact: &Artifact,
+        digests: &mut BTreeMap<Cid, FileDigest>,
+    ) -> Result<()> {
         ensure!(
             self.resolve(&artifact.path)? == artifact.root,
             "artifact root differs from descriptor: {}",
             artifact.path
         );
-        let mut hash = Sha256::new();
-        let mut size = 0u64;
-        self.visit_file(artifact.root, |bytes| {
-            size += bytes.len() as u64;
-            ensure!(size <= artifact.size, "artifact size exceeds descriptor");
-            hash.update(bytes);
-            Ok(())
-        })?;
+        let digest = self.file_digest(artifact.root, artifact.size, digests)?;
         ensure!(
-            size == artifact.size && hash.finalize().as_slice() == artifact.sha256,
+            digest.size == artifact.size && digest.sha256 == artifact.sha256,
             "artifact bytes differ from descriptor: {}",
             artifact.path
         );
         Ok(())
     }
+
+    /// Cache only complete files visited from depth zero. Each caller resolves
+    /// its own path and compares its own expected size and digest.
+    fn file_digest(
+        &self,
+        root: Cid,
+        max_size: u64,
+        digests: &mut BTreeMap<Cid, FileDigest>,
+    ) -> Result<FileDigest> {
+        if let Some(digest) = digests.get(&root) {
+            self.admission.visit(digest.visits)?;
+            self.admission.logical(digest.size)?;
+            ensure!(
+                digest.size <= max_size,
+                "file exceeds logical size allowance"
+            );
+            return Ok(*digest);
+        }
+        let mut remaining = MAX_BLOCKS;
+        let mut hash = Sha256::new();
+        let mut size = 0u64;
+        self.visit_file_with_budget(root, &mut remaining, &mut |bytes: &[u8]| {
+            size = size
+                .checked_add(bytes.len() as u64)
+                .context("file size overflow")?;
+            ensure!(size <= max_size, "file exceeds logical size allowance");
+            self.admission.hash(bytes.len() as u64)?;
+            hash.update(bytes);
+            Ok(())
+        })?;
+        let digest = FileDigest {
+            sha256: hash.finalize().into(),
+            size,
+            visits: (MAX_BLOCKS - remaining) as u64,
+        };
+        // Include allocator and B-tree capacity in the per-entry charge.
+        if self
+            .admission
+            .limits()
+            .is_some_and(|limits| digests.len() < limits.digest_cache_bytes() / 1024)
+        {
+            digests.insert(root, digest);
+        }
+        Ok(digest)
+    }
     fn resolve(&self, path: &str) -> Result<Cid> {
         let mut root = self.root();
         ensure!(valid_path(path), "invalid package path");
+        self.admission.visit(1)?;
         for part in path.split('/') {
-            let node = pb_node(root, &self.read_block(&root)?)?;
+            let info = self.structure(&root)?;
+            let node = info.pb()?;
+            self.admission.entries(node.links.len() as u64)?;
             ensure!(
                 node.data.as_deref() == Some(&[8, 1]),
                 "path parent is not supported UnixFS directory"
             );
             let mut names = BTreeSet::new();
+            let mut selected = None;
             for link in &node.links {
                 let name = link
                     .name
@@ -371,13 +521,12 @@ impl Package {
                     valid_path(name) && !name.contains('/') && names.insert(name),
                     "invalid or duplicate directory entry"
                 );
+                if name == part {
+                    selected = Some(link.cid);
+                }
             }
-            root = node
-                .links
-                .iter()
-                .find(|link| link.name.as_deref() == Some(part))
-                .context("missing package path")?
-                .cid;
+            self.admission.visit(1)?;
+            root = selected.context("missing package path")?;
         }
         Ok(root)
     }
@@ -415,14 +564,21 @@ impl Package {
                 depth <= MAX_DEPTH && *remaining > 0,
                 "file traversal limit exceeded"
             );
+            package.admission.visit(1)?;
             *remaining -= 1;
-            let bytes = package.read_block(&cid)?;
             if cid.codec() == 0x55 {
+                let bytes = package.read_block(&cid)?;
+                package.admission.logical(bytes.len() as u64)?;
                 visit(&bytes)?;
                 return Ok(bytes.len() as u64);
             }
-            let node = pb_node(cid, &bytes)?;
-            let (size, sizes) = file_children(&node)?;
+            let info = package.structure(&cid)?;
+            let node = info.pb()?;
+            package
+                .admission
+                .decode(node.data.as_ref().map_or(0, |data| data.len()) as u64)?;
+            package.admission.entries(node.links.len() as u64)?;
+            let (size, sizes) = file_children(node)?;
             let mut total = 0u64;
             for (link, expected) in node.links.iter().zip(sizes) {
                 let actual = walk(package, link.cid, depth + 1, remaining, visit)?;
@@ -457,6 +613,10 @@ impl Builder {
         })
     }
     fn store(&mut self, cid: Cid, bytes: &[u8]) -> Result<()> {
+        self.store_with(cid, bytes, &Admission::unmetered())
+    }
+    fn store_with(&mut self, cid: Cid, bytes: &[u8], admission: &Admission) -> Result<()> {
+        admission.hash(bytes.len() as u64)?;
         verify_block(&cid, bytes)?;
         if self.stored.insert(cid) {
             self.stored_bytes = self
@@ -471,7 +631,7 @@ impl Builder {
         let path = self.spool.join("blocks").join(cid.to_string());
         if path.exists() {
             ensure!(
-                read_block(&self.spool, &cid)? == bytes,
+                Package::at(&self.spool, cid, admission).read_block(&cid)? == bytes,
                 "conflicting spool block"
             );
         } else {
@@ -661,21 +821,18 @@ impl Builder {
         Ok(entries)
     }
     fn package(&self, root: Cid) -> Result<Package> {
-        validate_graph(&self.spool, root)?;
-        Ok(Package {
-            spool: self.spool.clone(),
-            root,
-        })
+        self.package_with(root, &Admission::unmetered())
+    }
+    fn package_with(&self, root: Cid, admission: &Admission) -> Result<Package> {
+        let package = Package::at(&self.spool, root, admission);
+        GraphValidation::default().walk(&package, root, 0)?;
+        Ok(package)
     }
 }
 
 // Stage emission and its traversal-work policy belong to the private planner.
 // This pass bounds unique content and examined edges independently. Memoized
 // heights preserve the depth limit when a shared subtree is reached again.
-fn validate_graph(spool: &Path, root: Cid) -> Result<()> {
-    GraphValidation::default().walk(spool, root, 0)?;
-    Ok(())
-}
 
 #[derive(Default)]
 struct GraphValidation {
@@ -686,7 +843,8 @@ struct GraphValidation {
 }
 
 impl GraphValidation {
-    fn walk(&mut self, spool: &Path, root: Cid, depth: usize) -> Result<usize> {
+    fn walk(&mut self, package: &Package, root: Cid, depth: usize) -> Result<usize> {
+        package.admission.visit(1)?;
         self.visits += 1;
         ensure!(
             depth <= MAX_DEPTH && self.visits <= MAX_BLOCKS * 4,
@@ -696,11 +854,11 @@ impl GraphValidation {
             ensure!(depth + height <= MAX_DEPTH, "release graph depth exceeded");
             return Ok(*height);
         }
-        let bytes = read_block(spool, &root)?;
+        let (length, links) = package.block_info(&root)?;
         if self.visited.insert(root) {
             self.total = self
                 .total
-                .checked_add(bytes.len() as u64)
+                .checked_add(length as u64)
                 .context("graph size overflow")?;
             ensure!(
                 self.visited.len() <= MAX_BLOCKS && self.total <= MAX_GRAPH_BYTES,
@@ -708,8 +866,8 @@ impl GraphValidation {
             );
         }
         let mut height = 0;
-        for child in links(&root, &bytes)? {
-            height = height.max(self.walk(spool, child, depth + 1)? + 1);
+        for child in links {
+            height = height.max(self.walk(package, child, depth + 1)? + 1);
         }
         self.heights.insert(root, height);
         Ok(height)
@@ -728,9 +886,25 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     ensure!(bytes.len() <= limit, "file exceeds byte limit");
     Ok(bytes)
 }
-fn read_block(spool: &Path, cid: &Cid) -> Result<Vec<u8>> {
-    let bytes = read_bounded(&spool.join("blocks").join(cid.to_string()), BLOCK_BYTES)?;
-    verify_block(cid, &bytes)?;
+fn metered_file(path: &Path, limit: usize, admission: &Admission) -> Result<Vec<u8>> {
+    if admission.limits().is_none() {
+        return read_bounded(path, limit);
+    }
+    admission.start_read()?;
+    ensure!(
+        fs::symlink_metadata(path)?.is_file(),
+        "expected regular nonsymlink file"
+    );
+    let file = File::open(path)?;
+    let length = file.metadata()?.len();
+    ensure!(length <= limit as u64, "file exceeds byte limit");
+    admission.read(length)?;
+    let mut bytes = vec![0; length as usize];
+    (&file).read_exact(&mut bytes)?;
+    ensure!(
+        file.metadata()?.len() == length,
+        "file length changed while reading"
+    );
     Ok(bytes)
 }
 fn verify_block(cid: &Cid, bytes: &[u8]) -> Result<()> {
@@ -756,40 +930,35 @@ fn pb_node(cid: Cid, bytes: &[u8]) -> Result<PbNode> {
     );
     Ok(node)
 }
-fn links(cid: &Cid, bytes: &[u8]) -> Result<Vec<Cid>> {
-    match cid.codec() {
-        0x55 => Ok(Vec::new()),
-        0x70 => Ok(pb_node(*cid, bytes)?
-            .links
-            .into_iter()
-            .map(|link| link.cid)
-            .collect()),
-        0x71 => {
-            fn collect(value: &ipfs::map::Value, result: &mut Vec<Cid>) {
-                match value {
-                    ipfs::map::Value::Link(cid) => result.push(*cid),
-                    ipfs::map::Value::List(values) => {
-                        for value in values {
-                            collect(value, result);
-                        }
-                    }
-                    ipfs::map::Value::Map(values) => {
-                        for value in values.values() {
-                            collect(value, result);
-                        }
-                    }
-                    _ => {}
+fn map_links(bytes: &[u8], admission: &Admission) -> Result<Vec<Cid>> {
+    fn collect(
+        value: &ipfs::map::Value,
+        result: &mut Vec<Cid>,
+        admission: &Admission,
+    ) -> Result<()> {
+        admission.entries(1)?;
+        match value {
+            ipfs::map::Value::Link(cid) => result.push(*cid),
+            ipfs::map::Value::List(values) => {
+                for value in values {
+                    collect(value, result, admission)?;
                 }
             }
-            let map = ipfs::map::Map::decode(bytes)?;
-            let mut result = Vec::new();
-            for (_, value) in map.iter() {
-                collect(value, &mut result);
+            ipfs::map::Value::Map(values) => {
+                for value in values.values() {
+                    collect(value, result, admission)?;
+                }
             }
-            Ok(result)
+            _ => {}
         }
-        _ => bail!("unsupported release codec"),
+        Ok(())
     }
+    let map = ipfs::map::Map::decode(bytes)?;
+    let mut result = Vec::new();
+    for (_, value) in map.iter() {
+        collect(value, &mut result, admission)?;
+    }
+    Ok(result)
 }
 fn valid_path(path: &str) -> bool {
     !path.is_empty()
