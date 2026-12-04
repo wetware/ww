@@ -55,6 +55,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the 30-second deadline at admission and retain disconnected child slots
   through confirmed cleanup.
 
+- Ignore guest-provided `X-Wetware-Cell` response headers case-insensitively.
+  WAGI responses emit one Host-derived Executor CID and retain unrelated
+  repeated headers.
+
 ### Changed
 
 - Reject malformed argument or environment lists at `Executor.spawn` before
