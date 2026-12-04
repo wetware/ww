@@ -192,7 +192,7 @@ See [local snapshots](local-snapshots.md) for exclusions, limits, and failure be
 | `--identity <PATH>` | `~/.ww/identity` | Ed25519 identity file path. Also reads `WW_IDENTITY` env. |
 | `--insecure-ephemeral` | off | Allow ephemeral identity fallback if identity file is missing (insecure; for quick trial runs). |
 | `--http-listen <ADDR>` | none | Enable WAGI HTTP server (e.g. `127.0.0.1:2080`) |
-| `--http-dial <HOST>` | none | Allow outbound HTTP to host. Repeatable. Supports exact hosts, `*.example.com`, or `*`. Without this flag, `network.http.dialer` is null. |
+| `--http-dial <GRANT>` | none | Grant outbound HTTP to a DNS name, IP address, CIDR, `*.example.com`, or `*`. Repeat for additional grants. Each grant accepts an optional port. |
 | `--with-http-admin <ADDR>` | `127.0.0.1:2026` | Local HTTP admin endpoint (`/healthz`, `/readyz`, `/version`, `/metrics`, `/host/id`, `/host/addrs`); set `off` to disable (case-insensitive). Also reads `WW_HTTP_ADMIN`. A non-loopback address exposes unauthenticated host diagnostics. |
 | `--fhs-root <PATH>` | `~/.ww/fhs` | Installed baseline directory, captured once below Stem, namespace, and CLI content. Requires an absolute path or `~/path`. Also reads `WW_FHS_ROOT`. |
 | `--wasm-debug` | off | Enable WASM debug info for guest processes |
@@ -205,6 +205,28 @@ See [local snapshots](local-snapshots.md) for exclusions, limits, and failure be
 | `--rpc-url <URL>` | `http://127.0.0.1:8545` | Trusted Ethereum node. Remote RPC requires HTTPS. HTTP requires a loopback IP address. |
 | `--ws-url <URL>` | `ws://127.0.0.1:8545` | Atom event endpoint for optional advisory pre-finality preparation. Authoritative following uses HTTP polling through `--rpc-url`; event subscriptions are not required for correctness. |
 | `--chain-id <N>` | none | Expected Ethereum chain ID (decimal). Required with `--stem`. |
+
+`network.http.dialer` is null when the operator supplies no `--http-dial` grants.
+The Host checks the initial URL and each redirect. The Host connects directly
+and retains the URL hostname for HTTPS certificate verification.
+
+| Grant example | Authorized destination |
+|---------------|------------------------|
+| `metrics.internal:8443` | Exact DNS name on port 8443. The grant trusts DNS for that name, including Host-local, link-local, and private addresses. |
+| `10.4.3.2:8080` or `10.4.0.0/16:8080` | An IP literal in the URL on port 8080, matching the address or range. A DNS name resolving into the range still needs a hostname grant. |
+| `[fd00::1]:8443` or `[fd00::/64]:443` | An IPv6 literal in the URL matching the address or prefix on the specified port. |
+| `*.example.com:443` | The domain and its subdomains on port 443, restricted to public connection addresses. |
+| `*` | Any hostname or IP literal with a public connection address. |
+
+Grants are additive. For example, `*` plus `metrics.internal:8443`
+permits public destinations and the internal service on port 8443.
+A grant without a port matches any port. A grant with a port matches the
+URL's effective port, including the default port for HTTP or HTTPS.
+A bare IPv6 address or prefix has no port restriction. For example,
+`fd00::443` grants that address on any port. Use `[fd00::1]:443` to
+grant port 443 at `fd00::1`. The parser clears host bits in CIDR grants,
+so `10.4.3.2/16` grants the full `10.4.0.0/16` network.
+Quote wildcard grants in the shell, for example `--http-dial '*.example.com:443'`.
 
 Existing Atom boot commands and daemon definitions must replace
 `--confirmation-depth` with `--chain-id`. For a managed Atom daemon, use

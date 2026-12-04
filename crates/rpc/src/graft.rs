@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use crate::http_client::HttpDialGrants;
 use crate::managed_rpc::ManagedRpcSystem as RpcSystem;
 use authority::{auth_capnp, Epoch, EpochGuard, GraftBuilder, MembraneServer};
 use capnp::capability::Promise;
@@ -251,7 +252,7 @@ pub struct RootMembraneBuilder {
     swarm_cmd_tx: mpsc::Sender<SwarmCommand>,
     signing_key: Option<Arc<SigningKey>>,
     stream_control: libp2p_stream::Control,
-    allowed_hosts: Vec<String>,
+    http_dial: HttpDialGrants,
     route_registry: Option<crate::dispatch::RouteRegistry>,
     /// Pre-created Runtime client (singleton — same backend for every graft).
     runtime_client: system_capnp::runtime::Client,
@@ -271,7 +272,7 @@ impl RootMembraneBuilder {
         swarm_cmd_tx: mpsc::Sender<SwarmCommand>,
         signing_key: Option<Arc<SigningKey>>,
         stream_control: libp2p_stream::Control,
-        allowed_hosts: Vec<String>,
+        http_dial: impl Into<HttpDialGrants>,
         runtime_client: system_capnp::runtime::Client,
     ) -> Self {
         Self {
@@ -279,7 +280,7 @@ impl RootMembraneBuilder {
             swarm_cmd_tx,
             signing_key,
             stream_control,
-            allowed_hosts,
+            http_dial: http_dial.into(),
             route_registry: None,
             runtime_client,
             extras: NamedCapabilities::default(),
@@ -363,10 +364,10 @@ impl RootMembraneBuilder {
                 )),
                 (None, _) => None,
             };
-        let http_dialer: Option<http_capnp::http_client::Client> = (!self.allowed_hosts.is_empty())
+        let http_dialer: Option<http_capnp::http_client::Client> = (!self.http_dial.is_empty())
             .then(|| {
                 let mut proxy = super::http_client::EpochGuardedHttpProxy::new(
-                    self.allowed_hosts.clone(),
+                    self.http_dial.clone(),
                     guard.clone(),
                 );
                 if let Some(registry) = &self.outbound_registry {
@@ -565,7 +566,7 @@ pub fn build_kernel_membrane_rpc<R, W>(
     route_registry: Option<crate::dispatch::RouteRegistry>,
     runtime_client: system_capnp::runtime::Client,
     extras: NamedCapabilities,
-    http_dial: Vec<String>,
+    http_dial: impl Into<HttpDialGrants>,
     intended_seq: u64,
     registration_scope: watch::Receiver<()>,
 ) -> crate::managed_rpc::ManagedRpc
@@ -585,7 +586,7 @@ where
         route_registry,
         runtime_client,
         extras,
-        http_dial,
+        http_dial.into(),
         intended_seq,
         registration_scope,
         None,
@@ -605,7 +606,7 @@ pub fn build_kernel_membrane_rpc_owned<R, W>(
     route_registry: Option<crate::dispatch::RouteRegistry>,
     runtime_client: system_capnp::runtime::Client,
     extras: NamedCapabilities,
-    http_dial: Vec<String>,
+    http_dial: impl Into<HttpDialGrants>,
     intended_seq: u64,
     registration_scope: watch::Receiver<()>,
     outbound_registry: crate::outbound::OutboundRegistry,
@@ -627,7 +628,7 @@ where
         route_registry,
         runtime_client,
         extras,
-        http_dial,
+        http_dial.into(),
         intended_seq,
         registration_scope,
         Some((outbound_registry, origin)),
@@ -647,7 +648,7 @@ fn build_kernel_membrane_rpc_inner<R, W>(
     route_registry: Option<crate::dispatch::RouteRegistry>,
     runtime_client: system_capnp::runtime::Client,
     extras: NamedCapabilities,
-    http_dial: Vec<String>,
+    http_dial: HttpDialGrants,
     intended_seq: u64,
     registration_scope: watch::Receiver<()>,
     outbound: Option<(
@@ -936,7 +937,7 @@ mod tests {
             swarm_tx,
             Some(Arc::new(gen_signing_key())),
             libp2p_stream::Behaviour::new().new_control(),
-            vec!["example.com".into()],
+            vec!["metrics.internal:8443".parse().unwrap()],
             runtime,
         );
 
@@ -1005,6 +1006,7 @@ mod tests {
             .get_root_as_reader::<system_capnp::membrane::graft_results::Reader<'_>>()
             .expect("read external graft");
         results.imbue(&cap_table);
+        assert!(!results.get_network().unwrap().get_http().has_dialer());
         let names: Vec<_> = results
             .get_extras()
             .expect("application extras")
@@ -1355,7 +1357,7 @@ mod tests {
                     None,
                     runtime,
                     NamedCapabilities::default(),
-                    vec!["example.com".into()],
+                    vec!["example.com".parse().unwrap()],
                     1,
                     registration_scope_rx,
                 );

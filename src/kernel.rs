@@ -209,7 +209,7 @@ pub struct Bootstrap {
     signing_key: Arc<SigningKey>,
     stream_control: libp2p_stream::Control,
     route_registry: Option<crate::dispatcher::server::RouteRegistry>,
-    http_dial: Vec<String>,
+    http_dial: rpc::http_client::HttpDialGrants,
 }
 
 impl Bootstrap {
@@ -218,7 +218,7 @@ impl Bootstrap {
         swarm_cmd_tx: mpsc::Sender<SwarmCommand>,
         signing_key: Arc<SigningKey>,
         stream_control: libp2p_stream::Control,
-        http_dial: Vec<String>,
+        http_dial: impl Into<rpc::http_client::HttpDialGrants>,
     ) -> Self {
         Self {
             network_state,
@@ -226,7 +226,7 @@ impl Bootstrap {
             signing_key,
             stream_control,
             route_registry: None,
-            http_dial,
+            http_dial: http_dial.into(),
         }
     }
 

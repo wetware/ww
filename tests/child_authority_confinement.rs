@@ -1799,10 +1799,14 @@ fn listener_presence_check_rejects_a_leak_without_bound_executor() {
     });
 }
 
-fn probe_http_dialer() -> ww::http_capnp::http_client::Client {
+fn probe_http_dialer(url: &str) -> ww::http_capnp::http_client::Client {
     capnp_rpc::new_client(
         ww::rpc::http_client::EpochGuardedHttpProxy::new(
-            vec!["127.0.0.1".into()],
+            vec![reqwest::Url::parse(url)
+                .unwrap()
+                .authority()
+                .parse()
+                .unwrap()],
             fixed_epoch_zero_guard(),
         )
         .with_outbound_registry(ww::rpc::outbound::OutboundRegistry::default()),
@@ -1869,7 +1873,7 @@ fn wasm_guest_reads_first_http_chunk_before_upstream_finishes() {
                 );
             let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let fixed = FixedAuthority {
-                http_dialer: Some(probe_http_dialer()),
+                http_dialer: Some(probe_http_dialer(&url)),
                 ..FixedAuthority::default()
             };
             let report = probe_report_with_authority(
@@ -1913,7 +1917,7 @@ fn typed_network_capabilities_are_callable_through_real_wasm() {
             http_listener: Some(capnp_rpc::new_client(RecordingHttpListener {
                 calls: calls.clone(),
             })),
-            http_dialer: Some(probe_http_dialer()),
+            http_dialer: Some(probe_http_dialer(&harness.backend_url)),
             ..FixedAuthority::default()
         };
         let executor: system_capnp::executor::Client = capnp_rpc::new_client(BytecodeCidExecutor {

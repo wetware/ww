@@ -118,8 +118,8 @@ impl super::BootArgs {
         if let Some(listener) = self.http_listen {
             pair("--http-listen", listener);
         }
-        for dial in self.http_dial {
-            pair("--http-dial", dial);
+        for grant in self.http_dial {
+            pair("--http-dial", grant.to_string());
         }
         pair("--runtime-cache-policy", self.runtime_cache_policy);
         pair("--with-http-admin", self.with_http_admin);

@@ -21,6 +21,7 @@ mod upgrade_cmd;
 use ww::cell::image;
 use ww::host;
 use ww::ipfs;
+use ww::rpc::http_client::{HttpDialGrant, HttpDialGrants};
 
 /// Return the configured local admin listener, or `None` for the explicit
 /// opt-out sentinel. Keep this normalization separate from socket parsing so
@@ -144,11 +145,11 @@ struct BootArgs {
     #[arg(long, value_name = "ADDR")]
     http_listen: Option<String>,
 
-    /// Allow cells to make outbound HTTP requests to the given host.
-    /// Repeatable. Without this flag, no http-client capability is granted.
-    /// Supports exact hosts, subdomain globs (*.example.com), or '*' for all.
-    #[arg(long, value_name = "HOST")]
-    http_dial: Vec<String>,
+    /// Grant outbound HTTP to a DNS name, IP, CIDR, '*.example.com', or '*'.
+    /// Wildcards permit public addresses only. Exact names can resolve to internal
+    /// services. Each grant accepts an optional port. Repeat for more destinations.
+    #[arg(long, value_name = "GRANT")]
+    http_dial: Vec<HttpDialGrant>,
 
     /// Runtime cache policy for `Runtime.load()`.
     /// "shared" (default): same WASM bytes → same Executor server.
@@ -742,7 +743,7 @@ impl Commands {
                     chain_id,
                     executor_threads,
                     http_listen,
-                    http_dial,
+                    http_dial.into(),
                     runtime_cache_policy,
                     admin_listen_addr(with_http_admin),
                     ipfs_url,
@@ -1404,7 +1405,7 @@ system::export!({iface_name}Guest);
         chain_id: Option<u64>,
         executor_threads: usize,
         http_listen: Option<String>,
-        http_dial: Vec<String>,
+        http_dial: HttpDialGrants,
         runtime_cache_policy: String,
         with_http_admin: Option<String>,
         ipfs_url: String,
@@ -2534,6 +2535,14 @@ mod tests {
             }) => with_http_admin,
             _ => panic!("expected boot command"),
         }
+    }
+
+    #[test]
+    fn boot_rejects_invalid_http_grant_at_parse_time() {
+        let error = Cli::try_parse_from(["ww", "boot", "--http-dial", "example.com:65536"])
+            .err()
+            .expect("out-of-range port");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[test]
