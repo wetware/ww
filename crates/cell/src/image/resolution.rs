@@ -146,11 +146,15 @@ pub async fn resolve_frozen_mounts_with_cancel(
                     let (root, components) = match source {
                         MountSource::Immutable { root, components } => (root, components),
                         MountSource::Named { name, components } => {
-                            let record =
-                                await_or_cancel(cancel, client.verified_ipns_record(&name)).await?;
-                            let path = std::str::from_utf8(record.value())
-                                .context("signed IPNS mount path is not UTF-8")?;
-                            crate::mount::resolved_named_path(path, components)?
+                            await_or_cancel(
+                                cancel,
+                                client.select_ipns(&name, |record| {
+                                    let path = std::str::from_utf8(record.value())
+                                        .context("signed IPNS mount path is not UTF-8")?;
+                                    crate::mount::resolved_named_path(path, components)
+                                }),
+                            )
+                            .await?
                         }
                         MountSource::Local => unreachable!(),
                     };

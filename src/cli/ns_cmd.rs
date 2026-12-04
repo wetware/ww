@@ -97,11 +97,13 @@ pub(super) async fn ns_resolve(name: String, ipns_routing_url: String) -> Result
     }
     let content = std::fs::read_to_string(&ns_path)?;
     let config = ww::ns::NamespaceConfig::parse(&name, &content);
-    let client = ww::ipfs::BootClient::one_attempt(
-        ww::ipfs::HttpClient::new("http://localhost:5001".into()),
-        ww::ipns::ROUTING_REQUEST_TIMEOUT,
-    )
-    .with_ipns_routing(ww::ipns::RoutingClient::new(ipns_routing_url)?);
+    let client = ww::ipns::PrivilegedHistory::Inspect.configure(
+        ww::ipfs::BootClient::one_attempt(
+            ww::ipfs::HttpClient::new("http://localhost:5001".into()),
+            ww::ipns::ROUTING_REQUEST_TIMEOUT,
+        ),
+        &ipns_routing_url,
+    )?;
     let status = ww::metrics::RuntimeStatus::starting();
     let resolved = ww::ns::resolve_namespaces(&[config], &client, &status).await?;
     let (_, path) = resolved

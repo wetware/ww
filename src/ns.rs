@@ -187,7 +187,14 @@ pub async fn resolve_namespaces(
         if !config.ipns.is_empty() {
             let result = match tokio::time::timeout(
                 resolve_timeout,
-                ipfs_client.verified_ipns_record(&config.ipns),
+                ipfs_client.select_ipns(&config.ipns, |record| {
+                    record.deployment_cid().with_context(|| {
+                        format!(
+                            "Namespace '{}' signed IPNS record must bind one /ipfs/<cid> root",
+                            config.name
+                        )
+                    })
+                }),
             )
             .await
             {
@@ -207,13 +214,7 @@ pub async fn resolve_namespaces(
                 }
             };
             match result {
-                Ok(record) => {
-                    let cid = record.deployment_cid().with_context(|| {
-                        format!(
-                            "Namespace '{}' signed IPNS record must bind one /ipfs/<cid> root",
-                            config.name
-                        )
-                    })?;
+                Ok(cid) => {
                     let resolved_path = format!("/ipfs/{cid}");
                     tracing::info!(
                         ns = %config.name,
@@ -326,7 +327,10 @@ mod tests {
             retry,
             timeout,
         )
-        .with_ipns_routing(crate::ipfs::routing::RoutingClient::new(endpoint).unwrap())
+        .with_ipns_routing(
+            crate::ipfs::routing::RoutingClient::new(endpoint).unwrap(),
+            |_, _| Ok(()),
+        )
     }
 
     fn signed(
