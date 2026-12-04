@@ -142,6 +142,7 @@ async fn handle_request(State(state): State<WagiState>, request: Request<Body>) 
         None if request.body().size_hint().exact() == Some(0) => 0,
         None => state.per_request,
     };
+    let deadline = tokio::time::Instant::now() + rpc::dispatch::WAGI_REQUEST_TIMEOUT;
     let Ok(work) = state.work.try_acquire() else {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "WAGI work limit reached");
     };
@@ -161,27 +162,13 @@ async fn handle_request(State(state): State<WagiState>, request: Request<Body>) 
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
 
-    let mut stream = request.into_body().into_data_stream();
-    let mut body_bytes = Vec::with_capacity(limit);
-    loop {
-        let chunk = tokio::select! {
-            biased;
-            _ = sender.closed() => return error_response(StatusCode::SERVICE_UNAVAILABLE, "route handler closed"),
-            chunk = stream.next() => chunk,
-        };
-        match chunk {
-            None => break,
-            Some(Ok(bytes)) if bytes.len() <= limit - body_bytes.len() => {
-                body_bytes.extend_from_slice(&bytes)
-            }
-            Some(Ok(_)) => {
-                return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
-            }
-            Some(Err(_)) => return error_response(StatusCode::BAD_REQUEST, "invalid request body"),
-        }
-    }
-
-    // Send request to the RPC event loop and await response.
+    // Dispatch before reading the body. The RPC task applies backpressure by
+    // polling this stream only as fast as the Cell's stdin accepts each chunk.
+    let body = request
+        .into_body()
+        .into_data_stream()
+        .map(|chunk| chunk.map_err(|_| ()))
+        .boxed();
     let (response_tx, response_rx) = oneshot::channel();
     let cgi_req = CgiRequest {
         method,
@@ -190,21 +177,46 @@ async fn handle_request(State(state): State<WagiState>, request: Request<Body>) 
         headers,
         work,
         body_reservation,
-        body: body_bytes,
+        body,
+        deadline,
         response_tx,
     };
 
-    if sender.send(cgi_req).await.is_err() {
-        return error_response(StatusCode::SERVICE_UNAVAILABLE, "route handler closed");
+    tokio::select! {
+        biased;
+        _ = sender.closed() => {
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, "route handler closed")
+        }
+        _ = tokio::time::sleep_until(deadline) => return request_timeout_response(),
+        result = sender.send(cgi_req) => {
+            if result.is_err() {
+                return error_response(StatusCode::SERVICE_UNAVAILABLE, "route handler closed");
+            }
+        }
     }
 
-    match response_rx.await {
+    let response = tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => return request_timeout_response(),
+        response = response_rx => response,
+    };
+    match response {
         Ok(resp) => build_http_response(&resp),
         Err(_) if sender.is_closed() => {
             error_response(StatusCode::SERVICE_UNAVAILABLE, "route handler closed")
         }
         Err(_) => error_response(StatusCode::BAD_GATEWAY, "cell handler dropped response"),
     }
+}
+
+fn request_timeout_response() -> Response {
+    error_response(
+        StatusCode::GATEWAY_TIMEOUT,
+        &format!(
+            "cell timed out after {}s",
+            rpc::dispatch::WAGI_REQUEST_TIMEOUT.as_secs()
+        ),
+    )
 }
 
 /// Find the longest prefix match in the route table.
@@ -378,3 +390,5 @@ mod tests {
 
 #[cfg(test)]
 mod tests_admission;
+#[cfg(test)]
+mod tests_streaming;

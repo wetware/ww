@@ -12,6 +12,12 @@ The host test holds that RPC until it releases the response prefix through
 `peerId`. The child appends the input bytes, awaits P3 stdout acceptance and
 flush, then calls the Membrane again and waits for permission to exit.
 
+WAGI tests select two additional modes through `HTTP_X_WAGI_PROBE`. The
+`prefix` mode reads one stdin prefix and calls the Membrane before reading EOF.
+The `output-first` mode writes 256 KiB to stdout before it reads the 256 KiB
+request body. These modes prove request streaming and bidirectional progress
+through the real bounded Cell pipes.
+
 Pending RPC calls provide deterministic gates for delayed output, ignored EOF,
 completion, and cancellation. The host observes actual backend cleanup through
 a dispatched public `Process.wait()` without retaining Process ownership.

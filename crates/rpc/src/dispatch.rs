@@ -8,8 +8,15 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
+
+/// Default wall-clock bound for one WAGI request, starting at admission.
+pub const WAGI_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A request body forwarded from the HTTP service to the Cell RPC task.
+pub type CgiBody = futures::stream::BoxStream<'static, Result<bytes::Bytes, ()>>;
 
 /// An HTTP request to be dispatched to a WASM cell.
 pub struct CgiRequest {
@@ -17,7 +24,8 @@ pub struct CgiRequest {
     pub path: String,
     pub query: String,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: CgiBody,
+    pub deadline: tokio::time::Instant,
     pub work: crate::ConnectionPermit,
     pub body_reservation: tokio::sync::OwnedSemaphorePermit,
     pub response_tx: oneshot::Sender<CgiResponse>,
