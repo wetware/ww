@@ -121,11 +121,9 @@ is unknown. Interrupted publication can leave blocks or pins. An aborted future
 cannot return that report; callers must treat its publication outcome as unknown.
 Repeated Kubo pins are CID-centric and cannot justify compensating unpins.
 
-The deployment cache uses `RetainedPinner`: cache eviction releases local staging
-and residency but does not remove shared Kubo pins. A cached file CID can also
-be a frozen source root. Retained Kubo content can outlive the deployment and
-requires explicit operator cleanup after all users release it. This policy does
-not change other `PinsetCache` callers or add a global pin ownership registry.
+The Host's guest cache stages local content without acquiring or removing Kubo
+pins. A frozen source root therefore keeps its deployment pin across cache
+eviction and Host restart. See [deployment retention](deployment.md).
 
 This path adds no general retention registry, durable snapshot catalog, or
 restart recovery protocol. Source identity and retention ownership remain

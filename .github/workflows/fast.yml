@@ -356,6 +356,22 @@ jobs:
           --exact "$case_name" --format pretty --color never | tee "$log"
         grep -Fxq "test $case_name ... ok" "$log"
 
+    - uses: ./.github/actions/setup-kubo
+      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+
+    - name: Test guest cache retention with isolated Kubo
+      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      env:
+        WW_TEST_REQUIRE_KUBO: "1"
+        WW_USE_PREBUILT_AUTHORITY_PROBE: "1"
+      shell: bash
+      run: |
+        set -euo pipefail
+        case_name=explicit_guest_reads_bound_cache_retention_across_host_restart
+        cargo test --locked -p ww --test child_authority_confinement -- \
+          --exact "$case_name" --format pretty --color never | tee "$RUNNER_TEMP/guest-cache.log"
+        grep -Fxq "test $case_name ... ok" "$RUNNER_TEMP/guest-cache.log"
+
     - name: Test recipient revocation through real Wasm
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
       shell: bash

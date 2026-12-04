@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Stage guest CID reads without creating persistent Kubo pins. File size counts
+  toward the Host cache budget. Deployment pins survive cache eviction.
+
 - Preserve privileged IPNS publisher history across Host restarts. Namespace
   and CLI mounts reject stale sequences and conflicting values at the same
   sequence. Publishers can restore earlier content with a higher signed sequence.

@@ -85,10 +85,14 @@ root, including sources hidden by later operations. Repeated Kubo pins do not
 create independent ownership. Frozen source pins remain retained after shutdown;
 failed or uncertain publication never triggers compensating unpins.
 
-The deployment cache uses `RetainedPinner`. Cache eviction releases local
-staging and residency while retaining Kubo pins that could overlap deployment
-content. Retained Kubo content requires explicit operator cleanup after all users
-release it. Known candidate roots still use deployment's protected-set cleanup.
+Guest reads through the Host cache acquire no Kubo pin. The Host charges staged
+files by logical byte size (at least one byte) against its 128 MiB ARC budget.
+Oversized files and directory subpaths use staging leases only while readers need
+them. After descriptor close, an admitted file can remain staged until eviction.
+Host restart starts a fresh cache. Deployment retains its own recursive pins,
+including a deployment root that a guest also reads. Kubo can reclaim unreachable
+blocks on a later GC. Pins left by older Hosts have no reliable owner label and
+require operator review before removal. Deployment uses its protected set for candidate cleanup.
 Each cleanup pass shares at most 128 unpin attempts and one 30-second deadline
 across queued sets. Remaining work is reported and deferred. These protections apply within the
 current deployment, not across independent processes sharing a Kubo node.

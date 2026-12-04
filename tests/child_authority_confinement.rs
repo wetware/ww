@@ -2877,3 +2877,161 @@ fn fixed_epoch_zero_runtime_has_no_raw_runtime_bootstrap_fallback() {
         );
     });
 }
+
+#[path = "support/isolated_kubo.rs"]
+mod isolated_kubo;
+
+#[test]
+fn explicit_guest_reads_bound_cache_retention_across_host_restart() {
+    let Some(kubo) = isolated_kubo::Kubo::start() else {
+        return;
+    };
+    let wasm = probe_bytes();
+    let fixture = tempfile::NamedTempFile::new().unwrap();
+    const BUDGET: usize = 32;
+    let sizes = [BUDGET, BUDGET, BUDGET, 2 * BUDGET];
+    let cids: Vec<cid::Cid> = sizes
+        .iter()
+        .enumerate()
+        .map(|(index, size)| {
+            std::fs::write(fixture.path(), vec![index as u8; *size]).unwrap();
+            String::from_utf8(kubo.bytes(&[
+                "add",
+                "-Q",
+                "--cid-version=1",
+                "--pin=false",
+                fixture.path().to_str().unwrap(),
+            ]))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+        })
+        .collect();
+    let client = ww::ipfs::HttpClient::new(kubo.url.clone());
+    let pin_set = || {
+        String::from_utf8(kubo.bytes(&["pin", "ls", "--type=all", "-q"]))
+            .unwrap()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<HashSet<_>>()
+    };
+    let mut expected = pin_set();
+
+    // Freeze the first CID through the same retained-source path as a deployment.
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&tokio::runtime::Runtime::new().unwrap(), async {
+        let host = support::filesystem_resources();
+        let (scope, owner, finalizer, _) = host.try_filesystem_scope().unwrap();
+        let transaction = host
+            .try_foreground_transaction(host.try_logical_io().unwrap(), &[&scope])
+            .unwrap();
+        let mounts = cell::mount::parse_args(&[format!("/ipfs/{}:/shared", cids[0])]).unwrap();
+        let (_sender, mut cancel) = watch::channel(false);
+        let deployment = cell::image::resolve_frozen_mounts_with_cancel(
+            &mounts,
+            &ww::ipfs::BootClient::one_attempt(client.clone(), std::time::Duration::from_secs(20)),
+            &transaction,
+            false,
+            &mut cancel,
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deployment.retained_roots, [cids[0]]);
+        drop(transaction);
+        drop(owner);
+        finalizer.run().await.unwrap();
+    });
+    expected.insert(cids[0].to_string());
+    assert_eq!(pin_set(), expected);
+
+    // Rebuild Host filesystem resources, cache, Engine, and Executor against the same daemon.
+    for _ in 0..2 {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&tokio::runtime::Runtime::new().unwrap(), async {
+            let (owner, host) = cache::HostFsOwner::start(
+                tokio::runtime::Handle::current(),
+                cache::HostLimits::default(),
+            )
+            .unwrap();
+            let cache = Arc::new(
+                cache::PinsetCache::new(
+                    Arc::new(ww::deployment::RetainedPinner::new(client.clone())),
+                    BUDGET,
+                    Arc::clone(&host),
+                )
+                .await
+                .unwrap(),
+            );
+            let staging = cache.staging_dir().to_owned();
+            let ticked = TickedExecutor::new();
+            let runtime = create_runtime_client_with_pinset(
+                false,
+                fixed_epoch_zero_guard(),
+                ticked.runtime_engine(),
+                None,
+                CachePolicy::Shared,
+                Some(cache.clone()),
+                host,
+            );
+            let executor = load_executor(&runtime, &wasm).await;
+            for index in [0, 0, 1, 2, 3, 1] {
+                let report = probe_report(
+                    &executor,
+                    "substrate",
+                    &[("WW_PROBE_KNOWN_CID_PATH", &format!("/ipfs/{}", cids[index]))],
+                    &[],
+                )
+                .await;
+                assert_eq!(
+                    report["filesystem"]["known_cid_read"], sizes[index],
+                    "{report}"
+                );
+                assert_eq!(pin_set(), expected);
+                let retained_bytes: u64 = cids
+                    .iter()
+                    .filter_map(|cid| cache.test_generation(cid))
+                    .map(|(path, _)| std::fs::metadata(path.join("content/root")).unwrap().len())
+                    .sum();
+                assert!(retained_bytes <= BUDGET as u64);
+                if index != 3 {
+                    assert!(cache.test_generation(&cids[index]).is_some());
+                }
+                if index == 1 {
+                    assert!(
+                        cache.test_generation(&cids[0]).is_none(),
+                        "shared CID still resident after eviction"
+                    );
+                }
+                if index == 3 {
+                    assert!(
+                        cache.test_generation(&cids[3]).is_none(),
+                        "oversized CID still resident after close"
+                    );
+                }
+            }
+            drop(executor);
+            drop(runtime);
+            drop(ticked);
+            drop(cache);
+            owner.shutdown().await.unwrap();
+            assert!(!staging.exists(), "Host shutdown left cached files");
+        });
+        assert_eq!(pin_set(), expected);
+    }
+    // Before GC, every unpinned fixture remains readable from this offline daemon.
+    for cid in &cids {
+        kubo.bytes(&["block", "stat", &cid.to_string()]);
+    }
+    let collected = String::from_utf8(kubo.bytes(&["repo", "gc", "-q"])).unwrap();
+    let removed: HashSet<_> = collected.split_whitespace().collect();
+    for cid in &cids[1..] {
+        assert!(
+            removed.contains(cid.to_string().as_str()),
+            "{cid} missing from GC output {collected}"
+        );
+    }
+    assert_eq!(kubo.bytes(&["cat", &cids[0].to_string()]), vec![0; BUDGET]);
+    assert_eq!(pin_set(), expected);
+}

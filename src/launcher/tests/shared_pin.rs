@@ -46,10 +46,8 @@ async fn shared_pin_case(
     let completion = fs.completion();
     let (_staging, tree, _unused) = native_filesystem_fixture(&fs).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let pinner = crate::deployment::RetainedPinner::new(ipfs::HttpClient::new(format!(
-        "http://{}",
-        listener.local_addr().unwrap()
-    )));
+    // Exercise the pin-owning backend, including rollback after a failed pin.
+    let pinner = ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
     let shared = Arc::new(
         cache::PinsetCache::new(Arc::new(pinner), 100_000, Arc::clone(&host))
             .await
@@ -136,6 +134,7 @@ async fn shared_pin_case(
             respond(&mut size_socket, "200 OK", &size_body).await;
             respond(&mut receive_request(&listener, &pin).await, "200 OK", "{}").await;
             if let Some(b) = sibling {
+                drop(host_waiter);
                 assert_eq!(
                     b.process
                         .wait_request()
@@ -154,6 +153,7 @@ async fn shared_pin_case(
             assert_eq!(wait.await.unwrap().get().unwrap().get_exit_code(), 137);
         }
         Schedule::Submitted { success } => {
+            drop(host_waiter);
             assert_eq!(
                 host.try_foreground().unwrap_err().kind(),
                 cache::AdmissionKind::ForegroundProducer
@@ -167,6 +167,10 @@ async fn shared_pin_case(
                 "{}",
             )
             .await;
+            if !success {
+                let mut rollback = receive_request(&listener, &format!("pin/rm?arg={cid}")).await;
+                respond(&mut rollback, "200 OK", "{}").await;
+            }
             assert_eq!(wait.await.unwrap().get().unwrap().get_exit_code(), 137);
             assert_eq!(shared.probably_cached(&cid), success);
         }
@@ -174,6 +178,13 @@ async fn shared_pin_case(
     assert_eq!(a.cleanup.state(), rpc::CleanupState::Cleaned(137));
     assert!(resources.try_logical_io().is_ok());
     assert!(host.try_foreground().is_ok());
+    let cache_completion = shared.completion();
+    drop(shared);
+    if schedule != (Schedule::Submitted { success: false }) {
+        let mut cleanup = receive_request(&listener, &format!("pin/rm?arg={cid}")).await;
+        respond(&mut cleanup, "200 OK", "{}").await;
+    }
+    cache_completion.wait().await.unwrap();
     // Each accepted socket above carries one HTTP request (Connection: close).
     // All participating processes and Host waiters have now reached terminal.
     assert!(futures::poll!(Box::pin(listener.accept())).is_pending());
