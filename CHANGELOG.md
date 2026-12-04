@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Stage guest CID reads without creating persistent Kubo pins. File size counts
   toward the Host cache budget. Deployment pins survive cache eviction.
 
+- Preserve privileged IPNS publisher history across Host restarts. Namespace
+  and CLI mounts reject stale sequences and conflicting values at the same
+  sequence. Publishers can restore earlier content with a higher signed sequence.
+
 - Apply outbound HTTP grants to the actual connection address on the initial
   request and each redirect. Repeat `--http-dial` for DNS names, IP literals,
   CIDR ranges, or wildcards. Each grant accepts an optional port. Wildcards

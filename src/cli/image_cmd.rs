@@ -277,8 +277,7 @@ impl Check {
         let (scope, scope_owner, finalizer, completion) = resources.try_filesystem_scope()?;
         let outcome: Result<Report> = async {
             let client = ipfs::HttpClient::new(self.ipfs_url.clone());
-            let boot = ipfs::BootClient::one_attempt(client, TIMEOUT)
-                .with_ipns_routing(ww::ipns::RoutingClient::new(&self.ipns_routing_url)?);
+            let boot = ww::ipns::PrivilegedHistory::Inspect.configure(ipfs::BootClient::one_attempt(client, TIMEOUT), &self.ipns_routing_url)?;
             let head = cancellable(cancel, self.head()).await.context("authoritative head resolution")?;
             let resolved = resolve_namespaces(&namespaces, &boot, cancel)
                 .await.context("namespace resolution (image check does not publish names)")?;
@@ -373,6 +372,7 @@ mod tests {
         .with_ipns_routing(
             ww::ipns::RoutingClient::new(format!("http://{}", listener.local_addr().unwrap()))
                 .unwrap(),
+            |_, _| Ok(()),
         );
         // Leave the listener open without serving a response: name resolution stalls.
         let (tx, mut cancel) = watch::channel(false);

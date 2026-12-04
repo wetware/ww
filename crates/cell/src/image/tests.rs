@@ -251,6 +251,7 @@ impl FakeKubo {
             )
             .with_ipns_routing(
                 ipfs::routing::RoutingClient::new(format!("http://{address}")).unwrap(),
+                |_, _| Ok(()),
             ),
             name,
             requests,

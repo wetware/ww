@@ -1529,12 +1529,13 @@ system::export!({iface_name}Guest);
             ipfs_client.clone(),
             kubo_boot_retry_max_secs,
             kubo_operation_timeout_secs,
-        )
-        .with_ipns_routing(ww::ipns::RoutingClient::new(&ipns_routing_url)?)
-        .with_retry_observer(std::sync::Arc::new(move |operation, attempt| {
-            retry_status.mark_degraded(format!("Kubo boot operation {operation} is retrying"));
-            tracing::debug!(operation, attempt, "Kubo boot retry status updated");
-        }));
+        );
+        let boot_ipfs_client = ww::ipns::PrivilegedHistory::Commit
+            .configure(boot_ipfs_client, &ipns_routing_url)?
+            .with_retry_observer(std::sync::Arc::new(move |operation, attempt| {
+                retry_status.mark_degraded(format!("Kubo boot operation {operation} is retrying"));
+                tracing::debug!(operation, attempt, "Kubo boot retry status updated");
+            }));
         tracing::info!(
             retry_max_secs = kubo_boot_retry_max_secs,
             operation_timeout_secs = kubo_operation_timeout_secs,
