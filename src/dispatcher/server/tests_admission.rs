@@ -157,25 +157,41 @@ async fn aggregate_body_admission_refuses_before_poll_or_spawn() {
             let executor = Rc::new(TestExecutor::default());
             install(&registry, &executor, epoch_rx).await;
 
+            let (spawned_tx, spawned_rx) = oneshot::channel();
+            executor.first_child.replace(Some(spawned_tx));
             let partial = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"abc"))])
                 .chain(stream::pending());
-            let mut upload = Box::pin(handle_request(
+            let upload = tokio::task::spawn_local(handle_request(
                 State(state.clone()),
                 request(Body::from_stream(partial), Some(4)),
             ));
-            assert!(futures::poll!(&mut upload).is_pending());
+            let child = spawned_rx.await.unwrap();
+            child.complete_spawn.send(()).unwrap();
 
             for length in [Some(1), None] {
                 let response =
                     handle_request(State(state.clone()), request(unpolled_body(), length)).await;
                 assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             }
-            assert_eq!(executor.spawns.get(), 0);
-            drop(upload);
-            assert_success(state).await;
             assert_eq!(executor.spawns.get(), 1);
+            upload.abort();
+            assert!(upload.await.unwrap_err().is_cancelled());
+            child.cleanup.cleaned(0);
+            wait_for_slot(&state).await;
+            assert_success(state).await;
+            assert_eq!(executor.spawns.get(), 2);
         })
         .await;
+}
+
+async fn wait_for_slot(state: &WagiState) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while state.work.active() != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("Process.wait must release the work slot after cleanup");
 }
 
 async fn exercise_child_cleanup(expire_route: bool) {
@@ -215,9 +231,7 @@ async fn exercise_child_cleanup(expire_route: bool) {
 
     child.cleanup.cleaned(0);
     // The local dispatch task must observe Process.wait before admission recovers.
-    while state.work.active() != 0 {
-        tokio::task::yield_now().await;
-    }
+    wait_for_slot(&state).await;
     assert_success(state).await;
     assert_eq!(executor.spawns.get(), 2);
 }
@@ -245,7 +259,7 @@ async fn expired_route_holds_work_slot_until_child_cleanup() {
 }
 
 #[tokio::test]
-async fn route_expiry_releases_incomplete_upload_without_spawn() {
+async fn route_expiry_before_dispatch_releases_incomplete_upload() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = new_registry();
@@ -272,7 +286,7 @@ async fn route_expiry_releases_incomplete_upload_without_spawn() {
 }
 
 #[tokio::test]
-async fn chunk_crossing_request_limit_returns_413_before_spawn() {
+async fn oversized_declared_length_returns_413_before_poll_or_spawn() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = new_registry();
@@ -281,15 +295,114 @@ async fn chunk_crossing_request_limit_returns_413_before_spawn() {
             let executor = Rc::new(TestExecutor::default());
             install(&registry, &executor, epoch_rx).await;
 
-            let body = Body::from_stream(stream::iter([
-                Ok::<_, std::io::Error>(Bytes::from_static(b"abc")),
-                Ok(Bytes::from_static(b"de")),
-            ]));
-            let response = handle_request(State(state.clone()), request(body, None)).await;
+            let response = handle_request(State(state), request(unpolled_body(), Some(5))).await;
             assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(executor.spawns.get(), 0);
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_dispatch_channel_times_out_and_releases_admission() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = new_registry();
+            let state = WagiState::new(registry.clone(), 1, 4, 4);
+            let (_epoch_tx, epoch_rx) = watch::channel(epoch(1));
+            let executor = Rc::new(TestExecutor::default());
+            install(&registry, &executor, epoch_rx).await;
+            let sender = registry.read().unwrap()["/test"].sender();
+            let reserved = sender.reserve_many(sender.max_capacity()).await.unwrap();
+
+            let mut request = Box::pin(handle_request(
+                State(state.clone()),
+                request(unpolled_body(), None),
+            ));
+            assert!(futures::poll!(&mut request).is_pending());
+            assert_eq!(state.work.active(), 1);
+            assert_eq!(state.body_bytes.available_permits(), 0);
+            let response = tokio::time::timeout(
+                rpc::dispatch::WAGI_REQUEST_TIMEOUT + Duration::from_secs(1),
+                request,
+            )
+            .await
+            .expect("queued admission must honor the deadline");
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(executor.spawns.get(), 0);
+            assert_eq!(state.work.active(), 0);
+            assert_eq!(state.body_bytes.available_permits(), 4);
+            drop(reserved);
             assert_success(state).await;
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn incomplete_upload_times_out_and_holds_work_until_cleanup() {
+    check_upload_cleanup(
+        Body::from_stream(stream::pending::<std::io::Result<Bytes>>()),
+        StatusCode::GATEWAY_TIMEOUT,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn chunk_crossing_request_limit_terminates_child() {
+    let chunks = stream::iter([
+        Ok::<_, std::io::Error>(Bytes::from_static(b"abc")),
+        Ok(Bytes::from_static(b"de")),
+    ]);
+    check_upload_cleanup(Body::from_stream(chunks), StatusCode::PAYLOAD_TOO_LARGE).await;
+}
+
+#[tokio::test]
+async fn body_read_error_terminates_child() {
+    let chunks = stream::iter([
+        Ok(Bytes::from_static(b"abc")),
+        Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+    ]);
+    check_upload_cleanup(Body::from_stream(chunks), StatusCode::BAD_REQUEST).await;
+}
+
+async fn check_upload_cleanup(body: Body, expected_status: StatusCode) {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = new_registry();
+            let state = WagiState::new(registry.clone(), 1, 4, 4);
+            let (_epoch_tx, epoch_rx) = watch::channel(epoch(1));
+            let executor = Rc::new(TestExecutor::default());
+            let (spawned_tx, spawned_rx) = oneshot::channel();
+            executor.first_child.replace(Some(spawned_tx));
+            install(&registry, &executor, epoch_rx).await;
+
+            let upload =
+                tokio::task::spawn_local(handle_request(State(state.clone()), request(body, None)));
+            let mut child = spawned_rx.await.unwrap();
+            child.complete_spawn.send(()).unwrap();
+            let response = tokio::time::timeout(
+                rpc::dispatch::WAGI_REQUEST_TIMEOUT + Duration::from_secs(1),
+                upload,
+            )
+            .await
+            .expect("upload must finish by the request deadline")
+            .unwrap();
+            assert_eq!(response.status(), expected_status);
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                child.kill.wait_for(|requested| *requested),
+            )
+            .await
+            .expect("child must receive a termination request")
+            .unwrap();
+            let response =
+                handle_request(State(state.clone()), request(unpolled_body(), None)).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(executor.spawns.get(), 1);
+
+            child.cleanup.cleaned(0);
+            wait_for_slot(&state).await;
+            assert_success(state).await;
+            assert_eq!(executor.spawns.get(), 2);
         })
         .await;
 }

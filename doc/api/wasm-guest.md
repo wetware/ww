@@ -243,6 +243,21 @@ with more authority than the caller requested.
 The HTTP listener puts the Executor bytecode CID in `X-Wetware-Cell`. The
 header name and behavior are unchanged.
 
+The listener reserves one work slot and bounded shared body capacity before
+spawning a WAGI Cell. Each request body has a 16 MiB limit. A declared
+`Content-Length` above that limit returns 413 before spawn.
+
+The 30-second request deadline starts at admission. The deadline covers route
+dispatch, spawn, request-body reads, Cell execution, and response collection.
+The Host streams body chunks to stdin while it drains stdout. Both P3 pipes
+apply bounded backpressure.
+
+Without `Content-Length`, the guest receives no `CONTENT_LENGTH` CGI variable.
+The guest can consume a body prefix before a later size violation or client
+disconnect. The Host then requests termination and retains the work slot until
+`Process.wait()` confirms cleanup. If `Process.wait()` reports an error, the
+Host retires that slot. A pending cleanup continues to hold the slot.
+
 ### Process
 
 | Method | Signature | Description |
