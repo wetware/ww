@@ -240,8 +240,9 @@ calls. An old server rejects `withLimits`. Propagate the error from the
 derivation and any dependent spawn. Retrying on the parent could start a Cell
 with more authority than the caller requested.
 
-The HTTP listener puts the Executor bytecode CID in `X-Wetware-Cell`. The
-header name and behavior are unchanged.
+The HTTP listener removes all guest-supplied `X-Wetware-Cell` response headers
+regardless of case. It adds one `X-Wetware-Cell` header with the Executor
+bytecode CID. It preserves repeated headers such as `Set-Cookie` in guest order.
 
 The listener reserves one work slot and bounded shared body capacity before
 spawning a WAGI Cell. Each request body has a 16 MiB limit. A declared

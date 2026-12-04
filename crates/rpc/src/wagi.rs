@@ -8,14 +8,12 @@
 //! and response parsing. The HTTP listener connects these functions directly
 //! to the concrete WAGI routing path.
 
-use std::collections::HashMap;
-
 /// A parsed CGI response from cell stdout.
 #[derive(Debug, Clone)]
 pub struct WagiResponse {
     pub status_code: u16,
     pub reason: String,
-    pub headers: HashMap<String, String>,
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
@@ -110,7 +108,7 @@ pub fn parse_cgi_response(stdout: &[u8]) -> Result<WagiResponse, WagiError> {
     let header_str = String::from_utf8_lossy(header_bytes);
     let mut status_code: u16 = 200;
     let mut reason = "OK".to_string();
-    let mut headers = HashMap::new();
+    let mut headers = Vec::new();
 
     for line in header_str.lines() {
         let line = line.trim_end_matches('\r');
@@ -134,7 +132,7 @@ pub fn parse_cgi_response(stdout: &[u8]) -> Result<WagiResponse, WagiError> {
         } else if let Some(idx) = line.find(':') {
             let key = line[..idx].trim().to_string();
             let val = line[idx + 1..].trim().to_string();
-            headers.insert(key, val);
+            headers.push((key, val));
         } else {
             return Err(WagiError::MalformedHeaders(format!(
                 "header line missing colon: {line}"
@@ -143,8 +141,11 @@ pub fn parse_cgi_response(stdout: &[u8]) -> Result<WagiResponse, WagiError> {
     }
 
     // Default Content-Type if not set
-    if !headers.contains_key("Content-Type") {
-        headers.insert("Content-Type".to_string(), "text/plain".to_string());
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("Content-Type"))
+    {
+        headers.push(("Content-Type".to_string(), "text/plain".to_string()));
     }
 
     Ok(WagiResponse {
@@ -240,7 +241,7 @@ mod tests {
         let resp = parse_cgi_response(stdout).unwrap();
         assert_eq!(resp.status_code, 200);
         assert_eq!(resp.reason, "OK");
-        assert_eq!(resp.headers.get("Content-Type").unwrap(), "text/plain");
+        assert_eq!(resp.headers, [("Content-Type".into(), "text/plain".into())]);
         assert_eq!(resp.body, b"hello world");
     }
 
@@ -265,7 +266,7 @@ mod tests {
     fn parse_missing_content_type_defaults() {
         let stdout = b"Status: 200 OK\r\n\r\nbody";
         let resp = parse_cgi_response(stdout).unwrap();
-        assert_eq!(resp.headers.get("Content-Type").unwrap(), "text/plain");
+        assert_eq!(resp.headers, [("Content-Type".into(), "text/plain".into())]);
     }
 
     #[test]
@@ -319,8 +320,14 @@ mod tests {
     fn parse_multiple_headers() {
         let stdout = b"Status: 200 OK\r\nContent-Type: text/plain\r\nX-Request-Id: abc123\r\nCache-Control: no-cache\r\n\r\nok";
         let resp = parse_cgi_response(stdout).unwrap();
-        assert_eq!(resp.headers.get("X-Request-Id").unwrap(), "abc123");
-        assert_eq!(resp.headers.get("Cache-Control").unwrap(), "no-cache");
+        assert_eq!(
+            resp.headers,
+            [
+                ("Content-Type".into(), "text/plain".into()),
+                ("X-Request-Id".into(), "abc123".into()),
+                ("Cache-Control".into(), "no-cache".into())
+            ]
+        );
     }
 
     // ===== error_to_status tests =====
