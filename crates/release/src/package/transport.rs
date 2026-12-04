@@ -69,7 +69,7 @@ pub fn pack_tree(tree: &Path, spool: &Path) -> Result<Package> {
 /// restoration occur. The caller must own the destination parent and input
 /// spool for the duration. Failure removes the newly created destination.
 pub fn unpack_tree(package: &Package, tree: &Path) -> Result<()> {
-    validate_graph(&package.spool, package.root())?;
+    GraphValidation::default().walk(package, package.root(), 0)?;
     let plan = TreePlan::new(package)?;
     let mut destination = FreshPath::directory(tree)?;
     let mut remaining = MAX_TREE_VISITS;
@@ -112,26 +112,34 @@ pub fn unpack_tree(package: &Package, tree: &Path) -> Result<()> {
 /// A successful import verifies immutable content, not signing authority.
 /// Failure removes the newly created spool; existing destinations are untouched.
 pub fn read_car(car: &Path, spool: &Path) -> Result<Package> {
+    read_car_with_admission(car, spool, &Admission::unmetered())
+}
+pub fn read_car_with_admission(car: &Path, spool: &Path, admission: &Admission) -> Result<Package> {
     ensure!(
         fs::symlink_metadata(car)?.is_file(),
         "CAR must be a regular nonsymlink file"
     );
-    let mut reader = ipfs::car::Reader::new(BufReader::new(File::open(car)?), car_limits()?)?;
+    admission.start_read()?;
+    let file = File::open(car)?;
+    let length = file.metadata()?.len();
+    admission.read(length)?;
+    let mut reader = ipfs::car::Reader::new(BufReader::new((&file).take(length)), car_limits()?)?;
     let root = reader.root();
     let mut destination = FreshPath::directory(spool)?;
     let mut builder = Builder::new(spool)?;
     let mut supplied = BTreeSet::new();
     while let Some((cid, bytes)) = reader.next_block()? {
         ensure!(supplied.insert(cid), "duplicate CAR block");
-        builder.store(cid, &bytes)?;
+        builder.store_with(cid, &bytes, admission)?;
     }
     let mut graph = GraphValidation::default();
-    graph.walk(spool, root, 0)?;
+    ensure!(
+        file.metadata()?.len() == length,
+        "CAR length changed during import"
+    );
+    let package = Package::at(spool, root, admission);
+    graph.walk(&package, root, 0)?;
     ensure!(graph.visited == supplied, "CAR contains unreachable blocks");
-    let package = Package {
-        spool: spool.into(),
-        root,
-    };
     package.save()?;
     destination.keep();
     Ok(package)
@@ -144,7 +152,7 @@ pub fn read_car(car: &Path, spool: &Path) -> Result<Package> {
 /// must not exist; a failed write removes only its own newly created file.
 pub fn write_car(package: &Package, car: &Path) -> Result<()> {
     let mut graph = GraphValidation::default();
-    graph.walk(&package.spool, package.root(), 0)?;
+    graph.walk(package, package.root(), 0)?;
     let mut cids: Vec<_> = graph.visited.into_iter().collect();
     cids.sort_by_key(Cid::to_bytes);
     let file = create_file(car)?;

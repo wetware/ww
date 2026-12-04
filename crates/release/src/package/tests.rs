@@ -218,16 +218,17 @@ fn graph_byte_budget_is_inclusive_and_shared_blocks_are_charged_once() {
     let directory = tempfile::tempdir().unwrap();
     let mut builder = Builder::new(directory.path()).unwrap();
     let leaf = builder.block(0x55, b"payload").unwrap().cid;
+    let package = Package::at(directory.path(), leaf, &Admission::unmetered());
     let mut graph = GraphValidation {
         total: MAX_GRAPH_BYTES - 7,
         ..Default::default()
     };
-    graph.walk(directory.path(), leaf, 0).unwrap();
+    graph.walk(&package, leaf, 0).unwrap();
     assert_eq!(graph.total, MAX_GRAPH_BYTES);
-    graph.walk(directory.path(), leaf, 1).unwrap();
+    graph.walk(&package, leaf, 1).unwrap();
     assert_eq!(graph.total, MAX_GRAPH_BYTES);
     let other = builder.block(0x55, b"x").unwrap().cid;
-    assert!(graph.walk(directory.path(), other, 0).is_err());
+    assert!(graph.walk(&package, other, 0).is_err());
 }
 
 #[test]
@@ -235,6 +236,7 @@ fn graph_block_and_traversal_budgets_fail_before_accepting_excess_work() {
     let directory = tempfile::tempdir().unwrap();
     let mut builder = Builder::new(directory.path()).unwrap();
     let leaf = builder.block(0x55, b"payload").unwrap().cid;
+    let package = Package::at(directory.path(), leaf, &Admission::unmetered());
     let mut graph = GraphValidation::default();
     for index in 0..MAX_BLOCKS - 1 {
         graph.visited.insert(Cid::new_v1(
@@ -242,16 +244,16 @@ fn graph_block_and_traversal_budgets_fail_before_accepting_excess_work() {
             cid::multihash::Multihash::wrap(0x12, &Sha256::digest(index.to_le_bytes())).unwrap(),
         ));
     }
-    graph.walk(directory.path(), leaf, 0).unwrap();
+    graph.walk(&package, leaf, 0).unwrap();
     let other = builder.block(0x55, b"other").unwrap().cid;
-    assert!(graph.walk(directory.path(), other, 0).is_err());
+    assert!(graph.walk(&package, other, 0).is_err());
 
     let mut graph = GraphValidation {
         visits: MAX_BLOCKS * 4 - 1,
         ..Default::default()
     };
-    graph.walk(directory.path(), leaf, 0).unwrap();
-    assert!(graph.walk(directory.path(), leaf, 0).is_err());
+    graph.walk(&package, leaf, 0).unwrap();
+    assert!(graph.walk(&package, leaf, 0).is_err());
 }
 
 #[tokio::test]
@@ -280,7 +282,7 @@ async fn remote_acquisition_reconstructs_authenticated_graph() {
                 .unwrap()
                 .parse()
                 .unwrap();
-            let bytes = read_block(&spool, &cid).unwrap();
+            let bytes = fs::read(spool.join("blocks").join(cid.to_string())).unwrap();
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 bytes.len()
@@ -346,4 +348,198 @@ fn export_disposable_package_fixture() {
         .unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn metered_closure_and_path_validation_charge_shared_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = Builder::new(dir.path()).unwrap();
+    let x = builder.block(0x55, b"x").unwrap();
+    let y = builder.block(0x55, b"yz").unwrap();
+    let file = builder.file_parent(&[x, y]).unwrap();
+    let directory = builder
+        .directory(BTreeMap::from([("f".into(), file)]))
+        .unwrap();
+    let root = builder
+        .directory(BTreeMap::from([
+            ("a".into(), directory),
+            ("b".into(), directory),
+        ]))
+        .unwrap();
+    let admission = Admission::new(AdmissionLimits {
+        visits: 6 + 2 * (3 + 3),
+        logical_bytes: 6,
+        ..Default::default()
+    });
+    let package = builder.package_with(root.cid, &admission).unwrap();
+    let cold = admission.usage();
+    assert_eq!((cold.visits, cold.reads, cold.decodes), (6, 5, 3));
+    assert_eq!(package.file_bytes("a/f", 3).unwrap(), b"xyz");
+    assert_eq!(package.file_bytes("b/f", 3).unwrap(), b"xyz");
+    let full = admission.usage();
+    assert_eq!((full.visits, full.logical_bytes, full.reads), (18, 6, 9));
+    assert!(package
+        .file_bytes("b/f", 3)
+        .unwrap_err()
+        .is::<AdmissionExceeded>());
+    assert_eq!(admission.usage().reads, full.reads);
+
+    // Reusing the good file from one path must not validate the second parent's
+    // declared child size. The second parent carries immutable but invalid data.
+    let bad_child = Link { logical: 4, ..file };
+    let bad_parent = builder.file_parent(&[bad_child]).unwrap();
+    let root = builder
+        .directory(BTreeMap::from([
+            ("a".into(), file),
+            ("b".into(), bad_parent),
+        ]))
+        .unwrap();
+    let package = builder
+        .package_with(root.cid, &Admission::new(Default::default()))
+        .unwrap();
+    assert_eq!(package.file_bytes("a", 3).unwrap(), b"xyz");
+    assert!(package
+        .file_bytes("b", 4)
+        .unwrap_err()
+        .to_string()
+        .contains("child size mismatch"));
+}
+
+#[test]
+fn metered_file_reads_and_decodes_are_inclusive_without_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = Builder::new(dir.path()).unwrap();
+    let leaf = builder.block(0x55, b"z").unwrap();
+    let root = builder
+        .directory(BTreeMap::from([("x".into(), leaf)]))
+        .unwrap();
+    let bytes = root.size - leaf.size;
+    for (allowance, success) in [(bytes - 1, false), (bytes, true), (bytes + 1, true)] {
+        let admission = Admission::new(AdmissionLimits {
+            read_bytes: allowance,
+            cache_bytes: 0,
+            ..Default::default()
+        });
+        let package = Package::at(dir.path(), root.cid, &admission);
+        assert_eq!(package.block_info(&root.cid).is_ok(), success);
+        assert_eq!(admission.usage().decodes, u64::from(success));
+        assert!(package.block_info(&root.cid).is_err());
+    }
+    let admission = Admission::new(AdmissionLimits {
+        decodes: 1,
+        cache_bytes: 0,
+        ..Default::default()
+    });
+    let package = Package::at(dir.path(), root.cid, &admission);
+    assert!(package.block_info(&root.cid).is_ok());
+    assert!(package
+        .block_info(&root.cid)
+        .unwrap_err()
+        .is::<AdmissionExceeded>());
+    assert_eq!(admission.usage().read_bytes, bytes * 2);
+}
+
+#[test]
+fn exact_car_ceiling_and_manifest_logical_work_are_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tree, spool, key, _) = fixture(dir.path());
+    let keys = keyring(&key);
+    let release = finalize(&tree, &spool, &keys).unwrap();
+    let car = dir.path().join("release.car");
+    write_car(&release, &car).unwrap();
+    let file_size = fs::metadata(&car).unwrap().len();
+    let admission = Admission::new(AdmissionLimits {
+        read_bytes: file_size - 1,
+        ..Default::default()
+    });
+    let scratch = dir.path().join("scratch");
+    assert!(read_car_with_admission(&car, &scratch, &admission)
+        .err()
+        .unwrap()
+        .is::<AdmissionExceeded>());
+    assert!(!scratch.exists());
+
+    let baseline = Admission::new(Default::default());
+    read_car_with_admission(&car, &scratch, &baseline)
+        .unwrap()
+        .authenticate(&keys)
+        .unwrap();
+    let logical = baseline.usage().logical_bytes;
+    for (i, allowed) in [logical - 1, logical, logical + 1].into_iter().enumerate() {
+        let admission = Admission::new(AdmissionLimits {
+            logical_bytes: allowed,
+            ..Default::default()
+        });
+        let result = read_car_with_admission(&car, &dir.path().join(i.to_string()), &admission)
+            .unwrap()
+            .authenticate(&keys);
+        assert_eq!(result.is_ok(), allowed >= logical);
+        if let Err(error) = result {
+            assert!(error.is::<AdmissionExceeded>());
+        }
+    }
+}
+
+#[test]
+fn shared_file_digest_is_reused_and_each_artifact_still_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = Builder::new(dir.path()).unwrap();
+    let x = builder.block(0x55, b"x").unwrap();
+    let y = builder.block(0x55, b"yz").unwrap();
+    let file = builder.file_parent(&[x, y]).unwrap();
+    let root = builder
+        .directory(BTreeMap::from([("a".into(), file), ("b".into(), file)]))
+        .unwrap();
+    let admission = Admission::new(Default::default());
+    let package = builder.package_with(root.cid, &admission).unwrap();
+    let mut digests = BTreeMap::new();
+    let mut artifact = Artifact {
+        path: "a".into(),
+        root: file.cid,
+        sha256: Sha256::digest(b"xyz").into(),
+        size: 3,
+    };
+    package.verify_artifact(&artifact, &mut digests).unwrap();
+    artifact.path = "b".into();
+    let first = admission.usage();
+    package.verify_artifact(&artifact, &mut digests).unwrap();
+    let second = admission.usage();
+    assert_eq!(second.logical_bytes - first.logical_bytes, 3);
+    assert_eq!(second.visits - first.visits, 2 + 3);
+    assert_eq!(second.reads, first.reads);
+    assert_eq!(second.processing_bytes, first.processing_bytes);
+    artifact.sha256 = [0; 32];
+    assert!(package.verify_artifact(&artifact, &mut digests).is_err());
+    artifact.sha256 = Sha256::digest(b"xyz").into();
+    for size in [2, 4] {
+        artifact.size = size;
+        assert!(package.verify_artifact(&artifact, &mut digests).is_err());
+    }
+    artifact.size = 3;
+    artifact.root = x.cid;
+    assert!(package.verify_artifact(&artifact, &mut digests).is_err());
+}
+
+#[test]
+fn second_rotation_key_charges_both_manifest_signature_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tree, spool, key, _) = fixture(dir.path());
+    let keys = keyring(&key);
+    finalize(&tree, &spool, &keys).unwrap();
+    let manifest_length = fs::metadata(tree.join("CHECKSUMS.txt")).unwrap().len();
+    let measure = |keys: &TrustedKeys| {
+        let admission = Admission::new(Default::default());
+        let release = Package::open_with_admission(&spool, &admission).unwrap();
+        release.authenticate(keys).unwrap();
+        admission.usage().processing_bytes
+    };
+    let mut encoded = String::new();
+    for signer in [&SigningKey::from_bytes(&[5; 32]), &key] {
+        let mut der = hex::decode("302a300506032b6570032100").unwrap();
+        der.extend_from_slice(signer.verifying_key().as_bytes());
+        encoded.push_str(&STANDARD.encode(der));
+        encoded.push('\n');
+    }
+    let rotating = TrustedKeys::from_bytes(encoded.as_bytes()).unwrap();
+    assert_eq!(measure(&rotating) - measure(&keys), 2 * manifest_length);
 }

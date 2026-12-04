@@ -157,7 +157,10 @@ fn car_import_rejects_duplicate_unreachable_missing_corrupt_and_unsupported_bloc
         .unwrap()
         .cid;
     let blocks = vec![
-        (root, read_block(&spool, &root).unwrap()),
+        (
+            root,
+            builder.package(root).unwrap().read_block(&root).unwrap(),
+        ),
         (leaf.cid, b"payload".to_vec()),
     ];
     let input = temp.path().join("valid.car");
@@ -355,10 +358,7 @@ fn materialization_rejects_long_paths_deep_trees_and_invalid_unixfs_file_sizes()
                 .directory(BTreeMap::from([(name.clone(), child)]))
                 .unwrap();
         }
-        let package = Package {
-            spool,
-            root: child.cid,
-        };
+        let package = Package::at(&spool, child.cid, &Admission::unmetered());
         let output = temp.path().join("output");
         assert!(unpack_tree(&package, &output).is_err(), "accepted {kind}");
         assert!(!output.exists());
