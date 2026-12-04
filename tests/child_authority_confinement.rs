@@ -1802,16 +1802,11 @@ fn listener_presence_check_rejects_a_leak_without_bound_executor() {
 fn probe_http_dialer(url: &str) -> ww::http_capnp::http_client::Client {
     capnp_rpc::new_client(
         ww::rpc::http_client::EpochGuardedHttpProxy::new(
-            ww::rpc::http_client::HttpDialGrants::new(
-                vec![],
-                vec![format!(
-                    "{}=127.0.0.1",
-                    reqwest::Url::parse(url).unwrap().authority()
-                )
+            vec![reqwest::Url::parse(url)
+                .unwrap()
+                .authority()
                 .parse()
                 .unwrap()],
-            )
-            .unwrap(),
             fixed_epoch_zero_guard(),
         )
         .with_outbound_registry(ww::rpc::outbound::OutboundRegistry::default()),

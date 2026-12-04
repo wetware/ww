@@ -21,7 +21,7 @@ mod upgrade_cmd;
 use ww::cell::image;
 use ww::host;
 use ww::ipfs;
-use ww::rpc::http_client::{HttpDialGrants, InternalGrant};
+use ww::rpc::http_client::{HttpDialGrant, HttpDialGrants};
 
 /// Return the configured local admin listener, or `None` for the explicit
 /// opt-out sentinel. Keep this normalization separate from socket parsing so
@@ -145,14 +145,11 @@ struct BootArgs {
     #[arg(long, value_name = "ADDR")]
     http_listen: Option<String>,
 
-    /// Allow outbound HTTP to external addresses for this host pattern.
-    /// Repeat for exact hosts, subdomain globs (*.example.com), or '*'.
-    #[arg(long, value_name = "HOST")]
-    http_dial: Vec<String>,
-
-    /// Allow outbound HTTP to an exact host and port at a pinned IP. Repeatable.
-    #[arg(long, value_name = "HOST:PORT=IP")]
-    http_dial_internal: Vec<InternalGrant>,
+    /// Grant outbound HTTP to a DNS name, IP, CIDR, '*.example.com', or '*'.
+    /// Wildcards permit public addresses only. Exact names can resolve to internal
+    /// services. Each grant accepts an optional port. Repeat for more destinations.
+    #[arg(long, value_name = "GRANT")]
+    http_dial: Vec<HttpDialGrant>,
 
     /// Runtime cache policy for `Runtime.load()`.
     /// "shared" (default): same WASM bytes → same Executor server.
@@ -706,13 +703,10 @@ impl Commands {
                 executor_threads,
                 http_listen,
                 http_dial,
-                http_dial_internal,
                 runtime_cache_policy,
                 with_http_admin,
                 ipfs_url,
             }) => {
-                let http_dial = HttpDialGrants::new(http_dial, http_dial_internal)
-                    .map_err(anyhow::Error::msg)?;
                 let (installed_baseline, mounts) = Self::startup_mounts(
                     &mount_args,
                     fhs_root,
@@ -749,7 +743,7 @@ impl Commands {
                     chain_id,
                     executor_threads,
                     http_listen,
-                    http_dial,
+                    http_dial.into(),
                     runtime_cache_policy,
                     admin_listen_addr(with_http_admin),
                     ipfs_url,
@@ -2543,22 +2537,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn boot_rejects_conflicting_internal_http_grants_before_starting_services() {
-        let cli = Cli::try_parse_from([
-            "ww",
-            "boot",
-            "--http-dial-internal",
-            "metrics.internal:8443=10.4.3.2",
-            "--http-dial-internal",
-            "metrics.internal:8443=10.4.3.3",
-        ])
-        .unwrap();
-        let error = cli.command.run().await.unwrap_err();
-        assert!(
-            error.to_string().contains("conflicting internal pins"),
-            "{error}"
-        );
+    #[test]
+    fn boot_rejects_invalid_http_grant_at_parse_time() {
+        let error = Cli::try_parse_from(["ww", "boot", "--http-dial", "example.com:65536"])
+            .err()
+            .expect("out-of-range port");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[test]

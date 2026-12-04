@@ -5,11 +5,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio_rustls::{rustls, TlsAcceptor};
 
-#[tokio::test]
-async fn pinned_socket_preserves_tls_server_name_certificate_check_and_http_authority() {
-    const NAME: &str = "reports.internal.test";
-    const OTHER_NAME: &str = "archive.internal.test";
-    let identity = rcgen::generate_simple_self_signed(vec![NAME.to_owned()]).unwrap();
+fn certificate(name: &str) -> (reqwest::Certificate, TlsAcceptor) {
+    let identity = rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
     let cert = identity.cert.der();
     let root = reqwest::Certificate::from_der(cert).unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key_pair.serialize_der());
@@ -21,7 +18,14 @@ async fn pinned_socket_preserves_tls_server_name_certificate_check_and_http_auth
     .with_no_client_auth()
     .with_single_cert(vec![cert.clone()], key.into())
     .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    (root, TlsAcceptor::from(Arc::new(config)))
+}
+
+#[tokio::test]
+async fn exact_dns_grant_preserves_tls_server_name_certificate_check_and_http_authority() {
+    const NAME: &str = "localhost";
+    let (root, acceptor) = certificate(NAME);
+    let (other_root, other_acceptor) = certificate("other.example");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap();
     let port = endpoint.port();
@@ -51,34 +55,28 @@ async fn pinned_socket_preserves_tls_server_name_certificate_check_and_http_auth
             .unwrap();
         tls.shutdown().await.unwrap();
 
-        // Both names have a grant for this socket. The certificate covers only NAME.
+        // Keep the URL and peer address. Present a trusted certificate for another name.
         let (socket, _) = listener.accept().await.unwrap();
-        assert!(acceptor.accept(socket).await.is_err());
+        assert!(other_acceptor.accept(socket).await.is_err());
     });
 
-    let grants = HttpDialGrants::new(
-        vec![],
-        [NAME, OTHER_NAME]
-            .iter()
-            .map(|name| format!("{name}:{port}=127.0.0.1").parse().unwrap())
-            .collect(),
-    )
-    .unwrap();
-    let connect = |name| {
-        let url = reqwest::Url::parse(&format!("https://{name}:{port}/")).unwrap();
-        let client = grants
-            .client(
-                &url,
-                reqwest::Client::builder().add_root_certificate(root.clone()),
-            )
-            .unwrap();
-        client.get(url).send()
-    };
+    let grants = HttpDialGrants::from(vec![format!("{NAME}:{port}")
+        .parse::<super::HttpDialGrant>()
+        .unwrap()]);
+    let url = reqwest::Url::parse(&format!("https://{NAME}:{port}/")).unwrap();
+    let client = grants
+        .client(
+            &url,
+            reqwest::Client::builder()
+                .add_root_certificate(root)
+                .add_root_certificate(other_root),
+        )
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        let response = connect(NAME).await.unwrap();
+        let response = client.get(url.clone()).send().await.unwrap();
         assert_eq!(response.remote_addr(), Some(endpoint));
         assert_eq!(response.status(), reqwest::StatusCode::OK);
-        let error = connect(OTHER_NAME).await.unwrap_err();
+        let error = client.get(url).send().await.unwrap_err();
         assert!(error.is_connect(), "{error:?}");
         assert!(
             format!("{error:?}").contains("NotValidForName"),
@@ -87,5 +85,5 @@ async fn pinned_socket_preserves_tls_server_name_certificate_check_and_http_auth
         server.await.unwrap();
     })
     .await
-    .expect("pinned TLS exchange timed out");
+    .expect("TLS exchange timed out");
 }

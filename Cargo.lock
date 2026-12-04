@@ -5983,6 +5983,7 @@ dependencies = [
  "futures",
  "hex",
  "if-addrs",
+ "ipnet",
  "libp2p",
  "libp2p-core",
  "libp2p-stream",

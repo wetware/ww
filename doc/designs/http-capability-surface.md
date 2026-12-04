@@ -226,14 +226,16 @@ explicitly; WASM custom sections do not select HTTP routing.
 WASI Guest --Cap'n Proto RPC--> EpochGuardedHttpProxy (reqwest) --> Internet
 ```
 
-- `--http-dial <HOST>` grants outbound HTTP to external addresses for a host
-  pattern. The Host excludes its own interface addresses and loopback,
-  link-local, and private addresses when selecting a connection address.
-- `--http-dial-internal HOST:PORT=IP` grants an exact endpoint at the pinned IP.
-  The pin takes precedence over external grants for that host and effective port.
-  The URL hostname supplies the HTTP authority and TLS server identity.
-- The proxy checks the initial destination and each redirect. The connector uses
-  the vetted address or pin for that destination.
+- Each `--http-dial` grant matches a URL host and optionally its effective port.
+  An exact DNS name grants access to the addresses DNS returns for that name,
+  including internal services. An IP or CIDR grant applies only to URLs with
+  a matching IP literal.
+- Wildcards restrict the connector to public addresses. The Host checks the
+  actual DNS answers before connecting and excludes its own interface addresses,
+  loopback, link-local, and private addresses. The `*` grant also accepts
+  public IP literals.
+- Each redirect undergoes the same grant and address checks. The URL hostname
+  supplies the HTTP authority and TLS server identity.
 - The root `Membrane` exposes the epoch-guarded client as `network.http.dialer`
   when the operator supplies at least one grant. A parent can omit the dialer
   from a child `Membrane`.

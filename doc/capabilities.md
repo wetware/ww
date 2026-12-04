@@ -84,7 +84,8 @@ client.
 a non-empty `peerId`. An ordinary child receives only the authority held by its
 parent-selected `Membrane`; withheld capability pointers are null. `identity`
 requires a configured signing key. The HTTP dialer requires at least one
-`--http-dial` external host pattern or `--http-dial-internal` endpoint pin.
+`--http-dial` grant. The root HTTP dialer enforces each grant during connection
+establishment and on redirects. See [boot options](cli.md#options).
 
 | Capability | What it does |
 |------------|--------------|

@@ -1,92 +1,28 @@
-//! Each HTTP request owns its resolver through all redirect hops. An exact
-//! port pin cannot affect another request to the same hostname.
+//! Each request owns its resolver through all redirect hops. Recompute
+//! destination authority for the URL and effective port of each hop.
+
+mod grant;
+use grant::Access;
+pub use grant::HttpDialGrant;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{ClientBuilder, Url};
-use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InternalGrant {
-    host: String,
-    port: u16,
-    ip: IpAddr,
-}
-
-impl FromStr for InternalGrant {
-    type Err = String;
-
-    fn from_str(raw: &str) -> Result<Self, String> {
-        let invalid = || format!("invalid internal grant {raw:?}, expected HOST:PORT=IP");
-        let (endpoint, address) = raw.split_once('=').ok_or_else(invalid)?;
-        let ip: IpAddr = address.parse().map_err(|_| invalid())?;
-        let unicast = ip.to_canonical();
-        if unicast.is_unspecified()
-            || unicast.is_multicast()
-            || matches!(unicast, IpAddr::V4(v4) if v4.is_broadcast())
-        {
-            return Err("an internal grant must pin a unicast service address".into());
-        }
-        let (name, port) = endpoint.rsplit_once(':').ok_or_else(invalid)?;
-        let port = port.parse::<u16>().map_err(|_| invalid())?;
-        if port == 0
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))
-        {
-            return Err(invalid());
-        }
-        let url = Url::parse(&format!("http://{endpoint}/")).map_err(|_| invalid())?;
-        let host = url.host_str().ok_or_else(invalid)?.to_owned();
-        if literal(&host).is_some_and(|literal| literal != ip) {
-            return Err("an IP-literal internal grant must pin that same IP".into());
-        }
-        Ok(Self { host, port, ip })
-    }
-}
-
-impl fmt::Display for InternalGrant {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}={}", self.host, self.port, self.ip)
-    }
-}
-
 #[derive(Clone, Debug, Default)]
-pub struct HttpDialGrants {
-    external: Vec<String>,
-    internal: Vec<InternalGrant>,
-}
+pub struct HttpDialGrants(Vec<HttpDialGrant>);
 
-impl From<Vec<String>> for HttpDialGrants {
-    fn from(external: Vec<String>) -> Self {
-        Self {
-            external,
-            internal: vec![],
-        }
+impl From<Vec<HttpDialGrant>> for HttpDialGrants {
+    fn from(grants: Vec<HttpDialGrant>) -> Self {
+        Self(grants)
     }
 }
 
 impl HttpDialGrants {
-    pub fn new(external: Vec<String>, internal: Vec<InternalGrant>) -> Result<Self, String> {
-        for (i, grant) in internal.iter().enumerate() {
-            if internal[..i]
-                .iter()
-                .any(|g| g.host == grant.host && g.port == grant.port && g.ip != grant.ip)
-            {
-                return Err(format!(
-                    "conflicting internal pins for {}:{}",
-                    grant.host, grant.port
-                ));
-            }
-        }
-        Ok(Self { external, internal })
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
-        self.external.is_empty() && self.internal.is_empty()
+        self.0.is_empty()
     }
 
     fn destination(&self, url: &Url) -> io::Result<Destination> {
@@ -97,37 +33,25 @@ impl HttpDialGrants {
             )));
         }
         let host = url.host_str().ok_or_else(|| denied("URL has no host"))?;
-        let pin = self
-            .internal
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| denied("URL has no effective port"))?;
+        let ip = literal(host);
+        let access = self
+            .0
             .iter()
-            .find(|g| g.host == host && Some(g.port) == url.port_or_known_default());
-        if let Some(grant) = pin {
-            return Ok(Destination {
-                host: host.into(),
-                pin: Some(grant.ip),
-            });
-        }
-        if !self
-            .external
-            .iter()
-            .any(|pattern| match pattern.strip_prefix("*.") {
-                Some(suffix) => {
-                    host == suffix || host.strip_suffix(suffix).is_some_and(|p| p.ends_with('.'))
-                }
-                None => pattern == "*" || host == pattern,
-            })
-        {
-            return Err(denied(format!("host {host:?} not in allowlist")));
-        }
+            .filter_map(|grant| grant.access(host, ip, port))
+            .max()
+            .ok_or_else(|| denied(format!("host {host:?} port {port} not in allowlist")))?;
         // Hyper connects IP literals directly, bypassing its DNS resolver.
-        if let Some(ip) = literal(host) {
-            if !external_address(ip, &local_addresses()?) {
+        if let Some(ip) = ip {
+            if access == Access::Public && !external_address(ip, &local_addresses()?) {
                 return Err(denied(format!("external grant excludes {ip}")));
             }
         }
         Ok(Destination {
             host: host.into(),
-            pin: None,
+            access,
         })
     }
 
@@ -176,7 +100,7 @@ fn literal(host: &str) -> Option<IpAddr> {
 
 struct Destination {
     host: String,
-    pin: Option<IpAddr>,
+    access: Access,
 }
 
 struct HopResolver(Mutex<Destination>);
@@ -187,13 +111,13 @@ impl Resolve for HopResolver {
         if name.as_str() != hop.host {
             return Box::pin(async { Err(denied("unexpected connector hostname").into()) });
         }
-        let pin = hop.pin;
+        let access = hop.access;
         Box::pin(async move {
-            if let Some(ip) = pin {
-                return Ok(Box::new(std::iter::once(SocketAddr::new(ip, 0))) as Addrs);
+            let addresses = tokio::net::lookup_host((name.as_str().to_owned(), 0)).await?;
+            match access {
+                Access::Explicit => Ok(Box::new(addresses) as Addrs),
+                Access::Public => Ok(external_candidates(addresses, &local_addresses()?)?),
             }
-            let addresses = tokio::net::lookup_host((name.as_str(), 0)).await?;
-            Ok(external_candidates(addresses, &local_addresses()?)?)
         })
     }
 }

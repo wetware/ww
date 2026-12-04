@@ -937,11 +937,7 @@ mod tests {
             swarm_tx,
             Some(Arc::new(gen_signing_key())),
             libp2p_stream::Behaviour::new().new_control(),
-            HttpDialGrants::new(
-                vec![],
-                vec!["metrics.internal:8443=10.4.3.2".parse().unwrap()],
-            )
-            .unwrap(),
+            vec!["metrics.internal:8443".parse().unwrap()],
             runtime,
         );
 
@@ -1361,7 +1357,7 @@ mod tests {
                     None,
                     runtime,
                     NamedCapabilities::default(),
-                    vec!["example.com".into()],
+                    vec!["example.com".parse().unwrap()],
                     1,
                     registration_scope_rx,
                 );

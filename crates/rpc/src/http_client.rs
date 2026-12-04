@@ -11,7 +11,7 @@ use capnp_rpc::pry;
 use authority::http_capnp;
 
 mod destination;
-pub use destination::{HttpDialGrants, InternalGrant};
+pub use destination::{HttpDialGrant, HttpDialGrants};
 mod response_body;
 use request_body::Upload;
 mod request_body;
@@ -227,20 +227,17 @@ impl http_capnp::http_client::Server for EpochGuardedHttpProxy {
 
 #[cfg(test)]
 fn fixture_grants(urls: &[&str]) -> HttpDialGrants {
-    let internal = urls
+    let grants: Vec<HttpDialGrant> = urls
         .iter()
         .map(|url| {
-            let url = reqwest::Url::parse(url).unwrap();
-            format!(
-                "{}:{}=127.0.0.1",
-                url.host_str().unwrap(),
-                url.port().unwrap()
-            )
-            .parse()
-            .unwrap()
+            reqwest::Url::parse(url)
+                .unwrap()
+                .authority()
+                .parse()
+                .unwrap()
         })
         .collect();
-    HttpDialGrants::new(vec![], internal).unwrap()
+    grants.into()
 }
 
 #[cfg(test)]
@@ -268,7 +265,7 @@ mod tests {
         EpochGuardedHttpProxy::new(allowed_hosts, guard)
     }
 
-    fn stale_proxy(allowed_hosts: Vec<String>) -> EpochGuardedHttpProxy {
+    fn stale_proxy(allowed_hosts: Vec<HttpDialGrant>) -> EpochGuardedHttpProxy {
         let epoch = Epoch {
             seq: 2,
             head: vec![],
@@ -406,7 +403,7 @@ mod tests {
 
     #[test]
     fn allowlist_permits_listed_host() {
-        let proxy = test_proxy(vec!["example.com".into()]);
+        let proxy = test_proxy(vec!["example.com".parse().unwrap()]);
         assert!(proxy.validate_request("https://example.com/path").is_ok());
     }
 
@@ -582,7 +579,7 @@ mod tests {
 
     #[test]
     fn allowlist_rejects_unlisted_host() {
-        let proxy = test_proxy(vec!["example.com".into()]);
+        let proxy = test_proxy(vec!["example.com".parse().unwrap()]);
         let err = proxy.validate_request("https://evil.com/path").unwrap_err();
         assert!(err.to_string().contains("not in allowlist"));
     }
@@ -598,7 +595,7 @@ mod tests {
 
     #[test]
     fn star_wildcard_permits_all() {
-        let proxy = test_proxy(vec!["*".into()]);
+        let proxy = test_proxy(vec!["*".parse().unwrap()]);
         assert!(proxy
             .validate_request("https://anything.example.org/x")
             .is_ok());
@@ -606,7 +603,7 @@ mod tests {
 
     #[test]
     fn subdomain_wildcard_matches_subdomains() {
-        let proxy = test_proxy(vec!["*.example.com".into()]);
+        let proxy = test_proxy(vec!["*.example.com".parse().unwrap()]);
         assert!(proxy
             .validate_request("https://api.example.com/path")
             .is_ok());
@@ -617,41 +614,41 @@ mod tests {
 
     #[test]
     fn subdomain_wildcard_matches_bare_domain() {
-        let proxy = test_proxy(vec!["*.example.com".into()]);
+        let proxy = test_proxy(vec!["*.example.com".parse().unwrap()]);
         assert!(proxy.validate_request("https://example.com/path").is_ok());
     }
 
     #[test]
     fn subdomain_wildcard_rejects_other_domains() {
-        let proxy = test_proxy(vec!["*.example.com".into()]);
+        let proxy = test_proxy(vec!["*.example.com".parse().unwrap()]);
         let err = proxy.validate_request("https://evil.com/path").unwrap_err();
         assert!(err.to_string().contains("not in allowlist"));
     }
 
     #[test]
     fn rejects_invalid_url() {
-        let proxy = test_proxy(vec!["*".into()]);
+        let proxy = test_proxy(vec!["*".parse().unwrap()]);
         let err = proxy.validate_request("not a url").unwrap_err();
         assert!(err.to_string().contains("invalid URL"));
     }
 
     #[test]
     fn rejects_initial_non_http_scheme() {
-        let proxy = test_proxy(vec!["*".into()]);
+        let proxy = test_proxy(vec!["*".parse().unwrap()]);
         let err = proxy.validate_request("data:text/plain,hello").unwrap_err();
         assert!(err.to_string().contains("not allowed"));
     }
 
     #[test]
     fn stale_epoch_rejects_request() {
-        let proxy = stale_proxy(vec!["*".into()]);
+        let proxy = stale_proxy(vec!["*".parse().unwrap()]);
         let err = proxy.validate_request("https://example.com").unwrap_err();
         assert!(err.to_string().contains("staleEpoch"));
     }
 
     #[test]
     fn allowlist_does_not_match_subdomains() {
-        let proxy = test_proxy(vec!["example.com".into()]);
+        let proxy = test_proxy(vec!["example.com".parse().unwrap()]);
         let err = proxy
             .validate_request("https://sub.example.com/path")
             .unwrap_err();

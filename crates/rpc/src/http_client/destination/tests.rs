@@ -2,27 +2,99 @@ use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+fn grant(raw: &str) -> HttpDialGrants {
+    HttpDialGrants::from(vec![raw.parse::<HttpDialGrant>().unwrap()])
+}
+
+fn authorized(raw: &str, url: &str) -> bool {
+    grant(raw)
+        .client(&Url::parse(url).unwrap(), reqwest::Client::builder())
+        .is_ok()
+}
+
 #[test]
-fn internal_grant_requires_one_exact_authority_and_address() {
+fn rejects_malformed_grants() {
     for value in [
-        "*.example:443=127.0.0.1",
-        "db=10.0.0.1",
-        "db:80=0.0.0.0",
-        "db:80=ff02::1",
-        "db:80=255.255.255.255",
-        "db:0=::1",
-        "db:1234=localhost",
-        "db:443/path=::1",
-        "user@db:443=::1",
-        "127.0.0.1:443=127.0.0.2",
-        "db:65536=::1",
+        "",
+        "db:80=127.0.0.1",
+        "db:0",
+        "db:65536",
+        "db:80-81",
+        "user@db:443",
+        "db:443/path",
+        "http://db",
+        "pre*fix.example",
+        "10.0.0.0/33",
+        "[fd00::/129]:443",
     ] {
-        assert!(value.parse::<InternalGrant>().is_err(), "{value}");
+        assert!(value.parse::<HttpDialGrant>().is_err(), "{value}");
     }
-    let grant = |s: &str| s.parse::<InternalGrant>().unwrap();
-    assert_eq!(grant("DB:443=::1").to_string(), "db:443=::1");
-    assert_eq!(grant("[::1]:8080=::1").to_string(), "[::1]:8080=::1");
-    assert!(HttpDialGrants::new(vec![], vec![grant("db:443=::1"), grant("DB:443=::2")]).is_err());
+}
+
+#[test]
+fn subnet_boundaries_match_only_literal_urls_on_granted_ports() {
+    for (raw, url, expected) in [
+        ("10.0.0.4/30:8443", "https://10.0.0.3:8443", false),
+        ("10.0.0.4/30:8443", "https://10.0.0.4:8443", true),
+        ("10.0.0.4/30:8443", "https://10.0.0.7:8443", true),
+        ("10.0.0.4/30:8443", "https://10.0.0.8:8443", false),
+        ("10.0.0.4/30:8443", "https://10.0.0.5:443", false),
+        ("[fd00::4/126]:443", "https://[fd00::3]", false),
+        ("[fd00::4/126]:443", "https://[fd00::4]", true),
+        ("[fd00::4/126]:443", "https://[fd00::7]", true),
+        ("[fd00::4/126]:443", "https://[fd00::8]", false),
+        ("[fd00::4/126]:443", "http://[fd00::5]", false),
+        ("127.0.0.1", "http://127.0.0.1:8080", true),
+        ("127.0.0.1:443", "http://127.0.0.1", false),
+        ("127.0.0.1", "http://127.0.0.2", false),
+        ("[::1]:443", "https://[::1]", true),
+        ("[::1]:443", "https://[::1]:8443", false),
+        ("localhost", "http://localhost:8001", true),
+        ("LOCALHOST:443", "https://localhost", true),
+        ("localhost:443", "http://localhost", false),
+        ("*.example.com:443", "https://service.example.com", true),
+        ("*.example.com:443", "http://service.example.com", false),
+        ("*.example.com:443", "https://notexample.com", false),
+        ("*:80", "http://example.com", true),
+        ("*:80", "https://example.com", false),
+    ] {
+        assert_eq!(authorized(raw, url), expected, "{raw} -> {url}");
+    }
+}
+
+#[tokio::test]
+async fn subnet_grant_does_not_authorize_dns_names_resolving_into_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let port = endpoint.port();
+    let addresses: Vec<_> = tokio::net::lookup_host(("localhost", port))
+        .await
+        .unwrap()
+        .collect();
+    assert!(addresses.contains(&endpoint));
+    let grants = grant(&format!("127.0.0.0/8:{port}"));
+    let name = Url::parse(&format!("http://localhost:{port}/")).unwrap();
+    assert!(grants.client(&name, reqwest::Client::builder()).is_err());
+    let upstream = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 1024];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let literal = Url::parse(&format!("http://{endpoint}/")).unwrap();
+    let response = grants
+        .client(&literal, reqwest::Client::builder())
+        .unwrap()
+        .get(literal)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.remote_addr(), Some(endpoint));
+    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+    upstream.await.unwrap();
 }
 
 #[test]
@@ -63,8 +135,8 @@ fn external_grants_exclude_host_interfaces_and_non_external_addresses() {
 }
 
 #[tokio::test]
-async fn literal_and_resolved_loopback_require_an_internal_grant() {
-    let grants = HttpDialGrants::from(vec!["*".into()]);
+async fn wildcard_grants_exclude_literal_and_resolved_loopback() {
+    let grants = grant("*");
     let url = Url::parse("http://[::ffff:127.0.0.1]/").unwrap();
     assert!(grants.client(&url, reqwest::Client::builder()).is_err());
     let addr = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -73,16 +145,19 @@ async fn literal_and_resolved_loopback_require_an_internal_grant() {
         addr.local_addr().unwrap().port()
     ))
     .unwrap();
-    let client = grants.client(&url, reqwest::Client::builder()).unwrap();
-    let err = client.get(url).send().await.unwrap_err();
-    assert!(
-        super::super::EpochGuardedHttpProxy::format_reqwest_error(&err)
-            .contains("no external address")
-    );
+    for raw in ["*", "*.localhost"] {
+        let client = grant(raw).client(&url, reqwest::Client::builder()).unwrap();
+        let err = client.get(url.clone()).send().await.unwrap_err();
+        assert!(
+            super::super::EpochGuardedHttpProxy::format_reqwest_error(&err)
+                .contains("no external address"),
+            "{raw}: {err:?}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn redirect_on_same_hostname_does_not_inherit_the_previous_ports_pin() {
+async fn redirect_on_same_hostname_requires_a_grant_for_the_next_port() {
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let start = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let start_port = start.local_addr().unwrap().port();
@@ -93,11 +168,10 @@ async fn redirect_on_same_hostname_does_not_inherit_the_previous_ports_pin() {
         assert!(client.read(&mut buf).await.unwrap() > 0);
         client.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{target_port}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
     });
-    let grants = HttpDialGrants::new(
-        vec!["*".into()],
-        vec![format!("localhost:{start_port}=127.0.0.1").parse().unwrap()],
-    )
-    .unwrap();
+    let grants = HttpDialGrants::from(vec![
+        "*".parse::<HttpDialGrant>().unwrap(),
+        format!("localhost:{start_port}").parse().unwrap(),
+    ]);
     let url = Url::parse(&format!("http://localhost:{start_port}/")).unwrap();
     let client = grants.client(&url, reqwest::Client::builder()).unwrap();
     let err = client.get(url).send().await.unwrap_err();
@@ -111,7 +185,7 @@ async fn redirect_on_same_hostname_does_not_inherit_the_previous_ports_pin() {
 #[tokio::test]
 #[ignore = "requires outbound Internet access"]
 async fn ordinary_external_grant_reaches_public_https_service() {
-    let grants = HttpDialGrants::from(vec!["example.com".into()]);
+    let grants = grant("*.example.com");
     let url = Url::parse("https://example.com/").unwrap();
     let response = grants
         .client(&url, reqwest::Client::builder())

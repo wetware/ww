@@ -15,6 +15,7 @@ ed25519-dalek = { workspace = true, features = ["rand_core"] }
 futures = { workspace = true }
 hex = { workspace = true }
 if-addrs = "0.15"
+ipnet = "2"
 libp2p = { workspace = true, features = ["tokio", "tcp", "noise", "yamux", "macros", "identify", "rsa", "request-response", "ed25519", "kad", "autonat", "relay", "dcutr", "quic"] }
 libp2p-core = { workspace = true }
 libp2p-stream = { workspace = true }
