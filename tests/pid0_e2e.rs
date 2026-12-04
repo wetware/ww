@@ -640,7 +640,7 @@ enum ProxyControl {
         reached: tokio::sync::mpsc::Sender<()>,
         release: watch::Receiver<bool>,
         block: bool,
-        armed_after_pin: Arc<AtomicBool>,
+        armed_after_stat: Arc<AtomicBool>,
     },
     CorruptBlock {
         attempts: Arc<AtomicUsize>,
@@ -661,16 +661,16 @@ async fn forward_controlled_kubo(
     if uri.contains(&proxy.path_fragment) {
         match &mut proxy.control {
             ProxyControl::Delay => tokio::time::sleep(Duration::from_secs(2)).await,
-            // Composition reads DAG-PB file blocks before PID0 starts, then
-            // pins the completed image. Arm file gates after that pin so the
-            // later runtime block/get preserves the PID0-result race boundary.
+            // Composition also reads the selected file. The Host cache requests
+            // its size when PID0 opens the file. Gate the verified block read
+            // that follows this request.
             ProxyControl::Gate {
                 reached,
                 release,
                 block,
-                armed_after_pin,
+                armed_after_stat,
             } if uri.contains("/api/v0/block/get")
-                && (*block || armed_after_pin.load(Ordering::SeqCst)) =>
+                && (*block || armed_after_stat.load(Ordering::SeqCst)) =>
             {
                 let _ = reached.send(()).await;
                 while !*release.borrow() {
@@ -681,10 +681,10 @@ async fn forward_controlled_kubo(
             }
             ProxyControl::Gate {
                 block: false,
-                armed_after_pin,
+                armed_after_stat,
                 ..
-            } if uri.contains("/api/v0/pin/add") => {
-                armed_after_pin.store(true, Ordering::SeqCst);
+            } if uri.contains("/api/v0/files/stat") => {
+                armed_after_stat.store(true, Ordering::SeqCst);
             }
             ProxyControl::Gate { .. } => {}
             ProxyControl::CorruptBlock { attempts } if uri.contains("/api/v0/block/get") => {
@@ -815,7 +815,7 @@ fn start_gated_kubo_proxy_for(
             reached: reached_tx,
             release: release_rx,
             block,
-            armed_after_pin: Arc::new(AtomicBool::new(false)),
+            armed_after_stat: Arc::new(AtomicBool::new(false)),
         },
     };
     let app = Router::new()

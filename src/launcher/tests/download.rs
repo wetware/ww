@@ -42,11 +42,14 @@ fn native_p3_kill_cancels_only_its_file_download() {
 
         let cid = native_fixture_cid(11);
         let bytes = b"nested child";
-        let size_reply = br#"{"Objects":[{"Links":[]}]}"#;
-        let mut size = receive_request(&listener, &format!("ls?arg=%2Fipfs%2F{cid}")).await;
-        send_response(&mut size, size_reply, size_reply.len()).await;
-        let mut pin = receive_request(&listener, &format!("pin/add?arg={cid}")).await;
-        send_response(&mut pin, b"", 0).await;
+        let size_reply =
+            format!(r#"{{"Hash":"{cid}","Type":"file","Size":12,"CumulativeSize":12}}"#);
+        let mut size = receive_request(
+            &listener,
+            &format!("files/stat?arg=%2Fipfs%2F{cid}&hash=false"),
+        )
+        .await;
+        send_response(&mut size, size_reply.as_bytes(), size_reply.len()).await;
 
         let cat = format!("cat?arg=/ipfs/{cid}");
         let block = format!("block/get?arg={cid}");

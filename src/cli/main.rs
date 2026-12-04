@@ -1691,8 +1691,8 @@ system::export!({iface_name}Guest);
             })?;
         drop(staging_setup);
 
-        // Host-wide IPFS pin/content cache. CidTree uses this to materialize
-        // CID-backed file content on demand. 128 MiB budget for pinned entries.
+        // Host-wide staging cache. ARC charges up to 128 MiB of file content.
+        // Cache reads acquire no persistent Kubo pins.
         let pinset_cache = std::sync::Arc::new(
             cache::PinsetCache::new(
                 std::sync::Arc::new(ww::deployment::RetainedPinner::new(ipfs_client.clone())),

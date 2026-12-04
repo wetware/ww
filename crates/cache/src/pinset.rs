@@ -352,6 +352,10 @@ mod tests {
             Ok(vec![0; *self.sizes.get(cid).unwrap_or(&0) as usize])
         }
 
+        async fn fetch_path(&self, cid: &Cid, _path: &str) -> Result<Vec<u8>> {
+            self.fetch(cid).await
+        }
+
         async fn size(&self, cid: &Cid) -> Result<u64> {
             if self.fail_size.load(Ordering::SeqCst) {
                 anyhow::bail!("size failure");
@@ -1148,6 +1152,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn staged_paths_exceeding_the_charge_survive_only_while_leased() {
+        let fixture = test_cache(MockPinner::new(&[(42, 4), (43, 4)]), 4).await;
+        let cache = &fixture.cache;
+        cache.ensure(&cid(42)).await.unwrap();
+        let staged = cache.staged_content(&cid(42)).await.unwrap();
+        cache.materialize_staged(&staged, Some("a")).await.unwrap();
+        cache.materialize_staged(&staged, Some("b")).await.unwrap();
+        assert!(cache
+            .state
+            .lock()
+            .unwrap()
+            .arc
+            .value_mut(&cid(42))
+            .unwrap()
+            .staged
+            .is_none());
+        let descriptor = staged.lease();
+        let completion = staged.completion();
+        drop(staged);
+        // Evict and readmit while a descriptor holds both paths.
+        cache.ensure(&cid(43)).await.unwrap();
+        cache.ensure(&cid(42)).await.unwrap();
+        let reader = cache.staged_content(&cid(42)).await.unwrap();
+        let path = reader.content_path("a");
+        drop(descriptor);
+        assert_eq!(std::fs::read(&path).unwrap(), [0; 4]);
+        drop(reader);
+        tokio::time::timeout(Duration::from_secs(5), completion.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
     async fn oversized_unresident_content_has_a_publisher_lease_then_reclaims() {
         let pinner = MockPinner::new(&[(44, 2)]);
         let fixture = test_cache(pinner, 1).await;
@@ -1841,6 +1880,7 @@ impl EnsureOwner {
                 .generations
                 .get(&self.cid)
                 .and_then(Weak::upgrade)
+                .filter(|generation| generation.published_bytes.load(Ordering::Relaxed) <= size)
                 .map(StagedContentLease);
             let evicted = state.arc.put(
                 self.cid,
@@ -2020,6 +2060,7 @@ pub struct StagedContentLease(Arc<StagedContentGeneration>);
 
 struct StagedContentGeneration {
     cid: Cid,
+    published_bytes: AtomicU64,
     path: PathBuf,
     scope: FsScope,
     _cleanup: CleanupRegistration,
@@ -2060,6 +2101,25 @@ impl StagedContent {
 }
 
 impl StagedContentLease {
+    // Serialize the byte charge with every ARC lease acquisition, including
+    // readmission of a generation still held by a descriptor after eviction.
+    fn record_publication(&self, state: &Mutex<CacheState>, bytes: u64) {
+        let mut state = state.lock().expect("cache state lock poisoned");
+        let total = self
+            .0
+            .published_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(bytes);
+        self.0.published_bytes.store(total, Ordering::Relaxed);
+        if let Some(entry) = state
+            .arc
+            .value_mut(&self.0.cid)
+            .filter(|entry| total > entry.size)
+        {
+            entry.staged.take();
+        }
+    }
+
     pub fn content_path(&self, subpath: &str) -> PathBuf {
         let content = self.0.path.join("content");
         if subpath.is_empty() {
@@ -2202,7 +2262,7 @@ struct OwnedMaterialization {
     subpath: Option<String>,
     destination: PathBuf,
     parts: Option<PathBuf>,
-    publisher: Option<StagedContentLease>,
+    publisher: Option<(StagedContentLease, Arc<Mutex<CacheState>>)>,
 }
 
 async fn fetch_to_path_atomically(
@@ -2217,7 +2277,7 @@ async fn fetch_to_path_atomically(
         subpath,
         destination,
         parts,
-        publisher: _publisher,
+        publisher,
     } = materialization;
     let cancellation = origin.cancellation();
     accept_file_phase(&cancellation)?;
@@ -2302,6 +2362,7 @@ async fn fetch_to_path_atomically(
     // ownership and settlement authorizes a fallback unlink.
     *slot.lock().expect("materialization lock poisoned") = Some(part);
     let finish_slot = Arc::clone(&slot);
+    let publication = publisher.clone();
     #[cfg(feature = "test-support")]
     let test_origin = origin.clone();
     let (_, outcome) = stages
@@ -2321,9 +2382,19 @@ async fn fetch_to_path_atomically(
                     crate::FsTestStage::CommitAccepted,
                     Some(destination.clone()),
                 );
-                slot.as_mut()
-                    .expect("owned part must exist")
-                    .commit(&destination)
+                let part = slot.as_mut().expect("owned part must exist");
+                let bytes = if publication.is_some() {
+                    std::fs::metadata(&part.temporary_path)?.len()
+                } else {
+                    0
+                };
+                let result = part.commit(&destination)?;
+                if let (MaterializationCommit::Published, Some((lease, state))) =
+                    (&result, &publication)
+                {
+                    lease.record_publication(state, bytes);
+                }
+                Ok(result)
             });
             match commit {
                 Ok(MaterializationCommit::Published) => {
@@ -2450,7 +2521,7 @@ fn cleanup_staged_generation(
 }
 
 fn pin_entry_weighter(_k: &Cid, v: &PinEntry) -> usize {
-    v.size as usize
+    usize::try_from(v.size).unwrap_or(usize::MAX)
 }
 
 impl PinsetCache {
@@ -2646,7 +2717,9 @@ impl PinsetCache {
     fn retain_resident_generation(&self, cid: &Cid, lease: &StagedContentLease) {
         let mut state = self.state.lock().expect("cache state lock poisoned");
         if let Some(entry) = state.arc.value_mut(cid) {
-            if entry.staged.is_none() {
+            if entry.staged.is_none()
+                && lease.0.published_bytes.load(Ordering::Relaxed) <= entry.size
+            {
                 entry.staged = Some(lease.clone());
             }
         }
@@ -2697,6 +2770,7 @@ impl PinsetCache {
         )?;
         let generation = Arc::new(StagedContentGeneration {
             cid,
+            published_bytes: AtomicU64::new(0),
             path: path.clone(),
             scope,
             _cleanup: cleanup,
@@ -2770,7 +2844,7 @@ impl PinsetCache {
                     subpath: subpath.map(str::to_owned),
                     destination: destination.clone(),
                     parts: Some(staged.parts_path()),
-                    publisher: Some(staged.lease()),
+                    publisher: Some((staged.lease(), Arc::clone(&self.state))),
                 },
             )
             .await?;
