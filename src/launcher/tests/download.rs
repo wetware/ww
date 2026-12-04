@@ -51,7 +51,6 @@ fn native_p3_kill_cancels_only_its_file_download() {
         .await;
         send_response(&mut size, size_reply.as_bytes(), size_reply.len()).await;
 
-        let cat = format!("cat?arg=/ipfs/{cid}");
         let block = format!("block/get?arg={cid}");
         let mut a_socket = receive_request(&listener, &block).await;
         // A holds an incomplete verified block read while B and the Host start.
@@ -71,7 +70,7 @@ fn native_p3_kill_cancels_only_its_file_download() {
         let (generation, _) = shared.test_generation(&cid).unwrap();
         let destination = host_staged.content_path("");
         let mut host_file = Box::pin(shared.materialize_staged(&host_staged, None));
-        let host_request = receive_request(&listener, &cat);
+        let host_request = receive_request(&listener, &block);
         let mut host_socket = tokio::select! {
             socket = host_request => socket,
             result = &mut host_file => panic!("Host materialization finished before response: {result:?}"),

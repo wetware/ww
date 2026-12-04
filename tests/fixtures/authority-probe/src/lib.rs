@@ -1605,6 +1605,19 @@ impl Guest for AuthorityProbe {
             Some("routing-both") => run_provider_routing("routing-both").await,
             Some("descendant") => run_descendant().await,
             Some("raw-runtime") => run_raw_runtime().await,
+            Some("cid-open") => {
+                use std::io::Read as _;
+                let path = std::env::var("WW_PROBE_KNOWN_CID_PATH").expect("CID path");
+                match std::fs::File::open(path) {
+                    Ok(mut file) => {
+                        let mut content = String::new();
+                        file.read_to_string(&mut content).expect("fixture text");
+                        emit(json!({"opened": true, "content": content}));
+                    }
+                    Err(error) => emit(json!({"opened": false, "error": error.to_string()})),
+                }
+                Ok(())
+            }
             Some("substrate") => run_substrate().await,
             Some("scratch-observe") => run_scratch_observe().await,
             Some("scratch-parent") => run_scratch_parent().await,

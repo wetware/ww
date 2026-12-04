@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add opt-in work limits to release package admission. Cached blocks count
   toward logical traversal, and each artifact path retains its integrity checks.
 
+- Verify explicit guest `/ipfs/<cid>` file reads and named UnixFS traversal
+  before cache publication or descriptor issuance. Failed verification leaves
+  no staged file and a later valid read can retry.
+
 - Stage guest CID reads without creating persistent Kubo pins. File size counts
   toward the Host cache budget. Deployment pins survive cache eviction.
 
