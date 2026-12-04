@@ -104,6 +104,7 @@ struct Composer<'a, S> {
     work: usize,
     capture_blocks: Option<HashMap<Cid, Vec<u8>>>,
     bounded_source_reads: bool,
+    file_only: bool,
 }
 
 pub(super) async fn compose(source: &impl BlockSource, layers: &[Cid]) -> Result<Composition> {
@@ -216,6 +217,66 @@ impl InspectionBudget {
 pub(super) struct CaptureInspection {
     pub source: FrozenSource,
     pub blocks: HashMap<Cid, Vec<u8>>,
+}
+
+/// Follow only the named directory edges, then retain verified blocks for the file.
+pub(super) async fn capture_file_path(
+    source: &impl BlockSource,
+    root: Cid,
+    path: &GuestTarget,
+) -> Result<CaptureInspection> {
+    let mut inspector = Composer::new(source, LIMITS);
+    inspector.bounded_source_reads = true;
+    let mut cid = root;
+    let mut expected_size = None;
+    for name in path.components() {
+        let bytes = inspector
+            .read_block(&cid, expected_size.unwrap_or(u64::MAX))
+            .await?;
+        let block_len = bytes.len() as u64;
+        let Node::Directory(dir) = codec::decode(&cid, bytes).map_err(invalid_dag)? else {
+            return Err(
+                CompositionError::InvalidSource("expected directory in file path".into()).into(),
+            );
+        };
+        inspector.charge_work(dir.entries.len())?;
+        if let Some(size) = expected_size {
+            // decode checked the sum of all link sizes for overflow.
+            let dag_size = block_len + dir.entries.values().map(|link| link.size).sum::<u64>();
+            ensure!(
+                size == dag_size,
+                CompositionError::InvalidDag(format!("incorrect Tsize for {cid}"))
+            );
+        }
+        let link = dir.entries.get(name).ok_or_else(|| {
+            CompositionError::MissingPath(format!("immutable source has no entry {name:?}"))
+        })?;
+        cid = link.cid;
+        expected_size = Some(link.size);
+    }
+    // Ancestor blocks were decoded and discarded before capture.
+    inspector.limits.max_nodes -= path.components().len();
+    inspector.file_only = true;
+    inspector.capture_blocks = Some(HashMap::new());
+    let selected = inspector
+        .inspect(
+            cid,
+            path.components().len(),
+            false,
+            expected_size.unwrap_or(u64::MAX),
+        )
+        .await?;
+    ensure!(
+        expected_size.is_none_or(|size| size == selected.dag_size()),
+        CompositionError::InvalidDag(format!("incorrect Tsize for {cid}"))
+    );
+    Ok(CaptureInspection {
+        source: selected,
+        blocks: inspector
+            .capture_blocks
+            .take()
+            .expect("capture recording enabled"),
+    })
 }
 
 pub(super) async fn inspect_capture(
@@ -373,6 +434,7 @@ impl<S: BlockSource> Composer<'_, S> {
             work: 0,
             capture_blocks: None,
             bounded_source_reads: false,
+            file_only: false,
         }
     }
 
@@ -755,6 +817,12 @@ impl<S: BlockSource> Composer<'_, S> {
                     }
                 }
                 Node::Directory(directory) => {
+                    ensure!(
+                        !self.file_only,
+                        CompositionError::InvalidSource(
+                            "selected file contains a directory".into()
+                        )
+                    );
                     self.charge_work(directory.entries.len())?;
                     let mut size = block_size;
                     let mut height = 0;

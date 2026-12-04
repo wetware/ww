@@ -3035,3 +3035,6 @@ fn explicit_guest_reads_bound_cache_retention_across_host_restart() {
     assert_eq!(kubo.bytes(&["cat", &cids[0].to_string()]), vec![0; BUDGET]);
     assert_eq!(pin_set(), expected);
 }
+
+#[path = "child_authority_confinement/verified_read.rs"]
+mod verified_read;

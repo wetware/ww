@@ -178,6 +178,25 @@ async fn select_from(
     .map_err(KernelFileError::selection)
 }
 
+/// Read a regular file at an immutable root or relative UnixFS path.
+pub async fn read_verified_path(
+    client: &ipfs::HttpClient,
+    root: Cid,
+    subpath: &str,
+) -> Result<Vec<u8>> {
+    ensure!(
+        subpath.len() < 4096,
+        CompositionError::ResourceLimit("guest target exceeds 4096 bytes")
+    );
+    let path = super::GuestTarget::new(&format!("/{subpath}"))?;
+    tokio::time::timeout(ipfs::transfer::TOTAL_TIMEOUT, async {
+        let file = composer::capture_file_path(client, root, &path).await?;
+        assemble_captured(&file, composer::MAX_BYTES).await
+    })
+    .await
+    .map_err(|_| ipfs::KuboOperationTimeout::total("UnixFS file path"))?
+}
+
 /// Assemble an image file under the Composer input and expanded-output limits.
 pub(crate) async fn read_verified_file(
     client: &ipfs::HttpClient,
@@ -210,6 +229,14 @@ async fn assemble_file(
     limit: usize,
 ) -> Result<Vec<u8>> {
     let verified = composer::inspect_capture(source, cid, inspection).await?;
+    assemble_captured(&verified, limit).await
+}
+
+async fn assemble_captured(
+    verified: &composer::CaptureInspection,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let cid = verified.source.cid();
     let mut assembly = Assembly {
         blocks: &verified.blocks,
         bytes: Vec::new(),
@@ -458,6 +485,78 @@ mod tests {
 
     fn kind(error: KernelFileError) -> KernelFileFailure {
         error.kind()
+    }
+
+    // Value: protects=explicit CID reads accept only bounded regular-file paths; fails_when=directory selection or oversized paths reach materialization; why_new=this API and file-only traversal are new; seam=none
+    #[tokio::test]
+    async fn explicit_path_verifies_chunks_and_only_reads_selected_edges() {
+        let mut store = Store::default();
+        let chunk = store.raw(b"end");
+        let file = store.file(b"start", std::slice::from_ref(&chunk), false);
+        let other = store.file(b"unavailable", &[], false);
+        let directory = store.dir(&[("f", &file), ("other", &other)]);
+        let root = store.dir(&[("d", &directory)]);
+        store.blocks.remove(&other.cid);
+        let path = crate::image::GuestTarget::new("/d/f").unwrap();
+
+        // A bad terminal chunk cannot produce a captured file. A subsequent
+        // read against a correct response must succeed.
+        store.blocks.insert(chunk.cid, b"bad".to_vec());
+        assert!(composer::capture_file_path(&store, root.cid, &path)
+            .await
+            .is_err());
+        store.blocks.insert(chunk.cid, b"end".to_vec());
+        store.reads.lock().unwrap().clear();
+        let capture = composer::capture_file_path(&store, root.cid, &path)
+            .await
+            .unwrap();
+        assert_eq!(
+            assemble_captured(&capture, composer::MAX_BYTES)
+                .await
+                .unwrap(),
+            b"startend"
+        );
+        assert_eq!(
+            *store.reads.lock().unwrap(),
+            [root.cid, directory.cid, file.cid, chunk.cid]
+        );
+
+        let mut incorrect = directory.clone();
+        incorrect.dag_size += 1;
+        let malformed = store.dir(&[("d", &incorrect)]);
+        assert!(composer::capture_file_path(&store, malformed.cid, &path)
+            .await
+            .is_err());
+
+        store.reads.lock().unwrap().clear();
+        let directory_path = crate::image::GuestTarget::new("/d").unwrap();
+        assert!(
+            composer::capture_file_path(&store, root.cid, &directory_path)
+                .await
+                .is_err()
+        );
+        assert_eq!(*store.reads.lock().unwrap(), [root.cid, directory.cid]);
+
+        let missing_path = crate::image::GuestTarget::new("/d/missing").unwrap();
+        let error = match composer::capture_file_path(&store, root.cid, &missing_path).await {
+            Ok(_) => panic!("missing path was captured"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error.downcast_ref::<CompositionError>(),
+            Some(CompositionError::MissingPath(_))
+        ));
+
+        let client = ipfs::HttpClient::new("http://127.0.0.1:9".into());
+        let error = read_verified_path(&client, file.cid, &"x".repeat(4096))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<CompositionError>(),
+            Some(CompositionError::ResourceLimit(
+                "guest target exceeds 4096 bytes"
+            ))
+        ));
     }
 
     #[tokio::test]

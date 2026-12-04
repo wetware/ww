@@ -52,6 +52,15 @@ impl PathWriteScope {
         self.owns_path.load(Ordering::Acquire)
     }
 
+    /// Write fetched bytes with this scope's cancellation and ownership contract.
+    pub async fn write_fetched_bytes<F>(&self, dst: &Path, fetch: F) -> Result<()>
+    where
+        F: Future<Output = Result<Vec<u8>>>,
+    {
+        self.try_accept_create()?;
+        self.observe_legacy_return(write_fetched_bytes_inner(dst, fetch, Some(self)).await)
+    }
+
     fn observe_legacy_return(&self, result: Result<()>) -> Result<()> {
         if !result
             .as_ref()
@@ -178,6 +187,17 @@ async fn write_fetched_bytes<F>(dst: &Path, fetch: F) -> Result<()>
 where
     F: Future<Output = Result<Vec<u8>>>,
 {
+    write_fetched_bytes_inner(dst, fetch, None).await
+}
+
+async fn write_fetched_bytes_inner<F>(
+    dst: &Path,
+    fetch: F,
+    scope: Option<&PathWriteScope>,
+) -> Result<()>
+where
+    F: Future<Output = Result<Vec<u8>>>,
+{
     if let Some(parent) = dst.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -202,21 +222,40 @@ where
         }
     };
 
-    match CatchUnwind::new(file.write_all(&bytes)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
+    const MAX_WRITE_BYTES: usize = 64 * 1024;
+    for chunk in bytes.chunks(MAX_WRITE_BYTES) {
+        if scope.is_some_and(|scope| !scope.cancellation().try_accept_commit()) {
             settle_failed_write(file).await;
-            return Err(error.into());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "path writer root closed",
+            )
+            .into());
         }
-        Err(payload) => {
-            settle_failed_write(file).await;
-            return Err(anyhow::anyhow!(
-                "path sink panicked: {}",
-                PathWriteSourcePanic::new(payload.as_ref())
-            ));
+        match CatchUnwind::new(file.write_all(chunk)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                settle_failed_write(file).await;
+                return Err(error.into());
+            }
+            Err(payload) => {
+                settle_failed_write(file).await;
+                return Err(anyhow::anyhow!(
+                    "path sink panicked: {}",
+                    PathWriteSourcePanic::new(payload.as_ref())
+                ));
+            }
         }
     }
 
+    if scope.is_some_and(|scope| !scope.cancellation().try_accept_commit()) {
+        settle_failed_write(file).await;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "path writer root closed",
+        )
+        .into());
+    }
     match CatchUnwind::new(file.flush()).await {
         Ok(result) => result.map_err(anyhow::Error::from),
         Err(payload) => {
@@ -311,7 +350,7 @@ pub trait Pinner: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::{PathWriteNotOwned, Pinner};
+    use super::{PathWriteNotOwned, PathWriteScope, Pinner};
     use anyhow::Result;
     use async_trait::async_trait;
     use cid::Cid;
@@ -420,5 +459,35 @@ mod tests {
             .chain()
             .any(|cause| cause.is::<super::PathWriteSourcePanic>()));
         assert!(destination.exists());
+    }
+
+    // Value: protects=scoped writers stop before the next bounded sink write after root closure; fails_when=verified bytes use one uncancelled write_all; why_new=RetainedPinner now uses the scoped buffered writer; seam=none
+    #[tokio::test]
+    async fn scoped_path_writer_rejects_bytes_after_root_closes() {
+        let (_host_owner, host) = crate::HostFsOwner::start(
+            tokio::runtime::Handle::current(),
+            crate::HostLimits::new(4, 2, 4).unwrap(),
+        )
+        .unwrap();
+        let (scope, owner, _finalizer, _completion) = host.try_filesystem_scope().unwrap();
+        let write = PathWriteScope::new(scope.cancellation());
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("materialized");
+
+        let error = write
+            .write_fetched_bytes(&destination, async move {
+                drop(owner);
+                Ok(b"cancelled bytes".to_vec())
+            })
+            .await
+            .unwrap_err();
+
+        assert!(error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+        }));
+        assert!(write.owns_path());
+        assert_eq!(std::fs::metadata(destination).unwrap().len(), 0);
     }
 }

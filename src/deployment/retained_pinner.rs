@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use cache::{PathWriteScope, Pinner};
+use cache::{FsCancellation, PathWriteScope, Pinner};
 use cid::Cid;
 
 /// The Host caches local staged files. Only deployment code acquires Kubo pins.
@@ -16,6 +16,26 @@ pub struct RetainedPinner {
 impl RetainedPinner {
     pub fn new(client: ipfs::HttpClient) -> Self {
         Self { client }
+    }
+
+    async fn read_verified(
+        &self,
+        cid: Cid,
+        subpath: &str,
+        cancellation: Option<&FsCancellation>,
+    ) -> Result<Vec<u8>> {
+        let read = cell::image::read_verified_path(&self.client, cid, subpath);
+        match cancellation {
+            Some(cancellation) => tokio::select! {
+                biased;
+                () = cancellation.cancelled() => Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "verified IPFS read root closed",
+                ).into()),
+                result = read => result,
+            },
+            None => read.await,
+        }
     }
 }
 
@@ -30,19 +50,11 @@ impl Pinner for RetainedPinner {
     }
 
     async fn fetch(&self, cid: &Cid) -> Result<Vec<u8>> {
-        self.client.fetch(cid).await
+        self.read_verified(*cid, "", None).await
     }
 
     async fn fetch_path(&self, cid: &Cid, subpath: &str) -> Result<Vec<u8>> {
-        self.client.fetch_path(cid, subpath).await
-    }
-
-    async fn fetch_to_path(&self, cid: &Cid, dst: &Path) -> Result<()> {
-        self.client.fetch_to_path(cid, dst).await
-    }
-
-    async fn fetch_path_to_path(&self, cid: &Cid, subpath: &str, dst: &Path) -> Result<()> {
-        self.client.fetch_path_to_path(cid, subpath, dst).await
+        self.read_verified(*cid, subpath, None).await
     }
 
     async fn fetch_to_path_scoped(
@@ -51,7 +63,12 @@ impl Pinner for RetainedPinner {
         dst: &Path,
         write: &PathWriteScope,
     ) -> Result<()> {
-        self.client.fetch_to_path_scoped(cid, dst, write).await
+        write
+            .write_fetched_bytes(
+                dst,
+                self.read_verified(*cid, "", Some(write.cancellation())),
+            )
+            .await
     }
 
     async fn fetch_path_to_path_scoped(
@@ -61,8 +78,11 @@ impl Pinner for RetainedPinner {
         dst: &Path,
         write: &PathWriteScope,
     ) -> Result<()> {
-        self.client
-            .fetch_path_to_path_scoped(cid, subpath, dst, write)
+        write
+            .write_fetched_bytes(
+                dst,
+                self.read_verified(*cid, subpath, Some(write.cancellation())),
+            )
             .await
     }
 
@@ -85,6 +105,7 @@ impl Pinner for RetainedPinner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[tokio::test]
     async fn cache_residency_does_not_change_kubo_pins() {
@@ -101,5 +122,57 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    // Value: protects=closing a guest filesystem root cancels its verified Kubo read and releases Host foreground capacity; fails_when=scoped materialization ignores FsCancellation; why_new=verified block reads replaced the cancellation-aware cat writer; seam=none
+    #[tokio::test]
+    async fn scoped_verified_fetch_stops_when_origin_closes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let (host_owner, host) = cache::HostFsOwner::start(
+            tokio::runtime::Handle::current(),
+            cache::HostLimits::new(8, 2, 8).unwrap(),
+        )
+        .unwrap();
+        let (origin, origin_owner, origin_finalizer, completion) =
+            host.try_filesystem_scope().unwrap();
+        let cache = cache::PinsetCache::new(
+            std::sync::Arc::new(RetainedPinner::new(client)),
+            1024,
+            host.clone(),
+        )
+        .await
+        .unwrap();
+        let cid = cell::vfs::test_blocks::cid(0x55, b"nested child");
+        let staged = cache
+            .staged_content_in(&origin, host.try_logical_io().unwrap(), &cid)
+            .await
+            .unwrap();
+        let mut materialize = Box::pin(cache.materialize_staged(&staged, None));
+        let (mut socket, _) = tokio::select! {
+            accepted = listener.accept() => accepted.unwrap(),
+            result = &mut materialize => panic!("materialization ended before Kubo read: {result:?}"),
+        };
+        let mut request = vec![0; 4096];
+        let count = socket.read(&mut request).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&request[..count]).contains("/api/v0/block/get"),
+            "verified materialization did not use block/get"
+        );
+        assert!(host.try_foreground().is_err());
+
+        drop(origin_owner);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), &mut materialize)
+            .await
+            .expect("verified Kubo read ignored origin cancellation");
+        assert!(result.is_err());
+
+        drop(materialize);
+        drop(staged);
+        assert!(host.try_foreground().is_ok());
+        origin_finalizer.run().await.unwrap();
+        completion.wait().await.unwrap();
+        drop(cache);
+        host_owner.shutdown().await.unwrap();
     }
 }
