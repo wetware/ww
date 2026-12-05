@@ -237,6 +237,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Correct the shared-cache descriptor test fixture and check that eviction
+  occurs while the child directory descriptor is open.
+
 - Restore PID0 lifecycle sentinels after verified Kubo file reads moved from
   `cat` to `block/get`. Arm the sentinels after image pinning so they retain
   their runtime-installation race boundary without changing Host deadlines.

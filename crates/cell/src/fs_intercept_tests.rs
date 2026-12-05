@@ -633,17 +633,26 @@ fn drop_descriptor(store: &mut Store<Harness>, fd: Fd) {
 
 #[tokio::test]
 async fn shared_generation_child_retains_paths_after_parent_drop_and_eviction() {
-    struct Pinner;
+    const PAYLOAD: &str = "b/nested/payload";
+    const SIBLING_PATH: &str = "b/sibling";
+    // fetch_path publishes the path bytes. Give one CID room for both files.
+    const CID_BYTES: usize = PAYLOAD.len() + SIBLING_PATH.len();
+
+    #[derive(Default)]
+    struct Pinner {
+        unpinned: Mutex<Vec<Cid>>,
+    }
     #[async_trait::async_trait]
     impl cache::Pinner for Pinner {
         async fn pin(&self, _: &cid::Cid) -> Result<()> {
             Ok(())
         }
-        async fn unpin(&self, _: &cid::Cid) -> Result<()> {
+        async fn unpin(&self, cid: &Cid) -> Result<()> {
+            self.unpinned.lock().unwrap().push(*cid);
             Ok(())
         }
         async fn size(&self, _: &cid::Cid) -> Result<u64> {
-            Ok(4)
+            Ok(CID_BYTES as u64)
         }
         async fn fetch(&self, _: &cid::Cid) -> Result<Vec<u8>> {
             Ok(b"data".to_vec())
@@ -654,10 +663,11 @@ async fn shared_generation_child_retains_paths_after_parent_drop_and_eviction() 
     }
 
     let (mut store, root, _) = harness().await;
+    let pinner = Arc::new(Pinner::default());
     let shared = Arc::new(
         cache::PinsetCache::new(
-            Arc::new(Pinner),
-            4,
+            pinner.clone(),
+            CID_BYTES,
             Arc::clone(store.data().resources.host()),
         )
         .await
@@ -668,7 +678,7 @@ async fn shared_generation_child_retains_paths_after_parent_drop_and_eviction() 
     let other = ipfs::cid_identity::parse_cid(DEEPER).unwrap();
 
     // Materializing leaves creates ancestors that the explicit IPFS route can open.
-    for path in ["b/nested/payload", "b/sibling"] {
+    for path in [PAYLOAD, SIBLING_PATH] {
         let file = read_open(&mut store, root, &format!("ipfs/{cid}/{path}"))
             .await
             .unwrap();
@@ -682,14 +692,16 @@ async fn shared_generation_child_retains_paths_after_parent_drop_and_eviction() 
     drop_descriptor(&mut store, parent);
 
     // The surviving child came from Wasmtime's relative open, not materialization.
+    assert!(pinner.unpinned.lock().unwrap().is_empty());
     shared.ensure(&other).await.unwrap();
+    assert_eq!(*pinner.unpinned.lock().unwrap(), [cid]);
     assert_eq!(
         std::fs::read(generation.join("content/subpaths/b/sibling")).unwrap(),
-        b"b/sibling"
+        SIBLING_PATH.as_bytes()
     );
     let file = read_open(&mut store, child.rep(), "payload").await.unwrap();
     drop_descriptor(&mut store, child);
-    assert_eq!(read_contents(&store, &file), "b/nested/payload");
+    assert_eq!(read_contents(&store, &file), PAYLOAD);
     assert!(generation.exists());
 
     // Final-handle release reclaims this generation while the Store/cache stay alive.
