@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Update the Cell engine to Wasmtime 48.0.11 LTS and its component, compiler,
+  filesystem and fuel-accounting fixes. Recompile cached guest code on upgrade.
+
 - Add opt-in work limits to release package admission. Cached blocks count
   toward logical traversal, and each artifact path retains its integrity checks.
 

@@ -13,10 +13,14 @@ use crate::lifecycle::{LifecycleMetrics, Outcome, WasmtimeLifecycleSnapshot};
 
 use tokio::sync::watch;
 use wasmtime::component::Component;
-use wasmtime::{Cache, CacheConfig, Config, Engine};
+use wasmtime::{Cache, CacheConfig, Config, Engine, ModuleVersionStrategy};
 
 /// Maximum flat fuel charge between sparse compiler checkpoints.
 pub(crate) const FUEL_CHECKPOINT_INTERVAL: u32 = 1_024;
+
+// Wasmtime's default serialized version records only the major release. Update
+// this identifier with the fork pin so old machine code cannot cross the upgrade.
+const WASMTIME_ARTIFACT_VERSION: &str = "ww-48.0.11-07f22883c4acbdbbb406f720a0b7f479fbfb25fd";
 
 /// Directory for Wasmtime's persistent compilation cache.
 pub const CWASM_DIR_ENV: &str = "WW_CWASM_DIR";
@@ -274,6 +278,11 @@ impl EngineFactory {
 
     fn config(&self) -> Config {
         let mut config = Config::new();
+        config
+            .module_version(ModuleVersionStrategy::Custom(
+                WASMTIME_ARTIFACT_VERSION.into(),
+            ))
+            .expect("static module version fits in 255 bytes");
         config.consume_fuel(true);
         // The sparse compiler profile includes flat operator costs and zero variable costs.
         config.fuel_checkpoint_interval(Some(FUEL_CHECKPOINT_INTERVAL));
@@ -515,6 +524,31 @@ mod tests {
         assert_eq!(snapshot.component_compilations, 2);
         assert_eq!(factory.compilation.snapshot().success, 2);
         assert_eq!(factory.compilation.snapshot().duration.count, 2);
+    }
+
+    #[test]
+    fn canonical_engine_rejects_artifacts_with_the_previous_version() {
+        let factory = EngineFactory::from_settings(Ok(None));
+        let current = factory.engine().unwrap();
+        let mut previous_config = factory.config();
+        previous_config
+            .module_version(ModuleVersionStrategy::Custom("48".into()))
+            .unwrap();
+        let previous = Engine::new(&previous_config).unwrap();
+
+        let module = previous
+            .precompile_module(&wat::parse_str("(module (func))").unwrap())
+            .unwrap();
+        let component = previous.precompile_component(&component_bytes()).unwrap();
+        // SAFETY: both artifacts came from this test's compiler.
+        unsafe {
+            let module_error = wasmtime::Module::deserialize(&current, &module).unwrap_err();
+            let component_error = Component::deserialize(&current, &component)
+                .expect_err("old component version accepted");
+            for error in [module_error, component_error] {
+                assert!(format!("{error:#}").contains("incompatible version"));
+            }
+        }
     }
 
     #[test]
