@@ -380,11 +380,17 @@ mod handoff {
         );
         const TOTAL: u64 = 200_000;
         let mut charges = Vec::new();
-        for component in [ROUTING_KEY_PROBE_COMPONENT, &expanded] {
-            let (mut store, probe, _publisher) = linked_routing_key_probe_bytes_with_fuel(
+        for (component, epoch) in [
+            (ROUTING_KEY_PROBE_COMPONENT, None),
+            (expanded.as_str(), None),
+            (expanded.as_str(), NonZeroU64::new(8_000)),
+        ] {
+            let observer = FuelObserver::default();
+            let mut renewals = 0;
+            let (mut store, probe, mut publisher) = linked_routing_key_probe_bytes_with_fuel(
                 component.as_bytes(),
-                FuelScheduler::with_limits(INITIAL_FUEL, Some(TOTAL), None),
-                None,
+                FuelScheduler::with_limits(INITIAL_FUEL, Some(TOTAL), epoch),
+                Some(observer.clone()),
             )
             .await;
             let (value, polls) = {
@@ -392,7 +398,16 @@ mod handoff {
                 let mut polls = 0;
                 let (value,) = poll_fn(|cx| {
                     polls += 1;
-                    run.as_mut().poll(cx)
+                    let result = run.as_mut().poll(cx);
+                    if observer.suspension_count() > renewals {
+                        // Poll the same lowered call again before authorizing more work.
+                        assert!(result.is_pending());
+                        assert!(run.as_mut().poll(cx).is_pending());
+                        assert_eq!(observer.suspension_count(), renewals + 1);
+                        renewals += 1;
+                        publisher.tick();
+                    }
+                    result
                 })
                 .await
                 .unwrap();
@@ -402,13 +417,18 @@ mod handoff {
                 value,
                 "bafkr4ifcoue3f52zpzpz2xei7dqhs3gajm326llyljbwisxkwea7hbowyy"
             );
+            assert_eq!(renewals > 1, epoch.is_some());
             let charge = charged_oneshot_fuel(&store, TOTAL);
             let envelope = YIELD_INTERVAL + u64::from(crate::engine::FUEL_CHECKPOINT_INTERVAL) - 1;
             assert!(polls * envelope >= charge);
             charges.push(charge);
-            eprintln!("guest realloc call polls={polls} charge={charge}");
+            eprintln!("guest realloc call polls={polls} charge={charge} epoch_renewals={renewals}");
         }
         assert_eq!(charges[1] - charges[0], 50_002);
+        assert_eq!(
+            charges[2], charges[1],
+            "resumed call repeated or skipped work"
+        );
     }
 
     #[tokio::test]
