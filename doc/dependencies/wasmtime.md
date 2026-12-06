@@ -117,13 +117,12 @@ so its support window ends in August 2028. Before then, select a supported succe
 Record a release hold if the candidate still depends on an unsupported line.
 See the [Wasmtime release and support policy](https://docs.wasmtime.dev/stability-release.html).
 
-**Owner and response target proposed for Louis's decision.** Louis Thibault
-would own upstream intake until he names a runtime maintainer who accepts it.
-The R2 release reviewer would reconcile the candidate evidence in #916.
-The proposed target is to start high/critical triage within one business day of
-notice and review other new or revised advisories weekly. The next proposed
-review is 2026-12-11, or earlier on a security release or before candidate selection.
-Confirm the named owner, subscription and next review in #975 before closeout.
+Louis Thibault owns Wasmtime advisory intake until a named runtime maintainer
+accepts handoff. Start high/critical triage within one business day of notice.
+Reconcile the advisory list weekly. The first review is due December 11, 2026
+or before candidate selection, whichever comes first. The R2 release reviewer
+reconciles the candidate evidence in #916.
+[Intake decision](https://github.com/wetware/ww/issues/975#issuecomment-7457624221).
 
 The intake owner subscribes to the Bytecode Alliance security announcement list
 and watches Wasmtime releases. On each notice, compare the affected packages,
