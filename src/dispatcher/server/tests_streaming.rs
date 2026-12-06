@@ -53,11 +53,22 @@ impl RealRoute {
             shutdown_rx,
             crate::services::test_filesystem_resources(),
         );
+        // Match production: compile during runtime.load, before the request deadline starts.
+        let (compile_tx, compile_rx) = tokio::sync::mpsc::channel(1);
+        let (compile_shutdown_tx, compile_shutdown_rx) = watch::channel(());
+        let compiler = std::thread::spawn(move || {
+            crate::services::Service::run(
+                crate::services::CompilationService {
+                    request_rx: compile_rx,
+                },
+                compile_shutdown_rx,
+            )
+        });
         let runtime = crate::launcher::create_runtime_client(
             false,
             guard.clone(),
             pool.runtime_engine(),
-            None,
+            Some(compile_tx),
             rpc::CachePolicy::Shared,
             crate::services::test_filesystem_resources(),
         );
@@ -78,6 +89,11 @@ impl RealRoute {
             .expect("load response")
             .get_executor()
             .expect("probe executor");
+        compile_shutdown_tx.send_replace(());
+        compiler
+            .join()
+            .expect("compilation service thread")
+            .expect("stop compilation service");
 
         let registry = new_registry();
         let listener: system_capnp::http_listener::Client = capnp_rpc::new_client(
