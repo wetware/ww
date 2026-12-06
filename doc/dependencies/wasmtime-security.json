@@ -1,0 +1,877 @@
+{
+  "reviewed_after": "48.0.1",
+  "reviewed_on": "2026-12-06",
+  "release": "v48.0.11",
+  "scope": "Wasmtime 48 LTS fixes published after v48.0.1 through v48.0.11; IDs from upstream release notes reconciled with upstream advisories.",
+  "upstream": "4a166e807614dfd4fd21a7deff9b53983e1b7651",
+  "advisories": [
+    {
+      "id": "GHSA-5gh2-8r5m-vwxm",
+      "severity": "medium",
+      "fixes": [
+        "5b14deaa3866874cae4226495a57265fe23c075f"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/concurrent.rs",
+        "crates/wasmtime/src/runtime/component/concurrent/func.rs"
+      ],
+      "updated_at": "2026-12-04T21:20:35Z"
+    },
+    {
+      "id": "GHSA-6gh3-x826-qmwh",
+      "severity": "medium",
+      "fixes": [
+        "b30d7f8f37f6a9a1b379565eae3c2e07087455b1"
+      ],
+      "paths": [
+        "crates/environ/src/component/translate/inline.rs",
+        "crates/environ/src/component/types_builder/resources.rs"
+      ],
+      "updated_at": "2026-12-04T21:21:00Z"
+    },
+    {
+      "id": "GHSA-wpp4-fx5c-2pjv",
+      "severity": "critical",
+      "fixes": [
+        "826aeba92876b95e47dd2db03b81eca38aad81bd"
+      ],
+      "paths": [
+        "cranelift/codegen/src/isa/aarch64/inst/mod.rs",
+        "cranelift/codegen/src/isa/pulley_shared/inst/mod.rs",
+        "cranelift/codegen/src/isa/s390x/inst/mod.rs",
+        "cranelift/codegen/src/isa/x64/inst/mod.rs",
+        "cranelift/codegen/src/machinst/buffer.rs"
+      ],
+      "updated_at": "2026-12-04T21:28:21Z"
+    },
+    {
+      "id": "GHSA-f3r3-8j58-f227",
+      "severity": "medium",
+      "fixes": [
+        "6fea56dde52c3fd22b3485a8119ca41649796499"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/concurrent/futures_and_streams.rs"
+      ],
+      "updated_at": "2026-12-04T21:21:21Z"
+    },
+    {
+      "id": "GHSA-grwg-pjfq-cww7",
+      "severity": "critical",
+      "fixes": [
+        "571edd284d637922827f0c9fb0b003ff0871ca9a"
+      ],
+      "paths": [
+        "cranelift/codegen/src/machinst/abi.rs"
+      ],
+      "updated_at": "2026-12-04T21:21:46Z"
+    },
+    {
+      "id": "GHSA-5465-gf7f-ghgp",
+      "severity": "low",
+      "fixes": [
+        "4ad7fc883821a2e4d862dea1b45f8bab0201c40b"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/gc/enabled/anyref.rs",
+        "crates/wasmtime/src/runtime/gc/enabled/eqref.rs",
+        "crates/wasmtime/src/runtime/gc/enabled/rooting.rs"
+      ],
+      "updated_at": "2026-12-04T21:22:32Z"
+    },
+    {
+      "id": "GHSA-ww46-ggg6-p7m4",
+      "severity": "medium",
+      "fixes": [
+        "ad0865aac498af55d7cb9b1c8bd10f4e23f87acf"
+      ],
+      "paths": [
+        "cranelift/codegen/src/isa/pulley_shared/lower.isle",
+        "crates/cranelift/src/compiler/component.rs"
+      ],
+      "updated_at": "2026-12-04T21:22:57Z"
+    },
+    {
+      "id": "GHSA-m52w-cccm-qw7c",
+      "severity": "medium",
+      "fixes": [
+        "63b90c3f18fb3c89207fd32d6285561828984e17"
+      ],
+      "paths": [
+        "crates/environ/src/component/translate.rs",
+        "crates/environ/src/module.rs",
+        "crates/wasmtime/src/runtime/component/matching.rs",
+        "crates/wasmtime/src/runtime/instance.rs"
+      ],
+      "updated_at": "2026-12-04T21:23:32Z"
+    },
+    {
+      "id": "GHSA-pv4f-cfmc-gph7",
+      "severity": "high",
+      "fixes": [
+        "7d22e6a45325767ae8b84ba39396e194a3138de1"
+      ],
+      "paths": [
+        "cranelift/codegen/meta/src/shared/settings.rs",
+        "cranelift/codegen/src/context.rs",
+        "cranelift/codegen/src/egraph/elaborate.rs",
+        "cranelift/codegen/src/egraph/mod.rs",
+        "cranelift/codegen/src/settings.rs",
+        "crates/cranelift/src/builder.rs",
+        "crates/wasmtime/src/engine.rs"
+      ],
+      "updated_at": "2026-12-04T21:23:52Z"
+    },
+    {
+      "id": "GHSA-w2v8-7333-jx5p",
+      "severity": "medium",
+      "fixes": [
+        "a07260cbadf1b47f3a6e41800e0a63a5cd21284f"
+      ],
+      "absent": "wasmtime-wasi-http",
+      "reason": "The affected WASI HTTP implementation is supplied by wasmtime-wasi-http.",
+      "updated_at": "2026-12-04T21:24:44Z"
+    },
+    {
+      "id": "GHSA-68w3-gjjh-vrrc",
+      "severity": "low",
+      "fixes": [
+        "7ce938e4fa4bba81c39e8b451a7216c2922e8a0f"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/concurrent.rs",
+        "crates/wasmtime/src/runtime/component/store.rs",
+        "crates/wasmtime/src/runtime/vm/traphandlers.rs"
+      ],
+      "updated_at": "2026-12-04T21:25:11Z"
+    },
+    {
+      "id": "GHSA-gwgc-gc57-mv5f",
+      "severity": "low",
+      "fixes": [
+        "702cc520df2b8a9d9e97c9ae80cf6823cd338c33"
+      ],
+      "absent": "wasmtime-wasi-http",
+      "reason": "The affected WASI HTTP implementation is supplied by wasmtime-wasi-http.",
+      "updated_at": "2026-12-04T21:25:43Z"
+    },
+    {
+      "id": "GHSA-fc7q-w4mv-833p",
+      "severity": "low",
+      "fixes": [
+        "9aab43176c9fc2bc132f2887b7f7aafcb844845e"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/func/options.rs"
+      ],
+      "updated_at": "2026-12-04T21:26:03Z"
+    },
+    {
+      "id": "GHSA-2w65-gj86-pqc2",
+      "severity": "high",
+      "fixes": [
+        "dd95f584ac0bb2d1a36b54df452ccc158935078b"
+      ],
+      "paths": [
+        "crates/cranelift/src/func_environ.rs",
+        "winch/codegen/src/codegen/mod.rs"
+      ],
+      "backport": {
+        "reviewer": "Codex source review (wetware/ww#975)",
+        "reason": "The upstream bulk-memory Spectre mitigation applies in reverse to the fork compiler source. The fork modifies fuel accounting elsewhere in FuncEnvironment.",
+        "blobs": {
+          "crates/cranelift/src/func_environ.rs": "267431646962e4882c1e5afe92baef826c7051ef",
+          "winch/codegen/src/codegen/mod.rs": "4d52a80f1d0e1e6b1a67882f3b0be4dfc0934155"
+        }
+      },
+      "updated_at": "2026-12-04T21:26:30Z"
+    },
+    {
+      "id": "GHSA-3w86-2w25-m799",
+      "severity": "low",
+      "fixes": [
+        "d9cd25035ce1aadeb2a3de9cc520fc67e762f760"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/externals/table.rs",
+        "crates/wasmtime/src/runtime/vm/component.rs",
+        "crates/wasmtime/src/runtime/vm/instance.rs",
+        "crates/wasmtime/src/runtime/vm/libcalls.rs",
+        "crates/wasmtime/src/runtime/vm/table.rs",
+        "crates/wasmtime/src/runtime/vm/traphandlers.rs"
+      ],
+      "backport": {
+        "reviewer": "Codex source review (wetware/ww#975)",
+        "reason": "The upstream table.grow fix applies in reverse to libcalls.rs. The fork changes out_of_gas there.",
+        "blobs": {
+          "crates/wasmtime/src/runtime/externals/table.rs": "a85016b91a638092ecf5124844117f6f0119e4e3",
+          "crates/wasmtime/src/runtime/vm/component.rs": "56b5e57a00f53346a69a73d1b349faf6013c06f8",
+          "crates/wasmtime/src/runtime/vm/instance.rs": "a0e58b94a2a59be7ff0dde8bed29926ea35de66d",
+          "crates/wasmtime/src/runtime/vm/libcalls.rs": "9e46cde1351ab13aae5083227cb923c825751a4e",
+          "crates/wasmtime/src/runtime/vm/table.rs": "17c5124a2d85611a4daa7b4a595dbb9e9341528d",
+          "crates/wasmtime/src/runtime/vm/traphandlers.rs": "cc894012762061c7f7fddac1769514b9f83af5ce"
+        }
+      },
+      "updated_at": "2026-12-04T21:27:12Z"
+    },
+    {
+      "id": "GHSA-hp5q-cm98-8mcj",
+      "severity": "low",
+      "fixes": [
+        "374d2b1805d76a749a81153290cbb112c6608094"
+      ],
+      "absent": "wasmtime-wasi-http",
+      "reason": "The affected WASI HTTP implementation is supplied by wasmtime-wasi-http.",
+      "updated_at": "2026-12-04T21:27:32Z"
+    },
+    {
+      "id": "GHSA-6f38-8qp3-g7gf",
+      "severity": "low",
+      "fixes": [
+        "5e8c30e963ab696e4d91a5faff22bedec1cd232a"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/func.rs"
+      ],
+      "updated_at": "2026-12-04T21:27:56Z"
+    },
+    {
+      "id": "GHSA-f2pq-268w-886c",
+      "severity": "high",
+      "fixes": [
+        "4f6ab3f132d73ed4a314f35cac71d19192d289c5"
+      ],
+      "paths": [
+        "crates/wasi/src/filesystem/primitives/windows/fs/errors.rs",
+        "crates/wasi/src/filesystem/primitives/windows/fs/get_path.rs",
+        "crates/wasi/src/filesystem/primitives/windows/fs/mod.rs",
+        "crates/wasi/src/filesystem/primitives/windows/fs/open_unchecked.rs"
+      ],
+      "updated_at": "2026-11-19T19:53:20Z"
+    },
+    {
+      "id": "GHSA-5m8g-xhq4-4h93",
+      "severity": "medium",
+      "fixes": [
+        "f7f4b1b905e81b448d4a78f29e3def7be0e2966f"
+      ],
+      "paths": [
+        "crates/wasi/src/p2/write_stream.rs"
+      ],
+      "updated_at": "2026-11-16T21:16:58Z"
+    },
+    {
+      "id": "GHSA-43j2-gcp4-m22g",
+      "severity": "medium",
+      "fixes": [
+        "61ed905e9082571910e9aa59a8ff3901acb24c41",
+        "671076858eecc044a741ad29c093b7e261bda603"
+      ],
+      "paths": [
+        "crates/cranelift/src/bounds_checks.rs",
+        "crates/cranelift/src/func_environ/gc.rs"
+      ],
+      "updated_at": "2026-11-16T21:17:24Z"
+    },
+    {
+      "id": "GHSA-xrvr-8678-5wp8",
+      "severity": "low",
+      "fixes": [
+        "28f192c309953c41b02cf58bd470855f2ce77093"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/concurrent/futures_and_streams.rs"
+      ],
+      "updated_at": "2026-11-16T21:16:42Z"
+    },
+    {
+      "id": "GHSA-hj27-mpw9-ff4c",
+      "severity": "low",
+      "fixes": [
+        "c6ebf770e55ff50f3dfb32a9f502c046a73f9e5b"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/instance.rs"
+      ],
+      "updated_at": "2026-11-16T21:18:22Z"
+    },
+    {
+      "id": "GHSA-wvgq-g5hf-6gm6",
+      "severity": "low",
+      "fixes": [
+        "973b5d5529b267e1ba88ae25ac67a194b8e16232"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/vm/memory.rs"
+      ],
+      "updated_at": "2026-11-16T21:18:02Z"
+    },
+    {
+      "id": "GHSA-rc4p-x33f-vpr2",
+      "severity": "low",
+      "fixes": [
+        "163a4149371381d7f2cf80ab89c5da1f2e3233f7"
+      ],
+      "paths": [
+        "crates/environ/src/builtin.rs",
+        "crates/wasmtime/src/runtime/store.rs",
+        "crates/wasmtime/src/runtime/store/gc.rs",
+        "crates/wasmtime/src/runtime/vm/gc.rs",
+        "crates/wasmtime/src/runtime/vm/gc/enabled.rs",
+        "crates/wasmtime/src/runtime/vm/libcalls.rs"
+      ],
+      "backport": {
+        "reviewer": "Codex source review (wetware/ww#975)",
+        "reason": "The upstream is_subtype changes apply in reverse to both store.rs and libcalls.rs. The fork adds the fuel-refill hook.",
+        "blobs": {
+          "crates/environ/src/builtin.rs": "59b4fe4496a954bdecb334695b0e1cdc547dbf83",
+          "crates/wasmtime/src/runtime/store.rs": "a375e2c4944c77dd3dd7afdac7197f3ed293f40d",
+          "crates/wasmtime/src/runtime/store/gc.rs": "568825ae130ba660c541344d71278dbac2baedcd",
+          "crates/wasmtime/src/runtime/vm/gc.rs": "8aab71184a7da459a2c9c7cf1656d66355def69c",
+          "crates/wasmtime/src/runtime/vm/gc/enabled.rs": "fc8bebb58aa5635268071effb7192d0a86eb7a60",
+          "crates/wasmtime/src/runtime/vm/libcalls.rs": "9e46cde1351ab13aae5083227cb923c825751a4e"
+        }
+      },
+      "updated_at": "2026-11-16T21:18:47Z"
+    },
+    {
+      "id": "GHSA-2674-w29h-wqvj",
+      "severity": "low",
+      "fixes": [
+        "e46235999cecf6ba903dfb7a0e8b9adead23497e"
+      ],
+      "paths": [
+        "crates/wasmtime/src/config.rs"
+      ],
+      "backport": {
+        "reviewer": "Codex source review (wetware/ww#975)",
+        "reason": "The Config validation still rejects a requested threads feature when the build excludes threads. The fork adds fuel-profile settings.",
+        "blobs": {
+          "crates/wasmtime/src/config.rs": "f87d94ae804f86c6c363dd34cee8ae4f4df2eaa0"
+        }
+      },
+      "updated_at": "2026-11-16T21:19:23Z"
+    },
+    {
+      "id": "GHSA-f8mm-ggr3-89wh",
+      "severity": "medium",
+      "fixes": [
+        "9f59124fcf9074a389b96d4da8b32edad1a62873"
+      ],
+      "absent": "wasmtime-wasi-http",
+      "reason": "The affected WASI HTTP implementation is supplied by wasmtime-wasi-http.",
+      "updated_at": "2026-11-16T21:19:07Z"
+    },
+    {
+      "id": "GHSA-hmmr-87qq-258j",
+      "severity": "medium",
+      "fixes": [
+        "f8b5c5aee60f834a21eb8aba95b0b8fd04e0405b"
+      ],
+      "paths": [
+        "crates/wasi/src/sockets/udp.rs"
+      ],
+      "updated_at": "2026-10-29T19:05:50Z"
+    },
+    {
+      "id": "GHSA-qw58-7h65-crq2",
+      "severity": "low",
+      "fixes": [
+        "44767b428c02c6b9cdf702f54819f510959dcea4"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/types.rs"
+      ],
+      "updated_at": "2026-10-29T19:06:00Z"
+    },
+    {
+      "id": "GHSA-3982-jqvv-277m",
+      "severity": "low",
+      "fixes": [
+        "2f76855e0f3fbf39ba0b3de64de84f1db6afe2fb"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/func/typed.rs",
+        "crates/wasmtime/src/runtime/gc/enabled/i31.rs",
+        "crates/wasmtime/src/runtime/gc/none_ref.rs"
+      ],
+      "updated_at": "2026-10-29T19:06:09Z"
+    },
+    {
+      "id": "GHSA-6fr9-xmw9-5352",
+      "severity": "medium",
+      "fixes": [
+        "8f1874b6403f4a41912bed409380229f6b32a54a"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/vm/component/handle_table.rs",
+        "crates/wasmtime/src/runtime/vm/component/resources.rs"
+      ],
+      "updated_at": "2026-10-29T19:06:21Z"
+    },
+    {
+      "id": "GHSA-h4wp-g4x3-7398",
+      "severity": "low",
+      "fixes": [
+        "45fae98232d789c7bc58eb45834e57210401657a"
+      ],
+      "absent": "wasmtime-wasi-http",
+      "reason": "The affected WASI HTTP implementation is supplied by wasmtime-wasi-http.",
+      "updated_at": "2026-10-29T19:06:42Z"
+    },
+    {
+      "id": "GHSA-r8xh-cgf7-392j",
+      "severity": "low",
+      "fixes": [
+        "bc88e681cc52aa61cd455fadc5f600e8a3e15f43"
+      ],
+      "absent": "wasmtime-wasi-http",
+      "reason": "The affected WASI HTTP implementation is supplied by wasmtime-wasi-http.",
+      "updated_at": "2026-10-19T19:29:11Z"
+    },
+    {
+      "id": "GHSA-jxcf-8qw5-5c33",
+      "severity": "low",
+      "fixes": [
+        "77a3c78c7fb16bf8c30a7d8937d677931cc7d5fa"
+      ],
+      "absent": "wasmtime-wasi-http",
+      "reason": "The affected WASI HTTP implementation is supplied by wasmtime-wasi-http.",
+      "updated_at": "2026-10-19T19:20:21Z"
+    },
+    {
+      "id": "GHSA-9prg-84vf-g5fc",
+      "severity": "medium",
+      "fixes": [
+        "29290d49b593e990954da9f7b94c263c5e40b738"
+      ],
+      "absent": "wasmtime-wasi-http",
+      "reason": "The affected WASI HTTP implementation is supplied by wasmtime-wasi-http.",
+      "updated_at": "2026-10-19T19:20:41Z"
+    },
+    {
+      "id": "GHSA-mghf-wjfp-p5xm",
+      "severity": "critical",
+      "fixes": [
+        "b526c82bb54fb1be057ca3dfc6f1389079b32d2f",
+        "a4865d4f16af819451cb3f9ca8a00ef41371e3c8",
+        "235ba9c73ef90711124c7d74188c6d0de8502fea"
+      ],
+      "paths": [
+        "cranelift/codegen/src/isa/aarch64/inst.isle",
+        "cranelift/codegen/src/isa/aarch64/inst/emit.rs",
+        "cranelift/codegen/src/isa/aarch64/inst/mod.rs",
+        "cranelift/codegen/src/isa/aarch64/lower/isle.rs",
+        "crates/cranelift/src/lib.rs",
+        "crates/cranelift/src/translate/code_translator.rs",
+        "winch/codegen/src/codegen/error.rs",
+        "winch/codegen/src/codegen/mod.rs",
+        "winch/codegen/src/isa/aarch64/asm.rs"
+      ],
+      "updated_at": "2026-10-23T21:28:23Z"
+    },
+    {
+      "id": "GHSA-9pvw-hwfg-92h5",
+      "severity": "medium",
+      "fixes": [
+        "aeed9dd8670787dd3cc04f4ce964cafd9e5df9e8"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/concurrent/future_stream_any.rs",
+        "crates/wasmtime/src/runtime/component/concurrent/futures_and_streams.rs"
+      ],
+      "updated_at": "2026-10-24T05:20:00Z"
+    },
+    {
+      "id": "GHSA-93g3-36p8-x2gc",
+      "severity": "medium",
+      "fixes": [
+        "1e5ae2cdb82880c31e496c6c1214a0844e0b7f86"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/concurrent/futures_and_streams.rs"
+      ],
+      "updated_at": "2026-10-14T17:26:03Z"
+    },
+    {
+      "id": "GHSA-3r89-v5mq-j5xf",
+      "severity": "medium",
+      "fixes": [
+        "689af6a4a01de72fd806bda091985a9e73e52931",
+        "df37c53443d096ec4694ce8a47dede15ff59abee"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/concurrent.rs",
+        "crates/wasmtime/src/runtime/component/concurrent/func.rs"
+      ],
+      "updated_at": "2026-10-14T17:26:18Z"
+    },
+    {
+      "id": "GHSA-7v24-42x9-pxf7",
+      "severity": "medium",
+      "fixes": [
+        "1ac109d8adbab04cd73d222fde62c3b8a6045d00"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/func.rs",
+        "crates/wasmtime/src/runtime/component/func/host.rs",
+        "crates/wasmtime/src/runtime/component/func/options.rs"
+      ],
+      "updated_at": "2026-10-14T17:26:29Z"
+    },
+    {
+      "id": "GHSA-5hhx-4wrr-3j9g",
+      "severity": "medium",
+      "fixes": [
+        "efe402972549321212a3b4bfb5e9d1a5e7639c9e"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/concurrent.rs"
+      ],
+      "updated_at": "2026-10-14T17:26:41Z"
+    },
+    {
+      "id": "GHSA-m6w2-jwq2-cv2c",
+      "severity": "medium",
+      "fixes": [
+        "b4ab2c9befc79839bc6ca8d10ceae2a91c2d4d9a"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/func.rs",
+        "crates/wasmtime/src/runtime/component/func/typed.rs"
+      ],
+      "updated_at": "2026-10-14T17:26:51Z"
+    },
+    {
+      "id": "GHSA-hmwq-g22x-qjw5",
+      "severity": "medium",
+      "fixes": [
+        "31a8e8080218c637b23205c7c3bc4afed5899fbb"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/concurrent.rs"
+      ],
+      "updated_at": "2026-10-14T17:27:05Z"
+    },
+    {
+      "id": "GHSA-wjc8-633q-pwxr",
+      "severity": "medium",
+      "fixes": [
+        "32e8a7421063d73615aade6ca2b6cb931abd6cf5",
+        "41bac925d8b9b138dfb8c424c3f82a9709978e53"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/type_registry.rs"
+      ],
+      "updated_at": "2026-10-14T17:27:18Z"
+    },
+    {
+      "id": "GHSA-vcg5-q8m5-8379",
+      "severity": "medium",
+      "fixes": [
+        "7cdf1fdaf9c98c528e63118f959c44c25c77b07a",
+        "a00250414926aaa35daca591b6f17e5ff4f4e266"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/func.rs",
+        "crates/wasmtime/src/runtime/component/func/typed.rs",
+        "crates/wasmtime/src/runtime/component/resources/any.rs",
+        "crates/wasmtime/src/runtime/func.rs",
+        "crates/wasmtime/src/runtime/store.rs"
+      ],
+      "backport": {
+        "reviewer": "Codex source review (wetware/ww#975)",
+        "reason": "Store::validate_sync_call retains the async_required and can_block checks from the upstream review. The added fuel-refill hook does not modify this method.",
+        "blobs": {
+          "crates/wasmtime/src/runtime/component/func.rs": "715bcacfea409d2e928cf977406be8d6d927c8b5",
+          "crates/wasmtime/src/runtime/component/func/typed.rs": "78a1bb6d1b9abea7bb9c244a5b441e7b6691a19c",
+          "crates/wasmtime/src/runtime/component/resources/any.rs": "216cf352ad60f31f0a1d37b817d0d9ed49e3cbaf",
+          "crates/wasmtime/src/runtime/func.rs": "45108c469642ce0b09e40696000f8bae53c33cd7",
+          "crates/wasmtime/src/runtime/store.rs": "a375e2c4944c77dd3dd7afdac7197f3ed293f40d"
+        }
+      },
+      "updated_at": "2026-10-14T17:25:53Z"
+    },
+    {
+      "id": "GHSA-63h4-6cx9-pjfj",
+      "severity": "medium",
+      "fixes": [
+        "5004c90fb45764c2b23274cb2757db2714a7f5fe"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/concurrent/futures_and_streams.rs",
+        "crates/wasmtime/src/runtime/component/concurrent/futures_and_streams/buffers.rs"
+      ],
+      "updated_at": "2026-10-14T17:25:40Z"
+    },
+    {
+      "id": "GHSA-q554-3cjc-rx7p",
+      "severity": "medium",
+      "fixes": [
+        "d317591e419c51e32d864117d4905c69da8997fd",
+        "1e700a469abd0011db4cfa768330d807ebb429b8",
+        "ba1eaa4ac55f60f45d2c39f6fadfdfd85211bfe1"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/concurrent.rs",
+        "crates/wasmtime/src/runtime/component/concurrent/futures_and_streams.rs",
+        "crates/wasmtime/src/runtime/component/func/options.rs",
+        "crates/wasmtime/src/runtime/component/instance.rs",
+        "crates/wasmtime/src/runtime/component/store.rs",
+        "crates/wasmtime/src/runtime/vm/component.rs",
+        "crates/wasmtime/src/runtime/vm/component/handle_table.rs",
+        "crates/wasmtime/src/runtime/vm/component/resources.rs"
+      ],
+      "updated_at": "2026-10-14T17:25:27Z"
+    },
+    {
+      "id": "GHSA-p79w-pv2r-29qp",
+      "severity": "low",
+      "fixes": [
+        "231410dcf5c9999309fa779095bda8f8fccd0b84"
+      ],
+      "paths": [
+        "crates/environ/src/vmoffsets.rs"
+      ],
+      "updated_at": "2026-10-14T17:25:13Z"
+    },
+    {
+      "id": "GHSA-m9f7-9w4p-gv38",
+      "severity": "high",
+      "fixes": [
+        "d78812f85559fc3e28acb4a10cb5af350e8fe784"
+      ],
+      "paths": [
+        "crates/wasi/src/filesystem/primitives/rustix/fs/dir_utils.rs",
+        "crates/wasi/src/filesystem/primitives/via_parent/rename.rs"
+      ],
+      "updated_at": "2026-10-14T17:23:56Z"
+    },
+    {
+      "id": "GHSA-5qpp-g3j2-8frx",
+      "severity": "low",
+      "fixes": [
+        "7e782e98651139eaf303a8aa3ffcfa627572f7c2"
+      ],
+      "absent": "wasmtime-wasi-http",
+      "reason": "The affected WASI HTTP implementation is supplied by wasmtime-wasi-http.",
+      "updated_at": "2026-10-14T17:24:31Z"
+    },
+    {
+      "id": "GHSA-w36r-2hch-9xp9",
+      "severity": "medium",
+      "fixes": [
+        "f96cfdf9c9b65cd6b5e755daaf36ca6686fdaa1a"
+      ],
+      "absent": "wasmtime-wasi-http",
+      "reason": "The affected WASI HTTP implementation is supplied by wasmtime-wasi-http.",
+      "updated_at": "2026-10-14T17:24:43Z"
+    },
+    {
+      "id": "GHSA-j366-h8gg-77pm",
+      "severity": "medium",
+      "fixes": [
+        "5431233b6479d30cfeb24ca7df8a00c70227c83a"
+      ],
+      "paths": [
+        "crates/wasi/src/p0.rs",
+        "crates/wasi/src/p1.rs"
+      ],
+      "backport": {
+        "reviewer": "Codex source review (wetware/ww#975)",
+        "reason": "The P0 charging fix applies in reverse to p1.rs. The fork retains consume_fuel_for_array for the P0 caller.",
+        "blobs": {
+          "crates/wasi/src/p0.rs": "0d4592e6456e0fee15251a799795652528164051",
+          "crates/wasi/src/p1.rs": "84870902c936696fd39493bc80acb006d08552ff"
+        }
+      },
+      "updated_at": "2026-10-23T18:39:41Z"
+    },
+    {
+      "id": "GHSA-gqmc-89g8-p25r",
+      "severity": "medium",
+      "fixes": [
+        "bcb704ba111bd9780caf18711105f9b89c60be95"
+      ],
+      "paths": [
+        "crates/wasi-io/src/streams.rs",
+        "crates/wasi/src/cli/file.rs",
+        "crates/wasi/src/cli/stdout.rs",
+        "crates/wasi/src/p2/filesystem.rs",
+        "crates/wasi/src/p2/pipe.rs"
+      ],
+      "backport": {
+        "reviewer": "Codex source review (wetware/ww#975)",
+        "reason": "The fork retains FILE_WRITE_CAPACITY equal to MAX_READ_SIZE_ALLOC. The upstream allocation cap applies in reverse to p2/filesystem.rs.",
+        "blobs": {
+          "crates/wasi-io/src/streams.rs": "8c276138a55f4c18370b6d3bd368ff99724ba6ce",
+          "crates/wasi/src/cli/file.rs": "ddf0705f9eecc384fd7b2a0b1c11b61009fe78ba",
+          "crates/wasi/src/cli/stdout.rs": "f192bcc1111a695f0bc5bdfdac490d69fb28172d",
+          "crates/wasi/src/p2/filesystem.rs": "8857e2c8b450d76260c5769174248b0116f49cc6",
+          "crates/wasi/src/p2/pipe.rs": "7b5bce9ac2169847b151d16e165ac91e26aea3b8"
+        }
+      },
+      "updated_at": "2026-10-23T18:38:09Z"
+    },
+    {
+      "id": "GHSA-96f6-r43r-8c24",
+      "severity": "low",
+      "fixes": [
+        "a6a38c11ddaa4314c9e427f22b1b857c23f2bebd"
+      ],
+      "paths": [
+        "crates/wasi/src/p1.rs"
+      ],
+      "backport": {
+        "reviewer": "Codex source review (wetware/ww#975)",
+        "reason": "The upstream fd_readdir serialization patch applies in reverse to p1.rs. The code allocates a zeroed guest dirent and copies each field.",
+        "blobs": {
+          "crates/wasi/src/p1.rs": "84870902c936696fd39493bc80acb006d08552ff"
+        }
+      },
+      "updated_at": "2026-10-23T18:37:01Z"
+    },
+    {
+      "id": "GHSA-mr2v-56j5-cmfc",
+      "severity": "medium",
+      "fixes": [
+        "5b75b24e739383aadc857ef69d27b4452e97ea23"
+      ],
+      "paths": [
+        "crates/wasi/src/filesystem/primitives/rustix/fs/times.rs"
+      ],
+      "updated_at": "2026-10-23T18:40:10Z"
+    },
+    {
+      "id": "GHSA-32h6-97mm-8q3c",
+      "severity": "critical",
+      "fixes": [
+        "88c1eb4563df23637d0e06cdd533153de2be2836"
+      ],
+      "paths": [
+        "Cargo.toml"
+      ],
+      "locked": [
+        {
+          "name": "wasmparser",
+          "version": "0.254.2",
+          "checksum": "c5ff8685b587722894b6f25958fc608d315b93b8d23647bfb567664e7006d757",
+          "parents": [
+            "wasmtime",
+            "wasmtime-environ",
+            "wasmtime-internal-cranelift"
+          ]
+        }
+      ],
+      "updated_at": "2026-10-23T18:33:27Z"
+    },
+    {
+      "id": "GHSA-cfhf-m2cr-62wj",
+      "severity": "medium",
+      "fixes": [
+        "88c1eb4563df23637d0e06cdd533153de2be2836"
+      ],
+      "paths": [
+        "Cargo.toml"
+      ],
+      "locked": [
+        {
+          "name": "wasmparser",
+          "version": "0.254.2",
+          "checksum": "c5ff8685b587722894b6f25958fc608d315b93b8d23647bfb567664e7006d757",
+          "parents": [
+            "wasmtime",
+            "wasmtime-environ",
+            "wasmtime-internal-cranelift"
+          ]
+        }
+      ],
+      "updated_at": "2026-10-23T18:37:51Z"
+    },
+    {
+      "id": "GHSA-w4qr-p94g-mjhv",
+      "severity": "medium",
+      "fixes": [
+        "b63d7c6ca4aa668b5998bec99db9e981ad725f80"
+      ],
+      "absent": "wasmtime-wasi-http",
+      "reason": "The affected WASI HTTP implementation is supplied by wasmtime-wasi-http.",
+      "updated_at": "2026-10-23T18:37:36Z"
+    },
+    {
+      "id": "GHSA-hw8m-q44c-ggrf",
+      "severity": "medium",
+      "fixes": [
+        "deb2a5275b2b7a23d469374d9e98fcbcf2e6c488",
+        "d68aaa62537b396f547512c3d105b6a2074b43c8"
+      ],
+      "paths": [
+        "cranelift/frontend/src/frontend/safepoints.rs"
+      ],
+      "updated_at": "2026-10-23T18:43:47Z"
+    },
+    {
+      "id": "GHSA-m63x-6p34-q65x",
+      "severity": "medium",
+      "fixes": [
+        "a74ff3eb672dd997e82eae74fd971aacc6e67674",
+        "3a04d2a6fc3f662ab8ad8951169a0a814c586ca0"
+      ],
+      "paths": [
+        "crates/cranelift/src/func_environ.rs",
+        "crates/cranelift/src/translate/code_translator.rs"
+      ],
+      "backport": {
+        "reviewer": "Codex source review (wetware/ww#975)",
+        "reason": "fuel_before_op publishes fuel before CallRef. fuel_after_op reloads on CallRef. on_catch_block_entry reloads before the fork checkpoint. The catch translator matches upstream.",
+        "blobs": {
+          "crates/cranelift/src/func_environ.rs": "267431646962e4882c1e5afe92baef826c7051ef",
+          "crates/cranelift/src/translate/code_translator.rs": "285dbc3390b9c8c8ba87bb2bc74ca41e336d937d"
+        }
+      },
+      "updated_at": "2026-10-23T18:32:07Z"
+    },
+    {
+      "id": "GHSA-jqpg-j7w6-42pr",
+      "severity": "low",
+      "fixes": [
+        "30cf3a0f32b7f5577506b58a780a5817b66696bf"
+      ],
+      "paths": [
+        "crates/wasmtime/src/runtime/component/values.rs"
+      ],
+      "updated_at": "2026-10-23T18:33:10Z"
+    },
+    {
+      "id": "GHSA-c9gc-w9vx-w86p",
+      "severity": "medium",
+      "fixes": [
+        "d4a951bd4397718419896ce7a77f3683761fb1ea"
+      ],
+      "absent": "wasmtime-wasi-http",
+      "reason": "The affected WASI HTTP implementation is supplied by wasmtime-wasi-http.",
+      "updated_at": "2026-10-23T18:32:33Z"
+    },
+    {
+      "id": "GHSA-j2g9-4prp-pf6h",
+      "severity": "medium",
+      "fixes": [
+        "3379f6e9489c6eabe7da38e3f1d29d53e5b5def5",
+        "7e275288c25760990edbedcaa72f5d89597d6250"
+      ],
+      "paths": [
+        "crates/wasi/src/p2/host/filesystem.rs",
+        "crates/wasi/src/p3/filesystem/host.rs"
+      ],
+      "backport": {
+        "reviewer": "Codex source review (wetware/ww#975)",
+        "reason": "Both P2 and P3 systemtime_from implementations retain checked nanosecond carry and checked epoch arithmetic. Both conversion fixes apply in reverse to the fork sources.",
+        "blobs": {
+          "crates/wasi/src/p2/host/filesystem.rs": "8a3c7c52c1eb7fef23c2e3592efe934d161de4f6",
+          "crates/wasi/src/p3/filesystem/host.rs": "c98c70e23c14ce1e575e6ba39b3dc9e9c3191d4a"
+        }
+      },
+      "updated_at": "2026-10-23T18:32:55Z"
+    }
+  ]
+}

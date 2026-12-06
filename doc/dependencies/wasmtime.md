@@ -91,6 +91,101 @@ I/O resources resolve from one coherent source graph. The standalone `fuzz`
 workspace repeats the same three patches because it does not inherit the root
 workspace patch table.
 
+## Upstream security review
+
+R2 tracks Wasmtime 48 LTS. Upstream maintains each LTS for 24 months and
+backports security fixes to supported lines. [48.0.0 shipped in August 2026](https://github.com/bytecodealliance/wasmtime/releases/tag/v48.0.0),
+so its support window ends in August 2028. Before then, select a supported successor and qualify it against the retained patches above.
+Record a release hold if the candidate still depends on an unsupported line.
+See the [Wasmtime release and support policy](https://docs.wasmtime.dev/stability-release.html).
+
+Louis Thibault owns Wasmtime advisory intake until a named runtime maintainer
+accepts handoff. Start high/critical triage within one business day of notice.
+Reconcile the advisory list weekly. The first review is due December 11, 2026
+or before candidate selection, whichever comes first. The R2 release reviewer
+reconciles the candidate evidence in #916.
+[Intake decision](https://github.com/wetware/ww/issues/975#issuecomment-7457624221).
+
+The intake owner subscribes to the Bytecode Alliance security announcement list
+and watches Wasmtime releases. On each notice, compare the affected packages,
+branches and fixes with both lockfiles. Each week, check the advisory index and
+48.x releases for missed notices or revised advisories. Record the review date,
+release tag and SHA, advisory IDs and update dates, reviewer, update decision,
+and next review date. Escalate a missed review to the R2 release reviewer.
+[Security announcements](https://groups.google.com/a/bytecodealliance.org/g/sec-announce),
+[advisory index](https://github.com/bytecodealliance/wasmtime/security/advisories),
+[release list](https://github.com/bytecodealliance/wasmtime/releases).
+
+For each advisory, inspect the affected source, compiler backend, target,
+enabled features and exposed host APIs at the candidate revision. Record the
+upstream fix and evidence in the pinned tree. For a backport, compare the
+changed behavior in both trees and record the reviewed fork source. For a
+finding assessed as inapplicable, cite the candidate source or build
+configuration that excludes the affected path. Keep missing evidence and
+unknown applicability open. Recheck a disposition when its evidence changes.
+
+An unresolved applicable high or critical finding holds R2. To request an
+exception, leave the finding visible and record the advisory, exact candidate,
+residual risk, mitigation, accountable owner, and expiry or recheck trigger in
+the release review. Only an explicit maintainer disposition under #916 can
+resolve that decision. A confirmed unresolved release-invariant violation
+continues to hold R2. Unknown applicability also requires an explicit decision
+before closeout. Keep sensitive details in private maintainer triage and link
+the evidence from the release decision.
+[R2 security gate](https://github.com/wetware/ww/issues/916).
+
+For a fork update, verify the upstream tag and commit, inventory each retained
+patch, update both workspaces together, and run the source check on the locked
+revisions. Regenerate compiled artifacts with the candidate engine. Verify
+rejection of incompatible serialized modules and caches, then run the affected
+fuel/compiler, P3/component, native lifetime, isolation, boot and supported
+target checks. Record the Wetware, fork and upstream SHAs with the results.
+The release reviewer reconciles those results against the selected R2 candidate.
+[R2 baseline and qualification scope](https://github.com/wetware/ww/issues/974).
+
+Run the same check as the CI lockfile job with Python 3.11 or later:
+
+```sh
+python3 tests/test_wasmtime_security.py
+python3 scripts/check_wasmtime_security.py
+```
+
+The check fetches the exact locked fork commit and the upstream commit in
+[the advisory ledger](wasmtime-security.json). For an offline run, pass
+`--source /path/to/wasmtime` with both Git commits available. To review a
+sibling candidate, also pass `--root /path/to/ww-candidate` and
+`--ledger doc/dependencies/wasmtime-security.json` from the check's workspace.
+CI first resolves the committed manifests with `cargo metadata --locked`.
+
+Each source comparison covers the files listed for that advisory. A changed
+file needs review even when the candidate descends from the fix. For a reviewed
+equivalent implementation, record the reviewer, reasoning and Git blob IDs for
+all listed paths. A changed blob invalidates the backport evidence. Registry
+dependency fixes also require evidence for the resolved package and dependency
+edges in both lockfiles. The command exits nonzero for unknown or unresolved
+findings. A #916 disposition belongs in the candidate review and leaves the
+check result visible. New advisories require an intake review and a ledger edit.
+
+### R2 candidate evidence, 2026-12-06
+
+Wetware merged #977 at `46ff91dc66ace1c4b79423a7c0a0b6b8ceaf9d2f`.
+The root and standalone fuzz lockfiles each resolved 30 fork packages to
+`07f22883c4acbdbbb406f720a0b7f479fbfb25fd`. The source check compared
+the fork with upstream v48.0.11 (`4a166e807614dfd4fd21a7deff9b53983e1b7651`).
+Of 62 advisories listed after v48.0.1, 40 matched upstream source and 10 matched reviewed fork files.
+The remaining 12 affected `wasmtime-wasi-http`, absent from both lockfiles.
+The check also compared the upstream release notes with the ledger for missing IDs.
+
+| Candidate input | SHA-256 |
+| --- | --- |
+| `Cargo.lock` | `b313fe5145094f4134060266ee9505cda145972678a60263434e0317dc2f2eac` |
+| `fuzz/Cargo.lock` | `dfd577848ec70c87b8ece950630c6c700893384804fce940e965a773505043c6` |
+
+The same check rejected the lockfiles at Wetware
+`32d09fd80e60a228775ba57abf9398cc8c5598df` with 50 unresolved findings.
+Consumer and artifact qualification remain with #974. Rerun admission on
+the selected Wetware revision before recording the final #916 disposition.
+
 ## Validation and removal
 
 In the dependency checkout, run the filesystem lifecycle tests:
