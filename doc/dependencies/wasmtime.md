@@ -168,12 +168,11 @@ check result visible. New advisories require an intake review and a ledger edit.
 
 ### R2 candidate evidence, 2026-12-06
 
-The source check accepted #974's candidate
-`07f22883c4acbdbbb406f720a0b7f479fbfb25fd` against upstream
-`4a166e807614dfd4fd21a7deff9b53983e1b7651` (v48.0.11). Both lockfiles at Wetware
-`11868df30b3ab47ab7f5c24b6848c43f089289f8` resolved 30 fork packages each
-to that commit. Of 62 advisories listed
-after v48.0.1, 40 matched upstream source and 10 matched reviewed fork files.
+Wetware merged #977 at `46ff91dc66ace1c4b79423a7c0a0b6b8ceaf9d2f`.
+The root and standalone fuzz lockfiles each resolved 30 fork packages to
+`07f22883c4acbdbbb406f720a0b7f479fbfb25fd`. The source check compared
+the fork with upstream v48.0.11 (`4a166e807614dfd4fd21a7deff9b53983e1b7651`).
+Of 62 advisories listed after v48.0.1, 40 matched upstream source and 10 matched reviewed fork files.
 The remaining 12 affected `wasmtime-wasi-http`, absent from both lockfiles.
 The check also compared the upstream release notes with the ledger for missing IDs.
 
