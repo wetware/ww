@@ -46,7 +46,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       WW_REQUIRE_P3_FIXTURES: "1"
-      WW_CWASM_DIR: /tmp/ww-cwasm
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -108,9 +107,18 @@ jobs:
           test -s "$fixture"
           test "$(sha256sum "$fixture" | awk '{print $1}')" = ba09723183e48f470bd0a02d9c7e8533703f4c7ec5f2808d55281d7cd5a30f8a
 
+      - name: Run focused bounded-pipe trace
+        env:
+          WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm-focused
+        run: |
+          cargo test --locked -p ww --lib \
+            dispatcher::server::tests_streaming::real_output_first_cell_progresses_with_bounded_pipes \
+            -- --exact --nocapture --test-threads=1
+
       - name: Run full ww test binary with bounded-pipe trace
         env:
           WW_TEST_REQUIRE_KUBO: "1"
           WW_USE_PREBUILT_AUTHORITY_PROBE: "1"
+          WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm-full
         run: |
           cargo test --locked -p ww --lib -- --nocapture --test-threads=2
