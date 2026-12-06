@@ -68,47 +68,6 @@ I/O resources resolve from one coherent source graph. The standalone `fuzz`
 workspace repeats the same three patches because it does not inherit the root
 workspace patch table.
 
-## Validation and removal
-
-In the dependency checkout, run the filesystem lifecycle tests:
-
-```sh
-cargo test -p wasmtime-wasi filesystem::
-cargo test -p wasmtime-wasi p3::filesystem::
-```
-
-In Wetware, verify source provenance and the host build:
-
-```sh
-cargo tree --workspace --target all | rg 'wasmtime(-wasi|-wasi-io)? v48\.0\.1'
-cargo check -p cell --locked
-cargo check -p ww --locked
-```
-
-Replace this pin only after an upstream release exposes equivalent scheduler and filesystem lifecycle
-semantics and passes the native P3 lifetime, rejection, resource-table failure,
-and completed-unpolled P2 regressions. Update the three patch entries in both
-`Cargo.toml` and `fuzz/Cargo.toml`, both `Cargo.lock` and `fuzz/Cargo.lock`, and
-this document together.
-
-## Consumer qualification boundary
-
-The consumer regressions cover actual shared-generation child inheritance,
-explicit preserving native duplication, abandoned prepared results, table-full
-installation, independent-generation cleanup, admission and cancellation.
-The native-P3 fixture exercises the production interceptor with isolated staging.
-Its single-worker schedule covers unpolled and queued read, write, and append
-teardown. The test retains the unlinked native file through cleanup, releases the
-worker, drains the queue, and verifies that no backend effect appears afterward.
-Wasmtime's private worker gate separately covers entered native execution, late
-success and failure, status loss, and operation release.
-
-The shared-generation P3 regression opens an image file and keeps the Store
-alive while a queued read reaches the closed root. For accepted reads it closes
-the root immediately after the entry decision, then holds terminal settlement
-across Store destruction and eviction. The error case observes the root's
-recorded failure while the native operation still holds its receipt.
-
 ## Upstream security review
 
 R2 tracks Wasmtime 48 LTS. Upstream maintains each LTS for 24 months and
@@ -204,3 +163,44 @@ The same check rejected the lockfiles at Wetware
 `32d09fd80e60a228775ba57abf9398cc8c5598df` with 50 unresolved findings.
 Consumer and artifact qualification remain with #974. Rerun admission on
 the selected Wetware revision before recording the final #916 disposition.
+
+## Validation and removal
+
+In the dependency checkout, run the filesystem lifecycle tests:
+
+```sh
+cargo test -p wasmtime-wasi filesystem::
+cargo test -p wasmtime-wasi p3::filesystem::
+```
+
+In Wetware, verify source provenance and the host build:
+
+```sh
+cargo tree --workspace --target all | rg 'wasmtime(-wasi|-wasi-io)? v48\.0\.1'
+cargo check -p cell --locked
+cargo check -p ww --locked
+```
+
+Replace this pin only after an upstream release exposes equivalent scheduler and filesystem lifecycle
+semantics and passes the native P3 lifetime, rejection, resource-table failure,
+and completed-unpolled P2 regressions. Update the three patch entries in both
+`Cargo.toml` and `fuzz/Cargo.toml`, both `Cargo.lock` and `fuzz/Cargo.lock`, and
+this document together.
+
+## Consumer qualification boundary
+
+The consumer regressions cover actual shared-generation child inheritance,
+explicit preserving native duplication, abandoned prepared results, table-full
+installation, independent-generation cleanup, admission and cancellation.
+The native-P3 fixture exercises the production interceptor with isolated staging.
+Its single-worker schedule covers unpolled and queued read, write, and append
+teardown. The test retains the unlinked native file through cleanup, releases the
+worker, drains the queue, and verifies that no backend effect appears afterward.
+Wasmtime's private worker gate separately covers entered native execution, late
+success and failure, status loss, and operation release.
+
+The shared-generation P3 regression opens an image file and keeps the Store
+alive while a queued read reaches the closed root. For accepted reads it closes
+the root immediately after the entry decision, then holds terminal settlement
+across Store destruction and eviction. The error case observes the root's
+recorded failure while the native operation still holds its receipt.
