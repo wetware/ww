@@ -131,3 +131,35 @@ alive while a queued read reaches the closed root. For accepted reads it closes
 the root immediately after the entry decision, then holds terminal settlement
 across Store destruction and eviction. The error case observes the root's
 recorded failure while the native operation still holds its receipt.
+
+## 48.0.11 fuel and artifact qualification
+
+The candidate keeps a desired quantum of 1,000,000, an outer allowance of
+10,000, a sparse checkpoint interval of 1,024 and a physical reserve of 1,024.
+On a covered path, the outer allowance plus at most 1,023 units of checkpoint
+debt bounds one outer poll at 11,023 charged units. The bound measures guest
+fuel. Native execution time and time spent waiting have separate budgets.
+
+On ARM64 macOS, the Cell library suite passed 398 tests. The guest result-lowering
+test polled the same pending call before renewing each of six exhausted epochs.
+Both the uninterrupted and suspended runs returned identical bytes and charged
+50,032 units. Lifetime exhaustion remained terminal across epoch grants. The
+100,000 ready-import run recorded a maximum per-poll upper bound of 10,022.
+Two P3 siblings shared one ledger and charged 21,018 in total with either poll driver. Their per-poll upper bound peaked at 10,036.
+Terminal tests retained exact settlement for witnessed returns, lower bounds
+for uncertain traps and parked frames, unavailable balances on failed reads,
+and the no-live-grant disposition. Uncertain residual authority was discarded.
+
+The fork passed 57 fuel tests, 40 epoch interruption tests and the generated
+component adapter regression. Its filesystem library suite passed 155 tests
+with default features and 179 with P3. Standalone fuzz passed
+`cargo check --manifest-path fuzz/Cargo.toml --locked --bins`.
+
+A separate process compiled a module and component with the old fork and
+populated a shared cache. The candidate rejected both serialized artifacts
+with incompatible version 48, then compiled both inputs with zero cache hits
+and two stores. Same-profile round trips succeeded. Changing the interval
+from 1,024 to 256 rejected both serialized inputs. Both regenerated artifacts
+recorded `enable_licm = false` and the full custom fork version. Upgrade incurs
+cold compilation for previously cached code. Timing on dedicated hardware
+remains with [#895](https://github.com/wetware/ww/issues/895).

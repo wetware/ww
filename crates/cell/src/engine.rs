@@ -544,8 +544,7 @@ mod tests {
         unsafe {
             let module_error = wasmtime::Module::deserialize(&current, &module).unwrap_err();
             let component_error = Component::deserialize(&current, &component)
-                .err()
-                .expect("old component version accepted");
+                .expect_err("old component version accepted");
             for error in [module_error, component_error] {
                 assert!(format!("{error:#}").contains("incompatible version"));
             }
