@@ -14,3 +14,8 @@ runs:
       run: bash scripts/check_cargo_lockfiles.sh
     - shell: bash
       run: bash tests/test_cargo_lockfiles.sh
+    - name: Check Wasmtime advisory evidence for both locked graphs
+      shell: bash
+      run: |
+        python3 tests/test_wasmtime_security.py
+        python3 scripts/check_wasmtime_security.py
