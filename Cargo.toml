@@ -52,7 +52,7 @@ tokio = "1.48.0"
 tokio-util = "0.7.17"
 tracing = "0.1"
 tracing-subscriber = "0.3.20"
-wasmtime = "=48.0.1"
+wasmtime = "=48.0.11"
 # v0.62.0 plus cancellation-time wake suppression (upstream wit-bindgen#1740).
 # Retirement gate (#720): doc/rpc-transport.md#wit-bindgen-validation-and-removal.
 wit-bindgen = { version = "=0.62.0", git = "https://github.com/wetware/wit-bindgen", rev = "025f95c294373c73e12eaee335577c81477d5a20" }
@@ -125,7 +125,7 @@ sha2 = "0.10"
 membrane = { package = "wetware-membrane", path = "crates/membrane" }
 cell = { path = "crates/cell", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
-wasmparser = { version = "=0.254.0", default-features = false, features = ["std", "validate", "component-model"] }
+wasmparser = { version = "=0.254.2", default-features = false, features = ["std", "validate", "component-model"] }
 wit-component = "0.244"
 wit-parser = "0.244"
 wat = "1"
@@ -156,6 +156,6 @@ capnp = { git = "https://github.com/wetware/capnproto-rust", rev = "25261268e254
 capnp-rpc = { git = "https://github.com/wetware/capnproto-rust", rev = "25261268e254b2d45283233e7feebe79389a1509" }
 # Filesystem operation lifecycle hooks, sparse fuel checkpoints, and synchronized epoch accounting.
 # Provenance and removal gates: doc/dependencies/wasmtime.md.
-wasmtime = { git = "https://github.com/wetware/wasmtime", rev = "9db1906791e6e270ded613803949861330d2c179" }
-wasmtime-wasi = { git = "https://github.com/wetware/wasmtime", rev = "9db1906791e6e270ded613803949861330d2c179" }
-wasmtime-wasi-io = { git = "https://github.com/wetware/wasmtime", rev = "9db1906791e6e270ded613803949861330d2c179" }
+wasmtime = { git = "https://github.com/wetware/wasmtime", rev = "07f22883c4acbdbbb406f720a0b7f479fbfb25fd" }
+wasmtime-wasi = { git = "https://github.com/wetware/wasmtime", rev = "07f22883c4acbdbbb406f720a0b7f479fbfb25fd" }
+wasmtime-wasi-io = { git = "https://github.com/wetware/wasmtime", rev = "07f22883c4acbdbbb406f720a0b7f479fbfb25fd" }

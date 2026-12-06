@@ -16,7 +16,7 @@ The build lane pins this tuple:
 - `wit-bindgen` 0.62.0 with the exact Wetware cancellation-wake fix
   `025f95c294373c73e12eaee335577c81477d5a20`;
 - `wasm-tools` 1.258.0;
-- Wasmtime 48.0.1 in the host workspace.
+- the Wasmtime fork revision pinned by the [host workspace](../../../doc/dependencies/wasmtime.md).
 
 WASI SDK 34 bundles the pinned `wasm-component-ld` and `wasm-ld`. Download
 [WASI SDK 34](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-34)

@@ -1,13 +1,36 @@
 # Wasmtime dependency patch
 
-Wetware pins `wasmtime`, `wasmtime-wasi`, and `wasmtime-wasi-io` 48.0.1 from
-[wetware/wasmtime](https://github.com/wetware/wasmtime) at
-`9db1906791e6e270ded613803949861330d2c179`. This revision includes the descriptor-factory
-backport at `96e45d8b025aac7a5aea5aa505bd73826996919d`, synchronized fuel in the
-Cranelift epoch slow path, the opt-in sparse fuel checkpoint profile, and
-`Store::fuel_refill_hook_async` for synchronized positive-refill settlement.
-The Cell engine enables the sparse profile with flat operator prices.
-Wasmtime includes the profile version and interval in compiled-code compatibility checks.
+Wetware pins the Wasmtime and WASI 48.0.11 family to
+[`07f22883c4acbdbbb406f720a0b7f479fbfb25fd`](https://github.com/wetware/wasmtime/pull/5).
+On 2026-12-06 the highest published upstream 48 LTS patch was
+[`v48.0.11`](https://github.com/bytecodealliance/wasmtime/releases/tag/v48.0.11),
+commit `4a166e807614dfd4fd21a7deff9b53983e1b7651`. Its December 4 release
+includes the fixes required by [#974](https://github.com/wetware/ww/issues/974).
+The fork integrates that tag with the exact source used by Wetware
+`32d09fd80e60a228775ba57abf9398cc8c5598df`, fork
+`9db1906791e6e270ded613803949861330d2c179`. Both fork inputs are ancestors of
+the new fork. Root and standalone fuzz select Cranelift 0.135.11 and
+`wasmparser` 0.254.2. The independent guest workspaces do not link Wasmtime.
+
+See the [advisory and build applicability matrix](wasmtime-48-advisories.md)
+and [consumer qualification](wasmtime-48-qualification.md).
+
+## Fork patch inventory
+
+| Original fork commits | Disposition on 48.0.11 |
+| --- | --- |
+| `41e8f1925e`, `a05268b1ba`, `31a89a8525` | Retain native operation ownership, completed P2 stream settlement and portable lifecycle tests. Operations call upstream's patched filesystem primitives. |
+| `fe367749da`, `96e45d8b02` | The later descriptor factory backport supersedes the earlier native handle wrapper. Descriptors retain backing generations and admit operations individually. |
+| `71c9703a95`, `9db1906791` | Retain queued P3 stream cancellation, entered native operation settlement and the lifetime-only owner lint rationale. |
+| `f62d9dbc5c` | Retain fuel save and reload across epoch callbacks. |
+| `b2ebd041e6`, `c8aa8dc0d0`, `682425b8fb` | Retain opt-in flat-cost sparse checkpoints, continuation checks, engine compatibility keys and metered/unmetered tests. Upstream now handles call-ref and exception fuel publication and reload in all fuel profiles. The sparse profile checks its balance after the upstream reload. Upstream disables LICM when fuel is enabled. |
+| `f0fef3efba` | Retain the asynchronous positive-refill hook and its tests. |
+| `45c8aba02d`, `8abc2b86c9` | Keep CI branch coverage including the prior pinned branch. Use upstream's cargo-fuzz 0.13.2 workflow in place of the old stable-first install workaround for 0.13.1. |
+
+## Runtime contracts
+
+Update `WASMTIME_ARTIFACT_VERSION` in `crates/cell/src/engine.rs` with each fork pin.
+The Cell engine uses this version to reject artifacts from older engines.
 
 Wasmtime calls the positive-refill hook after its configured yield and before
 returning to the guest. The callback retains exclusive Store access and sees
@@ -80,7 +103,7 @@ cargo test -p wasmtime-wasi p3::filesystem::
 In Wetware, verify source provenance and the host build:
 
 ```sh
-cargo tree --workspace --target all | rg 'wasmtime(-wasi|-wasi-io)? v48\.0\.1'
+cargo tree --workspace --target all | rg 'wasmtime(-wasi|-wasi-io)? v48\.0\.11'
 cargo check -p cell --locked
 cargo check -p ww --locked
 ```

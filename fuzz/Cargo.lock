@@ -203,18 +203,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cap-fs-ext"
-version = "4.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56ff379b70af8e08307a8f65e7040c7301cb4a572538ade16b4984f0da77847f"
-dependencies = [
- "cap-primitives",
- "cap-std",
- "io-lifetimes 3.0.1",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "cap-primitives"
 version = "4.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -330,7 +318,7 @@ dependencies = [
  "tokio",
  "tracing",
  "walkdir",
- "wasmparser 0.254.0",
+ "wasmparser 0.254.2",
  "wasmtime",
  "wasmtime-wasi",
  "wetware-authority",
@@ -467,24 +455,24 @@ dependencies = [
 
 [[package]]
 name = "cranelift-assembler-x64"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "cranelift-assembler-x64-meta",
 ]
 
 [[package]]
 name = "cranelift-assembler-x64-meta"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "cranelift-srcgen",
 ]
 
 [[package]]
 name = "cranelift-bforest"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "cranelift-entity",
  "wasmtime-internal-core",
@@ -492,8 +480,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-bitset"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "serde",
  "serde_derive",
@@ -502,8 +490,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "bumpalo",
  "cranelift-assembler-x64",
@@ -532,8 +520,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen-meta"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "cranelift-assembler-x64-meta",
  "cranelift-codegen-shared",
@@ -544,21 +532,21 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen-shared"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 
 [[package]]
 name = "cranelift-control"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "arbitrary",
 ]
 
 [[package]]
 name = "cranelift-entity"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "cranelift-bitset",
  "serde",
@@ -568,8 +556,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-frontend"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.1",
@@ -580,13 +568,13 @@ dependencies = [
 
 [[package]]
 name = "cranelift-isle"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 
 [[package]]
 name = "cranelift-native"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "cranelift-codegen",
  "libc",
@@ -595,8 +583,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-srcgen"
-version = "0.135.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "0.135.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 
 [[package]]
 name = "crc32fast"
@@ -2052,8 +2040,8 @@ dependencies = [
 
 [[package]]
 name = "pulley-interpreter"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "cranelift-bitset",
  "log",
@@ -2063,8 +2051,8 @@ dependencies = [
 
 [[package]]
 name = "pulley-macros"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2760,7 +2748,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -3166,9 +3154,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-compose"
-version = "0.254.0"
+version = "0.254.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fd717357bff09b5f1ea49aea8ed1cd149b0c521823a1cc70bc2ac16b90b651a"
+checksum = "4c0c1033c10d23d96f40e761ae66cc30c70cea3323a8edfe9159dac42108873f"
 dependencies = [
  "anyhow",
  "heck",
@@ -3176,19 +3164,19 @@ dependencies = [
  "log",
  "petgraph",
  "smallvec",
- "wasm-encoder 0.254.0",
- "wasmparser 0.254.0",
+ "wasm-encoder 0.254.2",
+ "wasmparser 0.254.2",
  "wat",
 ]
 
 [[package]]
 name = "wasm-encoder"
-version = "0.254.0"
+version = "0.254.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09480d646178e5fdd12bb06e812d0af9a3a191dbc9cd697fdc86687beade7393"
+checksum = "ebaca0b540bdb15d195ff34fb23074255948708b8916a11a339ba4513dc61906"
 dependencies = [
  "leb128fmt",
- "wasmparser 0.254.0",
+ "wasmparser 0.254.2",
 ]
 
 [[package]]
@@ -3203,14 +3191,14 @@ dependencies = [
 
 [[package]]
 name = "wasm-metadata"
-version = "0.254.0"
+version = "0.254.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b01df5f3b4ca7881e843f3bc0fb8a3905d79c68692250dcb8e33e698705ccdb6"
+checksum = "5d1880dd9a848aa68f387966256c34ad49abb4607e3cfa35720d2723d0591cd3"
 dependencies = [
  "anyhow",
  "indexmap",
- "wasm-encoder 0.254.0",
- "wasmparser 0.254.0",
+ "wasm-encoder 0.254.2",
+ "wasmparser 0.254.2",
 ]
 
 [[package]]
@@ -3228,9 +3216,9 @@ dependencies = [
 
 [[package]]
 name = "wasmparser"
-version = "0.254.0"
+version = "0.254.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5769a29f799fbab136aaf65b4fe5384cd7d93fe6fc9ba0dcb6c8382a1f16e27"
+checksum = "c5ff8685b587722894b6f25958fc608d315b93b8d23647bfb567664e7006d757"
 dependencies = [
  "bitflags",
  "hashbrown 0.17.1",
@@ -3252,19 +3240,19 @@ dependencies = [
 
 [[package]]
 name = "wasmprinter"
-version = "0.254.0"
+version = "0.254.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64e3ba11e024f504698f87b629b2b66c22a1231758de7607754963f7d198be39"
+checksum = "8b03c8f270f3f384f70f42869b5ff7f6253fe4f0aa8590f7edd332c1943e5f51"
 dependencies = [
  "anyhow",
  "termcolor",
- "wasmparser 0.254.0",
+ "wasmparser 0.254.2",
 ]
 
 [[package]]
 name = "wasmtime"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "addr2line",
  "async-trait",
@@ -3295,8 +3283,8 @@ dependencies = [
  "target-lexicon",
  "tempfile",
  "wasm-compose",
- "wasm-encoder 0.254.0",
- "wasmparser 0.254.0",
+ "wasm-encoder 0.254.2",
+ "wasmparser 0.254.2",
  "wasmtime-environ",
  "wasmtime-internal-cache",
  "wasmtime-internal-component-macro",
@@ -3315,8 +3303,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-environ"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "anyhow",
  "cpp_demangle",
@@ -3336,8 +3324,8 @@ dependencies = [
  "sha2 0.10.9",
  "smallvec",
  "target-lexicon",
- "wasm-encoder 0.254.0",
- "wasmparser 0.254.0",
+ "wasm-encoder 0.254.2",
+ "wasmparser 0.254.2",
  "wasmprinter",
  "wasmtime-internal-component-util",
  "wasmtime-internal-core",
@@ -3345,8 +3333,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-cache"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "base64 0.22.1",
  "directories-next",
@@ -3364,8 +3352,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-component-macro"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "anyhow",
  "proc-macro2",
@@ -3378,13 +3366,13 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-component-util"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 
 [[package]]
 name = "wasmtime-internal-core"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "anyhow",
  "hashbrown 0.17.1",
@@ -3394,8 +3382,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-cranelift"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "cranelift-codegen",
  "cranelift-control",
@@ -3410,7 +3398,7 @@ dependencies = [
  "smallvec",
  "target-lexicon",
  "thiserror 2.0.21",
- "wasmparser 0.254.0",
+ "wasmparser 0.254.2",
  "wasmtime-environ",
  "wasmtime-internal-core",
  "wasmtime-internal-unwinder",
@@ -3419,8 +3407,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-fiber"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "cc",
  "libc",
@@ -3432,8 +3420,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-jit-debug"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "cc",
  "object",
@@ -3443,8 +3431,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-jit-icache-coherence"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "libc",
  "wasmtime-internal-core",
@@ -3453,8 +3441,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-unwinder"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "cranelift-codegen",
  "log",
@@ -3464,8 +3452,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-versioned-export-macros"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3474,8 +3462,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-wit-bindgen"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -3487,17 +3475,17 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-wasi"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "async-trait",
  "bitflags",
  "bytes",
- "cap-fs-ext",
  "cap-primitives",
  "futures",
  "rand 0.10.3",
  "rustix",
+ "rustix-linux-procfs",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -3505,12 +3493,13 @@ dependencies = [
  "wasmtime",
  "wasmtime-wasi-io",
  "windows-sys 0.61.2",
+ "winx",
 ]
 
 [[package]]
 name = "wasmtime-wasi-io"
-version = "48.0.1"
-source = "git+https://github.com/wetware/wasmtime?rev=9db1906791e6e270ded613803949861330d2c179#9db1906791e6e270ded613803949861330d2c179"
+version = "48.0.11"
+source = "git+https://github.com/wetware/wasmtime?rev=07f22883c4acbdbbb406f720a0b7f479fbfb25fd#07f22883c4acbdbbb406f720a0b7f479fbfb25fd"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3867,9 +3856,9 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wit-component"
-version = "0.254.0"
+version = "0.254.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0e65bb94c369b3c4741ce3d1d2704b1fec93db7c540df0e521a097e7ceeb5be"
+checksum = "1c96b3cea6838dbea55173baa56991fcb087896c321b0a770db201e5a0bd3506"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -3878,17 +3867,17 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
- "wasm-encoder 0.254.0",
+ "wasm-encoder 0.254.2",
  "wasm-metadata",
- "wasmparser 0.254.0",
+ "wasmparser 0.254.2",
  "wit-parser",
 ]
 
 [[package]]
 name = "wit-parser"
-version = "0.254.0"
+version = "0.254.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1655131e4f7d3f0cb141f6eca71315ca40eff0f3d4de7cff0a82bacedd8c89b4"
+checksum = "22672d61bfb9df46a16b46ce38522293aee1cc4749fc84a3464ce4083b3d5fd6"
 dependencies = [
  "anyhow",
  "hashbrown 0.17.1",
@@ -3900,7 +3889,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "unicode-ident",
- "wasmparser 0.254.0",
+ "wasmparser 0.254.2",
 ]
 
 [[package]]
