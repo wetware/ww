@@ -192,8 +192,14 @@ async fn real_output_first_cell_progresses_with_bounded_pipes() {
                     probe_request(Body::from(input), "output-first", Some(PIPE_PRESSURE_BYTES)),
                 ),
             )
-            .await
-            .expect("bounded stdin and stdout must make concurrent progress");
+            .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => panic!(
+                    "bounded stdin and stdout must make concurrent progress: {error:?}; {}",
+                    rpc::http_listener::bounded_pipe_diagnostic_snapshot(),
+                ),
+            };
             assert_eq!(response.status(), StatusCode::OK);
             let body = axum::body::to_bytes(response.into_body(), PIPE_PRESSURE_BYTES)
                 .await

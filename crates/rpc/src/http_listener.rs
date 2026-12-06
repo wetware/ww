@@ -18,7 +18,7 @@ use authority::EpochGuard;
 use capnp::capability::Promise;
 use capnp_rpc::pry;
 use futures::{FutureExt, StreamExt};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -31,6 +31,105 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Best-effort cleanup bound for a kill RPC after the response decision is made.
 const WAGI_KILL_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum BoundedPipeEvent {
+    None = 0,
+    HandlerEntry = 1,
+    GuestStart = 2,
+    StdinFirst = 3,
+    StdinProgress = 4,
+    StdinLast = 5,
+    StdoutFirst = 6,
+    StdoutProgress = 7,
+    StdoutLast = 8,
+    GuestExit = 9,
+    HandlerReturn = 10,
+}
+
+impl BoundedPipeEvent {
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::HandlerEntry => "handler_entry",
+            Self::GuestStart => "guest_start",
+            Self::StdinFirst => "stdin_first_progress",
+            Self::StdinProgress => "stdin_progress",
+            Self::StdinLast => "stdin_last_progress",
+            Self::StdoutFirst => "stdout_first_progress",
+            Self::StdoutProgress => "stdout_progress",
+            Self::StdoutLast => "stdout_last_progress",
+            Self::GuestExit => "guest_exit",
+            Self::HandlerReturn => "handler_return",
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::HandlerEntry,
+            2 => Self::GuestStart,
+            3 => Self::StdinFirst,
+            4 => Self::StdinProgress,
+            5 => Self::StdinLast,
+            6 => Self::StdoutFirst,
+            7 => Self::StdoutProgress,
+            8 => Self::StdoutLast,
+            9 => Self::GuestExit,
+            10 => Self::HandlerReturn,
+            _ => Self::None,
+        }
+    }
+}
+
+static BOUNDED_PIPE_EVENT: AtomicU8 = AtomicU8::new(BoundedPipeEvent::None as u8);
+static BOUNDED_PIPE_ELAPSED_US: AtomicU64 = AtomicU64::new(0);
+static BOUNDED_PIPE_STDIN_BYTES: AtomicUsize = AtomicUsize::new(0);
+static BOUNDED_PIPE_STDOUT_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn bounded_pipe_diagnostic_record(
+    started: tokio::time::Instant,
+    event: BoundedPipeEvent,
+    stdin_bytes: Option<usize>,
+    stdout_bytes: Option<usize>,
+) {
+    if let Some(bytes) = stdin_bytes {
+        BOUNDED_PIPE_STDIN_BYTES.store(bytes, Ordering::Relaxed);
+    }
+    if let Some(bytes) = stdout_bytes {
+        BOUNDED_PIPE_STDOUT_BYTES.store(bytes, Ordering::Relaxed);
+    }
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    BOUNDED_PIPE_ELAPSED_US.store(elapsed_us, Ordering::Relaxed);
+    BOUNDED_PIPE_EVENT.store(event as u8, Ordering::Release);
+    eprintln!(
+        "bounded-pipes elapsed_us={elapsed_us} event={} stdin_bytes={} stdout_bytes={}",
+        event.name(),
+        BOUNDED_PIPE_STDIN_BYTES.load(Ordering::Relaxed),
+        BOUNDED_PIPE_STDOUT_BYTES.load(Ordering::Relaxed),
+    );
+}
+
+pub fn bounded_pipe_diagnostic_reset(started: tokio::time::Instant) {
+    BOUNDED_PIPE_STDIN_BYTES.store(0, Ordering::Relaxed);
+    BOUNDED_PIPE_STDOUT_BYTES.store(0, Ordering::Relaxed);
+    bounded_pipe_diagnostic_record(started, BoundedPipeEvent::HandlerEntry, Some(0), Some(0));
+}
+
+pub fn bounded_pipe_diagnostic_handler_return(started: tokio::time::Instant) {
+    bounded_pipe_diagnostic_record(started, BoundedPipeEvent::HandlerReturn, None, None);
+}
+
+pub fn bounded_pipe_diagnostic_snapshot() -> String {
+    let event = BoundedPipeEvent::from_u8(BOUNDED_PIPE_EVENT.load(Ordering::Acquire));
+    format!(
+        "last_event={} elapsed_us={} stdin_bytes={} stdout_bytes={}",
+        event.name(),
+        BOUNDED_PIPE_ELAPSED_US.load(Ordering::Relaxed),
+        BOUNDED_PIPE_STDIN_BYTES.load(Ordering::Relaxed),
+        BOUNDED_PIPE_STDOUT_BYTES.load(Ordering::Relaxed),
+    )
+}
 
 pub struct HttpListenerImpl {
     guard: EpochGuard,
@@ -360,6 +459,11 @@ async fn handle_one_request(
     expiry: impl std::future::Future<Output = ()>,
 ) {
     tokio::pin!(expiry);
+    let diagnostic_started = req
+        .headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("x-wagi-probe") && value == "output-first")
+        .then(|| req.deadline - dispatch::WAGI_REQUEST_TIMEOUT);
     if req.response_tx.is_closed() {
         return;
     }
@@ -434,12 +538,15 @@ async fn handle_one_request(
             }
         },
     };
+    if let Some(started) = diagnostic_started {
+        bounded_pipe_diagnostic_record(started, BoundedPipeEvent::GuestStart, None, None);
+    }
     let response = tokio::select! {
         biased;
         () = response_tx.closed() => None,
         () = &mut expiry => Some(error_response(503, "route expired".into())),
         () = tokio::time::sleep_until(deadline) => Some(request_timeout_response()),
-        result = run_spawned_process(&process, body, body_reservation) => match result {
+        result = run_spawned_process(&process, body, body_reservation, diagnostic_started) => match result {
             Ok(stdout) => {
                 // run_spawned_process observed cleanup through Process.wait.
                 send_response(response_tx, parse_response(&stdout), bytecode_cid);
@@ -574,6 +681,7 @@ async fn run_spawned_process(
     process: &system_capnp::process::Client,
     body: dispatch::CgiBody,
     body_reservation: tokio::sync::OwnedSemaphorePermit,
+    diagnostic_started: Option<tokio::time::Instant>,
 ) -> Result<Vec<u8>, WagiProcessError> {
     let stdin_resp = process.stdin_request().send().promise.await?;
     let stdin = stdin_resp.get()?.get_stream()?;
@@ -582,13 +690,16 @@ async fn run_spawned_process(
 
     // Drive both bounded Cell pipes together. A guest can write stdout before
     // it has consumed all stdin without creating a circular wait in the Host.
-    let upload = write_request_body(stdin, body, body_reservation);
-    let download = read_response_body(stdout);
+    let upload = write_request_body(stdin, body, body_reservation, diagnostic_started);
+    let download = read_response_body(stdout, diagnostic_started);
     let ((), response) = tokio::try_join!(upload, download)?;
 
     // Collect exit code for observability.
     let wait_resp = process.wait_request().send().promise.await?;
     let exit_code = wait_resp.get()?.get_exit_code();
+    if let Some(started) = diagnostic_started {
+        bounded_pipe_diagnostic_record(started, BoundedPipeEvent::GuestExit, None, None);
+    }
     if exit_code != 0 {
         tracing::warn!(
             event_code = crate::observability::EventCode::CellFailed as u16,
@@ -617,9 +728,11 @@ async fn write_request_body(
     stdin: system_capnp::byte_stream::Client,
     mut body: dispatch::CgiBody,
     body_reservation: tokio::sync::OwnedSemaphorePermit,
+    diagnostic_started: Option<tokio::time::Instant>,
 ) -> Result<(), WagiProcessError> {
     let limit = body_reservation.num_permits();
     let mut received = 0usize;
+    let mut written = 0usize;
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(|()| WagiProcessError::InvalidBody)?;
         if chunk.len() > limit - received {
@@ -630,16 +743,34 @@ async fn write_request_body(
             let mut write_req = stdin.write_request();
             write_req.get().set_data(part);
             write_req.send().promise.await?;
+            let first = written == 0;
+            written += part.len();
+            if let Some(started) = diagnostic_started {
+                bounded_pipe_diagnostic_record(
+                    started,
+                    if first {
+                        BoundedPipeEvent::StdinFirst
+                    } else {
+                        BoundedPipeEvent::StdinProgress
+                    },
+                    Some(written),
+                    None,
+                );
+            }
         }
     }
     drop(body);
     drop(body_reservation);
     stdin.close_request().send().promise.await?;
+    if let Some(started) = diagnostic_started {
+        bounded_pipe_diagnostic_record(started, BoundedPipeEvent::StdinLast, Some(written), None);
+    }
     Ok(())
 }
 
 async fn read_response_body(
     stdout: system_capnp::byte_stream::Client,
+    diagnostic_started: Option<tokio::time::Instant>,
 ) -> Result<Vec<u8>, WagiProcessError> {
     let mut response = Vec::new();
     loop {
@@ -648,9 +779,30 @@ async fn read_response_body(
         let read_resp = read_req.send().promise.await?;
         let chunk = read_resp.get()?.get_data()?;
         if chunk.is_empty() {
+            if let Some(started) = diagnostic_started {
+                bounded_pipe_diagnostic_record(
+                    started,
+                    BoundedPipeEvent::StdoutLast,
+                    None,
+                    Some(response.len()),
+                );
+            }
             break;
         }
+        let first = response.is_empty();
         response.extend_from_slice(chunk);
+        if let Some(started) = diagnostic_started {
+            bounded_pipe_diagnostic_record(
+                started,
+                if first {
+                    BoundedPipeEvent::StdoutFirst
+                } else {
+                    BoundedPipeEvent::StdoutProgress
+                },
+                None,
+                Some(response.len()),
+            );
+        }
         if response.len() > MAX_RESPONSE_BYTES {
             return Err(capnp::Error::failed(format!(
                 "cell response exceeded {MAX_RESPONSE_BYTES} bytes"

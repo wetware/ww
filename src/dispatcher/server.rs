@@ -109,6 +109,15 @@ impl WagiState {
 
 /// Axum handler: match path prefix, send request through channel, await response.
 async fn handle_request(State(state): State<WagiState>, request: Request<Body>) -> Response {
+    let diagnostic_started = request
+        .headers()
+        .get("x-wagi-probe")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| *value == "output-first")
+        .map(|_| tokio::time::Instant::now());
+    if let Some(started) = diagnostic_started {
+        rpc::http_listener::bounded_pipe_diagnostic_reset(started);
+    }
     let path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or("").to_string();
     let method = request.method().to_string();
@@ -142,7 +151,8 @@ async fn handle_request(State(state): State<WagiState>, request: Request<Body>) 
         None if request.body().size_hint().exact() == Some(0) => 0,
         None => state.per_request,
     };
-    let deadline = tokio::time::Instant::now() + rpc::dispatch::WAGI_REQUEST_TIMEOUT;
+    let deadline = diagnostic_started.unwrap_or_else(tokio::time::Instant::now)
+        + rpc::dispatch::WAGI_REQUEST_TIMEOUT;
     let Ok(work) = state.work.try_acquire() else {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "WAGI work limit reached");
     };
@@ -200,13 +210,17 @@ async fn handle_request(State(state): State<WagiState>, request: Request<Body>) 
         _ = tokio::time::sleep_until(deadline) => return request_timeout_response(),
         response = response_rx => response,
     };
-    match response {
+    let response = match response {
         Ok(resp) => build_http_response(&resp),
         Err(_) if sender.is_closed() => {
             error_response(StatusCode::SERVICE_UNAVAILABLE, "route handler closed")
         }
         Err(_) => error_response(StatusCode::BAD_GATEWAY, "cell handler dropped response"),
+    };
+    if let Some(started) = diagnostic_started {
+        rpc::http_listener::bounded_pipe_diagnostic_handler_return(started);
     }
+    response
 }
 
 fn request_timeout_response() -> Response {
