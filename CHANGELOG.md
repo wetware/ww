@@ -243,6 +243,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Compile the streaming test fixture through the production
+  `CompilationService` before the request deadline starts. The harness had
+  deferred compilation into `Executor::spawn`, so a cold compile cache could
+  consume the whole ten-second watchdog and time out a healthy bounded pipe.
+
 - Correct the shared-cache descriptor test fixture and check that eviction
   occurs while the child directory descriptor is open.
 
