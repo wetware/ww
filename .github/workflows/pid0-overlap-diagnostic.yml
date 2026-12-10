@@ -1,0 +1,79 @@
+name: PID0 overlap diagnostic
+on:
+  push:
+    branches:
+      - diagnostics/pid0-overlap-9c412934
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      WW_BUILD_GIT_SHA: 9c4129341d14dcd7b5e7b62cdf934541bc60dc11
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify native runner class
+        run: |
+          test "$(uname -m)" = x86_64
+          source /etc/os-release
+          test "$ID:$VERSION_ID" = ubuntu:26.04
+          cat /etc/os-release
+          nproc
+
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: ./.github/actions/setup-capnp
+      - uses: ./.github/actions/setup-foundry
+      - uses: ./.github/actions/setup-kubo
+
+      - name: Restore producer Wasm
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="$RUNNER_TEMP/wasm-artifacts-16393313971.zip"
+          gh api repos/wetware/ww/actions/artifacts/16393313971/zip > "$archive"
+          echo "109db90c4c82de15cdf9064543f8ca88b40593bb662ad6c4bc8710e725a2145a  $archive" | sha256sum --check
+          unzip -o "$archive" std/kernel/bin/main.wasm std/status/bin/status.wasm
+          sha256sum --check <<'SUMS'
+          d708625916a01ccf9a97c294f817fa67f1226e7f6b574e653dafff9af9810b68  std/kernel/bin/main.wasm
+          d10647d23cf49a93ca0f911d39b4685584c5c76fd0229af5804fbbd20d15e4c5  std/status/bin/status.wasm
+          SUMS
+
+      - name: Run one cold PID0 replay
+        env:
+          WW_TEST_REQUIRE_KUBO: "1"
+          WW_REQUIRE_P3_FIXTURES: "1"
+          WW_USE_PREBUILT_AUTHORITY_PROBE: "1"
+        run: |
+          test "$(ipfs version)" = 'ipfs version 0.33.0'
+          export IPFS_PATH="$RUNNER_TEMP/kubo-pid0"
+          export WW_CWASM_DIR
+          WW_CWASM_DIR=$(mktemp -d "$RUNNER_TEMP/ww-cwasm.XXXXXX")
+          ipfs init --profile=test
+          ipfs config Addresses.API /ip4/127.0.0.1/tcp/0
+          ipfs daemon --enable-gc > "$RUNNER_TEMP/kubo-pid0.log" 2>&1 &
+          kubo_pid=$!
+          trap 'kill "$kubo_pid" 2>/dev/null || true' EXIT
+          for _ in {1..30}; do
+            if [[ -s "$IPFS_PATH/api" ]] && ipfs --api="$(cat "$IPFS_PATH/api")" id >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          api=$(cat "$IPFS_PATH/api")
+          ipfs --api="$api" id >/dev/null
+          export WW_TEST_KUBO_ADDR="127.0.0.1:${api##*/tcp/}"
+          cargo test --locked -p ww --test pid0_e2e rust_lifecycle::rust_pid0_rapid_replacement -- --exact --nocapture --test-threads=2

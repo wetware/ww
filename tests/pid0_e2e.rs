@@ -264,7 +264,7 @@ impl RunningNode {
             // Lifecycle assertions parse compact fields without ANSI escapes.
             .env("WW_LOG_FORMAT", "compact")
             // Route lifecycle diagnostics are opt-in; ordinary runs keep them off.
-            .env("RUST_LOG", "ww=info,atom=info,cache=info,cell=info,ipfs=info,membrane=info,rpc=info,stem=info,rpc::http_listener=trace")
+            .env("RUST_LOG", "ww=info,ww::launcher=debug,ww::services=debug,atom=info,cache=info,cell=info,cell::proc=trace,ipfs=info,membrane=info,rpc=info,stem=info,rpc::http_listener=trace")
             .env("NO_COLOR", "1")
             .env("WW_KUBO_WAIT_MAX_SECS", "30")
             // Reuse CI's compiled components across isolated nodes. The metrics
@@ -2314,6 +2314,8 @@ mod rust_lifecycle {
         let status_wasm = required_artifact(STATUS_WASM_PATH);
         let (variant_a, cid_a) = status_variant(&status_wasm, b"variant-a");
         let (variant_b, _cid_b) = status_variant(&status_wasm, b"variant-b");
+        let intermediate_compile_key =
+            format!("key={:02x?}", &blake3::hash(&variant_b).as_bytes()[..8]);
         let (variant_c, cid_c) = status_variant(&status_wasm, b"variant-c");
         let (kubo_addr, client) = require_kubo().await;
         let ipfs = ww::ipfs::HttpClient::new(format!("http://{kubo_addr}"));
@@ -2334,11 +2336,10 @@ mod rust_lifecycle {
         wait_for_ready(&client, &ready_url, &mut node).await;
         assert_status_cell(&client, http_addr, &cid_a, &node).await;
 
-        // Each mined head is polled from finalized-depth chain state. Mine the
-        // intermediate update before the final update to exercise both local
-        // transitions.
+        // Publish the final head as soon as the worker starts the intermediate
+        // status compile. The worker continues without a harness barrier.
         let second = atom.set_head(&epoch2.cid).await;
-        wait_for_log(&mut node, "Advancing deployment epoch", "seq=1").await;
+        wait_for_log(&mut node, "PID0_REPLAY compile_start", &intermediate_compile_key).await;
         let third = atom.set_head(&epoch3.cid).await;
         wait_for_log(&mut node, "Advancing deployment epoch", "seq=2").await;
         assert!(first.block_number < second.block_number);
@@ -2353,7 +2354,9 @@ mod rust_lifecycle {
             node.logs()
         );
 
+        wait_for_log(&mut node, "PID0_REPLAY compile_done", &intermediate_compile_key).await;
         let logs = node.logs();
+        eprintln!("{logs}");
         let seq1 = log_position(&logs, "Advancing deployment epoch", "seq=1");
         let seq2 = log_position(&logs, "Advancing deployment epoch", "seq=2");
         assert!(seq1 < seq2, "host advances must be ordered\n{logs}");

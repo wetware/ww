@@ -322,6 +322,7 @@ impl system_capnp::runtime::Server for RuntimeImpl {
         }
 
         let key = *blake3::hash(&wasm).as_bytes();
+        eprintln!("PID0_REPLAY runtime_load_start epoch={} t={:?} key={:02x?}", self.guard.issued_seq, std::time::SystemTime::now(), &key[..8]);
         let bytecode = Arc::new(wasm);
         let compile_tx = self.compile_tx.clone();
         let engine = self.runtime_engine.engine();
@@ -358,6 +359,7 @@ impl system_capnp::runtime::Server for RuntimeImpl {
                 }
             };
 
+            eprintln!("PID0_REPLAY runtime_load_done epoch={} t={:?} key={:02x?}", server.guard.issued_seq, std::time::SystemTime::now(), &key[..8]);
             results.get().set_executor(executor);
             Ok(())
         })

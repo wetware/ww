@@ -2218,6 +2218,7 @@ impl Proc {
             return self.run_command(pre, initialized, None).await;
         }
         let deadline = tokio::time::Instant::now() + KERNEL_STARTUP_TIMEOUT;
+        tracing::info!("pid0 replay deadline started");
         let (committed, mut ready) = tokio::sync::oneshot::channel();
         let startup = PendingKernelReady {
             deadline,
@@ -2253,6 +2254,9 @@ impl Proc {
             tracing::trace!(grant, "fuel.initial");
         }
 
+        if startup.is_some() {
+            tracing::info!("pid0 replay instantiation entered");
+        }
         let start = std::time::Instant::now();
         let (command, initialize) =
             match tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -2322,6 +2326,7 @@ impl Proc {
         }
 
         if let (Some(initialize), Some(startup)) = (initialize, startup) {
+            tracing::info!("pid0 replay guest initialize entered");
             let (status,) = self
                 .store
                 .run_concurrent(async move |access| initialize.call_concurrent(access, ()).await)
@@ -2337,6 +2342,7 @@ impl Proc {
                     };
                     anyhow::Error::from(error).context(KernelStartupFailure(reason.into()))
                 })?;
+            tracing::info!("pid0 replay guest initialize returned");
             status.map_err(|error| {
                 let message: String = error
                     .message
@@ -2365,6 +2371,7 @@ impl Proc {
                 .map_err(|_| {
                     KernelStartupFailure("PID0 #initialize has no current graft".into())
                 })?;
+            tracing::info!("pid0 replay readiness committed");
             let _ = startup.committed.send(());
         }
         initialized();

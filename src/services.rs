@@ -1033,8 +1033,10 @@ impl Service for CompilationService {
                             };
 
                             let start = std::time::Instant::now();
+                            eprintln!("PID0_REPLAY compile_start t={:?} key={:02x?}", std::time::SystemTime::now(), &job.key.wasm_hash[..8]);
                             let result = cell::engine::compile_component(&job.engine, &job.bytecode)
                                 .map_err(|e| e.to_string());
+                            eprintln!("PID0_REPLAY compile_done t={:?} key={:02x?} elapsed_ms={} ok={}", std::time::SystemTime::now(), &job.key.wasm_hash[..8], start.elapsed().as_millis(), result.is_ok());
                             if let Ok(ref _component) = result {
                                 tracing::trace!(
                                     ?job.key.wasm_hash,
