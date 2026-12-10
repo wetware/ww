@@ -1115,18 +1115,21 @@ impl Service for CompilationService {
                         match maybe_outcome {
                             Some(outcome) => {
                                 if let Some(waiters) = inflight.remove(&outcome.key) {
-                                    match outcome.result {
-                                        Ok(component) => {
-                                            cache.insert(outcome.key, component.clone());
-                                            for waiter in waiters {
-                                                let _ = waiter.send(Ok(component.clone()));
-                                            }
-                                        }
-                                        Err(err) => {
-                                            for waiter in waiters {
-                                                let _ = waiter.send(Err(anyhow::anyhow!(err.clone())));
-                                            }
-                                        }
+                                    if let Ok(ref component) = outcome.result {
+                                        cache.insert(outcome.key, component.clone());
+                                    }
+                                    for waiter in waiters {
+                                        let result = outcome.result.clone().map_err(anyhow::Error::msg);
+                                        let delivery = if waiter.send(result).is_ok() {
+                                            "delivered"
+                                        } else {
+                                            "receiver_dropped"
+                                        };
+                                        eprintln!(
+                                            "PID0_REPLAY compile_delivery t={:?} key={:02x?} outcome={delivery}",
+                                            std::time::SystemTime::now(),
+                                            &outcome.key.wasm_hash[..8],
+                                        );
                                     }
                                 }
                             }

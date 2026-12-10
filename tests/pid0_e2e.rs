@@ -2347,14 +2347,46 @@ mod rust_lifecycle {
 
         wait_for_not_ready(&client, admin_addr, &mut node).await;
         wait_for_ready(&client, &ready_url, &mut node).await;
+        let _ = activated_root(&client, admin_addr, 2).await;
+
+        wait_for_log(
+            &mut node,
+            "PID0_REPLAY compile_delivery",
+            &intermediate_compile_key,
+        )
+        .await;
+        let logs = node.logs();
+        let delivery = logs
+            .lines()
+            .find(|line| {
+                line.contains("PID0_REPLAY compile_delivery")
+                    && line.contains(&intermediate_compile_key)
+            })
+            .expect("generation 2 compile delivery evidence");
+        if delivery.contains("outcome=delivered") {
+            // Replacement follows generation teardown, including root RPC shutdown.
+            wait_for_log(
+                &mut node,
+                "Kernel generation replaced",
+                "new_epoch=2 old_epoch=1",
+            )
+            .await;
+        } else {
+            assert!(delivery.contains("outcome=receiver_dropped"), "{delivery}");
+        }
+
+        eprintln!(
+            "PID0_REPLAY status_request t={:?}",
+            std::time::SystemTime::now(),
+        );
         assert_status_cell(&client, http_addr, &cid_c, &node).await;
+        eprintln!("PID0_REPLAY status_verified cid={cid_c}");
         assert!(
             node.try_wait().is_none(),
             "daemon exited during rapid updates\n{}",
             node.logs()
         );
 
-        wait_for_log(&mut node, "PID0_REPLAY compile_done", &intermediate_compile_key).await;
         let logs = node.logs();
         eprintln!("{logs}");
         let seq1 = log_position(&logs, "Advancing deployment epoch", "seq=1");

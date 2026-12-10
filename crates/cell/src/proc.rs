@@ -2371,7 +2371,13 @@ impl Proc {
                 .map_err(|_| {
                     KernelStartupFailure("PID0 #initialize has no current graft".into())
                 })?;
-            tracing::info!("pid0 replay readiness committed");
+            let startup_elapsed =
+                tokio::time::Instant::now() - (startup.deadline - KERNEL_STARTUP_TIMEOUT);
+            eprintln!(
+                "PID0_REPLAY readiness_committed t={:?} startup_ms={}",
+                std::time::SystemTime::now(),
+                startup_elapsed.as_millis(),
+            );
             let _ = startup.committed.send(());
         }
         initialized();
