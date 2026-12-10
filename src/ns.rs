@@ -157,8 +157,10 @@ pub fn scan_namespace_configs(mount_paths: &[&Path]) -> Result<Vec<NamespaceConf
 /// Resolve namespace configs into IPFS mount paths.
 ///
 /// Accept a direct immutable root from a current signed record for the configured
-/// publisher. Each startup resolves independently. A namespace has no persisted
-/// sequence floor. Only temporary routing failures permit the configured bootstrap.
+/// publisher. Across restarts, the Host remembers each publisher's highest accepted
+/// sequence and its signed value, even after the stored record expires. Before
+/// using a record, the Host rejects a lower sequence or a different value at the
+/// same sequence. Only temporary routing failures permit the configured bootstrap.
 pub async fn resolve_namespaces(
     configs: &[NamespaceConfig],
     ipfs_client: &crate::ipfs::BootClient,
