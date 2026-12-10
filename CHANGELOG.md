@@ -243,6 +243,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Precompile replacement fixtures before testing PID0 route takeover.
+
 - Compile the streaming test fixture through the production
   `CompilationService` before the request deadline starts. The harness had
   deferred compilation into `Executor::spawn`, so a cold compile cache could

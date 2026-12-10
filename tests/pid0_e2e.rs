@@ -2309,6 +2309,121 @@ mod rust_lifecycle {
         );
     }
 
+    const RAPID_REPLACEMENT_FIXTURES_ENV: &str = "WW_TEST_PID0_REPLACEMENT_FIXTURES";
+
+    fn precompile_replacement_fixtures(home: &Path, b: &[u8], c: &[u8]) {
+        let fixtures = tempfile::tempdir().expect("create replacement fixture directory");
+        std::fs::write(fixtures.path().join("b.wasm"), b).expect("write fixture B");
+        std::fs::write(fixtures.path().join("c.wasm"), c).expect("write fixture C");
+
+        // The pinned Wasmtime build includes the current executable's mtime in
+        // the cache namespace. Match ww's mtime on a private copy of this test.
+        let compiler = fixtures.path().join("compile-fixtures");
+        std::fs::copy(
+            std::env::current_exe().expect("locate test executable"),
+            &compiler,
+        )
+        .expect("copy fixture compiler");
+        let host_mtime = std::fs::metadata(ww_bin())
+            .and_then(|metadata| metadata.modified())
+            .expect("read ww executable mtime");
+        std::fs::File::open(&compiler)
+            .and_then(|file| file.set_times(std::fs::FileTimes::new().set_modified(host_mtime)))
+            .expect("match fixture compiler mtime to ww");
+
+        let output = Command::new(&compiler)
+            .args([
+                "--ignored",
+                "--exact",
+                "rust_lifecycle::compile_replacement_fixtures",
+            ])
+            .env(RAPID_REPLACEMENT_FIXTURES_ENV, fixtures.path())
+            .env(cell::engine::CWASM_DIR_ENV, home.join("cwasm"))
+            .env_remove(cell::engine::CWASM_CACHE_MAX_BYTES_ENV)
+            .output()
+            .expect("run production compiler for replacement fixtures");
+        assert!(
+            output.status.success(),
+            "replacement fixture compiler failed: {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "spawned by rust_pid0_rapid_replacement with a private cache"]
+    fn compile_replacement_fixtures() {
+        let fixtures = PathBuf::from(
+            std::env::var_os(RAPID_REPLACEMENT_FIXTURES_ENV)
+                .expect("replacement fixture directory"),
+        );
+        let engine = cell::engine::wasm_engine().expect("create production Wasmtime engine");
+        let metrics = cell::engine::wasmtime_cache_metrics();
+        assert_eq!(
+            metrics.snapshot().state,
+            cell::engine::WasmtimeCacheState::Enabled
+        );
+        assert_eq!(metrics.snapshot().stores, 0);
+        for (index, name) in ["b.wasm", "c.wasm"].into_iter().enumerate() {
+            let bytes = std::fs::read(fixtures.join(name)).expect("read replacement fixture");
+            cell::engine::compile_component(&engine, &bytes).expect("compile replacement fixture");
+            let snapshot = metrics.snapshot();
+            assert_eq!(snapshot.hits, 0, "{name} must start cold");
+            assert_eq!(
+                snapshot.stores,
+                index as u64 + 1,
+                "{name} must populate the cache"
+            );
+        }
+    }
+
+    async fn wait_for_replacement_cache_hits(
+        client: &reqwest::Client,
+        admin_addr: SocketAddr,
+        node: &mut RunningNode,
+        before: &Value,
+    ) -> Value {
+        let counter = |version: &Value, key: &str| {
+            version[key]
+                .as_u64()
+                .unwrap_or_else(|| panic!("missing {key}: {version}"))
+        };
+        let hits = "wasmtime_cache_hits_total";
+        let stores = "wasmtime_cache_stores_total";
+        let compiles = "wasmtime_component_compilations_total";
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        loop {
+            assert!(node.try_wait().is_none(), "Host exited\n{}", node.logs());
+            let after = version(client, admin_addr).await;
+            assert_eq!(after["wasmtime_cache_state"], "enabled");
+            assert_eq!(
+                counter(&after, stores),
+                counter(before, stores),
+                "replacement wrote a cold cache entry\n{}",
+                node.logs()
+            );
+
+            // Each replacement validates the unchanged PID0 component, then
+            // runtime.load compiles the new status component through disk cache.
+            if counter(&after, hits) >= counter(before, hits) + 2 {
+                assert_eq!(
+                    counter(&after, compiles) - counter(before, compiles),
+                    counter(&after, hits) - counter(before, hits),
+                    "every replacement compile must load from the cache"
+                );
+                return after;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "replacement did not load from the prepared cache\n{}",
+                node.logs()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn epoch_burst_driver() {
         let _guard = e2e_lock().await;
         let status_wasm = required_artifact(STATUS_WASM_PATH);
@@ -2328,17 +2443,20 @@ mod rust_lifecycle {
         let listen_addr = unused_addr().await;
         let home = tempfile::tempdir().expect("create isolated burst HOME");
         let (_signing_key, identity_path, _peer_id) = persistent_identity(home.path());
-        let options = epoch_node_options(&epoch1, http_addr, listen_addr, identity_path, &atom);
+        precompile_replacement_fixtures(home.path(), &variant_b, &variant_c);
+        let mut options = epoch_node_options(&epoch1, http_addr, listen_addr, identity_path, &atom);
+        options.private_wasmtime_cache = true;
         let mut node = RunningNode::spawn(home.path(), admin_addr, kubo_addr, &options);
         let ready_url = format!("http://{admin_addr}/readyz");
         wait_for_ready(&client, &ready_url, &mut node).await;
         assert_status_cell(&client, http_addr, &cid_a, &node).await;
 
-        // Each mined head is polled from finalized-depth chain state. Mine the
-        // intermediate update before the final update to exercise both local
-        // transitions.
+        let before_b = version(&client, admin_addr).await;
+        // Publish C once B loads, without waiting for B to serve requests.
         let second = atom.set_head(&epoch2.cid).await;
         wait_for_log(&mut node, "Advancing deployment epoch", "seq=1").await;
+        let before_c =
+            wait_for_replacement_cache_hits(&client, admin_addr, &mut node, &before_b).await;
         let third = atom.set_head(&epoch3.cid).await;
         wait_for_log(&mut node, "Advancing deployment epoch", "seq=2").await;
         assert!(first.block_number < second.block_number);
@@ -2346,7 +2464,18 @@ mod rust_lifecycle {
 
         wait_for_not_ready(&client, admin_addr, &mut node).await;
         wait_for_ready(&client, &ready_url, &mut node).await;
+        let after_c =
+            wait_for_replacement_cache_hits(&client, admin_addr, &mut node, &before_c).await;
         assert_status_cell(&client, http_addr, &cid_c, &node).await;
+        eprintln!(
+            "PID0 replacement cache hits B={} C={}, stores {} -> {}, final CID {cid_c}",
+            before_c["wasmtime_cache_hits_total"].as_u64().unwrap()
+                - before_b["wasmtime_cache_hits_total"].as_u64().unwrap(),
+            after_c["wasmtime_cache_hits_total"].as_u64().unwrap()
+                - before_c["wasmtime_cache_hits_total"].as_u64().unwrap(),
+            before_b["wasmtime_cache_stores_total"],
+            after_c["wasmtime_cache_stores_total"],
+        );
         assert!(
             node.try_wait().is_none(),
             "daemon exited during rapid updates\n{}",
