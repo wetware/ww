@@ -17,15 +17,19 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      WW_BUILD_GIT_SHA: 9c4129341d14dcd7b5e7b62cdf934541bc60dc11
+      WW_BUILD_GIT_SHA: 905c355d9a1837688420d53df5359ae686d96c9a
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
+          ref: ${{ env.WW_BUILD_GIT_SHA }}
           submodules: recursive
           persist-credentials: false
 
       - name: Verify native runner class
         run: |
+          test "$(git rev-parse HEAD)" = "$WW_BUILD_GIT_SHA"
+          git rev-parse HEAD
+          uname -m
           test "$(uname -m)" = x86_64
           source /etc/os-release
           test "$ID:$VERSION_ID" = ubuntu:26.04
@@ -52,12 +56,13 @@ jobs:
           d10647d23cf49a93ca0f911d39b4685584c5c76fd0229af5804fbbd20d15e4c5  std/status/bin/status.wasm
           SUMS
 
-      - name: Run one cold PID0 replay
+      - name: Run rapid replacement at the exact PR head
         env:
           WW_TEST_REQUIRE_KUBO: "1"
           WW_REQUIRE_P3_FIXTURES: "1"
           WW_USE_PREBUILT_AUTHORITY_PROBE: "1"
         run: |
+          set -euo pipefail
           test "$(ipfs version)" = 'ipfs version 0.33.0'
           export IPFS_PATH="$RUNNER_TEMP/kubo-pid0"
           export WW_CWASM_DIR
@@ -76,4 +81,7 @@ jobs:
           api=$(cat "$IPFS_PATH/api")
           ipfs --api="$api" id >/dev/null
           export WW_TEST_KUBO_ADDR="127.0.0.1:${api##*/tcp/}"
-          cargo test --locked -p ww --test pid0_e2e rust_lifecycle::rust_pid0_rapid_replacement -- --exact --nocapture --test-threads=2
+          case_name=rust_lifecycle::rust_pid0_rapid_replacement
+          log="$RUNNER_TEMP/pid0-rapid-replacement.log"
+          cargo test --locked -p ww --test pid0_e2e "$case_name" -- --exact --nocapture --test-threads=2 2>&1 | tee "$log"
+          grep -Fx "test $case_name ... ok" "$log"
