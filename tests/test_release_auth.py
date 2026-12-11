@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -257,6 +258,32 @@ fi
         verifier.write_bytes(verifier.read_bytes() + b'\n# corrupted verifier\n')
         result = self.run_installer()
         self.assertIn('Kubo response exceeds byte limit', result.stderr)
+        self.assertFalse(self.verifier_calls.exists())
+
+    def test_exact_r2_root_uses_independent_candidate_verifier_pin(self):
+        candidate = (self.release / 'bin/ww/linux/x86_64/ww').read_bytes()
+        content = self.installer.read_text()
+        content, count = re.subn(r'^R2_VERIFIER_CID=b[a-z2-7]+$',
+                                 f'R2_VERIFIER_CID={self.release_cid}', content, flags=re.MULTILINE)
+        self.assertEqual(count, 1)
+        pattern = r'("\$R2_VERIFIER_CID"/linux/x86_64\) )verifier_size=\d+; verifier_hash=[0-9a-f]{64}'
+
+        def pin(digest):
+            pinned, count = re.subn(pattern, rf'\g<1>verifier_size={len(candidate)}; verifier_hash={digest}', content)
+            self.assertEqual(count, 1)
+            self.installer.write_text(pinned)
+
+        pin('0' * 64)
+        self.assertIn('Bootstrap verifier checksum mismatch', self.run_installer().stderr)
+        pin(hashlib.sha256(candidate).hexdigest())
+        result = subprocess.run(['sh', str(self.installer), '--release', self.release_cid,
+                                 '--trusted-release-keys', str(self.keys)], env=self.env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), [
+            f'install --release {self.release_cid} --trusted-release-keys {self.keys} --json',
+            '--version',
+        ])
         self.assertFalse(self.verifier_calls.exists())
 
     def test_root_bytes_must_match_requested_cid_before_candidate_fetch(self):
