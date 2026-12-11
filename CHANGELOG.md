@@ -81,6 +81,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Clarified how the Host remembers privileged IPNS publisher history across restarts.
+
 - Reject malformed argument or environment lists at `Executor.spawn` before
   child admission. Valid omitted, empty, and ordered lists remain accepted (#951).
 
