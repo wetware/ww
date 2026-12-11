@@ -57,6 +57,7 @@ esac
         self.script('ipfs', '''printf '%s\n' "$*" >> "$TEST_TRANSPORT"
 case "$1" in
 id) exit "${TEST_ID_STATUS:-0}" ;;
+swarm) [ "$2" = peers ] || exit 91; exit "${TEST_ID_STATUS:-0}" ;;
 name)
   [ "$*" = "name get $TEST_RELEASE_NAME" ] || exit 91
   cat "$TEST_DISCOVERY"
@@ -215,6 +216,20 @@ fi
                 self.run_installer(success=True)
                 self.assertEqual(self.calls.read_text().splitlines(), ['--version'])
                 self.calls.unlink()
+
+    def test_selects_later_openssl_for_manifest_verification(self):
+        self.script('openssl', "echo 'LibreSSL 3.3.6'\n")
+        self.run_installer(verify=True, success=True)
+
+    def test_selects_later_openssl_for_install(self):
+        self.script('openssl', "echo 'LibreSSL 3.3.6'\n")
+        self.run_installer(success=True)
+
+    def test_rejects_openssl_that_accepts_invalid_signatures(self):
+        self.script('openssl', """if [ "$1" = version ]; then echo 'OpenSSL 3.0.0'; fi
+exit 0
+""")
+        self.run_installer(verify=True, success=True)
 
     def substituted_release(self, original_root):
         # A and B are different releases signed by the SAME trusted publisher.
@@ -708,7 +723,9 @@ exec "$TEST_ORIGINAL_IPFS" "$@"
 
     def test_shell_idle_deadline_reaps_kubo_and_removes_staging(self):
         self.slow_manifest('idle')
-        self.assertIn('no-progress deadline', self.run_installer().stderr)
+        result = self.run_installer()
+        self.assertIn('no-progress deadline', result.stderr)
+        self.assertIn('IPFS daemon is running and connected', result.stderr)
         self.assert_transfer_cleanup()
 
     def test_shell_total_deadline_reaps_progressing_kubo_and_removes_staging(self):
@@ -753,8 +770,9 @@ exec "$TEST_ORIGINAL_IPFS" "$@"
     def test_automatic_discovery_requires_kubo_and_supported_platform(self):
         installer = self.automatic_fixture()
         self.env['TEST_ID_STATUS'] = '1'
-        self.auto_install(installer)
-        self.assertEqual(['id'], self.transport.read_text().splitlines())
+        result = self.auto_install(installer)
+        self.assertIn('IPFS is unavailable or offline', result.stderr)
+        self.assertEqual(['swarm peers'], self.transport.read_text().splitlines())
         self.transport.unlink()
         self.env.update(TEST_ID_STATUS='0', TEST_ARCH='riscv64')
         result = self.auto_install(installer)
@@ -964,7 +982,7 @@ with urllib.request.urlopen(req, timeout=10) as response:
                     f'upgrade --recover-only --release {self.release_cid} '
                     f'--timeout-secs 15 --trusted-release-keys {self.keys}'])
                 self.assertEqual(self.transport.read_text().splitlines(), [
-                    'id', f'cat /ipfs/{self.release_cid}/CHECKSUMS.txt --progress=false',
+                    'swarm peers', f'cat /ipfs/{self.release_cid}/CHECKSUMS.txt --progress=false',
                     f'cat /ipfs/{self.release_cid}/CHECKSUMS.txt.sig --progress=false',
                     f'block get {self.release_cid}',
                     f'cat /ipfs/{self.release_cid}/bin/ww/{path}/ww --progress=false'])
