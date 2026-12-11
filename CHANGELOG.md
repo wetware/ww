@@ -83,6 +83,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Clarified how the Host remembers privileged IPNS publisher history across restarts.
 
+- Find a usable OpenSSL 3 or later installation for release verification,
+  including Homebrew locations, and improve feedback when IPFS is offline or
+  a transfer stalls (#988).
+
 - Reject malformed argument or environment lists at `Executor.spawn` before
   child admission. Valid omitted, empty, and ordered lists remain accepted (#951).
 
