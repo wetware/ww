@@ -243,6 +243,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Use the independently pinned v0.2.0 verifier when installing the published
+  v0.2.0 release, so its native installer checks the boot-v2 kernel contract.
+
 - Precompile replacement fixtures before testing PID0 route takeover.
 
 - Compile the streaming test fixture through the production

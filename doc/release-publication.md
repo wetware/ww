@@ -151,7 +151,7 @@ erase either floor. Explicit historical selection authenticates and checks
 compatibility without updating channel freshness state.
 
 The shell bootstrap authenticates the signed IPNS record and the selected
-manifest. A pinned R1 verifier authenticates the typed descriptor, checks
+manifest. The independently pinned verifier authenticates the typed descriptor, checks
 compatibility, and verifies all installable bytes. Fresh installation creates
 no consumer watermark. See [installation](installation.md).
 

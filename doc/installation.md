@@ -38,12 +38,14 @@ The shell authenticates the manifest, binds it to the requested transport root,
 and verifies SHA-256 for the staged Host, kernel, and status files. When the
 root links a release descriptor, the shell authenticates its binding and uses
 the selected artifacts' sizes as exact streaming limits. Automatic installation
-also checks the descriptor channel. The HTTPS installer pins the size and SHA-256 of an independently verified R1 verifier for each
-platform. For a subsequent release, the installer retrieves the verifier from
-the immutable R1 root. R1 must therefore remain available. The pinned verifier
-runs `ww install --release`, authenticates the typed descriptor, selects the
-compatible Host and FHS, and checks the reconstructed bytes before installation.
-The installer runs the installed Host with `--version` as a final check. The success summary shows the installation location and the full release CID.
+also checks the descriptor channel. The HTTPS installer independently pins the
+verifier's immutable root, executable size, and SHA-256 for each platform. The
+published v0.2.0 root selects its pinned R2 Host. Other roots use the R1 verifier
+from the immutable R1 root. The selected verifier runs `ww install --release`
+to authenticate the typed descriptor, verify the Host and FHS bytes, and check
+kernel compatibility before writing the installation. Host readiness is checked
+during `ww boot` after PID0 initialization. The installer finishes by running
+`ww --version` and reporting the full installed release CID.
 
 The shell hands the authenticated package to `ww install`. Installation writes
 `~/.ww/bin/ww`, `~/.ww/fhs/boot/kernel.wasm`, `~/.ww/fhs/bin/status.wasm`, and a
@@ -65,7 +67,7 @@ The shell stages bytes with the configured `ipfs` CLI. Native installation and
 recovery use the Kubo HTTP endpoint selected by `--ipfs-url`, then `IPFS_API`,
 then `http://localhost:5001`. During shell installation or recovery, a temporary
 loopback listener forwards native release reads to that endpoint. This also applies
-the deadlines to the independently pinned R1 verifier. Configure the shell's
+the deadlines to the independently pinned verifier. Configure the shell's
 `ipfs` CLI separately when using a nondefault Kubo:
 
 ```sh

@@ -37,8 +37,8 @@ The installer never obtains a key from release content.
 Explicit selection, recovery, and offline manifest verification require an
 external keyring.
 
-The installer distributes the release key, expected IPNS identity, and four R1
-verifier digests over HTTPS.
+The installer distributes the release key, expected IPNS identity, and
+per-platform R1 and R2 verifier pins over HTTPS.
 Compromise of the HTTPS origin, redirect target, or reviewed installer can
 replace both verification code and key. The installer requires OpenSSL 3.x or 4.x with
 Ed25519 support. Unsupported OpenSSL/LibreSSL fails closed. On macOS, place a
@@ -175,7 +175,9 @@ The frozen binding order is:
 schema, and manifest artifact bindings. Selection checks platform and Host/PID0
 compatibility. Artifact verification checks exact reconstructed bytes before use.
 After the shell authenticates the staged manifest and payloads,
-the pinned R1 verifier authenticates and interprets the typed descriptor before installation.
+the independently pinned verifier authenticates and interprets the typed
+descriptor before installation. The published v0.2.0 root selects its pinned R2
+Host. Other roots use the R1 verifier.
 Zero-argument bootstrap verifies the raw IPNS record locally. A first-time
 consumer can accept an older valid record and has no global freshness proof.
 
