@@ -18,6 +18,7 @@ KEYS_EXPLICIT=false
 TRUSTED_RELEASE_KEYS=/etc/wetware/release-keys
 VERIFY_MANIFEST=""
 VERIFY_SIGNATURE=""
+OPENSSL=""
 WW_HOME="${HOME}/.ww"
 # The cleanup trap owns only directories created by this invocation.
 WW_TMPDIR=""
@@ -118,7 +119,7 @@ with open(input_path, "rb") as source, selectors.DefaultSelector() as selector:
             if now >= start + total_seconds:
                 sys.exit("Kubo transfer exceeded total deadline")
             if now >= idle_until:
-                sys.exit("Kubo transfer exceeded no-progress deadline")
+                sys.exit("Kubo transfer exceeded no-progress deadline. Check that the IPFS daemon is running and connected, and that the content is available.")
             timeout = min(start + total_seconds - now, idle_until - now, 1)
             # A command can close stdout before exiting or stall after EOF.
             if not selector.get_map():
@@ -241,14 +242,54 @@ reject_weak_point() {
 
 # Authenticate exact bytes before parsing any checksum. This verification mode
 # also serves the publisher; the downloaded installer is never a trust anchor.
+try_openssl() {
+  candidate=$1
+  [ -x "$candidate" ] || return 1
+  version=$("$candidate" version 2>/dev/null) || return 1
+  case "$version" in 'OpenSSL '*) version=${version#OpenSSL } ;; *) return 1 ;; esac
+  major=${version%%.*}
+  case "$major" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$major" -ge 3 ] 2>/dev/null || return 1
+  printf '%s' 'MCowBQYDK2VwAyEAPUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=' \
+    | "$candidate" base64 -d -A > "$WW_TMPDIR/probe-key" || return 1
+  printf '%s' 'kqAJqfDUyrhyDoILX2QlQKKye1QWUD+Ps3YiI+vbadoIWsHkPhWZbkWPNhPQ8R2MOHsurrQwKu6wDSkWErsMAA==' \
+    | "$candidate" base64 -d -A > "$WW_TMPDIR/probe-signature" || return 1
+  printf '\162' > "$WW_TMPDIR/probe-message"
+  "$candidate" pkeyutl -verify -pubin -keyform DER -inkey "$WW_TMPDIR/probe-key" \
+    -rawin -in "$WW_TMPDIR/probe-message" -sigfile "$WW_TMPDIR/probe-signature" >/dev/null 2>&1 || return 1
+  printf '\163' > "$WW_TMPDIR/probe-message"
+  if "$candidate" pkeyutl -verify -pubin -keyform DER -inkey "$WW_TMPDIR/probe-key" \
+    -rawin -in "$WW_TMPDIR/probe-message" -sigfile "$WW_TMPDIR/probe-signature" >/dev/null 2>&1; then
+    return 1
+  fi
+  OPENSSL=$candidate
+}
+
+select_openssl() {
+  remaining_path=$PATH:
+  while [ -n "$remaining_path" ]; do
+    directory=${remaining_path%%:*}
+    remaining_path=${remaining_path#*:}
+    [ -n "$directory" ] || directory=.
+    if try_openssl "$directory/openssl"; then break; fi
+  done
+  if [ -z "$OPENSSL" ] && command -v brew >/dev/null 2>&1; then
+    brew_prefix=$(brew --prefix openssl@3 2>/dev/null) || brew_prefix=""
+    if [ -n "$brew_prefix" ]; then try_openssl "$brew_prefix/bin/openssl" || :; fi
+  fi
+  if [ -z "$OPENSSL" ]; then
+    for candidate_path in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+      if try_openssl "$candidate_path"; then break; fi
+    done
+  fi
+  [ -n "$OPENSSL" ] || die "OpenSSL 3 or later with Ed25519 support is required" \
+    "Install OpenSSL or add its bin directory to PATH."
+}
+
 verify_manifest() {
   manifest=$1
   signature=$2
-  command -v openssl >/dev/null 2>&1 || die "OpenSSL 3 or later is required"
-  case "$(openssl version)" in
-    'OpenSSL 3.'*|'OpenSSL 4.'*) ;;
-    *) die "OpenSSL 3 or later with Ed25519 support is required" ;;
-  esac
+  select_openssl
   [ -f "$manifest" ] && [ -s "$manifest" ] || die "Missing release manifest"
   [ "$(wc -c < "$manifest")" -le 1048576 ] || die "Release manifest exceeds 1 MiB"
   [ -f "$signature" ] && [ "$(wc -c < "$signature")" -eq 64 ] || die "Missing or malformed Ed25519 signature"
@@ -272,12 +313,12 @@ verify_manifest() {
   reject_weak_point "$signature_r"
   authenticated=false
   while IFS= read -r key; do
-    printf '%s' "$key" | openssl base64 -d -A > "$WW_TMPDIR/key.der" || die "Malformed release key"
-    canonical=$(openssl base64 -A < "$WW_TMPDIR/key.der")
+    printf '%s' "$key" | "$OPENSSL" base64 -d -A > "$WW_TMPDIR/key.der" || die "Malformed release key"
+    canonical=$("$OPENSSL" base64 -A < "$WW_TMPDIR/key.der")
     [ "$key" = "$canonical" ] || die "Noncanonical release key"
     der_hex=$(od -An -v -tx1 "$WW_TMPDIR/key.der" | tr -d ' \n')
     reject_weak_point "${der_hex#302a300506032b6570032100}"
-    if openssl pkeyutl -verify -pubin -keyform DER -inkey "$WW_TMPDIR/key.der" \
+    if "$OPENSSL" pkeyutl -verify -pubin -keyform DER -inkey "$WW_TMPDIR/key.der" \
         -rawin -in "$manifest" -sigfile "$signature" >/dev/null 2>&1; then
       authenticated=true
     fi
@@ -312,7 +353,7 @@ verify_release_binding() {
   # Encode the fixed CIDv1 / DAG-PB / SHA-256 profile locally. Comparing the
   # entire canonical string also rejects other codecs and nonzero base32 padding.
   printf '\001\160\022\040' > "$WW_TMPDIR/root-cid"
-  openssl dgst -sha256 -binary "$WW_TMPDIR/release-root" >> "$WW_TMPDIR/root-cid" \
+  "$OPENSSL" dgst -sha256 -binary "$WW_TMPDIR/release-root" >> "$WW_TMPDIR/root-cid" \
     || die "Could not hash release root"
   od -An -v -tu1 "$WW_TMPDIR/root-cid" > "$WW_TMPDIR/root-cid-bytes" \
     || die "Could not read release root CID"
@@ -330,7 +371,7 @@ verify_release_binding() {
     END { if (bits) printf "%s", substr(alphabet, value*2^(5-bits)+1, 1) }
   ' "$WW_TMPDIR/root-cid-bytes") || die "Could not encode release root CID"
   [ "$actual_cid" = "$RELEASE_CID" ] || die "Release root CID mismatch"
-  openssl dgst -sha256 -binary "$WW_TMPDIR/CHECKSUMS.txt" > "$WW_TMPDIR/manifest-digest" \
+  "$OPENSSL" dgst -sha256 -binary "$WW_TMPDIR/CHECKSUMS.txt" > "$WW_TMPDIR/manifest-digest" \
     || die "Could not hash release manifest"
   manifest_digest=$(od -An -v -tx1 "$WW_TMPDIR/manifest-digest" | tr -d ' \n')
   od -An -v -tu1 "$WW_TMPDIR/release-root" > "$WW_TMPDIR/root-bytes" \
@@ -492,10 +533,10 @@ if ! command -v ipfs >/dev/null 2>&1; then
     "  https://docs.ipfs.tech/install/"
 fi
 
-if ! fetch_bounded 1048576 id >/dev/null 2>&1; then
-  die "IPFS daemon not running" \
-    "Start it with: ipfs daemon &" \
-    "Install Kubo:  https://docs.ipfs.tech/install/"
+if ! fetch_bounded 1048576 swarm peers >/dev/null 2>&1; then
+  die "IPFS is unavailable or offline" \
+    "Start IPFS Desktop or run: ipfs daemon" \
+    "Check your Kubo connection and try again."
 fi
 
 # --- Header ---
