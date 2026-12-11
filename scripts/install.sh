@@ -1,9 +1,10 @@
 #!/bin/sh
 # Parse the complete installer before starting a piped installation.
 {
-# Independently distributed installer. Review these R1 values together when
-# qualifying a new bootstrap release. Never load them from the release tree.
+# Independently distributed installer. Review these discovery and verifier
+# values together when qualifying a release. Never load them from the release tree.
 BOOTSTRAP_CID=bafybeihdekx4kiimojt7l3qcl52xwrwiuukst4556ongnacbo4ulj4aqpi
+R2_VERIFIER_CID=bafybeid4hrm4ydmvwbqcolng7eyztrlhmyen4bey47gzizkcmxonobdz5a
 RELEASE_IPNS=k51qzi5uqu5dgbw6eyddak3ozm2p2zwet8skgn8qzbwzb90d5obsnnwimvp14i
 BOOTSTRAP_KEY=MCowBQYDK2VwAyEAwZP5U1kng72CiZOgyDgkv8hiAshVDNxsf7PAunCO1EY=
 set -eu
@@ -1084,21 +1085,29 @@ fetch_verified "fhs/boot/kernel.wasm" "${WW_TMPDIR}/fhs/boot/kernel.wasm" 268435
 fetch_verified "fhs/bin/status.wasm" "${WW_TMPDIR}/fhs/bin/status.wasm" 268435456
 status '✓' 'FHS verified'
 
-# These hashes and byte counts match the pinned R1 descriptor. The
-# selected release cannot choose the executable that validates its descriptor.
-case "$OS_NAME/$ARCH_NAME" in
-  linux/aarch64) verifier_size=41957528; verifier_hash=b69bc0047fad1e69de8b3cf55f0c4b66cfbd6c54d7973a3e89b4db485227b927 ;;
-  linux/x86_64) verifier_size=41652968; verifier_hash=edb12cd48e34cf13d60eeb9ac3b3789196a1f6d5e26a8b52a269a0952e42a9d8 ;;
-  macos/aarch64) verifier_size=33857712; verifier_hash=1fd3a88757d8a1068c0ead50b4b2b535af580ad3c51375ea423d7d069e473e84 ;;
-  macos/x86_64) verifier_size=36847256; verifier_hash=34d105775e63b9c6223414c8ee18b2f0ab1153ab51994ef37cbd6b2a13df4fb0 ;;
+# Independently reviewed verifier bytes. Only the exact R2 root selects
+# the R2 Host, whose native installer validates the boot-v2 kernel contract.
+verifier_root=$BOOTSTRAP_CID
+if [ "$RELEASE_CID" = "$R2_VERIFIER_CID" ]; then
+  verifier_root=$R2_VERIFIER_CID
+fi
+case "$verifier_root/$OS_NAME/$ARCH_NAME" in
+  "$R2_VERIFIER_CID"/linux/aarch64) verifier_size=42120264; verifier_hash=b39d05dd5d8c3c53bea745fc00d4c01eba01da1d1c6c978797d26af2af2bb52e ;;
+  "$R2_VERIFIER_CID"/linux/x86_64) verifier_size=41980128; verifier_hash=d8b379cfc9604a263c2d19df6869f0f8652684e585ca236e8cd08bd49ca304d9 ;;
+  "$R2_VERIFIER_CID"/macos/aarch64) verifier_size=33748832; verifier_hash=848df3e2da4b68ed1835a5623e0f640306eb5be77a16abd2757afb2ae1a61c3b ;;
+  "$R2_VERIFIER_CID"/macos/x86_64) verifier_size=37288312; verifier_hash=44c3b18ae98701841277840afa44a33ec6eee66f152bb118d4e0ea2952b7a46e ;;
+  "$BOOTSTRAP_CID"/linux/aarch64) verifier_size=41957528; verifier_hash=b69bc0047fad1e69de8b3cf55f0c4b66cfbd6c54d7973a3e89b4db485227b927 ;;
+  "$BOOTSTRAP_CID"/linux/x86_64) verifier_size=41652968; verifier_hash=edb12cd48e34cf13d60eeb9ac3b3789196a1f6d5e26a8b52a269a0952e42a9d8 ;;
+  "$BOOTSTRAP_CID"/macos/aarch64) verifier_size=33857712; verifier_hash=1fd3a88757d8a1068c0ead50b4b2b535af580ad3c51375ea423d7d069e473e84 ;;
+  "$BOOTSTRAP_CID"/macos/x86_64) verifier_size=36847256; verifier_hash=34d105775e63b9c6223414c8ee18b2f0ab1153ab51994ef37cbd6b2a13df4fb0 ;;
 esac
 verifier=$WW_TMPDIR/ww
-if [ "$RELEASE_CID" != "$BOOTSTRAP_CID" ]; then
-  verifier=$WW_TMPDIR/r1-verifier
-  fetch_bounded "$verifier_size" cat "/ipfs/$BOOTSTRAP_CID/$BIN_PATH" --progress="$show_progress" > "$verifier" || die "Could not fetch R1 verifier"
+if [ "$RELEASE_CID" != "$verifier_root" ]; then
+  verifier=$WW_TMPDIR/bootstrap-verifier
+  fetch_bounded "$verifier_size" cat "/ipfs/$verifier_root/$BIN_PATH" --progress="$show_progress" > "$verifier" || die "Could not fetch bootstrap verifier"
 fi
-[ "$(wc -c < "$verifier")" -eq "$verifier_size" ] || die "R1 verifier size mismatch"
-[ "$(file_sha256 "$verifier")" = "$verifier_hash" ] || die "R1 verifier checksum mismatch"
+[ "$(wc -c < "$verifier")" -eq "$verifier_size" ] || die "Bootstrap verifier size mismatch"
+[ "$(file_sha256 "$verifier")" = "$verifier_hash" ] || die "Bootstrap verifier checksum mismatch"
 chmod +x "$verifier"
 # The pinned verifier reports warnings separately from changed files and digests.
 report=$WW_TMPDIR/install-report.json
