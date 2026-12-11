@@ -17,39 +17,11 @@ resource-level filtering remain separate, application-level designs. Least
 privilege is enforced by the runtime, not delegated to a prompt or to the
 model running inside the cell.
 
-## Run an authenticated release
+## Install and boot Wetware
 
-The canonical installer command for macOS and GNU/Linux on ARM64 and x86-64 is:
-
-```sh
-curl -fsSL https://wetware.run/install.sh | sh
-```
-
-**Deployment pending.** The public redirect still serves the explicit-CID installer at
-`2842c69d3fdb1fe52da492358175e257bbd4b01d`. To use zero-argument installation
-before cutover, run `sh scripts/install.sh` from this reviewed revision.
-Install Kubo, start its daemon, and put Python 3 and OpenSSL 3.x or 4.x on
-`PATH`. See [installation and trust](doc/installation.md).
-
-```sh
-# Start in the foreground; query /status from another terminal.
-"$HOME/.ww/bin/ww" boot --http-listen 127.0.0.1:2080
-# In another terminal: curl http://localhost:2080/status
-```
-
-```json
-{
-  "status":       "ok",
-  "version":      "0.1.0",
-  "peer_id":      "12D3KooWRLf8DAFsNfbv3s2DjRMbUuPc8AYdcBfokZbz6kJ2aUss",
-  "listen_addrs": ["/ip4/127.0.0.1/tcp/2025", "/ip6/::1/tcp/2025", ...],
-  "peer_count":   216
-}
-```
-
-The status request reaches a WebAssembly cell running inside the Host. The
-default Rust kernel installs this composition directly. The cell receives a
-narrow `Membrane` containing only `peerId` and `Stat`.
+Follow the [v0.2.0 quickstart](doc/tutorials/first-host.md) to install a signed
+release, start a Host, and query its bundled status Cell. For platform details,
+trust configuration, and recovery, see [installation](doc/installation.md).
 
 ## Features
 
@@ -59,9 +31,7 @@ narrow `Membrane` containing only `peerId` and `Stat`.
 - **WASM cell scale.** ~10ms spawn, KB-scale binaries, language-agnostic via native `wasm32-wasip3` components. Per-call sandboxing is only feasible because cells are cheap; microVM cold-start is too slow for that.
 - **P2P capability sharing.** A cell can export a typed capability to a peer over libp2p. Service names locate a stream; they do not authorize its caller. A deployer can publish a `Terminal` that authenticates a login identity and issues only the method authority selected for that identity.
 
-## Quickstart
-
-### Install
+## Install an explicit release or build from source
 
 To select an immutable release explicitly, supply its CID and a provisioned
 public keyring:

@@ -6,12 +6,14 @@ The canonical installation command is:
 curl -fsSL https://wetware.run/install.sh | sh
 ```
 
-The public redirect still serves the explicit-CID installer pending review and
-deployment approval. Use `sh scripts/install.sh` from this revision to run the
-candidate locally. Both paths require a configured Kubo CLI and running daemon,
-Python 3, and OpenSSL 3.x or 4.x. Use a Kubo version that supports
-`ipfs name get` and `ipfs name inspect --verify`, such as 0.43.1. On macOS, check `openssl version` if the
-system provides LibreSSL. The R1 Linux verifier requires glibc 2.39 on ARM64 and glibc 2.38 on x86-64.
+The HTTPS endpoint redirects to a reviewed, immutable installer script. With
+no arguments the installer discovers the published release through signed IPNS.
+The [first Host tutorial](tutorials/first-host.md) walks through installation
+and foreground startup. The installer requires a configured Kubo CLI and a
+running daemon, Python 3, and OpenSSL 3.x or 4.x. Use a Kubo version that supports
+`ipfs name get` and `ipfs name inspect --verify`, such as 0.43.1. On macOS, check
+`openssl version` if the system provides LibreSSL. When selected, the R1 Linux
+verifier requires glibc 2.39 on ARM64 and glibc 2.38 on x86-64.
 
 The installer fetches the signed record for the fixed `ww-release` IPNS
 identity with `ipfs name get`. Local Kubo inspects the signature and validity
