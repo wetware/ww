@@ -59,7 +59,8 @@ def validate_hosts(artifacts, revision, run, attempt):
             raise ValueError(f'invalid checksum inventory: {name}')
         if (root / 'REVISION').read_text() != revision + '\n' or json.loads((root / 'PROVENANCE.json').read_bytes()) != provenance(revision, run, attempt, target):
             raise ValueError(f'stale or substituted producer identity: {name}')
-        if not {'ww', 'REVISION', 'PROVENANCE.json', 'fhs/boot/kernel.wasm', 'fhs/bin/status.wasm'} <= files.keys():
+        if not {'ww', 'REVISION', 'PROVENANCE.json', 'fhs/boot/kernel.wasm',
+                'fhs/bin/status.wasm', 'fhs/bin/welcome.wasm'} <= files.keys():
             raise ValueError(f'missing Host/FHS inputs: {name}')
         if any(p not in ('ww', 'REVISION', 'PROVENANCE.json') and not p.startswith('fhs/') for p in files):
             raise ValueError(f'unexpected Host input: {name}')

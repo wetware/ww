@@ -69,6 +69,7 @@ fn setup(home: &Path, old: &[u8], executable_gid: Option<u32>) -> Result<()> {
     std::fs::write(ww.join("identity"), identity.stdout)?;
     std::fs::set_permissions(ww.join("identity"), std::fs::Permissions::from_mode(0o600))?;
     let receipt = Receipt {
+        welcome: None,
         version: 2,
         hashes: [
             blake3::hash(old).to_hex().to_string(),

@@ -9,6 +9,7 @@ wasm_tools="${WASM_TOOLS:-wasm-tools}"
 command_artifacts=(
   std/kernel/bin/main.wasm
   std/status/bin/status.wasm
+  examples/welcome/bin/welcome.wasm
   examples/chess/bin/chess-demo.wasm
   examples/counter/bin/counter.wasm
   examples/discovery/bin/discovery.wasm
@@ -29,21 +30,21 @@ for artifact in "${command_artifacts[@]}"; do
   "$wasm_tools" validate --features all "$artifact"
   component_wit="$("$wasm_tools" component wit "$artifact")"
 
-  if printf '%s\n' "$component_wit" | grep -Eq 'wasi:[^[:space:];]*@0\.2\.'; then
+  if grep -Eq 'wasi:[^[:space:];]*@0\.2\.' <<< "$component_wit"; then
     echo "$artifact contains a WASI 0.2 reference" >&2
     exit 1
   fi
-  if printf '%s\n' "$component_wit" | grep -Eq '(^|[[:space:]])wasi:sockets[/@:]'; then
+  if grep -Eq '(^|[[:space:]])wasi:sockets[/@:]' <<< "$component_wit"; then
     echo "$artifact unexpectedly imports WASI sockets" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$component_wit" | grep -Eq \
-    '^[[:space:]]*export[[:space:]]+wasi:cli/run@0\.3\.0;'; then
+  if ! grep -Eq \
+    '^[[:space:]]*export[[:space:]]+wasi:cli/run@0\.3\.0;' <<< "$component_wit"; then
     echo "$artifact does not export wasi:cli/run@0.3.0" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$component_wit" | grep -Eq \
-    '^[[:space:]]*run:[[:space:]]+async[[:space:]]+func\(\)[[:space:]]+->[[:space:]]+result;'; then
+  if ! grep -Eq \
+    '^[[:space:]]*run:[[:space:]]+async[[:space:]]+func\(\)[[:space:]]+->[[:space:]]+result;' <<< "$component_wit"; then
     echo "$artifact does not declare an asynchronous P3 command entry point" >&2
     exit 1
   fi
@@ -58,18 +59,18 @@ if [[ ! -s "$routing_probe" ]]; then
 fi
 "$wasm_tools" validate --features all "$routing_probe"
 routing_wit="$("$wasm_tools" component wit "$routing_probe")"
-if printf '%s\n' "$routing_wit" | grep -Eq 'wasi:[^[:space:];]*@0\.2\.'; then
+if grep -Eq 'wasi:[^[:space:];]*@0\.2\.' <<< "$routing_wit"; then
   echo "$routing_probe contains a WASI 0.2 reference" >&2
   exit 1
 fi
-if printf '%s\n' "$routing_wit" | grep -Eq '(^|[[:space:]])wasi:sockets[/@:]'; then
+if grep -Eq '(^|[[:space:]])wasi:sockets[/@:]' <<< "$routing_wit"; then
   echo "$routing_probe unexpectedly imports WASI sockets" >&2
   exit 1
 fi
 echo "$routing_probe has the expected P3 fixture architecture"
 
 echo_wit="$("$wasm_tools" component wit examples/echo/bin/echo.wasm)"
-if printf '%s\n' "$echo_wit" | grep -q 'wetware:transport/'; then
+if grep -q 'wetware:transport/' <<< "$echo_wit"; then
   echo "the synchronous echo component unexpectedly imports Wetware transport" >&2
   exit 1
 fi

@@ -26,6 +26,9 @@ use crate::auth::{TrustedKeys, MAX_MANIFEST_BYTES};
 use ipfs::ipns::{canonical_name, parse_name, SignedRecord, MAX_RECORD_SIZE};
 
 pub const COMPATIBILITY_PROFILE: &str = "wetware-host-pid0-p3-v1";
+pub const KERNEL_PATH: &str = "fhs/boot/kernel.wasm";
+pub const STATUS_PATH: &str = "fhs/bin/status.wasm";
+pub const WELCOME_PATH: &str = "fhs/bin/welcome.wasm";
 pub const BINDING_PATH: &str = "RELEASE-DESCRIPTOR";
 pub const DESCRIPTOR_LINK_NAME: &str = "release-descriptor";
 pub const SOURCE_REPOSITORY: &str = "https://github.com/wetware/ww";
@@ -66,6 +69,8 @@ pub struct DeploymentArtifact {
     pub root: Cid,
     pub kernel: Artifact,
     pub status: Artifact,
+    /// Absent in signed releases built before the welcome Cell was bundled.
+    pub welcome: Option<Artifact>,
     pub compatibility: String,
 }
 
@@ -171,7 +176,23 @@ impl Artifact {
     }
 }
 
+impl DeploymentArtifact {
+    /// All managed files in this deployment, including optional version-1 entries.
+    pub fn artifacts(&self) -> impl Iterator<Item = &Artifact> {
+        [&self.kernel, &self.status]
+            .into_iter()
+            .chain(self.welcome.iter())
+    }
+}
+
 impl Descriptor {
+    pub(crate) fn artifacts(&self) -> impl Iterator<Item = &Artifact> {
+        self.hosts
+            .iter()
+            .map(|host| &host.artifact)
+            .chain(self.deployment.artifacts())
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             canonical_name(parse_name(&self.channel)?) == self.channel,
@@ -198,8 +219,11 @@ impl Descriptor {
             );
         }
         sha256_cid(self.deployment.root, &[0x70])?;
-        self.deployment.kernel.validate("fhs/boot/kernel.wasm")?;
-        self.deployment.status.validate("fhs/bin/status.wasm")?;
+        self.deployment.kernel.validate(KERNEL_PATH)?;
+        self.deployment.status.validate(STATUS_PATH)?;
+        if let Some(welcome) = &self.deployment.welcome {
+            welcome.validate(WELCOME_PATH)?;
+        }
         ensure!(
             self.deployment.compatibility == COMPATIBILITY_PROFILE,
             "unsupported deployment compatibility profile"
@@ -211,6 +235,16 @@ impl Descriptor {
         self.validate()?;
         let mut hosts: Vec<_> = self.hosts.iter().collect();
         hosts.sort_by(|a, b| a.target.cmp(&b.target));
+        let mut deployment = entries([
+            ("root", Value::Link(self.deployment.root)),
+            ("kernel", artifact_value(&self.deployment.kernel)),
+            ("status", artifact_value(&self.deployment.status)),
+            ("compatibility", text(&self.deployment.compatibility)),
+        ]);
+        // Omit the field for historical descriptors to preserve their signed CID.
+        if let Some(welcome) = &self.deployment.welcome {
+            deployment.insert("welcome".into(), artifact_value(welcome));
+        }
         Map::from_entries(entries([
             ("schema", integer(SCHEMA_VERSION)),
             ("channel", text(&self.channel)),
@@ -221,15 +255,7 @@ impl Descriptor {
                 "hosts",
                 Value::List(hosts.into_iter().map(host_value).collect()),
             ),
-            (
-                "deployment",
-                Value::Map(entries([
-                    ("root", Value::Link(self.deployment.root)),
-                    ("kernel", artifact_value(&self.deployment.kernel)),
-                    ("status", artifact_value(&self.deployment.status)),
-                    ("compatibility", text(&self.deployment.compatibility)),
-                ])),
-            ),
+            ("deployment", Value::Map(deployment)),
         ]))?
         .encode()
     }
@@ -275,6 +301,10 @@ impl Descriptor {
             root: take_link(&mut deployment, "root")?,
             kernel: parse_artifact(take(&mut deployment, "kernel")?)?,
             status: parse_artifact(take(&mut deployment, "status")?)?,
+            welcome: deployment
+                .remove("welcome")
+                .map(parse_artifact)
+                .transpose()?,
             compatibility: take_text(&mut deployment, "compatibility")?,
         };
         empty(&deployment)?;
@@ -453,12 +483,13 @@ impl AuthenticatedRelease {
             "authenticated descriptor binding mismatch"
         );
         let descriptor = Descriptor::decode(descriptor_cid, descriptor_bytes)?;
-        for artifact in descriptor
-            .hosts
-            .iter()
-            .map(|host| &host.artifact)
-            .chain([&descriptor.deployment.kernel, &descriptor.deployment.status])
-        {
+        authenticated.verify_fhs_inventory(
+            descriptor
+                .deployment
+                .artifacts()
+                .map(|file| file.path.as_str()),
+        )?;
+        for artifact in descriptor.artifacts() {
             ensure!(
                 authenticated.sha256_for(&artifact.path)? == &artifact.sha256,
                 "descriptor and signed manifest disagree: {}",
@@ -683,9 +714,19 @@ impl Selection {
     pub fn verify_host(&self, bytes: &[u8]) -> Result<()> {
         self.host.artifact.verify(bytes)
     }
-    pub fn verify_deployment(&self, kernel: &[u8], status: &[u8]) -> Result<()> {
+    pub fn verify_deployment(
+        &self,
+        kernel: &[u8],
+        status: &[u8],
+        welcome: Option<&[u8]>,
+    ) -> Result<()> {
         self.deployment.kernel.verify(kernel)?;
-        self.deployment.status.verify(status)
+        self.deployment.status.verify(status)?;
+        match (&self.deployment.welcome, welcome) {
+            (Some(artifact), Some(bytes)) => artifact.verify(bytes),
+            (None, None) => Ok(()),
+            _ => bail!("welcome payload presence differs from signed deployment"),
+        }
     }
 }
 

@@ -48,9 +48,10 @@ class WorkflowPackaging(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         sources = {'boot/kernel.wasm': 'std/kernel/bin/main.wasm',
-                   'bin/status.wasm': 'std/status/bin/status.wasm'}
+                   'bin/status.wasm': 'std/status/bin/status.wasm',
+                   'bin/welcome.wasm': 'examples/welcome/bin/welcome.wasm'}
         payloads = {'boot/kernel.wasm': b'kernel', 'bin/status.wasm': b'status',
-                    'etc/config': b'preserve the complete FHS'}
+                    'bin/welcome.wasm': b'welcome', 'etc/config': b'preserve the complete FHS'}
 
         def write(name, data):
             path = root / name
@@ -99,6 +100,7 @@ class WorkflowPackaging(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 for name, data in {'ww': b'fixture host', 'fhs/boot/kernel.wasm': b'kernel',
                                    'fhs/bin/status.wasm': b'status',
+                                   'fhs/bin/welcome.wasm': b'welcome',
                                    'fhs/etc/config': b'preserve the complete FHS'}.items():
                     self.assertEqual((package / name).read_bytes(), data)
                 self.assertTrue((package / 'fhs/var/empty').is_dir())
@@ -107,7 +109,7 @@ class WorkflowPackaging(unittest.TestCase):
                     'builder': 'github-actions:123:2:x86_64-unknown-linux-musl'})
 
     def test_invalid_wasm_refuses_packaging(self):
-        for name in ('boot/kernel.wasm', 'bin/status.wasm'):
+        for name in ('boot/kernel.wasm', 'bin/status.wasm', 'bin/welcome.wasm'):
             for damage in ('missing', 'empty', 'mismatch'):
                 with self.subTest(name=name, damage=damage):
                     result, package = self.package('partial', (name, damage))
@@ -129,6 +131,7 @@ class ProducerArtifacts(unittest.TestCase):
             (root / 'ww').write_bytes(name.encode())
             (root / 'fhs/boot/kernel.wasm').write_bytes(b'kernel')
             (root / 'fhs/bin/status.wasm').write_bytes(b'status')
+            (root / 'fhs/bin/welcome.wasm').write_bytes(b'welcome')
             producer.record(root, self.revision, '123', '2', target)
 
     def validate(self):
@@ -136,6 +139,14 @@ class ProducerArtifacts(unittest.TestCase):
 
     def test_complete_current_producer_set(self):
         self.validate()
+
+    def test_all_targets_must_include_welcome_even_with_matching_receipts(self):
+        for name in producer.TARGETS:
+            root = self.root / name
+            (root / 'fhs/bin/welcome.wasm').unlink()
+            producer.checksums(root)
+        with self.assertRaisesRegex(ValueError, 'missing Host/FHS inputs'):
+            self.validate()
 
     def test_substitution_extra_file_missing_and_stale_receipts(self):
         root = self.root / 'ww-linux-x86_64'

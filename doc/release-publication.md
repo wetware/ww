@@ -141,6 +141,15 @@ installer paths. The binding is exactly canonical descriptor CID text plus LF;
 its ordinary SHA-256 entry is signed by the existing #412 Ed25519 authority.
 The descriptor never includes the signature, manifest hash, or enclosing root.
 
+New producers stage the output of `make p3-welcome` as `fhs/bin/welcome.wasm`.
+Every Host artifact must carry the same FHS. Package preparation binds the
+welcome file's path, UnixFS root, size and SHA-256 in `deployment.welcome`.
+The signed checksum manifest must agree. Older releases omit both entries.
+An updated consumer accepts those releases without claiming an existing
+operator file at that path. Older strict descriptor readers reject the new field.
+Qualify the pinned installer verifier and existing Host transition before
+changing release discovery.
+
 Consumers authenticate the manifest and binding before descriptor interpretation.
 Artifact selection requires a supported platform, matching compatibility profile,
 and verified artifact bytes. The consumer watermark stores the raw signed IPNS

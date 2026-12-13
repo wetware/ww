@@ -312,7 +312,7 @@ def verify_authenticated_install(home, fixture):
     assert proof.stat().st_size == native['proof']['size'], state
     installed = home / '.ww/bin/ww'
     assert not installed.is_symlink() and installed.read_bytes() == original
-    for name in ('boot/kernel.wasm', 'bin/status.wasm'):
+    for name in ('boot/kernel.wasm', 'bin/status.wasm', 'bin/welcome.wasm'):
         assert (home / '.ww/fhs' / name).read_bytes() == (fixture['payload'] / name).read_bytes()
     locator = json.loads((home / '.ww/installed-release.json').read_text())
     assert locator['version'] == 1 and locator['release'] == fixture['root'], locator

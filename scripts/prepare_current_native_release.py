@@ -36,8 +36,15 @@ PROFILE = {
                     "debug": 0, "incremental": False},
 }
 require = inputs.require
-FHS_SOURCE = {"fhs/boot/kernel.wasm": "std/kernel/bin/main.wasm",
-              "fhs/bin/status.wasm": "std/status/bin/status.wasm"}
+FHS_SOURCE = inputs.FHS_SOURCE
+
+
+def fhs_sources(revision):
+    # The reviewed native-upgrade baseline predates the welcome Cell. Do not
+    # infer its layout from the submitted archive or extend it to future pins.
+    if revision == "87cdb530fccedf0b0190f2f4feb7ffe579f29a71":
+        return {k: v for k, v in FHS_SOURCE.items() if k != "fhs/bin/welcome.wasm"}
+    return FHS_SOURCE
 
 
 def write_json(path, value):
@@ -233,7 +240,8 @@ def build(checkout, output, revision, component_revision, profile, run_id=None, 
     source = source_snapshot(checkout, revision, component_revision)
     settings = verify_profile(checkout, profile)
     components = {}
-    for name, source_name in FHS_SOURCE.items():
+    sources = fhs_sources(revision)
+    for name, source_name in sources.items():
         components[name] = file_binding(checkout / "target" / name, inputs.MAX_FHS)
         require(components[name] == file_binding(checkout / source_name, inputs.MAX_FHS),
                 "staged FHS differs from source component: " + name)
@@ -260,7 +268,7 @@ def build(checkout, output, revision, component_revision, profile, run_id=None, 
                                  timeout=7200, check=False, umask=0o022)
     require(process.returncode == 0, "current native build failed; retain build.log")
     require(source_snapshot(checkout, revision, component_revision) == source, "source changed during native build")
-    for name, source_name in FHS_SOURCE.items():
+    for name, source_name in sources.items():
         require(file_binding(checkout / "target" / name, inputs.MAX_FHS) == components[name]
                 and file_binding(checkout / source_name, inputs.MAX_FHS) == components[name],
                 "FHS changed during native build")
@@ -269,7 +277,7 @@ def build(checkout, output, revision, component_revision, profile, run_id=None, 
     shutil.copyfile(binary, output / "ww")
     (output / "ww").chmod(0o755)
     (output / "fhs").mkdir(mode=0o755)
-    for name in FHS_SOURCE:
+    for name in sources:
         destination = output / name
         destination.parent.mkdir(mode=0o755, exist_ok=True)
         shutil.copyfile(checkout / "target" / name, destination)
@@ -301,7 +309,7 @@ def build(checkout, output, revision, component_revision, profile, run_id=None, 
                "native_acceptance": False, "publication_allowed": False}
     write_json(output / "BUILD-RECEIPT.json", receipt)
     with zipfile.ZipFile(output / "candidate.zip", "x", compression=zipfile.ZIP_DEFLATED) as archive:
-        for name in sorted(inputs.MEMBERS | {"BUILD-RECEIPT.json"}):
+        for name in sorted({"ww", "BUILD-RECEIPT.json", *inputs.SIDECARS, *sources}):
             archive.write(output / name, name)
     (output / "candidate.zip").chmod(0o644)
     write_json(output / "candidate.json", {"schema": 1, "policy": BUILD_POLICY,
@@ -318,11 +326,13 @@ def verify_build_files(directory, profile, owner=None):
     custody(directory, owner, directory=True)
     for path in directory.rglob("*"):
         custody(path, owner, directory=path.is_dir())
+    receipt = inputs.read_json(directory / "BUILD-RECEIPT.json")
+    fhs = set(fhs_sources(receipt["ci"]["revision"]))
+    members = {"ww", "BUILD-RECEIPT.json", *inputs.SIDECARS, *fhs}
     require({str(path.relative_to(directory)) for path in directory.rglob("*") if path.is_file()}
-            == inputs.MEMBERS | {"BUILD-RECEIPT.json", "candidate.json", "candidate.zip", "build.log"},
+            == members | {"candidate.json", "candidate.zip", "build.log"},
             "current input file set differs")
     record = inputs.read_json(directory / "candidate.json")
-    receipt = inputs.read_json(directory / "BUILD-RECEIPT.json")
     require(record == {"schema": 1, "policy": BUILD_POLICY,
                       "build_receipt": file_binding(directory / "BUILD-RECEIPT.json", inputs.MAX_JSON),
                       "archive": file_binding(directory / "candidate.zip", 1024 ** 3)},
@@ -381,8 +391,7 @@ def verify_build_files(directory, profile, owner=None):
             "current compiler environment differs")
     require(file_binding(directory / "ww", 1024 ** 3) == receipt["host"], "current Host binding differs")
     require(file_binding(directory / "build.log", 64 * 1024 ** 2) == receipt["build_log"], "current build log differs")
-    require(set(receipt["fhs"]) == inputs.FHS, "current FHS set differs")
-    members = inputs.MEMBERS | {"BUILD-RECEIPT.json"}
+    require(set(receipt["fhs"]) == fhs, "current FHS set differs")
     with zipfile.ZipFile(directory / "candidate.zip") as archive:
         entries = archive.infolist()
         require(len(entries) == len(members) and {entry.filename for entry in entries} == members,

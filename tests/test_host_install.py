@@ -45,6 +45,35 @@ class HostInstall(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.home / '.ww/identity').read_bytes(), identity)
 
+    def test_welcome_ownership_and_repair(self):
+        welcome = self.home / '.ww/fhs/bin/welcome.wasm'
+        welcome.parent.mkdir(parents=True)
+        welcome.write_bytes(b'operator data')
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(welcome.read_bytes(), b'operator data')
+        welcome.unlink()
+        self.assertEqual(self.install().returncode, 0)
+        welcome.unlink()
+        self.assertEqual(self.install().returncode, 0)
+        self.assert_installed()
+        welcome.write_bytes(b'changed')
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(welcome.read_bytes(), b'changed')
+
+    def test_historical_package_does_not_claim_operator_welcome(self):
+        old = Path(self.tmp.name) / 'historic'
+        shutil.copytree(self.payload, old)
+        (old / 'bin/welcome.wasm').unlink()
+        self.payload = old
+        welcome = self.home / '.ww/fhs/bin/welcome.wasm'
+        welcome.parent.mkdir(parents=True)
+        welcome.write_bytes(b'operator data')
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads((self.home / '.ww/installation.json').read_text())
+        self.assertNotIn('welcome', receipt['fhs'])
+        self.assertEqual(welcome.read_bytes(), b'operator data')
+
     def test_existing_group_writable_directory_is_preserved_and_refused(self):
         root = self.home / '.ww'
         root.mkdir()
@@ -69,7 +98,7 @@ class HostInstall(unittest.TestCase):
         self.assertFalse(self.destination.is_symlink())
         self.assertEqual(hashlib.sha256(self.destination.read_bytes()).digest(),
                          hashlib.sha256(self.binary.read_bytes()).digest())
-        for name in ("boot/kernel.wasm", "bin/status.wasm"):
+        for name in ("boot/kernel.wasm", "bin/status.wasm", "bin/welcome.wasm"):
             self.assertEqual((self.home / ".ww/fhs" / name).read_bytes(),
                              (self.payload / name).read_bytes())
         result = subprocess.run([str(self.destination), "--version"], env=self.env,

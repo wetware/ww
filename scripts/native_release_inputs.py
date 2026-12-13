@@ -12,17 +12,21 @@ import re
 import stat
 import subprocess
 
-FHS = {"fhs/boot/kernel.wasm", "fhs/bin/status.wasm"}
+FHS_SOURCE = {"fhs/boot/kernel.wasm": "std/kernel/bin/main.wasm",
+              "fhs/bin/status.wasm": "std/status/bin/status.wasm",
+              "fhs/bin/welcome.wasm": "examples/welcome/bin/welcome.wasm"}
+FHS = set(FHS_SOURCE)
 SIDECARS = {"REVISION", "PROVENANCE.json", "SHA256SUMS"}
 MEMBERS = {"ww", *SIDECARS, *FHS}
 MAX_JSON = 2 * 1024 ** 2
 MAX_HOST = 64 * 1024 ** 2
 MAX_FHS = 4 * 1024 ** 2
 MAX_SIDECAR = 64 * 1024
-GENERATED_COMPONENTS = {"std/kernel/bin/main.wasm", "std/status/bin/status.wasm"}
+GENERATED_COMPONENTS = set(FHS_SOURCE.values())
 SOURCE_PATHS = ("src", "crates", "capnp", "std", "wit", ".cargo", "Cargo*",
                 "build.rs", "Cross.toml", "rust-toolchain*", "VERSION", ".gitmodules",
-                ".github/actions/setup-capnp", "scripts/install-capnp.sh", "examples/discovery/greeter.capnp")
+                ".github/actions/setup-capnp", "scripts/install-capnp.sh", "examples/discovery/greeter.capnp",
+                "examples/welcome")
 
 
 def require(condition, message):
@@ -77,7 +81,7 @@ def protected_source(name):
             or name in {"build.rs", "Cross.toml", "VERSION", ".gitmodules",
                         "examples/discovery/greeter.capnp", "scripts/install-capnp.sh"}
             or ("/" not in name and (fnmatch.fnmatch(name, "Cargo*") or fnmatch.fnmatch(name, "rust-toolchain*")))
-            or name.startswith(".github/actions/setup-capnp/"))
+            or name.startswith(("examples/welcome/", ".github/actions/setup-capnp/")))
 
 
 def build_section(raw):

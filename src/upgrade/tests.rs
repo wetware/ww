@@ -251,6 +251,7 @@ fn fixture() -> tempfile::TempDir {
     std::fs::create_dir_all(home.path().join(".ww/bin")).unwrap();
     std::fs::write(home.path().join(".ww/bin/ww"), OLD).unwrap();
     let receipt = Receipt {
+        welcome: None,
         version: 1,
         hashes: [
             blake3::hash(OLD).to_hex().to_string(),
@@ -1514,6 +1515,7 @@ pub(super) fn signed_proof(
             root: cid(0x70, b"disposable FHS"),
             kernel: kernel.clone(),
             status: status.clone(),
+            welcome: None,
             compatibility: COMPATIBILITY_PROFILE.into(),
         },
     };

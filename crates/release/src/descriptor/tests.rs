@@ -230,6 +230,7 @@ fn descriptor(name: PeerId, sequence: u64) -> Descriptor {
             root: block(0x70, b"FHS graph"),
             kernel,
             status,
+            welcome: None,
             compatibility: COMPATIBILITY_PROFILE.into(),
         },
     }
@@ -247,12 +248,7 @@ fn manifest(descriptor: &Descriptor) -> Vec<u8> {
         BINDING_PATH.to_owned(),
         Sha256::digest(descriptor.binding().unwrap()).into(),
     );
-    for artifact in descriptor
-        .hosts
-        .iter()
-        .map(|host| &host.artifact)
-        .chain([&descriptor.deployment.kernel, &descriptor.deployment.status])
-    {
+    for artifact in descriptor.artifacts() {
         hashes.insert(artifact.path.clone(), artifact.sha256);
     }
     let mut output = "# sha256\n".to_string();
@@ -364,12 +360,65 @@ fn canonical_multiplatform_descriptor_preserves_actual_build_provenance() {
     for target in [TARGET, OTHER_TARGET] {
         let selection = release.select(target, COMPATIBILITY_PROFILE).unwrap();
         selection.verify_host(HOST).unwrap();
-        selection.verify_deployment(KERNEL, STATUS).unwrap();
+        selection.verify_deployment(KERNEL, STATUS, None).unwrap();
     }
     assert!(release.select(TARGET, "unknown-profile").is_err());
     assert!(release
         .select("unknown-target", COMPATIBILITY_PROFILE)
         .is_err());
+}
+
+#[test]
+fn signed_welcome_requires_the_declared_path_digest_and_bytes() {
+    let fixture = Fixture::new();
+    let mut d = descriptor(fixture.name(), 1);
+    let select = |d: &Descriptor| {
+        authenticate(d, &fixture.release_key)
+            .select(TARGET, COMPATIBILITY_PROFILE)
+            .unwrap()
+    };
+    let welcome = b"welcome component";
+    assert!(select(&d)
+        .verify_deployment(KERNEL, STATUS, Some(welcome))
+        .is_err());
+
+    d.deployment.welcome = Some(file("fhs/bin/welcome.wasm", welcome));
+    let selected = select(&d);
+    selected
+        .verify_deployment(KERNEL, STATUS, Some(welcome))
+        .unwrap();
+    assert!(selected.verify_deployment(KERNEL, STATUS, None).is_err());
+    assert!(selected
+        .verify_deployment(KERNEL, STATUS, Some(STATUS))
+        .is_err());
+
+    let signed = String::from_utf8(manifest(&d)).unwrap();
+    let checksum = format!(
+        "{}  fhs/bin/welcome.wasm\n",
+        hex::encode(Sha256::digest(welcome))
+    );
+    for changed in [
+        format!("{signed}{}  fhs/bin/extra.wasm\n", "0".repeat(64)),
+        signed.replace(&checksum, ""),
+        signed.replace(
+            &checksum,
+            &format!("{}  fhs/bin/welcome.wasm\n", "0".repeat(64)),
+        ),
+    ] {
+        let bytes = changed.as_bytes();
+        assert!(AuthenticatedRelease::authenticate(
+            &TrustedKeys::from_bytes(&keyring(&fixture.release_key)).unwrap(),
+            bytes,
+            &fixture.release_key.sign(bytes).to_bytes(),
+            &d.binding().unwrap(),
+            d.cid().unwrap(),
+            &d.encode().unwrap(),
+        )
+        .is_err());
+    }
+
+    d.deployment.welcome = Some(file("examples/welcome/bin/welcome.wasm", welcome));
+    assert!(d.encode().is_err());
 }
 
 #[test]
@@ -537,7 +586,7 @@ fn manifest_signature_binding_and_artifact_tampering_fail() {
     let mut corrupt = HOST.to_vec();
     corrupt[0] ^= 1;
     assert!(selection.verify_host(&corrupt).is_err());
-    assert!(selection.verify_deployment(STATUS, KERNEL).is_err());
+    assert!(selection.verify_deployment(STATUS, KERNEL, None).is_err());
 }
 
 #[test]

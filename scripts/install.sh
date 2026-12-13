@@ -665,8 +665,13 @@ if type(version) is not int or version != 1 or (sys.argv[2] and fields["channel"
     sys.exit(1)
 host_path = sys.argv[3]
 required = {host_path: 1073741824, "fhs/boot/kernel.wasm": 268435456, "fhs/bin/status.wasm": 268435456}
+deployment = fields["deployment"]
+artifacts = [*(h["artifact"] for h in fields["hosts"]), deployment["kernel"], deployment["status"]]
+if "welcome" in deployment:
+    required["fhs/bin/welcome.wasm"] = 268435456
+    artifacts.append(deployment["welcome"])
 selected = {}
-for artifact in [*(h["artifact"] for h in fields["hosts"]), fields["deployment"]["kernel"], fields["deployment"]["status"]]:
+for artifact in artifacts:
     path = artifact["path"]
     if path in required:
         size = artifact["size"]
@@ -1124,6 +1129,9 @@ fi
 mkdir -p "${WW_TMPDIR}/fhs/boot" "${WW_TMPDIR}/fhs/bin"
 fetch_verified "fhs/boot/kernel.wasm" "${WW_TMPDIR}/fhs/boot/kernel.wasm" 268435456
 fetch_verified "fhs/bin/status.wasm" "${WW_TMPDIR}/fhs/bin/status.wasm" 268435456
+if [ -f "$WW_TMPDIR/artifact-budgets.json" ] && grep -q '"fhs/bin/welcome.wasm"' "$WW_TMPDIR/artifact-budgets.json"; then
+  fetch_verified "fhs/bin/welcome.wasm" "${WW_TMPDIR}/fhs/bin/welcome.wasm" 268435456
+fi
 status '✓' 'FHS verified'
 
 # Independently reviewed verifier bytes. Only the exact R2 root selects

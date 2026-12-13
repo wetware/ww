@@ -308,6 +308,8 @@ def bootstrap_arguments(directory, binary, payload):
         ('fhs/boot/kernel.wasm', Path(payload) / 'boot/kernel.wasm'),
         ('fhs/bin/status.wasm', Path(payload) / 'bin/status.wasm'),
     ]
+    if (Path(payload) / 'bin/welcome.wasm').is_file():
+        artifacts.append(('fhs/bin/welcome.wasm', Path(payload) / 'bin/welcome.wasm'))
     if target_os == 'linux' and arch == 'x86_64':
         # CI also tests the static musl Host on a GNU runner. The fixture signer
         # authorizes these exact local bytes at both supported x86_64 paths.

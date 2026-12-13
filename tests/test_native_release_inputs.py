@@ -67,6 +67,7 @@ class SourceEquality(unittest.TestCase):
         self.git("config", "user.email", "fixture@example.invalid")
         for name, raw in {"src/main.rs": b"fn main() {}\n", "Cargo.toml": b"[workspace]\n",
                           ".cargo/config.toml": b"[build]\n", "tests/example.py": b"# test\n",
+                          "examples/welcome/src/lib.rs": b"// welcome\n",
                           "examples/discovery/greeter.capnp": b"@0xb05a9dc09c970cda;\n",
                           ".github/workflows/rust.yml": b"env:\n  CARGO_INCREMENTAL: 0\ndefaults:\n  run:\n    shell: bash\njobs:\n  build-binaries:\n    run: original\n\n  test:\n    run: old\n"}.items():
             path = self.root / name
@@ -88,6 +89,15 @@ class SourceEquality(unittest.TestCase):
         workflow = self.root / self.workflow_path
         workflow.write_text(workflow.read_text().replace("run: old", "run: new"))
         self.assertTrue(self.verify()["runtime_source_equal"])
+
+    def test_welcome_source_is_bound_separately_from_staged_bytes(self):
+        compiled = self.root / "examples/welcome/bin/welcome.wasm"
+        compiled.parent.mkdir()
+        compiled.write_bytes(b"fixture")
+        self.assertTrue(self.verify()["runtime_source_equal"])
+        (self.root / "examples/welcome/src/lib.rs").write_text("// changed\n")
+        with self.assertRaisesRegex(RuntimeError, "source drift: examples/welcome"):
+            self.verify()
 
     def test_runtime_content_mode_and_addition_drift_refuse(self):
         path = self.root / "src/main.rs"

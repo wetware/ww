@@ -153,6 +153,21 @@ impl AuthenticatedManifest {
         Ok(Self { sha256 })
     }
 
+    /// Require exact coverage of the signed FHS, independently of other release files.
+    pub fn verify_fhs_inventory<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let mut expected: std::collections::BTreeSet<_> = paths.into_iter().collect();
+        for path in self.sha256.keys().filter(|path| path.starts_with("fhs/")) {
+            ensure!(
+                expected.remove(path.as_str()),
+                "unexpected signed FHS entry: {path}"
+            );
+        }
+        if let Some(path) = expected.first() {
+            bail!("missing release checksum entry: {path}");
+        }
+        Ok(())
+    }
+
     /// Return the expected SHA-256 digest for a required artifact.
     pub fn sha256_for(&self, path: &str) -> Result<&[u8; 32]> {
         self.sha256

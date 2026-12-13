@@ -183,6 +183,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+- Include the welcome command Cell in new signed FHS packages and track its
+  installed bytes through repair, image updates and uninstall (#987).
 - Add the welcome command Cell and a v0.2.0 walkthrough for printing the Host
   Peer ID with local, IPFS and IPNS launches (#987).
 - Add `Executor.withLimits` to restrict lifetime and per-epoch fuel independently
@@ -250,6 +252,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   pending authenticated selection, compatibility, and native restart admission.
 
 ### Fixed
+
+- Make `ww image update` verify and recover the complete signed FHS inventory,
+  including the welcome Cell, without replacing or restarting the Host.
 
 - Use the independently pinned v0.2.0 verifier when installing the published
   v0.2.0 release, so its native installer checks the boot-v2 kernel contract.

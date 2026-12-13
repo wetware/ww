@@ -24,7 +24,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from release_auth_fixture import generate_key, sign_manifest
 from qualify_native_upgrade import Runner, custody, require, sha256, verify_producer_files
-from prepare_current_native_release import PAIR_POLICY, verify_build_files, pair_source_roles, validate_pair_roles
+from prepare_current_native_release import PAIR_POLICY, fhs_sources, verify_build_files, pair_source_roles, validate_pair_roles
 
 MAX_EVIDENCE = 256 * 1024 * 1024
 
@@ -100,7 +100,7 @@ def copy_evidence(source, destination):
 def verify_fhs(inputs, record):
     for label in ("a", "b"):
         expected = record["producer_evidence"][label]["fhs"]
-        require(set(expected) == {"fhs/boot/kernel.wasm", "fhs/bin/status.wasm"},
+        require(set(expected) == set(fhs_sources(record[label]["revision"])),
                 "original FHS member set differs")
         original = inputs / label
         actual = {str(p.relative_to(original)) for p in (original / "fhs").rglob("*") if p.is_file()}

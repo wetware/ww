@@ -398,6 +398,7 @@ fn legacy_receipt_can_own_service_without_changing_other_slots() {
     let bytes = definition(platform, home.path());
     write_file(home.path(), &platform.path(home.path()), &bytes, true).unwrap();
     let receipt = Receipt {
+        welcome: None,
         version: 1,
         hashes: [
             "native".into(),

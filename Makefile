@@ -98,11 +98,11 @@ std: kernel status
 
 # Explicit dependencies also apply to direct `make host` and parallel builds.
 # Every consumer receives these exact validated bytes, not a home-directory copy.
-fhs: std
-	cargo run --locked --example stage_fhs -- stage std/kernel/bin/main.wasm std/status/bin/status.wasm $(FHS_DIR)
+fhs: std p3-welcome
+	cargo run --locked --example stage_fhs -- stage std/kernel/bin/main.wasm std/status/bin/status.wasm examples/welcome/bin/welcome.wasm $(FHS_DIR)
 
 verify-fhs:
-	cargo run --locked --example stage_fhs -- verify std/kernel/bin/main.wasm std/status/bin/status.wasm $(FHS_DIR)
+	cargo run --locked --example stage_fhs -- verify std/kernel/bin/main.wasm std/status/bin/status.wasm examples/welcome/bin/welcome.wasm $(FHS_DIR)
 
 package-check: fhs
 	cargo test --locked --test canonical_package -- --include-ignored
@@ -269,7 +269,7 @@ publish:
 # --- Test WASM components ----------------------------------------------------
 # Build every first-party component and verify its P3 command architecture.
 # Runtime integration tests consume these validated artifacts from CI.
-test-wasm: std examples authority-probe gate2b-root-probe routing-key-probe stream-lifecycle-probe
+test-wasm: std examples p3-welcome authority-probe gate2b-root-probe routing-key-probe stream-lifecycle-probe
 	bash scripts/check_first_party_wasip3.sh
 
 # --- Run ---------------------------------------------------------------------
@@ -283,6 +283,7 @@ clean:
 	cargo clean
 	rm -f std/kernel/bin/main.wasm
 	rm -f std/status/bin/status.wasm
+	rm -f examples/welcome/bin/welcome.wasm
 	$(MAKE) -C examples/chess clean
 	$(MAKE) -C examples/echo clean
 	$(MAKE) -C examples/counter clean

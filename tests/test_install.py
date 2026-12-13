@@ -29,7 +29,7 @@ PACKAGE_TOOL = args.package_tool.resolve(strict=True)
 HOST_PATH = 'bin/ww/{}/{}/ww'.format(
     'macos' if platform.system() == 'Darwin' else 'linux',
     'aarch64' if platform.machine() in ('arm64', 'aarch64') else 'x86_64')
-PAYLOADS = [HOST_PATH, 'fhs/boot/kernel.wasm', 'fhs/bin/status.wasm']
+PAYLOADS = [HOST_PATH, 'fhs/boot/kernel.wasm', 'fhs/bin/status.wasm', 'fhs/bin/welcome.wasm']
 
 
 def digest(path):
@@ -115,7 +115,7 @@ class Installation(unittest.TestCase):
         ipfs.write_text('''#!/bin/sh
 set -eu
 case "$1" in
-  id) exit 0 ;;
+  swarm) [ "$2" = peers ] || exit 91 ;;
   block)
     [ "$2" = get ] || exit 91
     if [ "$3" = "$(cat "$TEST_RELEASE/RELEASE-DESCRIPTOR")" ]; then
@@ -175,7 +175,7 @@ esac
         artifacts = [{'path': name, 'root': {'/': self.artifact_cids[name]},
                       'size': (self.release / name).stat().st_size} for name in PAYLOADS]
         fields = {'hosts': [{'artifact': artifacts[0]}],
-                  'deployment': {'kernel': artifacts[1], 'status': artifacts[2]}}
+                  'deployment': {'kernel': artifacts[1], 'status': artifacts[2], 'welcome': artifacts[3]}}
         (self.root / 'descriptor.json').write_text(json.dumps([1, fields]))
 
     def checksums(self, valid_payload=True):
@@ -252,7 +252,7 @@ esac
             installed = self.home / '.ww/bin/ww'
             self.assertFalse(installed.is_symlink())
             self.assertEqual(digest(installed), digest(BINARY))
-            for name in ('boot/kernel.wasm', 'bin/status.wasm'):
+            for name in ('boot/kernel.wasm', 'bin/status.wasm', 'bin/welcome.wasm'):
                 self.assertEqual((self.home / '.ww/fhs' / name).read_bytes(),
                                  (self.release / 'fhs' / name).read_bytes())
             subprocess.run([str(installed), '--version'], env=self.env,
