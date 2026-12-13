@@ -110,3 +110,8 @@ orderly Ctrl-C shutdown.
 | The shell cannot find `ww` | Check `"$HOME/.ww/bin/ww" --version`. The installer can offer to add that directory to your path for future shells. |
 | Boot reports an address already in use | Check the address in the Host diagnostic. Use the loopback workaround above if port 2025 or 2026 is occupied. If port 2080 is occupied, choose a free loopback port and use it in both the boot command and the curl URL. |
 | Curl cannot connect to `/status` | Check that the Host is still running, that it finished startup, and that your curl port matches `--http-listen`. |
+
+## Next step
+
+[Run the welcome Cell](run-command.md) and compare the Host Peer ID it
+prints with the Peer ID from the demo Host’s `/status` response.

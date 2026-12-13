@@ -183,6 +183,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+- Add the welcome command Cell and a v0.2.0 walkthrough for printing the Host
+  Peer ID with local, IPFS and IPNS launches (#987).
 - Add `Executor.withLimits` to restrict lifetime and per-epoch fuel independently
   for each Cell. Legacy `spawn` inherits the receiving Executor's ceilings.
   Add exact fuel metrics for the four limit combinations (#881).
