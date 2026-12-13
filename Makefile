@@ -167,6 +167,20 @@ p3-counter:
 		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
 		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK)
 
+.PHONY: p3-welcome
+p3-welcome:
+	$(P3_BUILD) \
+		--name welcome \
+		--manifest examples/welcome/Cargo.toml \
+		--artifact welcome \
+		--target-dir $(P3_TARGET_DIR) \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) \
+		$(P3_INSECURE_SEED) $(P3_TRANSPORT)
+	@mkdir -p examples/welcome/bin
+	"$${WASM_TOOLS:-wasm-tools}" strip --all "$(P3_TARGET_DIR)/wasm32-wasip3/release/welcome.wasm" -o examples/welcome/bin/welcome.wasm
+	"$${WASM_TOOLS:-wasm-tools}" validate --features all examples/welcome/bin/welcome.wasm
+
 p3-discovery:
 	$(P3_BUILD) \
 		--name discovery \
