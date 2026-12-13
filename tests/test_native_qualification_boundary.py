@@ -165,9 +165,8 @@ class InstallerFixtureBoundary(unittest.TestCase):
                 observations.extend(changed)
                 signed.write_bytes(b'corrupt fixture signature')
         def install(success):
-            name, content = observations[-1]
-            message = ('Mandatory payload is empty: ' if not content else
-                       'descriptor and signed manifest disagree: ') + name
+            name, _ = observations[-1]
+            message = 'Authenticated size mismatch: ' + name
             return subprocess.CompletedProcess([], 1, '', message)
         case.setUp = case.tearDown = lambda: None
         case.checksums, case.install = checksums, install
@@ -176,10 +175,13 @@ class InstallerFixtureBoundary(unittest.TestCase):
         result = unittest.TestResult()
         with patch.object(self.module.subprocess, 'run', side_effect=AssertionError('native execution forbidden')):
             case.run(result)
-        self.assertEqual(len(result.failures), 4)
+        expected = [(name, content) for name in originals for content in (b'', b'corrupt component')]
         self.assertEqual(result.errors, [])
-        self.assertEqual(observations, [(name, content) for name in originals for content in (b'', b'corrupt component')])
-        self.assertEqual(len(restored), 4)
+        self.assertEqual(observations, expected)
+        self.assertEqual(len(result.failures), len(expected))
+        for _, traceback in result.failures:
+            self.assertIn('AssertionError: injected refusal assertion', traceback)
+        self.assertEqual(len(restored), len(expected))
         self.assertEqual(signed.read_bytes(), b'valid signature')
         self.assertEqual({name: (case.release / name).read_bytes() for name in originals}, originals)
 
