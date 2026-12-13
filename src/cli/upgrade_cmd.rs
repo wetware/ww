@@ -6,6 +6,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::io::Read;
@@ -96,8 +97,7 @@ pub(super) struct SelectedRelease {
     pub native: NewUpgradeCandidate,
     pub selection: Selection,
     pub host: Option<Vec<u8>>,
-    pub kernel: Option<Vec<u8>>,
-    pub status: Option<Vec<u8>>,
+    pub fhs: BTreeMap<String, Vec<u8>>,
 }
 
 pub(super) fn platform() -> Result<&'static str> {
@@ -296,21 +296,19 @@ async fn select_release_with_consumer(
         } else {
             None
         };
-        let (kernel, status) = if matches!(scope, Scope::Fhs | Scope::Both) {
-            (
-                Some(artifact(&ipfs, &selection.deployment().kernel, MAX_FHS_BYTES).await?),
-                Some(artifact(&ipfs, &selection.deployment().status, MAX_FHS_BYTES).await?),
-            )
-        } else {
-            (None, None)
-        };
+        let mut fhs = BTreeMap::new();
+        if matches!(scope, Scope::Fhs | Scope::Both) {
+            for file in selection.deployment().artifacts() {
+                let bytes = artifact(&ipfs, file, MAX_FHS_BYTES).await?;
+                fhs.insert(file.path.clone(), bytes);
+            }
+        }
         Ok(SelectedRelease {
             root,
             native,
             selection,
             host,
-            kernel,
-            status,
+            fhs,
         })
     })
     .await
@@ -642,7 +640,6 @@ mod tests {
     use clap::Parser;
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
-    use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use ww::release::descriptor::{
@@ -726,6 +723,7 @@ mod tests {
             let host = file(platform_path(target).unwrap(), host_bytes);
             let kernel = file("fhs/boot/kernel.wasm", b"authenticated kernel");
             let status = file("fhs/bin/status.wasm", b"authenticated status");
+            let welcome = file("fhs/bin/welcome.wasm", b"authenticated welcome");
             let descriptor = Descriptor {
                 channel: ww::ipns::canonical_name(name),
                 sequence,
@@ -741,6 +739,7 @@ mod tests {
                     root: cid(0x70, b"FHS graph"),
                     kernel: kernel.clone(),
                     status: status.clone(),
+                    welcome: Some(welcome.clone()),
                     compatibility: COMPATIBILITY_PROFILE.into(),
                 },
             };
@@ -749,7 +748,7 @@ mod tests {
                 "# sha256\n{}  RELEASE-DESCRIPTOR\n",
                 hex::encode(Sha256::digest(&binding))
             );
-            for artifact in [&host, &kernel, &status] {
+            for artifact in [&host, &kernel, &status, &welcome] {
                 manifest.push_str(&format!(
                     "{}  {}\n",
                     hex::encode(artifact.sha256),
@@ -787,6 +786,10 @@ mod tests {
                 (
                     format!("cat:/ipfs/{}", status.root),
                     b"authenticated status".to_vec(),
+                ),
+                (
+                    format!("cat:/ipfs/{}", welcome.root),
+                    b"authenticated welcome".to_vec(),
                 ),
             ]);
             Self {
@@ -1073,6 +1076,11 @@ mod tests {
         assert!(!server.requests.lock().unwrap().iter().any(|path| {
             path == &format!("cat:/ipfs/{}", fixture.descriptor.deployment.kernel.root)
                 || path == &format!("cat:/ipfs/{}", fixture.descriptor.deployment.status.root)
+                || path
+                    == &format!(
+                        "cat:/ipfs/{}",
+                        fixture.descriptor.deployment.welcome.as_ref().unwrap().root
+                    )
         }));
     }
 
@@ -1139,12 +1147,16 @@ mod tests {
         let selected = select_release(&args, Scope::Fhs).await.unwrap();
         assert!(selected.host.is_none());
         assert_eq!(
-            selected.kernel.as_deref(),
+            selected.fhs.get("fhs/boot/kernel.wasm").map(Vec::as_slice),
             Some(&b"authenticated kernel"[..])
         );
         assert_eq!(
-            selected.status.as_deref(),
+            selected.fhs.get("fhs/bin/status.wasm").map(Vec::as_slice),
             Some(&b"authenticated status"[..])
+        );
+        assert_eq!(
+            selected.fhs.get("fhs/bin/welcome.wasm").map(Vec::as_slice),
+            Some(&b"authenticated welcome"[..])
         );
         assert!(!server.requests.lock().unwrap().contains(&format!(
             "cat:/ipfs/{}",
@@ -1173,6 +1185,22 @@ mod tests {
         assert_eq!(selected.host.as_deref(), Some(&b"authenticated Host"[..]));
         // Immutable selection creates no persistent consumer floor.
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn install_and_image_update_require_the_authenticated_welcome() {
+        for scope in [Scope::Both, Scope::Fhs] {
+            let mut fixture = Fixture::new(platform().unwrap());
+            let welcome = fixture.descriptor.deployment.welcome.as_ref().unwrap();
+            fixture.routes.insert(
+                format!("cat:/ipfs/{}", welcome.root),
+                b"substituted".to_vec(),
+            );
+            let server = Server::start(fixture.routes.clone()).await;
+            let home = tempfile::tempdir().unwrap();
+            let args = args(&fixture, &server, home.path());
+            assert!(select_release(&args, scope).await.is_err());
+        }
     }
 
     #[tokio::test]
@@ -1265,6 +1293,7 @@ mod tests {
         std::fs::create_dir_all(root.join("bin")).unwrap();
         std::fs::write(root.join("bin/ww"), bytes).unwrap();
         let receipt = ww::installation_state::Receipt {
+            welcome: None,
             version: 2,
             hashes: [
                 blake3::hash(bytes).to_hex().to_string(),

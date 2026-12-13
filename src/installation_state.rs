@@ -185,6 +185,9 @@ impl MutationLock {
 pub struct Receipt {
     pub version: u8,
     pub hashes: [String; 5],
+    // Only the scoped receipt can own the additional FHS entry.
+    #[serde(skip)]
+    pub welcome: Option<String>,
     pub previous: Option<[String; 5]>,
     pub complete: bool,
 }
@@ -207,6 +210,8 @@ struct ScopedReceipt {
 struct FhsDigests {
     kernel: String,
     status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    welcome: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -217,6 +222,17 @@ struct LegacyDigests {
 }
 
 impl Receipt {
+    /// Only these fixed paths are managed. Slots 3 and 4 retain legacy metadata.
+    pub fn fhs_hashes(&self) -> impl DoubleEndedIterator<Item = (&'static str, &String)> {
+        use crate::release::descriptor::{KERNEL_PATH, STATUS_PATH, WELCOME_PATH};
+        [
+            (KERNEL_PATH, &self.hashes[1]),
+            (STATUS_PATH, &self.hashes[2]),
+        ]
+        .into_iter()
+        .chain(self.welcome.as_ref().map(|hash| (WELCOME_PATH, hash)))
+    }
+
     /// Read known complete or incomplete receipts for the existing installer.
     pub fn read(ww_dir: &Path) -> Result<Option<Self>> {
         let path = ww_dir.join("installation.json");
@@ -258,6 +274,7 @@ impl Receipt {
                     state.legacy.namespace,
                     state.legacy.service,
                 ],
+                welcome: state.fhs.welcome,
                 previous: state.previous,
                 complete: state.complete,
             });
@@ -300,6 +317,7 @@ impl Receipt {
                 fhs: FhsDigests {
                     kernel: self.hashes[1].clone(),
                     status: self.hashes[2].clone(),
+                    welcome: self.welcome.clone(),
                 },
                 legacy: LegacyDigests {
                     namespace: self.hashes[3].clone(),
@@ -425,6 +443,7 @@ mod tests {
     fn receipt_preserves_other_ownership_and_requires_complete_known_format() {
         let home = tempfile::tempdir().unwrap();
         let receipt = Receipt {
+            welcome: None,
             version: 1,
             hashes: std::array::from_fn(|n| format!("artifact-{n}")),
             previous: Some(std::array::from_fn(|n| format!("previous-{n}"))),
@@ -468,6 +487,7 @@ mod tests {
             .to_string()
             .contains("64 KiB"));
         let receipt = Receipt {
+            welcome: None,
             version: 1,
             hashes: std::array::from_fn(|_| "hash".into()),
             previous: None,

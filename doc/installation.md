@@ -37,7 +37,7 @@ latest release. Shell installation creates no IPNS or release sequence floor.
 If `~/.ww/release-consumer` exists, use native discovery to enforce its floors.
 
 The shell authenticates the manifest, binds it to the requested transport root,
-and verifies SHA-256 for the staged Host, kernel, and status files. When the
+and verifies SHA-256 for the staged Host and each declared FHS file. When the
 root links a release descriptor, the shell authenticates its binding and uses
 the selected artifacts' sizes as exact streaming limits. Automatic installation
 also checks the descriptor channel. The HTTPS installer independently pins the
@@ -54,6 +54,12 @@ The shell hands the authenticated package to `ww install`. Installation writes
 private ownership receipt. It creates `~/.ww/identity` only for a fresh
 installation. Existing valid identity remains unchanged; malformed identity or
 missing identity in a recorded installation causes refusal.
+
+New packages also install `~/.ww/fhs/bin/welcome.wasm` when the signed
+descriptor declares it. The published v0.2.0 baseline omits this file.
+Its Host cannot read the extended descriptor. The shell installer needs
+an independently reviewed compatible verifier before a new package can
+be selected publicly.
 
 Installation does not register a daemon, create `etc/ns/ww`, import a standard
 namespace, or publish a name. Existing namespace and service configuration
@@ -210,8 +216,15 @@ same package to recover an interrupted installation. Managed startup rejects
 incomplete ownership and pending FHS updates.
 
 `image update` runs with the installed Host so production static validation uses
-that Host's engine. It retains both complete baseline generations under
-`.fhs-recovery/` and records `image-update.json` before replacing either file.
+that Host's engine. The signed manifest and deployment descriptor must list
+the same FHS paths and SHA-256 digests. The Host verifies every selected file
+before it stages the update. A release can add `bin/welcome.wasm` to a
+kernel and status baseline without replacing the Host. An unmanaged file
+at the new path blocks the update, even if its bytes match. Selecting a
+legacy release removes only a receipt-owned copy of `bin/welcome.wasm`.
+
+The Host retains both complete baseline generations under `.fhs-recovery/`
+and records `image-update.json` before changing any managed file.
 Startup holds a shared `~/.ww-fhs.lock` guard through local baseline capture.
 FHS writers acquire `MutationLock` before the exclusive FHS guard. A running Host
 keeps its previously captured baseline without holding either lock.
@@ -224,7 +237,9 @@ remains. Unknown changed files cause refusal. Namespace configuration and signed
 state are never part of FHS rollback. `image-update-retained.json` identifies the
 retained transaction after completion.
 
-The result includes `previous_fhs` and selected `fhs` kernel/status BLAKE3 hashes.
+The result reports BLAKE3 hashes in `previous_fhs` and `fhs`. Each includes
+`kernel_blake3` and `status_blake3`. Only generations that own the welcome
+Cell include `welcome_blake3`.
 If recovery restores the previous generation without a recorded release CID,
 `release` is null; the exact selected hashes still identify the restored bytes.
 

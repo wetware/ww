@@ -159,6 +159,9 @@ def validate_boundary(text):
     require(validation.count(identity) == 2, 'Host validator and source recorder must bind current revision and run')
     require('cp CHANGELOG.md release-source/CHANGELOG.md' in validation and 'cp scripts/install.sh release-source/scripts/install.sh' in validation, 'source inputs missing')
     require('cp "$example"/*.wasm "release-source/examples/$name/bin/"' in validation, 'published examples missing')
+    require('artifacts/wasm-artifacts/examples/welcome/bin/welcome.wasm artifacts/ww-linux-x86_64/fhs' in validation,
+            'welcome must match the canonical WASM producer')
+    require('[ "$name" != welcome ] || continue' in validation, 'do not duplicate welcome outside the FHS')
     require('ww-release-package' not in text and 'release-input.car' not in text, 'public assembly remains')
     steps = re.split(r'^    - ', validation, flags=re.M)[1:]
     uploads = [step for step in steps if 'uses: actions/upload-artifact@' in step]
@@ -186,6 +189,8 @@ mutations = [
     ('cp CHANGELOG.md release-source/CHANGELOG.md', 'true'),
     ('name: release-source', 'name: different-source'),
     ('cp "$example"/*.wasm', 'true'),
+    ('artifacts/wasm-artifacts/examples/welcome/bin/welcome.wasm', 'other.wasm'),
+    ('[ "$name" != welcome ] || continue', 'true'),
     ('artifact: ww-linux-aarch64', 'artifact: older-linux-aarch64'),
 ]
 for old, new in mutations:
@@ -287,9 +292,9 @@ for job, expected in {
 # Full qualification must check the downloaded inputs before starting Cargo.
 host = jobs['test-host']
 fixtures = ['std/kernel/bin/main.wasm', 'std/status/bin/status.wasm',
-            'target/fhs/boot/kernel.wasm', 'target/fhs/bin/status.wasm']
+            'target/fhs/boot/kernel.wasm', 'target/fhs/bin/status.wasm', 'target/fhs/bin/welcome.wasm']
 fixtures += [f'examples/{name}/bin/{name}.wasm'
-             for name in ('counter', 'discovery', 'echo', 'oracle', 'snap-hello-rs')]
+             for name in ('counter', 'discovery', 'echo', 'oracle', 'snap-hello-rs', 'welcome')]
 for directory, binary in [('authority-probe', 'authority_probe'), ('gate2b-root', 'gate2b_root_probe'),
                           ('native-p3-fixture/kernel', 'native_p3_fixture'),
                           ('native-p3-fixture', 'native_p3_fixture'), ('routing-key-probe', 'routing_key_probe'),
@@ -363,6 +368,7 @@ require('path: artifacts/wasm-artifacts' in source, 'source inputs must remain i
 for command in (
     'cp artifacts/wasm-artifacts/target/fhs/boot/kernel.wasm std/kernel/bin/main.wasm',
     'cp artifacts/wasm-artifacts/target/fhs/bin/status.wasm std/status/bin/status.wasm',
+    'cp artifacts/wasm-artifacts/target/fhs/bin/welcome.wasm examples/welcome/bin/welcome.wasm',
     'docker build --build-arg WW_BUILD_GIT_SHA="${{ github.sha }}" -f Containerfile -t ww-validated:source .',
     'bash tests/test_container_boot.sh ww-validated:source artifacts/wasm-artifacts/target/fhs',
 ):

@@ -189,6 +189,7 @@ the local image root:
   fhs/                   # publishable local image root
     boot/kernel.wasm     # PID0 selected through effective-root composition
     bin/status.wasm      # status component used by the shipped Rust PID0
+    bin/welcome.wasm     # command Cell in new packages, absent in v0.2.0
 ```
 
 The generated service captures `~/.ww/fhs` as its lowest-priority baseline and

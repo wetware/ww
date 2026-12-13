@@ -53,6 +53,7 @@ fn setup(home: &Path, old: &[u8]) -> Result<()> {
     }
     std::fs::set_permissions(ww.join("bin/ww"), std::fs::Permissions::from_mode(0o755))?;
     let receipt = Receipt {
+        welcome: None,
         version: 2,
         hashes: [
             blake3::hash(old).to_hex().to_string(),

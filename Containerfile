@@ -2,7 +2,7 @@
 # Works with: podman build -t wetware:latest .
 #         or: docker build -t wetware:latest -f Containerfile .
 # Requires Docker BuildKit (Dockerfile frontend 1.2+) or Podman 4.1+.
-# First run `make fhs` to produce the validated kernel/status inputs.
+# First run `make fhs` to produce the validated kernel, status and welcome inputs.
 # This recipe builds the Host and consumes those exact canonical producer bytes.
 
 # ── Stage 1: Builder ─────────────────────────────────────────────────
@@ -42,7 +42,7 @@ RUN --mount=type=cache,id=wetware-cargo-registry,target=/usr/local/cargo/registr
     find . -path ./target -prune -o -type f -exec touch {} + \
     && mkdir -p /out \
     && cargo run --locked --example stage_fhs -- stage \
-       std/kernel/bin/main.wasm std/status/bin/status.wasm /out/fhs \
+       std/kernel/bin/main.wasm std/status/bin/status.wasm examples/welcome/bin/welcome.wasm /out/fhs \
     && cargo build --release --locked \
     && cp target/release/ww /out/ww \
     && mkdir -p /out/home/.ww \

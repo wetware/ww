@@ -2,14 +2,29 @@
 use anyhow::{ensure, Context, Result};
 use clap::Args;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use ww::installation_state::{FhsGuard, MutationLock, Receipt};
+use ww::release::descriptor::{KERNEL_PATH, STATUS_PATH, WELCOME_PATH as WELCOME};
 use ww::upgrade::storage as durable;
 
 use super::upgrade_cmd::{self, ReleaseArgs, Scope};
 
-const SOFTWARE: [&str; 3] = ["bin/ww", "fhs/boot/kernel.wasm", "fhs/bin/status.wasm"];
+const SOFTWARE: [&str; 4] = ["bin/ww", KERNEL_PATH, STATUS_PATH, WELCOME];
+
+fn software_hashes(state: &Receipt) -> impl DoubleEndedIterator<Item = (&'static str, &String)> {
+    std::iter::once((SOFTWARE[0], &state.hashes[0])).chain(state.fhs_hashes())
+}
+
+// Include removals as well as additions. Only receipt-owned names can be written.
+fn transaction_paths(before: &Receipt, after: &Receipt) -> BTreeSet<&'static str> {
+    before
+        .fhs_hashes()
+        .chain(after.fhs_hashes())
+        .map(|(name, _)| name)
+        .collect()
+}
 
 #[derive(Args)]
 pub(super) struct InstallArgs {
@@ -63,6 +78,8 @@ struct Report {
 struct FhsDigests {
     kernel_blake3: String,
     status_blake3: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    welcome_blake3: Option<String>,
 }
 
 impl From<&Receipt> for FhsDigests {
@@ -70,11 +87,13 @@ impl From<&Receipt> for FhsDigests {
         Self {
             kernel_blake3: receipt.hashes[1].clone(),
             status_blake3: receipt.hashes[2].clone(),
+            welcome_blake3: receipt.welcome.clone(),
         }
     }
 }
 
 struct ImageRecovery {
+    changed_paths: Vec<PathBuf>,
     release: Option<String>,
     fhs: FhsDigests,
     previous_fhs: FhsDigests,
@@ -105,6 +124,9 @@ impl Report {
             if let Some(fhs) = &self.fhs {
                 eprintln!("Kernel BLAKE3: {}", fhs.kernel_blake3);
                 eprintln!("Status BLAKE3: {}", fhs.status_blake3);
+                if let Some(hash) = &fhs.welcome_blake3 {
+                    eprintln!("Welcome BLAKE3: {hash}");
+                }
             }
             if let Some(recovery) = self.recovery {
                 eprintln!("Recovery: {recovery}");
@@ -242,7 +264,7 @@ pub(super) fn installed_fhs(root: &Path) -> Result<()> {
         "pending FHS update; run ww image update to recover"
     );
     let state = Receipt::load(root)?;
-    for (index, name) in SOFTWARE.iter().enumerate().skip(1) {
+    for (name, hash) in state.fhs_hashes() {
         let path = root.join(name);
         parents(home, &path)?;
         let bytes = read_regular(&path)?.with_context(|| {
@@ -251,11 +273,7 @@ pub(super) fn installed_fhs(root: &Path) -> Result<()> {
                 path.display()
             )
         })?;
-        ensure!(
-            state.hashes[index] == digest(&bytes),
-            "{}",
-            incompatible(&path)
-        );
+        ensure!(*hash == digest(&bytes), "{}", incompatible(&path));
     }
     Ok(())
 }
@@ -336,8 +354,14 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
     let (kernel, status) = if args.release.release.is_some() {
         let s = selected.as_ref().context("selected release missing")?;
         (
-            s.kernel.clone().context("selected kernel missing")?,
-            s.status.clone().context("selected status missing")?,
+            s.fhs
+                .get(KERNEL_PATH)
+                .cloned()
+                .context("selected kernel missing")?,
+            s.fhs
+                .get(STATUS_PATH)
+                .cloned()
+                .context("selected status missing")?,
         )
     } else if let Some(payload) = &args.payload {
         let kernel = ww::packaging::read_payload(&payload.join("boot/kernel.wasm"))?;
@@ -350,10 +374,26 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
             std::fs::read(root.join(SOFTWARE[2]))?,
         )
     };
+    let welcome = if let Some(payload) = &args.payload {
+        let path = payload.join(ww::packaging::WELCOME_PATH);
+        durable::exists(&path)?
+            .then(|| ww::packaging::read_payload(&path))
+            .transpose()?
+    } else if let Some(selected) = &selected {
+        selected.fhs.get(WELCOME).cloned()
+    } else {
+        state
+            .as_ref()
+            .and_then(|s| s.welcome.as_ref())
+            .map(|_| ww::packaging::read_payload(&root.join(WELCOME)))
+            .transpose()?
+    };
     let bytes = [native, kernel, status];
     if let Some(selected) = &selected {
         selected.selection.verify_host(&bytes[0])?;
-        selected.selection.verify_deployment(&bytes[1], &bytes[2])?;
+        selected
+            .selection
+            .verify_deployment(&bytes[1], &bytes[2], welcome.as_deref())?;
     }
     if args.payload.is_some() {
         let keys = ww::release::auth::TrustedKeys::from_bytes(&upgrade_cmd::read_bounded(
@@ -373,18 +413,39 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
             64,
         )?;
         let authenticated = keys.authenticate(&manifest, &signature)?;
-        let platform_path = ww::release::descriptor::platform_path(upgrade_cmd::platform()?)?;
-        for (path, bytes) in [platform_path, "fhs/boot/kernel.wasm", "fhs/bin/status.wasm"]
+        let inventory = SOFTWARE[1..3]
             .iter()
-            .zip(&bytes)
-        {
-            authenticated.verify_artifact(path, bytes)?;
+            .copied()
+            .chain(welcome.as_ref().map(|_| WELCOME));
+        authenticated.verify_fhs_inventory(inventory.clone())?;
+        let platform_path = ww::release::descriptor::platform_path(upgrade_cmd::platform()?)?;
+        authenticated.verify_artifact(platform_path, &bytes[0])?;
+        for (path, data) in inventory.zip(bytes[1..].iter().chain(welcome.iter())) {
+            authenticated.verify_artifact(path, data)?;
         }
     }
     if let Some(payload) = &args.payload {
-        ww::packaging::verify_fhs(payload, &bytes[1], &bytes[2])?;
+        ww::packaging::verify_install_payload(payload, &bytes[1], &bytes[2], welcome.as_deref())?;
     } else {
-        ww::packaging::validate_payload(&bytes[1], &bytes[2])?;
+        ww::packaging::validate_payload(&bytes[1], &bytes[2], welcome.as_deref())?;
+    }
+    let welcome_hash = welcome.as_deref().map(digest);
+    if let Some(state) = &state {
+        ensure!(
+            state.welcome == welcome_hash,
+            "welcome differs from recorded FHS; use ww image update --release <CID>"
+        );
+    }
+    if let Some(expected) = &welcome_hash {
+        let path = root.join(WELCOME);
+        parents(&home, &path)?;
+        if let Some(old) = read_regular(&path)? {
+            ensure!(
+                state.is_some() && digest(&old) == *expected,
+                "{}",
+                incompatible(&path)
+            );
+        }
     }
     for (index, payload) in bytes.iter().enumerate() {
         let path = root.join(SOFTWARE[index]);
@@ -450,7 +511,7 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
     }
     let changed_paths = SOFTWARE
         .iter()
-        .zip(&bytes)
+        .zip(bytes.iter().chain(welcome.iter()))
         .filter_map(|(name, bytes)| {
             let path = root.join(name);
             match read_regular(&path) {
@@ -477,6 +538,7 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
             persist_identity(&identity, &ww::keys::generate()?)?;
         }
         let mut next = state.clone().unwrap_or(Receipt {
+            welcome: None,
             version: 2,
             hashes: std::array::from_fn(|_| digest(b"")),
             previous: None,
@@ -487,16 +549,17 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
         if next.version == 1 && next.complete {
             next = migrate(&root, &next)?;
         }
+        next.welcome = welcome_hash.clone();
         next.previous = Some(next.hashes.clone());
         for (index, payload) in bytes.iter().enumerate() {
             next.hashes[index] = digest(payload);
         }
         next.complete = false;
         durable::write_record(&root.join("installation.json"), &next.encode()?)?;
-        for index in 0..3 {
-            let path = root.join(SOFTWARE[index]);
-            if read_regular(&path)?.as_deref() != Some(bytes[index].as_slice()) {
-                atomic_write(&path, &bytes[index], index == 0)?;
+        for (name, payload) in SOFTWARE.iter().zip(bytes.iter().chain(welcome.iter())) {
+            let path = root.join(name);
+            if read_regular(&path)?.as_deref() != Some(payload.as_slice()) {
+                atomic_write(&path, payload, *name == SOFTWARE[0])?;
             }
         }
         next.complete = true;
@@ -529,7 +592,7 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
                 .initialize_completed_installation(selected.native.generation())?;
         }
     }
-    Report { version: 1, operation: "install", changed_paths, target: root, release, fhs: Some(FhsDigests {kernel_blake3: digest(&bytes[1]), status_blake3: digest(&bytes[2])}), previous_fhs: state.as_ref().map(FhsDigests::from), activation: false, check: args.check, recovery: None,
+    Report { version: 1, operation: "install", changed_paths, target: root, release, fhs: Some(FhsDigests {kernel_blake3: digest(&bytes[1]), status_blake3: digest(&bytes[2]), welcome_blake3: welcome_hash}), previous_fhs: state.as_ref().map(FhsDigests::from), activation: false, check: args.check, recovery: None,
         warnings: vec!["Host, baseline FHS, and identity only. Register a daemon separately with ww daemon install.".into()], service: None }.print(args.json)
 }
 
@@ -582,17 +645,14 @@ fn image_store(root: &Path, hash: &str) -> Result<PathBuf> {
     Ok(root.join(".fhs-recovery").join(hash))
 }
 
-fn image_generation(root: &Path, state: &Receipt) -> Result<[Vec<u8>; 2]> {
-    let mut result = [Vec::new(), Vec::new()];
-    for index in 1..3 {
-        let path = image_store(root, &state.hashes[index])?;
+fn image_generation(root: &Path, state: &Receipt) -> Result<BTreeMap<&'static str, Vec<u8>>> {
+    let mut result = BTreeMap::new();
+    for (name, hash) in state.fhs_hashes() {
+        let path = image_store(root, hash)?;
         parents(root.parent().context("HOME")?, &path)?;
         let bytes = read_regular(&path)?.context("retained FHS artifact is missing")?;
-        ensure!(
-            digest(&bytes) == state.hashes[index],
-            "retained FHS artifact is corrupt"
-        );
-        result[index - 1] = bytes;
+        ensure!(digest(&bytes) == *hash, "retained FHS artifact is corrupt");
+        result.insert(name, bytes);
     }
     Ok(result)
 }
@@ -619,27 +679,40 @@ fn recover_image(root: &Path, check: bool) -> Result<Option<ImageRecovery>> {
         Ok(payload) => (&after, payload, "completed recorded FHS update", Some(journal.release.clone())),
         Err(_) => (&before, image_generation(root, &before).context("neither recorded FHS generation is recoverable; preserve journal and restore retained artifacts")?, "restored previous FHS baseline", None),
     };
-    for (index, name) in SOFTWARE.iter().enumerate().skip(1) {
+    let paths = transaction_paths(&before, &after);
+    for &name in &paths {
         let path = root.join(name);
         parents(root.parent().context("HOME")?, &path)?;
         if let Some(existing) = read_regular(&path)? {
             let hash = digest(&existing);
             ensure!(
-                hash == before.hashes[index] || hash == after.hashes[index],
+                before
+                    .fhs_hashes()
+                    .chain(after.fhs_hashes())
+                    .any(|(owned, expected)| owned == name && *expected == hash),
                 "{}",
                 incompatible(&path)
             );
         }
     }
     if !check {
-        for index in 1..3 {
-            atomic_write(&root.join(SOFTWARE[index]), &payload[index - 1], false)?;
+        for &name in &paths {
+            let path = root.join(name);
+            match payload.get(name) {
+                Some(data) => atomic_write(&path, data, false)?,
+                None => durable::remove(&path)?,
+            }
         }
         durable::write_record(&root.join("installation.json"), &state.encode()?)?;
         durable::write_record(&root.join("image-update-retained.json"), &bytes)?;
         durable::remove(&root.join("image-update.json"))?;
     }
     Ok(Some(ImageRecovery {
+        changed_paths: if check {
+            Vec::new()
+        } else {
+            paths.iter().map(|name| root.join(name)).collect()
+        },
         release,
         fhs: state.into(),
         previous_fhs: (&before).into(),
@@ -658,7 +731,20 @@ pub(super) async fn image_update(args: UpdateArgs) -> Result<()> {
         "pending Host upgrade; recover it with ww upgrade first"
     );
     if let Some(recovered) = recover_image(&root, args.check)? {
-        return Report { version:1, operation:"image update", changed_paths: if args.check { Vec::new() } else { SOFTWARE[1..].iter().map(|p| root.join(p)).collect() }, target:root.join("fhs"),release:recovered.release,fhs:Some(recovered.fhs),previous_fhs:Some(recovered.previous_fhs),activation:false,check:args.check,recovery:Some(recovered.action),warnings:vec!["Recovery handled only the recorded generation. Invoke image update again to request another release.".into()], service:None }.print(args.json);
+        return Report {
+            version: 1,
+            operation: "image update",
+            changed_paths: recovered.changed_paths,
+            target: root.join("fhs"),
+            release: recovered.release,
+            fhs: Some(recovered.fhs),
+            previous_fhs: Some(recovered.previous_fhs),
+            activation: false,
+            check: args.check,
+            recovery: Some(recovered.action),
+            warnings: vec!["Recovery handled only the recorded generation. Invoke image update again to request another release.".into()],
+            service: None,
+        }.print(args.json);
     }
     lock.reject_pending()?;
     installed_fhs(&root)?;
@@ -670,17 +756,33 @@ pub(super) async fn image_update(args: UpdateArgs) -> Result<()> {
     );
     ensure!(std::fs::read(std::env::current_exe()?)? == installed, "image update must run with the installed Host so baseline validation uses its production engine");
     let selected = upgrade_cmd::select_release(&args.release, Scope::Fhs).await?;
-    let kernel = selected.kernel.context("selected kernel missing")?;
-    let status = selected.status.context("selected status missing")?;
-    ww::packaging::validate_payload(&kernel, &status)?;
-    let payload = [kernel, status];
+    let payload = selected.fhs;
+    let kernel = payload
+        .get(KERNEL_PATH)
+        .context("selected kernel missing")?;
+    let status = payload
+        .get(STATUS_PATH)
+        .context("selected status missing")?;
+    let welcome = payload.get(WELCOME).map(Vec::as_slice);
+    ww::packaging::validate_payload(kernel, status, welcome)?;
     let mut after = before.clone();
-    for index in 1..3 {
-        after.hashes[index] = digest(&payload[index - 1]);
-    }
+    after.hashes[1] = digest(kernel);
+    after.hashes[2] = digest(status);
     after.version = 2;
     after.previous = None;
-    let changed = before.hashes[1..3] != after.hashes[1..3];
+    after.welcome = welcome.map(digest);
+    ensure!(
+        payload.len() == after.fhs_hashes().count(),
+        "unsupported signed FHS inventory"
+    );
+    for (name, _) in after.fhs_hashes() {
+        if !before.fhs_hashes().any(|(owned, _)| owned == name) {
+            let path = root.join(name);
+            parents(&home, &path)?;
+            ensure!(!durable::exists(&path)?, "{}", incompatible(&path));
+        }
+    }
+    let changed = !before.fhs_hashes().eq(after.fhs_hashes());
     let mut warnings = vec!["Baseline only; the Host was not restarted. Activation requires an explicit later start or restart.".into()];
     if root.join("etc/ns").is_dir() {
         for entry in std::fs::read_dir(root.join("etc/ns"))? {
@@ -706,17 +808,17 @@ pub(super) async fn image_update(args: UpdateArgs) -> Result<()> {
             .mode(0o700)
             .create(&store)?;
         durable::directory(&store)?;
-        for index in 1..3 {
-            atomic_write(
-                &image_store(&root, &before.hashes[index])?,
-                &read_regular(&root.join(SOFTWARE[index]))?.context("missing installed FHS")?,
-                false,
-            )?;
-            atomic_write(
-                &image_store(&root, &after.hashes[index])?,
-                &payload[index - 1],
-                false,
-            )?;
+        for (name, hash) in before.fhs_hashes() {
+            let bytes = read_regular(&root.join(name))?.context("missing installed FHS")?;
+            ensure!(
+                digest(&bytes) == *hash,
+                "installed FHS changed during staging: {name}"
+            );
+            atomic_write(&image_store(&root, hash)?, &bytes, false)?;
+        }
+        for (name, hash) in after.fhs_hashes() {
+            let bytes = payload.get(name).context("missing signed FHS artifact")?;
+            atomic_write(&image_store(&root, hash)?, bytes, false)?;
         }
         let journal = ImageJournal {
             version: 1,
@@ -728,13 +830,20 @@ pub(super) async fn image_update(args: UpdateArgs) -> Result<()> {
             &root.join("image-update.json"),
             &serde_json::to_vec(&journal)?,
         )?;
-        recover_image(&root, false)?;
+        let recovered = recover_image(&root, false)?.context("missing FHS recovery journal")?;
+        ensure!(
+            recovered.release.is_some(),
+            "target FHS unavailable; restored previous FHS baseline"
+        );
     }
     Report {
         version: 1,
         operation: "image update",
         changed_paths: if changed {
-            SOFTWARE[1..].iter().map(|p| root.join(p)).collect()
+            transaction_paths(&before, &after)
+                .iter()
+                .map(|name| root.join(name))
+                .collect()
         } else {
             Vec::new()
         },
@@ -781,15 +890,11 @@ fn uninstall_with(
         "recover the incomplete installation before removing software"
     );
     let mut paths = Vec::new();
-    for (index, name) in SOFTWARE.iter().enumerate() {
+    for (name, hash) in software_hashes(&state) {
         let path = root.join(name);
         parents(home, &path)?;
         if let Some(bytes) = read_regular(&path)? {
-            ensure!(
-                digest(&bytes) == state.hashes[index],
-                "{}",
-                incompatible(&path)
-            );
+            ensure!(digest(&bytes) == *hash, "{}", incompatible(&path));
             paths.push(path);
         }
     }
@@ -807,14 +912,10 @@ fn uninstall_with(
         let _ = migrate(&root, &state)?;
         durable::write_record(&root.join("uninstalled-software.json"), &state.encode()?)?;
         archive_uninstalled_native_retention(&root)?;
-        for index in (1..3).rev() {
-            let path = root.join(SOFTWARE[index]);
+        for (name, hash) in state.fhs_hashes().rev() {
+            let path = root.join(name);
             if let Some(bytes) = read_regular(&path)? {
-                ensure!(
-                    digest(&bytes) == state.hashes[index],
-                    "{}",
-                    incompatible(&path)
-                );
+                ensure!(digest(&bytes) == *hash, "{}", incompatible(&path));
                 durable::remove(&path)?;
             }
         }
@@ -861,10 +962,15 @@ mod tests {
     use super::*;
 
     fn fixture() -> (tempfile::TempDir, Receipt, Receipt) {
+        recovery_fixture(None)
+    }
+
+    fn recovery_fixture(welcome: Option<&[u8]>) -> (tempfile::TempDir, Receipt, Receipt) {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join(".ww");
         std::fs::create_dir_all(root.join(".fhs-recovery")).unwrap();
         let mut before = Receipt {
+            welcome: None,
             version: 2,
             hashes: std::array::from_fn(|_| digest(b"legacy")),
             previous: None,
@@ -897,6 +1003,11 @@ mod tests {
             false,
         )
         .unwrap();
+        if let Some(bytes) = welcome {
+            let hash = digest(bytes);
+            atomic_write(&image_store(&root, &hash).unwrap(), bytes, false).unwrap();
+            after.welcome = Some(hash);
+        }
         let journal = ImageJournal {
             version: 1,
             before: before.encode().unwrap(),
@@ -913,16 +1024,65 @@ mod tests {
     }
 
     #[test]
-    fn every_partial_fhs_generation_recovers_without_touching_private_state() {
-        for written in 0..4 {
-            for receipt_committed in [false, true] {
-                let (home, _, after) = fixture();
+    fn welcome_recovery_adds_replaces_and_removes_only_owned_bytes() {
+        for (old, new) in [
+            (None, Some(b"new".as_slice())),
+            (Some(b"old".as_slice()), Some(b"new".as_slice())),
+            (Some(b"old".as_slice()), None),
+        ] {
+            for rollback in [false, true] {
+                let (home, mut before, mut after) = fixture();
                 let root = home.path().join(".ww");
-                for (index, name) in SOFTWARE.iter().enumerate().skip(1) {
-                    if written & (1 << (index - 1)) != 0 {
-                        let new = read_regular(&image_store(&root, &after.hashes[index]).unwrap())
-                            .unwrap()
-                            .unwrap();
+                before.welcome = old.map(digest);
+                after.welcome = new.map(digest);
+                for bytes in old.into_iter().chain(new) {
+                    atomic_write(&image_store(&root, &digest(bytes)).unwrap(), bytes, false)
+                        .unwrap();
+                }
+                durable::write_record(&root.join("installation.json"), &before.encode().unwrap())
+                    .unwrap();
+                let journal = ImageJournal {
+                    version: 1,
+                    before: before.encode().unwrap(),
+                    after: after.encode().unwrap(),
+                    release: "test".into(),
+                };
+                durable::write_record(
+                    &root.join("image-update.json"),
+                    &serde_json::to_vec(&journal).unwrap(),
+                )
+                .unwrap();
+                let path = root.join(WELCOME);
+                atomic_write(&path, b"operator file", false).unwrap();
+                assert!(recover_image(&root, false).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), b"operator file");
+                durable::remove(&path).unwrap();
+                if let Some(bytes) = if rollback { new } else { old } {
+                    atomic_write(&path, bytes, false).unwrap();
+                }
+                if rollback {
+                    durable::remove(&image_store(&root, &after.hashes[1]).unwrap()).unwrap();
+                }
+                recover_image(&root, false).unwrap();
+                let expected = if rollback { old } else { new };
+                assert_eq!(read_regular(&path).unwrap().as_deref(), expected);
+                assert_eq!(Receipt::load(&root).unwrap().welcome, expected.map(digest));
+                installed_fhs(&root).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn every_partial_fhs_generation_recovers_without_touching_private_state() {
+        for written in 0..8 {
+            for receipt_committed in [false, true] {
+                let (home, _, after) = recovery_fixture(Some(b"new welcome"));
+                let root = home.path().join(".ww");
+                let unmanaged = root.join("fhs/bin/local.wasm");
+                atomic_write(&unmanaged, b"local", false).unwrap();
+                for (index, (name, hash)) in after.fhs_hashes().enumerate() {
+                    if written & (1 << index) != 0 {
+                        let new = std::fs::read(image_store(&root, hash).unwrap()).unwrap();
                         atomic_write(&root.join(name), &new, false).unwrap();
                     }
                 }
@@ -942,7 +1102,12 @@ mod tests {
                 );
                 assert_eq!(recovered.fhs, (&after).into());
                 installed_fhs(&root).unwrap();
-                assert_eq!(Receipt::load(&root).unwrap().hashes, after.hashes);
+                assert_eq!(
+                    Receipt::load(&root).unwrap().encode().unwrap(),
+                    after.encode().unwrap()
+                );
+                assert_eq!(std::fs::read(&unmanaged).unwrap(), b"local");
+                assert_eq!(std::fs::read(root.join(WELCOME)).unwrap(), b"new welcome");
                 assert_eq!(
                     std::fs::read(root.join("identity")).unwrap(),
                     b"private identity sentinel"
@@ -959,6 +1124,25 @@ mod tests {
                 assert!(recover_image(&root, false).unwrap().is_none());
             }
         }
+    }
+
+    #[test]
+    fn corrupt_retained_welcome_rolls_back_the_entire_generation() {
+        let (home, before, after) = recovery_fixture(Some(b"new welcome"));
+        let root = home.path().join(".ww");
+        let unmanaged = root.join("fhs/bin/local.wasm");
+        atomic_write(&unmanaged, b"local", false).unwrap();
+        for (name, data) in image_generation(&root, &after).unwrap() {
+            atomic_write(&root.join(name), &data, false).unwrap();
+        }
+        let retained = image_store(&root, after.welcome.as_ref().unwrap()).unwrap();
+        atomic_write(&retained, b"bad welcome", false).unwrap();
+        let recovered = recover_image(&root, false).unwrap().unwrap();
+        assert_eq!(recovered.fhs, (&before).into());
+        assert!(recovered.release.is_none());
+        assert!(!root.join(WELCOME).exists());
+        assert_eq!(std::fs::read(unmanaged).unwrap(), b"local");
+        installed_fhs(&root).unwrap();
     }
 
     #[test]

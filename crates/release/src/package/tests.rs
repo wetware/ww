@@ -21,12 +21,22 @@ fn keyring(key: &SigningKey) -> TrustedKeys {
     TrustedKeys::from_bytes(format!("{}\n", STANDARD.encode(der)).as_bytes()).unwrap()
 }
 fn fixture(root: &Path) -> (PathBuf, PathBuf, SigningKey, Descriptor) {
+    fixture_with_welcome(root, false)
+}
+
+fn fixture_with_welcome(
+    root: &Path,
+    include_welcome: bool,
+) -> (PathBuf, PathBuf, SigningKey, Descriptor) {
     let tree = root.join("tree");
     let spool = root.join("spool");
     fs::create_dir_all(tree.join("fhs/boot")).unwrap();
     fs::create_dir_all(tree.join("fhs/bin")).unwrap();
     fs::write(tree.join("fhs/boot/kernel.wasm"), b"fixture kernel").unwrap();
     fs::write(tree.join("fhs/bin/status.wasm"), b"fixture status").unwrap();
+    if include_welcome {
+        fs::write(tree.join("fhs/bin/welcome.wasm"), b"fixture welcome").unwrap();
+    }
     fs::write(tree.join("VERSION"), b"0.1.1\n").unwrap();
     fs::write(tree.join("REVISION"), format!("{}\n", "b".repeat(40))).unwrap();
     let targets = [
@@ -70,6 +80,10 @@ fn fixture(root: &Path) -> (PathBuf, PathBuf, SigningKey, Descriptor) {
             root: builder.directories["fhs"].cid,
             kernel: builder.files["fhs/boot/kernel.wasm"].artifact("fhs/boot/kernel.wasm"),
             status: builder.files["fhs/bin/status.wasm"].artifact("fhs/bin/status.wasm"),
+            welcome: builder
+                .files
+                .get("fhs/bin/welcome.wasm")
+                .map(|file| file.artifact("fhs/bin/welcome.wasm")),
             compatibility: COMPATIBILITY_PROFILE.into(),
         },
     };
@@ -120,6 +134,24 @@ fn signed_multiplatform_envelope_preserves_paths_and_reused_build_provenance() {
     let reopened = Package::open(&spool).unwrap();
     assert_eq!(reopened.root(), package.root());
     reopened.authenticate(&keyring(&key)).unwrap();
+}
+
+#[test]
+fn signed_package_binds_welcome_to_the_fhs_tree() {
+    let directory = tempfile::tempdir().unwrap();
+    let (tree, spool, key, descriptor) = fixture_with_welcome(directory.path(), true);
+    let keys = keyring(&key);
+    let package = finalize(&tree, &spool, &keys).unwrap();
+    let welcome = descriptor.deployment.welcome.unwrap();
+    assert_eq!(package.resolve(&welcome.path).unwrap(), welcome.root);
+    assert_eq!(
+        package.file_bytes(&welcome.path, 1024).unwrap(),
+        b"fixture welcome"
+    );
+    fs::write(tree.join(&welcome.path), b"replaced").unwrap();
+    assert!(finalize(&tree, &spool, &keys).is_err());
+    fs::remove_file(tree.join(&welcome.path)).unwrap();
+    assert!(finalize(&tree, &spool, &keys).is_err());
 }
 
 #[test]

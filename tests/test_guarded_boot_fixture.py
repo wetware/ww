@@ -256,6 +256,7 @@ class AuthenticatedBootFixture(unittest.TestCase):
             (payload / 'bin').mkdir()
             (payload / 'boot/kernel.wasm').write_bytes(b'kernel')
             (payload / 'bin/status.wasm').write_bytes(b'status')
+            (payload / 'bin/welcome.wasm').write_bytes(b'welcome')
             provenance = {'repository': 'https://github.com/wetware/ww',
                           'revision': 'd' * 40,
                           'builder': 'github-actions:42648050888:1:aarch64-unknown-linux-gnu'}
@@ -336,7 +337,7 @@ class AuthenticatedBootFixture(unittest.TestCase):
             home, tree = root / 'home', root / 'release'
             state = home / '.ww/bin/.ww-host-upgrade'
             (state / 'proofs').mkdir(parents=True)
-            for name, raw in [('boot/kernel.wasm', b'kernel'), ('bin/status.wasm', b'status')]:
+            for name, raw in [('boot/kernel.wasm', b'kernel'), ('bin/status.wasm', b'status'), ('bin/welcome.wasm', b'welcome')]:
                 for destination in (tree / 'fhs' / name, home / '.ww/fhs' / name):
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     destination.write_bytes(raw)

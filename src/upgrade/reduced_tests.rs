@@ -106,6 +106,7 @@ fn setup(running: bool) -> (tempfile::TempDir, UpgradeCoordinator, Managed) {
     )
     .unwrap();
     let receipt = Receipt {
+        welcome: None,
         version: 2,
         hashes: [
             blake3::hash(OLD).to_hex().to_string(),

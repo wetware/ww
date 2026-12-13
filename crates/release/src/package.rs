@@ -91,7 +91,8 @@ pub fn prepare(tree: &Path, spool: &Path, metadata: Metadata) -> Result<Descript
     );
     let kernel = cell::packaging::read_payload(&tree.join("fhs/boot/kernel.wasm"))?;
     let status = cell::packaging::read_payload(&tree.join("fhs/bin/status.wasm"))?;
-    cell::packaging::verify_fhs(&tree.join("fhs"), &kernel, &status)?;
+    let welcome = cell::packaging::read_payload(&tree.join("fhs/bin/welcome.wasm"))?;
+    cell::packaging::verify_fhs(&tree.join("fhs"), &kernel, &status, &welcome)?;
     let mut builder = Builder::new(spool)?;
     ensure!(
         !spool.canonicalize()?.starts_with(tree.canonicalize()?),
@@ -134,6 +135,13 @@ pub fn prepare(tree: &Path, spool: &Path, metadata: Metadata) -> Result<Descript
                 .get("fhs/bin/status.wasm")
                 .context("missing status")?
                 .artifact("fhs/bin/status.wasm"),
+            welcome: Some(
+                builder
+                    .files
+                    .get("fhs/bin/welcome.wasm")
+                    .context("missing welcome")?
+                    .artifact("fhs/bin/welcome.wasm"),
+            ),
             compatibility: COMPATIBILITY_PROFILE.into(),
         },
     };
@@ -408,12 +416,7 @@ impl Package {
             "FHS root differs from descriptor"
         );
         let mut digests = BTreeMap::new();
-        for artifact in descriptor
-            .hosts
-            .iter()
-            .map(|host| &host.artifact)
-            .chain([&descriptor.deployment.kernel, &descriptor.deployment.status])
-        {
+        for artifact in descriptor.artifacts() {
             self.verify_artifact(artifact, &mut digests)?;
         }
         let authenticated = keys.authenticate(&manifest, &signature)?;

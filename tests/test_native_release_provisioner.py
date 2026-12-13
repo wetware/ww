@@ -121,8 +121,12 @@ class CopiedFhs(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         expected = {'fhs/boot/kernel.wasm': b'KERNEL_PAYLOAD',
                     'fhs/bin/status.wasm': b'STATUS_PAYLOAD'}
-        self.record = {'producer_evidence': {}}
+        self.record = {'producer_evidence': {},
+                       'a': {'revision': '87cdb530fccedf0b0190f2f4feb7ffe579f29a71'},
+                       'b': {'revision': 'b' * 40}}
         for label in ('a', 'b'):
+            if label == 'b':
+                expected['fhs/bin/welcome.wasm'] = b'WELCOME_PAYLOAD'
             receipts = {}
             for name, value in expected.items():
                 path = self.root / label / name
@@ -143,6 +147,12 @@ class CopiedFhs(unittest.TestCase):
 
     def test_exact_copied_fhs_is_accepted(self):
         self.verify()
+
+    def test_candidate_receipt_cannot_drop_welcome(self):
+        del self.record['producer_evidence']['b']['fhs']['fhs/bin/welcome.wasm']
+        (self.root / 'b/fhs/bin/welcome.wasm').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'original FHS member set differs'):
+            self.verify()
 
     def test_same_size_tampering_is_refused_by_digest(self):
         (self.root / 'b/fhs/boot/kernel.wasm').write_bytes(b'TAMPER_PAYLOAD')

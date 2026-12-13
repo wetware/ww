@@ -985,7 +985,7 @@ fn monotonic_now() -> Instant {
 mod tests;
 
 fn verify_fhs_receipt(home: &Path, receipt: &Receipt) -> Result<()> {
-    for (relative, slot) in [("fhs/boot/kernel.wasm", 1), ("fhs/bin/status.wasm", 2)] {
+    for (relative, digest) in receipt.fhs_hashes() {
         let path = home.join(".ww").join(relative);
         let file = storage::open_read(&path)?;
         let size = file.metadata()?.len();
@@ -997,7 +997,7 @@ fn verify_fhs_receipt(home: &Path, receipt: &Receipt) -> Result<()> {
             &path,
             &ArtifactIdentity {
                 algorithm: DigestAlgorithm::Blake3,
-                digest: receipt.hashes[slot].clone(),
+                digest: digest.clone(),
                 size,
             },
         )?;
