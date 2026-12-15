@@ -35,6 +35,7 @@ fn fixture_peer() -> libp2p::PeerId {
 }
 
 struct Grant {
+    named: Option<executor::Client>,
     executor: Option<executor::Client>,
     peer: libp2p::PeerId,
 }
@@ -47,7 +48,15 @@ impl authority::GraftBuilder for Grant {
     ) -> capnp::Result<()> {
         graft.set_peer_id(&self.peer.to_bytes());
         if let Some(executor) = &self.executor {
-            let mut extra = graft.init_extras(1).get(0);
+            let mut extras = graft.init_extras(1 + u32::from(self.named.is_some()));
+            if let Some(named) = &self.named {
+                let mut alias = extras.reborrow().get(1);
+                alias.set_name("command:/bin/spin.wasm");
+                alias
+                    .init_cap()
+                    .set_as_capability(named.client.clone().hook);
+            }
+            let mut extra = extras.get(0);
             extra.set_name("command.executor");
             extra
                 .init_cap()
@@ -112,6 +121,7 @@ fn provision(executor: Option<executor::Client>) -> membrane::Client {
     capnp_rpc::new_client(authority::MembraneServer::new(
         epoch,
         Grant {
+            named: None,
             executor,
             peer: fixture_peer(),
         },
@@ -242,10 +252,25 @@ async fn run_requires_a_matching_live_grant() {
             let output = invoke(dir.path(), "./spin.wasm", &[], Some(view), b"").await;
             assert_refused(output, "spawn");
             let invalid = load(&runtime, b"invalid wasm").await;
+            // An inconsistent name binding must not retarget the grant.
+            let (_, epoch) = watch::channel(authority::Epoch::zero());
+            let mismatched = capnp_rpc::new_client(authority::MembraneServer::new(
+                epoch,
+                Grant {
+                    named: Some(invalid.clone()),
+                    executor: Some(executor.clone()),
+                    peer: fixture_peer(),
+                },
+            ));
+            assert_refused(
+                invoke_grant(dir.path(), "spin", &[], mismatched, b"").await,
+                "does not match",
+            );
             let (_, epoch) = watch::channel(authority::Epoch::zero());
             let wrong_host = capnp_rpc::new_client(authority::MembraneServer::new(
                 epoch,
                 Grant {
+                    named: None,
                     executor: Some(executor.clone()),
                     peer: libp2p::PeerId::random(),
                 },
@@ -256,6 +281,7 @@ async fn run_requires_a_matching_live_grant() {
             );
             for (path, grant, diagnostic) in [
                 ("./spin.wasm", None, "launch denied"),
+                ("spin", Some(executor.clone()), "not found in Host grant"),
                 ("./other.wasm", Some(executor.clone()), "does not match"),
                 ("./other.wasm", Some(invalid), "spawn"),
                 ("./missing", Some(executor), "resolve command source"),

@@ -267,10 +267,10 @@ async fn exercise_booted_host() {
     let packaged = std::path::PathBuf::from(std::env::var_os("WW_PACKAGED_FHS").unwrap());
     let layer = dir.join("commands");
     fs::create_dir_all(layer.join("bin")).unwrap();
-    let image = "/bin/program.wasm";
-    let source = "./commands/bin/program.wasm";
+    let image = "/bin/welcome.wasm";
+    let source = "./commands/bin/welcome.wasm";
     let bytes = fs::read(std::env::var_os("WW_COMMAND_FIXTURE").unwrap()).unwrap();
-    fs::write(layer.join("bin/program.wasm"), &bytes).unwrap();
+    fs::write(layer.join("generation.txt"), "initial").unwrap();
 
     let kubo = ipfs::HttpClient::new(std::env::var("IPFS_API").unwrap());
     let file_cid = kubo.add_bytes(&bytes).await.unwrap();
@@ -348,9 +348,50 @@ async fn exercise_booted_host() {
         .parse()
         .unwrap();
     let pinned = format!("{addr}/p2p/{peer}");
-    for operand in [source, &file_cid] {
+    // The packaged welcome Cell wins over a same-named local file.
+    fs::write(dir.join("welcome"), b"local shadow").unwrap();
+    let welcome = cli(dir, &pinned, &identity, "welcome")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        welcome.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&welcome.stderr)
+    );
+    let banner = String::from_utf8(welcome.stdout).unwrap();
+    assert!(banner.contains("Welcome to Wetware") && banner.contains(&peer.to_string()));
+    assert_refused(
+        cli(dir, &pinned, &identity, "missing")
+            .output()
+            .await
+            .unwrap(),
+        "/bin/missing.wasm not found in Host grant",
+    );
+    assert_refused(
+        cli(dir, &pinned, &identity, "status")
+            .output()
+            .await
+            .unwrap(),
+        "launch denied",
+    );
+    assert_refused(
+        cli(dir, &pinned, &wrong_key, "welcome")
+            .output()
+            .await
+            .unwrap(),
+        "Denied",
+    );
+
+    // The next effective FHS replaces welcome with the argv and I/O fixture.
+    fs::write(layer.join("bin/welcome.wasm"), &bytes).unwrap();
+    let overlay = kubo.add_dir(&layer).await.unwrap();
+    records.send(binding(&stem_key, &overlay, 1)).unwrap();
+    wait_epoch(&http, &base, &mut host, 1).await;
+    for operand in ["welcome", source, &file_cid] {
         assert_launch(dir, &pinned, &identity, operand).await;
-        wait_epoch(&http, &base, &mut host, 0).await;
+        wait_epoch(&http, &base, &mut host, 1).await;
     }
     // The guest reads a single byte and exits while more native input is queued.
     let mut early_exit = waiting_command(dir, &pinned, &identity, source).await;
@@ -395,7 +436,7 @@ async fn exercise_booted_host() {
     waiting.kill().await.unwrap();
     wait_for_cancelled_cell(&log).await;
 
-    // Hold the actual epoch-0 reference over the deployment transition.
+    // Hold the actual epoch-1 reference over the deployment transition.
     let net = ww::host::Net::new(vec![], Keypair::generate_ed25519(), None, vec![]).unwrap();
     let mut control = net.stream_control();
     let state = NetworkState::from_peer_id(net.local_peer_id().to_bytes());
@@ -434,8 +475,8 @@ async fn exercise_booted_host() {
 
     fs::write(layer.join("generation.txt"), "next").unwrap();
     let next = kubo.add_dir(&layer).await.unwrap();
-    records.send(binding(&stem_key, &next, 1)).unwrap();
-    wait_epoch(&http, &base, &mut host, 1).await;
+    records.send(binding(&stem_key, &next, 2)).unwrap();
+    wait_epoch(&http, &base, &mut host, 2).await;
     let (_, child_epoch) = tokio::sync::watch::channel(authority::Epoch::zero());
     let mut stale_spawn = executor.spawn_request();
     stale_spawn
@@ -452,7 +493,7 @@ async fn exercise_booted_host() {
         "old session survived epoch replacement"
     );
     assert_launch(dir, &pinned, &identity, source).await;
-    wait_epoch(&http, &base, &mut host, 1).await;
+    wait_epoch(&http, &base, &mut host, 2).await;
     let mut interrupted = waiting_command(dir, &pinned, &identity, source).await;
     // Keep the CLI input pipe open so only Host loss can wake the waiting Cell.
     let _stdin = interrupted.stdin.take().unwrap();

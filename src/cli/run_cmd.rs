@@ -15,7 +15,7 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(clap::Args)]
 #[command(override_usage = "ww run <SOURCE> [ARG]...")]
 pub(super) struct RunArgs {
-    /// Component path or CID, followed by arguments passed verbatim to the Cell.
+    /// Host command name, component path or CID, followed by arguments passed verbatim to the Cell.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_name = "SOURCE [ARG]...")]
     pub argv: Vec<String>,
 }
@@ -83,29 +83,31 @@ impl RunArgs {
         let (_, epoch) = tokio::sync::watch::channel(authority::Epoch::zero());
         let child = authority::membrane_client(epoch, peer_id);
 
-        let url = std::env::var("IPFS_API").unwrap_or_else(|_| "http://localhost:5001".into());
-        let kubo = ipfs::BootClient::one_attempt(ipfs::HttpClient::new(url), SETUP_TIMEOUT);
         let source = self.argv.first().context("missing command source")?;
-        let bytes = cell::resource::read_component(source, &kubo)
-            .await
-            .with_context(|| format!("resolve command source {source:?}"))?;
-        let selected = cell::routing_key::derive(&bytes);
-        let response = tokio::time::timeout(
-            SETUP_TIMEOUT,
-            executor.bytecode_cid_request().send().promise,
-        )
-        .await
-        .context("Host timed out during Executor lookup")?
-        .context("cannot inspect granted Executor")?;
-        let info = response.get()?;
+        let selected = if is_command_name(source) {
+            // Resolve only within this authenticated graft. Never spawn through
+            // the named capability or fall back to a file in the caller's CWD.
+            let path = format!("/bin/{source}.wasm");
+            let named: executor::Client =
+                authority::get_extra(&graft.get_extras()?, &format!("command:{path}")).map_err(
+                    |_| anyhow::anyhow!("launch denied: command {path} not found in Host grant"),
+                )?;
+            let (cid, _) = executor_info(&named).await?;
+            ipfs::cid_identity::parse_cid(&cid).context("invalid named command bytecode CID")?
+        } else {
+            let url = std::env::var("IPFS_API").unwrap_or_else(|_| "http://localhost:5001".into());
+            let kubo = ipfs::BootClient::one_attempt(ipfs::HttpClient::new(url), SETUP_TIMEOUT);
+            let bytes = cell::resource::read_component(source, &kubo)
+                .await
+                .with_context(|| format!("resolve command source {source:?}"))?;
+            cell::routing_key::derive(&bytes)
+        };
+        let (granted, piped_stderr) = executor_info(&executor).await?;
         ensure!(
-            info.get_cid()?.to_str()? == selected.to_string(),
+            granted == selected.to_string(),
             "launch denied: granted Executor does not match the selected component ({selected})"
         );
-        ensure!(
-            info.get_supports_piped_stderr(),
-            "Host Executor lacks command stderr support"
-        );
+        ensure!(piped_stderr, "Host Executor lacks command stderr support");
 
         let mut spawn = executor.spawn_request();
         let mut params = spawn.get();
@@ -124,6 +126,30 @@ impl RunArgs {
         let process = response.get()?.get_process()?;
         stream_command(&process).await
     }
+}
+
+fn is_command_name(source: &str) -> bool {
+    !source.is_empty()
+        && source.len() <= cell::mount::MAX_MOUNT_ARGUMENT_BYTES
+        && source
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && ipfs::cid_identity::parse_cid(source).is_err()
+}
+
+async fn executor_info(executor: &executor::Client) -> Result<(String, bool)> {
+    let response = tokio::time::timeout(
+        SETUP_TIMEOUT,
+        executor.bytecode_cid_request().send().promise,
+    )
+    .await
+    .context("Host timed out during Executor lookup")?
+    .context("cannot inspect granted Executor")?;
+    let info = response.get()?;
+    Ok((
+        info.get_cid()?.to_str()?.to_owned(),
+        info.get_supports_piped_stderr(),
+    ))
 }
 
 #[cfg(unix)]
@@ -271,6 +297,28 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::os::fd::{AsRawFd, IntoRawFd};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn only_bare_names_select_host_commands() {
+        assert!(super::is_command_name("welcome"));
+        assert!(super::is_command_name("hello-world_2"));
+        let cid = cell::routing_key::derive(b"welcome").to_string();
+        for operand in [
+            "",
+            ".",
+            "..",
+            "./welcome",
+            "welcome.wasm",
+            "/bin/welcome",
+            "sub/welcome",
+            "/ipfs/x",
+            "/ipns/x",
+            &cid,
+            &"a".repeat(cell::mount::MAX_MOUNT_ARGUMENT_BYTES + 1),
+        ] {
+            assert!(!super::is_command_name(operand), "{operand}");
+        }
+    }
 
     #[test]
     fn command_descriptor_requires_a_connected_unix_stream() {
