@@ -3040,6 +3040,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-driver"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "futures",
+ "system",
+]
+
+[[package]]
 name = "glob"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

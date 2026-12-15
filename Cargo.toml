@@ -13,6 +13,7 @@ members = [
     "crates/guest/auth",
     "crates/guest/routing-key",
     "std/system",
+    "glia/driver",
     "examples/chess",
     "examples/discovery",
 ]
