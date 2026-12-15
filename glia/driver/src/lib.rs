@@ -122,10 +122,21 @@ pub async fn run(
         let stdin = process.stdin_request().send().pipeline.get_stream();
         let stdout = process.stdout_request().send().pipeline.get_stream();
         let stderr = process.stderr_request().send().pipeline.get_stream();
+        let mut owner = Some(process);
         let mut staged = Vec::new();
         let result = {
+            // A rejecting tool can break stdin before its diagnostic and exit
+            // reach us. Keep both drains and wait alive. Release the owner on
+            // input failure so a tool that only closed stdin cannot hang us.
+            let send = async {
+                let sent = pump(&stdin, input).await;
+                if sent.is_err() {
+                    drop(owner.take());
+                }
+                Ok(sent)
+            };
             let transfer = futures::future::try_join4(
-                pump(&stdin, input).map_err(Failure::Transport),
+                send,
                 drain(&stdout, &mut staged, None),
                 drain(&stderr, &mut diagnostics, Some(&mut truncated)),
                 wait.clone().map_err(Failure::Cleanup),
@@ -134,17 +145,20 @@ pub async fn run(
             futures::pin_mut!(transfer);
             futures::select_biased! {
                 () = cancel => Err(Failure::Cancelled),
-                result = transfer => result.map(|(_, _, _, status)| status),
+                result = transfer => result,
             }
         };
         match result {
-            Ok(0) => Ok(staged),
-            Ok(code) => Err(Failure::Exit(code)),
+            Ok((Ok(()), _, _, 0)) => Ok(staged),
+            // Owner release can cause status 137. Preserve the transport
+            // error when the tool succeeded or we requested termination.
+            Ok((Err(error), _, _, 0 | 137)) => Err(Failure::Transport(error)),
+            Ok((_, _, _, code)) => Err(Failure::Exit(code)),
             Err(reason) => {
                 // Release all pipelines and the final owner before waiting.
                 // A dispatched wait observes cleanup without keeping the tool alive.
                 let closes = [stdin, stdout, stderr].map(|s| s.close_request().send().promise);
-                drop(process);
+                drop(owner);
                 // Drive best-effort close calls, but never let a stalled close
                 // hide a terminal wait result (including a lost connection).
                 let close = futures::future::join_all(closes).fuse();

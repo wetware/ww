@@ -108,6 +108,7 @@ async fn real_cell_stage() {
                 ("pressure", &large, ""),
                 ("fail", &large, "Exit(1)"),
                 ("early", &large, "Transport"),
+                ("reject", &large, "Exit(1)"),
                 ("cancel", &large, "CancelledAfterSpawn(137)"),
                 ("overflow", &[], "OutputTooLarge"),
                 ("stderr-overflow", &[], "DiagnosticsTooLarge"),
@@ -132,7 +133,12 @@ async fn real_cell_stage() {
                         String::from_utf8_lossy(&stderr[stderr.len().saturating_sub(256)..])
                     );
                 }
-                if matches!(mode, "pressure" | "fail") {
+                if mode == "reject" {
+                    assert!(
+                        message.starts_with("rejected before reading stdin\n"),
+                        "{message}"
+                    );
+                } else if matches!(mode, "pressure" | "fail") {
                     assert!(message.starts_with("fixture diagnostic\n"));
                     assert!(stderr[16 * 1024..].starts_with(b"[truncated]\n"));
                 } else if mode == "copy" {

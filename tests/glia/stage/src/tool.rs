@@ -8,6 +8,11 @@ pub async fn run(grants: membrane::Client, mode: String) -> capnp::Result<()> {
             return Err(failed("unexpected gate release"));
         }
         "early" => return write(b"partial".to_vec(), false).await,
+        "reject" => {
+            write(b"partial".to_vec(), false).await?;
+            write(b"rejected before reading stdin\n".to_vec(), true).await?;
+            return Err(failed("invalid input"));
+        }
         "fail" | "pressure" => {
             let mut diagnostic = b"fixture diagnostic\n".to_vec();
             diagnostic.resize(256 * 1024, b'!');
