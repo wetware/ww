@@ -263,7 +263,7 @@ class HostInstall(unittest.TestCase):
         self.payload = updated
         result = self.install()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('ww image update', result.stderr)
+        self.assertIn('ww image upgrade', result.stderr)
         self.assertEqual(self.snapshot(), before)
 
     def test_install_does_not_repair_altered_native_bytes(self):

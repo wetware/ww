@@ -115,7 +115,7 @@ fn mutators_refuse_a_concurrent_upgrade_before_side_effects() {
     for args in [
         vec!["install", "--check"],
         vec!["install"],
-        vec!["image", "update"],
+        vec!["image", "upgrade"],
         vec!["upgrade", "--check"],
         vec!["uninstall"],
         vec!["daemon", "install"],
@@ -147,7 +147,7 @@ fn mutators_refuse_pending_host_recovery_after_lock_release() {
     .unwrap();
     for args in [
         vec!["install"],
-        vec!["image", "update"],
+        vec!["image", "upgrade"],
         vec!["upgrade", "--check"],
         vec!["uninstall"],
         vec!["daemon", "install"],

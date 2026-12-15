@@ -170,7 +170,7 @@ impl MutationLock {
     pub fn reject_pending_image(&self) -> Result<()> {
         match std::fs::symlink_metadata(self.home.join(".ww/image-update.json")) {
             Ok(_) => anyhow::bail!(
-                "pending FHS update; run ww image update to recover the recorded baseline"
+                "pending FHS update; run ww image upgrade to recover the recorded baseline"
             ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error).context("inspect pending FHS update"),

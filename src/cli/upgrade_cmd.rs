@@ -36,21 +36,52 @@ pub(super) struct ReleaseArgs {
     #[arg(long, visible_alias = "release-cid", value_name = "CID")]
     pub release: Option<String>,
 
-    /// Kubo HTTP API endpoint used only to fetch release content.
-    #[arg(long, default_value = "http://localhost:5001", env = "IPFS_API")]
-    pub ipfs_url: String,
+    /// Release content API (default ~/.ww/release-ipfs-url, then http://localhost:5001).
+    #[arg(long, env = "IPFS_API")]
+    pub ipfs_url: Option<String>,
 
-    /// Routing V1 endpoint for raw authenticated release IPNS discovery.
-    #[arg(
-        long,
-        default_value = "http://localhost:8080",
-        env = "IPFS_ROUTING_API"
-    )]
-    pub ipns_routing_url: String,
+    /// Routing V1 API (default ~/.ww/release-ipns-routing-url, then http://localhost:8080).
+    #[arg(long, env = "IPFS_ROUTING_API")]
+    pub ipns_routing_url: Option<String>,
 
-    /// Independently provisioned release keyring; downloaded keys are never trusted.
-    #[arg(long, default_value = "/etc/wetware/release-keys", value_name = "FILE")]
-    pub trusted_release_keys: PathBuf,
+    /// Independent release keyring (default ~/.ww/release-keys, then /etc/wetware/release-keys).
+    #[arg(long, value_name = "FILE")]
+    pub trusted_release_keys: Option<PathBuf>,
+}
+
+// Clap resolves explicit flags before environment variables. Read only the
+// endpoint needed for this operation, so a CID never depends on routing.
+fn release_endpoint(value: Option<&str>, path: &Path, fallback: &str) -> Result<String> {
+    if let Some(value) = value {
+        return Ok(value.to_owned());
+    }
+    let Some(bytes) = ww::upgrade::storage::read_record(path)? else {
+        return Ok(fallback.to_owned());
+    };
+    let value = std::str::from_utf8(&bytes)?.trim();
+    let url = reqwest::Url::parse(value)
+        .with_context(|| format!("invalid endpoint in {}", path.display()))?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https") && url.has_host(),
+        "expected an HTTP(S) endpoint in {}",
+        path.display()
+    );
+    Ok(value.to_owned())
+}
+
+impl ReleaseArgs {
+    pub(super) fn keyring_path(&self) -> Result<PathBuf> {
+        if let Some(path) = &self.trusted_release_keys {
+            return Ok(path.clone());
+        }
+        let local = dirs::home_dir()
+            .context("cannot determine HOME")?
+            .join(".ww/release-keys");
+        if ww::upgrade::storage::exists(&local)? {
+            return Ok(local);
+        }
+        Ok("/etc/wetware/release-keys".into())
+    }
 }
 
 #[derive(Args, Debug)]
@@ -66,7 +97,7 @@ pub(super) struct UpgradeArgs {
     /// Authenticated bootstrap recovery; never selects a new operation.
     #[arg(long, hide = true, requires_all = ["release", "timeout_secs"], conflicts_with_all = ["rollback", "check"])]
     pub recover_only: bool,
-    /// Positive operation budget for changed upgrades, rollback and recovery.
+    /// Positive operation budget (default 300 seconds for channel upgrades).
     /// Exact-artifact no-ops and checks do not require this option.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub timeout_secs: Option<u32>,
@@ -176,8 +207,8 @@ async fn artifact(
     Ok(bytes)
 }
 
-/// Discover only for an operator's upgrade request; selection never replaces files.
-async fn select_upgrade_release(
+/// Both update commands authenticate the same channel before fetching payloads.
+pub(super) async fn select_update_release(
     args: &ReleaseArgs,
     scope: Scope,
     home: &Path,
@@ -186,11 +217,22 @@ async fn select_upgrade_release(
     if args.release.is_some() {
         return select_release(args, scope).await;
     }
-    let name = ww::ipns::parse_name(name.context(
-        "no release IPNS identity configured; set --release-ipns or WW_RELEASE_IPNS, or use --release-cid <CID>"
-    )?).context("invalid release IPNS identity")?;
-    let trust = IndependentTrustSource::from_path(&args.trusted_release_keys)?;
-    let routing = ww::ipns::RoutingClient::new(&args.ipns_routing_url)?;
+    let pinned;
+    let name = match name {
+        Some(name) => name,
+        None => {
+            pinned = ww::upgrade::storage::read_record(&home.join(".ww/release-ipns"))?
+                .context("no release IPNS identity configured; set --release-ipns or WW_RELEASE_IPNS, or use --release-cid <CID>")?;
+            std::str::from_utf8(&pinned)?.trim()
+        }
+    };
+    let name = ww::ipns::parse_name(name).context("invalid release IPNS identity")?;
+    let trust = IndependentTrustSource::from_path(&args.keyring_path()?)?;
+    let routing = ww::ipns::RoutingClient::new(release_endpoint(
+        args.ipns_routing_url.as_deref(),
+        &home.join(".ww/release-ipns-routing-url"),
+        "http://localhost:8080",
+    )?)?;
     let raw = match routing
         .get(name)
         .await
@@ -243,16 +285,20 @@ async fn select_release_with_consumer(
     scope: Scope,
     consumer: Option<(&mut ww::release::descriptor::Consumer, &[u8])>,
 ) -> Result<SelectedRelease> {
-    let selected = args.release.as_deref().with_context(|| {
-        format!(
-            "automatic release selection is unavailable: no trusted raw IPNS channel is provisioned for {}; use --release <CID> with independently provisioned release keys",
-            args.ipns_routing_url
-        )
-    })?;
+    let selected = args.release.as_deref().context(
+        "no trusted raw IPNS channel selected; use --release <CID> with independently provisioned release keys"
+    )?;
     let root = release_cid(selected)?;
-    let trust = IndependentTrustSource::from_path(&args.trusted_release_keys)?;
+    let trust = IndependentTrustSource::from_path(&args.keyring_path()?)?;
     let keys = TrustedKeys::from_bytes(trust.keyring())?;
-    let ipfs = ww::ipfs::HttpClient::with_http_client(args.ipfs_url.clone(), http_client()?);
+    let content_url = release_endpoint(
+        args.ipfs_url.as_deref(),
+        &dirs::home_dir()
+            .context("cannot determine HOME")?
+            .join(".ww/release-ipfs-url"),
+        "http://localhost:5001",
+    )?;
+    let ipfs = ww::ipfs::HttpClient::with_http_client(content_url, http_client()?);
     tokio::time::timeout(DOWNLOAD_TIMEOUT, async {
         let manifest = cat(
             &ipfs,
@@ -320,22 +366,10 @@ pub(super) async fn run(args: UpgradeArgs) -> Result<()> {
     if args.json {
         println!("{}", serde_json::to_string(&result_json(&result))?);
     } else if let Ok(report) = &result {
-        eprintln!("Native Host upgrade: {:?}", report.outcome);
-        if let Some(artifact) = &report.selected_artifact {
-            eprintln!(
-                "Selected Host: {:?}:{} ({} bytes)",
-                artifact.algorithm, artifact.digest, artifact.size
-            );
-        }
-        if let Some(artifact) = &report.observed_artifact {
-            eprintln!(
-                "Installed Host at {}: {:?}:{} ({} bytes)",
-                report.target.display(),
-                artifact.algorithm,
-                artifact.digest,
-                artifact.size
-            );
-        }
+        eprintln!(
+            "{}",
+            super::update_heading(report.outcome.message(args.rollback))
+        );
     }
     result.map(|_| ())
 }
@@ -349,6 +383,33 @@ enum CommandOutcome {
         #[serde(flatten)]
         details: RepairOutcome,
     },
+}
+
+impl CommandOutcome {
+    fn message(&self, rollback: bool) -> &'static str {
+        use ww::upgrade::RecoveryAction;
+        match self {
+            Self::Native(Outcome::AlreadyInstalled) => "Already up to date",
+            Self::Native(Outcome::Checked) => "Host upgrade available",
+            Self::Native(Outcome::Installed { live_ready }) => match (rollback, live_ready) {
+                (false, true) => "Host upgraded and ready",
+                (false, false) => "Host upgraded. Service remains stopped.",
+                (true, true) => "Host rolled back and ready",
+                (true, false) => "Host rolled back. Service remains stopped.",
+            },
+            Self::Native(Outcome::Recovered { action, .. }) => match action {
+                RecoveryAction::AbortedBeforeReplacement => {
+                    "Recovery cancelled the pending Host replacement."
+                }
+                RecoveryAction::RestoredPrevious => "Recovery restored the previous Host.",
+                RecoveryAction::CompletedCommit => {
+                    "Recovery completed the pending Host replacement."
+                }
+            },
+            Self::Native(Outcome::NoPendingTransaction) => "No pending Host transaction.",
+            Self::Repair { .. } => "Host baseline repaired.",
+        }
+    }
 }
 
 struct ExecutionReport {
@@ -521,6 +582,12 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         let outcome = coordinator.recover_until(&mut service, deadline)?;
         return completed(outcome, None, target, before);
     }
+    // Recovery, rollback and explicit CID changes retain their explicit budget.
+    let deadline = if deadline.is_none() && !args.check && args.release.release.is_none() {
+        Some(Instant::now() + DOWNLOAD_TIMEOUT)
+    } else {
+        deadline
+    };
     let before = observe_artifact(&target)?;
     // Existing installations without retained proofs can still authenticate an
     // exact-byte no-op. A changed operation requires explicit baseline repair.
@@ -537,7 +604,7 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         );
         let candidate = within_budget(
             deadline,
-            select_upgrade_release(
+            select_update_release(
                 &args.release,
                 Scope::Metadata,
                 home,
@@ -567,7 +634,7 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
     }
     let candidate = within_budget(
         deadline,
-        select_upgrade_release(
+        select_update_release(
             &args.release,
             Scope::Metadata,
             home,
@@ -872,9 +939,9 @@ mod tests {
         std::fs::write(&trusted_release_keys, keyring(&fixture.key)).unwrap();
         ReleaseArgs {
             release: Some(fixture.root.to_string()),
-            ipfs_url: server.endpoint.clone(),
-            ipns_routing_url: "http://127.0.0.1:1".into(),
-            trusted_release_keys,
+            ipfs_url: Some(server.endpoint.clone()),
+            ipns_routing_url: Some("http://127.0.0.1:1".into()),
+            trusted_release_keys: Some(trusted_release_keys),
         }
     }
 
@@ -1085,6 +1152,46 @@ mod tests {
     }
 
     #[test]
+    fn release_endpoint_precedence_and_invalid_configuration() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("release-ipfs-url");
+        let fallback = "http://localhost:5001";
+        assert_eq!(release_endpoint(None, &path, fallback).unwrap(), fallback);
+        std::fs::write(&path, "http://localhost:1234\n").unwrap();
+        assert_eq!(
+            release_endpoint(None, &path, fallback).unwrap(),
+            "http://localhost:1234"
+        );
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(release_endpoint(None, &path, fallback).is_err());
+        let explicit = "http://localhost:5678";
+        assert_eq!(
+            release_endpoint(Some(explicit), &path, fallback).unwrap(),
+            explicit
+        );
+    }
+
+    #[test]
+    fn host_summary_distinguishes_ready_replacement_from_other_outcomes() {
+        let ready = CommandOutcome::Native(Outcome::Installed { live_ready: true });
+        assert_eq!(ready.message(false), "Host upgraded and ready");
+        assert_eq!(ready.message(true), "Host rolled back and ready");
+        let stopped = CommandOutcome::Native(Outcome::Installed { live_ready: false });
+        assert_eq!(
+            stopped.message(false),
+            "Host upgraded. Service remains stopped."
+        );
+        assert_eq!(
+            CommandOutcome::Native(Outcome::AlreadyInstalled).message(false),
+            "Already up to date"
+        );
+        assert_eq!(
+            CommandOutcome::Native(Outcome::Checked).message(false),
+            "Host upgrade available"
+        );
+    }
+
+    #[test]
     fn structured_results_distinguish_noop_recovery_and_uncertain_failure() {
         let home = tempfile::tempdir().unwrap();
         let target = home.path().join("ww");
@@ -1175,8 +1282,9 @@ mod tests {
             .proof
             .verify(selected.native.generation().proof_bytes())
             .unwrap();
-        let keys = TrustedKeys::from_bytes(&read_bounded(&args.trusted_release_keys, 122).unwrap())
-            .unwrap();
+        let keys =
+            TrustedKeys::from_bytes(&read_bounded(&args.keyring_path().unwrap(), 122).unwrap())
+                .unwrap();
         assert_eq!(
             proof.authenticate(&keys).unwrap().descriptor(),
             &fixture.descriptor
@@ -1210,7 +1318,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let args = args(&fixture, &server, home.path());
         std::fs::write(
-            &args.trusted_release_keys,
+            &args.keyring_path().unwrap(),
             keyring(&SigningKey::from_bytes(&[8; 32])),
         )
         .unwrap();

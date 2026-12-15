@@ -204,7 +204,7 @@ replacing the Host. See [installation](installation.md) and
 ## Default host IPNS publication
 
 `ww install` creates the Host, baseline FHS, and identity. It does not create
-`~/.ww/etc/ns/ww` or configure publication. `ww image update` changes only the
+`~/.ww/etc/ns/ww` or configure publication. `ww image upgrade` changes only the
 owned baseline; it never restarts the Host or rewrites namespaces. Existing
 namespace configuration remains intact.
 

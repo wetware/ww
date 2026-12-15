@@ -12,8 +12,9 @@ use ww::{cell::image, ipfs, stem::Source as _};
 pub enum ImageAction {
     /// Check static PID0 compatibility. Imports content and retains shared Kubo pins.
     Check(Check),
-    /// Update the installed default FHS; active deployments and namespaces are unchanged.
-    Update(super::installation::UpdateArgs),
+    /// Upgrade the installed FHS from a signed release without replacing or restarting the Host.
+    #[command(alias = "update")]
+    Upgrade(super::installation::ImageUpgradeArgs),
 }
 
 #[derive(Args)]
@@ -107,7 +108,7 @@ impl ImageAction {
     pub async fn run(self) -> Result<()> {
         match self {
             Self::Check(check) => check.run().await,
-            Self::Update(update) => super::installation::image_update(update).await,
+            Self::Upgrade(args) => super::installation::image_upgrade(args).await,
         }
     }
 }

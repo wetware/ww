@@ -216,7 +216,7 @@ async fn try_update(
 ) -> Result<serde_json::Value, String> {
     let mut command = tokio::process::Command::new(home.join(".ww/bin/ww"));
     command
-        .args(["image", "update", "--release"])
+        .args(["image", "upgrade", "--release"])
         .arg(fixture.root.to_string())
         .arg("--ipfs-url")
         .arg(&server.endpoint);
@@ -310,6 +310,8 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
     );
 
     let checked = update(home.path(), &server, &expanded, true).await;
+    assert_eq!(checked["operation"], "image update");
+    assert_eq!(checked["check"], true);
     assert!(!path.exists());
     assert_eq!(
         std::fs::read(root.join("installation.json")).unwrap(),

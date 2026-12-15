@@ -68,12 +68,13 @@ IPNS records, watermarks, caches, logs, and application data stay outside the FH
 
 `ww install --release <CID>` authenticates an immutable release through the
 shared release descriptor and installs its selected platform Host and FHS.
-`--trusted-release-keys` defaults to `/etc/wetware/release-keys`.
+The native CLI uses `--trusted-release-keys`, then `~/.ww/release-keys`, then
+`/etc/wetware/release-keys`. An invalid local keyring fails authentication.
 `--check` validates without installing; `--json` prints one versioned result.
 
 The shell stages bytes with the configured `ipfs` CLI. Native installation and
 recovery use the Kubo HTTP endpoint selected by `--ipfs-url`, then `IPFS_API`,
-then `http://localhost:5001`. During shell installation or recovery, a temporary
+then `~/.ww/release-ipfs-url`, then `http://localhost:5001`. During shell installation or recovery, a temporary
 loopback listener forwards native release reads to that endpoint. This also applies
 the deadlines to the independently pinned verifier. Configure the shell's
 `ipfs` CLI separately when using a nondefault Kubo:
@@ -121,7 +122,7 @@ PATH edit, open a new terminal to use `ww boot`.
 | Command | Effect |
 |---|---|
 | `ww install --release <CID>` | Create the authenticated Host/FHS package and identity, or repair the exact recorded package. No service registration or publication. |
-| `ww image update --release <CID>` | Authenticate and update only the owned baseline FHS. No Host replacement or restart. |
+| `ww image upgrade [--release <CID>]` | Authenticate and update only the owned baseline FHS. No Host replacement or restart. |
 | `ww upgrade --release <CID>` | Authenticate native selection through `UpgradeCoordinator`; changed operations require an explicit timeout and supported managed service. |
 | `ww upgrade` | Resolve the configured release IPNS identity, authenticate selection and persist freshness floors, then use the same native coordinator. |
 | `ww upgrade --rollback` | Restore the authenticated retained native generation through the same coordinator. |
@@ -133,15 +134,28 @@ PATH edit, open a new terminal to use `ww boot`.
 no top-level `update`. Deployment following remains `boot --stem ADDR --chain-id ID` or
 `boot --ipns-stem`; publishers retain authority to advance those sources.
 
-For native upgrade discovery, independently configure the `ww-release` IPNS identity with
-`WW_RELEASE_IPNS` or `--release-ipns <NAME>`. The native command requires this configuration.
-The signing keyring remains independently provisioned through
-`--trusted-release-keys` (default `/etc/wetware/release-keys`). Raw signed records
-come from `--ipns-routing-url` / `IPFS_ROUTING_API`; Kubo must expose Routing V1.
-Release content comes from `--ipfs-url` / `IPFS_API`.
+For a test installation, provision the independent public keyring at
+`~/.ww/release-keys` and the expected `ww-release` IPNS name at `~/.ww/release-ipns`
+before running `ww install --release <CID>`. Keep these files outside the FHS.
+Obtain both from the test authority independently of the release content.
 
-`ww upgrade --check` authenticates and inspects without replacing the Host or
-starting services. Channel checks can advance the existing `Consumer` watermark
+`ww image upgrade` and `ww upgrade` use the same authenticated channel.
+`--release-ipns <NAME>` overrides `WW_RELEASE_IPNS`, which overrides the installed
+name. `--trusted-release-keys` overrides the installed keyring.
+
+For native release commands, each flag overrides its environment variable.
+Each environment variable overrides the corresponding file under `~/.ww`.
+Store one HTTP or HTTPS base URL per file. These settings apply only to
+release downloads and discovery. Kubo must expose Routing V1 for discovery.
+
+| Purpose | Flag | Environment | File | Default |
+|---|---|---|---|---|
+| Release content | `--ipfs-url` | `IPFS_API` | `release-ipfs-url` | `http://localhost:5001` |
+| Signed IPNS record | `--ipns-routing-url` | `IPFS_ROUTING_API` | `release-ipns-routing-url` | `http://localhost:8080` |
+
+`ww image upgrade --check` previews FHS changes without installing files.
+`ww upgrade --check` verifies the native binary without replacing the Host or
+starting services. Both commands, including checks, can advance the shared `Consumer` watermark
 in the private `~/.ww/release-consumer` directory. Both IPNS and signed-release
 sequence floors survive process restarts, expiry, and artifact-download failures.
 Discovery accepts authenticated observations under those floors; it cannot prove
@@ -195,7 +209,7 @@ See [native platform requirements](native-upgrades.md#managed-stop-restart-and-r
 
 `install` refuses a different existing native artifact and directs the operator
 to `upgrade`. It refuses a different FHS package and directs the operator to
-`image update`. Re-running a newer shell installer cannot bypass these checks.
+`image upgrade`. Re-running a newer shell installer cannot bypass these checks.
 Same-artifact repair can restore missing owned software; unknown collisions,
 symlinks, and altered owned files cause refusal. Unknown FHS files remain intact.
 Select the recorded package with `ww install --release <RECORDED_ROOT>` or rerun
@@ -215,7 +229,7 @@ The complete installation is not one atomic filesystem operation. Rerun the
 same package to recover an interrupted installation. Managed startup rejects
 incomplete ownership and pending FHS updates.
 
-`image update` runs with the installed Host so production static validation uses
+`image upgrade` runs with the installed Host so production static validation uses
 that Host's engine. The signed manifest and deployment descriptor must list
 the same FHS paths and SHA-256 digests. The Host verifies every selected file
 before it stages the update. A release can add `bin/welcome.wasm` to a
@@ -229,7 +243,7 @@ Startup holds a shared `~/.ww-fhs.lock` guard through local baseline capture.
 FHS writers acquire `MutationLock` before the exclusive FHS guard. A running Host
 keeps its previously captured baseline without holding either lock.
 
-After interruption, repeat `ww image update`. Recovery finishes the recorded
+After interruption, repeat `ww image upgrade`. Recovery finishes the recorded
 target when retained bytes verify, otherwise restores the retained previous
 baseline. Recovery never selects another release in the same invocation. If
 neither generation is available, startup stays closed and recovery evidence
@@ -301,7 +315,8 @@ repair. FHS capture takes a short shared guard; FHS writers take `MutationLock`
 then the exclusive FHS guard. The capture worker releases its guard before
 network publication and Host execution.
 
-Changed native upgrade, rollback, recovery, and repair require a positive
+Channel upgrades default to 300 seconds. Override this budget with
+`--timeout-secs N`. Changed explicit-CID upgrades, rollback, recovery, and repair require a positive
 `--timeout-secs N`. `UpgradeCoordinator` retains independent signed release proofs,
 exact staged and rollback bytes, durable before/after records, and journal-last
 cleanup. Managed replacement supports GNU ARM64 Linux/systemd and ARM64 macOS LaunchAgents.

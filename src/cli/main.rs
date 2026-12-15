@@ -23,6 +23,19 @@ use ww::host;
 use ww::ipfs;
 use ww::rpc::http_client::{HttpDialGrant, HttpDialGrants};
 
+fn color_allowed() -> bool {
+    std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+}
+
+fn update_heading(text: &str) -> String {
+    use std::io::IsTerminal;
+    if std::io::stderr().is_terminal() && color_allowed() {
+        format!("\x1b[1;36m{text}\x1b[0m")
+    } else {
+        text.to_owned()
+    }
+}
+
 /// Return the configured local admin listener, or `None` for the explicit
 /// opt-out sentinel. Keep this normalization separate from socket parsing so
 /// CLI and environment input share one tested disable path.
@@ -177,7 +190,7 @@ struct BootArgs {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
-    /// Validate composed images or update the installed baseline FHS.
+    /// Validate composed images or upgrade the installed FHS from a signed release.
     Image {
         #[command(subcommand)]
         action: image_cmd::ImageAction,
@@ -669,8 +682,8 @@ impl Commands {
         let json_failure = match &self {
             Commands::Install(args) if args.json => Some("install"),
             Commands::Image {
-                action: image_cmd::ImageAction::Update(args),
-            } if args.json => Some("image update"),
+                action: image_cmd::ImageAction::Upgrade(args),
+            } if args.json => Some(installation::IMAGE_UPGRADE_OPERATION),
             Commands::Uninstall { json: true, .. } => Some("uninstall"),
             Commands::Daemon {
                 action: DaemonAction::Install { json: true, .. },

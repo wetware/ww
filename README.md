@@ -49,7 +49,8 @@ supports managed GNU ARM64 Linux/systemd and ARM64 macOS LaunchAgents. Running
 Hosts require a fixed loopback `/readyz` endpoint.
 Qualification and production activation remain separate gates. See
 [native platform limits](doc/native-upgrades.md).
-`ww image update` changes only the baseline and never restarts the Host.
+`ww image upgrade` applies a signed FHS upgrade without replacing or restarting
+the Host. Use `ww image upgrade --check` or `ww upgrade --check` for a dry run.
 `ww uninstall` preserves user state. `UpgradeCoordinator` authenticates, stages,
 replaces, and recovers native software under the installation mutation lock.
 See [installation and recovery](doc/installation.md) for ownership, migration,

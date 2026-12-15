@@ -33,8 +33,8 @@ async fn channel_select(
     let server = Server::start(routes).await;
     let mut options = args(fixture, &server, home);
     options.release = None;
-    options.ipns_routing_url = server.endpoint.clone();
-    let result = select_upgrade_release(&options, scope, home, Some(&name)).await;
+    options.ipns_routing_url = Some(server.endpoint.clone());
+    let result = select_update_release(&options, scope, home, Some(&name)).await;
     let requests = server.requests.lock().unwrap().clone();
     (result, requests)
 }
@@ -151,7 +151,7 @@ async fn explicit_historical_selection_does_not_weaken_channel_freshness() {
     let options = args(&first, &server, home.path());
     // A deliberately invalid configured name must not affect immutable selection.
     let historical =
-        select_upgrade_release(&options, Scope::Host, home.path(), Some("invalid-name"))
+        select_update_release(&options, Scope::Host, home.path(), Some("invalid-name"))
             .await
             .unwrap();
     assert_eq!(historical.root, first.root);
@@ -285,7 +285,7 @@ async fn channel_unavailable_routing_preserves_installed_host() {
     let mut options = args(&fixture, &server, home.path());
     options.release = None;
     // The fixture's default routing URL uses the closed loopback port 1.
-    let result = select_upgrade_release(&options, Scope::Host, home.path(), Some(&name)).await;
+    let result = select_update_release(&options, Scope::Host, home.path(), Some(&name)).await;
     assert!(result.is_err());
     assert!(server.requests.lock().unwrap().is_empty());
     assert_eq!(
@@ -314,7 +314,7 @@ async fn upgrade_check_discovers_channel_and_persists_floor_without_replacement(
     installed_fixture(home.path(), &fixture, b"authenticated Host");
     let mut release = args(&fixture, &server, home.path());
     release.release = None;
-    release.ipns_routing_url = server.endpoint.clone();
+    release.ipns_routing_url = Some(server.endpoint.clone());
     let options = UpgradeArgs {
         release,
         release_ipns: Some(name),
@@ -373,7 +373,7 @@ async fn upgrade_default_channel_wrong_signer_preserves_installed_host() {
     installed_fixture(home.path(), &fixture, b"authenticated Host");
     let mut release = args(&fixture, &server, home.path());
     release.release = None;
-    release.ipns_routing_url = server.endpoint.clone();
+    release.ipns_routing_url = Some(server.endpoint.clone());
     let options = UpgradeArgs {
         release,
         release_ipns: Some(name),
@@ -440,4 +440,47 @@ async fn channel_consumer_directory_refuses_symlinks_and_nonprivate_permissions(
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
     }
+}
+
+#[tokio::test]
+async fn installed_channel_shares_fhs_and_native_floors() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".ww");
+    std::fs::create_dir(&root).unwrap();
+    let key = libp2p::identity::Keypair::generate_ed25519();
+    let peer = key.public().to_peer_id();
+    let name = ww::ipns::canonical_name(peer);
+    std::fs::write(root.join("release-ipns"), format!("{name}\n")).unwrap();
+    let fixture = Fixture::channel(platform().unwrap(), b"candidate Host", peer, 2);
+    let mut routes = fixture.routes.clone();
+    routes.insert(
+        format!("/routing/v1/ipns/{name}"),
+        channel_record(&key, fixture.root, 17, 3600),
+    );
+    let server = Server::start(routes).await;
+    let mut options = args(&fixture, &server, home.path());
+    options.release = None;
+    options.ipns_routing_url = None;
+    std::fs::write(
+        root.join("release-ipns-routing-url"),
+        format!("{}\n", server.endpoint),
+    )
+    .unwrap();
+    let image = select_update_release(&options, Scope::Fhs, home.path(), None)
+        .await
+        .unwrap();
+    assert!(image.host.is_none());
+    assert_eq!(image.fhs.len(), 3);
+    let native = select_update_release(&options, Scope::Metadata, home.path(), None)
+        .await
+        .unwrap();
+    assert_eq!(image.root, native.root);
+    let consumer = ww::release::descriptor::Consumer::open(
+        &root.join("release-consumer"),
+        peer,
+        &keyring(&fixture.key),
+    )
+    .unwrap();
+    assert_eq!(consumer.accepted_ipns_sequence(), Some(17));
+    assert_eq!(consumer.accepted_release_sequence(), Some(2));
 }

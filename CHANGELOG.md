@@ -81,6 +81,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Use `ww image upgrade` for signed FHS upgrades. The compatibility alias
+  `ww image update` and the version 1 JSON format remain available.
+
 - Clarified how the Host remembers privileged IPNS publisher history across restarts.
 
 - Find a usable OpenSSL 3 or later installation for release verification,
@@ -234,7 +237,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   isolated Kubo and installation state. Native service upgrade and production
   publication retain their acceptance gates.
 - **Separate software and daemon CLI lifecycles (#740).** Use `ww install`,
-  `ww image update`, `ww upgrade`, and `ww uninstall`; `perform` has no aliases.
+  `ww image upgrade`, `ww upgrade`, and `ww uninstall`; `perform` has no aliases.
   Installation creates Host/FHS/identity without a daemon or publication.
   FHS updates retain complete recovery generations and never restart the Host.
   Daemon registration uses shared `run` options and starts disabled; removal
@@ -253,8 +256,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- Make `make host` build only the native `ww` binary without the WASI SDK (#994).
-- Make `ww image update` verify and recover the complete signed FHS inventory,
+- Make `ww image upgrade` verify and recover the complete signed FHS inventory,
   including the welcome Cell, without replacing or restarting the Host.
 
 - Use the independently pinned v0.2.0 verifier when installing the published

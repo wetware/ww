@@ -89,7 +89,7 @@ own executable matches a recorded transaction generation before recovery.
 `ww upgrade` authenticates descriptor selection and delegates to `UpgradeCoordinator`.
 Automatic native replacement requires the supported managed GNU ARM64
 Linux/systemd configuration and preserves durable rollback and recovery;
-see [native upgrades](native-upgrades.md). `ww image update` authenticates the
+see [native upgrades](native-upgrades.md). `ww image upgrade` authenticates the
 selected FHS and never replaces the native Host or restarts services.
 
 `ww oci import` refuses before download, stdout export, or container loading.

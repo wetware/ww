@@ -50,12 +50,12 @@ ww upgrade --release CID --check
 ww upgrade --rollback --timeout-secs 300
 ```
 
-The timeout is an explicit example budget. Changed upgrades, rollback, recovery,
+Channel upgrades default to 300 seconds. Changed explicit CID upgrades, rollback, recovery,
 and baseline repair require a positive `--timeout-secs`. Exact-artifact no-ops and
 checks do not require a restart budget. Checks can download and stage
 candidate bytes in temporary storage but do not replace installed software.
-Without `--release`, upgrade resolves the independently configured `WW_RELEASE_IPNS`
-identity (or `--release-ipns NAME`). Channel checks persist authenticated freshness
+Without `--release`, upgrade reads the IPNS identity from `--release-ipns NAME`,
+`WW_RELEASE_IPNS`, or `~/.ww/release-ipns`, in that order. Channel checks persist authenticated freshness
 floors in `~/.ww/release-consumer`; explicit `--release` / `--release-cid` selection
 does not change those floors. See [release discovery configuration](installation.md#separate-software-and-service-operations).
 
