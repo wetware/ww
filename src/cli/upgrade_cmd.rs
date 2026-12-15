@@ -1318,7 +1318,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let args = args(&fixture, &server, home.path());
         std::fs::write(
-            &args.keyring_path().unwrap(),
+            args.keyring_path().unwrap(),
             keyring(&SigningKey::from_bytes(&[8; 32])),
         )
         .unwrap();
