@@ -9,6 +9,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 glia-stdio = { path = "../stdio" }
-wasmparser = { version = "=0.254.2", default-features = false, features = ["std", "validate", "component-model", "features"] }
+wasmparser = { version = "=0.254.2", default-features = false, features = ["std", "validate", "component-model", "features", "simd"] }
 wat = "1.258"
 wit-bindgen.workspace = true

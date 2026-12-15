@@ -177,6 +177,7 @@ async fn commands(
     let with_item = |item: &str| COMMAND.replacen("(component", &format!("(component {item}"), 1);
     // Each spawn can include cold compilation of the assembler on the CI runner.
     for (name, source, failure) in [
+        ("simd", include_str!("glia/simd.wat").to_owned(), ""),
         ("command", COMMAND.to_owned(), ""),
         ("pure", PURE.to_owned(), ""),
         ("malformed", "(component".to_owned(), "WAT"),
