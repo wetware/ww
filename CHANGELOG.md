@@ -263,6 +263,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Honor `FHS_DIR` in `make run-kernel` and group the CI checks and fixtures in the Makefile.
 - Make `ww image upgrade` verify and recover the complete signed FHS inventory,
   including the welcome Cell, without replacing or restarting the Host.
 
