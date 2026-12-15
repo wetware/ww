@@ -81,6 +81,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Pass the CLI stdout terminal hint to each `ww run` invocation. The welcome
+  Cell colors terminal output automatically, honors `NO_COLOR`, and prints
+  plain text when redirected. Both modes include project links.
+
 - Match `ww upgrade` terminal headings to `ww image upgrade`. A diamond (◇)
   marks an available Host upgrade and a check mark (✓) marks a completed
   upgrade. Redirected output stays plain and JSON output is unchanged.
@@ -190,6 +194,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+- Save the default Host multiaddr with its Peer ID in `~/.ww/command-host`
+  and the recipient key path in `~/.ww/command-identity`. `ww run` still
+  requires a Host grant. Each command environment variable overrides its file.
 - Run bundled commands by name with `ww run NAME`. For example, `ww run welcome`
   selects `/bin/welcome.wasm` in the selected Host’s effective FHS. The caller
   still needs a grant for that executable. Use `./welcome` for a local file.

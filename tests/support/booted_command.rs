@@ -14,6 +14,9 @@ use tokio::sync::{mpsc, oneshot};
 use ww::rpc::{NetworkState, SwarmCommand};
 use ww::system_capnp::{executor, membrane};
 
+#[path = "terminal.rs"]
+mod terminal;
+
 type Terminal = auth_capnp::terminal::Client<membrane::Owned>;
 
 struct FixtureSigner(Keypair);
@@ -261,6 +264,16 @@ async fn booted_host() {
         .await;
 }
 
+fn assert_footer(banner: &str) {
+    for link in [
+        "https://wetware.run",
+        "https://docs.wetware.run",
+        "https://github.com/wetware/ww/issues",
+    ] {
+        assert!(banner.contains(link), "{banner}");
+    }
+}
+
 async fn exercise_booted_host() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
@@ -350,18 +363,38 @@ async fn exercise_booted_host() {
     let pinned = format!("{addr}/p2p/{peer}");
     // The packaged welcome Cell wins over a same-named local file.
     fs::write(dir.join("welcome"), b"local shadow").unwrap();
+    // Only stdout is a terminal. Reuse the same Host across all three spawns.
+    for no_color in [false, true] {
+        let (master, slave) = terminal::open_pty();
+        let mut command = cli(dir, &pinned, &identity, "welcome");
+        command.stdout(slave).env_remove("NO_COLOR");
+        if no_color {
+            command.env("NO_COLOR", "1");
+        }
+        let reader = tokio::task::spawn_blocking(move || terminal::read_output(master));
+        let child = command.spawn().unwrap();
+        drop(command);
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let banner = String::from_utf8(reader.await.unwrap()).unwrap();
+        assert!(banner.contains("⚗️  Welcome to Wetware"), "{banner:?}");
+        assert_eq!(banner.contains('\x1b'), !no_color);
+        assert_footer(&banner);
+    }
     let welcome = cli(dir, &pinned, &identity, "welcome")
+        .env("WW_STDOUT_TTY", "1") // A shell variable cannot override the pipe.
         .output()
         .await
         .unwrap();
-    assert_eq!(
-        welcome.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&welcome.stderr)
-    );
+    assert!(welcome.status.success(), "{welcome:?}");
     let banner = String::from_utf8(welcome.stdout).unwrap();
-    assert!(banner.contains("Welcome to Wetware") && banner.contains(&peer.to_string()));
+    assert_eq!(
+        banner.trim_start().lines().next(),
+        Some("Welcome to Wetware")
+    );
+    assert!(!banner.contains(['\x1b', '⚗', '✓']));
+    assert!(banner.contains(&peer.to_string()));
+    assert_footer(&banner);
     assert_refused(
         cli(dir, &pinned, &identity, "missing")
             .output()
