@@ -2,9 +2,9 @@ name: Fast CI
 
 on:
   push:
-    branches: [ "master", "staging" ]
+    branches: [ "master", "staging", "glia/first-command" ]
   pull_request:
-    branches: [ "master", "staging" ]
+    branches: [ "master", "staging", "glia/first-command" ]
   workflow_call:
 
 permissions:
