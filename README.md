@@ -55,16 +55,21 @@ replaces, and recovers native software under the installation mutation lock.
 See [installation and recovery](doc/installation.md) for ownership, migration,
 service activation, and outstanding upgrade integration gates.
 
-Or build from source:
+To build just the native `ww` executable at `target/release/ww`:
 
 ```bash
-ww doctor                         # check your dev environment
-rustup toolchain install nightly-2026-08-30 --component rust-src
-make                              # build everything (host + std + examples)
+make host
 ```
 
-Guest builds use the pinned native P3 toolchain. `ww doctor` reports missing
-WASI SDK, `component-ld`, or `wasm-tools` dependencies. `ww boot`
+To build the Host, baseline FHS, and examples, first set up the
+[WASI P3 toolchain](doc/cli.md#native-wasi-p3-toolchain):
+
+```bash
+make
+```
+
+Use `make fhs` to build and stage only the baseline FHS. With `ww` installed,
+`ww doctor` reports missing WASI SDK, `component-ld`, or `wasm-tools` dependencies. `ww boot`
 requires [Kubo](https://docs.ipfs.tech/install/) for both installed and local images. Kubo provides the image/content backend; Composer merges image
 directories in-process, and provider routing uses Wetware's own swarm. Guest
 compilation and pure/unit tests do not require a running Kubo daemon. See

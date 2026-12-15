@@ -253,6 +253,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Make `make host` build only the native `ww` binary without the WASI SDK (#994).
 - Make `ww image update` verify and recover the complete signed FHS inventory,
   including the welcome Cell, without replacing or restarting the Host.
 
