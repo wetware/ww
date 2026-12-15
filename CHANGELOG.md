@@ -186,6 +186,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+- Run bundled commands by name with `ww run NAME`. For example, `ww run welcome`
+  selects `/bin/welcome.wasm` in the selected Host’s effective FHS. The caller
+  still needs a grant for that executable. Use `./welcome` for a local file.
 - Include the welcome command Cell in new signed FHS packages and track its
   installed bytes through repair, image updates and uninstall (#987).
 - Add the welcome command Cell and a v0.2.0 walkthrough for printing the Host
