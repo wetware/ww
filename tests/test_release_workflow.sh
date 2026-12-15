@@ -248,7 +248,7 @@ jobs, fast_jobs = jobs_of(text), jobs_of(fast)
 
 require(events(text) == {'workflow_dispatch'}, 'the producer must require a manual dispatch')
 require(events(fast) == {'push', 'pull_request', 'workflow_call'}, 'fast checks must run for PRs, pushes and producer calls')
-require(fast.count('branches: [ "master", "staging" ]') == 2, 'both fast triggers must cover master and staging')
+require(fast.count('branches: [ "master", "staging", "glia/first-command" ]') == 2, 'both fast triggers must cover master, staging and glia/first-command')
 for job, name in {'fmt': 'Check formatting', 'clippy': 'Clippy', 'solidity': 'Solidity (Foundry)'}.items():
     require(f'    name: {name}\n' in fast_jobs[job], 'required PR check renamed: ' + name)
 require('\npermissions:\n  contents: read\n\n' in fast, 'shared checks must default to read-only')

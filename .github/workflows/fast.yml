@@ -2,9 +2,9 @@ name: Fast CI
 
 on:
   push:
-    branches: [ "master", "staging" ]
+    branches: [ "master", "staging", "glia/first-command" ]
   pull_request:
-    branches: [ "master", "staging" ]
+    branches: [ "master", "staging", "glia/first-command" ]
   workflow_call:
 
 permissions:
@@ -341,6 +341,10 @@ jobs:
     - name: Run guest RPC session cancellation
       if: github.event_name != 'workflow_dispatch'
       run: make test-guest-session-cancel
+
+    - name: Test Glia driver and tool Cells
+      if: github.event_name != 'workflow_dispatch'
+      run: make test-glia-stage
 
     - name: Test recursive attenuation through real Wasm
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')

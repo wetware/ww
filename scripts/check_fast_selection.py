@@ -19,6 +19,7 @@ DEFERRED_TARGETS = {
     "cell": {"lib:cell", "test:composer_kubo"},
     # Native chess tests link the Host. Full also checks the proof transcript.
     "chess": {"cdylib,rlib:chess", "test:authority_proof"},
+    # Fast P3 runs glia_stage explicitly with both fixture images.
     # All of these link the Host. Full supplies fixtures, Kubo and the FHS;
     # libtest leaves the explicitly ignored measurement probes opt-in.
     "ww": {
@@ -27,7 +28,7 @@ DEFERRED_TARGETS = {
             canonical_package child_authority_confinement cli_daemon_integration
             cli_image_contract cli_image_update cli_lifecycle_contract cli_run
             discovery_integration executor_liveness executor_overhead finite_wagi_output
-            fuel_overhead gate2b_cell_sessions image_check installation_mutation
+            fuel_overhead gate2b_cell_sessions glia_stage image_check installation_mutation
             ipfs_integration ipns_kubo_interop kad_integration kernel_preparation
             lifecycle_observed lifecycle_overhead lifecycle_service logging_contract
             logging_output logging_volume metrics_http observability_incident pid0_e2e

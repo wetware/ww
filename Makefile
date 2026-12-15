@@ -71,6 +71,20 @@ authority-probe:
 gate2b-root-probe:
 	bash tests/fixtures/gate2b-root/build.sh
 
+.PHONY: glia-stage-fixtures test-glia-stage
+GLIA_FIXTURE = $(P3_BUILD) --manifest tests/glia/stage/Cargo.toml \
+	--artifact glia_stage_fixture --target-dir $(P3_TARGET_DIR) \
+	$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+	$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) \
+	$(P3_INSECURE_SEED) $(P3_TRANSPORT)
+
+glia-stage-fixtures:
+	$(GLIA_FIXTURE) --name driver --output target/glia/driver.wasm
+	$(GLIA_FIXTURE) --name tool --features tool --output target/glia/tool.wasm
+
+test-glia-stage: glia-stage-fixtures
+	cargo test --locked -p ww --test glia_stage -- --include-ignored
+
 stream-lifecycle-probe:
 	$(P3_BUILD) \
 		--name stream-lifecycle-probe \
