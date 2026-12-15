@@ -1,7 +1,7 @@
 # Welcome to Wetware
 
 ```console
-$ ww run ./welcome.wasm --color
+$ ww run welcome --color
 
 ◈  Welcome to Wetware
 ────────────────────────────────────────────────────────────────────
@@ -20,11 +20,56 @@ Peer ID from its `Membrane` and returns to the shell. Your Host will have a
 different Peer ID. Omit `--color` for plain text. The Cell needs no input,
 filesystem access, or grants beyond the standard command grant.
 
-Start with the [first Host quickstart](first-host.md). Stop the quickstart
-Host. This example uses the installed Wetware v0.2.0 Host and Kubo 0.43.2
-on ARM64 macOS.
+## Run the bundled welcome Cell
+
+Use an installation with the named-command CLI, the matching kernel and
+`~/.ww/fhs/bin/welcome.wasm`. Keep Kubo running. Stop any quickstart Host
+that uses the same identity. Installation creates the Host identity but
+leaves command access disabled. The [v0.2.0 quickstart](first-host.md)
+predates named commands. For that release, use the [local file walkthrough](#get-the-demo-cell).
+
+In terminal 1, create a separate recipient key once. Keep the key outside
+the FHS. Save the printed **Verifying key** for future boots.
+
+```sh
+export PATH="$HOME/.ww/bin:$PATH"
+ww keygen --output "$HOME/.ww/command-recipient"
+```
+
+Replace `HEX` with the 64 hex digits from **Verifying key**. Start the Host
+with the grant. PID0 selects the bundled file without a mount.
+
+```sh
+WW_COMMAND_RECIPIENT=HEX WW_COMMAND_IMAGE=/bin/welcome.wasm \
+  ww boot --listen /ip4/127.0.0.1/tcp/32125 \
+  --with-http-admin 127.0.0.1:32126 --http-listen 127.0.0.1:32180
+```
+
+Wait for **this boot** to report `[kernel][INFO] ready`. On a trusted local
+machine, read the Peer ID from the admin listener you just started. If the
+port was already in use, stop here and choose free ports. For a remote
+Host, obtain the Peer ID from the operator over a trusted channel.
+
+In terminal 2, pin the Host and select the recipient key.
+
+```sh
+export PATH="$HOME/.ww/bin:$PATH"
+peer=$(curl -fsS http://127.0.0.1:32126/host/id)
+export WW_COMMAND_HOST="/ip4/127.0.0.1/tcp/32125/p2p/$peer"
+export WW_COMMAND_IDENTITY="$HOME/.ww/command-recipient"
+ww run welcome
+echo $?
+```
+
+Expect the banner above without color, the same Peer ID and exit status
+`0`. Run `ww run welcome --color` for color. Check that
+`curl -fsS http://127.0.0.1:32180/status` still reports `"status":"ok"`.
+Use Ctrl-C in terminal 1 to stop the Host.
 
 ## Get the demo Cell
+
+Use the following local file walkthrough for the installed Wetware v0.2.0
+Host with Kubo 0.43.2 on ARM64 macOS. Stop the quickstart Host first.
 
 From the root of the Wetware checkout containing this tutorial, build
 `welcome.wasm` and copy it to a new directory. You need Make, Rustup,

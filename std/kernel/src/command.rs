@@ -11,6 +11,7 @@ use crate::Membrane;
 pub(super) struct BootPolicy {
     verifying_key: [u8; 32],
     image: PathBuf,
+    command: Option<String>,
 }
 
 impl BootPolicy {
@@ -31,6 +32,7 @@ impl BootPolicy {
                 Ok(Some(Self {
                     verifying_key,
                     image: image_path(&root, &image)?,
+                    command: command_export(&image),
                 }))
             }
             _ => Err(capnp::Error::failed(
@@ -62,7 +64,15 @@ fn image_path(root: &str, path: &str) -> capnp::Result<PathBuf> {
     Ok(Path::new(root).join(relative))
 }
 
+// Publish only the configured executable, never a directory or a general
+// lookup capability. Use the guest path, independent of the epoch root CID.
+fn command_export(image: &str) -> Option<String> {
+    let name = image.strip_prefix("/bin/")?.strip_suffix(".wasm")?;
+    (!name.is_empty() && !name.contains('/')).then(|| format!("command:{image}"))
+}
+
 struct CommandGrant {
+    command: Option<String>,
     peer_id: Vec<u8>,
     executor: executor::Client,
 }
@@ -75,11 +85,15 @@ impl graft::Server for CommandGrant {
     ) -> capnp::Result<()> {
         let mut grant = results.get();
         grant.set_peer_id(&self.peer_id);
-        let mut extra = grant.init_extras(1).get(0);
-        extra.set_name("command.executor");
-        extra
-            .init_cap()
-            .set_as_capability(self.executor.client.clone().hook);
+        let names = std::iter::once("command.executor").chain(self.command.as_deref());
+        let mut extras = grant.init_extras(1 + u32::from(self.command.is_some()));
+        for (index, name) in names.enumerate() {
+            let mut extra = extras.reborrow().get(index as u32);
+            extra.set_name(name);
+            extra
+                .init_cap()
+                .set_as_capability(self.executor.client.clone().hook);
+        }
         Ok(())
     }
 }
@@ -158,6 +172,7 @@ pub(super) async fn install(
     load.get().set_wasm(&bytes);
     let executor = load.send().promise.await?.get()?.get_executor()?;
     let grant: Membrane = capnp_rpc::new_client(CommandGrant {
+        command: policy.command.clone(),
         peer_id: peer_id.to_vec(),
         executor,
     });
@@ -175,6 +190,22 @@ pub(super) async fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_direct_bin_commands_have_named_exports() {
+        assert_eq!(
+            command_export("/bin/welcome.wasm").as_deref(),
+            Some("command:/bin/welcome.wasm")
+        );
+        for image in [
+            "/boot/kernel.wasm",
+            "/bin/sub/app.wasm",
+            "/bin/.wasm",
+            "/bin/file",
+        ] {
+            assert_eq!(command_export(image), None);
+        }
+    }
 
     #[test]
     fn command_image_stays_under_effective_root() {

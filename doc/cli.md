@@ -106,7 +106,20 @@ session with the image-bound `command.executor`. The CLI checks the Host
 PeerID in the graft and gives the child a separate `Membrane` with only that
 PeerID. Each successful invocation spawns a fresh process.
 
-**Select the executable.** Use a local regular file, a bare file CID,
+**Select the executable.** A bare command name such as `welcome` selects
+`/bin/welcome.wasm` in the selected Host’s effective FHS. Use ASCII letters,
+digits, hyphens or underscores. A valid bare CID takes precedence. Use
+`./welcome` for a local file named `welcome`. A filename such as
+`welcome.wasm` still selects a local file.
+
+For a direct `/bin/NAME.wasm` grant, PID0 exports the same image-bound
+`Executor` under `command.executor` and `command:/bin/NAME.wasm`. The CLI
+compares their bytecode CIDs and spawns only through `command.executor`.
+A missing name, an ungranted name or an older kernel without the named
+export fails lookup. The CLI never searches other directories or falls back
+to a local file. See [Run the bundled welcome Cell](tutorials/run-command.md#run-the-bundled-welcome-cell).
+
+For explicit sources, use a local regular file, a bare file CID,
 `/ipfs/CID[/path]`, or `/ipns/NAME[/path]`. Use `./` to select a local
 CID-shaped filename. For a directory, specify the path to one component.
 The CLI reads at most 8 MiB of component data.
