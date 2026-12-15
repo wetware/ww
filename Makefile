@@ -29,12 +29,11 @@ P3_ROUTING := --allow-import wetware:routing/key@0.1.0
 .PHONY: agent-skills
 .PHONY: fhs verify-fhs package-check
 
-all: examples
-	$(MAKE) host
+all: examples fhs host
 
 # --- Host --------------------------------------------------------------------
 
-host: fhs
+host:
 	cargo build --release --locked --bin ww
 
 test-deps:
@@ -96,7 +95,6 @@ routing-key-probe:
 
 std: kernel status
 
-# Explicit dependencies also apply to direct `make host` and parallel builds.
 # Every consumer receives these exact validated bytes, not a home-directory copy.
 fhs: std p3-welcome
 	cargo run --locked --example stage_fhs -- stage std/kernel/bin/main.wasm std/status/bin/status.wasm examples/welcome/bin/welcome.wasm $(FHS_DIR)
