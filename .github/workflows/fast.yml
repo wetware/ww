@@ -342,6 +342,10 @@ jobs:
       if: github.event_name != 'workflow_dispatch'
       run: make test-guest-session-cancel
 
+    - name: Test Glia driver and tool Cells
+      if: github.event_name != 'workflow_dispatch'
+      run: make test-glia-stage
+
     - name: Test recursive attenuation through real Wasm
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
       shell: bash

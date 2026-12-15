@@ -3049,6 +3049,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-stage-fixture"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "capnp-rpc",
+ "futures",
+ "glia-driver",
+ "system",
+ "wit-bindgen 0.62.0",
+]
+
+[[package]]
 name = "glob"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

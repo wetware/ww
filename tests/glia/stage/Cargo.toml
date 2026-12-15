@@ -1,0 +1,19 @@
+[package]
+name = "glia-stage-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+tool = []
+
+[dependencies]
+capnp.workspace = true
+capnp-rpc.workspace = true
+futures.workspace = true
+glia-driver = { path = "../../../glia/driver" }
+system = { path = "../../../std/system" }
+wit-bindgen.workspace = true
