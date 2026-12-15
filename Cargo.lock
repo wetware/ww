@@ -3040,11 +3040,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-assembler"
+version = "0.1.0"
+dependencies = [
+ "glia-stdio",
+ "wasmparser 0.254.2",
+ "wat",
+ "wit-bindgen 0.62.0",
+]
+
+[[package]]
 name = "glia-driver"
 version = "0.1.0"
 dependencies = [
  "capnp",
  "futures",
+ "glia-stdio",
  "system",
 ]
 
@@ -3056,7 +3067,16 @@ dependencies = [
  "capnp-rpc",
  "futures",
  "glia-driver",
+ "glia-stdio",
  "system",
+ "wit-bindgen 0.62.0",
+]
+
+[[package]]
+name = "glia-stdio"
+version = "0.1.0"
+dependencies = [
+ "capnp",
  "wit-bindgen 0.62.0",
 ]
 

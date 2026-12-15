@@ -1,51 +1,10 @@
 //! Two distinct test Cells. Only the driver links the production stage runner.
+use glia_stdio::write;
+#[cfg(feature = "tool")]
+use glia_stdio::{failed, stdio};
 use system::{system_capnp::membrane, Guest};
+#[cfg(feature = "tool")]
 use wit_bindgen::StreamResult;
-
-mod stdio {
-    wit_bindgen::generate!({
-        inline: r#"
-            package wasi:cli@0.3.0;
-            interface types { enum error-code { io, illegal-byte-sequence, pipe } }
-            interface stdin {
-                use types.{error-code};
-                read-via-stream: func() -> tuple<stream<u8>, future<result<_, error-code>>>;
-            }
-            interface stdout {
-                use types.{error-code};
-                write-via-stream: func(data: stream<u8>) -> future<result<_, error-code>>;
-            }
-            interface stderr {
-                use types.{error-code};
-                write-via-stream: func(data: stream<u8>) -> future<result<_, error-code>>;
-            }
-            world stage-stdio { import stdin; import stdout; import stderr; }
-        "#,
-        world: "stage-stdio",
-        generate_all,
-    });
-}
-
-fn failed(message: &str) -> capnp::Error {
-    capnp::Error::failed(message.into())
-}
-
-async fn write(bytes: Vec<u8>, stderr: bool) -> capnp::Result<()> {
-    use stdio::wasi::cli;
-    let (mut writer, reader) = stdio::wit_stream::new();
-    let done = if stderr {
-        cli::stderr::write_via_stream(reader)
-    } else {
-        cli::stdout::write_via_stream(reader)
-    };
-    let remaining = writer.write_all(bytes).await;
-    drop(writer);
-    done.await.map_err(|_| failed("stdio completion"))?;
-    if !remaining.is_empty() {
-        return Err(failed("short write"));
-    }
-    Ok(())
-}
 
 #[cfg(not(feature = "tool"))]
 mod driver;

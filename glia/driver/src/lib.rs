@@ -3,8 +3,7 @@ use futures::{FutureExt, TryFutureExt};
 use std::future::Future;
 use system::system_capnp::{byte_stream, executor, membrane};
 
-// Match cell::sched::MAX_COMPONENT_BYTES without linking the Host into the Cell.
-pub const STAGE_LIMIT: usize = 8 * 1024 * 1024;
+pub use glia_stdio::STAGE_LIMIT;
 pub const DIAGNOSTIC_LIMIT: usize = 16 * 1024;
 const CHUNK: usize = 16 * 1024;
 

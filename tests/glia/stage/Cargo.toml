@@ -14,6 +14,7 @@ tool = []
 capnp.workspace = true
 capnp-rpc.workspace = true
 futures.workspace = true
+glia-stdio = { path = "../../../glia/stdio" }
 glia-driver = { path = "../../../glia/driver" }
 system = { path = "../../../std/system" }
 wit-bindgen.workspace = true
