@@ -2,7 +2,7 @@
 mod transport;
 
 #[cfg(unix)]
-use std::io;
+use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -113,6 +113,15 @@ impl RunArgs {
         let mut params = spawn.get();
         params.set_membrane(child);
         params.set_pipe_stderr(true);
+        // Only the client sees the final output stream. The Cell writes to a pipe.
+        if io::stdout().is_terminal() {
+            let no_color = !super::color_allowed();
+            let mut env = params.reborrow().init_env(1 + u32::from(no_color));
+            env.set(0, "WW_STDOUT_TTY=1");
+            if no_color {
+                env.set(1, "NO_COLOR=1");
+            }
+        }
         let mut args = params.init_args(u32::try_from(self.argv.len())?);
         for (index, arg) in self.argv.into_iter().enumerate() {
             args.set(index as u32, arg);

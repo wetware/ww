@@ -154,6 +154,12 @@ descriptor. Host authentication for this handoff depends on the parent. A
 socket peer can copy the public PeerID into a graft. Use this mode only when
 the parent controls the environment and both socket endpoints at handoff.
 
+**Terminal output.** When the CLI's stdout is a terminal, `ww run` sets
+`WW_STDOUT_TTY=1` for that Cell invocation. If the caller also sets a nonempty
+`NO_COLOR`, the CLI passes `NO_COLOR=1`. With redirected stdout it passes
+neither setting. The CLI does not copy the caller's environment. These hints
+describe the caller's output stream. The Cell still writes to a pipe.
+
 **Run and wait.** The CLI passes SOURCE as `argv[0]` and preserves the order
 of the remaining arguments. It requests piped stderr, waits for successful
 spawn and initialization, then pumps stdin, stdout and stderr concurrently.

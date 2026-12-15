@@ -1,9 +1,9 @@
 # Welcome to Wetware
 
 ```console
-$ ww run welcome --color
+$ ww run welcome
 
-◈  Welcome to Wetware
+⚗️  Welcome to Wetware
 ────────────────────────────────────────────────────────────────────
 Host Peer ID  12D3KooWMmoxZCyedxjHwQUDUM5Wfh4LHSjTqqjyamoLDwsm9D1c
 Cell          welcome
@@ -11,14 +11,18 @@ Component     WASM · WASI Preview 3
 
 ✓  Your first command Cell ran successfully.
 
+Website  https://wetware.run
+Docs     https://docs.wetware.run
+Issues   https://github.com/wetware/ww/issues
+
 $ echo $?
 0
 ```
 
 The [welcome Cell](../../examples/welcome/src/lib.rs) reads the full Host
 Peer ID from its `Membrane` and returns to the shell. Your Host will have a
-different Peer ID. Omit `--color` for plain text. The Cell needs no input,
-filesystem access, or grants beyond the standard command grant.
+different Peer ID. The Cell needs no input, filesystem access, or grants
+beyond the standard command grant.
 
 ## Run the bundled welcome Cell
 
@@ -69,8 +73,11 @@ ww run welcome
 echo $?
 ```
 
-Expect the banner above without color, the same Peer ID and exit status
-`0`. Run `ww run welcome --color` for color. Check that
+Expect the banner above, the same Peer ID and exit status `0`. The updated
+CLI and welcome Cell use color automatically on a terminal. Run
+`NO_COLOR=1 ww run welcome` to keep the alembic without styling. Redirecting
+stdout to a file or pipe removes the markers and styling. The Cell still
+accepts `--color` for compatibility. Check that
 `curl -fsS http://127.0.0.1:32180/status` still reports `"status":"ok"`.
 Use Ctrl-C in terminal 1 to stop the Host.
 
