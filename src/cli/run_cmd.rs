@@ -78,7 +78,7 @@ impl RunArgs {
         let peer_id = graft.get_peer_id()?;
         ensure!(
             peer_id == expected_host.to_bytes(),
-            "launch denied: grant Host peer ID differs from WW_COMMAND_HOST"
+            "launch denied: grant Host peer ID differs from the configured Host peer ID"
         );
         let (_, epoch) = tokio::sync::watch::channel(authority::Epoch::zero());
         let child = authority::membrane_client(epoch, peer_id);

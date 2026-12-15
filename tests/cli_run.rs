@@ -81,6 +81,8 @@ fn launch_grant(
         .arg(source)
         .args(args)
         .env("WW_EXECUTOR_FD", fd.to_string())
+        // Delegated grants must not look up a recipient key.
+        .env("WW_COMMAND_IDENTITY", "nonexistent-recipient")
         .env(
             "WW_COMMAND_HOST",
             format!("/ip4/127.0.0.1/tcp/1/p2p/{}", fixture_peer()),
@@ -227,6 +229,60 @@ fn assert_refused(output: Output, diagnostic: &str) {
 }
 
 #[tokio::test]
+async fn command_defaults_are_home_relative_and_overrides_are_independent() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let config = home.path().join(".ww");
+    std::fs::create_dir(&config).unwrap();
+    let host = format!("/ip4/127.0.0.1/tcp/1/p2p/{}", fixture_peer());
+    let run = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ww"));
+        command
+            .current_dir(cwd.path())
+            .env("HOME", home.path())
+            .env_remove("WW_EXECUTOR_FD")
+            .env_remove("WW_COMMAND_HOST")
+            .env_remove("WW_COMMAND_IDENTITY")
+            .args(["run", "welcome"]);
+        command
+    };
+
+    assert_refused(run().output().await.unwrap(), "~/.ww/command-host");
+    std::fs::write(config.join("command-host"), format!("{host}\n")).unwrap();
+    assert_refused(run().output().await.unwrap(), "~/.ww/command-identity");
+    let key = home.path().join("missing recipient");
+    std::fs::write(
+        config.join("command-identity"),
+        format!("{}\n", key.display()),
+    )
+    .unwrap();
+    assert_refused(run().output().await.unwrap(), key.to_str().unwrap());
+    assert_refused(
+        run().env("WW_COMMAND_HOST", "").output().await.unwrap(),
+        "WW_COMMAND_HOST",
+    );
+
+    std::fs::write(config.join("command-identity"), "relative-key").unwrap();
+    assert_refused(run().output().await.unwrap(), "absolute");
+    assert_refused(
+        run()
+            .env("WW_COMMAND_IDENTITY", "explicit-key")
+            .output()
+            .await
+            .unwrap(),
+        "open key file: explicit-key",
+    );
+    std::fs::write(config.join("command-host"), format!("{host}\n{host}")).unwrap();
+    assert_refused(run().output().await.unwrap(), "one line");
+    std::fs::write(config.join("command-host"), "/ip4/127.0.0.1/tcp/1").unwrap();
+    assert_refused(run().output().await.unwrap(), "/p2p/<PeerID>");
+    assert_refused(
+        run().env("WW_COMMAND_HOST", host).output().await.unwrap(),
+        "absolute",
+    );
+}
+
+#[tokio::test]
 async fn run_requires_a_matching_live_grant() {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -288,16 +344,6 @@ async fn run_requires_a_matching_live_grant() {
             ] {
                 assert_refused(invoke(dir.path(), path, &[], grant, b"").await, diagnostic);
             }
-            let missing = Command::new(env!("CARGO_BIN_EXE_ww"))
-                .current_dir(dir.path())
-                .args(["run", "./spin.wasm"])
-                .env_remove("WW_EXECUTOR_FD")
-                .env_remove("WW_COMMAND_IDENTITY")
-                .env_remove("WW_COMMAND_HOST")
-                .output()
-                .await
-                .unwrap();
-            assert_refused(missing, "WW_COMMAND_HOST");
         })
         .await;
 }

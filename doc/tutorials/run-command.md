@@ -50,13 +50,21 @@ machine, read the Peer ID from the admin listener you just started. If the
 port was already in use, stop here and choose free ports. For a remote
 Host, obtain the Peer ID from the operator over a trusted channel.
 
-In terminal 2, pin the Host and select the recipient key.
+In terminal 2, save the Host pin and recipient key path once. These commands
+replace any existing command defaults. Use a CLI that supports command defaults.
 
 ```sh
 export PATH="$HOME/.ww/bin:$PATH"
 peer=$(curl -fsS http://127.0.0.1:32126/host/id)
-export WW_COMMAND_HOST="/ip4/127.0.0.1/tcp/32125/p2p/$peer"
-export WW_COMMAND_IDENTITY="$HOME/.ww/command-recipient"
+umask 077
+printf '%s\n' "/ip4/127.0.0.1/tcp/32125/p2p/$peer" > "$HOME/.ww/command-host"
+printf '%s\n' "$HOME/.ww/command-recipient" > "$HOME/.ww/command-identity"
+```
+
+In any directory, run the command. If you previously exported
+`WW_COMMAND_HOST` or `WW_COMMAND_IDENTITY`, unset them to use the saved defaults.
+
+```sh
 ww run welcome
 echo $?
 ```

@@ -9,6 +9,8 @@ use libp2p::swarm::{dial_opts::DialOpts, SwarmEvent};
 use libp2p::{Multiaddr, PeerId, SwarmBuilder};
 use rpc::vat_dial::VatDial;
 use std::cell::Cell;
+use std::env::VarError;
+use std::path::Path;
 use std::process::ExitCode;
 use ww::system_capnp::membrane;
 
@@ -17,26 +19,65 @@ pub(super) struct Host {
     pub(super) peer: PeerId,
 }
 
+// Read each default independently. A delegated socket needs only the Host pin.
+fn default_setting(file: &str, expected: &str) -> Result<String> {
+    let home = dirs::home_dir().context("cannot determine HOME")?;
+    ensure!(home.is_absolute(), "HOME must be absolute");
+    let root = home.join(".ww");
+    if ww::upgrade::storage::exists(&root)? {
+        ww::upgrade::storage::directory(&root)?;
+    }
+    let bytes = ww::upgrade::storage::read_record(&root.join(file))?.with_context(|| {
+        format!("launch denied: one-time setup: save {expected} in ~/.ww/{file}")
+    })?;
+    let value = std::str::from_utf8(&bytes)
+        .with_context(|| format!("~/.ww/{file} must be UTF-8"))?
+        .trim();
+    ensure!(
+        !value.is_empty() && !value.contains(['\n', '\r']),
+        "expected {expected} on one line in ~/.ww/{file}"
+    );
+    Ok(value.to_owned())
+}
+
 impl Host {
     pub(super) fn configured() -> Result<Self> {
-        let mut address: Multiaddr = std::env::var("WW_COMMAND_HOST")
-            .context("launch denied: set WW_COMMAND_HOST to a trusted Host multiaddr ending in /p2p/<PeerID>")?
-            .parse()
-            .context("invalid WW_COMMAND_HOST multiaddr")?;
-        let Some(Protocol::P2p(peer)) = address.pop() else {
-            bail!("WW_COMMAND_HOST must end in /p2p/<PeerID>");
+        let (value, source) = match std::env::var("WW_COMMAND_HOST") {
+            Err(VarError::NotPresent) => (
+                default_setting(
+                    "command-host",
+                    "a trusted Host multiaddr ending in /p2p/<PeerID>",
+                )?,
+                "~/.ww/command-host",
+            ),
+            value => (
+                value.context("WW_COMMAND_HOST must be UTF-8")?,
+                "WW_COMMAND_HOST",
+            ),
         };
-        ensure!(
-            !address.is_empty(),
-            "WW_COMMAND_HOST lacks a transport address"
-        );
+        let mut address: Multiaddr = value
+            .parse()
+            .with_context(|| format!("invalid multiaddr in {source}"))?;
+        let Some(Protocol::P2p(peer)) = address.pop() else {
+            bail!("{source} must end in /p2p/<PeerID>");
+        };
+        ensure!(!address.is_empty(), "{source} lacks a transport address");
         Ok(Self { address, peer })
     }
 
     pub(super) async fn invoke(self, args: RunArgs) -> Result<ExitCode> {
-        let identity = std::env::var("WW_COMMAND_IDENTITY").context(
-            "launch denied: provide a recipient key file in WW_COMMAND_IDENTITY or a delegated WW_EXECUTOR_FD",
-        )?;
+        let identity = match std::env::var("WW_COMMAND_IDENTITY") {
+            Err(VarError::NotPresent) => {
+                let path =
+                    default_setting("command-identity", "the absolute path to the recipient key")?;
+                ensure!(
+                    Path::new(&path).is_absolute(),
+                    "~/.ww/command-identity must contain an absolute recipient key path"
+                );
+                path
+            }
+            value => value.context("WW_COMMAND_IDENTITY must be UTF-8")?,
+        };
         let key = ww::keys::to_libp2p(&ww::keys::load(&identity)?)?;
         let mut swarm = SwarmBuilder::with_new_identity()
             .with_tokio()

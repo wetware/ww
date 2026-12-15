@@ -90,11 +90,22 @@ restart the Host with the new configuration.
 
 **Invoke the command.** Obtain the Host PeerID from trusted operator
 configuration, such as the PeerID recorded when the Host identity was created.
-Use a reachable address for that Host. The example uses a loopback listener.
+Use a reachable address for that Host. Save the default Host and the absolute
+path to the existing recipient key once. The example uses a loopback listener.
 
 ```sh
-export WW_COMMAND_HOST="/ip4/127.0.0.1/tcp/2025/p2p/$trusted_host_peer_id"
-export WW_COMMAND_IDENTITY="$HOME/.ww/command-recipient"
+umask 077
+printf '%s\n' "/ip4/127.0.0.1/tcp/2025/p2p/$trusted_host_peer_id" > "$HOME/.ww/command-host"
+printf '%s\n' "$HOME/.ww/command-recipient" > "$HOME/.ww/command-identity"
+```
+
+Each file contains one line of UTF-8 text. Store only the key path in
+`command-identity`. These settings grant no access to a Cell. The operator
+must provision the recipient and image on the Host. For a single invocation,
+`WW_COMMAND_HOST` and `WW_COMMAND_IDENTITY` each override the corresponding
+file. An invalid override fails without falling back to the file.
+
+```sh
 printf 'input' | ww run ./program.wasm --verbose
 cid=$(ipfs add --quiet program.wasm)
 printf 'input' | ww run "$cid" --verbose
@@ -135,8 +146,9 @@ of the mapping from a network locator to those bytes is outside this mode.
 **Delegate a session on Unix.** A trusted parent that already authenticated
 the Host can instead pass a fresh connected Unix stream socket in
 `WW_EXECUTOR_FD` (descriptor 3 or higher). The parent serves the scoped
-session as a two-party Cap’n Proto `Membrane` bootstrap and supplies the
-same trusted `WW_COMMAND_HOST` pin. The parent closes its copy of the client
+session as a two-party Cap’n Proto `Membrane` bootstrap. The CLI still checks
+the Host pin from `WW_COMMAND_HOST` or `~/.ww/command-host`. It skips the
+recipient key lookup. The parent closes its copy of the client
 endpoint after spawning the CLI. The CLI takes ownership of the inherited
 descriptor. Host authentication for this handoff depends on the parent. A
 socket peer can copy the public PeerID into a graft. Use this mode only when
