@@ -1,9 +1,11 @@
-//! Run with `make test-glia-stage`. The two P3 components use the production
+//! Run with `make test-glia-stage`. The P3 components use the production
 //! launcher and 64 KiB child pipes. Only the harness can load images.
 mod support;
 #[path = "support/ticked_executor.rs"]
 mod ticked_executor;
 
+use cell::sched::MAX_COMPONENT_BYTES;
+use std::fs;
 use std::time::Duration;
 use tokio::time::timeout;
 use ww::system_capnp::{byte_stream, executor, membrane, runtime};
@@ -27,8 +29,9 @@ impl authority::GraftBuilder for Tool {
 }
 
 async fn load(runtime: &runtime::Client, name: &str) -> capnp::Result<executor::Client> {
-    let bytes =
-        std::fs::read(format!("target/glia/{name}.wasm")).expect("make glia-stage-fixtures");
+    let bytes = fs::read(format!("target/glia/{name}.wasm")).expect("make glia-stage-fixtures");
+    eprintln!("{name}: {} / {MAX_COMPONENT_BYTES} bytes", bytes.len());
+    assert!(bytes.len() <= MAX_COMPONENT_BYTES, "{name}");
     let mut load = runtime.load_request();
     load.get().set_wasm(&bytes);
     load.send().promise.await?.get()?.get_executor()
@@ -49,25 +52,35 @@ async fn collect(stream: byte_stream::Client) -> capnp::Result<Vec<u8>> {
 }
 
 async fn invoke(
-    driver: &executor::Client,
-    tool: &executor::Client,
-    mode: &str,
+    image: &executor::Client,
+    tool: Option<(&executor::Client, &str)>,
     input: &[u8],
+    close_stdout: bool,
 ) -> capnp::Result<(i32, Vec<u8>, Vec<u8>)> {
     let (_, epoch) = tokio::sync::watch::channel(authority::Epoch::zero());
-    let mut spawn = driver.spawn_request();
-    spawn
-        .get()
-        .set_membrane(capnp_rpc::new_client(authority::MembraneServer::new(
-            epoch,
-            Tool(tool.clone()),
-        )));
+    let mut spawn = image.spawn_request();
     spawn.get().set_pipe_stderr(true);
-    let mut args = spawn.get().init_args(2);
-    args.set(0, "driver");
-    args.set(1, mode);
+    if let Some((tool, mode)) = tool {
+        spawn
+            .get()
+            .set_membrane(capnp_rpc::new_client(authority::MembraneServer::new(
+                epoch,
+                Tool(tool.clone()),
+            )));
+        let mut args = spawn.get().init_args(2);
+        args.set(0, "driver");
+        args.set(1, mode);
+    } else {
+        spawn
+            .get()
+            .set_membrane(authority::membrane_client(epoch, b"command"));
+    }
     let process = spawn.send().promise.await?.get()?.get_process()?;
     let stdin = process.stdin_request().send().pipeline.get_stream();
+    let stdout = process.stdout_request().send().pipeline.get_stream();
+    if close_stdout {
+        stdout.close_request().send().promise.await?;
+    }
     let send = async {
         for chunk in input.chunks(16 * 1024) {
             let mut write = stdin.write_request();
@@ -78,7 +91,7 @@ async fn invoke(
     };
     let (_, out, err, waited) = tokio::try_join!(
         send,
-        collect(process.stdout_request().send().pipeline.get_stream()),
+        collect(stdout),
         collect(process.stderr_request().send().pipeline.get_stream()),
         process.wait_request().send().promise
     )?;
@@ -113,11 +126,13 @@ async fn real_cell_stage() {
                 ("overflow", &[], "OutputTooLarge"),
                 ("stderr-overflow", &[], "DiagnosticsTooLarge"),
             ] {
-                let (code, stdout, stderr) =
-                    timeout(Duration::from_secs(30), invoke(&driver, &tool, mode, input))
-                        .await
-                        .unwrap_or_else(|_| panic!("timeout in {mode}"))
-                        .unwrap();
+                let (code, stdout, stderr) = timeout(
+                    Duration::from_secs(30),
+                    invoke(&driver, Some((&tool, mode)), input, false),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("timeout in {mode}"))
+                .unwrap();
                 let message = String::from_utf8_lossy(&stderr);
                 assert!(stderr.len() < 17 * 1024);
                 if failure.is_empty() {
@@ -145,6 +160,123 @@ async fn real_cell_stage() {
                     assert!(stderr.is_empty());
                 }
             }
+
+            let assembler = load(&runtime, "assembler").await.unwrap();
+            commands(&runtime, &driver, &assembler).await;
         })
         .await;
+}
+
+async fn commands(
+    runtime: &runtime::Client,
+    driver: &executor::Client,
+    assembler: &executor::Client,
+) {
+    const COMMAND: &str = include_str!("fixtures/counted-start-component.wat");
+    const PURE: &str = include_str!("../doc/glia/evidence/commands/runtime-pure.wat");
+    let with_item = |item: &str| COMMAND.replacen("(component", &format!("(component {item}"), 1);
+    // Each spawn can include cold compilation of the assembler on the CI runner.
+    for (name, source, failure) in [
+        ("command", COMMAND.to_owned(), ""),
+        ("pure", PURE.to_owned(), ""),
+        ("malformed", "(component".to_owned(), "WAT"),
+        (
+            "wrong-run",
+            COMMAND.replace(r#""run" (func $run)"#, r#""other" (func $run)"#),
+            "wasi:cli/run",
+        ),
+        (
+            "sync-run",
+            r#"(component
+                (core module $m (func (export "run") (result i32) i32.const 0))
+                (core instance $i (instantiate $m))
+                (func $run (result (result)) (canon lift (core func $i "run")))
+                (instance (export "wasi:cli/run@0.3.0") (export "run" (func $run))))"#
+                .into(),
+            "async func",
+        ),
+        (
+            "forbidden",
+            with_item(r#"(import "example:test/other" (instance))"#),
+            "disallowed import example:test/other",
+        ),
+        (
+            "wrong-type",
+            with_item(
+                r#"(import "wasi:cli/stdin@0.3.0" (instance (export "read-via-stream" (func (result u32)))))"#,
+            ),
+            "incompatible import wasi:cli/stdin@0.3.0",
+        ),
+        (
+            "custom-pages",
+            with_item("(core module (memory 1 (pagesize 1)))"),
+            "validation",
+        ),
+    ] {
+        let path = format!("target/glia/{name}");
+        fs::write(format!("{path}.wat"), &source).unwrap();
+        let (status, wasm, stderr) = timeout(
+            Duration::from_secs(120),
+            invoke(
+                driver,
+                Some((assembler, "assemble")),
+                source.as_bytes(),
+                false,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("timeout in {name}"))
+        .unwrap();
+        fs::write(format!("{path}.wasm"), &wasm).unwrap();
+        fs::write(format!("{path}.stderr"), &stderr).unwrap();
+        let message = String::from_utf8_lossy(&stderr);
+        if !failure.is_empty() {
+            assert_ne!(status, 0, "{name}");
+            assert!(wasm.is_empty(), "{name} published bytes");
+            assert!(
+                message.contains("assembler") && message.contains(failure),
+                "{name}: {message}"
+            );
+            continue;
+        }
+        assert_eq!(status, 0, "{name}: {message}");
+        assert!(stderr.is_empty(), "{name}: {message}");
+        // Independent encoding catches any extra component wrapper.
+        assert_eq!(wasm, wat::parse_str(&source).unwrap());
+
+        // Only the harness can load the result. The command gets no tool grant.
+        let command = load(runtime, name).await.unwrap();
+        let (input, expected): (&[u8], &[u8]) = if name == "pure" {
+            (b"2", b"42")
+        } else {
+            (b"", b"")
+        };
+        let (status, out, err) = timeout(
+            Duration::from_secs(30),
+            invoke(&command, None, input, false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(status, 0, "{name}: {}", String::from_utf8_lossy(&err));
+        assert_eq!(out, expected);
+        assert!(err.is_empty());
+    }
+
+    // Close the destination before sending valid WAT. Assembly succeeds but publication fails.
+    let (status, _, stderr) = timeout(
+        Duration::from_secs(120),
+        invoke(
+            driver,
+            Some((assembler, "assemble")),
+            COMMAND.as_bytes(),
+            true,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let message = String::from_utf8_lossy(&stderr);
+    assert_ne!(status, 0, "{message}");
+    assert!(message.contains("final output transfer"), "{message}");
 }

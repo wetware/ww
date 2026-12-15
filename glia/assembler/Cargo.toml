@@ -1,0 +1,14 @@
+[package]
+name = "glia-assembler"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+glia-stdio = { path = "../stdio" }
+wasmparser = { version = "=0.254.2", default-features = false, features = ["std", "validate", "component-model", "features"] }
+wat = "1.258"
+wit-bindgen.workspace = true
