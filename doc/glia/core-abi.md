@@ -51,6 +51,19 @@ Only the uncaught case maps to the WIT error. WIT supplies no numeric exit-code
 payload. The command harness expects exit 0 for success and nonzero for failure.
 See [Wetware’s guest interface](../api/wasm-guest.md) and the [pinned command WIT](../../std/system/wit/deps/cli.wit).
 
+## Import-free command example
+
+A frontend can emit [unit.wat](../../tests/glia/abi/unit.wat) to return unit
+without I/O. The driver accepts core WAT in this profile and diagnoses
+`read_byte` and `write_byte` imports until the byte adapters are available.
+Complete component WAT still goes directly to the assembler.
+
+Run `make test-glia-stage` with the repository's WASI P3 build prerequisites.
+The harness saves the core input, generated component WAT and assembled
+command as `target/glia/unit.{core.wat,wat,wasm}`. It checks that encoding
+the captured WAT reproduces the assembled bytes, then runs the command
+under a separate grant.
+
 ## Handwritten fixture and replay
 
 [copy-byte.wat](../../tests/glia/abi/copy-byte.wat) copies a single input byte,
@@ -68,9 +81,8 @@ only those fixture files. Deterministic adapters supply input or failure, verify
 byte and count writes. Wasmtime enters the async P3 export on the five valid
 components. Four otherwise valid cores fail component validation for a missing
 entry, an unknown import or the wrong signature on either side. Each diagnostic
-names the offending item. The future driver must report the ABI version, item
+names the offending item. The driver must report the ABI version, item
 and expected signature when applicable.
 
-These runs cover fixture linking and command status. The actual frontend,
-P3 stream adapter, Wetware Cell driver and execution-grant tests belong to
-#865/#866 after handoff.
+This probe covers fixture linking and command status. It does not exercise
+the frontend or real P3 streams.

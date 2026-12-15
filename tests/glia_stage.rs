@@ -1,5 +1,7 @@
 //! Run with `make test-glia-stage`. The P3 components use the production
 //! launcher and 64 KiB child pipes. Only the harness can load images.
+#[path = "glia/core.rs"]
+mod core_commands;
 mod support;
 #[path = "support/ticked_executor.rs"]
 mod ticked_executor;
@@ -8,6 +10,7 @@ use cell::sched::MAX_COMPONENT_BYTES;
 use std::fs;
 use std::time::Duration;
 use tokio::time::timeout;
+use ww::services::{CompilationService, Service};
 use ww::system_capnp::{byte_stream, executor, membrane, runtime};
 
 struct Tool(executor::Client);
@@ -104,11 +107,17 @@ async fn real_cell_stage() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let pool = ticked_executor::TickedExecutor::new();
+            // Compile each image once at load, then spawn fresh instances.
+            let (compile_tx, request_rx) = tokio::sync::mpsc::channel(1);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
+            let compiler = tokio::task::spawn_blocking(move || {
+                CompilationService { request_rx }.run(shutdown_rx)
+            });
             let runtime = ww::launcher::create_runtime_client(
                 false,
                 authority::EpochGuard::fixed(authority::Epoch::zero()),
                 pool.runtime_engine(),
-                None,
+                Some(compile_tx),
                 ww::rpc::CachePolicy::Shared,
                 support::filesystem_resources(),
             );
@@ -163,6 +172,9 @@ async fn real_cell_stage() {
 
             let assembler = load(&runtime, "assembler").await.unwrap();
             commands(&runtime, &driver, &assembler).await;
+            core_commands::test(&pool, &runtime, &driver, &assembler).await;
+            drop(shutdown_tx);
+            compiler.await.unwrap().unwrap();
         })
         .await;
 }
@@ -175,7 +187,6 @@ async fn commands(
     const COMMAND: &str = include_str!("fixtures/counted-start-component.wat");
     const PURE: &str = include_str!("../doc/glia/evidence/commands/runtime-pure.wat");
     let with_item = |item: &str| COMMAND.replacen("(component", &format!("(component {item}"), 1);
-    // Each spawn can include cold compilation of the assembler on the CI runner.
     for (name, source, failure) in [
         ("simd", include_str!("glia/simd.wat").to_owned(), ""),
         ("command", COMMAND.to_owned(), ""),
