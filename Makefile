@@ -22,7 +22,7 @@ P3_INSECURE_SEED := --allow-import wasi:random/insecure-seed@0.3.0
 P3_TRANSPORT := --allow-import wetware:transport/connection@0.2.0
 P3_ROUTING := --allow-import wetware:routing/key@0.1.0
 
-.PHONY: all host std kernel status examples chess echo counter discovery oracle snap-hello-rs clean run-kernel
+.PHONY: all host install-dev std kernel status examples chess echo counter discovery oracle snap-hello-rs clean run-kernel
 .PHONY: publish-std publish test-deps test
 .PHONY: p3-chess p3-counter p3-discovery p3-echo p3-oracle p3-snap-hello-rs
 .PHONY: container-build container-run container-dev container-clean
@@ -35,6 +35,9 @@ all: examples fhs host
 
 host:
 	cargo build --release --locked --bin ww
+
+install-dev: host
+	"$(or $(CARGO_TARGET_DIR),target)/release/ww" install-dev
 
 test-deps:
 	git submodule update --init contracts/stem/lib/forge-std

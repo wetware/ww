@@ -533,7 +533,48 @@ async fn within_budget<T>(
     }
 }
 
+pub(super) fn install_dev() -> Result<()> {
+    let home = dirs::home_dir().context("cannot determine HOME")?;
+    let executable = std::env::current_exe()?;
+    let target = home.join(".ww/bin/ww");
+    ensure!(
+        executable != target,
+        "run make install-dev from the source checkout"
+    );
+    let bytes = read_bounded(&executable, MAX_HOST_BYTES)?;
+    let mut owner = UpgradeCoordinator::open(&home)?;
+    let mut service = ww::upgrade::service::NativeService::new(&home);
+    let revision = if env!("GIT_COMMIT").ends_with("+dirty") {
+        concat!(env!("WW_BUILD_GIT_SHA"), "+dirty")
+    } else {
+        env!("WW_BUILD_GIT_SHA")
+    };
+    let outcome = owner.install_dev_until(
+        &mut service,
+        Instant::now() + DOWNLOAD_TIMEOUT,
+        &bytes,
+        revision,
+    )?;
+    let status = match outcome {
+        Outcome::AlreadyInstalled => "already installed",
+        Outcome::Installed { live_ready: true } => "restarted and ready",
+        Outcome::Installed { live_ready: false } => "installed, service stopped",
+        _ => bail!("unexpected developer installation outcome {outcome:?}"),
+    };
+    println!("Local Host {revision} at {} ({status})", target.display());
+    Ok(())
+}
+
 async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> {
+    let mut service = ww::upgrade::service::NativeService::new(home);
+    execute_with_service(args, home, &mut service).await
+}
+
+async fn execute_with_service(
+    args: &UpgradeArgs,
+    home: &Path,
+    service: &mut impl ww::upgrade::service::ServiceControl,
+) -> Result<ExecutionReport> {
     let deadline = operation_deadline(args.timeout_secs)?;
     if args.recover_only || args.rollback || args.repair_baseline {
         require_deadline(deadline)?;
@@ -543,7 +584,6 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
     let lock = ww::installation_state::MutationLock::acquire(home)?;
     lock.reject_pending_image()?;
     let pending = ww::upgrade::storage::exists(&root.join("host-upgrade.json"))?;
-    let mut service = ww::upgrade::service::NativeService::new(home);
     if args.repair_baseline {
         let deadline = require_deadline(deadline)?;
         let selected = within_budget(
@@ -581,8 +621,7 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         .await?;
         coordinator.validate_recovery_executable(&authenticated)?;
         let selected_artifact = Some(authenticated.artifact().clone());
-        let outcome =
-            coordinator.recover_authenticated_until(&mut service, deadline, authenticated)?;
+        let outcome = coordinator.recover_authenticated_until(service, deadline, authenticated)?;
         return completed(outcome, selected_artifact, target, before);
     }
     if args.check {
@@ -592,7 +631,7 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         let deadline = require_deadline(deadline)?;
         let mut coordinator = UpgradeCoordinator::from_lock(lock)?;
         let before = observe_artifact(&target)?;
-        let outcome = coordinator.recover_until(&mut service, deadline)?;
+        let outcome = coordinator.recover_until(service, deadline)?;
         return completed(outcome, None, target, before);
     }
     // Recovery, rollback and explicit CID changes retain their explicit budget.
@@ -639,10 +678,9 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         bail!("native provenance is uninitialized; run ww upgrade --repair-baseline --release <INSTALLED_CID> --timeout-secs N and acknowledge unavailable historical rollback when required");
     }
     let mut coordinator = UpgradeCoordinator::from_lock(lock)?;
-    let installed = coordinator.current_generation()?;
+    let (installed, local) = coordinator.signed_baseline()?;
     if args.rollback {
-        let outcome =
-            coordinator.operator_rollback_until(&mut service, require_deadline(deadline)?)?;
+        let outcome = coordinator.operator_rollback_until(service, require_deadline(deadline)?)?;
         return completed(outcome, None, target, before);
     }
     let candidate = within_budget(
@@ -655,7 +693,7 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         ),
     )
     .await?;
-    if installed.artifact() == candidate.native.generation().artifact() {
+    if !local && installed.artifact() == candidate.native.generation().artifact() {
         return completed(
             Outcome::AlreadyInstalled,
             Some(candidate.native.generation().artifact().clone()),
@@ -679,9 +717,9 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         bytes: std::io::Cursor::new(candidate.host.context("selected native artifact missing")?),
     };
     let outcome = if args.check {
-        coordinator.check_upgrade_until(&mut service, deadline, request)?
+        coordinator.check_upgrade_until(service, deadline, request)?
     } else {
-        coordinator.operator_upgrade_until(&mut service, deadline, || Ok(request))?
+        coordinator.operator_upgrade_until(service, deadline, || Ok(request))?
     };
     completed(outcome, selected_artifact, target, before)
 }

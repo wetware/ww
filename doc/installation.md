@@ -335,6 +335,19 @@ freshness. Explicit historic selection does not lower a freshness floor. See
 service observations, repair, and qualification limits. No operation authorizes
 production activation or publication.
 
+## Install a local Host for development
+
+Run `make install-dev` from the checkout with an existing managed installation
+and a retained signed baseline. The target runs `make host` and installs the
+local binary at `~/.ww/bin/ww`. It restarts a running Host and checks readiness.
+A stopped Host stays stopped. Repeating the same build skips replacement.
+
+The native transaction records the local revision and BLAKE3 digest in
+`~/.ww/host-upgrade-retained.json`. It preserves the signed generations, FHS,
+identity, configuration and channel freshness counters. The build needs no
+release signature or publication. Run `ww upgrade` to return to an eligible
+signed release, including the release you started from.
+
 ## Build and container contract
 
 `make fhs` builds both native P3 components and stages `target/fhs` through one

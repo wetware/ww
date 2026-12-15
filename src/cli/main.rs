@@ -318,6 +318,10 @@ enum Commands {
     /// Install the native Host, baseline FHS, and identity without daemon registration.
     Install(installation::InstallArgs),
 
+    /// Install this locally built Host into the managed installation.
+    #[command(hide = true)]
+    InstallDev,
+
     /// Replace only the native Host through the authenticated upgrade transaction.
     Upgrade(upgrade_cmd::UpgradeArgs),
 
@@ -799,6 +803,7 @@ impl Commands {
                 }
             },
             Commands::Install(args) => installation::install(args).await,
+            Commands::InstallDev => upgrade_cmd::install_dev(),
             Commands::Uninstall { check, json } => installation::uninstall(check, json).await,
             Commands::Upgrade(args) => upgrade_cmd::run(args).await,
             Commands::Keygen { output } => Self::keygen(output).await,
