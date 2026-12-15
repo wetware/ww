@@ -27,12 +27,21 @@ fn color_allowed() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 
-fn update_heading(text: &str) -> String {
-    use std::io::IsTerminal;
-    if std::io::stderr().is_terminal() && color_allowed() {
-        format!("\x1b[1;36m{text}\x1b[0m")
+fn update_heading(heading: &str, check: bool, changed: bool, terminal: bool, bold: bool) -> String {
+    if !terminal {
+        return heading.to_owned();
+    }
+    let marker = if !changed {
+        ""
+    } else if check {
+        "◇ "
     } else {
-        text.to_owned()
+        "✓ "
+    };
+    if bold {
+        format!("\x1b[1m{marker}{heading}\x1b[0m")
+    } else {
+        format!("{marker}{heading}")
     }
 }
 

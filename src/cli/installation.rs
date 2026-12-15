@@ -759,24 +759,6 @@ fn image_summary(before: &Receipt, after: &Receipt, check: bool) -> (&'static st
     (heading, lines)
 }
 
-fn image_heading(heading: &str, check: bool, changed: bool, terminal: bool, bold: bool) -> String {
-    if !terminal {
-        return heading.to_owned();
-    }
-    let marker = if !changed {
-        ""
-    } else if check {
-        "◇ "
-    } else {
-        "✓ "
-    };
-    if bold {
-        format!("\x1b[1m{marker}{heading}\x1b[0m")
-    } else {
-        format!("{marker}{heading}")
-    }
-}
-
 pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine HOME")?;
     let lock = MutationLock::acquire(&home)?;
@@ -909,7 +891,7 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
         let indent = if terminal { "  " } else { "" };
         eprintln!(
             "{}",
-            image_heading(
+            super::update_heading(
                 heading,
                 args.check,
                 changed,
@@ -1049,20 +1031,22 @@ mod tests {
 
     #[test]
     fn image_heading_uses_default_foreground_and_terminal_only_markers() {
+        use super::super::update_heading;
+
         assert_eq!(
-            image_heading("Image upgrade available", true, true, true, true),
+            update_heading("Image upgrade available", true, true, true, true),
             "\x1b[1m◇ Image upgrade available\x1b[0m"
         );
         assert_eq!(
-            image_heading("Image upgraded", false, true, true, false),
+            update_heading("Image upgraded", false, true, true, false),
             "✓ Image upgraded"
         );
         assert_eq!(
-            image_heading("Already up to date", true, false, true, false),
+            update_heading("Already up to date", true, false, true, false),
             "Already up to date"
         );
         assert_eq!(
-            image_heading("Image upgraded", false, true, false, true),
+            update_heading("Image upgraded", false, true, false, true),
             "Image upgraded"
         );
     }

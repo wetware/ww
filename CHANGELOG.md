@@ -81,6 +81,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Match `ww upgrade` terminal headings to `ww image upgrade`. A diamond (◇)
+  marks an available Host upgrade and a check mark (✓) marks a completed
+  upgrade. Redirected output stays plain and JSON output is unchanged.
+
 - Use `ww image upgrade` for signed FHS upgrades. The compatibility alias
   `ww image update` and the version 1 JSON format remain available.
 

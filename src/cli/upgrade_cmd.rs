@@ -366,9 +366,15 @@ pub(super) async fn run(args: UpgradeArgs) -> Result<()> {
     if args.json {
         println!("{}", serde_json::to_string(&result_json(&result))?);
     } else if let Ok(report) = &result {
+        use std::io::IsTerminal;
+
         eprintln!(
             "{}",
-            super::update_heading(report.outcome.message(args.rollback))
+            report.outcome.heading(
+                args.rollback,
+                std::io::stderr().is_terminal(),
+                super::color_allowed()
+            )
         );
     }
     result.map(|_| ())
@@ -386,6 +392,13 @@ enum CommandOutcome {
 }
 
 impl CommandOutcome {
+    fn heading(&self, rollback: bool, terminal: bool, bold: bool) -> String {
+        let check = matches!(self, Self::Native(Outcome::Checked));
+        let changed =
+            check || (!rollback && matches!(self, Self::Native(Outcome::Installed { .. })));
+        super::update_heading(self.message(rollback), check, changed, terminal, bold)
+    }
+
     fn message(&self, rollback: bool) -> &'static str {
         use ww::upgrade::RecoveryAction;
         match self {
@@ -1176,6 +1189,15 @@ mod tests {
         let ready = CommandOutcome::Native(Outcome::Installed { live_ready: true });
         assert_eq!(ready.message(false), "Host upgraded and ready");
         assert_eq!(ready.message(true), "Host rolled back and ready");
+        assert_eq!(
+            ready.heading(false, true, true),
+            "\x1b[1m✓ Host upgraded and ready\x1b[0m"
+        );
+        assert_eq!(
+            ready.heading(false, true, false),
+            "✓ Host upgraded and ready"
+        );
+        assert_eq!(ready.heading(false, false, true), "Host upgraded and ready");
         let stopped = CommandOutcome::Native(Outcome::Installed { live_ready: false });
         assert_eq!(
             stopped.message(false),
@@ -1185,9 +1207,18 @@ mod tests {
             CommandOutcome::Native(Outcome::AlreadyInstalled).message(false),
             "Already up to date"
         );
+        let checked = CommandOutcome::Native(Outcome::Checked);
         assert_eq!(
-            CommandOutcome::Native(Outcome::Checked).message(false),
+            checked.heading(false, true, true),
+            "\x1b[1m◇ Host upgrade available\x1b[0m"
+        );
+        assert_eq!(
+            checked.heading(false, false, true),
             "Host upgrade available"
+        );
+        assert_eq!(
+            checked.heading(false, true, false),
+            "◇ Host upgrade available"
         );
     }
 
