@@ -89,7 +89,7 @@ capability protocol over bearer tokens in args/env.
 
 Software lifecycle boundaries:
 - `install`: Host, baseline FHS, and identity; no daemon or namespace publication.
-- `image update`: authenticated baseline only; no native replacement or restart.
+- `image upgrade`: authenticated baseline only; no native replacement or restart.
 - `upgrade`: `UpgradeCoordinator` authenticates, stages, stops, replaces, restarts,
   checks loopback readiness, and commits or recovers. Automatic replacement is
   limited to managed GNU ARM64 Linux/systemd and ARM64 macOS LaunchAgents. Ordinary startup ignores native journals.

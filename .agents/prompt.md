@@ -38,7 +38,7 @@ ww boot . --stem 0xAddr --chain-id 1 --rpc-url https://rpc.example.com
 | `ww keygen --output ~/.ww/identity` | Create a private Ed25519 identity file |
 | `ww doctor` | Check dev environment (Rust, wasm target, Kubo) |
 | `ww install --release CID` | Install signed Host, baseline FHS, and identity; no daemon or publication |
-| `ww image update --release CID` | Update the managed FHS without restarting the Host |
+| `ww image upgrade --release CID` | Update the managed FHS without restarting the Host |
 | `ww upgrade --release CID --timeout-secs N` | Authenticate, stage, stop, replace, restart, check readiness, and commit through `UpgradeCoordinator` |
 | `ww uninstall` | Remove managed software and service registration; preserve user state |
 | `ww daemon install/uninstall` | Register a disabled service, or stop/disable/remove owned registration |

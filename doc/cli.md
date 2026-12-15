@@ -575,7 +575,7 @@ Exit 0 if all required checks pass.
 
 Install the Host, baseline FHS, and identity without service registration or
 name publication. Existing installations permit only the same recorded artifact.
-Different native bytes require `upgrade`; different FHS bytes require `image update`.
+Use `ww upgrade` to replace the Host binary and `ww image upgrade` to change the FHS.
 
 ```sh
 ww install [--release CID] [--check] [--json]
@@ -590,31 +590,47 @@ an authenticated release or signed bootstrap handoff. Automatic channel discover
 awaits provisioning. `--trusted-release-keys` supplies
 the independent keyring. See [installation](installation.md).
 
-## ww image update
+## ww image upgrade
 
-Update the installed default FHS; active deployments and namespace configuration
-are unchanged. The command never replaces the Host or calls a service manager.
+Apply a signed upgrade to the installed default FHS. The command preserves
+active deployments and namespace configuration. It never replaces or restarts
+the Host. `ww image update` remains a compatibility alias.
 
 ```sh
-ww image update --release CID [--check] [--json]
+ww image upgrade [--release CID] [--check] [--json]
 ```
 
 Run the installed Host. The command verifies signed metadata, exact payload
 bytes, and production static compatibility. It retains complete before/after
 baselines for recovery and reports activation as false. Existing namespace
 configuration can shadow changed paths and retains its publication policy.
-Repeat `ww image update` after interruption to recover the recorded transaction
-before requesting a different release. Automatic release discovery awaits
-trusted channel provisioning.
+Repeat `ww image upgrade` after interruption to recover the recorded transaction
+before requesting a different release. Without `--release`, both upgrade commands
+use the [configured release channel](installation.md#separate-software-and-service-operations)
+and share persisted IPNS and signed release sequences.
+
+`ww image upgrade --check` lists only additions, replacements and removals
+without installing files. After an upgrade, restart the Host to activate the
+new image.
+
+Both upgrade commands write summaries to stderr. On a terminal, the image
+heading uses bold text in the default foreground color. A diamond (◇) marks
+an available change and a check mark (✓) marks an applied change. A nonempty
+`NO_COLOR` disables styling. Redirected stderr omits styling and markers.
+
+Use `--json` for the full structured report on stdout. Both spellings of the
+image command retain `"operation": "image update"`.
 
 ## ww upgrade
 
-Request explicit authenticated native Host replacement through `UpgradeCoordinator`:
+Replace the native Host binary through `UpgradeCoordinator`. The installed
+FHS stays unchanged.
 
 ```sh
+ww upgrade [--timeout-secs N] [--json]
 ww upgrade --release CID --timeout-secs N [--json]
 ww upgrade --rollback --timeout-secs N [--json]
-ww upgrade --release CID --check [--json]
+ww upgrade [--release CID] --check [--json]
 ww upgrade --repair-baseline --release INSTALLED_CID --timeout-secs N [--acknowledge-missing-rollback] [--json]
 ```
 
@@ -624,7 +640,8 @@ and the existing loopback `/readyz` endpoint. An originally stopped service stay
 stopped. Unsupported configuration refuses before mutation. Unmanaged automatic
 replacement is disabled; there is no `upgrade run` subcommand.
 
-Changed operations require a positive explicit timeout. Exact-artifact no-ops
+Channel upgrades default to 300 seconds. Explicit CID changes, rollback,
+recovery and repair require a positive explicit timeout. Exact-artifact no-ops
 preserve accepted provenance and need no restart budget. `--check` authenticates
 and verifies candidate bytes without replacing installed software. Rollback
 preflight (`--rollback --check`) remains unavailable.

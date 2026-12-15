@@ -48,12 +48,20 @@ pub(super) struct InstallArgs {
     pub(super) json: bool,
 }
 
+// Both CLI spellings retain the version 1 JSON operation name.
+pub(super) const IMAGE_UPGRADE_OPERATION: &str = "image update";
+
 #[derive(Args)]
-pub(super) struct UpdateArgs {
+pub(super) struct ImageUpgradeArgs {
     #[command(flatten)]
     release: ReleaseArgs,
+    /// Independently configured ww-release IPNS identity used without --release.
+    #[arg(long, env = "WW_RELEASE_IPNS", value_name = "NAME")]
+    release_ipns: Option<String>,
+    /// Show proposed FHS changes without installing files.
     #[arg(long)]
     check: bool,
+    /// Print one versioned result object.
     #[arg(long)]
     pub(super) json: bool,
 }
@@ -261,7 +269,7 @@ pub(super) fn installed_fhs(root: &Path) -> Result<()> {
     parents(home, &root.join("installation.json"))?;
     ensure!(
         !durable::exists(&root.join("image-update.json"))?,
-        "pending FHS update; run ww image update to recover"
+        "pending FHS update; run ww image upgrade to recover"
     );
     let state = Receipt::load(root)?;
     for (name, hash) in state.fhs_hashes() {
@@ -397,7 +405,7 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
     }
     if args.payload.is_some() {
         let keys = ww::release::auth::TrustedKeys::from_bytes(&upgrade_cmd::read_bounded(
-            &args.release.trusted_release_keys,
+            &args.release.keyring_path()?,
             122,
         )?)?;
         let manifest = upgrade_cmd::read_bounded(
@@ -433,7 +441,7 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
     if let Some(state) = &state {
         ensure!(
             state.welcome == welcome_hash,
-            "welcome differs from recorded FHS; use ww image update --release <CID>"
+            "welcome differs from recorded FHS; use ww image upgrade --release <CID>"
         );
     }
     if let Some(expected) = &welcome_hash {
@@ -458,7 +466,7 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
                 if index == 0 {
                     "ww upgrade --release <CID>"
                 } else {
-                    "ww image update --release <CID>"
+                    "ww image upgrade --release <CID>"
                 }
             );
         }
@@ -720,7 +728,56 @@ fn recover_image(root: &Path, check: bool) -> Result<Option<ImageRecovery>> {
     }))
 }
 
-pub(super) async fn image_update(args: UpdateArgs) -> Result<()> {
+// The JSON report lists the full transaction. Show only content changes here.
+fn image_summary(before: &Receipt, after: &Receipt, check: bool) -> (&'static str, Vec<String>) {
+    let old: BTreeMap<_, _> = before.fhs_hashes().collect();
+    let new: BTreeMap<_, _> = after.fhs_hashes().collect();
+    let mut lines = Vec::new();
+    for name in transaction_paths(before, after) {
+        let action = match (old.get(name), new.get(name)) {
+            (a, b) if a == b => continue,
+            (None, _) => ("Would add", "Added"),
+            (_, None) => ("Would remove", "Removed"),
+            _ => ("Would update", "Updated"),
+        };
+        let verb = if check { action.0 } else { action.1 };
+        let path = name.strip_prefix("fhs/").unwrap_or(name);
+        lines.push(format!("{verb} {path}"));
+    }
+    let heading = if lines.is_empty() {
+        "Already up to date"
+    } else if check {
+        "Image upgrade available"
+    } else {
+        "Image upgraded"
+    };
+    if check {
+        lines.push("No files installed.".into());
+    } else if !lines.is_empty() {
+        lines.push("Restart the Host to activate the updated image.".into());
+    }
+    (heading, lines)
+}
+
+fn image_heading(heading: &str, check: bool, changed: bool, terminal: bool, bold: bool) -> String {
+    if !terminal {
+        return heading.to_owned();
+    }
+    let marker = if !changed {
+        ""
+    } else if check {
+        "◇ "
+    } else {
+        "✓ "
+    };
+    if bold {
+        format!("\x1b[1m{marker}{heading}\x1b[0m")
+    } else {
+        format!("{marker}{heading}")
+    }
+}
+
+pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine HOME")?;
     let lock = MutationLock::acquire(&home)?;
     let _fhs = lock.exclusive_fhs()?;
@@ -733,7 +790,7 @@ pub(super) async fn image_update(args: UpdateArgs) -> Result<()> {
     if let Some(recovered) = recover_image(&root, args.check)? {
         return Report {
             version: 1,
-            operation: "image update",
+            operation: if args.json { IMAGE_UPGRADE_OPERATION } else { "image upgrade" },
             changed_paths: recovered.changed_paths,
             target: root.join("fhs"),
             release: recovered.release,
@@ -742,7 +799,7 @@ pub(super) async fn image_update(args: UpdateArgs) -> Result<()> {
             activation: false,
             check: args.check,
             recovery: Some(recovered.action),
-            warnings: vec!["Recovery handled only the recorded generation. Invoke image update again to request another release.".into()],
+            warnings: vec!["Recovery handled only the recorded generation. Run ww image upgrade again to request another release.".into()],
             service: None,
         }.print(args.json);
     }
@@ -754,8 +811,14 @@ pub(super) async fn image_update(args: UpdateArgs) -> Result<()> {
         digest(&installed) == before.hashes[0],
         "installed Host differs from its ownership receipt"
     );
-    ensure!(std::fs::read(std::env::current_exe()?)? == installed, "image update must run with the installed Host so baseline validation uses its production engine");
-    let selected = upgrade_cmd::select_release(&args.release, Scope::Fhs).await?;
+    ensure!(std::fs::read(std::env::current_exe()?)? == installed, "ww image upgrade must run with the installed Host so baseline validation uses its production engine");
+    let selected = upgrade_cmd::select_update_release(
+        &args.release,
+        Scope::Fhs,
+        &home,
+        args.release_ipns.as_deref(),
+    )
+    .await?;
     let payload = selected.fhs;
     let kernel = payload
         .get(KERNEL_PATH)
@@ -783,7 +846,10 @@ pub(super) async fn image_update(args: UpdateArgs) -> Result<()> {
         }
     }
     let changed = !before.fhs_hashes().eq(after.fhs_hashes());
-    let mut warnings = vec!["Baseline only; the Host was not restarted. Activation requires an explicit later start or restart.".into()];
+    let mut warnings = Vec::new();
+    if args.json {
+        warnings.push("Baseline only; the Host was not restarted. Activation requires an explicit later start or restart.".into());
+    }
     if root.join("etc/ns").is_dir() {
         for entry in std::fs::read_dir(root.join("etc/ns"))? {
             let path = entry?.path();
@@ -836,9 +902,29 @@ pub(super) async fn image_update(args: UpdateArgs) -> Result<()> {
             "target FHS unavailable; restored previous FHS baseline"
         );
     }
+    if !args.json {
+        let (heading, lines) = image_summary(&before, &after, args.check);
+        use std::io::IsTerminal;
+        let terminal = std::io::stderr().is_terminal();
+        let indent = if terminal { "  " } else { "" };
+        eprintln!(
+            "{}",
+            image_heading(
+                heading,
+                args.check,
+                changed,
+                terminal,
+                super::color_allowed()
+            )
+        );
+        for line in lines.into_iter().chain(warnings) {
+            eprintln!("{indent}{line}");
+        }
+        return Ok(());
+    }
     Report {
         version: 1,
-        operation: "image update",
+        operation: IMAGE_UPGRADE_OPERATION,
         changed_paths: if changed {
             transaction_paths(&before, &after)
                 .iter()
@@ -960,6 +1046,59 @@ fn archive_uninstalled_native_retention(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_heading_uses_default_foreground_and_terminal_only_markers() {
+        assert_eq!(
+            image_heading("Image upgrade available", true, true, true, true),
+            "\x1b[1m◇ Image upgrade available\x1b[0m"
+        );
+        assert_eq!(
+            image_heading("Image upgraded", false, true, true, false),
+            "✓ Image upgraded"
+        );
+        assert_eq!(
+            image_heading("Already up to date", true, false, true, false),
+            "Already up to date"
+        );
+        assert_eq!(
+            image_heading("Image upgraded", false, true, false, true),
+            "Image upgraded"
+        );
+    }
+
+    #[test]
+    fn image_summary_shows_only_changed_files() {
+        let (_home, before, _) = fixture();
+        let mut after = before.clone();
+        after.welcome = Some(digest(b"welcome"));
+        let (heading, lines) = image_summary(&before, &after, true);
+        assert_eq!(heading, "Image upgrade available");
+        assert_eq!(lines, ["Would add bin/welcome.wasm", "No files installed."]);
+        let (heading, lines) = image_summary(&before, &after, false);
+        assert_eq!(heading, "Image upgraded");
+        assert_eq!(
+            lines,
+            [
+                "Added bin/welcome.wasm",
+                "Restart the Host to activate the updated image."
+            ]
+        );
+        after.hashes[1] = digest(b"another kernel");
+        let (_, lines) = image_summary(&after, &before, true);
+        assert_eq!(
+            lines,
+            [
+                "Would remove bin/welcome.wasm",
+                "Would update boot/kernel.wasm",
+                "No files installed."
+            ]
+        );
+        assert_eq!(
+            image_summary(&before, &before, false),
+            ("Already up to date", vec![])
+        );
+    }
 
     fn fixture() -> (tempfile::TempDir, Receipt, Receipt) {
         recovery_fixture(None)

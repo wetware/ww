@@ -389,7 +389,7 @@ esac
             output.write(b'\x00\x05\x01xabc')
         self.checksums()
         result = self.install(False)
-        self.assertIn('ww image update', result.stderr)
+        self.assertIn('ww image upgrade', result.stderr)
         self.assertEqual(self.snapshot(), before)
 
     def test_direct_executable_remains_regular(self):

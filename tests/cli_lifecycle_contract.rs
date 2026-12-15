@@ -68,9 +68,34 @@ fn keygen_relative_filename_is_private_and_never_replaced() {
 }
 
 #[test]
+fn image_upgrade_is_canonical_and_update_is_only_an_image_alias() {
+    let home = tempfile::tempdir().unwrap();
+    let help = |args: &[&str]| {
+        let output = ww(home.path()).args(args).arg("--help").output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let image = help(&["image"]);
+    assert!(image
+        .lines()
+        .any(|line| line.trim_start().starts_with("upgrade ")));
+    assert!(!image
+        .lines()
+        .any(|line| line.trim_start().starts_with("update ")));
+    let upgrade = help(&["image", "upgrade"]);
+    assert!(upgrade.contains("ww image upgrade"));
+    assert_eq!(help(&["image", "update"]), upgrade);
+    assert!(upgrade.contains("--check"));
+    assert!(help(&["upgrade"]).contains("--check"));
+    let output = ww(home.path()).args(["update", "--help"]).output().unwrap();
+    assert!(!output.status.success());
+}
+
+#[test]
 fn lifecycle_operational_failures_emit_one_json_result() {
     for args in [
         vec!["install"],
+        vec!["image", "upgrade"],
         vec!["image", "update"],
         vec!["uninstall"],
         vec!["daemon", "install"],
@@ -81,6 +106,9 @@ fn lifecycle_operational_failures_emit_one_json_result() {
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["version"], 1);
         assert_eq!(result["status"], "failed");
+        if args[0] == "image" {
+            assert_eq!(result["operation"], "image update");
+        }
         assert!(result["error"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(result["activation"].is_null());
         assert!(result["recovery"].is_object());
