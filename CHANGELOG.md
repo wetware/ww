@@ -85,6 +85,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Check OpenSSL and Kubo before release discovery. If a prerequisite fails,
+  print a fix and exit nonzero. The installer runs without prompts by default.
+  Set `WW_CONFIGURE_PATH=1` to request the optional PATH prompt (#1024).
+
 - Pass the CLI stdout terminal hint to each `ww run` invocation. The welcome
   Cell colors terminal output automatically, honors `NO_COLOR`, and prints
   plain text when redirected. Both modes include project links.
@@ -222,7 +226,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Stock PID0 grants one configured recipient an image-bound Executor. The Unix
   CLI accepts a local file, file CID, IPFS path or IPNS path and forwards the
   Cell's streams and exit status (#863).
-- Show the installation location, full release CID, and shell-specific next steps after a signed installation. Offer interactive users a default-No PATH configuration prompt (#856).
+- Show the installation location, full release CID, and shell-specific next steps after a signed installation. Offer an opt-in PATH configuration prompt that defaults to No (#856).
 - Discover the signed release through `ww-release` when installing without arguments on macOS or Linux.
 - Add the R1 public release keyring at `doc/release-keys` with its SPKI fingerprint
   and independent trust-distribution instructions.
