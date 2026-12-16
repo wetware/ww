@@ -17,6 +17,7 @@ members = [
     "glia/driver",
     "glia/frontend",
     "glia/stdio",
+    "tests/glia/parser",
     "tests/glia/stage",
     "examples/chess",
     "examples/discovery",

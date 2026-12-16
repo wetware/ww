@@ -88,6 +88,13 @@ glia-stage-fixtures:
 test-glia-stage: glia-stage-fixtures
 	cargo test --locked -p ww --test glia_stage -- --include-ignored
 
+.PHONY: test-glia-parser
+test-glia-parser:
+	$(P3_BUILD) --manifest tests/glia/parser/Cargo.toml --artifact glia-parser-probe \
+		--target-dir $(P3_TARGET_DIR) --name glia-parser-probe --output target/glia/parser.wasm \
+		$(GLIA_P3_IMPORTS)
+	cargo test --locked -p ww --test glia_parser -- --ignored --nocapture
+
 stream-lifecycle-probe:
 	$(P3_BUILD) \
 		--name stream-lifecycle-probe \
