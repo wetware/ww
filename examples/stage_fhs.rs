@@ -1,22 +1,19 @@
 //! Build-time packaging helper; this is not a runtime kernel selector.
 
-use std::path::Path;
+use std::path::PathBuf;
 
-use anyhow::{bail, Context, Result};
-use ww::packaging::{read_payload, stage_fhs, verify_fhs};
+use anyhow::{bail, Result};
+use ww::packaging::{stage_fhs, verify_inventory};
 
 fn main() -> Result<()> {
-    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    if arguments.len() != 5 {
-        bail!("usage: stage_fhs <stage|verify> KERNEL STATUS WELCOME FHS_DIRECTORY");
-    }
-    let kernel = read_payload(Path::new(&arguments[1]))?;
-    let status = read_payload(Path::new(&arguments[2]))?;
-    let welcome = read_payload(Path::new(&arguments[3]))?;
-    let root = Path::new(&arguments[4]);
-    match arguments[0].to_str().context("invalid operation")? {
-        "stage" => stage_fhs(root, &kernel, &status, &welcome),
-        "verify" => verify_fhs(root, &kernel, &status, &welcome),
-        _ => bail!("operation must be stage or verify"),
+    let arguments: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    match arguments.as_slice() {
+        [op, sources, inventory, root] if op.to_str() == Some("stage") => {
+            stage_fhs(sources, inventory, root)
+        }
+        [op, inventory, root] if op.to_str() == Some("verify") => {
+            verify_inventory(inventory, root).map(|_| ())
+        }
+        _ => bail!("usage: stage_fhs (stage SOURCES.json | verify) INVENTORY.json FHS_DIRECTORY"),
     }
 }

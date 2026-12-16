@@ -325,6 +325,15 @@ async fn select_release_with_consumer(
         )?;
         let root_bytes = ipfs.block_get(&root, MAX_ROOT_BYTES).await?;
         let proof = SignedReleaseProof::capture(root, &root_bytes, &authenticated)?;
+        let deployment = &authenticated.descriptor().deployment;
+        if deployment.schema == 2 && !matches!(scope, Scope::Host) {
+            ww::release::descriptor::verify_fhs_link(root, &root_bytes, deployment.root)?;
+            let mut pending = vec![("fhs/".to_owned(), deployment.root)];
+            while let Some((prefix, cid)) = pending.pop() {
+                let bytes = ipfs.block_get(&cid, MAX_ROOT_BYTES).await?;
+                pending.extend(deployment.verify_directory(&prefix, cid, &bytes)?);
+            }
+        }
         let native = NewUpgradeCandidate::from_proof(proof, &trust, platform()?)?;
         let selection = if let Some((consumer, raw)) = consumer {
             consumer.accept(
@@ -855,9 +864,8 @@ mod tests {
                 }],
                 deployment: DeploymentArtifact {
                     root: cid(0x70, b"FHS graph"),
-                    kernel: kernel.clone(),
-                    status: status.clone(),
-                    welcome: Some(welcome.clone()),
+                    schema: 1,
+                    files: vec![status.clone(), welcome.clone(), kernel.clone()],
                     compatibility: COMPATIBILITY_PROFILE.into(),
                 },
             };
@@ -1192,12 +1200,12 @@ mod tests {
             .to_string()
             .contains("running recovery executable does not match"));
         assert!(!server.requests.lock().unwrap().iter().any(|path| {
-            path == &format!("cat:/ipfs/{}", fixture.descriptor.deployment.kernel.root)
-                || path == &format!("cat:/ipfs/{}", fixture.descriptor.deployment.status.root)
+            path == &format!("cat:/ipfs/{}", fixture.descriptor.deployment.files[2].root)
+                || path == &format!("cat:/ipfs/{}", fixture.descriptor.deployment.files[0].root)
                 || path
                     == &format!(
                         "cat:/ipfs/{}",
-                        fixture.descriptor.deployment.welcome.as_ref().unwrap().root
+                        fixture.descriptor.deployment.files.get(1).unwrap().root
                     )
         }));
     }
@@ -1368,7 +1376,7 @@ mod tests {
     async fn install_and_image_update_require_the_authenticated_welcome() {
         for scope in [Scope::Both, Scope::Fhs] {
             let mut fixture = Fixture::new(platform().unwrap());
-            let welcome = fixture.descriptor.deployment.welcome.as_ref().unwrap();
+            let welcome = fixture.descriptor.deployment.files.get(1).unwrap();
             fixture.routes.insert(
                 format!("cat:/ipfs/{}", welcome.root),
                 b"substituted".to_vec(),
@@ -1470,7 +1478,7 @@ mod tests {
         std::fs::create_dir_all(root.join("bin")).unwrap();
         std::fs::write(root.join("bin/ww"), bytes).unwrap();
         let receipt = ww::installation_state::Receipt {
-            welcome: None,
+            additional: Default::default(),
             version: 2,
             hashes: [
                 blake3::hash(bytes).to_hex().to_string(),

@@ -6,6 +6,8 @@
 P3_BUILD := scripts/build_wasip3_component.sh
 P3_TARGET_DIR ?= $(CURDIR)/target/wasip3
 FHS_DIR ?= target/fhs
+FHS_INVENTORY ?= $(dir $(FHS_DIR))fhs-inventory.json
+FHS_SOURCES ?= fhs-sources.json
 
 P3_CLI_ENV := --allow-import wasi:cli/environment@0.3.0 --allow-import wasi:cli/exit@0.3.0
 P3_CLI_TYPES := --allow-import wasi:cli/types@0.3.0
@@ -52,8 +54,8 @@ test: test-deps
 std: kernel status
 
 # Every consumer receives these exact validated bytes, not a home-directory copy.
-fhs: std p3-welcome
-	cargo run --locked --example stage_fhs -- stage std/kernel/bin/main.wasm std/status/bin/status.wasm examples/welcome/bin/welcome.wasm $(FHS_DIR)
+fhs: $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
+	cargo run --locked --example stage_fhs -- stage "$(FHS_SOURCES)" "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
 kernel:
 	$(P3_BUILD) \
@@ -316,7 +318,7 @@ test-wasm: std examples p3-welcome authority-probe gate2b-root-probe routing-key
 	bash scripts/check_first_party_wasip3.sh
 
 verify-fhs:
-	cargo run --locked --example stage_fhs -- verify std/kernel/bin/main.wasm std/status/bin/status.wasm examples/welcome/bin/welcome.wasm $(FHS_DIR)
+	cargo run --locked --example stage_fhs -- verify "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
 package-check: fhs
 	cargo test --locked --test canonical_package -- --include-ignored

@@ -78,12 +78,13 @@ fn fixture_with_welcome(
             .collect(),
         deployment: DeploymentArtifact {
             root: builder.directories["fhs"].cid,
-            kernel: builder.files["fhs/boot/kernel.wasm"].artifact("fhs/boot/kernel.wasm"),
-            status: builder.files["fhs/bin/status.wasm"].artifact("fhs/bin/status.wasm"),
-            welcome: builder
+            schema: if include_welcome { 2 } else { 1 },
+            files: builder
                 .files
-                .get("fhs/bin/welcome.wasm")
-                .map(|file| file.artifact("fhs/bin/welcome.wasm")),
+                .iter()
+                .filter(|(p, _)| p.starts_with("fhs/"))
+                .map(|(p, f)| f.artifact(p))
+                .collect(),
             compatibility: COMPATIBILITY_PROFILE.into(),
         },
     };
@@ -137,12 +138,25 @@ fn signed_multiplatform_envelope_preserves_paths_and_reused_build_provenance() {
 }
 
 #[test]
+fn descriptor_link_name_is_reserved_only_at_the_release_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let tree = directory.path().join("tree");
+    let nested = tree.join("fhs/etc");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join(DESCRIPTOR_LINK_NAME), b"payload").unwrap();
+    let mut builder = Builder::new(&directory.path().join("spool")).unwrap();
+    builder.scan(&tree, "", 0, true).unwrap();
+    fs::write(tree.join(DESCRIPTOR_LINK_NAME), b"collision").unwrap();
+    assert!(builder.scan(&tree, "", 0, true).is_err());
+}
+
+#[test]
 fn signed_package_binds_welcome_to_the_fhs_tree() {
     let directory = tempfile::tempdir().unwrap();
     let (tree, spool, key, descriptor) = fixture_with_welcome(directory.path(), true);
     let keys = keyring(&key);
     let package = finalize(&tree, &spool, &keys).unwrap();
-    let welcome = descriptor.deployment.welcome.unwrap();
+    let welcome = &descriptor.deployment.files[1];
     assert_eq!(package.resolve(&welcome.path).unwrap(), welcome.root);
     assert_eq!(
         package.file_bytes(&welcome.path, 1024).unwrap(),

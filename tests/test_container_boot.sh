@@ -35,10 +35,8 @@ done
   -e WW_HTTP_ADMIN=0.0.0.0:2026 \
   -e "IPFS_API=http://$prefix-kubo:5001" -e "IPFS_ROUTING_API=http://$prefix-kubo:8080" \
   -e WW_EXECUTOR_THREADS=2 -e WW_COMPILE_WORKERS=2 "$image" >/dev/null
-for relative in boot/kernel.wasm bin/status.wasm bin/welcome.wasm; do
-  "$engine" cp "$prefix-host:/usr/share/wetware/kernel/$relative" "$work/$(basename "$relative")" >/dev/null
-  cmp "$fhs/$relative" "$work/$(basename "$relative")"
-done
+"$engine" cp "$prefix-host:/usr/share/wetware/kernel" "$work/fhs" >/dev/null
+diff -r "$fhs" "$work/fhs"
 health_args=(--ready --admin 127.0.0.1:2026)
 if [ -n "${WW_BUILD_GIT_SHA:-}" ]; then health_args+=(--expect-git-sha "$WW_BUILD_GIT_SHA"); fi
 wait_ready() {

@@ -13,7 +13,8 @@ import time
 import unittest
 
 from release_auth_fixture import (cid_bytes, cid_text, generate_key, manifest_root,
-                                  pb_field, pin_fixture_verifiers, R1_ROOT, ReleaseMetadataServer, sign_manifest, varint)
+                                  pb_field, pin_fixture_verifiers, pin_inventory_verifiers,
+                                  R1_ROOT, ReleaseMetadataServer, sign_manifest, varint)
 
 from test_install_path import piped_terminal
 
@@ -437,17 +438,26 @@ exit 0
         self.assertEqual(after, before)
         return result
 
-    def automatic_descriptor(self, channel, sizes=None):
+    def automatic_descriptor(self, channel, sizes=None, inventory=None):
         # Encode the small DAG-CBOR fixture and serve the same value as DAG-JSON
         # through the offline Kubo stub. The shell checks the signed CID first.
         def artifact(path):
             data = (self.release / path).read_bytes()
             size = (sizes or {}).get(path, len(data))
-            return {'path': path, 'size': size, 'root': {'/': cid_text(data, 0x55)}}
+            entry = {'path': path, 'size': size, 'root': {'/': cid_text(data, 0x55)}}
+            if inventory is not None:
+                digest = base64.b64encode(hashlib.sha256(data).digest()).decode().rstrip('=')
+                entry['sha256'] = {'/': {'bytes': digest}}
+            return entry
 
         hosts = [{'artifact': artifact(f'bin/ww/{path}/ww')} for _, _, path in PLATFORMS]
-        fields = {'channel': channel, 'hosts': hosts, 'deployment': {
+        fields = {'schema': 1, 'channel': channel, 'hosts': hosts, 'deployment': {
             'kernel': artifact('fhs/boot/kernel.wasm'), 'status': artifact('fhs/bin/status.wasm')}}
+        if inventory is not None:
+            fields['schema'] = 2
+            fields['deployment'] = {'root': {'/': cid_text(b'fhs')},
+                                    'compatibility': 'wetware-host-pid0-p3-v1',
+                                    'files': [artifact(path) for path in inventory]}
 
         def header(major, value):
             if value < 24:
@@ -467,6 +477,9 @@ exit 0
             if isinstance(value, list):
                 return header(4, len(value)) + b''.join(map(encode, value))
             if set(value) == {'/'}:
+                if isinstance(value['/'], dict):
+                    raw = base64.b64decode(value['/']['bytes'] + '=')
+                    return header(2, len(raw)) + raw
                 cid = value['/'][1:].upper()
                 raw = b'\0' + base64.b32decode(cid + '=' * (-len(cid) % 8))
                 return header(6, 42) + header(2, len(raw)) + raw
@@ -485,8 +498,8 @@ exit 0
         self.write_manifest()
         self.set_root(manifest_root(self.manifest.read_bytes(), block))
 
-    def automatic_fixture(self, channel=RELEASE_NAME):
-        self.automatic_descriptor(channel)
+    def automatic_fixture(self, channel=RELEASE_NAME, inventory=None):
+        self.automatic_descriptor(channel, inventory=inventory)
         # Provision ephemeral test trust in a private installer copy.
         content = self.installer.read_text()
         r1_key = (REPO / 'doc/release-keys').read_text().strip()
@@ -531,6 +544,63 @@ exit 0
                 self.assertIn(f'install --release {self.release_cid}', self.verifier_calls.read_text())
                 self.calls.unlink()
                 self.transport.unlink()
+
+    def test_inventory_requires_independent_verifier_and_fetches_every_file(self):
+        extra = self.release / 'fhs/share/example.txt'
+        extra.parent.mkdir()
+        extra.write_bytes(b'additional signed payload')
+        installer = self.automatic_fixture(inventory=[
+            'fhs/bin/status.wasm', 'fhs/boot/kernel.wasm', 'fhs/share/example.txt'])
+        # A missing pin must never select the legacy verifier.
+        installer.write_text(re.sub(r'^INVENTORY_VERIFIER_CID=.*$', 'INVENTORY_VERIFIER_CID=',
+                                    installer.read_text(), flags=re.MULTILINE))
+        self.assertIn('No independent inventory verifier pinned', self.auto_install(installer).stderr)
+        root = self.env['TEST_VERIFIER_ROOT'] = cid_text(b'inventory-verifiers')
+        verifiers = {path: Path(self.env['TEST_VERIFIERS']) / 'bin/ww' / path / 'ww'
+                     for _, _, path in PLATFORMS}
+        pin_inventory_verifiers(installer, root, verifiers)
+        verifier = verifiers['linux/x86_64']
+        original = verifier.read_bytes()
+        verifier.write_bytes(original[:-1] + b'x')
+        self.assertIn('Bootstrap verifier checksum mismatch', self.auto_install(installer).stderr)
+        self.assertFalse(self.verifier_calls.exists())
+        verifier.write_bytes(original)
+        for os_name, arch, path in PLATFORMS:
+            with self.subTest(path=path):
+                self.env.update(TEST_OS=os_name, TEST_ARCH=arch)
+                self.transport.unlink()
+                self.auto_install(installer, success=True)
+                self.assertIn(f'cat /ipfs/{root}/bin/ww/{path}/ww ', self.transport.read_text())
+                self.assertIn(f'cat /ipfs/{self.release_cid}/fhs/share/example.txt ', self.transport.read_text())
+
+    def test_inventory_rejects_duplicate_missing_and_unlisted_files(self):
+        files = ['fhs/bin/status.wasm', 'fhs/boot/kernel.wasm']
+        for paths, message in [(files[:1] * 2, 'incomplete FHS inventory'),
+                               ([files[0], *files], 'Invalid authenticated artifact size'),
+                               (files[::-1], 'Unsorted')]:
+            with self.subTest(paths=paths):
+                self.automatic_descriptor(RELEASE_NAME, inventory=paths)
+                self.assertIn(message, self.run_installer().stderr)
+        (self.release / 'fhs/bin/unlisted').write_bytes(b'extra')
+        self.automatic_descriptor(RELEASE_NAME, inventory=files)
+        self.assertIn('Unlisted FHS payload', self.run_installer().stderr)
+        self.assertFalse(self.verifier_calls.exists())
+
+    def test_inventory_rejects_unsafe_paths_and_sizes_before_download(self):
+        files = ['fhs/bin/status.wasm', 'fhs/boot/kernel.wasm']
+        for name in ['fhs/bin/.hidden', 'fhs/bin/alias.', 'fhs/bin/Uppercase', 'fhs/bin/' + 'a' * 248]:
+            with self.subTest(path=name):
+                path = self.release / name
+                path.write_bytes(b'file')
+                self.automatic_descriptor(RELEASE_NAME, inventory=sorted(files + [name]))
+                self.assertIn('Unsafe FHS path', self.run_installer().stderr)
+                path.unlink()
+        for size in [0, 268435457]:
+            with self.subTest(size=size):
+                self.automatic_descriptor(RELEASE_NAME, sizes={files[0]: size}, inventory=files)
+                self.assertIn('Invalid authenticated artifact size', self.run_installer().stderr)
+        self.assertNotIn('/fhs/', self.transport.read_text())
+        self.assertFalse(self.verifier_calls.exists())
 
     def test_full_installer_terminal_captures(self):
         # The signed fixture supplies Kubo transport and the native verifier.
@@ -1137,6 +1207,7 @@ with urllib.request.urlopen(req, timeout=10) as response:
                  original.replace(b'\n', b'\r\n'), b'# sha256\n',
                  b'# sha256\n' + digest + b'  ../escape\n',
                  b'# sha256\n' + digest + b'  /absolute\n',
+                 b'# sha256\n' + digest + b'  fhs\n',
                  b'# sha256\n' + digest + b'  fhs//name\n',
                  b'# sha256\n' + digest + b'  fhs/./name\n',
                  b'# sha256\n' + digest + b'  fhs/../name\n',

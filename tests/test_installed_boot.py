@@ -312,7 +312,13 @@ def verify_authenticated_install(home, fixture):
     assert proof.stat().st_size == native['proof']['size'], state
     installed = home / '.ww/bin/ww'
     assert not installed.is_symlink() and installed.read_bytes() == original
-    for name in ('boot/kernel.wasm', 'bin/status.wasm', 'bin/welcome.wasm'):
+    def file_names(root):
+        return {p.relative_to(root) for p in root.rglob('*') if p.is_file()}
+
+    expected = file_names(fixture['payload'])
+    assert {Path('boot/kernel.wasm'), Path('bin/status.wasm')} <= expected
+    assert file_names(home / '.ww/fhs') == expected
+    for name in expected:
         assert (home / '.ww/fhs' / name).read_bytes() == (fixture['payload'] / name).read_bytes()
     locator = json.loads((home / '.ww/installed-release.json').read_text())
     assert locator['version'] == 1 and locator['release'] == fixture['root'], locator
@@ -356,7 +362,9 @@ def install_authenticated(args, root, home, env, evidence):
                         for name in ('CHECKSUMS.txt', 'CHECKSUMS.txt.sig', 'RELEASE-DESCRIPTOR')]
             expected += [('/api/v0/block/get', fixture['descriptor']),
                          ('/api/v0/block/get', fixture['root'])]
-            assert fixture['metadata'].requests == expected, fixture['metadata'].requests
+            requests = fixture['metadata'].requests
+            assert requests[:len(expected)] == expected, requests
+            assert sorted(requests[len(expected):]) == sorted(fixture['directory_requests']), requests
         finally:
             evidence.report['metadata_requests'] = fixture['metadata'].requests
             evidence.save()
