@@ -43,6 +43,9 @@ pub(super) struct InstallArgs {
     /// An untrusted locator. Future upgrades independently authenticate it.
     #[arg(long, hide = true, requires = "payload", conflicts_with = "release")]
     bootstrap_release: Option<String>,
+    /// Independently pinned channel passed by the fresh-install entry point.
+    #[arg(long,hide=true,conflicts_with_all=["release","payload","bootstrap_release"])]
+    bootstrap_channel: Option<String>,
     /// Validate selected software and destinations without installing.
     #[arg(long)]
     check: bool,
@@ -445,12 +448,18 @@ fn record_image(receipt: &mut Receipt, files: &BTreeMap<String, Vec<u8>>) {
     }
 }
 
-pub(super) async fn install(args: InstallArgs) -> Result<()> {
+pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine HOME")?;
     let lock = MutationLock::acquire(&home)?;
     lock.reject_pending()?;
     let root = home.join(".ww");
-    let mut selected = if args.release.release.is_some() {
+    let mut selected = if let Some(channel) = args.bootstrap_channel.as_deref() {
+        ensure!(
+            !durable::exists(&root.join("release-consumer"))?,
+            "existing release consumer requires native upgrade"
+        );
+        Some(upgrade_cmd::bootstrap(&mut args.release, channel).await?)
+    } else if args.release.release.is_some() {
         Some(upgrade_cmd::select_release(&args.release, Scope::Both).await?)
     } else if let Some(root) = &args.bootstrap_release {
         let mut release = args.release.clone();
@@ -691,7 +700,88 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
         warnings: vec!["Register a daemon separately with ww daemon install.".into()],
         service: None,
     }
-    .print(args.json)
+    .print(args.json)?;
+    if args.bootstrap_channel.is_some() && !args.check && !args.json {
+        if let Err(e) = offer_path(&home) {
+            eprintln!("Could not configure PATH: {e}. Run ~/.ww/bin/ww directly.");
+        }
+    }
+    Ok(())
+}
+
+// The first-install trial only creates a missing startup file, never replaces one.
+fn offer_path(home: &Path) -> Result<()> {
+    use std::{
+        env,
+        io::{IsTerminal, Read, Write},
+        os::fd::AsRawFd,
+    };
+    if env::var("WW_CONFIGURE_PATH").as_deref() != Ok("1")
+        || ["CI", "NONINTERACTIVE", "WW_NONINTERACTIVE"]
+            .iter()
+            .any(|k| env::var_os(k).is_some())
+        || !std::io::stdout().is_terminal()
+        || !std::io::stderr().is_terminal()
+        || env::var("TERM").map_or(true, |v| v == "dumb" || v.is_empty())
+        || env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .any(|p| p == home.join(".ww/bin"))
+    {
+        return Ok(());
+    }
+    let file = match env::var("SHELL").as_deref() {
+        Ok("/bin/zsh") if env::var_os("ZDOTDIR").is_none() => ".zshrc",
+        Ok("/bin/bash") if cfg!(target_os = "linux") => ".bashrc",
+        _ => return Ok(()),
+    };
+    let path = home.join(file);
+    ensure!(
+        home.is_absolute()
+            && home.canonicalize()? == home
+            && !home.as_os_str().as_encoded_bytes().contains(&b':'),
+        "unexpected home path"
+    );
+    durable::directory(home)?;
+    ensure!(!durable::exists(&path)?, "preserved existing {file}");
+    let mut tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")?;
+    let fd = tty.as_raw_fd();
+    // Check the foreground pipeline against the shell that started install.sh.
+    let caller = env::var("WW_INSTALL_CALLER")?.parse::<libc::pid_t>()?;
+    if caller <= 1 {
+        return Ok(());
+    }
+    // SAFETY: the live terminal owns fd throughout these calls.
+    if unsafe {
+        libc::tcgetpgrp(fd) != libc::getpgrp()
+            || libc::getpgid(caller) == libc::getpgrp()
+            || libc::getsid(caller) != libc::getsid(0)
+    } {
+        return Ok(());
+    }
+    write!(
+        tty,
+        "Startup file  ~/{file}\nAdd Wetware to your shell PATH? [y/N] "
+    )?;
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll points to a single live descriptor.
+    if unsafe { libc::poll(&mut poll, 1, 15_000) } <= 0 {
+        writeln!(tty)?;
+        return Ok(());
+    }
+    let mut answer = [0; 256];
+    let count = tty.read(&mut answer)?;
+    let answer = std::str::from_utf8(&answer[..count])?.trim();
+    if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+        create_private_file(&path,b"case \":$PATH:\" in *\":$HOME/.ww/bin:\"*) ;; *) export PATH=\"$HOME/.ww/bin:$PATH\" ;; esac # Wetware PATH\n")?;
+        writeln!(tty, "Open a new terminal to use ww by name.")?;
+    }
+    Ok(())
 }
 
 fn installation_release(

@@ -199,6 +199,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add a test-only ARM64 bootstrap for fresh installs without Python.
+  The public installer and its verifier pins remain unchanged.
 - Create a private caller key on install and reuse it on rerun. Keep the
   Host identity separate. Launching a Cell still requires an explicit grant
   for that caller and Cell (#1026).
