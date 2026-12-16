@@ -1,4 +1,4 @@
-"""Replay the handwritten ABI examples using wasm-tools and Wasmtime on PATH."""
+"""Replay historical v1 copy-byte and check v2 fixture linking with wasm-tools."""
 from pathlib import Path
 import subprocess
 import sys
@@ -6,7 +6,20 @@ import sys
 fixtures = Path(__file__).resolve().parent
 output = Path(sys.argv[1])
 output.mkdir(parents=True, exist_ok=True)
-template = (fixtures / "probe.wat.in").read_text()
+copy_v1 = (fixtures / "probe.wat.in").read_text()
+# Validate v2 links without introducing a second stdout implementation.
+link_v2 = """(component
+  (core module $io
+    (memory (export "memory") 1)
+    (func (export "write") (param i32 i32) (result i32) unreachable))
+  (core instance $io (instantiate $io))
+  @CORE@
+  (core instance $app (instantiate $subject
+    (with "glia.command.v2" (instance (export "write" (func $io "write"))))
+    (with "glia.data.v2" (instance (export "memory" (memory $io "memory"))))))
+  (core module $entry (import "" "glia_main_v2" (func (result i32))))
+  (core instance (instantiate $entry (with "" (instance $app)))))
+"""
 validate = ["wasm-tools", "validate", "--features", "cm-async,cm-async-stackful"]
 run = ["wasmtime", "run", "-S", "p3", "-W", "component-model-async=y",
        "-W", "component-model-async-stackful=y", "-W", "component-model-threading=y"]
@@ -15,7 +28,7 @@ run = ["wasmtime", "run", "-S", "p3", "-W", "component-model-async=y",
 def assemble(case, name, read=0, write_status=0, writes=0):
     source = fixtures / (case + ".wat")
     subprocess.run(["wasm-tools", "validate", source], check=True)
-    # Only the five handwritten core modules in this directory use this template.
+    template = copy_v1 if case == "copy-byte" else link_v2
     core = source.read_text().replace("(module", "(core module $subject", 1)
     wat = output / (name + ".component.wat")
     wat.write_text(template.replace("@CORE@", core).replace("@READ@", str(read))
@@ -41,11 +54,16 @@ for name, read, write_status, writes, status in (
     print(f"{name}: writes={writes} command status={status}")
 
 
+for case in ("unit", "alembic"):
+    subprocess.run([*validate, assemble(case, case)], check=True)
+    print(f"{case}: linked v2")
+
+
 for case, diagnostic in (
-    ("missing-entry", "has no export named `glia_main_v1`"),
+    ("missing-entry", "does not export an item named `glia_main_v2`"),
     ("unknown-import", "does not export an item named `print`"),
-    ("wrong-entry-type", "type mismatch for export `glia_main_v1`"),
-    ("wrong-import-type", "type mismatch for export `read_byte`"),
+    ("wrong-entry-type", "type mismatch for export `glia_main_v2`"),
+    ("wrong-import-type", "type mismatch for export `write`"),
 ):
     component = assemble(case, case)
     result = subprocess.run([*validate, component], capture_output=True, text=True)

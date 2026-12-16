@@ -1,19 +1,7 @@
 (module
-  (import "glia.command.v1" "write_byte"
-    (func $write (param i32) (result i32)))
-
-  (func (export "glia_main_v1") (result i32)
-    ;; U+2697 ALEMBIC
-    i32.const 0xE2 call $write
-    if i32.const 1 return end
-    i32.const 0x9A call $write
-    if i32.const 1 return end
-    i32.const 0x97 call $write
-    if i32.const 1 return end
-
-    ;; U+FE0F VARIATION SELECTOR-16
-    i32.const 0xEF call $write
-    if i32.const 1 return end
-    i32.const 0xB8 call $write
-    if i32.const 1 return end
-    i32.const 0x8F call $write))
+  (import "glia.command.v2" "write" (func $send (param i32 i32) (result i32)))
+  (import "glia.data.v2" "memory" (memory 1))
+  ;; UTF-8 for U+2697 ALEMBIC and U+FE0F VARIATION SELECTOR-16.
+  (data (i32.const 16) "\e2\9a\97\ef\b8\8f")
+  (func (export "glia_main_v2") (result i32)
+    i32.const 16 i32.const 6 call $send))

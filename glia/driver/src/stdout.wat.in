@@ -9,8 +9,8 @@
   (type $bytes (stream u8))
   (type $completion (future (result (error $error))))
 
-  ;; Modules 0 and 1 are the input and command. Keep scratch memory private.
-  (core module (memory (export "memory") 1))
+  ;; Modules 0 and 1 are the input and command. One memory per command.
+  (core module (memory (export "memory") {pages}))
   (core instance $buffer (instantiate 2))
   (alias core export $buffer "memory" (core memory $mem))
   (core func $new (canon stream.new $bytes))
@@ -49,17 +49,34 @@
       local.get $s call $end
       i32.const 8 i32.load)
 
-    (func (export "write_byte") (param $byte i32) (result i32)
+    (func (export "write") (param $ptr i32) (param $len i32) (result i32)
       (local $pair i64) (local $writer i32) (local $future i32)
-      local.get $byte i32.const 255 i32.gt_u if unreachable end
-      i32.const 0 local.get $byte i32.store8
+      (local $chunk i32) (local $status i32) (local $n i32)
+      ;; Validate even empty ranges. Widen before addition and page conversion.
+      local.get $ptr i32.const 16 i32.lt_u if unreachable end
+      local.get $ptr i64.extend_i32_u local.get $len i64.extend_i32_u i64.add
+      memory.size i64.extend_i32_u i64.const 16 i64.shl
+      i64.gt_u if unreachable end
+      local.get $len i32.eqz if i32.const 0 return end
+
       call $new local.tee $pair i32.wrap_i64 call $open local.set $future
       local.get $pair i64.const 32 i64.shr_u i32.wrap_i64 local.set $writer
-
-      ;; Only COMPLETED with count 1 (1 << 4) transferred the byte successfully.
-      local.get $writer i32.const 0 i32.const 1 call $write
-      local.get $writer call $complete
-      i32.const 16 i32.ne
+      block $finish
+        loop $more
+          local.get $len i32.const 65536
+          local.get $len i32.const 65536 i32.lt_u select local.set $chunk
+          local.get $writer local.get $ptr local.get $chunk call $write
+          local.get $writer call $complete local.tee $status
+          i32.const 15 i32.and br_if $finish
+          ;; Only positive COMPLETED progress authorizes sending the suffix.
+          local.get $status i32.const 4 i32.shr_u local.tee $n
+          i32.eqz br_if $finish
+          local.get $n local.get $chunk i32.gt_u br_if $finish
+          local.get $ptr local.get $n i32.add local.set $ptr
+          local.get $len local.get $n i32.sub local.tee $len br_if $more
+        end
+      end
+      local.get $len
       local.get $writer call $close
       ;; Always consume the completion. Check both the future read status
       ;; and the result discriminant at offset 1 before returning success.
@@ -76,4 +93,5 @@
     (export "new" (func $new)) (export "open" (func $open))
     (export "write" (func $write)) (export "close" (func $close))
     (export "read" (func $read)) (export "release" (func $release))))))
-  (core instance $app (instantiate 0 (with "glia.command.v1" (instance $io))))
+  (core instance $app (instantiate 0 (with "glia.command.v2" (instance $io))
+    (with "glia.data.v2" (instance $buffer))))

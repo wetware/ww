@@ -1,4 +1,4 @@
-;; Fixture-only component. Bind the core under test to deterministic byte I/O.
+;; Historical v1 component for copy-byte only, pending checkpoint 3c.
 (component
   (core module $io
     (global $writes (export "writes") (mut i32) (i32.const 0))
