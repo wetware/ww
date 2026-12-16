@@ -7,7 +7,7 @@ use wast::{
 };
 
 const ENTRY: &str = "glia_main_v1";
-const COMMAND: &str = include_str!("command.wat.in");
+const STDOUT: &str = include_str!("stdout.wat.in");
 
 /// Build complete component WAT from core WAT. The assembler still validates
 /// the final component, including the adapter and the external interface.
@@ -41,16 +41,21 @@ fn build(input: &[u8]) -> Result<Vec<u8>, String> {
         error.set_text(source);
         error.to_string()
     })?;
-    check_abi(&bytes)?;
+    let app = if check_abi(&bytes)? {
+        STDOUT
+    } else {
+        "  (core instance $app (instantiate 0))"
+    };
+    let command = format_args!(include_str!("command.wat.in"), app = app);
 
     // The parser points at the module keyword, or offset zero for a bare
     // sequence of fields. Keep source names private and terminate line comments.
     let offset = module.span.offset();
     let component = if offset == 0 {
-        format!("(component\n(core module\n{source}\n)\n{COMMAND}")
+        format!("(component\n(core module\n{source}\n)\n{command}")
     } else {
         let (prefix, body) = source.split_at(offset);
-        format!("(component\n{prefix}core {body}\n{COMMAND}")
+        format!("(component\n{prefix}core {body}\n{command}")
     };
     if component.len() > STAGE_LIMIT {
         return Err(format!("component WAT exceeds {STAGE_LIMIT} bytes"));
@@ -58,7 +63,8 @@ fn build(input: &[u8]) -> Result<Vec<u8>, String> {
     Ok(component.into_bytes())
 }
 
-fn check_abi(bytes: &[u8]) -> Result<(), String> {
+/// Return whether the app needs stdout.
+fn check_abi(bytes: &[u8]) -> Result<bool, String> {
     let validated = Validator::new_with_features(WasmFeatures::WASM3)
         .validate_all(bytes)
         .map_err(|e| format!("core validation: {e}"))?;
@@ -71,11 +77,12 @@ fn check_abi(bytes: &[u8]) -> Result<(), String> {
         func.params() == params && func.results() == [ValType::I32]
     };
 
-    let mut pending = None;
+    let mut stdin = false;
+    let mut stdout = false;
     for (module, name, ty) in types.core_imports().unwrap() {
-        let (params, signature): (&[_], _) = match (module, name) {
-            ("glia.command.v1", "read_byte") => (&[], "() -> i32"),
-            ("glia.command.v1", "write_byte") => (&[ValType::I32], "(i32) -> i32"),
+        let (required, params, signature): (_, &[_], _) = match (module, name) {
+            ("glia.command.v1", "read_byte") => (&mut stdin, &[], "() -> i32"),
+            ("glia.command.v1", "write_byte") => (&mut stdout, &[ValType::I32], "(i32) -> i32"),
             _ if module.starts_with("glia.command.v") && module != "glia.command.v1" => {
                 return Err(format!(
                     "unsupported ABI {module}.{name}, expected glia.command.v1"
@@ -86,7 +93,7 @@ fn check_abi(bytes: &[u8]) -> Result<(), String> {
         if !returns_i32(ty, params) {
             return Err(format!("Glia ABI v1: expected {module}.{name} {signature}"));
         }
-        pending = Some(name);
+        *required = true;
     }
 
     let mut other_version = None;
@@ -107,10 +114,10 @@ fn check_abi(bytes: &[u8]) -> Result<(), String> {
             None => format!("Glia ABI v1: missing {ENTRY} () -> i32"),
         });
     }
-    if let Some(name) = pending {
-        return Err(format!(
-            "Glia ABI v1: {name} requires a byte I/O adapter (not yet supported)"
-        ));
+    if stdin {
+        return Err(
+            "Glia ABI v1: read_byte requires a byte I/O adapter (not yet supported)".into(),
+        );
     }
-    Ok(())
+    Ok(stdout)
 }
