@@ -268,14 +268,13 @@ fn prelude_errors_point_to_missing_or_extra_parts() {
 }
 
 #[test]
-fn deep_input_reports_a_parser_limit_and_flat_chains_stay_iterative() {
+fn deep_input_and_flat_chains_stay_iterative() {
     let grouped = |n| format!("{}x{}", "(".repeat(n), ")".repeat(n));
     assert!(parse_phrase(&grouped(63)).is_ok());
-    let err = parse_phrase(&grouped(64)).unwrap_err();
-    assert_eq!(err.kind, DiagnosticKind::NestingLimit);
-    assert_eq!(err.span, 64..65);
+    assert!(parse_phrase(&grouped(64)).is_ok());
+    assert!(parse_phrase(&grouped(10_000)).is_ok());
     let err = parse_phrase(&"(".repeat(10_000)).unwrap_err();
-    assert_eq!(err.kind, DiagnosticKind::NestingLimit);
+    assert_eq!(err.kind, DiagnosticKind::Syntax);
     assert!(parse_phrase(&format!("{}x", "-".repeat(10_000))).is_ok());
     assert!(parse_phrase(&"x ".repeat(10_000)).is_ok());
     assert!(parse_phrase(&format!("{}1", "1+".repeat(10_000))).is_ok());

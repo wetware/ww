@@ -1,0 +1,123 @@
+use crate::{Binder, Identifier, Operator, Parameter, Span, Spanned};
+use crate::parser::{self, Failure, Parsed, Token};
+use crate::syntax::arena::{Arena, Def, DefId, ExprId, NameId, Node, Root};
+
+grammar<'input>(source: &'input str, arena: &mut Arena);
+
+extern {
+    type Location = usize;
+    type Error = Failure;
+    enum Token<'input> {
+        "file" => Token::File,
+        "phrase" => Token::Phrase,
+        "identifier" => Token::Identifier(<&'input str>),
+        "integer" => Token::Integer,
+        "let" => Token::Symbol("let"),
+        "in" => Token::Symbol("in"),
+        "func" => Token::Symbol("func"),
+        "perform" => Token::Symbol("perform"),
+        "(" => Token::Symbol("("),
+        ")" => Token::Symbol(")"),
+        "," => Token::Symbol(","),
+        "!pure" => Token::Symbol("!pure"),
+        "=" => Token::Symbol("="),
+        "+" => Token::Symbol("+"),
+        "-" => Token::Symbol("-"),
+        "*" => Token::Symbol("*"),
+        "->" => Token::Symbol("->"),
+        "::" => Token::Symbol("::"),
+        "_" => Token::Symbol("_"),
+    }
+}
+
+// One start symbol shares the expression tables between files and phrases.
+pub Input: Parsed = {
+    "file" <defs:List<Definition>> => Parsed::File(defs),
+    "phrase" <d:Definition> => Parsed::Phrase(Root::Definition(d)),
+    "phrase" <x:Expr> => Parsed::Phrase(Root::Expression(x)),
+};
+
+Id: Identifier = <l:@L> <text:"identifier"> <r:@R> =>? parser::identifier(l..r, text);
+Name: NameId = <first:Id> <member:("::" <Id>)?> =>?
+    arena.name(parser::name(first, member)).map_err(Into::into);
+
+Bind: Binder = {
+    <id:Id> => Binder { span: id.span, value: Some(id.value) },
+    <l:@L> "_" <r:@R> => Binder { span: l..r, value: None },
+};
+Param: Parameter = {
+    <b:Bind> => Parameter::Bind(b),
+    <l:@L> "(" ")" <r:@R> => Parameter::Unit(l..r),
+};
+Pure: Span = <l:@L> "!pure" <r:@R> => l..r;
+Params: (Vec<Parameter>, Option<Span>) = {
+    => (Vec::new(), None),
+    <Nonempty<Param>> <Pure?>,
+};
+Definition: DefId =
+    <l:@L> "let" <binder:Bind> <params:Params> "=" <body:Expr> =>? {
+        let (parameters, pure) = params;
+        let span = l..arena[body].span.end;
+        arena.define(Def { span, binder, parameters, pure, body }).map_err(Into::into)
+    };
+
+Expr: ExprId = {
+    <l:@L> <d:Definition> "in" <body:Expr> =>?
+        arena.push(l..arena[body].span.end, Node::Let(d, body)).map_err(Into::into),
+    <l:@L> "func" <params:Nonempty<Param>> "->" <body:Expr> =>?
+        arena.push(l..arena[body].span.end, Node::Func(params, body)).map_err(Into::into),
+    <x:Product> <rest:List<(Add Product)>> =>?
+        parser::infix(arena, x, rest).map_err(Into::into),
+};
+Add: Spanned<Operator> = {
+    <l:@L> "+" <r:@R> => Spanned { span: l..r, value: Operator::Add },
+    <l:@L> "-" <r:@R> => Spanned { span: l..r, value: Operator::Subtract },
+};
+Product: ExprId = <x:Unary> <rest:List<(Mul Unary)>> =>?
+    parser::infix(arena, x, rest).map_err(Into::into);
+Mul: Spanned<Operator> =
+    <l:@L> "*" <r:@R> => Spanned { span: l..r, value: Operator::Multiply };
+
+Unary: ExprId = <head:Start> <args:List<Atom>> =>?
+    parser::unary(arena, head, args).map_err(Into::into);
+Minus: Span = <l:@L> "-" <r:@R> => l..r;
+Start: (Vec<Span>, ExprId) = {
+    <List<Minus>> <Head>,
+    <x:DecimalHead> "integer" => x,
+};
+
+// Check range with the decimal still in lookahead, before reading a bad suffix.
+DecimalHead: (Vec<Span>, ExprId) =
+    <signs:List<Minus>> <at:@L> =>? parser::decimal(source, arena, at, signs);
+DecimalArgument: ExprId =
+    <at:@L> =>? parser::decimal(source, arena, at, Vec::new()).map(|(_, id)| id);
+
+Head: ExprId = {
+    Primary,
+    <l:@L> "perform" <name:Name> <arg:Atom> <r:@R> =>?
+        arena.push(l..r, Node::Perform(name, arg)).map_err(Into::into),
+};
+Atom: ExprId = {
+    Primary,
+    <x:DecimalArgument> "integer" => x,
+};
+Primary: ExprId = {
+    <l:@L> <name:Name> <r:@R> =>?
+        arena.push(l..r, Node::Name(name)).map_err(Into::into),
+    <l:@L> "(" <inner:Inner> ")" <r:@R> =>?
+        arena.push(l..r, inner).map_err(Into::into),
+};
+Inner: Node = {
+    => Node::Unit,
+    <x:Expr> => Node::Group(x),
+    <x:Expr> "," <y:Expr> => Node::Pair(x, y),
+};
+
+// Inline the empty alternative so an opening parenthesis does not
+// retain an empty vector of minus signs on the LR stack.
+#[inline]
+List<T>: Vec<T> = { => Vec::new(), Nonempty<T> };
+Nonempty<T>: Vec<T> = {
+    <at:@L> <x:T> =>? parser::append(Vec::new(), x, at),
+    <xs:Nonempty<T>> <at:@L> <x:T> =>? parser::append(xs, x, at),
+};

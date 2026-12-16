@@ -1,399 +1,305 @@
-use crate::lexer::{self, Token};
 use crate::syntax::arena::*;
-use crate::syntax::*;
-use crate::{Diagnostic, DiagnosticKind};
+use crate::{
+    lexer, Diagnostic, DiagnosticKind, Failure, File, Identifier, Name, Operation, Operator,
+    ParsedPhrase, Span, Spanned,
+};
+use lalrpop_util::{lalrpop_mod, ParseError};
 
-type Result<T> = std::result::Result<T, Diagnostic>;
+lalrpop_mod!(
+    #[allow(clippy::type_complexity)]
+    grammar
+);
+lalrpop_mod!(prelude);
+
+/// Maximum UTF-8 bytes per input, before lexing. See doc/glia/parser.md.
+pub const SOURCE_BYTES: usize = 1024 * 1024;
+/// Maximum source tokens. Reserve the mode token and two extra LR states
+/// in the 2T+2 bound. The synthetic token never consumes the source budget.
+pub const TOKEN_BUDGET: usize = (1 << 17) / 2 - 2;
+
+#[derive(Clone, Debug)]
+enum Token<'a> {
+    File,
+    Phrase,
+    Identifier(&'a str),
+    Integer,
+    Symbol(&'a str),
+}
+
+enum Parsed {
+    File(Vec<DefId>),
+    Phrase(Root),
+}
+
+type Error<'a> = ParseError<usize, Token<'a>, Failure>;
 
 /// Parse zero or more definitions. Entry-point checks belong to the checker.
-pub fn parse_file(source: &str) -> Result<File> {
-    let mut parser = Parser::new(source);
-    let mut definitions = Vec::new();
-    while !parser.at("") {
-        definitions.push(parser.definition()?);
-    }
-    Ok(File {
-        arena: parser.arena,
-        roots: definitions,
-    })
+pub fn parse_file(source: &str) -> Result<File, Diagnostic> {
+    let (arena, Parsed::File(roots)) = parse(source, Token::File)? else {
+        unreachable!()
+    };
+    Ok(File { arena, roots })
 }
 
 /// Parse exactly one definition or expression.
-pub fn parse_phrase(source: &str) -> Result<ParsedPhrase> {
-    let mut parser = Parser::new(source);
-    let phrase = if parser.at("let") {
-        // A definition and a local binding share a prefix through the RHS.
-        let definition = parser.definition()?;
-        if parser.at("in") {
-            Root::Expression(parser.local(definition)?)
-        } else {
-            Root::Definition(definition)
-        }
-    } else {
-        Root::Expression(parser.expr()?)
+pub fn parse_phrase(source: &str) -> Result<ParsedPhrase, Diagnostic> {
+    let (arena, Parsed::Phrase(root)) = parse(source, Token::Phrase)? else {
+        unreachable!()
     };
-    parser.expect("", "end of phrase")?;
-    Ok(ParsedPhrase {
-        arena: parser.arena,
-        root: phrase,
-    })
+    Ok(ParsedPhrase { arena, root })
+}
+
+fn parse(source: &str, mode: Token<'static>) -> Result<(Arena, Parsed), Diagnostic> {
+    let mut arena = Arena::default();
+    let input = std::iter::once(Ok((0, mode, 0))).chain(tokens(source, false)?);
+    let parsed = grammar::InputParser::new()
+        .parse(source, &mut arena, input)
+        .map_err(|error| report(source, error, source_hint))?;
+    Ok((arena, parsed))
 }
 
 /// Parse the operation declarations selected by the caller.
-pub fn parse_prelude(source: &str) -> Result<Vec<Operation>> {
-    let mut parser = Parser::new(source);
-    let mut operations = Vec::new();
-    while !parser.at("") {
-        operations.push(parser.operation()?);
-    }
-    Ok(operations)
+pub fn parse_prelude(source: &str) -> Result<Vec<Operation>, Diagnostic> {
+    prelude::PreludeParser::new()
+        .parse(tokens(source, true)?)
+        .map_err(|error| report(source, error, prelude_hint))
 }
 
-struct Parser<'a> {
-    source: &'a str,
-    token: Token<'a>,
-    end: usize,
-    depth: usize,
-    arena: Arena,
-}
+type Lexeme<'a> = Result<(usize, Token<'a>, usize), Failure>;
 
-impl<'a> Parser<'a> {
-    fn new(source: &'a str) -> Self {
-        Self {
+fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>>, Diagnostic> {
+    if source.len() > SOURCE_BYTES {
+        let start = source.floor_char_boundary(SOURCE_BYTES);
+        let end = source.ceil_char_boundary(SOURCE_BYTES + 1);
+        return Err(Diagnostic::new(
+            DiagnosticKind::SourceLimit,
             source,
-            token: lexer::next(source, 0),
-            end: 0,
-            depth: 0,
-            arena: Arena::default(),
+            start..end,
+            "at most 1048576 source bytes",
+        ));
+    }
+    let mut offset = 0;
+    let mut remaining = TOKEN_BUDGET;
+    Ok(std::iter::from_fn(move || {
+        let token = lexer::next(source, offset);
+        if token.value.is_empty() {
+            return None;
         }
-    }
+        if remaining == 0 {
+            offset = source.len();
+            return Some(Err(Failure::Tokens(token.span)));
+        }
+        remaining -= 1;
+        offset = token.span.end;
+        let kind = if token.decimal() {
+            Token::Integer
+        } else if token.identifier() && !(prelude && token.value == "Option") {
+            Token::Identifier(token.value)
+        } else {
+            Token::Symbol(token.value)
+        };
+        Some(Ok((token.span.start, kind, offset)))
+    }))
+}
 
-    fn at(&self, text: &str) -> bool {
-        self.token.value == text
+fn append<'a, T>(mut list: Vec<T>, item: T, at: usize) -> Result<Vec<T>, Error<'a>> {
+    // A chain of single-parameter lambdas retains one list per lambda.
+    // Allocate just the first element, then grow geometrically.
+    if list.is_empty() {
+        list.try_reserve_exact(1)
+    } else {
+        list.try_reserve(1)
     }
+    .map_err(|_| Failure::Allocation(at))?;
+    list.push(item);
+    Ok(list)
+}
 
-    fn bump(&mut self) -> Token<'a> {
-        self.end = self.token.span.end;
-        std::mem::replace(&mut self.token, lexer::next(self.source, self.end))
+fn identifier<'a>(span: Span, text: &str) -> Result<Identifier, Error<'a>> {
+    let mut value = String::new();
+    value
+        .try_reserve_exact(text.len())
+        .map_err(|_| Failure::Allocation(span.start))?;
+    value.push_str(text);
+    Ok(Identifier { span, value })
+}
+
+fn name(first: Identifier, member: Option<Identifier>) -> Name {
+    match member {
+        Some(member) => Name {
+            module: Some(first),
+            member,
+        },
+        None => Name {
+            module: None,
+            member: first,
+        },
     }
+}
 
-    fn take(&mut self, text: &str) -> Option<Span> {
-        self.at(text).then(|| self.bump().span)
+// A decimal can absorb the innermost minus only if application does not
+// bind first. Read the lookahead again without advancing the token stream.
+fn decimal<'a>(
+    source: &str,
+    arena: &mut Arena,
+    at: usize,
+    mut signs: Vec<Span>,
+) -> Result<(Vec<Span>, ExprId), Error<'a>> {
+    let digits = lexer::next(source, at);
+    let sign = if !signs.is_empty() && !lexer::next(source, digits.span.end).starts_atom() {
+        signs.pop()
+    } else {
+        None
+    };
+    let span = sign.as_ref().map_or(digits.span.start, |s| s.start)..digits.span.end;
+    let value = digits
+        .value
+        .parse::<i64>()
+        .ok()
+        .map(|n| if sign.is_some() { -n } else { n })
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| Failure::Literal(span.clone()))?;
+    Ok((signs, arena.push(span, Node::Integer(value))?))
+}
+
+fn unary(
+    arena: &mut Arena,
+    (signs, head): (Vec<Span>, ExprId),
+    args: Vec<ExprId>,
+) -> Result<ExprId, Failure> {
+    let call = match args.last() {
+        None => head,
+        Some(&last) => arena.push(
+            arena[head].span.start..arena[last].span.end,
+            Node::Apply(head, args),
+        )?,
+    };
+    match signs.first() {
+        None => Ok(call),
+        Some(first) => arena.push(first.start..arena[call].span.end, Node::Negate(signs, call)),
     }
+}
 
-    fn error(&self, expected: &'static str) -> Diagnostic {
-        Diagnostic::new(
-            DiagnosticKind::Syntax,
-            self.source,
-            self.token.span.clone(),
+fn infix(
+    arena: &mut Arena,
+    first: ExprId,
+    rest: Vec<(Spanned<Operator>, ExprId)>,
+) -> Result<ExprId, Failure> {
+    match rest.last() {
+        None => Ok(first),
+        Some((_, last)) => arena.push(
+            arena[first].span.start..arena[*last].span.end,
+            Node::Infix(first, rest),
+        ),
+    }
+}
+
+fn report(source: &str, error: Error<'_>, hint: fn(&[String]) -> &'static str) -> Diagnostic {
+    use DiagnosticKind::*;
+    let (kind, span, expected) = match error {
+        ParseError::User { error } => match error {
+            Failure::Allocation(at) => (AllocationFailure, at..at, "memory for syntax storage"),
+            Failure::Literal(span) => (
+                LiteralOutOfRange,
+                span,
+                "an i32 literal in -2147483648..=2147483647",
+            ),
+            Failure::Tokens(span) => (TokenLimit, span, "at most 65534 source tokens"),
+        },
+        ParseError::UnrecognizedToken {
+            token: (l, _, r),
             expected,
-        )
-    }
-
-    fn expect(&mut self, text: &str, expected: &'static str) -> Result<Span> {
-        self.take(text).ok_or_else(|| self.error(expected))
-    }
-
-    fn identifier(&mut self) -> Result<Identifier> {
-        if !self.token.identifier() {
-            return Err(self.error("an identifier"));
+        } => (Syntax, l..r, hint(&expected)),
+        ParseError::UnrecognizedEof { expected, .. } => {
+            (Syntax, source.len()..source.len(), hint(&expected))
         }
-        let token = self.bump();
-        Ok(Identifier {
-            span: token.span,
-            value: token.value.into(),
-        })
-    }
+        ParseError::ExtraToken { token: (l, _, r) } => (Syntax, l..r, "end of input"),
+        ParseError::InvalidToken { location } => (Syntax, location..location, "a valid token"),
+    };
+    Diagnostic::new(kind, source, span, expected)
+}
 
-    fn name(&mut self) -> Result<Name> {
-        let first = self.identifier()?;
-        if self.take("::").is_some() {
-            Ok(Name {
-                module: Some(first),
-                member: self.identifier()?,
-            })
+// Translate the viable terminals as a set. No generated names or raw
+// terminal lists escape through Diagnostic.
+fn source_hint(expected: &[String]) -> &'static str {
+    let has = |s: &str| expected.iter().any(|e| e.trim_matches('"') == s);
+    if has("in") {
+        return if has("*") {
+            "an expression continuation, `in` after a local definition or end of phrase"
         } else {
-            Ok(Name {
-                module: None,
-                member: first,
-            })
-        }
-    }
-
-    fn binder(&mut self) -> Result<Binder> {
-        if let Some(span) = self.take("_") {
-            return Ok(Binder { span, value: None });
-        }
-        let id = self.identifier()?;
-        Ok(Binder {
-            span: id.span,
-            value: Some(id.value),
-        })
-    }
-
-    fn parameters(&mut self) -> Result<Vec<Parameter>> {
-        let mut params = Vec::new();
-        loop {
-            if let Some(open) = self.take("(") {
-                let close = self.expect(")", "`)` to complete a unit parameter")?;
-                params.push(Parameter::Unit(open.start..close.end));
-            } else if self.token.identifier() || self.at("_") {
-                params.push(Parameter::Bind(self.binder()?));
-            } else {
-                return Ok(params);
-            }
-        }
-    }
-
-    fn definition(&mut self) -> Result<DefId> {
-        let start = self.expect("let", "`let` to start a definition")?.start;
-        let binder = self.binder()?;
-        let parameters = self.parameters()?;
-        if self.at("!pure") && parameters.is_empty() {
-            return Err(self.error("a parameter before `!pure`"));
-        }
-        let pure = self.take("!pure");
-        self.expect("=", "`=` before the definition body")?;
-        let body = self.expr()?;
-        Ok(self.arena.define(Def {
-            span: start..self.end,
-            binder,
-            parameters,
-            pure,
-            body,
-        }))
-    }
-
-    fn local(&mut self, definition: DefId) -> Result<ExprId> {
-        self.expect("in", "`in` after the local definition")?;
-        let start = self.arena[definition].span.start;
-        let body = self.expr()?;
-        Ok(self
-            .arena
-            .push(start..self.end, Node::Let(definition, body)))
-    }
-
-    fn expr(&mut self) -> Result<ExprId> {
-        // Bound recursive descent independently of file length or chain length.
-        if self.depth >= 64 {
-            return Err(Diagnostic::new(
-                DiagnosticKind::NestingLimit,
-                self.source,
-                self.token.span.clone(),
-                "at most 64 nested expressions",
-            ));
-        }
-        self.depth += 1;
-        let expr = match self.token.value {
-            "let" => {
-                let definition = self.definition()?;
-                self.local(definition)?
-            }
-            "func" => {
-                let start = self.bump().span.start;
-                let params = self.parameters()?;
-                if params.is_empty() {
-                    return Err(self.error("a function parameter"));
-                }
-                self.expect("->", "`->` after function parameters")?;
-                let body = self.expr()?;
-                self.arena.push(start..self.end, Node::Func(params, body))
-            }
-            _ => self.sum()?,
+            "`in` after the local definition"
         };
-        self.depth -= 1;
-        Ok(expr)
     }
-
-    fn sum(&mut self) -> Result<ExprId> {
-        let first = self.product()?;
-        let mut rest = Vec::new();
-        while self.at("+") || self.at("-") {
-            let value = if self.at("+") {
-                Operator::Add
-            } else {
-                Operator::Subtract
-            };
-            rest.push((
-                Spanned {
-                    span: self.bump().span,
-                    value,
-                },
-                self.product()?,
-            ));
-        }
-        Ok(self.infix(first, rest))
-    }
-
-    fn product(&mut self) -> Result<ExprId> {
-        let first = self.unary()?;
-        let mut rest = Vec::new();
-        while let Some(span) = self.take("*") {
-            rest.push((
-                Spanned {
-                    span,
-                    value: Operator::Multiply,
-                },
-                self.unary()?,
-            ));
-        }
-        Ok(self.infix(first, rest))
-    }
-
-    fn infix(&mut self, first: ExprId, rest: Vec<(Spanned<Operator>, ExprId)>) -> ExprId {
-        if rest.is_empty() {
-            return first;
-        }
-        let start = self.arena[first].span.start;
-        self.arena.push(start..self.end, Node::Infix(first, rest))
-    }
-
-    fn unary(&mut self) -> Result<ExprId> {
-        let mut signs = Vec::new();
-        while let Some(span) = self.take("-") {
-            signs.push(span);
-        }
-        // Application binds tighter than unary minus. Only a bare decimal
-        // can use the innermost sign to represent i32::MIN.
-        let expr = if !signs.is_empty()
-            && self.token.decimal()
-            && !lexer::next(self.source, self.token.span.end).starts_atom()
-        {
-            self.integer(signs.pop())?
+    if has("=") {
+        return if has("!pure") {
+            "another parameter, `!pure` or `=`"
+        } else if has("_") {
+            "a parameter or `=`"
         } else {
-            self.apply()?
+            "`=` before the definition body"
         };
-        match signs.first() {
-            None => Ok(expr),
-            Some(sign) => Ok(self
-                .arena
-                .push(sign.start..self.end, Node::Negate(signs, expr))),
-        }
     }
-
-    fn apply(&mut self) -> Result<ExprId> {
-        let callee = if let Some(keyword) = self.take("perform") {
-            let name = self.name()?;
-            let name = self.arena.name(name);
-            let arg = self.atom()?;
-            self.arena
-                .push(keyword.start..self.end, Node::Perform(name, arg))
+    if has("->") {
+        return "`->` after function parameters";
+    }
+    if has("_") {
+        return if has("(") {
+            "a function parameter"
         } else {
-            self.atom()?
+            "an identifier or `_`"
         };
-        if !self.token.starts_atom() {
-            return Ok(callee);
-        }
-        let mut args = Vec::new();
-        while self.token.starts_atom() {
-            args.push(self.atom()?);
-        }
-        Ok(self.arena.push(
-            self.arena[callee].span.start..self.end,
-            Node::Apply(callee, args),
-        ))
     }
-
-    fn integer(&mut self, sign: Option<Span>) -> Result<ExprId> {
-        let digits = self.bump();
-        let start = sign.as_ref().map_or(digits.span.start, |s| s.start);
-        let span = start..self.end;
-        let value = digits
-            .value
-            .parse::<i64>()
-            .ok()
-            .map(|n| if sign.is_some() { -n } else { n })
-            .and_then(|n| i32::try_from(n).ok())
-            .ok_or_else(|| {
-                Diagnostic::new(
-                    DiagnosticKind::LiteralOutOfRange,
-                    self.source,
-                    span.clone(),
-                    "an i32 literal in -2147483648..=2147483647",
-                )
-            })?;
-        Ok(self.arena.push(span, Node::Integer(value)))
-    }
-
-    fn atom(&mut self) -> Result<ExprId> {
-        let start = self.token.span.start;
-        let value = if self.token.identifier() {
-            let name = self.name()?;
-            Node::Name(self.arena.name(name))
-        } else if self.token.decimal() {
-            return self.integer(None);
-        } else if self.take("(").is_some() {
-            if self.take(")").is_some() {
-                Node::Unit
-            } else {
-                let first = self.expr()?;
-                let value = if self.take(",").is_some() {
-                    Node::Pair(first, self.expr()?)
-                } else {
-                    Node::Group(first)
-                };
-                self.expect(")", "`)` to close the expression")?;
-                value
-            }
+    if has(")") {
+        return if has("func") {
+            "an expression or `)`"
         } else {
-            return Err(self.error("an operand (name, integer or parenthesized expression)"));
+            "`)` to close the expression or parameter"
         };
-        Ok(self.arena.push(start..self.end, value))
     }
+    if has("let") && !has("func") {
+        return "`let` to start a definition";
+    }
+    if has("*") {
+        return "an expression continuation or end of phrase";
+    }
+    if has("integer") {
+        return "an operand (name, integer or parenthesized expression)";
+    }
+    if has("identifier") {
+        return "an identifier";
+    }
+    "end of phrase"
+}
 
-    fn operation(&mut self) -> Result<Operation> {
-        let start = self
-            .expect("operation", "`operation` to start a declaration")?
-            .start;
-        let name = self.name()?;
-        self.expect(":", "`:` after the operation name")?;
-        let input = self.ty()?;
-        self.expect("->", "`->` before the result type")?;
-        let output = self.ty()?;
-        let bang = self.expect("!", "`!` before the effect row")?;
-        self.expect("{", "`{` to start the effect row")?;
-        let mut effects = Vec::new();
-        if !self.at("}") {
-            loop {
-                let name = self.identifier()?;
-                let argument = if self.take("(").is_some() {
-                    let arg = self.identifier()?;
-                    self.expect(")", "`)` after the effect argument")?;
-                    Some(arg)
-                } else {
-                    None
-                };
-                effects.push(Effect {
-                    span: name.span.start..self.end,
-                    name,
-                    argument,
-                });
-                if self.take(",").is_none() {
-                    break;
-                }
-            }
-        }
-        self.expect("}", "`}` to close the effect row")?;
-        Ok(Operation {
-            span: start..self.end,
-            name,
-            input,
-            output,
-            effects: Spanned {
-                span: bang.start..self.end,
-                value: effects,
-            },
-        })
+fn prelude_hint(expected: &[String]) -> &'static str {
+    let has = |s: &str| expected.iter().any(|e| e.trim_matches('"') == s);
+    if has("operation") {
+        return "`operation` to start a declaration";
     }
-
-    fn ty(&mut self) -> Result<Type> {
-        let option = self.take("Option");
-        if option.is_some() && (!self.token.identifier() || self.at("Option")) {
-            return Err(self.error("a type argument after `Option`"));
-        }
-        Ok(Type {
-            option,
-            name: self.identifier()?,
-        })
+    if has(":") {
+        return "`:` after the operation name";
     }
+    if has("->") {
+        return "`->` before the result type";
+    }
+    if has("!") {
+        return "`!` before the effect row";
+    }
+    if has("{") {
+        return "`{` to start the effect row";
+    }
+    if has("}") {
+        return if has(",") {
+            "`,` or `}` after the effect"
+        } else {
+            "an effect or `}` to close the effect row"
+        };
+    }
+    if has(")") {
+        return "`)` after the effect argument";
+    }
+    if has("Option") {
+        return "an identifier";
+    }
+    "a type argument after `Option`"
 }

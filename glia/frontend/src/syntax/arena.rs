@@ -1,6 +1,7 @@
 //! Append-only storage for one parse. IDs identify syntax occurrences within
 //! these tables. Later passes must assign separate identities to bindings.
 use super::{Binder, Name, Operator, Parameter, Span, Spanned};
+use crate::Failure;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DefId(usize);
@@ -49,22 +50,31 @@ pub(crate) struct Arena {
 }
 
 impl Arena {
-    pub(crate) fn define(&mut self, def: Def) -> DefId {
+    pub(crate) fn define(&mut self, def: Def) -> Result<DefId, Failure> {
+        self.definitions
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation(def.span.start))?;
         let id = DefId(self.definitions.len());
         self.definitions.push(def);
-        id
+        Ok(id)
     }
 
-    pub(crate) fn push(&mut self, span: Span, value: Node) -> ExprId {
+    pub(crate) fn push(&mut self, span: Span, value: Node) -> Result<ExprId, Failure> {
+        self.expressions
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation(span.start))?;
         let id = ExprId(self.expressions.len());
         self.expressions.push(Spanned { span, value });
-        id
+        Ok(id)
     }
 
-    pub(crate) fn name(&mut self, name: Name) -> NameId {
+    pub(crate) fn name(&mut self, name: Name) -> Result<NameId, Failure> {
+        self.names
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation(name.member.span.start))?;
         let id = NameId(self.names.len());
         self.names.push(name);
-        id
+        Ok(id)
     }
 }
 

@@ -5,15 +5,23 @@ mod lexer;
 mod parser;
 mod syntax;
 
-pub use parser::{parse_file, parse_phrase, parse_prelude};
+pub use parser::{parse_file, parse_phrase, parse_prelude, SOURCE_BYTES, TOKEN_BUDGET};
 pub use syntax::*;
+
+#[derive(Debug)]
+pub(crate) enum Failure {
+    Allocation(usize),
+    Literal(Span),
+    Tokens(Span),
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DiagnosticKind {
     Syntax,
     LiteralOutOfRange,
-    /// An implementation limit on recursive descent, independent of syntax.
-    NestingLimit,
+    SourceLimit,
+    TokenLimit,
+    AllocationFailure,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -25,7 +33,7 @@ pub struct Diagnostic {
     /// One-based column in Unicode scalar values.
     pub column: usize,
     pub expected: &'static str,
-    /// Up to 48 characters of the offending text. None denotes end of input.
+    /// Up to 48 characters of the offending text. None denotes EOF or a failed allocation.
     pub found: Option<String>,
 }
 
@@ -47,6 +55,13 @@ impl Diagnostic {
 
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.kind == DiagnosticKind::AllocationFailure {
+            return write!(
+                f,
+                "{}:{}: could not reserve memory for syntax storage",
+                self.line, self.column
+            );
+        }
         write!(
             f,
             "{}:{}: expected {}, found ",

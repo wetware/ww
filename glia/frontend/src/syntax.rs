@@ -207,9 +207,9 @@ mod tests {
     use super::*;
 
     // Build nested "let x = <previous> in x" directly, beyond the parser guard.
-    fn nested(arena: &mut Arena, depth: usize) -> ExprId {
+    fn nested(arena: &mut Arena, depth: usize) -> Result<ExprId, crate::Failure> {
         let center = depth * "let x = ".len();
-        let mut body = arena.push(center..center + 2, Node::Unit);
+        let mut body = arena.push(center..center + 2, Node::Unit)?;
         for i in 1..=depth {
             let start = center - i * "let x = ".len();
             let end = center + 2 + i * " in x".len();
@@ -222,18 +222,18 @@ mod tests {
                 parameters: vec![],
                 pure: None,
                 body,
-            });
+            })?;
             let name = arena.name(Name {
                 module: None,
                 member: Identifier {
                     span: end - 1..end,
                     value: "x".into(),
                 },
-            });
-            let use_site = arena.push(end - 1..end, Node::Name(name));
-            body = arena.push(start..end, Node::Let(def, use_site));
+            })?;
+            let use_site = arena.push(end - 1..end, Node::Name(name))?;
+            body = arena.push(start..end, Node::Let(def, use_site))?;
         }
-        body
+        Ok(body)
     }
 
     #[test]
@@ -243,7 +243,7 @@ mod tests {
             .stack_size(128 * 1024)
             .spawn(|| {
                 let mut arena = Arena::default();
-                let root = Root::Expression(nested(&mut arena, DEPTH));
+                let root = Root::Expression(nested(&mut arena, DEPTH).unwrap());
                 let phrase = ParsedPhrase { arena, root };
                 let Phrase::Expression(mut expr) = phrase.root() else {
                     panic!()
@@ -265,7 +265,7 @@ mod tests {
 
                 // A failed parse can leave a complete subtree without a root.
                 let mut partial = Arena::default();
-                nested(&mut partial, DEPTH);
+                nested(&mut partial, DEPTH).unwrap();
                 drop(partial);
             })
             .unwrap()
