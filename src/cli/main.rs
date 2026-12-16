@@ -1577,6 +1577,9 @@ system::export!({iface_name}Guest);
         runtime_status.set_phase("resolving-configuration");
 
         let has_baseline = installed_baseline.is_some();
+        let managed_baseline = installed_baseline.as_ref().is_some_and(|mount| {
+            dirs::home_dir().is_some_and(|home| home.join(".ww/fhs") == Path::new(&mount.source))
+        });
         let mut all_mounts: Vec<ww::cell::mount::Mount> = installed_baseline.into_iter().collect();
         // A host-owned ww namespace publishes the immutable target from its
         // local configuration. Use that same target for this boot.
@@ -1964,6 +1967,11 @@ system::export!({iface_name}Guest);
         );
         if let Some(ref registry) = route_registry {
             kernel_bootstrap = kernel_bootstrap.with_route_registry(registry.clone());
+        }
+        if managed_baseline {
+            kernel_bootstrap = installation::WelcomeGrant::authorize(
+                kernel_bootstrap, peer_id, &ipfs_client, *root_cid,
+            ).await?;
         }
         let kernel_launcher = ww::deployment::KernelLauncher::new(
             executor_pool,

@@ -64,8 +64,16 @@ The caller cannot use the Host key.
 
 The installer prints **Caller verifying key**. Run `ww install --check` to
 see it again. The JSON report exposes the public key as
-`caller_verifying_key`. Installation neither pins a Host nor grants access.
-The operator must [grant a specific Cell](tutorials/run-command.md) at boot.
+`caller_verifying_key`.
+
+On a fresh preview install with no saved `command-host`, the installer
+records the Host Peer ID, caller public key and authenticated kernel and
+welcome digests in `~/.ww/welcome-grant.json`. The client uses this pin for
+loopback TCP port 2025. The Host checks the selected kernel and the effective
+welcome bytes before granting access. Reinstalling the same package preserves
+the grant. Replacing the caller key does not transfer it. Remove the grant file
+and restart the Host to withdraw this default. See [Run the bundled welcome
+Cell](tutorials/run-command.md#run-the-bundled-welcome-cell).
 
 New packages also install `~/.ww/fhs/bin/welcome.wasm` when the signed
 descriptor declares it. The published v0.2.0 baseline omits this file.
