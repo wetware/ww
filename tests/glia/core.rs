@@ -1,5 +1,7 @@
 #[path = "bulk/mod.rs"]
 mod bulk;
+#[path = "stdin/mod.rs"]
+mod stdin;
 
 use super::{
     executor, fs, invoke, load, runtime, ticked_executor::TickedExecutor, timeout, Duration,
@@ -61,6 +63,9 @@ pub async fn test(
     driver: &executor::Client,
     assembler: &executor::Client,
 ) {
+    if std::env::var_os("GLIA_STDIN_PROBE").is_some() {
+        stdin::test(pool.runtime_engine(), runtime, driver, assembler).await;
+    }
     let byte = bulk::fixture(1);
     let handle = byte.replace("call $send", "call $send i32.const 1 i32.ne");
     // The provider must honor the minimum, allow growth to the maximum
