@@ -64,6 +64,9 @@ pub async fn test(
     assembler: &executor::Client,
 ) {
     stdin::test(pool.runtime_engine(), runtime, driver, assembler).await;
+    // Replay the Banjul edit against the same ABI v2 source.
+    let multiply = include_str!("abi/multiply.wat");
+    let changed = multiply.replacen("i32.const 7", "i32.const 8", 1);
     let byte = bulk::fixture(1);
     let handle = byte.replace("call $send", "call $send i32.const 1 i32.ne");
     // The provider must honor the minimum, allow growth to the maximum
@@ -83,6 +86,8 @@ pub async fn test(
             Outcome::Unit,
             &[0xe2, 0x9a, 0x97, 0xef, 0xb8, 0x8f][..],
         ),
+        ("multiply", multiply, Outcome::Unit, b"42"),
+        ("multiply-edited", &changed, Outcome::Unit, b"48"),
         ("propagate", &byte, Outcome::Unit, &[255]),
         ("handle", &handle, Outcome::Failure, &[255]),
         ("limits", &limits, Outcome::Unit, &[128]),
@@ -108,6 +113,26 @@ pub async fn test(
         let component = build(driver, assembler, "core", source).await.unwrap();
         fs::write(format!("{path}.wasm"), &component).unwrap();
         assert_eq!(wat::parse_bytes(&wat).unwrap(), component);
+        // Module 0 is the application. Measure the encoded core separately
+        // from the component framing, adapter and wiring.
+        let core = wat::parse_str(source).unwrap();
+        let embedded = wasmparser::Parser::new(0)
+            .parse_all(&component)
+            .find_map(|payload| match payload.unwrap() {
+                wasmparser::Payload::ModuleSection {
+                    unchecked_range, ..
+                } => Some(unchecked_range),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(&component[embedded], core, "{name}");
+        fs::write(format!("{path}.core.wasm"), &core).unwrap();
+        eprintln!(
+            "{name}: {} core + {} overhead = {} bytes",
+            core.len(),
+            component.len() - core.len(),
+            component.len()
+        );
         let expected_imports: &[&str] = if source.contains("glia.command.v2") {
             &["wasi:cli/types@0.3.0", "wasi:cli/stdout@0.3.0"]
         } else {
@@ -122,9 +147,15 @@ pub async fn test(
                 .unwrap();
         assert_eq!(status, i32::from(expected != Outcome::Unit), "{name}");
         fs::write(format!("{path}.stdout"), &out).unwrap();
+        fs::write(format!("{path}.stderr"), &err).unwrap();
+        fs::write(format!("{path}.exit"), status.to_string()).unwrap();
         assert_eq!(out, stdout, "{name}");
         assert!(err.is_empty(), "{name}");
-        check(pool.runtime_engine(), &component, expected, Inject::Accept).await;
+        let observed = check(pool.runtime_engine(), &component, expected, Inject::Accept).await;
+        if matches!(name, "multiply" | "multiply-edited") {
+            assert_eq!(observed.bytes, stdout, "{name}");
+            assert_eq!((observed.attempts, observed.flushes), (1, 1), "{name}");
+        }
 
         if name == "propagate" || name == "handle" {
             let failure = if name == "handle" {
@@ -159,6 +190,11 @@ pub async fn test(
     }
 
     for (name, source, diagnostic) in [
+        (
+            "malformed-core",
+            include_str!("../../doc/glia/evidence/source/malformed.wat"),
+            "unknown operator",
+        ),
         (
             "invalid-core",
             r#"(module (func (export "glia_main_v2") (result i32) i64.const 0))"#,
