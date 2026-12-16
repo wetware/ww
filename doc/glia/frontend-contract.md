@@ -83,6 +83,29 @@ The fixture expects `1234`. Existing `m1/map-output.glia` sequences callback
 calls with bindings, and `m1/partial.glia` already requires once-only argument
 evaluation and repeated body effects. Both keep their original observations.
 
+## Stdin lowering
+
+[#866](https://github.com/wetware/ww/issues/866) must lower `IO::read_byte`
+through the [shared input reader](command-contract.md#shared-input-reader).
+[#1012](https://github.com/wetware/ww/issues/1012) owns the source range API
+and lowering evidence. All helpers and library calls must use the same
+cursor for the command. Keep the bounded refill area separate from live
+application payloads and adapter scratch. Preserve the cursor and unread
+bytes across suspension. Keep decoding and parser lookahead in the caller.
+
+When the buffer is empty, a byte read refills once through
+[ABI v2 `read(ptr, len)`](core-abi.md#stdin) with positive capacity.
+Return successive `Some b` values from the confirmed prefix. Map 0 to
+`None` and −1 to a catchable `ReadError` at the requesting source operation.
+Preserve handler boundaries. A nonempty range with no buffered suffix can
+read directly into a linear destination. Return short reads immediately.
+
+A WasmGC array has no linear address. Root the destination across suspension,
+reserve bounded linear staging and copy only the confirmed prefix into the
+array. Account for the live array, staging space and copy cost. Handwritten
+core fixtures exercise the ABI. Frontend and standard library acceptance
+still require generated code and source-level checks.
+
 ## Stdout lowering
 
 The frontend and standard library must expose explicit contiguous output

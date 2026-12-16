@@ -57,44 +57,17 @@ pub(super) fn fixture(n: usize) -> String {
 
 // Insert counters into a separate replay. Neither timings nor size include them.
 fn counted(wat: &str, calls: usize, transfers: usize) -> String {
-    let (prefix, adapter) = wat.split_once("(func $complete ").unwrap();
-    let mut source = adapter.to_owned();
-    let mut fields = String::new();
-    let mut checks = String::new();
-    for (name, count) in [
-        ("new", calls),
-        ("open", calls),
-        ("write", transfers),
-        ("close", calls),
-        ("read", calls),
-        ("release", calls),
-    ] {
-        let site = format!("call ${name}");
-        assert_eq!(source.matches(&site).count(), 1);
-        let counter = format!("$count_{name}");
-        fields.push_str(&format!("(global {counter} (mut i32) (i32.const 0))\n"));
-        checks.push_str(&format!(
-            "global.get {counter} i32.const {count} i32.ne if unreachable end\n"
-        ));
-        source = source.replace(
-            &site,
-            &format!("global.get {counter} i32.const 1 i32.add global.set {counter} {site}"),
-        );
-    }
-    assert_eq!(prefix.matches("call $main").count(), 1);
-    format!(
-        r#"{prefix}{fields}(func (export "check") {checks})
-    (func $complete {source}"#
-    )
-    .replace(
-        "(func (export \"run\")",
-        r#"(import "" "check" (func $check))
-        (func (export "run")"#,
-    )
-    .replace("call $main", "call $main call $check")
-    .replace(
-        r#"(export "done" (func $done))"#,
-        r#"(export "check" (func $io "check")) (export "done" (func $done))"#,
+    super::counted(
+        wat,
+        "call $main",
+        &[
+            ("call $new", calls),
+            ("call $open", calls),
+            ("call $write", transfers),
+            ("call $close", calls),
+            ("call $read", calls),
+            ("call $release", calls),
+        ],
     )
 }
 
