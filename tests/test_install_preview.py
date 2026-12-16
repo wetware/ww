@@ -34,6 +34,40 @@ exit "$rc"
 '''
 
 
+# Signal only the installer shell. Signalling the process group would also
+# stop the verifier and hide failures to forward cancellation.
+CANCEL = r'''
+set -eu
+if command -v python3 || command -v python; then exit 78; fi
+echo no-python
+export TMPDIR="$HOME/stage"
+mkdir "$TMPDIR"
+curl -fsSL "$IPFS_API/install.sh" | WW_CONFIGURE_PATH=1 sh &
+installer=$!
+curl -fsS --max-time 60 "$IPFS_API/discovering" >/dev/null
+if test -r "/proc/$installer/task/$installer/children"; then
+    children=$(cat "/proc/$installer/task/$installer/children")
+else
+    children=$(ps -A -o pid= -o ppid= | awk -v parent="$installer" '$2 == parent {print $1}')
+fi
+set -- $children
+test "$#" -eq 1
+verifier=$1
+kill -0 "$verifier"
+staged=$(ls -A "$TMPDIR")
+kill -TERM "$installer"
+rc=0
+wait "$installer" || rc=$?
+test "$rc" -eq 143
+if kill -0 "$verifier" 2>/dev/null; then echo "verifier still running"; exit 1; fi
+test -n "$staged"
+remaining=$(ls -A "$TMPDIR")
+test -z "$remaining"
+test ! -e "$HOME/.ww/bin/ww"
+echo cancelled
+'''
+
+
 def digest(path):
     with path.open('rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest()
@@ -79,6 +113,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == '/discovering' and self.server.fault == 'cancel':
+            if not self.server.discovering.wait(55):
+                return self.send_error(504)
+            return self.reply(b'ready')
         if self.path != '/install.sh':
             return self.send_error(404)
         self.reply(self.server.script)
@@ -95,6 +133,11 @@ class Handler(BaseHTTPRequestHandler):
         data = server.routes[key]
         if key == server.verifier:
             return self.reply(data, server.fault)
+        if op == 'name/get' and server.fault == 'cancel':
+            server.discovery_start = time.monotonic()
+            server.discovering.set()
+            if server.stop.wait(10):
+                return
         if op == 'name/get' and server.fault == 'record':
             # Corrupt the IPNS v2 signature without changing the protobuf length.
             pos = data.rindex(b'\x42\x40') + 2
@@ -139,7 +182,7 @@ class Preview(unittest.TestCase):
         cls.bin = cls.root / 'bin'
         cls.bin.mkdir()
         if not args.linux_image:
-            for name in 'awk chmod curl ipfs mktemp openssl rm sh sleep uname wc'.split():
+            for name in 'awk cat chmod curl ipfs ls mkdir mktemp openssl ps rm sh sleep uname wc'.split():
                 path = shutil.which(name)
                 if not path:
                     raise RuntimeError(f'missing test prerequisite {name}')
@@ -150,6 +193,8 @@ class Preview(unittest.TestCase):
         with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
             server.script, server.routes, server.verifier, server.payload, server.root = self.fixture
             server.requests, server.fault, server.stop = [], fault, threading.Event()
+            server.discovering = threading.Event()
+            install = CANCEL if fault == 'cancel' else INSTALL
             thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
             thread.start()
             hostname = 'host.docker.internal' if args.linux_image else '127.0.0.1'
@@ -158,15 +203,16 @@ class Preview(unittest.TestCase):
                 with tempfile.TemporaryDirectory(dir=self.root) as home:
                     if args.linux_image:
                         command = ['docker', 'run', '--rm', '--pull=never', '-e', 'IPFS_API=' + api,
-                                   args.linux_image, '/bin/sh', '-c', INSTALL]
+                                   args.linux_image, '/bin/sh', '-c', install]
                         env = None
                     else:
-                        command = ['/bin/sh', '-c', INSTALL]
+                        command = ['/bin/sh', '-c', install]
                         env = dict(PATH=str(self.bin), HOME=home, IPFS_API=api)
                     start = time.monotonic()
                     result = subprocess.run(command, env=env, cwd=home, timeout=120,
                                             text=True, capture_output=True)
-                    elapsed = time.monotonic() - start
+                    finished = time.monotonic()
+                    elapsed = finished - start
                     if not fault and not args.linux_image:
                         self.assertEqual(digest(Path(home) / '.ww/bin/ww'), digest(args.binary))
             finally:
@@ -175,7 +221,12 @@ class Preview(unittest.TestCase):
                 thread.join()
         output = result.stdout + result.stderr
         self.assertIn('no-python', output, output)
-        if fault:
+        if fault == 'cancel':
+            self.assertTrue(server.discovering.is_set(), output)
+            self.assertLess(finished - server.discovery_start, 5, output)
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn('cancelled', output)
+        elif fault:
             self.assertNotEqual(result.returncode, 0, output)
             self.assertNotIn('installed', result.stdout, output)
         else:
@@ -183,6 +234,10 @@ class Preview(unittest.TestCase):
             self.assertIn('Wetware installed successfully!', output)
             self.assertIn('installed\nww ', result.stdout)
         return output, server.requests, elapsed
+
+    def test_cancel_during_ipns_discovery(self):
+        _, requests, _ = self.run_install('cancel')
+        self.assertEqual([op for op, _ in requests], ['swarm/peers', 'cat', 'name/get'])
 
     def test_signed_install(self):
         self.run_install()

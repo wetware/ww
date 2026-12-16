@@ -24,19 +24,34 @@ case "$platform" in
 esac
 [ "${#expected}" = 64 ] && [ "$limit" -gt 0 ] || die "Missing bootstrap verifier pin"
 OPENSSL=
-WW_TMPDIR=$(mktemp -d)
+if [ -n "${TMPDIR:-}" ]; then
+  WW_TMPDIR=$(mktemp -d "$TMPDIR/ww.XXXXXXXXXX")
+else
+  WW_TMPDIR=$(mktemp -d)
+fi
 worker=
+signal=KILL
+starting=false
+cancel() {
+  signal=$1
+  cancelled=$2
+  # A trap can run between spawning the verifier and saving its PID.
+  if ! "$starting"; then exit "$cancelled"; fi
+}
 cleanup() {
+  trap '' INT TERM HUP
   if [ -n "$worker" ]; then
-    kill -KILL "$worker" 2>/dev/null || :
+    kill -"$signal" "$worker" 2>/dev/null || :
+    # Noninteractive shells can start asynchronous children with INT ignored.
+    if [ "$signal" = INT ]; then kill -TERM "$worker" 2>/dev/null || :; fi
     wait "$worker" 2>/dev/null || :
   fi
   rm -rf "$WW_TMPDIR"
 }
 trap cleanup 0
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+trap 'cancel INT 130' INT
+trap 'cancel TERM 143' TERM
+trap 'cancel HUP 129' HUP
 try_openssl() {
   candidate=$1
   [ -x "$candidate" ] || return 1
@@ -147,7 +162,18 @@ if [ ! -e "$keys" ] && [ ! -L "$keys" ]; then
   printf '%s\n' "$key" > "$keys"
 fi
 chmod 700 "$verifier"
-WW_INSTALL_CALLER=${PPID:-0} "$verifier" install --bootstrap-channel "$channel" --ipfs-url "$api" --trusted-release-keys "$keys"
+# A foreground command defers shell traps. Wait on a tracked child instead.
+# The verifier opens /dev/tty itself for the optional PATH prompt.
+cancelled=0
+starting=true
+WW_INSTALL_CALLER=${PPID:-0} "$verifier" install --bootstrap-channel "$channel" --ipfs-url "$api" --trusted-release-keys "$keys" &
+worker=$!
+starting=false
+[ "$cancelled" = 0 ] || exit "$cancelled"
+status=0
+wait "$worker" || status=$?
+worker=
+[ "$status" = 0 ] || exit "$status"
 "$HOME/.ww/bin/ww" --version
 echo "Wetware installed successfully!"
 }
