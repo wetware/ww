@@ -56,6 +56,17 @@ private ownership receipt. It creates `~/.ww/identity` only for a fresh
 installation. Existing valid identity remains unchanged; malformed identity or
 missing identity in a recorded installation causes refusal.
 
+The preview installer creates a separate private Ed25519 caller key at
+`~/.ww/command-recipient` and saves its absolute path in `~/.ww/command-identity`.
+New files have mode 0600. A repeat installation reuses the configured key.
+If the configured file is missing or invalid, restore it from a private backup.
+The caller cannot use the Host key.
+
+The installer prints **Caller verifying key**. Run `ww install --check` to
+see it again. The JSON report exposes the public key as
+`caller_verifying_key`. Installation neither pins a Host nor grants access.
+The operator must [grant a specific Cell](tutorials/run-command.md) at boot.
+
 New packages also install `~/.ww/fhs/bin/welcome.wasm` when the signed
 descriptor declares it. The published v0.2.0 baseline omits this file.
 Its Host cannot read the extended descriptor. The shell installer needs
@@ -122,7 +133,7 @@ PATH edit, open a new terminal to use `ww boot`.
 
 | Command | Effect |
 |---|---|
-| `ww install --release <CID>` | Create the authenticated Host/FHS package and identity, or repair the exact recorded package. No service registration or publication. |
+| `ww install --release <CID>` | Create the authenticated Host/FHS package and separate identities, or repair the exact recorded package. No service registration or publication. |
 | `ww image upgrade [--release <CID>]` | Authenticate and update only the owned baseline FHS. No Host replacement or restart. |
 | `ww upgrade --release <CID>` | Authenticate native selection through `UpgradeCoordinator`; changed operations require an explicit timeout and supported managed service. |
 | `ww upgrade` | Resolve the configured release IPNS identity, authenticate selection and persist freshness floors, then use the same native coordinator. |
@@ -427,14 +438,17 @@ in place.
      mv "$HOME/.ww" "$backup/previous"
    ```
 
-4. Confirm the move succeeded. For an existing Host identity, restore only
-   the verified regular identity file before installing. Keep its mode
-   private. Skip this step for a new identity.
+4. Confirm the move succeeded. Restore the verified Host identity before
+   installing. Keep its mode private. Skip this command for a new Host.
 
    ```sh
    mkdir -m 700 "$HOME/.ww" &&
      install -m 600 "$backup/previous/identity" "$HOME/.ww/identity"
    ```
+
+   To retain the caller identity, restore its verified private key and
+   `command-identity` setting before installation. Check the absolute key
+   path. Keep both files private and outside the FHS.
 
 5. Run the public installer. Verify the release CID, version, readiness and
    intended Peer ID. Review private configuration and keys individually.

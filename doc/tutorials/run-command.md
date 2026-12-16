@@ -28,22 +28,16 @@ beyond the standard command grant.
 
 Use an installation with the named-command CLI, the matching kernel and
 `~/.ww/fhs/bin/welcome.wasm`. Keep Kubo running. Stop any quickstart Host
-that uses the same identity. Installation creates the Host identity but
-leaves command access disabled. The [v0.2.0 quickstart](first-host.md)
-predates named commands. For that release, use the [local file walkthrough](#get-the-demo-cell).
+that uses the same identity. The preview installer creates separate Host and
+caller identities. It grants no launch access. For the [v0.2.0 release](first-host.md),
+use the [local file walkthrough](#get-the-demo-cell).
 
-In terminal 1, create a separate recipient key once. Keep the key outside
-the FHS. Save the printed **Verifying key** for future boots.
+In terminal 1, replace `HEX` with the 64 hex digits from **Caller verifying key**
+in the installation output. To display the public key again, run
+`"$HOME/.ww/bin/ww" install --check`. Repeat the grant at each boot.
 
 ```sh
 export PATH="$HOME/.ww/bin:$PATH"
-ww keygen --output "$HOME/.ww/command-recipient"
-```
-
-Replace `HEX` with the 64 hex digits from **Verifying key**. Start the Host
-with the grant. PID0 selects the bundled file without a mount.
-
-```sh
 WW_COMMAND_RECIPIENT=HEX WW_COMMAND_IMAGE=/bin/welcome.wasm \
   ww boot --listen /ip4/127.0.0.1/tcp/32125 \
   --with-http-admin 127.0.0.1:32126 --http-listen 127.0.0.1:32180
@@ -54,15 +48,18 @@ machine, read the Peer ID from the admin listener you just started. If the
 port was already in use, stop here and choose free ports. For a remote
 Host, obtain the Peer ID from the operator over a trusted channel.
 
-In terminal 2, save the Host pin and recipient key path once. These commands
-replace any existing command defaults. Use a CLI that supports command defaults.
+In terminal 2, save the Host pin once. The installer already saved the
+caller key path. Keep existing settings if they point to the same Host.
 
 ```sh
 export PATH="$HOME/.ww/bin:$PATH"
-peer=$(curl -fsS http://127.0.0.1:32126/host/id)
-umask 077
-printf '%s\n' "/ip4/127.0.0.1/tcp/32125/p2p/$peer" > "$HOME/.ww/command-host"
-printf '%s\n' "$HOME/.ww/command-recipient" > "$HOME/.ww/command-identity"
+(
+  set -eC
+  umask 077
+  peer=$(curl -fsS http://127.0.0.1:32126/host/id)
+  test -n "$peer"
+  printf '%s\n' "/ip4/127.0.0.1/tcp/32125/p2p/$peer" > "$HOME/.ww/command-host"
+)
 ```
 
 In any directory, run the command. If you previously exported
