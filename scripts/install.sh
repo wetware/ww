@@ -248,6 +248,7 @@ reject_weak_point() {
 try_openssl() {
   candidate=$1
   [ -x "$candidate" ] || return 1
+  found_openssl=true
   version=$("$candidate" version 2>/dev/null) || return 1
   case "$version" in 'OpenSSL '*) version=${version#OpenSSL } ;; *) return 1 ;; esac
   major=${version%%.*}
@@ -269,6 +270,7 @@ try_openssl() {
 }
 
 select_openssl() {
+  found_openssl=false
   remaining_path=$PATH:
   while [ -n "$remaining_path" ]; do
     directory=${remaining_path%%:*}
@@ -285,14 +287,18 @@ select_openssl() {
       if try_openssl "$candidate_path"; then break; fi
     done
   fi
-  [ -n "$OPENSSL" ] || die "OpenSSL 3 or later with Ed25519 support is required" \
-    "Install OpenSSL or add its bin directory to PATH."
+  [ -n "$OPENSSL" ] && return 0
+  if "$found_openssl"; then
+    die "Incompatible OpenSSL. Wetware needs OpenSSL 3 or later with Ed25519 verification." \
+      "Put a compatible openssl on PATH and rerun the installer."
+  fi
+  die "OpenSSL not found." \
+    "Install OpenSSL 3 or later with Ed25519 support, add its bin directory to PATH and rerun the installer."
 }
 
 verify_manifest() {
   manifest=$1
   signature=$2
-  select_openssl
   [ -f "$manifest" ] && [ -s "$manifest" ] || die "Missing release manifest"
   [ "$(wc -c < "$manifest")" -le 1048576 ] || die "Release manifest exceeds 1 MiB"
   [ -f "$signature" ] && [ "$(wc -c < "$signature")" -eq 64 ] || die "Missing or malformed Ed25519 signature"
@@ -501,6 +507,7 @@ fi
 if [ -n "$VERIFY_MANIFEST" ] || [ -n "$VERIFY_SIGNATURE" ]; then
   [ -n "$VERIFY_MANIFEST" ] && [ -n "$VERIFY_SIGNATURE" ] && [ -z "$RELEASE_CID" ] || die "Verification requires manifest and signature only"
   WW_TMPDIR=$(mktemp -d)
+  select_openssl
   verify_manifest "$VERIFY_MANIFEST" "$VERIFY_SIGNATURE"
   exit 0
 fi
@@ -529,17 +536,26 @@ case "$ARCH" in
   *) die "Unsupported architecture: $ARCH" "Supported: x86_64, aarch64" ;;
 esac
 
-# --- Check IPFS ---
-if ! command -v ipfs >/dev/null 2>&1; then
-  die "IPFS not found" \
-    "Wetware requires IPFS.  Install Kubo:" \
-    "  https://docs.ipfs.tech/install/"
-fi
+# Check local prerequisites before signed discovery or explicit release fetches.
+WW_TMPDIR=$(mktemp -d)
+select_openssl
+command -v python3 >/dev/null 2>&1 || die "Python 3 not found." \
+  "Install Python 3, put python3 on PATH and rerun the installer."
+command -v ipfs >/dev/null 2>&1 || die "Kubo not found." \
+  "Download and install Kubo from https://docs.ipfs.tech/install/command-line/#install-official-binary-distributions" \
+  "Put ipfs on PATH and rerun the installer."
 
+# Probe the configured daemon first. A working remote API needs no local repo.
 if ! fetch_bounded 1048576 swarm peers >/dev/null 2>&1; then
-  die "IPFS is unavailable or offline" \
-    "Start IPFS Desktop or run: ipfs daemon" \
-    "Check your Kubo connection and try again."
+  repo=${IPFS_PATH:-"$HOME/.ipfs"}
+  if [ ! -e "$repo/config" ] && [ ! -e "$repo/api" ]; then
+    die "Kubo repository is not initialized at $repo." \
+      "Check IPFS_PATH. For a new repository, run: ipfs init --empty-repo" \
+      "Start ipfs daemon in another terminal, wait for 'Daemon is ready' and rerun the installer."
+  fi
+  die "Cannot reach the Kubo daemon." \
+    "Start IPFS Desktop or run ipfs daemon in another terminal." \
+    "Wait for 'Daemon is ready', check ipfs swarm peers and rerun the installer."
 fi
 
 # --- Header ---
@@ -550,7 +566,6 @@ else
 fi
 
 # --- Select immutable release ---
-WW_TMPDIR=$(mktemp -d)
 expected_channel=""
 if [ -z "$RELEASE_CID" ]; then
   expected_channel=$RELEASE_IPNS
@@ -1045,7 +1060,8 @@ def matches_caller(shell_path):
 
 
 def consent(destination):
-    if (sys.argv[1] != "interactive" or not all(os.isatty(fd) for fd in (1, 2))
+    if (os.environ.get("WW_CONFIGURE_PATH") != "1"
+            or sys.argv[1] != "interactive" or not all(os.isatty(fd) for fd in (1, 2))
             or os.environ.get("TERM", "dumb") == "dumb"
             or any(key in os.environ for key in ("CI", "NONINTERACTIVE", "WW_NONINTERACTIVE"))):
         return False

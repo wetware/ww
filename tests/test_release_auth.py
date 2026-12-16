@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -536,7 +537,7 @@ exit 0
                 self.env.update(TEST_OS=os_name, TEST_ARCH=arch)
                 self.auto_install(installer, success=True)
                 transport = self.transport.read_text().splitlines()
-                self.assertIn(f'name get {RELEASE_NAME}', transport)
+                self.assertEqual(transport[:2], ['swarm peers', f'name get {RELEASE_NAME}'])
                 self.assertIn(f'cat /ipfs/{self.release_cid}/bin/ww/{path}/ww --progress=false', transport)
                 calls = self.calls.read_text().splitlines()
                 self.assertEqual(calls, ['--version'])
@@ -610,6 +611,11 @@ exit 0
         for name in ('CI', 'NO_COLOR', 'NONINTERACTIVE', 'WW_NONINTERACTIVE', 'ZDOTDIR'):
             env.pop(name, None)
         config = self.home / '.zshrc'
+        output = piped_terminal(env, timeout=30)
+        self.assertIn('Wetware installed successfully!', output)
+        self.assertNotIn('Add Wetware to your shell PATH?', output)
+        self.assertFalse(config.exists())
+        env['WW_CONFIGURE_PATH'] = '1'
         for name in ('accepted', 'bash-with-tcsh', 'declined', 'already-on-path', 'noninteractive'):
             with self.subTest(name=name):
                 config.write_bytes(b'# existing config')
@@ -837,13 +843,77 @@ exec "$TEST_ORIGINAL_IPFS" "$@"
         self.auto_install(installer, '--verify-manifest', str(self.manifest),
                           '--signature', str(self.signature))
 
-    def test_automatic_discovery_requires_kubo_and_supported_platform(self):
-        installer = self.automatic_fixture()
+    def test_openssl_lookup_before_kubo(self):
+        installer = self.isolated_installer()
         self.env['TEST_ID_STATUS'] = '1'
-        result = self.auto_install(installer)
-        self.assertIn('IPFS is unavailable or offline', result.stderr)
-        self.assertEqual(['swarm peers'], self.transport.read_text().splitlines())
-        self.transport.unlink()
+        self.script('openssl', "echo 'LibreSSL 3.3.6'")
+        real = shutil.which('openssl')
+        for prefix in ('usr', 'opt/local/libexec/openssl3', 'brew/opt/openssl@3'):
+            with self.subTest(prefix=prefix):
+                directory = self.root / prefix / 'bin'
+                directory.mkdir(parents=True)
+                (directory / 'openssl').symlink_to(real)
+                if prefix.startswith('brew/'):
+                    self.env['PATH'] = str(self.stubs)
+                    self.script('brew', """[ "$*" = "--prefix openssl@3" ] || exit 1
+echo "$TEST_PREFIX" """)
+                    self.env['TEST_PREFIX'] = str(directory.parent)
+                else:
+                    self.env['PATH'] = os.pathsep.join((str(self.stubs), str(directory)))
+                self.auto_install(installer)
+                self.assertEqual(self.transport.read_text().splitlines(), ['swarm peers'])
+                self.transport.unlink()
+
+    def isolated_installer(self):
+        installer = self.automatic_fixture()
+        # Isolate PATH and Homebrew fallbacks even on developer machines.
+        script = installer.read_text()
+        for prefix in ('/opt/homebrew', '/usr/local'):
+            script = script.replace(prefix + '/opt/openssl@3', str(self.root / 'absent'))
+        installer.write_text(script)
+        for name in ('sh', 'mktemp', 'rm', 'python3'):
+            (self.stubs / name).symlink_to(shutil.which(name))
+        self.env['PATH'] = str(self.stubs)
+        return installer
+
+    def test_prerequisites_stop_before_discovery(self):
+        installer = self.isolated_installer()
+        repo = self.root / 'custom-repo'
+        self.env['IPFS_PATH'] = str(repo)
+        self.env['TEST_ID_STATUS'] = '1'
+
+        def check(message, fix, calls=()):
+            result = self.auto_install(installer)
+            self.assertIn(message, result.stderr)
+            self.assertIn(fix, result.stderr)
+            self.assertIn('rerun', result.stderr)
+            self.assertNotIn('Resolving signed release', result.stderr)
+            actual = self.transport.read_text().splitlines() if self.transport.exists() else []
+            self.assertEqual(actual, list(calls))
+            self.transport.unlink(missing_ok=True)
+            self.assertFalse(self.verifier_calls.exists())
+            self.assertFalse((self.home / '.ww').exists())
+
+        check('OpenSSL not found', 'Install OpenSSL 3')
+        self.script('openssl', "echo 'LibreSSL 3.3.6'")
+        check('Incompatible OpenSSL', 'Ed25519')
+        self.script('openssl', """if [ "$1" = version ]; then echo 'OpenSSL 3.0.0'; fi
+exit 0""")
+        check('Incompatible OpenSSL', 'Ed25519')
+        (self.stubs / 'openssl').unlink()
+        (self.stubs / 'openssl').symlink_to(shutil.which('openssl'))
+        ipfs = self.stubs / 'ipfs'
+        saved = ipfs.rename(self.root / 'ipfs')
+        check('Kubo not found', 'https://docs.ipfs.tech/install/command-line/')
+        saved.rename(ipfs)
+        check('Kubo repository is not initialized', 'ipfs init --empty-repo', ['swarm peers'])
+        self.assertFalse(repo.exists())
+        repo.mkdir()
+        (repo / 'config').touch()
+        check('Cannot reach the Kubo daemon', 'ipfs daemon', ['swarm peers'])
+
+    def test_automatic_discovery_requires_supported_platform(self):
+        installer = self.automatic_fixture()
         self.env.update(TEST_ID_STATUS='0', TEST_ARCH='riscv64')
         result = self.auto_install(installer)
         self.assertIn('Unsupported architecture', result.stderr)

@@ -77,7 +77,7 @@ class InstallerPath(unittest.TestCase):
         (self.bin / 'ww').chmod(0o700)
         self.script_path = root / 'post-install.sh'
         self.script_path.write_text(self.script)
-        self.env = dict(PATH=os.environ['PATH'], HOME=str(self.home),
+        self.env = dict(PATH=os.environ['PATH'], HOME=str(self.home), WW_CONFIGURE_PATH='1',
                         SHELL='/bin/zsh', TERM='xterm', INSTALL_TEST=str(self.script_path))
 
     def install(self, *, answer=None, tty=True, interactive_caller=True, timeout=5, **env):

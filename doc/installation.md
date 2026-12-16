@@ -15,6 +15,15 @@ running daemon, Python 3, and OpenSSL 3.x or 4.x. Use a Kubo version that suppor
 `openssl version` if the system provides LibreSSL. When selected, the R1 Linux
 verifier requires glibc 2.39 on ARM64 and glibc 2.38 on x86-64.
 
+Before release discovery or an explicit release download, the preview installer
+tests OpenSSL with a valid and an invalid Ed25519 signature. It then checks
+for Python 3, the Kubo CLI and a working `ipfs swarm peers` command.
+An empty peer list passes the daemon check. If a check fails, the installer
+exits nonzero. Apply the printed fix and rerun the same command.
+For a new Kubo repository, run `ipfs init --empty-repo`. Start `ipfs daemon`
+in another terminal and wait for `Daemon is ready`. Check `IPFS_PATH` before
+initializing a repository if you already use Kubo.
+
 The installer fetches the signed record for the fixed `ww-release` IPNS
 identity with `ipfs name get`. Local Kubo inspects the signature and validity
 against that identity. Only a direct immutable release CID is eligible.
@@ -95,10 +104,13 @@ transfer stops its worker and the shell removes the staging directory.
 ## Find `ww` on PATH
 
 After a successful installation, `scripts/install.sh` checks whether `~/.ww/bin` is
-on `PATH`. If the directory is missing, an interactive installation can offer
-to update a startup file for your shell. The prompt reads from the controlling
-terminal, including when the script arrives through a pipe. Press Enter to
-decline. The prompt requires a foreground job started by a shell with job
+on `PATH`. The preview installer prints setup instructions without prompting
+or editing startup files by default. To request the existing optional prompt,
+set `WW_CONFIGURE_PATH=1` for the installer shell. If the directory is
+missing, the installer can offer to update a startup file for your shell.
+The prompt reads from the controlling terminal, including when the script
+arrives through a pipe. Press Enter to decline.
+The prompt requires a foreground job started by a shell with job
 control. A 15-second timeout or end of input also declines. Set
 `WW_NONINTERACTIVE=1` to suppress the prompt in automation.
 
