@@ -1,3 +1,6 @@
+pub(crate) mod arena;
+use arena::*;
+
 pub type Span = std::ops::Range<usize>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,40 +26,151 @@ pub enum Parameter {
     Unit(Span),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Definition {
+/// Owns the syntax of a complete file, including local definitions.
+#[derive(Debug)]
+pub struct File {
+    pub(crate) arena: Arena,
+    pub(crate) roots: Vec<DefId>,
+}
+
+impl File {
+    /// Top-level definitions in source order.
+    pub fn definitions(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Definition<'_>> + DoubleEndedIterator {
+        self.roots.iter().map(|&id| self.arena.definition(id))
+    }
+}
+
+/// Owns the syntax of one phrase independently of the source string.
+/// Keep this owner alive while inspecting the borrowed root.
+///
+/// ```compile_fail,E0597
+/// let root = {
+///     let parsed = glia_frontend::parse_phrase("x").unwrap();
+///     parsed.root()
+/// };
+/// drop(root);
+/// ```
+#[derive(Debug)]
+pub struct ParsedPhrase {
+    pub(crate) arena: Arena,
+    pub(crate) root: Root,
+}
+
+impl ParsedPhrase {
+    pub fn root(&self) -> Phrase<'_> {
+        match self.root {
+            Root::Definition(id) => Phrase::Definition(self.arena.definition(id)),
+            Root::Expression(id) => Phrase::Expression(self.arena.expr(id)),
+        }
+    }
+}
+
+pub enum Phrase<'a> {
+    Definition(Definition<'a>),
+    Expression(Expr<'a>),
+}
+
+pub struct Definition<'a> {
     pub span: Span,
-    pub binder: Binder,
-    pub parameters: Vec<Parameter>,
+    pub binder: &'a Binder,
+    pub parameters: &'a [Parameter],
     pub pure: Option<Span>,
-    pub body: Expr,
+    pub body: Expr<'a>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Phrase {
-    Definition(Definition),
-    Expression(Expr),
+impl Arena {
+    fn definition(&self, id: DefId) -> Definition<'_> {
+        let def = &self[id];
+        Definition {
+            span: def.span.clone(),
+            binder: &def.binder,
+            parameters: &def.parameters,
+            pure: def.pure.clone(),
+            body: self.expr(def.body),
+        }
+    }
+
+    fn expr(&self, id: ExprId) -> Expr<'_> {
+        Expr { arena: self, id }
+    }
 }
 
-pub type Expr = Spanned<Expression>;
+/// A handle borrows its own arena. Callers never supply a table or raw index.
+#[derive(Clone, Copy)]
+pub struct Expr<'a> {
+    arena: &'a Arena,
+    id: ExprId,
+}
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Expression {
-    Name(Name),
+impl<'a> Expr<'a> {
+    pub fn span(self) -> Span {
+        self.arena[self.id].span.clone()
+    }
+
+    /// Inspect one level without allocating or descending into children.
+    pub fn kind(self) -> Expression<'a> {
+        use Expression::*;
+        let arena = self.arena;
+        match &arena[self.id].value {
+            Node::Name(n) => Name(&arena[*n]),
+            Node::Integer(i) => Integer(*i),
+            Node::Unit => Unit,
+            Node::Group(e) => Group(arena.expr(*e)),
+            Node::Pair(l, r) => Pair(arena.expr(*l), arena.expr(*r)),
+            Node::Let(d, e) => Let(arena.definition(*d), arena.expr(*e)),
+            Node::Func(params, e) => Func(params, arena.expr(*e)),
+            Node::Perform(n, e) => Perform(&arena[*n], arena.expr(*e)),
+            Node::Apply(f, args) => Apply(arena.expr(*f), Arguments { arena, args }),
+            Node::Negate(signs, e) => Negate(signs, arena.expr(*e)),
+            Node::Infix(first, rest) => Infix(arena.expr(*first), Terms { arena, rest }),
+        }
+    }
+}
+
+pub enum Expression<'a> {
+    Name(&'a Name),
     Integer(i32),
     Unit,
-    Group(Box<Expr>),
-    Pair(Box<Expr>, Box<Expr>),
-    Let(Box<Definition>, Box<Expr>),
-    Func(Vec<Parameter>, Box<Expr>),
-    Perform(Name, Box<Expr>),
+    Group(Expr<'a>),
+    Pair(Expr<'a>, Expr<'a>),
+    Let(Definition<'a>, Expr<'a>),
+    Func(&'a [Parameter], Expr<'a>),
+    Perform(&'a Name, Expr<'a>),
     /// Apply one argument at a time in source order.
-    Apply(Box<Expr>, Vec<Expr>),
+    Apply(Expr<'a>, Arguments<'a>),
     /// Prefix signs in source order, applied from right to left.
-    Negate(Vec<Span>, Box<Expr>),
-    /// Left fold at one precedence level. Flat chains avoid recursive
-    /// traversal and drop for long sequences of operators.
-    Infix(Box<Expr>, Vec<(Spanned<Operator>, Expr)>),
+    Negate(&'a [Span], Expr<'a>),
+    /// Left fold at one precedence level.
+    Infix(Expr<'a>, Terms<'a>),
+}
+
+pub struct Arguments<'a> {
+    arena: &'a Arena,
+    args: &'a [ExprId],
+}
+
+impl<'a> Arguments<'a> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Expr<'a>> + DoubleEndedIterator + 'a {
+        let arena = self.arena;
+        self.args.iter().map(move |&id| arena.expr(id))
+    }
+}
+
+pub struct Terms<'a> {
+    arena: &'a Arena,
+    rest: &'a [(Spanned<Operator>, ExprId)],
+}
+
+impl<'a> Terms<'a> {
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&'a Spanned<Operator>, Expr<'a>)> + DoubleEndedIterator + 'a
+    {
+        let arena = self.arena;
+        self.rest.iter().map(move |(op, id)| (op, arena.expr(*id)))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,4 +200,76 @@ pub struct Effect {
     pub span: Span,
     pub name: Identifier,
     pub argument: Option<Identifier>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Build nested "let x = <previous> in x" directly, beyond the parser guard.
+    fn nested(arena: &mut Arena, depth: usize) -> ExprId {
+        let center = depth * "let x = ".len();
+        let mut body = arena.push(center..center + 2, Node::Unit);
+        for i in 1..=depth {
+            let start = center - i * "let x = ".len();
+            let end = center + 2 + i * " in x".len();
+            let def = arena.define(Def {
+                span: start..arena[body].span.end,
+                binder: Binder {
+                    span: start + 4..start + 5,
+                    value: Some("x".into()),
+                },
+                parameters: vec![],
+                pure: None,
+                body,
+            });
+            let name = arena.name(Name {
+                module: None,
+                member: Identifier {
+                    span: end - 1..end,
+                    value: "x".into(),
+                },
+            });
+            let use_site = arena.push(end - 1..end, Node::Name(name));
+            body = arena.push(start..end, Node::Let(def, use_site));
+        }
+        body
+    }
+
+    #[test]
+    fn deep_traversal_and_drop_on_a_small_stack() {
+        const DEPTH: usize = 20_000;
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let mut arena = Arena::default();
+                let root = Root::Expression(nested(&mut arena, DEPTH));
+                let phrase = ParsedPhrase { arena, root };
+                let Phrase::Expression(mut expr) = phrase.root() else {
+                    panic!()
+                };
+                for i in (1..=DEPTH).rev() {
+                    let Expression::Let(def, use_site) = expr.kind() else {
+                        panic!()
+                    };
+                    let Expression::Name(name) = use_site.kind() else {
+                        panic!()
+                    };
+                    assert_eq!(def.span.start, (DEPTH - i) * "let x = ".len());
+                    assert_eq!(name.member.span, use_site.span());
+                    assert_eq!(use_site.span().end, expr.span().end);
+                    expr = def.body;
+                }
+                assert!(matches!(expr.kind(), Expression::Unit));
+                drop(phrase);
+
+                // A failed parse can leave a complete subtree without a root.
+                let mut partial = Arena::default();
+                nested(&mut partial, DEPTH);
+                drop(partial);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

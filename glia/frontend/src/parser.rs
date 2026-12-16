@@ -1,35 +1,42 @@
 use crate::lexer::{self, Token};
+use crate::syntax::arena::*;
 use crate::syntax::*;
 use crate::{Diagnostic, DiagnosticKind};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
 /// Parse zero or more definitions. Entry-point checks belong to the checker.
-pub fn parse_file(source: &str) -> Result<Vec<Definition>> {
+pub fn parse_file(source: &str) -> Result<File> {
     let mut parser = Parser::new(source);
     let mut definitions = Vec::new();
     while !parser.at("") {
         definitions.push(parser.definition()?);
     }
-    Ok(definitions)
+    Ok(File {
+        arena: parser.arena,
+        roots: definitions,
+    })
 }
 
 /// Parse exactly one definition or expression.
-pub fn parse_phrase(source: &str) -> Result<Phrase> {
+pub fn parse_phrase(source: &str) -> Result<ParsedPhrase> {
     let mut parser = Parser::new(source);
     let phrase = if parser.at("let") {
         // A definition and a local binding share a prefix through the RHS.
         let definition = parser.definition()?;
         if parser.at("in") {
-            Phrase::Expression(parser.local(definition)?)
+            Root::Expression(parser.local(definition)?)
         } else {
-            Phrase::Definition(definition)
+            Root::Definition(definition)
         }
     } else {
-        Phrase::Expression(parser.expr()?)
+        Root::Expression(parser.expr()?)
     };
     parser.expect("", "end of phrase")?;
-    Ok(phrase)
+    Ok(ParsedPhrase {
+        arena: parser.arena,
+        root: phrase,
+    })
 }
 
 /// Parse the operation declarations selected by the caller.
@@ -47,6 +54,7 @@ struct Parser<'a> {
     token: Token<'a>,
     end: usize,
     depth: usize,
+    arena: Arena,
 }
 
 impl<'a> Parser<'a> {
@@ -56,6 +64,7 @@ impl<'a> Parser<'a> {
             token: lexer::next(source, 0),
             end: 0,
             depth: 0,
+            arena: Arena::default(),
         }
     }
 
@@ -136,7 +145,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn definition(&mut self) -> Result<Definition> {
+    fn definition(&mut self) -> Result<DefId> {
         let start = self.expect("let", "`let` to start a definition")?.start;
         let binder = self.binder()?;
         let parameters = self.parameters()?;
@@ -146,26 +155,25 @@ impl<'a> Parser<'a> {
         let pure = self.take("!pure");
         self.expect("=", "`=` before the definition body")?;
         let body = self.expr()?;
-        Ok(Definition {
+        Ok(self.arena.define(Def {
             span: start..self.end,
             binder,
             parameters,
             pure,
             body,
-        })
+        }))
     }
 
-    fn local(&mut self, definition: Definition) -> Result<Expr> {
+    fn local(&mut self, definition: DefId) -> Result<ExprId> {
         self.expect("in", "`in` after the local definition")?;
-        let start = definition.span.start;
+        let start = self.arena[definition].span.start;
         let body = self.expr()?;
-        Ok(Expr {
-            span: start..self.end,
-            value: Expression::Let(Box::new(definition), Box::new(body)),
-        })
+        Ok(self
+            .arena
+            .push(start..self.end, Node::Let(definition, body)))
     }
 
-    fn expr(&mut self) -> Result<Expr> {
+    fn expr(&mut self) -> Result<ExprId> {
         // Bound recursive descent independently of file length or chain length.
         if self.depth >= 64 {
             return Err(Diagnostic::new(
@@ -189,10 +197,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect("->", "`->` after function parameters")?;
                 let body = self.expr()?;
-                Expr {
-                    span: start..self.end,
-                    value: Expression::Func(params, Box::new(body)),
-                }
+                self.arena.push(start..self.end, Node::Func(params, body))
             }
             _ => self.sum()?,
         };
@@ -200,7 +205,7 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    fn sum(&mut self) -> Result<Expr> {
+    fn sum(&mut self) -> Result<ExprId> {
         let first = self.product()?;
         let mut rest = Vec::new();
         while self.at("+") || self.at("-") {
@@ -217,10 +222,10 @@ impl<'a> Parser<'a> {
                 self.product()?,
             ));
         }
-        Ok(infix(first, rest))
+        Ok(self.infix(first, rest))
     }
 
-    fn product(&mut self) -> Result<Expr> {
+    fn product(&mut self) -> Result<ExprId> {
         let first = self.unary()?;
         let mut rest = Vec::new();
         while let Some(span) = self.take("*") {
@@ -232,10 +237,18 @@ impl<'a> Parser<'a> {
                 self.unary()?,
             ));
         }
-        Ok(infix(first, rest))
+        Ok(self.infix(first, rest))
     }
 
-    fn unary(&mut self) -> Result<Expr> {
+    fn infix(&mut self, first: ExprId, rest: Vec<(Spanned<Operator>, ExprId)>) -> ExprId {
+        if rest.is_empty() {
+            return first;
+        }
+        let start = self.arena[first].span.start;
+        self.arena.push(start..self.end, Node::Infix(first, rest))
+    }
+
+    fn unary(&mut self) -> Result<ExprId> {
         let mut signs = Vec::new();
         while let Some(span) = self.take("-") {
             signs.push(span);
@@ -252,21 +265,19 @@ impl<'a> Parser<'a> {
         };
         match signs.first() {
             None => Ok(expr),
-            Some(sign) => Ok(Expr {
-                span: sign.start..self.end,
-                value: Expression::Negate(signs, Box::new(expr)),
-            }),
+            Some(sign) => Ok(self
+                .arena
+                .push(sign.start..self.end, Node::Negate(signs, expr))),
         }
     }
 
-    fn apply(&mut self) -> Result<Expr> {
+    fn apply(&mut self) -> Result<ExprId> {
         let callee = if let Some(keyword) = self.take("perform") {
             let name = self.name()?;
+            let name = self.arena.name(name);
             let arg = self.atom()?;
-            Expr {
-                span: keyword.start..self.end,
-                value: Expression::Perform(name, Box::new(arg)),
-            }
+            self.arena
+                .push(keyword.start..self.end, Node::Perform(name, arg))
         } else {
             self.atom()?
         };
@@ -277,13 +288,13 @@ impl<'a> Parser<'a> {
         while self.token.starts_atom() {
             args.push(self.atom()?);
         }
-        Ok(Expr {
-            span: callee.span.start..self.end,
-            value: Expression::Apply(Box::new(callee), args),
-        })
+        Ok(self.arena.push(
+            self.arena[callee].span.start..self.end,
+            Node::Apply(callee, args),
+        ))
     }
 
-    fn integer(&mut self, sign: Option<Span>) -> Result<Expr> {
+    fn integer(&mut self, sign: Option<Span>) -> Result<ExprId> {
         let digits = self.bump();
         let start = sign.as_ref().map_or(digits.span.start, |s| s.start);
         let span = start..self.end;
@@ -301,27 +312,25 @@ impl<'a> Parser<'a> {
                     "an i32 literal in -2147483648..=2147483647",
                 )
             })?;
-        Ok(Expr {
-            span,
-            value: Expression::Integer(value),
-        })
+        Ok(self.arena.push(span, Node::Integer(value)))
     }
 
-    fn atom(&mut self) -> Result<Expr> {
+    fn atom(&mut self) -> Result<ExprId> {
         let start = self.token.span.start;
         let value = if self.token.identifier() {
-            Expression::Name(self.name()?)
+            let name = self.name()?;
+            Node::Name(self.arena.name(name))
         } else if self.token.decimal() {
             return self.integer(None);
         } else if self.take("(").is_some() {
             if self.take(")").is_some() {
-                Expression::Unit
+                Node::Unit
             } else {
-                let first = Box::new(self.expr()?);
+                let first = self.expr()?;
                 let value = if self.take(",").is_some() {
-                    Expression::Pair(first, Box::new(self.expr()?))
+                    Node::Pair(first, self.expr()?)
                 } else {
-                    Expression::Group(first)
+                    Node::Group(first)
                 };
                 self.expect(")", "`)` to close the expression")?;
                 value
@@ -329,10 +338,7 @@ impl<'a> Parser<'a> {
         } else {
             return Err(self.error("an operand (name, integer or parenthesized expression)"));
         };
-        Ok(Expr {
-            span: start..self.end,
-            value,
-        })
+        Ok(self.arena.push(start..self.end, value))
     }
 
     fn operation(&mut self) -> Result<Operation> {
@@ -389,15 +395,5 @@ impl<'a> Parser<'a> {
             option,
             name: self.identifier()?,
         })
-    }
-}
-
-fn infix(first: Expr, rest: Vec<(Spanned<Operator>, Expr)>) -> Expr {
-    match rest.last() {
-        None => first,
-        Some((_, last)) => Expr {
-            span: first.span.start..last.span.end,
-            value: Expression::Infix(Box::new(first), rest),
-        },
     }
 }

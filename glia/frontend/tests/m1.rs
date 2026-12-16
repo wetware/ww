@@ -10,9 +10,9 @@ macro_rules! accepts {
                 $file,
                 ".glia"
             ));
-            let definitions = parse_file(source).unwrap();
+            let file = parse_file(source).unwrap();
             assert_eq!(
-                definitions.last().unwrap().span.end,
+                file.definitions().next_back().unwrap().span.end,
                 source.trim_end().len()
             );
         }
