@@ -328,3 +328,41 @@ fn late_error_after_a_complete_definition_keeps_the_first_diagnostic() {
         Integer(7)
     ));
 }
+
+#[test]
+fn nested_definitions_require_in_before_a_phrase_can_end() {
+    for source in [
+        "let x = let y = 1 @",
+        "let x = func z -> let y = z @",
+        "let x = let y = let z = 1 in z @",
+    ] {
+        for error in [
+            parse_file(source).unwrap_err(),
+            parse_phrase(source).unwrap_err(),
+        ] {
+            assert_eq!(error.kind, DiagnosticKind::Syntax);
+            assert_eq!(error.span, source.len() - 1..source.len());
+            assert!(error.expected.contains("`in`"), "{source}: {error}");
+            assert!(
+                !error.expected.contains("end of phrase"),
+                "{source}: {error}"
+            );
+        }
+    }
+
+    let error = parse_phrase("let x = 1 in let y = x @").unwrap_err();
+    assert!(error.expected.contains("`in`"));
+    assert!(!error.expected.contains("end of phrase"));
+
+    for source in ["let x = 1", "let x = let y = 1 in y"] {
+        assert!(matches!(
+            parse_phrase(source).unwrap().root(),
+            Phrase::Definition(_)
+        ));
+        let error = parse_phrase(&format!("{source} @")).unwrap_err();
+        assert!(
+            error.expected.contains("end of phrase"),
+            "{source}: {error}"
+        );
+    }
+}

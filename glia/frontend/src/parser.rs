@@ -51,10 +51,15 @@ pub fn parse_phrase(source: &str) -> Result<ParsedPhrase, Diagnostic> {
 
 fn parse(source: &str, mode: Token<'static>) -> Result<(Arena, Parsed), Diagnostic> {
     let mut arena = Arena::default();
+    let phrase = matches!(mode, Token::Phrase);
     let input = std::iter::once(Ok((0, mode, 0))).chain(tokens(source, false)?);
     let parsed = grammar::InputParser::new()
         .parse(source, &mut arena, input)
-        .map_err(|error| report(source, error, source_hint))?;
+        .map_err(|error| {
+            report(source, error, |expected, prefix| {
+                source_hint(expected, phrase.then_some(prefix))
+            })
+        })?;
     Ok((arena, parsed))
 }
 
@@ -62,7 +67,7 @@ fn parse(source: &str, mode: Token<'static>) -> Result<(Arena, Parsed), Diagnost
 pub fn parse_prelude(source: &str) -> Result<Vec<Operation>, Diagnostic> {
     prelude::PreludeParser::new()
         .parse(tokens(source, true)?)
-        .map_err(|error| report(source, error, prelude_hint))
+        .map_err(|error| report(source, error, |expected, _| prelude_hint(expected)))
 }
 
 type Lexeme<'a> = Result<(usize, Token<'a>, usize), Failure>;
@@ -194,7 +199,11 @@ fn infix(
     }
 }
 
-fn report(source: &str, error: Error<'_>, hint: fn(&[String]) -> &'static str) -> Diagnostic {
+fn report(
+    source: &str,
+    error: Error<'_>,
+    hint: impl FnOnce(&[String], &str) -> &'static str,
+) -> Diagnostic {
     use DiagnosticKind::*;
     let (kind, span, expected) = match error {
         ParseError::User { error } => match error {
@@ -209,9 +218,9 @@ fn report(source: &str, error: Error<'_>, hint: fn(&[String]) -> &'static str) -
         ParseError::UnrecognizedToken {
             token: (l, _, r),
             expected,
-        } => (Syntax, l..r, hint(&expected)),
+        } => (Syntax, l..r, hint(&expected, &source[..l])),
         ParseError::UnrecognizedEof { expected, .. } => {
-            (Syntax, source.len()..source.len(), hint(&expected))
+            (Syntax, source.len()..source.len(), hint(&expected, source))
         }
         ParseError::ExtraToken { token: (l, _, r) } => (Syntax, l..r, "end of input"),
         ParseError::InvalidToken { location } => (Syntax, location..location, "a valid token"),
@@ -219,15 +228,41 @@ fn report(source: &str, error: Error<'_>, hint: fn(&[String]) -> &'static str) -
     Diagnostic::new(kind, source, span, expected)
 }
 
+// LALRPOP lists viable terminals but omits EOF. When `in` is viable,
+// only the opening `let` of a phrase can also end as a definition.
+// Scan the accepted prefix on this error path only, without building syntax.
+fn at_outer_definition(prefix: &str) -> bool {
+    let first = lexer::next(prefix, 0);
+    if first.value != "let" {
+        return false;
+    }
+    let mut offset = first.span.end;
+    let mut pending = 1;
+    loop {
+        let token = lexer::next(prefix, offset);
+        match token.value {
+            "" => return pending == 1,
+            "let" => pending += 1,
+            "in" if pending == 1 => return false,
+            "in" => pending -= 1,
+            _ => {}
+        }
+        offset = token.span.end;
+    }
+}
+
 // Translate the viable terminals as a set. No generated names or raw
 // terminal lists escape through Diagnostic.
-fn source_hint(expected: &[String]) -> &'static str {
+fn source_hint(expected: &[String], phrase_prefix: Option<&str>) -> &'static str {
     let has = |s: &str| expected.iter().any(|e| e.trim_matches('"') == s);
     if has("in") {
-        return if has("*") {
+        if !has("*") {
+            return "`in` after the local definition";
+        }
+        return if phrase_prefix.is_some_and(at_outer_definition) {
             "an expression continuation, `in` after a local definition or end of phrase"
         } else {
-            "`in` after the local definition"
+            "an expression continuation or `in` after the local definition"
         };
     }
     if has("=") {
