@@ -201,9 +201,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Add a test-only ARM64 bootstrap for fresh installs without Python.
   The public installer and its verifier pins remain unchanged.
+- On macOS, the preview installer can add `~/.ww/bin` to an existing
+  `~/.zshrc` with your consent. Set `WW_CONFIGURE_PATH=1` for the installer,
+  answer `y` and open a new terminal (#1028).
 - Create a private caller key on install and reuse it on rerun. Keep the
-  Host identity separate. Launching a Cell still requires an explicit grant
-  for that caller and Cell (#1026).
+  Host identity separate (#1026).
+- On a fresh preview install with no saved Host setting, pin the local Host
+  and grant the installed caller access only to the authenticated bundled
+  `welcome` Cell. Run `ww boot`, then `ww run welcome` in another terminal.
+  The grant survives Host restarts and reinstall. A change to the kernel
+  or welcome bytes disables it. Explicit settings take precedence (#1028).
 - Save the default Host multiaddr with its Peer ID in `~/.ww/command-host`
   and the recipient key path in `~/.ww/command-identity`. `ww run` still
   requires a Host grant. Each command environment variable overrides its file.
