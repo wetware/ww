@@ -63,9 +63,7 @@ pub async fn test(
     driver: &executor::Client,
     assembler: &executor::Client,
 ) {
-    if std::env::var_os("GLIA_STDIN_PROBE").is_some() {
-        stdin::test(pool.runtime_engine(), runtime, driver, assembler).await;
-    }
+    stdin::test(pool.runtime_engine(), runtime, driver, assembler).await;
     let byte = bulk::fixture(1);
     let handle = byte.replace("call $send", "call $send i32.const 1 i32.ne");
     // The provider must honor the minimum, allow growth to the maximum
@@ -110,26 +108,12 @@ pub async fn test(
         let component = build(driver, assembler, "core", source).await.unwrap();
         fs::write(format!("{path}.wasm"), &component).unwrap();
         assert_eq!(wat::parse_bytes(&wat).unwrap(), component);
-        let mut imports = Vec::new();
-        let mut memories = 0;
-        for payload in wasmparser::Parser::new(0).parse_all(&component) {
-            let payload = payload.unwrap();
-            if let wasmparser::Payload::MemorySection(section) = payload {
-                memories += section.count();
-            } else if let wasmparser::Payload::ComponentImportSection(section) = payload {
-                imports.extend(section.into_iter().map(|item| item.unwrap().name.name));
-            } else if let wasmparser::Payload::ComponentExportSection(exports) = payload {
-                for export in exports {
-                    assert_eq!(export.unwrap().name.name, "wasi:cli/run@0.3.0");
-                }
-            }
-        }
-        assert_eq!(memories, u32::from(source.contains("glia.command.v2")));
-        if source.contains("glia.command.v2") {
-            assert_eq!(imports, ["wasi:cli/types@0.3.0", "wasi:cli/stdout@0.3.0"]);
+        let expected_imports: &[&str] = if source.contains("glia.command.v2") {
+            &["wasi:cli/types@0.3.0", "wasi:cli/stdout@0.3.0"]
         } else {
-            assert!(imports.is_empty());
-        }
+            &[]
+        };
+        check_interface(&component, expected_imports);
         let command = load(runtime, name).await.unwrap();
         let (status, out, err) =
             timeout(Duration::from_secs(30), invoke(&command, None, &[], false))
@@ -225,12 +209,25 @@ pub async fn test(
             "memory-only",
             r#"(module (import "glia.data.v2" "memory" (memory 1))
             (func (export "glia_main_v2") (result i32) i32.const 0))"#,
-            "requires glia.command.v2.write",
+            "requires glia.command.v2.read or glia.command.v2.write",
         ),
         (
             "copy-byte-v1",
-            include_str!("abi/copy-byte.wat"),
+            r#"(module (import "glia.command.v1" "read_byte" (func (result i32)))
+            (func (export "glia_main_v1") (result i32) i32.const 0))"#,
             "unsupported ABI glia.command.v1",
+        ),
+        (
+            "scalar-read",
+            r#"(module (import "glia.command.v2" "read_byte" (func (result i32)))
+            (func (export "glia_main_v2") (result i32) i32.const 0))"#,
+            "disallowed import glia.command.v2.read_byte",
+        ),
+        (
+            "wrong-read",
+            r#"(module (import "glia.command.v2" "read" (func (param i32) (result i32)))
+            (func (export "glia_main_v2") (result i32) i32.const 0))"#,
+            "read (i32, i32) -> i32",
         ),
         (
             "start",
@@ -296,6 +293,14 @@ pub async fn test(
             (func (export "glia_main_v2") (result i32) i32.const 0))"#
         );
         reject(driver, assembler, name, &source, diagnostic).await;
+        reject(
+            driver,
+            assembler,
+            &format!("read-{name}"),
+            &source.replace("write", "read"),
+            &diagnostic.replace("write", "read"),
+        )
+        .await;
     }
 
     bulk::test(pool.runtime_engine(), driver, assembler).await;
@@ -444,4 +449,59 @@ async fn check(
         ),
     }
     observed
+}
+
+fn check_interface(component: &[u8], expected: &[&str]) {
+    let mut imports = Vec::new();
+    let mut memories = 0;
+    for payload in wasmparser::Parser::new(0).parse_all(component) {
+        let payload = payload.unwrap();
+        if let wasmparser::Payload::MemorySection(section) = payload {
+            memories += section.count();
+        } else if let wasmparser::Payload::ComponentImportSection(section) = payload {
+            imports.extend(section.into_iter().map(|item| item.unwrap().name.name));
+        } else if let wasmparser::Payload::ComponentExportSection(exports) = payload {
+            for export in exports {
+                assert_eq!(export.unwrap().name.name, "wasi:cli/run@0.3.0");
+            }
+        }
+    }
+    assert_eq!(memories, u32::from(!expected.is_empty()));
+    assert_eq!(imports, expected);
+}
+
+// Add counters only to a separate replay. Check them after the entry and
+// any input cleanup, before task.return. Each site must be unambiguous.
+fn counted(wat: &str, after: &str, sites: &[(&str, usize)]) -> String {
+    let (prefix, adapter) = wat.split_once("(func $complete ").unwrap();
+    let mut source = adapter.to_owned();
+    let mut fields = String::new();
+    let mut checks = String::new();
+    for (index, &(site, count)) in sites.iter().enumerate() {
+        assert_eq!(source.matches(site).count(), 1);
+        let counter = format!("$count_{index}");
+        fields.push_str(&format!("(global {counter} (mut i32) (i32.const 0))\n"));
+        checks.push_str(&format!(
+            "global.get {counter} i32.const {count} i32.ne if unreachable end\n"
+        ));
+        source = source.replace(
+            site,
+            &format!("global.get {counter} i32.const 1 i32.add global.set {counter} {site}"),
+        );
+    }
+    assert_eq!(prefix.matches(after).count(), 1);
+    format!(
+        r#"{prefix}{fields}(func (export "check") {checks})
+    (func $complete {source}"#
+    )
+    .replace(
+        "(func (export \"run\")",
+        r#"(import "" "check" (func $check))
+        (func (export "run")"#,
+    )
+    .replace(after, &format!("{after} call $check"))
+    .replace(
+        r#"(export "done" (func $done))"#,
+        r#"(export "check" (func $io "check")) (export "done" (func $done))"#,
+    )
 }

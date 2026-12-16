@@ -1,7 +1,7 @@
 # Glia stdout in Wetware Cells
 
 The [production builder](../../../glia/driver/src/builder.rs) supplies the
-[ABI v2 adapter](../../../glia/driver/src/stdout.wat.in). The
+[ABI v2 adapter](../../../glia/driver/src/stdout.wat). The
 [decision log](../../../doc/glia/decisions.md#bulk-stdout-december-16-2026)
 records why the maintainer chose bulk-only stdout for
 [#1006](https://github.com/wetware/ww/issues/1006). The
@@ -37,7 +37,10 @@ compile time, startup time, execution time (all ns), settled one-shot fuel
 and terminal disposition. The compile value repeats for one image.
 Inspect the generated WAT and Wasm under `target/glia/`.
 
-## Production versus prototype
+## Production versus prototype at [8fee2fdf](https://github.com/wetware/ww/tree/8fee2fdf15dd1117dc83deb5d694b0628cfc5d36/tests/glia/bulk)
+
+Sharing the range check with stdin adds 29 bytes to the stdout-only
+commands below. The operation counts remain unchanged.
 
 Local macOS ARM64, Rust 1.99.1, Wasmtime 48.0.11 fork `07f22883`.
 Production and prototype counts matched for every common row.

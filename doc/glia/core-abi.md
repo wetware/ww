@@ -8,11 +8,14 @@ and completion tags.
 | Core item | Signature | Meaning |
 |---|---|---|
 | Required function export `glia_main_v2` | `() -> i32` | Invoke source `main ()` once. Return 0 for normal unit completion and 1 for an uncaught typed failure. |
+| Stdin function import `"glia.command.v2" "read"` | `(i32, i32) -> i32` | Read up to `len` bytes at `ptr`. Return a positive count, 0 for clean EOF or an empty request, or −1 for `ReadError`. |
 | Stdout function import `"glia.command.v2" "write"` | `(i32, i32) -> i32` | Write `len` bytes at `ptr`. Return 0 for success or 1 for `WriteError`. |
-| Stdout memory import `"glia.data.v2" "memory"` | Unshared memory32 | One private memory for application data and adapter scratch space. |
+| I/O memory import `"glia.data.v2" "memory"` | Unshared memory32 | One private memory for application data and adapter scratch space. |
 
-Import each stdout item once or omit both. An import-free command needs no memory
-or stdout adapter. The application can define its own memory in that case.
+Each function import is optional and may appear at most once. Import memory
+exactly once for either or both functions. Omit the memory import otherwise.
+An import-free command needs no memory
+or I/O adapter. The application can define its own memory in that case.
 The builder rejects other imports, mixed ABI versions and core start sections.
 A start function could perform work before command invocation.
 Other exports stay private to the component. The entry name identifies the
@@ -21,37 +24,61 @@ ABI version, offending item and expected signature where applicable.
 
 ## Memory and suspension
 
-The builder instantiates a private memory provider for each stdout command.
+The builder instantiates a private memory provider for each command with I/O.
 The application and adapter import the same memory. Canonical operations
-use that memory too. The application must declare one memory import and no
-other memory. Use standard 65,536-byte pages and a minimum of at least one
+use that memory too. An application with I/O must declare no other memory.
+Use standard 65,536-byte pages and a minimum of at least one
 page. The provider preserves the declared minimum and optional maximum.
 The component exposes no memory to its caller.
 
-The adapter reserves `[0, 16)` for completion and wait records. The application
-owns all other bytes. This layout is a convention within one command.
-The application must keep the requested bytes available and unchanged
-until `write` returns, including across suspension. The adapter assumes one
-active caller. Reentry would require separate scratch space and independent
-payload lifetimes for concurrent calls.
+The adapter reserves `[0, 16)` for input handles, completion and wait records.
+The application owns all other bytes. Both functions treat `ptr` and `len` as
+unsigned i32 values. Require `ptr >= 16` and
+`u64(ptr) + u64(len) <= (u64(memory.size) << 16)`. Widen before addition
+and page conversion. Invalid ranges trap before I/O, even for zero length
+or after a terminal input result. A valid empty request returns 0 without
+opening or advancing a stream. An empty read reveals no terminal condition.
 
-WasmGC arrays have no linear address. A future frontend must keep the source
-rooted while copying into bounded application storage. Keep the staged bytes
-live across suspension. If a value needs multiple ranges, specify the
-observable calls and failure points before promising single-call semantics.
+The adapter assumes one active call. Across suspension the application
+must reserve the read destination exclusively and keep write bytes unchanged
+until the respective call returns. WasmGC arrays require linear staging.
+See [stdin lowering](frontend-contract.md#stdin-lowering) for input.
+For output, keep the source rooted while copying into bounded application
+storage. If a value needs multiple ranges, specify the observable calls
+and failure points before promising single-call semantics.
+
+## Stdin
+
+For a valid nonempty `read(ptr, len)`, the adapter follows these rules.
+
+1. On the first call, acquire one P3 reader and one completion future from
+   `read-via-stream`. Move both handles out of scratch into private globals.
+   Reuse the pair across reads in this invocation, including intervening writes.
+2. While the stream is active, offer `min(len, 65536)` bytes once. Wait for
+   data or stream end. Return the first positive count `n` immediately,
+   even when the stream ends with that transfer. Initialize only
+   `[ptr, ptr + n)`. Never loop to fill the request. An excessive count,
+   zero progress without stream end or an unexpected transfer status traps.
+3. After stream end, check the completion future on the first read that
+   has no bytes to return. Return 0 for successful completion or −1 for
+   failed completion. Drop both handles once. Return the same result on
+   every later valid nonempty read without further I/O.
+4. If the core entry returns with both handles still live, drop the
+   reader and future before command completion. Discard unread input without
+   waiting for EOF or reading the future. On traps or cancellation the Cell
+   tears down outstanding resources.
+
+The adapter maintains stream state. The [source reader](command-contract.md#shared-input-reader)
+owns any bytes it prefetched. The core ABI has no `read_byte` import.
 
 ## Stdout
 
-1. Treat `ptr` and `len` as unsigned i32 values. Require `ptr >= 16` and
-   `u64(ptr) + u64(len) <= (u64(memory.size) << 16)`. Widen before both
-   calculations. An invalid range traps before output, even for zero length.
-   A valid empty range returns 0 without opening a stream.
-2. Open one P3 `write-via-stream` stream with one completion future per
+1. Open one P3 `write-via-stream` stream with one completion future per
    nonempty call. Send at most 65,536 bytes per transfer directly from
    application memory. Advance only by a confirmed positive count no greater
    than the offered chunk. On a short transfer, send only the remaining
    suffix. Stop on zero progress, an excessive count or transfer failure.
-3. Close the writer even on transfer failure. Await and release the completion
+2. Close the writer even on transfer failure. Await and release the completion
    future. Return 0 only after full transfer and successful host completion.
    Otherwise return 1 to the originating call. A prefix or the entire payload
    may already be visible. Never retry a failed write implicitly.
@@ -65,8 +92,10 @@ adjacent writes. See [stdout lowering](frontend-contract.md#stdout-lowering).
 
 Complete component WAT bypasses the builder. The assembler validates both
 paths against the selected Engine features, command export and
-[allowed imports](../../glia/assembler/src/profile.wat). The stdout adapter
-uses `wasi:cli/types@0.3.0` and `wasi:cli/stdout@0.3.0`.
+[allowed imports](../../glia/assembler/src/profile.wat). The builder generates
+one I/O adapter with `wasi:cli/types@0.3.0` for either direction. Only
+`read` requires `wasi:cli/stdin@0.3.0`. Only `write` requires
+`wasi:cli/stdout@0.3.0`.
 A private core import adds no external execution grant.
 
 Export instance `wasi:cli/run@0.3.0` with `run: async func() -> result`.
@@ -87,7 +116,7 @@ and the [pinned command WIT](../../std/system/wit/deps/cli.wit).
 (`E2 9A 97 EF B8 8F`) in one six-byte write without a newline.
 
 Run `make test-glia-stage` with the repository's WASI P3 build prerequisites.
-For each example the harness saves the core input, generated component WAT,
+For these two examples the harness saves the core input, generated component WAT,
 assembled command and captured stdout under `target/glia/`. It checks that
 encoding the captured WAT reproduces the assembled bytes, then runs the
 command under a separate grant.
@@ -98,23 +127,9 @@ wasm-tools component wit target/glia/alembic.wasm
 od -An -tx1 target/glia/alembic.stdout
 ```
 
-## Historical input fixture
-
-[copy-byte.wat](../../tests/glia/abi/copy-byte.wat) remains v1-only.
-The v2 builder rejects it. The fixture copies one byte, returns unit at EOF
-and propagates a read or write failure. Its deterministic probe uses
-`glia_main_v1` and the old `read_byte` and `write_byte` imports.
-The probe runs five v1 cases. It checks v2 linking for unit, alembic and
-four negative fixtures without executing v2 commands. Run with Python 3,
-wasm-tools 1.258.0 and Wasmtime 47.0.3 on PATH.
-
-```sh
-python3 tests/glia/abi/probe.py .context/tmp/glia-abi
-```
-
-Checkpoint 3c of [#865](https://github.com/wetware/ww/issues/865) must evaluate
-the input ABI independently and migrate the fixture. Evaluate the
-[v1 plan](https://github.com/wetware/ww/blob/6a060a90fc2b36fc6670aff9fe3fd3fa86d63af0/doc/glia/core-abi.md#command-adapter)
-for one persistent input stream, retention of unread bytes and early
-release of the reader and future without waiting for EOF. The
-[source read semantics](command-contract.md#source-operations) still apply.
+The same suite runs [copy-byte.wat](../../tests/glia/abi/copy-byte.wat)
+with both `read` and `write`. The command copies one byte, returns unit at EOF and
+propagates a read or write failure. The [stdin controls](../../tests/glia/stdin/controls.rs)
+exercise post-spawn input and caller buffering in handwritten core WAT.
+The [historical v1 probe and replay instructions](https://github.com/wetware/ww/blob/8fee2fdf15dd1117dc83deb5d694b0628cfc5d36/doc/glia/core-abi.md#historical-input-fixture)
+apply to that earlier revision.

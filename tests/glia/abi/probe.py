@@ -1,4 +1,4 @@
-"""Replay historical v1 copy-byte and check v2 fixture linking with wasm-tools."""
+"""Replay v2 copy-byte and check v2 fixture linking with wasm-tools."""
 from pathlib import Path
 import subprocess
 import sys
@@ -6,7 +6,7 @@ import sys
 fixtures = Path(__file__).resolve().parent
 output = Path(sys.argv[1])
 output.mkdir(parents=True, exist_ok=True)
-copy_v1 = (fixtures / "probe.wat.in").read_text()
+copy_v2 = (fixtures / "probe.wat.in").read_text()
 # Validate v2 links without introducing a second stdout implementation.
 link_v2 = """(component
   (core module $io
@@ -25,13 +25,14 @@ run = ["wasmtime", "run", "-S", "p3", "-W", "component-model-async=y",
        "-W", "component-model-async-stackful=y", "-W", "component-model-threading=y"]
 
 
-def assemble(case, name, read=0, write_status=0, writes=0):
+def assemble(case, name, count=0, byte=0, write_status=0, writes=0):
     source = fixtures / (case + ".wat")
     subprocess.run(["wasm-tools", "validate", source], check=True)
-    template = copy_v1 if case == "copy-byte" else link_v2
+    template = copy_v2 if case == "copy-byte" else link_v2
     core = source.read_text().replace("(module", "(core module $subject", 1)
     wat = output / (name + ".component.wat")
-    wat.write_text(template.replace("@CORE@", core).replace("@READ@", str(read))
+    wat.write_text(template.replace("@CORE@", core).replace("@COUNT@", str(count))
+                   .replace("@BYTE@", str(byte))
                    .replace("@WRITE_STATUS@", str(write_status))
                    .replace("@EXPECTED_WRITES@", str(writes)))
     binary = wat.with_suffix(".wasm")
@@ -39,14 +40,14 @@ def assemble(case, name, read=0, write_status=0, writes=0):
     return binary
 
 
-for name, read, write_status, writes, status in (
-    ("nul",          0, 0, 1, 0),
-    ("high-byte",  255, 0, 1, 0),
-    ("eof",         -1, 0, 0, 0),
-    ("read-error",  -2, 0, 0, 1),
-    ("write-error", 42, 1, 1, 1),
+for name, count, byte, write_status, writes, status in (
+    ("nul",          1,   0, 0, 1, 0),
+    ("high-byte",    1, 255, 0, 1, 0),
+    ("eof",          0,   0, 0, 0, 0),
+    ("read-error",  -1,   0, 0, 0, 1),
+    ("write-error",  1,  42, 1, 1, 1),
 ):
-    component = assemble("copy-byte", name, read, write_status, writes)
+    component = assemble("copy-byte", name, count, byte, write_status, writes)
     subprocess.run([*validate, component], check=True)
     result = subprocess.run([*run, component], capture_output=True, timeout=30)
     if (result.returncode, result.stdout, result.stderr) != (status, b"", b""):

@@ -1,6 +1,6 @@
 # First command contract for #865 and #866
 
-The first command profile uses explicit binary I/O. [Core ABI v2](core-abi.md) covers command completion and stdout. Checkpoint 3c of #865 will evaluate the input ABI separately. Returning unit from `main ()` succeeds without implicit output. The [frontend contract](frontend-contract.md) covers grammar, evaluation order and phrase checking.
+The first command profile uses explicit binary I/O. [Core ABI v2](core-abi.md) covers command completion, stdin and stdout. Returning unit from `main ()` succeeds without implicit output. The [frontend contract](frontend-contract.md) covers grammar, evaluation order and phrase checking.
 
 ## Source operations
 
@@ -11,7 +11,7 @@ The first command profile uses explicit binary I/O. [Core ABI v2](core-abi.md) c
 
 `Byte` ranges from 0 to 255. The first command prelude supplies pure `Byte::of_i32 : i32 → Option Byte` (out of range gives `None`) and `Byte::to_i32 : Byte → i32`. The ordinary function `Option::fold fallback f value` returns the supplied fallback for `None` and calls `f b` once for `Some b`. Its callback's latent effects propagate. These predeclared types and functions let a first command consume binary input without requiring general pattern matching.
 
-The following source example specifies the input acceptance test. The [historical copy-byte fixture](core-abi.md#historical-input-fixture) still uses v1. The command copies at most one byte. Invoke the same component twice, first with a zero byte and then with byte 255, each supplied **after** its spawn returns. Expect hex `00` and `ff`, respectively, and status 0. A third spawn with closed, empty stdin produces empty stdout and status 0.
+The following source example specifies the input acceptance test. The [handwritten v2 fixture](../../tests/glia/abi/copy-byte.wat) exercises the command boundary. The command copies at most one byte. Invoke the same component twice, first with a zero byte and then with byte 255, each supplied **after** its spawn returns. Expect hex `00` and `ff`, respectively, and status 0. A third spawn with closed, empty stdin produces empty stdout and status 0.
 
 ```ocaml
 let main () =
@@ -23,6 +23,23 @@ Deliver received bytes before reporting the terminal input condition. Return EOF
 For an error oracle, inject a stream that delivers one byte then closes with an error. Two reads must yield the byte and then a typed failure. Inject a failed stdout completion and require `WriteError` at the write. When the failure escapes `main ()`, require P3 `err` and an unsuccessful process status. `main ()` must type-check with a unit result. Neither returning unit nor propagating a failure serializes a source value to stdout. Traps, cancellation and lost transport follow their own driver error paths. A numeric process status alone cannot identify a typed source failure.
 
 Keep `IO::read_digit` and `IO::write_i32` as declared operations of the existing digit fixtures. Their valid-digit inputs and ASCII formatting stay as specified in the corpus. Their deterministic fixture signatures stay specific to that prelude. A library wrapper over raw I/O must expose its residual effects, including unhandled typed failures.
+
+## Shared input reader
+
+Each command invocation has one logical buffered reader for all source
+byte and range operations. The caller owns the buffer and cursor. A byte
+read consumes one buffered octet. When buffered bytes remain, a nonempty
+range read returns as much of the unread suffix as fits. Neither operation
+requests more input while bytes remain. An empty range consumes nothing.
+
+In the [handwritten caller](../../tests/glia/stdin/caller.wat.in), the first
+byte read refills with `00 ff 2a 80` and consumes `00`. A one-byte range
+consumes `ff`, then another byte read consumes `2a`. An eight-byte range
+must return the remaining `80` immediately.
+Calling [raw `read`](core-abi.md#stdin) directly would skip those bytes
+and could block while the producer remains open. Only the next nonempty
+read can observe EOF or `ReadError`. Unread input expires with the command.
+See [stdin lowering](frontend-contract.md#stdin-lowering) for #1012 and #866.
 
 ## Contiguous output
 

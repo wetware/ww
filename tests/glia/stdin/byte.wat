@@ -1,5 +1,4 @@
-    ;; Identical refill code lives in either the adapter or the caller.
-    ;; [16,4112) is private to the owner of the cursor.
+    ;; One caller-owned cursor over a 4 KiB refill area at [16,4112).
     (global $pos (mut i32) (i32.const 0))
     (global $endpos (mut i32) (i32.const 0))
     (func $byte (result i32) (local $n i32)

@@ -51,8 +51,27 @@ Length-one loops retained approximately the scalar overhead.
 [#1012](https://github.com/wetware/ww/issues/1012) must qualify explicit
 contiguous output in the [standard library](command-contract.md#contiguous-output)
 and [frontend](frontend-contract.md#stdout-lowering). Independent byte writes
-retain their own observable failure points. Checkpoint 3c will evaluate stdin
-separately. The v1 copy-byte fixture remains historical evidence.
+retain their own observable failure points.
+
+## Bulk stdin, December 16, 2026
+
+The maintainer ratified [`read(ptr, len)`](core-abi.md#stdin) as the only
+core input primitive for [#1006](https://github.com/wetware/ww/issues/1006).
+The adapter owns one persistent P3 reader and completion future per command
+that reads input. The caller owns [one buffered reader](command-contract.md#shared-input-reader)
+for `IO::read_byte` and range operations. The shared cursor preserves
+prefetched bytes when a parser switches from reading a header byte to
+reading a block. Both directions use the same private memory provider.
+
+In the [Cell experiment](https://github.com/wetware/ww/blob/8fee2fdf15dd1117dc83deb5d694b0628cfc5d36/tests/glia/stdin/README.md#measurements),
+moving the 4 KiB refill loop from adapter to caller preserved median fuel
+and gave overlapping times for 1 MiB (47.7 and 47.2 ms medians).
+Direct ranges took 31.4 ms. All three used one stream and 257 reads.
+A mixed adapter matched direct range throughput for the header-and-block
+case but required a scalar import, reserved storage and an extra copy.
+Revisit the mixed adapter if frontends cannot share a cursor or a real
+parser shows a material cost for caller buffering. The [frontend contract](frontend-contract.md#stdin-lowering)
+records the remaining #1012 and #866 obligations.
 
 ## Later decisions
 

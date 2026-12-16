@@ -1,106 +1,76 @@
-# Stdin experiment in ordinary Wetware Cells
+# ABI v2 stdin in Wetware Cells
 
-**Proposed for [#1006](https://github.com/wetware/ww/issues/1006) review.**
-Add only `"glia.command.v2" "read" (param i32 i32) (result i32)`.
-Keep [`IO::read_byte`](../../../doc/glia/command-contract.md#source-operations)
-as a source operation. Give the command one buffered reader shared by byte
-and range operations. The production builder still rejects stdin.
+The [builder](../../../glia/driver/src/builder.rs) supplies one
+[bulk reader](../../../glia/driver/src/stdin.wat) for the command.
+The [caller](caller.wat.in) shares one 4 KiB refill area between byte
+and range reads. The [decision log](../../../doc/glia/decisions.md#bulk-stdin-december-16-2026)
+explains the split. See the [core ABI](../../../doc/glia/core-abi.md#stdin)
+and [frontend obligations](../../../doc/glia/frontend-contract.md#stdin-lowering).
+These handwritten fixtures do not qualify the frontend or standard library.
 
-For a parser consuming a byte at a time, moving the same 4 KiB refill
-loop from the adapter into the caller gave overlapping 1 MiB times and
-the same median fuel. Direct ranges avoided per-byte calls. A mixed
-adapter matched range throughput when reading a header byte and the rest
-of each block, but needed another import, reserved storage and a copy.
-Revisit mixed if independent frontends cannot share a cursor or a real
-parser demonstrates a material cost for caller buffering. A scalar-only
-adapter could hide memory from a byte-only app, but still needs canonical
-storage and gives a block consumer no direct destination.
+## Production replay
 
-## Proposed contract
-
-- Reuse the [v2 provider](../../../doc/glia/core-abi.md#memory-and-suspension)
-  for either direction. Keep pure commands memory-free. Preserve the
-  memory limits, one active call, and scratch at `[0,16)`. Validate
-  unsigned `ptr >= 16` and widened `ptr + len <= memory.size * 65536`
-  before any I/O, even at EOF. Trap on invalid ranges. A valid zero
-  length returns 0 without opening or advancing anything, even after error.
-- Keep the destination exclusively available through suspension. For
-  positive lengths offer at most 65,536 bytes once. Wait only for data
-  or a terminal condition. Return the first positive count, even if short.
-  Only that prefix is initialized. Never loop to fill the request.
-- Lazily acquire one P3 reader and completion future per invocation.
-  Move the tuple into globals before reusing scratch. Deliver a final
-  count before consuming completion. At stream end, successful completion
-  means sticky 0 (EOF), failed completion means sticky −1 (`ReadError`).
-  Impossible counts, zero progress without end, and unexpected stream
-  statuses trap. Cancellation tears down the Cell. Drop both handles
-  exactly once. On early return, skip the future read and discard unread
-  input. Never turn early return into an implicit drain.
-- Lower `IO::read_byte` to a cursor over a bounded refill area. Map a
-  positive refill to successive `Some` values including 0 and 255, EOF to
-  `None`, and −1 to a catchable failure at the requesting read. No speculative
-  refill while bytes remain. The experimental scalar import uses 0–255,
-  −1 for EOF and −2 for failure. Those tags stay inside the experiment.
-
-For [#1012](https://github.com/wetware/ww/issues/1012), route **all**
-source reads through that cursor. A range first returns up to its requested
-length from the unread suffix, without waiting for more. With no suffix
-it can read directly. A second private reader or raw call can skip
-prefetched bytes. A parser or incremental text decoder must retain
-lookahead and incomplete encodings across refills. Keep decoding out of
-the adapter. Use a one-byte destination when minimizing guest read-ahead
-matters. The host can still read ahead. Unread bytes do not carry over to
-another command.
-
-A WasmGC array has no linear pointer. Root the destination across suspension,
-read into bounded linear staging, then copy only the confirmed prefix into
-the array. Account for staging plus the live array and one extra copy per
-byte. A linear consumer can use the destination directly. These are design
-costs. The probe uses handwritten linear WAT and measures no GC or frontend.
-
-After approval, scope [#865 checkpoint 3c](https://github.com/wetware/ww/issues/865)
-to validating the optional read import and shared memory, generating only
-needed adapters, adding cleanup before task return, and moving the copy-byte
-and lifecycle checks through the builder. Keep v1 rejected, direct assembly,
-stdout and command tags unchanged. Keep [#866](https://github.com/wetware/ww/issues/866)
-staged. No contract change here.
-
-## Replay
-
-From the repository root with the usual P3 prerequisites, run
+Run from the repository root with the usual P3 prerequisites.
 
 ```sh
-make glia-stage-fixtures
-GLIA_STDIN_PROBE=1 cargo test --locked -p ww --test glia_stage -- --ignored --nocapture
+make test-glia-stage
+cargo test --locked -p ww --test glia_stage -- --ignored --nocapture
+wc -c target/glia/{driver,assembler,unit,alembic,copy-byte,stdin-pump}.wasm
+wasm-tools component wit target/glia/copy-byte.wasm
 ```
 
-[The harness](mod.rs) extends the production stdout and command templates
-only in the test. The driver invokes the production assembler Cell in
-`assemble` mode. Each result must match independent WAT encoding. The
-harness separately authorizes execution. Inspect `target/glia/stdin-*`.
-The production builder has no dependency on these fragments.
+Fast CI runs the first command. The second prints counts and sizes.
+Set `GLIA_STDIN_PROBE=1` on the second command for seven timed repetitions
+after warmup. No test sets a latency threshold. The timed commands check
+every byte and return the total as four little-endian bytes on stdout.
 
-[Controls](controls.rs) passed locally on `b80f27f2` plus this probe.
+[Controls](controls.rs) use the driver and assembler Cells. Only the harness
+can load the result. The ordinary suite checks the following outcomes.
 
-- One loaded copy command ran after three separate spawns with 00, FF and
-  empty input. Each returned 0 and matched stdout with empty stderr.
-  An uncaught injected input error returned the WIT error.
-- Each path echoed 1, 3 and 2 bytes in order. The producer waited for each
-  echo before sending again and closed only after the last response.
-  A separate launcher pump reproduced 262,147 bytes across 64 KiB pipes
-  with concurrent input, bulk stdout, stderr drain and wait.
-- A host `AsyncRead` supplied 00 FF 2A then EOF or an error. Each path
-  checked the bytes before two identical terminal results with no extra
-  P3 read. Mixed consumed byte, one-byte range, byte. A separate FF then
-  error case checked two caught failures. Six invalid ranges trapped.
-  An empty range at memory end opened no stream.
-- Early return after FF with two unread bytes and the producer open
-  completed without EOF. [Adapter counters](input.wat) check both drops
-  and zero completion reads on early return, one on exhaustion. The
-  cancellation control emitted a marker only after canonical `BLOCKED`,
-  then dropped the pending run. Both controls observed reader closure,
-  stdout closure and filesystem cleanup. Cancellation observes Store
-  teardown externally, without guest counters after cancellation.
+- One loaded [copy command](../abi/copy-byte.wat) received `00`, `ff` or
+  empty input after spawn. Each run reproduced the input with status 0
+  and empty stderr. An uncaught input error returned the WIT error.
+- The producer waited for each echo before sending the next burst of
+  1, 3 and 2 bytes. The first byte arrived while the producer was open.
+  A concurrent launcher pump reproduced 262,147 bytes over 64 KiB pipes.
+- A host reader supplied `00 ff 2a 80` then EOF or an error. The caller
+  consumed byte, range, byte, range before observing the sticky result.
+  The raw reader left the suffix beyond the confirmed count untouched.
+  A separate replay combined the final count and stream end in one status.
+- Empty requests opened no stream and consumed no input. Invalid ranges
+  trapped, including empty requests after EOF and failure.
+- Early return dropped both handles without reading the completion future.
+  The cancellation replay emitted a marker only after a blocked canonical
+  read. Dropping the pending run tore down the Cell. Both cases checked
+  reader closure, stdout closure and completed filesystem cleanup. Guest
+  counters cannot run after cancellation.
+
+[Separate replays](mod.rs) insert counters into the generated WAT before
+assembly. They check stream opens, canonical reads, completion reads and
+both handle drops. With a 64 KiB pipe and 4 KiB requests, both a byte loop
+over the caller buffer and direct ranges consumed 1 MiB using one stream,
+257 reads including EOF, one completion and one drop per handle. Shorter
+producer bursts can increase the read count.
+
+Local macOS ARM64 sizes with Rust 1.99.1, in bytes against the independent
+8,388,608-byte admission limit per Cell, exclude test instrumentation.
+
+| Driver | Assembler | Unit | Alembic | Copy byte | Pump |
+|---:|---:|---:|---:|---:|---:|
+| 1,311,009 | 1,460,607 | 370 | 1,614 | 2,240 | 2,265 |
+
+The copy command has 187 core bytes plus 2,053 bytes of component framing,
+adapter and wiring. For the separate deterministic tag and link probe run
+`python3 tests/glia/abi/probe.py .context/tmp/glia-abi` with wasm-tools
+1.258.0 and Wasmtime 47.0.3 on PATH.
+
+## Historical investigation
+
+The tables below describe the four experimental paths at
+[8fee2fdf](https://github.com/wetware/ww/tree/8fee2fdf15dd1117dc83deb5d694b0628cfc5d36/tests/glia/stdin).
+Use the [original replay instructions](https://github.com/wetware/ww/blob/8fee2fdf15dd1117dc83deb5d694b0628cfc5d36/tests/glia/stdin/README.md#replay)
+at that revision for the scalar and mixed adapters. Current benchmarks
+use the production ABI only.
 
 ## Measurements
 
@@ -159,7 +129,7 @@ with `LowerBound(n)`, add n to the delta and report a lower bound per
 
 All images use one 64 KiB page. Scalar and Library put the same
 [4 KiB cursor](byte.wat) in adapter and caller respectively. Bulk uses
-one 4 KiB destination. [Mixed](mixed.wat) reserves both buffers and
+one 4 KiB destination. [Mixed](https://github.com/wetware/ww/blob/8fee2fdf15dd1117dc83deb5d694b0628cfc5d36/tests/glia/stdin/mixed.wat) reserves both buffers and
 alternates one byte with a range. A full refill copies the remaining
 4,095 bytes. The host also buffers independently in
 `AsyncStdinStream` and `AsyncReadStream` (64 KiB allocations, channel

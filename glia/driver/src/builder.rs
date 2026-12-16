@@ -40,16 +40,16 @@ fn build(input: &[u8]) -> Result<Vec<u8>, String> {
         error.set_text(source);
         error.to_string()
     })?;
-    let app = if let Some(memory) = check_abi(&bytes)? {
-        let pages = match memory.maximum {
-            Some(max) => format!("{} {max}", memory.initial),
-            None => memory.initial.to_string(),
-        };
-        format!(include_str!("stdout.wat.in"), pages = pages)
-    } else {
-        "  (core instance $app (instantiate 0))".to_owned()
-    };
-    let command = format_args!(include_str!("command.wat.in"), app = app);
+    let io = check_abi(&bytes)?;
+    let app = io.application();
+    let stdin = |part| if io.stdin { part } else { "" };
+    let command = format_args!(
+        include_str!("command.wat.in"),
+        app = app,
+        finish_import = stdin("    (import \"\" \"finish\" (func $finish))\n"),
+        finish_call = stdin("      call $finish\n"),
+        finish_export = stdin("    (export \"finish\" (func $io \"finish\"))\n"),
+    );
 
     // The parser points at the module keyword, or offset zero for a bare
     // sequence of fields. Keep source names private and terminate line comments.
@@ -66,8 +66,84 @@ fn build(input: &[u8]) -> Result<Vec<u8>, String> {
     Ok(component.into_bytes())
 }
 
-/// Return the limits for the private provider when the app needs stdout.
-fn check_abi(bytes: &[u8]) -> Result<Option<MemoryType>, String> {
+struct Io {
+    memory: Option<MemoryType>,
+    stdin: bool,
+    stdout: bool,
+}
+
+impl Io {
+    /// Wire only the requested directions into one adapter. The provider,
+    /// range check, waitable set operations and future functions are shared.
+    fn application(&self) -> String {
+        let stdin = |part| if self.stdin { part } else { "" };
+        let stdout = |part| if self.stdout { part } else { "" };
+        let Some(memory) = self.memory else {
+            return "  (core instance $app (instantiate 0))".to_owned();
+        };
+        let pages = match memory.maximum {
+            Some(max) => format!("{} {max}", memory.initial),
+            None => memory.initial.to_string(),
+        };
+        format!(
+            include_str!("io.wat.in"),
+            pages = pages,
+            stdin_interface = stdin(
+                r#"  (import "wasi:cli/stdin@0.3.0" (instance $stdin
+    (export "error-code" (type $err (eq $error)))
+    (export "read-via-stream" (func
+      (result (tuple (stream u8) (future (result (error $err)))))))))
+"#
+            ),
+            stdin_canon = stdin(
+                r#"  (core func $input (canon lower (func $stdin "read-via-stream") (memory $mem)))
+  (core func $take (canon stream.read $bytes async (memory $mem)))
+  (core func $stop (canon stream.drop-readable $bytes))
+"#
+            ),
+            stdin_imports = stdin(
+                r#"    (import "" "input" (func $input (param i32)))
+    (import "" "take" (func $take (param i32 i32 i32) (result i32)))
+    (import "" "stop" (func $stop (param i32)))
+"#
+            ),
+            stdin_exports = stdin(
+                r#"    (export "input" (func $input)) (export "take" (func $take)) (export "stop" (func $stop))
+"#
+            ),
+            stdout_interface = stdout(
+                r#"  (import "wasi:cli/stdout@0.3.0" (instance $stdout
+    (export "error-code" (type $err (eq $error)))
+    (export "write-via-stream" (func
+      (param "data" (stream u8)) (result (future (result (error $err))))))))
+"#
+            ),
+            stdout_canon = stdout(
+                r#"  (core func $new (canon stream.new $bytes))
+  (core func $open (canon lower (func $stdout "write-via-stream")))
+  (core func $write (canon stream.write $bytes async (memory $mem)))
+  (core func $close (canon stream.drop-writable $bytes))
+"#
+            ),
+            stdout_imports = stdout(
+                r#"    (import "" "new" (func $new (result i64)))
+    (import "" "open" (func $open (param i32) (result i32)))
+    (import "" "write" (func $write (param i32 i32 i32) (result i32)))
+    (import "" "close" (func $close (param i32)))
+"#
+            ),
+            stdout_exports = stdout(
+                r#"    (export "new" (func $new)) (export "open" (func $open))
+    (export "write" (func $write)) (export "close" (func $close))
+"#
+            ),
+            read_body = stdin(include_str!("stdin.wat")),
+            write_body = stdout(include_str!("stdout.wat")),
+        )
+    }
+}
+
+fn check_abi(bytes: &[u8]) -> Result<Io, String> {
     let validated = Validator::new_with_features(WasmFeatures::WASM3)
         .validate_all(bytes)
         .map_err(|e| format!("core validation: {e}"))?;
@@ -81,19 +157,25 @@ fn check_abi(bytes: &[u8]) -> Result<Option<MemoryType>, String> {
     };
 
     let mut memory = None;
+    let mut stdin = false;
     let mut stdout = false;
     for (module, name, ty) in types.core_imports().unwrap() {
         match (module, name) {
-            ("glia.command.v2", "write") => {
+            ("glia.command.v2", "read" | "write") => {
                 if !returns_i32(ty, &[ValType::I32, ValType::I32]) {
-                    return Err(
-                        "Glia ABI v2: expected glia.command.v2.write (i32, i32) -> i32".into(),
-                    );
+                    return Err(format!(
+                        "Glia ABI v2: expected glia.command.v2.{name} (i32, i32) -> i32"
+                    ));
                 }
-                if stdout {
-                    return Err("Glia ABI v2: duplicate glia.command.v2.write".into());
+                let used = if name == "read" {
+                    &mut stdin
+                } else {
+                    &mut stdout
+                };
+                if *used {
+                    return Err(format!("Glia ABI v2: duplicate glia.command.v2.{name}"));
                 }
-                stdout = true;
+                *used = true;
             }
             ("glia.data.v2", "memory") => {
                 let EntityType::Memory(mem) = ty else {
@@ -131,14 +213,17 @@ fn check_abi(bytes: &[u8]) -> Result<Option<MemoryType>, String> {
     if !found {
         return Err(format!("Glia ABI v2: missing {ENTRY} () -> i32"));
     }
-    if stdout && (memory.is_none() || types.memory_count() != 1) {
+    if (stdin || stdout) && (memory.is_none() || types.memory_count() != 1) {
         return Err(
-            "Glia ABI v2: write requires exactly one memory, imported as glia.data.v2.memory"
-                .into(),
+            "Glia ABI v2: I/O requires exactly one memory, imported as glia.data.v2.memory".into(),
         );
     }
-    if !stdout && memory.is_some() {
-        return Err("Glia ABI v2: glia.data.v2.memory requires glia.command.v2.write".into());
+    if !stdin && !stdout && memory.is_some() {
+        return Err("Glia ABI v2: glia.data.v2.memory requires glia.command.v2.read or glia.command.v2.write".into());
     }
-    Ok(memory)
+    Ok(Io {
+        memory,
+        stdin,
+        stdout,
+    })
 }
