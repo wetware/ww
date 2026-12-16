@@ -22,7 +22,18 @@ pub async fn run(grants: membrane::Client, mode: String) -> capnp::Result<()> {
     let (signal, active) = oneshot::channel();
     let child = capnp_rpc::new_client(Gate(RefCell::new(Some(signal))));
     let input = glia_stdio::read_input().await?;
-    let name = if mode == "assemble" {
+    let input = if matches!(mode.as_str(), "core" | "wrap") {
+        let wat = glia_driver::build_command(&input)
+            .map_err(|error| capnp::Error::failed(format!("builder: {error}")))?;
+        // Harness-only replay to retain the WAT passed to the assembler.
+        if mode == "wrap" {
+            return write(wat, false).await;
+        }
+        wat
+    } else {
+        input
+    };
+    let name = if matches!(mode.as_str(), "assemble" | "core") {
         "assembler"
     } else {
         "tool"

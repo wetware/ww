@@ -3057,6 +3057,8 @@ dependencies = [
  "futures",
  "glia-stdio",
  "system",
+ "wasmparser 0.254.2",
+ "wast",
 ]
 
 [[package]]
