@@ -3,9 +3,17 @@
 # Builds std/ components and examples as native wasm32-wasip3 artifacts.
 # Publish a built component image with: ww push std/status
 
+# Refuse the historical entry point before parsing the FHS build prerequisites
+# or starting any other goal in the same invocation.
+ifneq (,$(filter publish,$(MAKECMDGOALS)))
+$(error Official publication requires ww-release-publisher through the restricted infra worker. Production publication remains on hold.)
+endif
+
 P3_BUILD := scripts/build_wasip3_component.sh
 P3_TARGET_DIR ?= $(CURDIR)/target/wasip3
 FHS_DIR ?= target/fhs
+FHS_INVENTORY ?= $(dir $(FHS_DIR))fhs-inventory.json
+FHS_SOURCES ?= fhs-sources.json
 
 P3_CLI_ENV := --allow-import wasi:cli/environment@0.3.0 --allow-import wasi:cli/exit@0.3.0
 P3_CLI_TYPES := --allow-import wasi:cli/types@0.3.0
@@ -23,7 +31,7 @@ P3_TRANSPORT := --allow-import wetware:transport/connection@0.2.0
 P3_ROUTING := --allow-import wetware:routing/key@0.1.0
 
 .PHONY: all host install-dev std kernel status examples chess echo counter discovery oracle snap-hello-rs clean run-kernel
-.PHONY: publish-std publish test-deps test
+.PHONY: publish-std test-deps test
 .PHONY: p3-chess p3-counter p3-discovery p3-echo p3-oracle p3-snap-hello-rs
 .PHONY: container-build container-run container-dev container-clean
 .PHONY: agent-skills
@@ -52,8 +60,8 @@ test: test-deps
 std: kernel status
 
 # Every consumer receives these exact validated bytes, not a home-directory copy.
-fhs: std p3-welcome
-	cargo run --locked --example stage_fhs -- stage std/kernel/bin/main.wasm std/status/bin/status.wasm examples/welcome/bin/welcome.wasm $(FHS_DIR)
+fhs: $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
+	cargo run --locked --example stage_fhs -- stage "$(FHS_SOURCES)" "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
 kernel:
 	$(P3_BUILD) \
@@ -202,12 +210,6 @@ publish-std: fhs
 	@rm -rf $(STD_TREE)
 	@echo "CID written to target/std-namespace.cid"
 
-# --- Official release publication -------------------------------------------
-# Retain a fail-closed diagnostic for the historical make entry point.
-publish:
-	@echo 'Official publication requires ww-release-publisher through the restricted infra worker. Production publication remains on hold.' >&2
-	@exit 1
-
 # --- Run ---------------------------------------------------------------------
 
 run-kernel: fhs
@@ -316,7 +318,7 @@ test-wasm: std examples p3-welcome authority-probe gate2b-root-probe routing-key
 	bash scripts/check_first_party_wasip3.sh
 
 verify-fhs:
-	cargo run --locked --example stage_fhs -- verify std/kernel/bin/main.wasm std/status/bin/status.wasm examples/welcome/bin/welcome.wasm $(FHS_DIR)
+	cargo run --locked --example stage_fhs -- verify "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
 package-check: fhs
 	cargo test --locked --test canonical_package -- --include-ignored

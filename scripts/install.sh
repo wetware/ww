@@ -5,6 +5,9 @@
 # values together when qualifying a release. Never load them from the release tree.
 BOOTSTRAP_CID=bafybeihdekx4kiimojt7l3qcl52xwrwiuukst4556ongnacbo4ulj4aqpi
 R2_VERIFIER_CID=bafybeid4hrm4ydmvwbqcolng7eyztrlhmyen4bey47gzizkcmxonobdz5a
+# Populate this independent root and the four platform pins together after
+# verifier qualification. An unset pin disables only schema 2 installations.
+INVENTORY_VERIFIER_CID=
 RELEASE_IPNS=k51qzi5uqu5dgbw6eyddak3ozm2p2zwet8skgn8qzbwzb90d5obsnnwimvp14i
 BOOTSTRAP_KEY=MCowBQYDK2VwAyEAwZP5U1kng72CiZOgyDgkv8hiAshVDNxsf7PAunCO1EY=
 set -eu
@@ -332,7 +335,7 @@ verify_manifest() {
     {
       hash=substr($0, 1, 64); path=substr($0, 67)
       if (length(hash) != 64 || hash ~ /[^0-9a-f]/ || substr($0,65,2) != "  " ||
-          path == "" || path ~ /[^A-Za-z0-9._\/-]/ || seen[path]++) exit 1
+          path == "" || path == "fhs" || path ~ /[^A-Za-z0-9._\/-]/ || seen[path]++) exit 1
       n=split(path, parts, "/")
       for (i=1; i<=n; i++) if (parts[i] == "" || parts[i] == "." || parts[i] == "..") exit 1
     }
@@ -655,31 +658,70 @@ PY
   IPFS_PATH="$WW_TMPDIR/inspect-repo" fetch_bounded 8388608 --offline dag get "$descriptor_cid" > "$WW_TMPDIR/descriptor.json" \
     || die "Cannot decode release descriptor"
 
-  python3 -I - "$WW_TMPDIR/descriptor.json" "$expected_channel" "$BIN_PATH" > "$WW_TMPDIR/artifact-budgets.json" <<'PY' || die "Invalid release descriptor channel or artifact sizes"
+  python3 -I - "$WW_TMPDIR" "$expected_channel" "$BIN_PATH" > "$WW_TMPDIR/artifact-budgets.json" <<'PY' || die "Invalid release descriptor channel or artifact sizes"
+import base64
 import json
+from pathlib import Path
+import re
 import sys
 
-with open(sys.argv[1], encoding="utf-8") as descriptor:
-    version, fields = json.load(descriptor)
-if type(version) is not int or version != 1 or (sys.argv[2] and fields["channel"] != sys.argv[2]):
+stage = Path(sys.argv[1])
+envelope, fields = json.loads((stage / "descriptor.json").read_text())
+version = fields["schema"]
+if (type(envelope) is not int or envelope != 1 or type(version) is not int
+        or version not in (1, 2) or (sys.argv[2] and fields["channel"] != sys.argv[2])):
     sys.exit(1)
 host_path = sys.argv[3]
-required = {host_path: 1073741824, "fhs/boot/kernel.wasm": 268435456, "fhs/bin/status.wasm": 268435456}
 deployment = fields["deployment"]
-artifacts = [*(h["artifact"] for h in fields["hosts"]), deployment["kernel"], deployment["status"]]
-if "welcome" in deployment:
-    required["fhs/bin/welcome.wasm"] = 268435456
-    artifacts.append(deployment["welcome"])
+required = {"fhs/boot/kernel.wasm", "fhs/bin/status.wasm"}
+if version == 1:
+    files = [deployment["kernel"], deployment["status"]]
+    if "welcome" in deployment:
+        required.add("fhs/bin/welcome.wasm")
+        files.append(deployment["welcome"])
+    if "files" in deployment or {f["path"] for f in files} != required:
+        sys.exit("Invalid legacy FHS deployment")
+else:
+    files = deployment["files"]
+    if set(deployment) != {"root", "compatibility", "files"} or not isinstance(files, list) or not 2 <= len(files) <= 128:
+        sys.exit("Invalid FHS inventory")
+    paths = [f["path"] for f in files]
+    if paths != sorted(paths) or not required.issubset(paths):
+        sys.exit("Unsorted or incomplete FHS inventory")
+
+checksums = {line[66:]: line[:64] for line in (stage / "CHECKSUMS.txt").read_text().splitlines()[1:]}
 selected = {}
-for artifact in artifacts:
+def select(artifact, ceiling):
     path = artifact["path"]
-    if path in required:
-        size = artifact["size"]
-        if path in selected or type(size) is not int or not 0 < size <= required[path]:
-            sys.exit("Invalid authenticated artifact size for " + path)
-        selected[path] = {"root": artifact["root"]["/"], "size": size}
-if selected.keys() != required.keys():
-    sys.exit("Descriptor omits a required artifact")
+    size = artifact["size"]
+    if path in selected or type(size) is not int or not 0 < size <= ceiling:
+        sys.exit("Invalid authenticated artifact size for " + path)
+    if path not in checksums:
+        sys.exit("Missing or duplicate SHA-256 entry: " + path)
+    if version == 2:
+        digest = base64.b64encode(bytes.fromhex(checksums[path])).decode().rstrip("=")
+        if artifact["sha256"] != {"/": {"bytes": digest}}:
+            sys.exit("Checksum mismatch: " + path)
+    selected[path] = {"root": artifact["root"]["/"], "size": size}
+
+for artifact in files:
+    path = artifact["path"]
+    if (len(path) > 255 or not re.fullmatch(r"fhs(?:/[a-z0-9][a-z0-9_.-]*){1,60}", path)
+            or any(part.endswith(".") for part in path.split("/"))
+            or any(str(parent) in selected for parent in Path(path).parents)):
+        sys.exit("Unsafe FHS path")
+    select(artifact, 268435456)
+if sum(item["size"] for item in selected.values()) > 1073741824:
+    sys.exit("FHS exceeds byte limit")
+if set(selected) != {p for p in checksums if p == "fhs" or p.startswith("fhs/")}:
+    sys.exit("Unlisted FHS payload")
+(stage / "fhs-paths").write_text("".join(path + "\n" for path in selected))
+(stage / "descriptor-version").write_text(str(version))
+for host in fields["hosts"]:
+    if host["artifact"]["path"] == host_path:
+        select(host["artifact"], 1073741824)
+if host_path not in selected:
+    sys.exit("Descriptor omits the requested Host")
 json.dump(selected, sys.stdout)
 PY
 }
@@ -757,7 +799,9 @@ class ReleaseReads(http.server.BaseHTTPRequestHandler):
             signal.setitimer(signal.ITIMER_REAL, min(idle_seconds, remaining))
 
         conn_type = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
-        conn = conn_type(base.hostname, base.port, timeout=idle_seconds)
+        # Let SIGALRM enforce the deadline. A simultaneous socket timeout
+        # can let SIGALRM interrupt the diagnostic in the exception handler.
+        conn = conn_type(base.hostname, base.port, timeout=idle_seconds + 1)
         conn.response_class = KuboReply
         sent = False
         try:
@@ -1126,21 +1170,30 @@ if "$RECOVER"; then
   exit 0
 fi
 
-mkdir -p "${WW_TMPDIR}/fhs/boot" "${WW_TMPDIR}/fhs/bin"
-fetch_verified "fhs/boot/kernel.wasm" "${WW_TMPDIR}/fhs/boot/kernel.wasm" 268435456
-fetch_verified "fhs/bin/status.wasm" "${WW_TMPDIR}/fhs/bin/status.wasm" 268435456
-if [ -f "$WW_TMPDIR/artifact-budgets.json" ] && grep -q '"fhs/bin/welcome.wasm"' "$WW_TMPDIR/artifact-budgets.json"; then
-  fetch_verified "fhs/bin/welcome.wasm" "${WW_TMPDIR}/fhs/bin/welcome.wasm" 268435456
+if [ ! -f "$WW_TMPDIR/fhs-paths" ]; then
+  # Legacy explicit-CID releases without descriptor links.
+  printf '%s\n' fhs/boot/kernel.wasm fhs/bin/status.wasm > "$WW_TMPDIR/fhs-paths"
 fi
+while IFS= read -r payload; do
+  mkdir -p "$WW_TMPDIR/${payload%/*}"
+  fetch_verified "$payload" "$WW_TMPDIR/$payload" 268435456
+done < "$WW_TMPDIR/fhs-paths"
 status '✓' 'FHS verified'
 
 # Independently reviewed verifier bytes. Only the exact R2 root selects
 # the R2 Host, whose native installer validates the boot-v2 kernel contract.
 verifier_root=$BOOTSTRAP_CID
-if [ "$RELEASE_CID" = "$R2_VERIFIER_CID" ]; then
+if [ -f "$WW_TMPDIR/descriptor-version" ] && [ "$(cat "$WW_TMPDIR/descriptor-version")" = 2 ]; then
+  [ -n "$INVENTORY_VERIFIER_CID" ] || die "No independent inventory verifier pinned"
+  verifier_root=$INVENTORY_VERIFIER_CID
+elif [ "$RELEASE_CID" = "$R2_VERIFIER_CID" ]; then
   verifier_root=$R2_VERIFIER_CID
 fi
 case "$verifier_root/$OS_NAME/$ARCH_NAME" in
+  "$INVENTORY_VERIFIER_CID"/linux/aarch64) verifier_size=0; verifier_hash= ;;
+  "$INVENTORY_VERIFIER_CID"/linux/x86_64) verifier_size=0; verifier_hash= ;;
+  "$INVENTORY_VERIFIER_CID"/macos/aarch64) verifier_size=0; verifier_hash= ;;
+  "$INVENTORY_VERIFIER_CID"/macos/x86_64) verifier_size=0; verifier_hash= ;;
   "$R2_VERIFIER_CID"/linux/aarch64) verifier_size=42120264; verifier_hash=b39d05dd5d8c3c53bea745fc00d4c01eba01da1d1c6c978797d26af2af2bb52e ;;
   "$R2_VERIFIER_CID"/linux/x86_64) verifier_size=41980128; verifier_hash=d8b379cfc9604a263c2d19df6869f0f8652684e585ca236e8cd08bd49ca304d9 ;;
   "$R2_VERIFIER_CID"/macos/aarch64) verifier_size=33748832; verifier_hash=848df3e2da4b68ed1835a5623e0f640306eb5be77a16abd2757afb2ae1a61c3b ;;
@@ -1149,7 +1202,9 @@ case "$verifier_root/$OS_NAME/$ARCH_NAME" in
   "$BOOTSTRAP_CID"/linux/x86_64) verifier_size=41652968; verifier_hash=edb12cd48e34cf13d60eeb9ac3b3789196a1f6d5e26a8b52a269a0952e42a9d8 ;;
   "$BOOTSTRAP_CID"/macos/aarch64) verifier_size=33857712; verifier_hash=1fd3a88757d8a1068c0ead50b4b2b535af580ad3c51375ea423d7d069e473e84 ;;
   "$BOOTSTRAP_CID"/macos/x86_64) verifier_size=36847256; verifier_hash=34d105775e63b9c6223414c8ee18b2f0ab1153ab51994ef37cbd6b2a13df4fb0 ;;
+  *) die "No bootstrap verifier for this platform" ;;
 esac
+[ "$verifier_size" -gt 0 ] && [ "${#verifier_hash}" -eq 64 ] || die "Missing bootstrap verifier pin"
 verifier=$WW_TMPDIR/ww
 if [ "$RELEASE_CID" != "$verifier_root" ]; then
   verifier=$WW_TMPDIR/bootstrap-verifier

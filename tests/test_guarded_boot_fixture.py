@@ -281,7 +281,8 @@ class AuthenticatedBootFixture(unittest.TestCase):
                 (spool / 'blocks/bafyroot').write_bytes(b'root')
                 return {'root': 'bafyroot'}
 
-            with patch.object(auth, 'package_release', side_effect=package):
+            with patch.object(auth, 'package_release', side_effect=package), \
+                    patch.object(auth, 'package_file_cid', return_value='bafyroot'):
                 with auth.packaged_bootstrap(root / 'fixture', binary, payload, tool, sidecar) as fixture:
                     self.assertFalse(observed['private'].exists())
                     self.assertTrue(observed['trusted_keys'].exists())

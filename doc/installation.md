@@ -42,8 +42,9 @@ root links a release descriptor, the shell authenticates its binding and uses
 the selected artifacts' sizes as exact streaming limits. Automatic installation
 also checks the descriptor channel. The HTTPS installer independently pins the
 verifier's immutable root, executable size, and SHA-256 for each platform. The
-published v0.2.0 root selects its pinned R2 Host. Other roots use the R1 verifier
-from the immutable R1 root. The selected verifier runs `ww install --release`
+published v0.2.0 root selects its pinned R2 Host. Other legacy roots use the R1
+verifier. Schema 2 requires separate inventory verifier pins. Missing pins
+stop installation before execution. The selected verifier runs `ww install --release`
 to authenticate the typed descriptor, verify the Host and FHS bytes, and check
 kernel compatibility before writing the installation. Host readiness is checked
 during `ww boot` after PID0 initialization. The installer finishes by running
@@ -253,7 +254,7 @@ retained transaction after completion.
 
 The result reports BLAKE3 hashes in `previous_fhs` and `fhs`. Each includes
 `kernel_blake3` and `status_blake3`. Only generations that own the welcome
-Cell include `welcome_blake3`.
+Cell include `welcome_blake3`. The `files_blake3` map lists additional FHS files.
 If recovery restores the previous generation without a recorded release CID,
 `release` is null; the exact selected hashes still identify the restored bytes.
 
@@ -270,7 +271,7 @@ operations; pending FHS recovery blocks native upgrade and managed startup.
 
 `uninstall` never recursively removes `~/.ww`. It verifies software ownership,
 removes owned service registration with checked lifecycle results, and deletes
-only the three software paths. Service removal retains an exact configuration
+only the executable and receipt-owned FHS files. Service removal retains an exact configuration
 backup. Stop/unload failure preserves registration. The shell uninstaller only
 delegates to the installed `ww uninstall`; it has no separate purge behavior.
 
@@ -350,7 +351,7 @@ signed release, including the release you started from.
 
 ## Build and container contract
 
-`make fhs` builds both native P3 components and stages `target/fhs` through one
+`make fhs` builds the components listed in `fhs-sources.json` and stages `target/fhs` through one
 validator. The producer remaps checkout, Cargo cache and pinned Rust sysroot
 paths so release WASM does not embed builder-specific absolute paths.
 `make package-check` verifies exact producer bytes and rejects invalid payloads.
@@ -399,3 +400,47 @@ Runtime preparation does not modify the installation. Local edits take effect
 only on a later Host invocation. Private identity and IPNS state remain outside
 the captured FHS. The persistent Host PeerId remains unchanged across kernel
 replacements.
+
+## Team reinstall for 0.2.1
+
+Use a fresh install after [cutover](release-publication.md#fresh-install-cutover).
+The v0.2.0 Host cannot read descriptor schema 2. Do not use it to upgrade
+in place.
+
+1. Check for custom release keys and `~/.ww/release-consumer` first. If
+   either exists, preserve the trust policy and freshness floors. Verify
+   the intended CID against them before moving the home. Use explicit
+   selection with the same trusted keyring and restore the consumer state
+   before any subsequent discovery.
+2. Stop foreground Hosts. Resolve pending transactions with the original
+   Host. If you registered a daemon, run `~/.ww/bin/ww daemon uninstall`
+   and verify the service stopped. Check for other processes using the
+   same identity.
+3. Back up the entire private home with its permissions. Verify the backup
+   and record the Host Peer ID. Keep the backup private. Leave Kubo and
+   the installation lock files in place. Move the old directory aside
+   without overwriting an earlier backup.
+
+   ```sh
+   umask 077
+   backup=$(mktemp -d "$HOME/ww-reinstall.XXXXXXXX") &&
+     mv "$HOME/.ww" "$backup/previous"
+   ```
+
+4. Confirm the move succeeded. For an existing Host identity, restore only
+   the verified regular identity file before installing. Keep its mode
+   private. Skip this step for a new identity.
+
+   ```sh
+   mkdir -m 700 "$HOME/.ww" &&
+     install -m 600 "$backup/previous/identity" "$HOME/.ww/identity"
+   ```
+
+5. Run the public installer. Verify the release CID, version, readiness and
+   intended Peer ID. Review private configuration and keys individually.
+   Do not copy old binaries, image, receipts or journals into the new home.
+   Follow the [command setup](tutorials/run-command.md) and register services
+   again only after verification.
+6. On failure, stop the new Host and remove any new service registration.
+   Move the failed installation aside and restore the old directory intact.
+   Never run both installations with the same identity.

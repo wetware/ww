@@ -144,6 +144,8 @@ class InstallerFixtureBoundary(unittest.TestCase):
     def test_corrupt_payload_subtests_restore_bytes_and_signing_state_after_failure(self):
         case = self.case
         case.root, case.release = self.root, self.root / 'release'
+        self.module.PAYLOADS = [self.module.HOST_PATH, 'fhs/boot/kernel.wasm', 'fhs/bin/status.wasm',
+                                'fhs/bin/another.wasm']
         originals = {name: ('valid ' + name).encode() for name in self.module.PAYLOADS[1:]}
         for name, raw in originals.items():
             path = case.release / name
@@ -166,7 +168,7 @@ class InstallerFixtureBoundary(unittest.TestCase):
                 signed.write_bytes(b'corrupt fixture signature')
         def install(success):
             name, _ = observations[-1]
-            message = 'Authenticated size mismatch: ' + name
+            message = 'Checksum mismatch: ' + name
             return subprocess.CompletedProcess([], 1, '', message)
         case.setUp = case.tearDown = lambda: None
         case.checksums, case.install = checksums, install

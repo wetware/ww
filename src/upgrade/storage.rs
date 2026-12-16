@@ -126,16 +126,26 @@ fn open_write(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+// Image journals contain two 64 KiB receipts, each serialized as a JSON
+// byte array (up to four bytes per octet), plus the release locator.
+fn record_limit(path: &Path) -> usize {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some("image-update.json" | "image-update-retained.json") => MAX_RECORD * 8 + 1024,
+        _ => MAX_RECORD,
+    }
+}
+
 pub fn read_record(path: &Path) -> Result<Option<Vec<u8>>> {
     if !exists(path)? {
         return Ok(None);
     }
     let file = open_read(path)?;
     let mut bytes = Vec::new();
-    file.take(MAX_RECORD as u64 + 1).read_to_end(&mut bytes)?;
+    file.take(record_limit(path) as u64 + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() <= MAX_RECORD,
-        "{} exceeds the 64 KiB record limit",
+        bytes.len() <= record_limit(path),
+        "{} exceeds the record limit",
         path.display()
     );
     Ok(Some(bytes))
@@ -158,8 +168,8 @@ pub(super) fn read_private_record(path: &Path) -> Result<Option<Vec<u8>>> {
 
 pub fn write_record(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure!(
-        bytes.len() <= MAX_RECORD,
-        "transaction record exceeds 64 KiB"
+        bytes.len() <= record_limit(path),
+        "transaction record exceeds size limit"
     );
     if exists(path)? {
         open_read(path)?;

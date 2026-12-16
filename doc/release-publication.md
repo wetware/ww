@@ -141,14 +141,30 @@ installer paths. The binding is exactly canonical descriptor CID text plus LF;
 its ordinary SHA-256 entry is signed by the existing #412 Ed25519 authority.
 The descriptor never includes the signature, manifest hash, or enclosing root.
 
-New producers stage the output of `make p3-welcome` as `fhs/bin/welcome.wasm`.
-Every Host artifact must carry the same FHS. Package preparation binds the
-welcome file's path, UnixFS root, size and SHA-256 in `deployment.welcome`.
-The signed checksum manifest must agree. Older releases omit both entries.
-An updated consumer accepts those releases without claiming an existing
-operator file at that path. Older strict descriptor readers reject the new field.
-Qualify the pinned installer verifier and existing Host transition before
-changing release discovery.
+### FHS inventory
+
+`fhs-sources.json` lists each destination relative to the FHS and its build
+output. To bundle an existing Cell, add its entry in path order and specify
+its Make target. Run `make fhs`. The stage helper validates the kernel and
+each Wasm component. It writes `target/fhs-inventory.json` beside `target/fhs/`.
+Each Host archive carries the same version 1 JSON inventory and payload.
+Private admission compares the five archives and runs a separately built
+`stage_fhs verify INVENTORY.json FHS_DIRECTORY` before package assembly.
+
+Package preparation checks the inventory against the exact tree. Descriptor
+schema 2 replaces the named deployment fields with `deployment.files`. Each
+entry binds the full `fhs/...` path, UnixFS root, byte count and SHA-256.
+The outer IPLD Map version remains 1. The signed checksums must cover exactly
+the same FHS paths and digests. Consumers verify directory links against the
+inventory and verify reconstructed bytes before installation. The JSON file
+records producer inputs. Consumers use the authenticated descriptor.
+
+Require `boot/kernel.wasm` and `bin/status.wasm`. Sort by ASCII path and
+reject duplicates, file/directory conflicts and symlinks. Each component
+matches `[a-z0-9][a-z0-9_.-]*` and cannot end in a dot. Allow up to 60
+components below `fhs/`, 255 bytes including that prefix, 128 nonempty
+files, 256 MiB per file and 1 GiB total. The proposed `0.2.1` manifest also
+includes `bin/welcome.wasm`. See [cutover](#fresh-install-cutover).
 
 Consumers authenticate the manifest and binding before descriptor interpretation.
 Artifact selection requires a supported platform, matching compatibility profile,
@@ -204,3 +220,46 @@ and the production hold remain in force.
 See [the public package handoff](release-publisher-infra-contract.md),
 [authentication](release-authentication.md), and
 [infra's operator contract](https://github.com/wetware/infra/blob/master/ops/vps/publisher-contract.md).
+
+
+## Fresh install cutover
+
+Keep publication on hold. Each external change requires separate approval.
+Use the following order for the proposed `v0.2.1`. The existing public
+installer must remain usable while the candidate is under review.
+
+1. Land the reviewed public changes. Select the final source commit on
+   `master`. Require exactly one successful official producer at that SHA,
+   attempt 1, with publication eligibility, tests, containers and unexpired
+   artifacts. Check all five Host archives, the source archive, provenance,
+   FHS inventories and the built welcome digest. Discard earlier evidence
+   for any changed input.
+2. Pin the reviewed public validator and package crates in private tooling,
+   the lockfile, both workflows and rehearsal. Qualify private admission,
+   disposable signing, CAR checks, worker retention and fresh installation.
+   Verify the deployed worker can authenticate schema 2. Require the private
+   qualification receipt, native recovery evidence, monitoring, retention
+   and Owner checks in the operator runbook.
+3. Stage the four reviewed verifier binaries under a separately retained
+   immutable root. Check each against independent build evidence. Fill
+   `INVENTORY_VERIFIER_CID`, platform byte counts and SHA-256 values in
+   a separate reviewed installer revision. Never derive pins from discovery
+   or candidate metadata. Test that exact script against the published
+   v0.2.0 root and a disposable inventory package on GNU Linux and macOS,
+   ARM64 and x86-64. Reject a wrong pin, signature or payload.
+4. While discovery still selects v0.2.0, redirect only `/install.sh` to
+   the immutable reviewed installer revision. Check the HTTPS 302,
+   `no-store`, script digest and a fresh public v0.2.0 install. Keep
+   `/install`, DNSLink, keys and node identity unchanged. Stop on failure.
+5. Recheck the approved source SHA, unused tag, receipts, artifact expiry
+   and publication holds. Tag the qualified commit. With explicit signing
+   and publication approval, dispatch the private official workflow once.
+   The dispatch can advance `ww-release` immediately. Verify the signed
+   CAR, release root, Owner commit and delivery acknowledgement. Inspect
+   Owner before any retry if the result is uncertain.
+6. Verify signed IPNS and fetch the retained graph independently. From an
+   empty home, use the public installer without arguments. Compare installed
+   digests and identity across boots. Replay the [command tutorial](tutorials/run-command.md)
+   with TTY, `NO_COLOR=1` and redirection before closing issue 987. If a
+   check fails, stop onboarding. Keep a compatible installer available.
+   A release rollback requires approval and a higher signed sequence.

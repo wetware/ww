@@ -8,6 +8,7 @@ default = []
 package = ["dep:cell"]
 
 [dependencies]
+fhs = { path = "../fhs" }
 anyhow = { workspace = true }
 base64 = "0.22.1"
 base58 = { workspace = true }

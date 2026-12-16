@@ -9,7 +9,7 @@
 ✓ Wetware installed successfully!
 
   Location  ~/.ww
-  Release   bafybeicewho7nsfyvtusuotumqh6ujzc42r7efwc5mh3l34eoneirzduze
+  Release   bafybeidjlfvtbi4re3y4d6y5cs2xtu2upv25mnyqhemczom3iih7ar4umq
 
 Startup file  ~/.zshrc
 Add Wetware to your shell PATH? [y/N] y

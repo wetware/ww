@@ -22,7 +22,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from release_auth_fixture import generate_key, sign_manifest
+from release_auth_fixture import generate_key, sign_manifest, write_fixture_inventory
 from qualify_native_upgrade import Runner, custody, require, sha256, verify_producer_files
 from prepare_current_native_release import PAIR_POLICY, fhs_sources, verify_build_files, pair_source_roles, validate_pair_roles
 
@@ -238,6 +238,7 @@ class Provisioner:
                 tree.mkdir(mode=0o755)
                 original = inputs / label
                 regular_tree(original / "fhs", tree / "fhs")
+                write_fixture_inventory(tree)
                 binary = tree / "bin/ww/linux/aarch64/ww"
                 binary.parent.mkdir(parents=True)
                 shutil.copyfile(original / "ww", binary)
@@ -321,6 +322,7 @@ def main():
         checkout = Path(__file__).resolve().parents[1]
         for folder in ("scripts", "tests"):
             regular_tree(checkout / folder, code / folder)
+        shutil.copyfile(checkout / "fhs-sources.json", code / "fhs-sources.json")
         inputs = work / "inputs"
         regular_tree(args.inputs, inputs)
         record = json.loads((inputs / "verified-inputs.json").read_text())

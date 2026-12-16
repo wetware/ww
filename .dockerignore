@@ -1,5 +1,7 @@
 # Build artifacts
 target/
+!target/fhs/
+!target/fhs-inventory.json
 artifacts/
 release-tree/
 deploy-context/

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Propose `0.2.1` for fresh installations. Release descriptor schema 2 signs
+  the FHS file inventory, including the bundled `welcome` command. The installer
+  requires an independently pinned schema 2 verifier.
+
 ### Security
 
 - Update the Cell engine to Wasmtime 48.0.11 LTS and its component, compiler,

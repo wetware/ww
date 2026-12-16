@@ -409,7 +409,7 @@ async fn ordinary_upgrade_reinstalls_the_same_signed_release_after_install_dev()
     let digest = |path: &str| blake3::hash(&signed.fhs[path]).to_hex().to_string();
     receipt.hashes[1] = digest("fhs/boot/kernel.wasm");
     receipt.hashes[2] = digest("fhs/bin/status.wasm");
-    receipt.welcome = Some(digest("fhs/bin/welcome.wasm"));
+    receipt.additional.insert("fhs/bin/welcome.wasm".into(),digest("fhs/bin/welcome.wasm"));
     fs::write(root.join("installation.json"), receipt.encode()?)?;
     let mut owner = UpgradeCoordinator::open(home.path())?;
     owner.initialize_completed_installation(signed.native.generation())?;

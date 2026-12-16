@@ -32,7 +32,7 @@ pub const WELCOME_PATH: &str = "fhs/bin/welcome.wasm";
 pub const BINDING_PATH: &str = "RELEASE-DESCRIPTOR";
 pub const DESCRIPTOR_LINK_NAME: &str = "release-descriptor";
 pub const SOURCE_REPOSITORY: &str = "https://github.com/wetware/ww";
-const SCHEMA_VERSION: u64 = 1;
+const INVENTORY_SCHEMA: u64 = 2;
 const MAX_ROOT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BINDING_BYTES: usize = 128;
@@ -67,10 +67,9 @@ pub struct HostArtifact {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeploymentArtifact {
     pub root: Cid,
-    pub kernel: Artifact,
-    pub status: Artifact,
-    /// Absent in signed releases built before the welcome Cell was bundled.
-    pub welcome: Option<Artifact>,
+    /// Schema 1 retains the original named fields on the wire.
+    pub schema: u64,
+    pub files: Vec<Artifact>,
     pub compatibility: String,
 }
 
@@ -177,11 +176,73 @@ impl Artifact {
 }
 
 impl DeploymentArtifact {
-    /// All managed files in this deployment, including optional version-1 entries.
     pub fn artifacts(&self) -> impl Iterator<Item = &Artifact> {
-        [&self.kernel, &self.status]
-            .into_iter()
-            .chain(self.welcome.iter())
+        self.files.iter()
+    }
+
+    fn validate(&self) -> Result<()> {
+        sha256_cid(self.root, &[0x70])?;
+        ensure!(
+            matches!(self.schema, 1 | INVENTORY_SCHEMA),
+            "unsupported release descriptor schema"
+        );
+        let paths = self
+            .files
+            .iter()
+            .map(|file| file.path.strip_prefix("fhs/").context("invalid FHS prefix"))
+            .collect::<Result<Vec<_>>>()?;
+        fhs::validate_paths(&paths)?;
+        let mut total = 0;
+        for file in &self.files {
+            if self.schema == 1 {
+                ensure!(
+                    matches!(file.path.as_str(), KERNEL_PATH | STATUS_PATH | WELCOME_PATH),
+                    "unknown legacy FHS path"
+                );
+            }
+            file.validate(&file.path)?;
+            ensure!(file.size <= fhs::MAX_FILE_SIZE, "FHS file too large");
+            total += file.size;
+        }
+        ensure!(total <= fhs::MAX_TOTAL_SIZE, "FHS exceeds total size limit");
+        Ok(())
+    }
+
+    /// Check exactly one UnixFS directory against the signed paths. Only
+    /// descendants implied by a file may be fetched as directories.
+    pub fn verify_directory(
+        &self,
+        prefix: &str,
+        cid: Cid,
+        bytes: &[u8],
+    ) -> Result<Vec<(String, Cid)>> {
+        let mut expected = BTreeMap::new();
+        for file in &self.files {
+            if let Some(relative) = file.path.strip_prefix(prefix) {
+                match relative.split_once('/') {
+                    Some((dir, _)) => {
+                        expected.insert(dir, None);
+                    }
+                    None => {
+                        expected.insert(relative, Some(file.root));
+                    }
+                }
+            }
+        }
+        ensure!(!expected.is_empty(), "unexpected FHS directory");
+        let mut directories = Vec::new();
+        for link in directory(cid, bytes)?.links {
+            let name = link.name.context("unnamed FHS link")?;
+            match expected
+                .remove(name.as_str())
+                .context("duplicate or unlisted FHS link")?
+            {
+                Some(root) => ensure!(root == link.cid, "FHS file CID mismatch"),
+                None => directories.push((format!("{prefix}{name}/"), link.cid)),
+            }
+        }
+        ensure!(expected.is_empty(), "missing FHS link");
+        Ok(directories)
     }
 }
 
@@ -218,12 +279,7 @@ impl Descriptor {
                 "unsupported Host compatibility profile"
             );
         }
-        sha256_cid(self.deployment.root, &[0x70])?;
-        self.deployment.kernel.validate(KERNEL_PATH)?;
-        self.deployment.status.validate(STATUS_PATH)?;
-        if let Some(welcome) = &self.deployment.welcome {
-            welcome.validate(WELCOME_PATH)?;
-        }
+        self.deployment.validate()?;
         ensure!(
             self.deployment.compatibility == COMPATIBILITY_PROFILE,
             "unsupported deployment compatibility profile"
@@ -237,16 +293,26 @@ impl Descriptor {
         hosts.sort_by(|a, b| a.target.cmp(&b.target));
         let mut deployment = entries([
             ("root", Value::Link(self.deployment.root)),
-            ("kernel", artifact_value(&self.deployment.kernel)),
-            ("status", artifact_value(&self.deployment.status)),
             ("compatibility", text(&self.deployment.compatibility)),
         ]);
-        // Omit the field for historical descriptors to preserve their signed CID.
-        if let Some(welcome) = &self.deployment.welcome {
-            deployment.insert("welcome".into(), artifact_value(welcome));
+        if self.deployment.schema == 1 {
+            for file in &self.deployment.files {
+                let key = match file.path.as_str() {
+                    KERNEL_PATH => "kernel",
+                    STATUS_PATH => "status",
+                    WELCOME_PATH => "welcome",
+                    _ => bail!("invalid legacy FHS artifact"),
+                };
+                deployment.insert(key.into(), artifact_value(file));
+            }
+        } else {
+            deployment.insert(
+                "files".into(),
+                Value::List(self.deployment.artifacts().map(artifact_value).collect()),
+            );
         }
         Map::from_entries(entries([
-            ("schema", integer(SCHEMA_VERSION)),
+            ("schema", integer(self.deployment.schema)),
             ("channel", text(&self.channel)),
             ("sequence", integer(self.sequence)),
             ("version", text(&self.version)),
@@ -280,8 +346,9 @@ impl Descriptor {
         let map = Map::decode(bytes)?;
         let mut fields: BTreeMap<_, _> =
             map.iter().map(|(k, v)| (k.to_owned(), v.clone())).collect();
+        let schema = take_number(&mut fields, "schema")?;
         ensure!(
-            take_number(&mut fields, "schema")? == SCHEMA_VERSION,
+            matches!(schema, 1 | INVENTORY_SCHEMA),
             "unsupported release descriptor schema"
         );
         let channel = take_text(&mut fields, "channel")?;
@@ -299,12 +366,24 @@ impl Descriptor {
         let mut deployment = as_map(take(&mut fields, "deployment")?)?;
         let deployment_value = DeploymentArtifact {
             root: take_link(&mut deployment, "root")?,
-            kernel: parse_artifact(take(&mut deployment, "kernel")?)?,
-            status: parse_artifact(take(&mut deployment, "status")?)?,
-            welcome: deployment
-                .remove("welcome")
-                .map(parse_artifact)
-                .transpose()?,
+            schema,
+            files: if schema == 1 {
+                let mut files = vec![parse_artifact(take(&mut deployment, "status")?)?];
+                if let Some(file) = deployment.remove("welcome") {
+                    files.push(parse_artifact(file)?);
+                }
+                files.push(parse_artifact(take(&mut deployment, "kernel")?)?);
+                files
+            } else {
+                let Value::List(files) = take(&mut deployment, "files")? else {
+                    bail!("FHS files must be a list")
+                };
+                ensure!(files.len() <= fhs::MAX_FILES, "too many FHS files");
+                files
+                    .into_iter()
+                    .map(parse_artifact)
+                    .collect::<Result<_>>()?
+            },
             compatibility: take_text(&mut deployment, "compatibility")?,
         };
         empty(&deployment)?;
@@ -714,19 +793,15 @@ impl Selection {
     pub fn verify_host(&self, bytes: &[u8]) -> Result<()> {
         self.host.artifact.verify(bytes)
     }
-    pub fn verify_deployment(
-        &self,
-        kernel: &[u8],
-        status: &[u8],
-        welcome: Option<&[u8]>,
-    ) -> Result<()> {
-        self.deployment.kernel.verify(kernel)?;
-        self.deployment.status.verify(status)?;
-        match (&self.deployment.welcome, welcome) {
-            (Some(artifact), Some(bytes)) => artifact.verify(bytes),
-            (None, None) => Ok(()),
-            _ => bail!("welcome payload presence differs from signed deployment"),
+    pub fn verify_deployment(&self, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+        ensure!(
+            files.len() == self.deployment.files.len(),
+            "FHS file count mismatch"
+        );
+        for file in self.deployment.artifacts() {
+            file.verify(files.get(&file.path).context("missing FHS artifact")?)?;
         }
+        Ok(())
     }
 }
 
@@ -734,6 +809,40 @@ impl Selection {
 /// Selection reads artifact CIDs from the descriptor; unsigned tree paths cannot
 /// change those identities. Legacy path parity is checked by the publisher.
 pub fn verify_transport_root(root: Cid, bytes: &[u8], descriptor: Cid) -> Result<()> {
+    let node = directory(root, bytes)?;
+    let mut names = BTreeSet::new();
+    let mut matched = false;
+    for link in node.links {
+        let name = link.name.context("release transport link lacks name")?;
+        ensure!(
+            !name.is_empty() && names.insert(name.clone()),
+            "duplicate or empty release transport link"
+        );
+        if name == DESCRIPTOR_LINK_NAME {
+            ensure!(
+                link.cid == descriptor,
+                "transport root descriptor link mismatch"
+            );
+            matched = true;
+        }
+    }
+    ensure!(matched, "transport root has no descriptor link");
+    Ok(())
+}
+
+pub fn verify_fhs_link(root: Cid, bytes: &[u8], fhs: Cid) -> Result<()> {
+    let mut links = directory(root, bytes)?
+        .links
+        .into_iter()
+        .filter(|l| l.name.as_deref() == Some("fhs"));
+    ensure!(
+        links.next().is_some_and(|l| l.cid == fhs) && links.next().is_none(),
+        "transport FHS root mismatch"
+    );
+    Ok(())
+}
+
+fn directory(root: Cid, bytes: &[u8]) -> Result<PbNode> {
     ensure!(
         bytes.len() <= MAX_ROOT_BYTES,
         "release transport root exceeds limit"
@@ -767,24 +876,7 @@ pub fn verify_transport_root(root: Cid, bytes: &[u8], descriptor: Cid) -> Result
         node.data.as_deref() == Some(&[0x08, 0x01][..]),
         "release transport root must be a plain UnixFS directory"
     );
-    let mut names = BTreeSet::new();
-    let mut matched = false;
-    for link in node.links {
-        let name = link.name.context("release transport link lacks name")?;
-        ensure!(
-            !name.is_empty() && names.insert(name.clone()),
-            "duplicate or empty release transport link"
-        );
-        if name == DESCRIPTOR_LINK_NAME {
-            ensure!(
-                link.cid == descriptor,
-                "transport root descriptor link mismatch"
-            );
-            matched = true;
-        }
-    }
-    ensure!(matched, "transport root has no descriptor link");
-    Ok(())
+    Ok(node)
 }
 
 #[derive(Serialize, Deserialize)]
