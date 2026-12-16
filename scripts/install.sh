@@ -799,7 +799,9 @@ class ReleaseReads(http.server.BaseHTTPRequestHandler):
             signal.setitimer(signal.ITIMER_REAL, min(idle_seconds, remaining))
 
         conn_type = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
-        conn = conn_type(base.hostname, base.port, timeout=idle_seconds)
+        # Let SIGALRM enforce the deadline. A simultaneous socket timeout
+        # can let SIGALRM interrupt the diagnostic in the exception handler.
+        conn = conn_type(base.hostname, base.port, timeout=idle_seconds + 1)
         conn.response_class = KuboReply
         sent = False
         try:
