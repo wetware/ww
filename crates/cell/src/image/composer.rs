@@ -104,7 +104,7 @@ struct Composer<'a, S> {
     work: usize,
     capture_blocks: Option<HashMap<Cid, Vec<u8>>>,
     bounded_source_reads: bool,
-    file_only: bool,
+    selected_file: Option<Cid>,
 }
 
 pub(super) async fn compose(source: &impl BlockSource, layers: &[Cid]) -> Result<Composition> {
@@ -256,7 +256,7 @@ pub(super) async fn capture_file_path(
     }
     // Ancestor blocks were decoded and discarded before capture.
     inspector.limits.max_nodes -= path.components().len();
-    inspector.file_only = true;
+    inspector.selected_file = Some(cid);
     inspector.capture_blocks = Some(HashMap::new());
     let selected = inspector
         .inspect(
@@ -434,7 +434,7 @@ impl<S: BlockSource> Composer<'_, S> {
             work: 0,
             capture_blocks: None,
             bounded_source_reads: false,
-            file_only: false,
+            selected_file: None,
         }
     }
 
@@ -817,12 +817,14 @@ impl<S: BlockSource> Composer<'_, S> {
                     }
                 }
                 Node::Directory(directory) => {
-                    ensure!(
-                        !self.file_only,
-                        CompositionError::InvalidSource(
-                            "selected file contains a directory".into()
+                    if let Some(selected) = self.selected_file {
+                        // A directory below a file is malformed, not a directory selection.
+                        ensure!(cid != selected, CompositionError::SelectedDirectory);
+                        return Err(CompositionError::InvalidDag(
+                            "selected file contains a directory".into(),
                         )
-                    );
+                        .into());
+                    }
                     self.charge_work(directory.entries.len())?;
                     let mut size = block_size;
                     let mut height = 0;

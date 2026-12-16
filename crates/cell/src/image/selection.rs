@@ -530,12 +530,33 @@ mod tests {
 
         store.reads.lock().unwrap().clear();
         let directory_path = crate::image::GuestTarget::new("/d").unwrap();
-        assert!(
-            composer::capture_file_path(&store, root.cid, &directory_path)
-                .await
-                .is_err()
-        );
+        let error = composer::capture_file_path(&store, root.cid, &directory_path)
+            .await
+            .err()
+            .expect("directory was captured as a file");
+        assert!(matches!(
+            error.downcast_ref::<CompositionError>(),
+            Some(CompositionError::SelectedDirectory)
+        ));
         assert_eq!(*store.reads.lock().unwrap(), [root.cid, directory.cid]);
+
+        let malformed = store.file(b"", &[directory], false);
+        let invalid_root = store.dir(&[("d", &malformed)]);
+        let error = composer::capture_file_path(&store, invalid_root.cid, &directory_path)
+            .await
+            .err()
+            .expect("file containing a directory was accepted");
+        assert!(matches!(
+            error.downcast_ref::<CompositionError>(),
+            Some(CompositionError::InvalidDag(_))
+        ));
+
+        let unavailable = crate::image::GuestTarget::new("/d/other").unwrap();
+        let error = composer::capture_file_path(&store, root.cid, &unavailable)
+            .await
+            .err()
+            .expect("unavailable block was read");
+        assert!(error.is::<ipfs::KuboOperationTimeout>());
 
         let missing_path = crate::image::GuestTarget::new("/d/missing").unwrap();
         let error = match composer::capture_file_path(&store, root.cid, &missing_path).await {

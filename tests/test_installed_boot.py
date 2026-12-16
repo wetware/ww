@@ -500,9 +500,27 @@ def check_welcome(installed, cwd, env, bootstrap):
     with boot(f'{replacement}:/bin/welcome.wasm'):
         run('open command grant service')
 
+    # A directory can replace the file directly. To omit welcome entirely,
+    # replace /bin with a file first, then a directory containing only status.
+    status_only = cwd / 'status-only'
+    status_only.mkdir()
+    shutil.copyfile(root / 'fhs/bin/status.wasm', status_only / 'status.wasm')
+    for mounts in [(f'{status_only}:/bin/welcome.wasm',),
+                   (f'{replacement}:/bin', f'{status_only}:/bin')]:
+        with boot(*mounts) as peer:
+            assert peer == grant['host']
+            run('open command grant service')
+
     with boot(WW_COMMAND_RECIPIENT=public, WW_COMMAND_IMAGE='/bin/welcome.wasm'):
         run('command login')
         run(WW_COMMAND_IDENTITY=str(other))
+
+    # An operator can still grant a different name when welcome is absent.
+    with boot(f'{replacement}:/bin', f'{status_only}:/bin',
+              f'{replacement}:/bin/operator.wasm',
+              WW_COMMAND_RECIPIENT=public, WW_COMMAND_IMAGE='/bin/operator.wasm'):
+        run('command login')
+        run(source='operator', WW_COMMAND_IDENTITY=str(other))
 
     # A reinstall must not transfer the grant to the selected client key.
     setting = root / 'command-identity'

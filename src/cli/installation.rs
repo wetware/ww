@@ -507,7 +507,16 @@ impl WelcomeGrant {
         }
         // PID0 opens the image under this immutable root. Checking the
         // installed file alone would miss replacements in a higher layer.
-        let bytes = ww::cell::image::read_verified_path(client, root, "bin/welcome.wasm").await?;
+        use ww::cell::image::{read_verified_path, CompositionError};
+        let bytes = match read_verified_path(client, root, "bin/welcome.wasm").await {
+            Ok(bytes) => bytes,
+            Err(error) => match error.downcast_ref::<CompositionError>() {
+                Some(CompositionError::MissingPath(_) | CompositionError::SelectedDirectory) => {
+                    return Ok(bootstrap);
+                }
+                _ => return Err(error),
+            },
+        };
         if digest(&bytes) != grant.welcome_blake3 {
             return Ok(bootstrap);
         }
