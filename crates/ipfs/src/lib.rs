@@ -707,6 +707,18 @@ impl HttpClient {
         &self.base_url
     }
 
+    /// Return the untrusted signed wire record, never a resolved path.
+    pub async fn raw_release_record(&self, name: &str) -> Result<Vec<u8>> {
+        let request = self
+            .http_client
+            .post(format!("{}/api/v0/name/get", self.base_url))
+            .query(&[("arg", name)]);
+        BoundedResponse::send(request, ipns::MAX_RECORD_SIZE, "release IPNS record")
+            .await?
+            .collect()
+            .await
+    }
+
     async fn cat_response(&self, path: &str, max_bytes: usize) -> Result<BoundedResponse> {
         let request = self
             .http_client
