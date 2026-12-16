@@ -17,10 +17,13 @@ export WW_TEST_EXTERNAL_CALLS="$test_dir/calls"
 for script in ipfs_publish_release.sh publish_local_release.sh; do
   test ! -e "$ROOT_DIR/scripts/$script"
 done
-if PATH="$test_dir/bin:$PATH" make -C "$ROOT_DIR" publish > "$test_dir/output" 2>&1; then
-  echo 'FAIL: legacy official publisher succeeded' >&2
-  exit 1
-fi
-grep -Fq 'ww-release-publisher' "$test_dir/output"
-test ! -e "$test_dir/calls"
+for goals in publish 'fhs publish'; do
+  read -ra args <<< "$goals"
+  if PATH="$test_dir/bin:$PATH" make -C "$ROOT_DIR" "${args[@]}" > "$test_dir/output" 2>&1; then
+    echo "FAIL: make $goals succeeded" >&2
+    exit 1
+  fi
+  grep -Fq 'ww-release-publisher' "$test_dir/output"
+  test ! -e "$test_dir/calls"
+done
 echo 'PASS: legacy publication refuses before build or external calls'

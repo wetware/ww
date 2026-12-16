@@ -3,6 +3,12 @@
 # Builds std/ components and examples as native wasm32-wasip3 artifacts.
 # Publish a built component image with: ww push std/status
 
+# Refuse the historical entry point before parsing the FHS build prerequisites
+# or starting any other goal in the same invocation.
+ifneq (,$(filter publish,$(MAKECMDGOALS)))
+$(error Official publication requires ww-release-publisher through the restricted infra worker. Production publication remains on hold.)
+endif
+
 P3_BUILD := scripts/build_wasip3_component.sh
 P3_TARGET_DIR ?= $(CURDIR)/target/wasip3
 FHS_DIR ?= target/fhs
@@ -25,7 +31,7 @@ P3_TRANSPORT := --allow-import wetware:transport/connection@0.2.0
 P3_ROUTING := --allow-import wetware:routing/key@0.1.0
 
 .PHONY: all host install-dev std kernel status examples chess echo counter discovery oracle snap-hello-rs clean run-kernel
-.PHONY: publish-std publish test-deps test
+.PHONY: publish-std test-deps test
 .PHONY: p3-chess p3-counter p3-discovery p3-echo p3-oracle p3-snap-hello-rs
 .PHONY: container-build container-run container-dev container-clean
 .PHONY: agent-skills
@@ -203,12 +209,6 @@ publish-std: fhs
 		fi
 	@rm -rf $(STD_TREE)
 	@echo "CID written to target/std-namespace.cid"
-
-# --- Official release publication -------------------------------------------
-# Retain a fail-closed diagnostic for the historical make entry point.
-publish:
-	@echo 'Official publication requires ww-release-publisher through the restricted infra worker. Production publication remains on hold.' >&2
-	@exit 1
 
 # --- Run ---------------------------------------------------------------------
 
