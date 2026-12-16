@@ -51,18 +51,26 @@ Only the uncaught case maps to the WIT error. WIT supplies no numeric exit-code
 payload. The command harness expects exit 0 for success and nonzero for failure.
 See [Wetware’s guest interface](../api/wasm-guest.md) and the [pinned command WIT](../../std/system/wit/deps/cli.wit).
 
-## Import-free command example
+## Command examples
 
 A frontend can emit [unit.wat](../../tests/glia/abi/unit.wat) to return unit
-without I/O. The driver accepts core WAT in this profile and diagnoses
-`read_byte` and `write_byte` imports until the byte adapters are available.
-Complete component WAT still goes directly to the assembler.
+without I/O. [alembic.wat](../../tests/glia/abi/alembic.wat) calls `write_byte`
+six times to emit ⚗️ (`E2 9A 97 EF B8 8F`) without a newline. The core supplies
+the encoding. The driver adds the private stdout adapter only for modules that
+import `write_byte`. The driver still rejects `read_byte`. Complete component
+WAT goes directly to the assembler.
 
 Run `make test-glia-stage` with the repository's WASI P3 build prerequisites.
-The harness saves the core input, generated component WAT and assembled
-command as `target/glia/unit.{core.wat,wat,wasm}`. It checks that encoding
-the captured WAT reproduces the assembled bytes, then runs the command
-under a separate grant.
+For each example the harness saves the core input, generated component WAT,
+assembled command and captured stdout under `target/glia/`. It checks that
+encoding the captured WAT reproduces the assembled bytes, then runs the
+command under a separate grant.
+
+```sh
+cat target/glia/alembic.core.wat target/glia/alembic.wat
+wasm-tools component wit target/glia/alembic.wasm
+od -An -tx1 target/glia/alembic.stdout
+```
 
 ## Handwritten fixture and replay
 

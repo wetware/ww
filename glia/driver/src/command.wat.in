@@ -1,5 +1,4 @@
   ;; The input is core module 0. It can have any identifier.
-  (core instance $app (instantiate 0))
   (core func $done (canon task.return (result (result))))
   (core module
     (import "" "glia_main_v1" (func $main (result i32)))
@@ -10,6 +9,7 @@
       i32.const 1 i32.gt_u
       if unreachable end
       local.get $tag call $done))
+{app}
   (core instance $command (instantiate 1 (with "" (instance
     (export "glia_main_v1" (func $app "glia_main_v1"))
     (export "done" (func $done))))))
