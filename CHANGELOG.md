@@ -198,6 +198,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+
+- Create a private caller key on install and reuse it on rerun. Keep the
+  Host identity separate. Launching a Cell still requires an explicit grant
+  for that caller and Cell (#1026).
 - Save the default Host multiaddr with its Peer ID in `~/.ww/command-host`
   and the recipient key path in `~/.ww/command-identity`. `ww run` still
   requires a Host grant. Each command environment variable overrides its file.

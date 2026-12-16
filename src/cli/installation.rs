@@ -81,6 +81,8 @@ struct Report {
     activation: bool,
     check: bool,
     recovery: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller_verifying_key: Option<String>,
     warnings: Vec<String>,
     service: Option<super::daemon_cmd::RemovalReport>,
 }
@@ -145,6 +147,9 @@ impl Report {
             if let Some(recovery) = self.recovery {
                 eprintln!("Recovery: {recovery}");
             }
+            if let Some(public) = &self.caller_verifying_key {
+                eprintln!("Caller verifying key: {public}");
+            }
             for warning in &self.warnings {
                 eprintln!("{warning}");
             }
@@ -193,6 +198,10 @@ fn read_regular(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 pub(super) fn persist_identity(path: &Path, key: &ed25519_dalek::SigningKey) -> Result<()> {
+    create_private_file(path, ww::keys::encode(key).as_bytes())
+}
+
+fn create_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let absolute = if path.is_absolute() {
         path.to_owned()
@@ -206,7 +215,7 @@ pub(super) fn persist_identity(path: &Path, key: &ed25519_dalek::SigningKey) -> 
         .mode(0o700)
         .create(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(ww::keys::encode(key).as_bytes())?;
+    temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path).with_context(|| {
         format!(
@@ -217,6 +226,73 @@ pub(super) fn persist_identity(path: &Path, key: &ed25519_dalek::SigningKey) -> 
     std::fs::File::open(parent)?
         .sync_all()
         .context("sync identity parent")
+}
+
+// A saved caller selects a key, never a launch grant. Only create a key at
+// the installer's own default path. A configured path must already be usable.
+fn command_caller(
+    root: &Path,
+    host: Option<&ed25519_dalek::SigningKey>,
+    changed: &mut Vec<PathBuf>,
+    check: bool,
+) -> Result<Option<String>> {
+    let setting = root.join("command-identity");
+    let saved = durable::read_record(&setting)?;
+    let path = match &saved {
+        Some(bytes) => {
+            let path = std::str::from_utf8(bytes)?.trim();
+            ensure!(
+                Path::new(path).is_absolute() && !path.contains(['\n', '\r']),
+                "command-identity must contain one absolute caller key path"
+            );
+            PathBuf::from(path)
+        }
+        None => root.join("command-recipient"),
+    };
+    let name = path.to_str().context("caller path is non-UTF-8")?;
+    ensure!(
+        name.trim() == name && !name.contains(['\n', '\r']),
+        "caller path must fit on one line"
+    );
+    let caller = if durable::exists(&path)? {
+        let file = durable::open_read(&path)?;
+        ensure!(file.metadata()?.len() <= 1024, "oversized caller key");
+        if root.join("fhs").exists() {
+            ensure!(
+                !path
+                    .canonicalize()?
+                    .starts_with(root.join("fhs").canonicalize()?),
+                "caller key must be outside the FHS"
+            );
+        }
+        let key = ww::keys::load(name)
+            .context("cannot use existing caller identity; refusing to replace it")?;
+        ensure!(
+            !host.is_some_and(|k| k.verifying_key() == key.verifying_key()),
+            "caller and Host identities must be different"
+        );
+        Some(key)
+    } else {
+        ensure!(
+            saved.is_none(),
+            "configured caller identity is missing; restore it from backup"
+        );
+        changed.push(path.clone());
+        if check {
+            None
+        } else {
+            let key = ww::keys::generate()?;
+            persist_identity(&path, &key)?;
+            Some(key)
+        }
+    };
+    if saved.is_none() {
+        changed.push(setting.clone());
+        if !check {
+            create_private_file(&setting, format!("{name}\n").as_bytes())?;
+        }
+    }
+    Ok(caller.map(|key| hex::encode(key.verifying_key().as_bytes())))
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -530,7 +606,7 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
             }
         }
     }
-    let changed_paths = software
+    let mut changed_paths = software
         .iter()
         .filter_map(|(name, bytes)| {
             let path = root.join(name);
@@ -549,6 +625,7 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
             .map(|s| s.root.to_string())
             .or(args.bootstrap_release),
     )?;
+    let caller_verifying_key = command_caller(&root, key.as_ref(), &mut changed_paths, args.check)?;
     if !args.check {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -599,8 +676,22 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
                 .initialize_completed_installation(selected.native.generation())?;
         }
     }
-    Report { version: 1, operation: "install", changed_paths, target: root, release, fhs: Some((&next).into()), previous_fhs: state.as_ref().map(FhsDigests::from), activation: false, check: args.check, recovery: None,
-        warnings: vec!["Host, baseline FHS, and identity only. Register a daemon separately with ww daemon install.".into()], service: None }.print(args.json)
+    Report {
+        version: 1,
+        operation: "install",
+        changed_paths,
+        target: root,
+        release,
+        fhs: Some((&next).into()),
+        previous_fhs: state.as_ref().map(FhsDigests::from),
+        activation: false,
+        check: args.check,
+        recovery: None,
+        caller_verifying_key,
+        warnings: vec!["Register a daemon separately with ww daemon install.".into()],
+        service: None,
+    }
+    .print(args.json)
 }
 
 fn installation_release(
@@ -780,6 +871,7 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
             activation: false,
             check: args.check,
             recovery: Some(recovered.action),
+            caller_verifying_key: None,
             warnings: vec!["Recovery handled only the recorded generation. Run ww image upgrade again to request another release.".into()],
             service: None,
         }.print(args.json);
@@ -910,6 +1002,7 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
         activation: false,
         check: args.check,
         recovery: None,
+        caller_verifying_key: None,
         warnings,
         service: None,
     }
@@ -989,7 +1082,7 @@ fn uninstall_with(
             durable::remove(&native)?;
         }
     }
-    Ok(Report { version:1,operation:"uninstall",changed_paths:paths,target:root,release:None,fhs:None,previous_fhs:None,activation:false,check,recovery:None,warnings:vec!["Identity, namespaces, keys, application data, logs, signed state, and recovery evidence were preserved.".into()],service:Some(service) })
+    Ok(Report { version:1,operation:"uninstall",changed_paths:paths,target:root,release:None,fhs:None,previous_fhs:None,activation:false,check,recovery:None,caller_verifying_key:None,warnings:vec!["Identity, namespaces, keys, application data, logs, signed state, and recovery evidence were preserved.".into()],service:Some(service) })
 }
 
 fn archive_uninstalled_native_retention(root: &Path) -> Result<()> {

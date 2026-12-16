@@ -64,13 +64,10 @@ On Unix, run one WASI P3 command Cell on an already-running Host. The stock kern
 can serve an image-bound `Executor` to one provisioned recipient per boot.
 Ordinary `ww boot` leaves the command service disabled.
 
-**Provision a recipient.** On the invoking machine, create a separate recipient key for this Host
-outside every FHS mount. Send the printed **Verifying key** to the Host
-operator through a trusted channel. Keep the key file private.
-
-```sh
-ww keygen --output "$HOME/.ww/command-recipient"
-```
+**Identify the caller.** The preview installer creates a separate caller key
+and prints its public **Caller verifying key**. To see the public key again,
+run `ww install --check` on the invoking machine. Send only the public key
+to the Host operator through a trusted channel. Keep the key file private.
 
 **Start the Host.** Set `WW_COMMAND_RECIPIENT` to the 64 hex digits from
 the recipient. Set `WW_COMMAND_IMAGE` to an absolute file path in the final
@@ -90,17 +87,16 @@ restart the Host with the new configuration.
 
 **Invoke the command.** Obtain the Host PeerID from trusted operator
 configuration, such as the PeerID recorded when the Host identity was created.
-Use a reachable address for that Host. Save the default Host and the absolute
-path to the existing recipient key once. The example uses a loopback listener.
+Use a reachable address for that Host. Save the default Host once. The installer
+already saved the caller key path. This example uses a loopback listener.
 
 ```sh
 umask 077
 printf '%s\n' "/ip4/127.0.0.1/tcp/2025/p2p/$trusted_host_peer_id" > "$HOME/.ww/command-host"
-printf '%s\n' "$HOME/.ww/command-recipient" > "$HOME/.ww/command-identity"
 ```
 
-Each file contains one line of UTF-8 text. Store only the key path in
-`command-identity`. These settings grant no access to a Cell. The operator
+Both `command-host` and `command-identity` contain one line of UTF-8 text.
+`command-identity` stores only the key path. These settings grant no access to a Cell. The operator
 must provision the recipient and image on the Host. For a single invocation,
 `WW_COMMAND_HOST` and `WW_COMMAND_IDENTITY` each override the corresponding
 file. An invalid override fails without falling back to the file.
@@ -604,7 +600,7 @@ Exit 0 if all required checks pass.
 
 ## ww install
 
-Install the Host, baseline FHS, and identity without service registration or
+Install the Host, baseline FHS and separate Host and caller identities without service registration or
 name publication. Existing installations permit only the same recorded artifact.
 Use `ww upgrade` to replace the Host binary and `ww image upgrade` to change the FHS.
 

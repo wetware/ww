@@ -293,7 +293,10 @@ esac
 
     def test_fresh_precreated_bin_and_rerun(self):
         (self.home / '.ww/bin').mkdir(parents=True)
-        self.install()
+        first = self.install()
+        self.assertRegex(first.stderr, r'Caller verifying key: [0-9a-f]{64}\b')
+        caller = (self.home / '.ww/command-recipient').read_text()
+        self.assertNotIn(caller, first.stdout + first.stderr)
         identity = (self.home / '.ww/identity').read_bytes()
         for name in ('ipns-watermark', 'signed-ipns-record', 'namespace-credential'):
             (self.home / '.ww' / name).write_text('private state')
