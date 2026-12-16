@@ -1,3 +1,6 @@
+#[path = "bulk/mod.rs"]
+mod bulk;
+
 use super::{
     executor, fs, invoke, load, runtime, ticked_executor::TickedExecutor, timeout, Duration,
 };
@@ -225,6 +228,10 @@ pub async fn test(
             message.contains("builder:") && message.contains(diagnostic),
             "{name}: {message}"
         );
+    }
+
+    if std::env::var_os("GLIA_BULK_PROBE").is_some() {
+        bulk::test(pool.runtime_engine(), driver, assembler).await;
     }
 }
 
