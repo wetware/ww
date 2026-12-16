@@ -55,7 +55,7 @@ for name, count, byte, write_status, writes, status in (
     print(f"{name}: writes={writes} command status={status}")
 
 
-for case in ("unit", "alembic"):
+for case in ("unit", "alembic", "multiply"):
     subprocess.run([*validate, assemble(case, case)], check=True)
     print(f"{case}: linked v2")
 

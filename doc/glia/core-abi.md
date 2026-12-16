@@ -133,3 +133,50 @@ propagates a read or write failure. The [stdin controls](../../tests/glia/stdin/
 exercise post-spawn input and caller buffering in handwritten core WAT.
 The [historical v1 probe and replay instructions](https://github.com/wetware/ww/blob/8fee2fdf15dd1117dc83deb5d694b0628cfc5d36/doc/glia/core-abi.md#historical-input-fixture)
 apply to that earlier revision.
+
+### Emit a computed result from another frontend
+
+Use [multiply.wat](../../tests/glia/abi/multiply.wat) as a complete core
+module example. It reproduces the [handwritten arithmetic control](evidence/README.md)
+with explicit output. Emit the two imports, then export `glia_main_v2`.
+The command multiplies 6 by 7 and encodes the two-digit product in ASCII.
+It divides by 10 for the tens digit and takes the remainder for the units
+digit. Adding `0x30` converts each digit to a byte.
+
+The command stores the digits at offsets 16 and 17 and calls `write(16, 2)`
+once. Returning the write result propagates an uncaught `WriteError` as
+command failure. This example assumes a product from 10 through 99.
+
+The [Cell suite](../../tests/glia/core.rs) changes only the second operand
+from 7 to 8. The driver wraps each source and runs the assembler Cell.
+The harness checks the component against the captured WAT, then loads
+and spawns each command with separate execution authority. Both runs
+require empty stderr and exit 0. A separate Cell replay checks one host
+write and one flush per result.
+
+| Operands | Exact stdout | Core bytes | Framing, adapter and wiring | Component bytes |
+|---|---|---:|---:|---:|
+| 6 × 7 | `42` (hex `34 32`) | 171 | 1,479 | 1,650 |
+| 6 × 8 | `48` (hex `34 38`) | 171 | 1,479 | 1,650 |
+
+The harness independently encodes the core and compares it with module 0
+of the assembled component. Subtract the encoded core size from the final
+component size to measure overhead. Replay from the repository root.
+
+```sh
+make test-glia-stage
+for name in multiply multiply-edited; do
+  base=target/glia/$name
+  cat "$base.core.wat" "$base.wat"
+  wc -c "$base.core.wasm" "$base.wasm" "$base.stderr"
+  od -An -tx1 "$base.stdout"
+  test "$(cat "$base.exit")" = 0 || exit 1
+done
+cat target/glia/malformed-core.stderr target/glia/malformed.stderr
+```
+
+The [archived malformed input](evidence/source/malformed.wat) exercises
+the builder. Its diagnostic points to `bogus` at line 1, column 15.
+The [direct assembly cases](../../tests/glia_stage.rs) separately pass
+an incomplete component to the assembler. Both failures must produce
+a stage diagnostic and zero artifact bytes.
