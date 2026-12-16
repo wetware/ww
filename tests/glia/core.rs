@@ -27,12 +27,11 @@ const ONCE: &str = r#";; (module (start 0))
 ( (; nested (; module ;) ;) module $command
     (type $signature (func (result i32)))
     (global $called (export "private") (mut i32) (i32.const 0))
-    (func (export "glia_main_v2") unreachable)
     (func $main (type $signature)
       global.get $called if unreachable end
       i32.const 1 global.set $called
       i32.const 1)
-    (export "glia_main_v1" (func $main))) ;; end"#;
+    (export "glia_main_v2" (func $main))) ;; end"#;
 
 async fn build(
     driver: &executor::Client,
@@ -62,23 +61,18 @@ pub async fn test(
     driver: &executor::Client,
     assembler: &executor::Client,
 ) {
-    let output = |body: &str| {
-        format!(
-            r#"(module $io
-        (import "glia.command.v1" "write_byte" (func $write (param i32) (result i32)))
-        (func (export "glia_main_v1") (result i32) {body}))"#
-        )
-    };
-    let binary = output(
-        "i32.const 255 call $write if i32.const 1 return end
-         i32.const 0 call $write if i32.const 1 return end
-         i32.const 128 call $write",
-    );
-    let negative = output("i32.const -1 call $write");
-    let overflow = output("i32.const 256 call $write");
-    let propagate = output("i32.const 255 call $write");
-    // This control succeeds only when the adapter returns exactly WriteError.
-    let handle = output("i32.const 255 call $write i32.const 1 i32.ne");
+    let byte = bulk::fixture(1);
+    let handle = byte.replace("call $send", "call $send i32.const 1 i32.ne");
+    // The provider must honor the minimum, allow growth to the maximum
+    // and expose the grown page to the adapter.
+    let limits = bulk::control(
+        "memory.size i32.const 2 i32.ne if unreachable end
+         i32.const 1 memory.grow i32.const 2 i32.ne if unreachable end
+         i32.const 1 memory.grow i32.const -1 i32.ne if unreachable end
+         i32.const 196607 i32.const 128 i32.store8
+         i32.const 196607 i32.const 1 call $send",
+    )
+    .replace("(memory 1)", "(memory 2 3)");
     for (name, source, expected, stdout) in [
         (
             "alembic",
@@ -86,22 +80,20 @@ pub async fn test(
             Outcome::Unit,
             &[0xe2, 0x9a, 0x97, 0xef, 0xb8, 0x8f][..],
         ),
-        ("propagate", &propagate, Outcome::Unit, &[255]),
+        ("propagate", &byte, Outcome::Unit, &[255]),
         ("handle", &handle, Outcome::Failure, &[255]),
-        ("binary", &binary, Outcome::Unit, &[255, 0, 128]),
-        ("negative-byte", &negative, Outcome::Fault, &[]),
-        ("overflow-byte", &overflow, Outcome::Fault, &[]),
+        ("limits", &limits, Outcome::Unit, &[128]),
         ("unit", include_str!("abi/unit.wat"), Outcome::Unit, &[]),
         ("once", ONCE, Outcome::Failure, &[]),
         (
             "bad-tag",
-            r#"(module (func (export "glia_main_v1") (result i32) i32.const 2))"#,
+            r#"(module (func (export "glia_main_v2") (result i32) i32.const 2))"#,
             Outcome::Fault,
             &[],
         ),
         (
             "negative-tag",
-            r#"(func (export "glia_main_v1") (result i32) i32.const -1)"#,
+            r#"(func (export "glia_main_v2") (result i32) i32.const -1)"#,
             Outcome::Fault,
             &[],
         ),
@@ -114,9 +106,12 @@ pub async fn test(
         fs::write(format!("{path}.wasm"), &component).unwrap();
         assert_eq!(wat::parse_bytes(&wat).unwrap(), component);
         let mut imports = Vec::new();
+        let mut memories = 0;
         for payload in wasmparser::Parser::new(0).parse_all(&component) {
             let payload = payload.unwrap();
-            if let wasmparser::Payload::ComponentImportSection(section) = payload {
+            if let wasmparser::Payload::MemorySection(section) = payload {
+                memories += section.count();
+            } else if let wasmparser::Payload::ComponentImportSection(section) = payload {
                 imports.extend(section.into_iter().map(|item| item.unwrap().name.name));
             } else if let wasmparser::Payload::ComponentExportSection(exports) = payload {
                 for export in exports {
@@ -124,7 +119,8 @@ pub async fn test(
                 }
             }
         }
-        if source.contains("write_byte") {
+        assert_eq!(memories, u32::from(source.contains("glia.command.v2")));
+        if source.contains("glia.command.v2") {
             assert_eq!(imports, ["wasi:cli/types@0.3.0", "wasi:cli/stdout@0.3.0"]);
         } else {
             assert!(imports.is_empty());
@@ -139,7 +135,7 @@ pub async fn test(
         fs::write(format!("{path}.stdout"), &out).unwrap();
         assert_eq!(out, stdout, "{name}");
         assert!(err.is_empty(), "{name}");
-        check(pool.runtime_engine(), &component, expected, None).await;
+        check(pool.runtime_engine(), &component, expected, Inject::Accept).await;
 
         if name == "propagate" || name == "handle" {
             let failure = if name == "handle" {
@@ -148,129 +144,181 @@ pub async fn test(
                 Outcome::Failure
             };
             for injection in [Inject::Write, Inject::Flush] {
-                check(pool.runtime_engine(), &component, failure, Some(injection)).await;
+                let observed = check(pool.runtime_engine(), &component, failure, injection).await;
+                assert_eq!(observed.attempts, 1, "{injection:?}");
+                if injection == Inject::Write {
+                    assert!(observed.bytes.is_empty());
+                    assert_eq!(observed.flushes, 0);
+                } else {
+                    assert_eq!(observed.bytes, [255]);
+                    assert_eq!(observed.flushes, 1);
+                }
             }
         }
         if name == "propagate" {
-            check(
+            let observed = check(
                 pool.runtime_engine(),
                 &component,
                 Outcome::Cancelled,
-                Some(Inject::Block),
+                Inject::BlockFlush,
             )
             .await;
-            check_statuses(pool, driver, assembler, std::str::from_utf8(&wat).unwrap()).await;
+            assert_eq!(observed.attempts, 1);
+            assert_eq!(observed.bytes, [255]);
+            assert!(observed.flushes >= 1);
         }
     }
 
     for (name, source, diagnostic) in [
         (
             "invalid-core",
-            r#"(module (func (export "glia_main_v1") (result i32) i64.const 0))"#,
+            r#"(module (func (export "glia_main_v2") (result i32) i64.const 0))"#,
             "core validation",
         ),
         (
             "missing",
             include_str!("abi/missing-entry.wat"),
-            "missing glia_main_v1",
+            "missing glia_main_v2",
         ),
         (
             "wrong-entry",
             include_str!("abi/wrong-entry-type.wat"),
-            "glia_main_v1 () -> i32",
+            "glia_main_v2 () -> i32",
         ),
         (
             "non-function",
-            r#"(module (memory (export "glia_main_v1") 1))"#,
-            "function glia_main_v1",
+            r#"(module (memory (export "glia_main_v2") 1))"#,
+            "function glia_main_v2",
         ),
         (
             "version",
-            r#"(module (func (export "glia_main_v2") (result i32) i32.const 0))"#,
-            "unsupported ABI glia_main_v2",
+            r#"(module (func (export "glia_main_v1") (result i32) i32.const 0))"#,
+            "unsupported ABI glia_main_v1",
+        ),
+        (
+            "mixed-entry",
+            r#"(module (func (export "glia_main_v1") (export "glia_main_v2") (result i32) i32.const 0))"#,
+            "unsupported ABI glia_main_v1",
         ),
         (
             "import-version",
-            r#"(module (import "glia.command.v2" "read_byte" (func (result i32)))
-            (func (export "glia_main_v1") (result i32) i32.const 0))"#,
-            "unsupported ABI glia.command.v2.read_byte",
+            r#"(module (import "glia.command.v1" "write_byte" (func (param i32) (result i32)))
+            (func (export "glia_main_v2") (result i32) i32.const 0))"#,
+            "unsupported ABI glia.command.v1.write_byte",
         ),
         (
             "unknown",
             include_str!("abi/unknown-import.wat"),
-            "disallowed import glia.command.v1.print",
+            "disallowed import glia.command.v2.print",
         ),
         (
             "wrong-import",
             include_str!("abi/wrong-import-type.wat"),
-            "read_byte () -> i32",
+            "write (i32, i32) -> i32",
         ),
         (
-            "wrong-write",
-            r#"(module (import "glia.command.v1" "write_byte" (func (result i32)))
-            (func (export "glia_main_v1") (result i32) i32.const 0))"#,
-            "write_byte (i32) -> i32",
+            "memory-only",
+            r#"(module (import "glia.data.v2" "memory" (memory 1))
+            (func (export "glia_main_v2") (result i32) i32.const 0))"#,
+            "requires glia.command.v2.write",
         ),
         (
-            "io",
+            "copy-byte-v1",
             include_str!("abi/copy-byte.wat"),
-            "read_byte requires a byte I/O adapter",
+            "unsupported ABI glia.command.v1",
         ),
         (
             "start",
-            r#"(module (func $init) (start $init) (func (export "glia_main_v1") (result i32) i32.const 0))"#,
+            r#"(module (func $init) (start $init) (func (export "glia_main_v2") (result i32) i32.const 0))"#,
             "start section",
         ),
     ] {
-        let message = build(driver, assembler, "core", source).await.unwrap_err();
-        fs::write(format!("target/glia/{name}.stderr"), &message).unwrap();
-        assert!(
-            message.contains("builder:") && message.contains(diagnostic),
-            "{name}: {message}"
-        );
+        reject(driver, assembler, name, source, diagnostic).await;
     }
 
-    if std::env::var_os("GLIA_BULK_PROBE").is_some() {
-        bulk::test(pool.runtime_engine(), driver, assembler).await;
+    for (name, declaration, diagnostic) in [
+        ("missing-memory", "", "requires exactly one memory"),
+        (
+            "duplicate-write",
+            r#"(import "glia.command.v2" "write" (func (param i32 i32) (result i32))) (import "glia.data.v2" "memory" (memory 1))"#,
+            "duplicate glia.command.v2.write",
+        ),
+        (
+            "duplicate-memory",
+            r#"(import "glia.data.v2" "memory" (memory 1)) (import "glia.data.v2" "memory" (memory 1))"#,
+            "requires exactly one memory",
+        ),
+        (
+            "defined-memory",
+            "(memory 1)",
+            "requires exactly one memory",
+        ),
+        (
+            "extra-memory",
+            r#"(import "glia.data.v2" "memory" (memory 1)) (memory 1)"#,
+            "requires exactly one memory",
+        ),
+        (
+            "zero-pages",
+            r#"(import "glia.data.v2" "memory" (memory 0 1))"#,
+            "at least one standard page",
+        ),
+        (
+            "memory64",
+            r#"(import "glia.data.v2" "memory" (memory i64 1))"#,
+            "unshared memory32",
+        ),
+        (
+            "shared",
+            r#"(import "glia.data.v2" "memory" (memory 1 1 shared))"#,
+            "unshared memory32",
+        ),
+        (
+            "wrong-kind",
+            r#"(import "glia.data.v2" "memory" (func))"#,
+            "expected memory import",
+        ),
+        (
+            "mixed-data",
+            r#"(import "glia.data.v1" "memory" (memory 1))"#,
+            "unsupported ABI glia.data.v1.memory",
+        ),
+    ] {
+        let source = format!(
+            r#"(module
+            (import "glia.command.v2" "write" (func (param i32 i32) (result i32)))
+            {declaration}
+            (func (export "glia_main_v2") (result i32) i32.const 0))"#
+        );
+        reject(driver, assembler, name, &source, diagnostic).await;
     }
+
+    bulk::test(pool.runtime_engine(), driver, assembler).await;
 }
 
-async fn check_statuses(
-    pool: &TickedExecutor,
+async fn reject(
     driver: &executor::Client,
     assembler: &executor::Client,
-    wat: &str,
+    name: &str,
+    source: &str,
+    diagnostic: &str,
 ) {
-    // Wasmtime reports a flush error through both the stream and the
-    // future. Override only the transfer status in two test components
-    // so that omitting either check would turn a failure into success.
-    let transfer = "local.get $writer call $complete";
-    assert_eq!(wat.matches(transfer).count(), 1);
-    for (case, status, injection) in [
-        ("short-transfer", 0, Inject::Accept),
-        ("completion-only", 16, Inject::Flush),
-    ] {
-        let control = wat.replace(transfer, &format!("{transfer} drop i32.const {status}"));
-        let bytes = build(driver, assembler, "assemble", &control)
-            .await
-            .unwrap();
-        fs::write(format!("target/glia/{case}.wat"), control).unwrap();
-        fs::write(format!("target/glia/{case}.wasm"), &bytes).unwrap();
-        check(
-            pool.runtime_engine(),
-            &bytes,
-            Outcome::Failure,
-            Some(injection),
-        )
-        .await;
-    }
+    let message = build(driver, assembler, "core", source).await.unwrap_err();
+    fs::write(format!("target/glia/{name}.stderr"), &message).unwrap();
+    assert!(
+        message.contains("builder:") && message.contains(diagnostic),
+        "{name}: {message}"
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Inject {
     Write,
     Flush,
-    Block,
+    BlockFlush,
+    Short,
+    FailSuffix,
+    BlockSuffix,
     Accept,
 }
 
@@ -294,6 +342,23 @@ impl AsyncWrite for Writer {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut observed = self.observed.lock().unwrap();
+        let bytes = match self.injection {
+            Inject::Short | Inject::FailSuffix | Inject::BlockSuffix => {
+                if observed.attempts == 1 {
+                    assert_eq!(bytes, &"⚗️".as_bytes()[2..]);
+                    if self.injection == Inject::FailSuffix {
+                        observed.attempts += 1;
+                        return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                    }
+                    if self.injection == Inject::BlockSuffix {
+                        self.blocked.notify_one();
+                        return Poll::Pending;
+                    }
+                }
+                &bytes[..bytes.len().min(2)]
+            }
+            _ => bytes,
+        };
         observed.attempts += 1;
         if self.injection == Inject::Write {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -306,7 +371,7 @@ impl AsyncWrite for Writer {
         self.observed.lock().unwrap().flushes += 1;
         match self.injection {
             Inject::Flush => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Inject::Block => {
+            Inject::BlockFlush => {
                 self.blocked.notify_one();
                 Poll::Pending
             }
@@ -321,11 +386,16 @@ impl AsyncWrite for Writer {
 
 // Process.wait reports status 1 for both a WIT error and a trap. Replay the
 // assembled bytes in a fresh Cell to check the cause before launcher mapping.
-async fn check(engine: RuntimeEngine, bytes: &[u8], expected: Outcome, injection: Option<Inject>) {
+async fn check(
+    engine: RuntimeEngine,
+    bytes: &[u8],
+    expected: Outcome,
+    injection: Inject,
+) -> Observed {
     let observed = Arc::new(Mutex::new(Observed::default()));
     let blocked = Arc::new(Notify::new());
     let stdout = Writer {
-        injection: injection.unwrap_or(Inject::Accept),
+        injection,
         observed: observed.clone(),
         blocked: blocked.clone(),
     };
@@ -341,7 +411,7 @@ async fn check(engine: RuntimeEngine, bytes: &[u8], expected: Outcome, injection
         let proc = builder.with_runtime_engine(engine).build().await.unwrap();
         let result = tokio::select! {
             result = proc.run() => Some(result),
-            () = blocked.notified() => None, // Drop the Store during a pending flush.
+            () = blocked.notified() => None, // Drop the Store during a pending write or flush.
         };
         completion.wait().await.unwrap();
         result
@@ -353,21 +423,6 @@ async fn check(engine: RuntimeEngine, bytes: &[u8], expected: Outcome, injection
         .expect("Cell retained stdout")
         .into_inner()
         .unwrap();
-    if let Some(injection) = injection {
-        assert_eq!(observed.attempts, 1, "{injection:?}");
-        if injection == Inject::Write {
-            assert!(observed.bytes.is_empty());
-            assert_eq!(observed.flushes, 0);
-        } else {
-            assert_eq!(observed.bytes, [255]);
-            if injection == Inject::Block {
-                // A pending flush can be polled repeatedly without another write.
-                assert!(observed.flushes >= 1);
-            } else {
-                assert_eq!(observed.flushes, 1, "{injection:?}");
-            }
-        }
-    }
     match expected {
         Outcome::Cancelled => assert!(result.is_none()),
         Outcome::Unit => result.unwrap().unwrap(),
@@ -383,4 +438,5 @@ async fn check(engine: RuntimeEngine, bytes: &[u8], expected: Outcome, injection
             Some(&wasmtime::Trap::UnreachableCodeReached)
         ),
     }
+    observed
 }

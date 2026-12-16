@@ -1,13 +1,12 @@
 use crate::{DIAGNOSTIC_LIMIT, STAGE_LIMIT};
-use wasmparser::{types::EntityType, ValType, Validator, WasmFeatures};
+use wasmparser::{types::EntityType, MemoryType, ValType, Validator, WasmFeatures};
 use wast::{
     core::{ModuleField, ModuleKind},
     parser::{self, ParseBuffer},
     Wat,
 };
 
-const ENTRY: &str = "glia_main_v1";
-const STDOUT: &str = include_str!("stdout.wat.in");
+const ENTRY: &str = "glia_main_v2";
 
 /// Build complete component WAT from core WAT. The assembler still validates
 /// the final component, including the adapter and the external interface.
@@ -35,16 +34,20 @@ fn build(input: &[u8]) -> Result<Vec<u8>, String> {
         .iter()
         .any(|field| matches!(field, ModuleField::Start(_)))
     {
-        return Err("Glia ABI v1 forbids a core start section".into());
+        return Err("Glia ABI v2 forbids a core start section".into());
     }
     let bytes = module.encode().map_err(|mut error| {
         error.set_text(source);
         error.to_string()
     })?;
-    let app = if check_abi(&bytes)? {
-        STDOUT
+    let app = if let Some(memory) = check_abi(&bytes)? {
+        let pages = match memory.maximum {
+            Some(max) => format!("{} {max}", memory.initial),
+            None => memory.initial.to_string(),
+        };
+        format!(include_str!("stdout.wat.in"), pages = pages)
     } else {
-        "  (core instance $app (instantiate 0))"
+        "  (core instance $app (instantiate 0))".to_owned()
     };
     let command = format_args!(include_str!("command.wat.in"), app = app);
 
@@ -63,8 +66,8 @@ fn build(input: &[u8]) -> Result<Vec<u8>, String> {
     Ok(component.into_bytes())
 }
 
-/// Return whether the app needs stdout.
-fn check_abi(bytes: &[u8]) -> Result<bool, String> {
+/// Return the limits for the private provider when the app needs stdout.
+fn check_abi(bytes: &[u8]) -> Result<Option<MemoryType>, String> {
     let validated = Validator::new_with_features(WasmFeatures::WASM3)
         .validate_all(bytes)
         .map_err(|e| format!("core validation: {e}"))?;
@@ -77,47 +80,65 @@ fn check_abi(bytes: &[u8]) -> Result<bool, String> {
         func.params() == params && func.results() == [ValType::I32]
     };
 
-    let mut stdin = false;
+    let mut memory = None;
     let mut stdout = false;
     for (module, name, ty) in types.core_imports().unwrap() {
-        let (required, params, signature): (_, &[_], _) = match (module, name) {
-            ("glia.command.v1", "read_byte") => (&mut stdin, &[], "() -> i32"),
-            ("glia.command.v1", "write_byte") => (&mut stdout, &[ValType::I32], "(i32) -> i32"),
-            _ if module.starts_with("glia.command.v") && module != "glia.command.v1" => {
+        match (module, name) {
+            ("glia.command.v2", "write") => {
+                if !returns_i32(ty, &[ValType::I32, ValType::I32]) {
+                    return Err(
+                        "Glia ABI v2: expected glia.command.v2.write (i32, i32) -> i32".into(),
+                    );
+                }
+                if stdout {
+                    return Err("Glia ABI v2: duplicate glia.command.v2.write".into());
+                }
+                stdout = true;
+            }
+            ("glia.data.v2", "memory") => {
+                let EntityType::Memory(mem) = ty else {
+                    return Err("Glia ABI v2: expected memory import glia.data.v2.memory".into());
+                };
+                if mem.memory64 || mem.shared || mem.page_size_log2.is_some() || mem.initial == 0 {
+                    return Err("Glia ABI v2: glia.data.v2.memory requires unshared memory32 with at least one standard page".into());
+                }
+                memory = Some(mem);
+            }
+            _ if (module.starts_with("glia.command.v") && module != "glia.command.v2")
+                || (module.starts_with("glia.data.v") && module != "glia.data.v2") =>
+            {
                 return Err(format!(
-                    "unsupported ABI {module}.{name}, expected glia.command.v1"
+                    "unsupported ABI {module}.{name}, expected Glia ABI v2"
                 ));
             }
-            _ => return Err(format!("Glia ABI v1: disallowed import {module}.{name}")),
-        };
-        if !returns_i32(ty, params) {
-            return Err(format!("Glia ABI v1: expected {module}.{name} {signature}"));
+            _ => return Err(format!("Glia ABI v2: disallowed import {module}.{name}")),
         }
-        *required = true;
     }
 
-    let mut other_version = None;
     let mut found = false;
     for (name, ty) in types.core_exports().unwrap() {
         if name == ENTRY {
             if !returns_i32(ty, &[]) {
-                return Err(format!("Glia ABI v1: expected function {ENTRY} () -> i32"));
+                return Err(format!("Glia ABI v2: expected function {ENTRY} () -> i32"));
             }
             found = true;
         } else if name.starts_with("glia_main_v") {
-            other_version = Some(name);
+            return Err(format!(
+                "unsupported ABI {name}, expected {ENTRY} () -> i32"
+            ));
         }
     }
     if !found {
-        return Err(match other_version {
-            Some(name) => format!("unsupported ABI {name}, expected {ENTRY} () -> i32"),
-            None => format!("Glia ABI v1: missing {ENTRY} () -> i32"),
-        });
+        return Err(format!("Glia ABI v2: missing {ENTRY} () -> i32"));
     }
-    if stdin {
+    if stdout && (memory.is_none() || types.memory_count() != 1) {
         return Err(
-            "Glia ABI v1: read_byte requires a byte I/O adapter (not yet supported)".into(),
+            "Glia ABI v2: write requires exactly one memory, imported as glia.data.v2.memory"
+                .into(),
         );
     }
-    Ok(stdout)
+    if !stdout && memory.is_some() {
+        return Err("Glia ABI v2: glia.data.v2.memory requires glia.command.v2.write".into());
+    }
+    Ok(memory)
 }

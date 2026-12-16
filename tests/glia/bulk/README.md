@@ -1,11 +1,85 @@
-# Which stdout primitives should Glia ship?
+# Glia stdout in Wetware Cells
 
-**Recommend bulk-only stdout for review in [#1006](https://github.com/wetware/ww/issues/1006).**
-Keep `IO::write_byte` as a source operation. Lower each call to one length-one
-write. Provide a separate source operation for an explicit range when the
-language supports buffers. The [v1 contract](../../../doc/glia/core-abi.md)
-remains authoritative. This experiment supplies complete component WAT to
-the assembler. The production builder still rejects v2.
+The [production builder](../../../glia/driver/src/builder.rs) supplies the
+[ABI v2 adapter](../../../glia/driver/src/stdout.wat.in). The
+[decision log](../../../doc/glia/decisions.md#bulk-stdout-december-16-2026)
+records why the maintainer chose bulk-only stdout for
+[#1006](https://github.com/wetware/ww/issues/1006). The
+[core ABI](../../../doc/glia/core-abi.md) defines the memory layout and
+failure semantics. [#1012](https://github.com/wetware/ww/issues/1012)
+owns the [frontend and standard library requirements](../../../doc/glia/frontend-contract.md#stdout-lowering).
+
+## Production replay
+
+From the repository root with the usual Glia P3 prerequisites, run
+
+```sh
+make test-glia-stage
+cargo test --locked -p ww --test glia_stage -- --ignored --nocapture
+```
+
+The first command runs in Fast CI. The second prints the operation counts.
+Set `GLIA_BULK_PROBE=1` on the second command for repeated timing samples.
+No test sets a performance threshold.
+
+[The harness](mod.rs) sends core WAT through the driver and assembler Cells.
+It checks each image against independent encoding of the builder's WAT.
+It runs the unmodified command against a concurrently drained 64 KiB pipe
+and compares every byte. A separate Cell replay inserts counters into the
+generated WAT and traps on a count mismatch at command return. Counters
+cover stream creation, opening, transfers, closing, completion reads and
+future release. They do not measure system calls. The production builder
+has no dependency on the test templates.
+
+Each `case` line gives path, payload bytes, component bytes, stream creations,
+transfers and completion reads. Each optional `sample` gives repetition,
+compile time, startup time, execution time (all ns), settled one-shot fuel
+and terminal disposition. The compile value repeats for one image.
+Inspect the generated WAT and Wasm under `target/glia/`.
+
+## Production versus prototype
+
+Local macOS ARM64, Rust 1.99.1, Wasmtime 48.0.11 fork `07f22883`.
+Production and prototype counts matched for every common row.
+Counts below apply to the draining pipe. Short transfers can increase
+the transfer count.
+
+| Operation | Prototype Wasm B | Production Wasm B | Streams | Transfers | Completions |
+|---|---:|---:|---:|---:|---:|
+| Empty range at memory end | — | 1587 | 0 | 0 | 0 |
+| FF | 1587 | 1587 | 1 | 1 | 1 |
+| ⚗️ | 1585 | 1585 | 1 | 1 | 1 |
+| 256 bytes | 1838 | 1838 | 1 | 1 | 1 |
+| 4,096 bytes | 1886 | 1886 | 1 | 1 | 1 |
+| 4,096 length-one calls | 1631 | 1631 | 4096 | 4096 | 4096 |
+| 65,536 bytes | 1941 | 1941 | 1 | 1 | 1 |
+| 65,537 bytes | 1953 | 1953 | 1 | 2 | 1 |
+| 1 MiB | 2000 | 2000 | 1 | 16 | 1 |
+
+The driver occupied 1,307,006 bytes, the assembler 1,460,607 and the
+memory-free unit command 370. The [core tests](../core.rs) check
+entry tags, memory declarations and growth, mixed versions, exact output
+and empty stderr. [Fault controls](controls.rs) check two-byte sink accepts,
+failed or blocked suffixes, completion failure, recovery, cancellation
+and invalid ranges. A separate instrumented command limits canonical
+writes to two bytes. It must send the six-byte payload in three transfers.
+Other injected statuses isolate zero progress, excessive progress and
+failure after full transfer.
+
+## Historical scalar baseline
+
+The [investigation](https://github.com/wetware/ww/pull/1009) used the
+v1 builder and a separate v2 prototype. To reproduce the scalar and bulk
+timings together, use a separate checkout at
+[`8bafbdaf`](https://github.com/wetware/ww/tree/8bafbdaf45270976cdd74a2fd4244d26535de633/tests/glia/bulk)
+with the same P3 prerequisites. Run these commands in that checkout.
+
+```sh
+make glia-stage-fixtures
+GLIA_BULK_PROBE=1 cargo test --locked -p ww --test glia_stage -- --ignored --nocapture
+```
+
+The following comparison and measurements describe that revision.
 
 | Choice | Byte and contiguous output | Memory and wiring | Cost for authors |
 |---|---|---|---|
@@ -21,72 +95,7 @@ times overlap here. The bulk command adds 169 encoded bytes for one byte
 and its fuel lower bound exceeds the scalar charge. Compilation can dominate
 small commands. This experiment does not establish a cold-start speedup.
 
-## Proposed private profile
-
-The builder creates one ordinary, unshared memory32 per output command with
-the app's declared minimum (at least one standard page). Instantiate the memory
-provider first, alias its memory for canonical operations, instantiate the
-adapter, then supply both imports to the app. No cyclic import or public
-memory export. Keep the existing no-start rule and entry tags. A unit-only
-module exports `glia_main_v2` and needs neither memory nor adapter.
-
-```wat
-(module
-  (import "glia.command.v2" "write" (func $send (param i32 i32) (result i32)))
-  (import "glia.data.v2" "memory" (memory 1))
-  (data (i32.const 32) "\e2\9a\97\ef\b8\8f")
-  (func $write_byte (param $b i32) (result i32)
-    ;; Check before narrowing unless the source Byte invariant proves the range.
-    local.get $b i32.const 255 i32.gt_u if unreachable end
-    i32.const 16 local.get $b i32.store8
-    i32.const 16 i32.const 1 call $send)
-  (func (export "glia_main_v2") (result i32)
-    i32.const 255 call $write_byte if i32.const 1 return end
-    i32.const 32 i32.const 6 call $send))
-```
-
-- The adapter reserves `[0,16)` for completion and wait records. The app owns
-  the rest, including any byte slot. Treat offsets and lengths as unsigned.
-  Require `ptr >= 16` and `u64(ptr) + u64(len) <= u64(memory.size) << 16`.
-  Invalid arguments trap before output. A valid empty range returns 0 without
-  opening a stream. The prefix is a layout convention within one command.
-- The caller lends immutable bytes through return. The adapter allocates no
-  payload buffer and sends at most 65,536 bytes per transfer. A positive
-  completed count advances only over accepted bytes. Zero progress, excess
-  count or non-completed status stops transfer. Close the writer, await and
-  release the future on both paths. Return 0 only for full transfer and a
-  successful completion. Return 1 for `WriteError` at this call, even if a
-  prefix or the entire payload escaped. No retry or rollback. Cancellation
-  tears down the Store. Traps and cancellation bypass typed recovery.
-- Preserve left-to-right evaluation and every explicit call, including calls
-  inside handlers. A library can encode text or stage opaque bytes before
-  performing an explicit write. Never merge independent writes. Keep output,
-  suspension and typed failure in the effect row.
-- [#869](https://github.com/wetware/ww/issues/869#issuecomment-7316317322)
-  qualified specific stack roots on an earlier engine. Its proposed packed
-  GC arrays have no linear address. Root the source and copy into a bounded
-  linear staging region when needed. For larger values, a library can issue
-  sequential range calls, stopping at the first failure. Revisit one-stream
-  semantics for such values before promising them. Qualify per-activation
-  scratch or separate memory before allowing reentry during suspension.
-  This test covers a single active caller and linear data only.
-
-## Replay
-
-From the repository root with the usual Glia P3 prerequisites, run
-
-```sh
-make glia-stage-fixtures
-GLIA_BULK_PROBE=1 cargo test --locked -p ww --test glia_stage -- --ignored --nocapture
-```
-
-The existing stage test runs first. The probe saves WAT and Wasm in
-`target/glia/`. Each `case` line gives path, payload bytes, component bytes,
-stream creations, transfers and completion reads. Each `sample` gives repetition,
-compile time, startup time, execution time (all ns), settled one-shot fuel
-and terminal disposition. The compile value repeats for one image.
-
-## Local measurements
+### Historical measurements
 
 Wetware `329a59f4` plus this probe, Wasmtime 48.0.11 fork `07f22883`,
 Apple M5 Max, macOS ARM64, Rust 1.99.1, unoptimized host test profile.
@@ -144,27 +153,9 @@ Fuel does not measure host work or scale with bytes copied by a single bulk inst
   for scalar. At 1 MiB that means 17 versus 18 pages. The extra byte-loop
   uses one page. The harness also retains N expected and N captured bytes.
   Page counts describe guest capacity. Per-Cell RSS was not measured.
-- [Controls](controls.rs) checked successive two-byte accepts, failure after
+- [Controls](https://github.com/wetware/ww/blob/8bafbdaf45270976cdd74a2fd4244d26535de633/tests/glia/bulk/controls.rs) checked successive two-byte accepts, failure after
   two visible bytes, a caught failure followed by a distinct write, flush
   failure after acceptance, blocked suffix and flush cancellation, and
   ordered calls around an empty range. Cancellation released stdout and
   filesystem ownership. Five invalid ranges trapped without output.
   Synthetic transfer statuses isolated zero progress and completion failure.
-
-## After architectural review
-
-First qualify the v2 builder with unit, byte and alembic fixtures, memory
-limit and import diagnostics, invalid ranges, failure and cancellation
-controls. Keep v1 as a comparison until the decision lands. Since v1 has
-not shipped, migrate the core and command contracts, frontend examples,
-copy-byte fixture, negative fixtures and deterministic probe together.
-Keep the source byte signature and the public P3 command unchanged.
-Reject mixed versions. Retire v1 only under separate approval.
-
-Decide stdin independently before migrating copy-byte. The current builder
-rejects `read_byte`, so there is no production buffering to verify yet.
-A persistent input stream with retained unread bytes can amortize scalar
-reads. A range read needs a count, short-read semantics and distinct EOF
-and error results. Test delivery of buffered bytes before sticky EOF or
-failure, and early reader cleanup. Output performance alone does not
-justify symmetric input signatures.

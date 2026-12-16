@@ -1,7 +1,7 @@
   ;; The input is core module 0. It can have any identifier.
   (core func $done (canon task.return (result (result))))
   (core module
-    (import "" "glia_main_v1" (func $main (result i32)))
+    (import "" "glia_main_v2" (func $main (result i32)))
     (import "" "done" (func $done (param i32)))
     (func (export "run") (local $tag i32)
       call $main
@@ -11,7 +11,7 @@
       local.get $tag call $done))
 {app}
   (core instance $command (instantiate 1 (with "" (instance
-    (export "glia_main_v1" (func $app "glia_main_v1"))
+    (export "glia_main_v2" (func $app "glia_main_v2"))
     (export "done" (func $done))))))
   (func $run async (result (result)) (canon lift (core func $command "run") async))
   (instance (export "wasi:cli/run@0.3.0") (export "run" (func $run))))

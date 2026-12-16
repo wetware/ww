@@ -83,6 +83,27 @@ The fixture expects `1234`. Existing `m1/map-output.glia` sequences callback
 calls with bindings, and `m1/partial.glia` already requires once-only argument
 evaluation and repeated body effects. Both keep their original observations.
 
+## Stdout lowering
+
+The frontend and standard library must expose explicit contiguous output
+operations. Lower a contiguous linear byte range to one
+[ABI v2 `write(ptr, len)`](core-abi.md#stdout). The caller supplies any text
+encoding. [#1012](https://github.com/wetware/ww/issues/1012) owns the source
+API and lowering evidence, including staging for values without a linear
+address. Names, signatures and buffer representation remain open.
+
+Evaluate each `IO::write_byte` argument once. Store its octet in application
+memory and issue one length-one write. Prove the `Byte` invariant or check
+the range before narrowing. Keep the payload stable through suspension.
+Each call can raise `WriteError` at its own source location. Preserve
+evaluation order and handler boundaries. Never combine independent writes
+or retry a failed write implicitly.
+
+The [Cell experiment](../../tests/glia/bulk/README.md) counted 4,096 streams
+for 4,096 length-one calls, with timing close to scalar v1. One explicit
+4,096-byte write used one stream. A byte loop therefore does not satisfy
+the contiguous output requirement.
+
 ## Persistent typed environment (#866/#871)
 
 The frontend accepts a phrase plus a session's current typed environment.

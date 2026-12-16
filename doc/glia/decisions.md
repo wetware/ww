@@ -19,19 +19,46 @@ The maintainer's pre-M1 brief restated the source-language decisions below. Duri
 
 ## Ratified first-command decisions
 
-On December 3, 2026 the maintainer ratified the following five decisions for #865/#866. Decision 5 also governs checking in #871. Production implementation awaits the separate sprint handoff.
+On December 3, 2026 the maintainer ratified the following five decisions for #865/#866. Decision 5 also governs checking in #871.
 
 1. The [first ML grammar](frontend-contract.md) groups parameters by juxtaposition and places an optional `!pure` after the final parameter. The initial operation declaration grammar defers compound arguments. Ordinary pair expressions and higher-order functions remain available.
 2. Evaluate the callee first. Evaluate each argument once, then apply it before evaluating the next. Evaluate pair fields and arithmetic operands left to right. An escaping failure skips the remaining evaluation.
 3. The [byte I/O prelude](command-contract.md) treats all 256 octets as data. A read waits for input and delivers buffered bytes before persistent EOF or typed failure. A successful write requires ordered byte transfer and successful host completion. Never retry a failed write implicitly.
-4. The [v1 core ABI](core-abi.md) fixes the entry export, allowed imports, signatures and scalar tags. Normal unit completion maps to P3 command success. Uncaught typed failure maps to the P3 error result. Traps and cancellation follow their distinct runtime paths.
+4. The [original v1 core ABI](https://github.com/wetware/ww/blob/6a060a90fc2b36fc6670aff9fe3fd3fa86d63af0/doc/glia/core-abi.md) specified the entry export, allowed imports, signatures and scalar tags. Normal unit completion maps to P3 command success. Uncaught typed failure maps to the P3 error result. Traps and cancellation follow their distinct runtime paths.
 5. The [phrase checker](frontend-contract.md) discards all tentative bindings and constraints on rejection, including changes to existing monomorphic type and effect variables. Earlier successful phrases retain their committed refinements.
+
+## Bulk stdout, December 16, 2026
+
+The maintainer ratified [core ABI v2](core-abi.md) for
+[#1006](https://github.com/wetware/ww/issues/1006). It supersedes decision 4
+for the core interface. The command completion rules remain unchanged.
+The scalar ABI never shipped. The builder rejects v1 and mixed versions.
+
+Use one stdout primitive, `write(ptr, len)`. The builder supplies one private
+memory32 for the application and adapter when stdout is required. Pure
+commands need no memory. A source byte write uses a length-one range.
+
+In the [experiment](../../tests/glia/bulk/README.md) from
+[#1009](https://github.com/wetware/ww/pull/1009), a six-byte alembic used
+one stream and completion instead of six. The one-byte v2 fixture
+cost 169 more component bytes than scalar v1. A separate scalar import
+could avoid an application memory import for byte-only commands. It would
+add another signature and lowering path without reducing stream counts
+for contiguous writes. Revisit that tradeoff if
+memory imports or byte-call fuel become a shipping constraint.
+
+Length-one loops retained approximately the scalar overhead.
+[#1012](https://github.com/wetware/ww/issues/1012) must qualify explicit
+contiguous output in the [standard library](command-contract.md#contiguous-output)
+and [frontend](frontend-contract.md#stdout-lowering). Independent byte writes
+retain their own observable failure points. Checkpoint 3c will evaluate stdin
+separately. The v1 copy-byte fixture remains historical evidence.
 
 ## Later decisions
 
 #871 owns the policy for evaluation failure after successful checking. The [session contract](frontend-contract.md) records the recommendation for review. #866/#870 own the public names of checked arithmetic operations and their failure alternatives. #873 owns handler and cancellation details beyond the specified cases, including duplicate-resume diagnostics.
 
-The [Banjul evidence](evidence/README.md) records the historical scalar ABI, fixed promise slots and serialized binding. The production milestones use the accepted language semantics and v1 command interface above.
+The [Banjul evidence](evidence/README.md) records the historical scalar ABI, fixed promise slots and serialized binding. The production milestones use the accepted language semantics and v2 command interface above.
 
 ## Adjacent evidence
 
