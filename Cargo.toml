@@ -15,6 +15,7 @@ members = [
     "std/system",
     "glia/assembler",
     "glia/driver",
+    "glia/frontend",
     "glia/stdio",
     "tests/glia/stage",
     "examples/chess",
