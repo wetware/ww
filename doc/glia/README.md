@@ -4,6 +4,42 @@ Glia programs use ML-family source syntax to express typed computations that run
 
 **Status.** The maintainer ratified the first-command contracts on December 3, 2026. A requirement here describes what a conforming implementation must do. The repository does not yet ship the ML frontend. The [decision log](decisions.md) records the evidence, unresolved decisions and owners. The [conformance corpus](../../tests/glia/conformance/README.md) records the checks. The [Banjul evidence](evidence/README.md) records what actually ran.
 
+## Compiler architecture
+
+```mermaid
+flowchart TB
+    CLI["Native client · ww compile"]
+    D["Driver Cell · Orchestrator"]
+
+    CLI -->|"Executor.spawn"| D
+    D -->|"Orchestrates"| PIPE
+
+    subgraph PIPE["Compilation pipeline"]
+        direction LR
+        SRC(["Glia source"])
+        F["Frontend Cell"]
+        B["Component builder"]
+        A["Assembler Cell"]
+        OUT(["Wasm binary"])
+
+        SRC --> F
+        F -->|"Core WAT"| B
+        B -->|"Component WAT"| A
+        A --> OUT
+    end
+
+    style CLI fill:#e2e8f0,stroke:#64748b,color:#1e293b
+    style D fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
+    style F fill:#f3f4f6,stroke:#9ca3af,color:#374151
+    style B fill:#fef3c7,stroke:#d97706,color:#78350f
+    style A fill:#dcfce7,stroke:#16a34a,color:#14532d
+    style SRC fill:transparent,stroke:#94a3b8
+    style OUT fill:transparent,stroke:#94a3b8
+    style PIPE fill:transparent,stroke:#94a3b8,stroke-dasharray:5 5
+```
+
+The driver Cell orchestrates compilation, invoking the frontend and assembler as independent Cells and performing component construction internally. All intermediate data flows through the driver, which returns the validated Wasm component to the native client.
+
 The [first command contract](command-contract.md), [core ABI v1](core-abi.md) and [frontend contract](frontend-contract.md) specify the common implementation target for #865 and #866.
 
 ## Source, values and evaluation
