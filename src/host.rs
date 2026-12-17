@@ -519,6 +519,7 @@ pub struct Net {
     swarm: libp2p::swarm::Swarm<Behaviour>,
     local_peer_id: PeerId,
     stream_control: libp2p_stream::Control,
+    listener_logs: crate::logging::SwarmListeners,
 }
 
 impl Net {
@@ -675,16 +676,19 @@ impl Net {
         // intentional: if the user asked for IPv6 or QUIC and the OS can't
         // provide it, they should fix the config (host OS or --listen) rather
         // than discover the silent degradation later.
+        let mut listener_logs = crate::logging::SwarmListeners::default();
         for addr in &listen {
-            swarm
+            let id = swarm
                 .listen_on(addr.clone())
                 .with_context(|| format!("listen on {addr}"))?;
+            listener_logs.registered(id, addr);
         }
 
         Ok(Self {
             swarm,
             local_peer_id: peer_id,
             stream_control,
+            listener_logs,
         })
     }
 
@@ -829,18 +833,18 @@ impl Net {
                 }
                 event = self.swarm.select_next_some() => {
                     match event {
-                        SwarmEvent::NewListenAddr { address, .. } => {
+                        SwarmEvent::NewListenAddr { listener_id, address } => {
                             if !is_unspecified_addr(&address) {
                                 tracing::debug!(%address, "Promoting listen address to external");
                                 self.swarm.add_external_address(address.clone());
                             } else {
                                 tracing::debug!(%address, "Skipping unspecified listen address");
                             }
-                            if network_state.add_listen_addr(address.to_vec()).await {
-                                crate::logging::BoundListener::Swarm(&address).log();
-                            }
+                            let is_new = network_state.add_listen_addr(address.to_vec()).await;
+                            self.listener_logs.added(listener_id, &address, is_new);
                         }
-                        SwarmEvent::ExpiredListenAddr { address, .. } => {
+                        SwarmEvent::ExpiredListenAddr { listener_id, address } => {
+                            self.listener_logs.expired(listener_id, &address);
                             self.swarm.remove_external_address(&address);
                             network_state.remove_listen_addr(&address.to_vec()).await;
                             // Track relay reservation expiry.
