@@ -460,6 +460,80 @@ fn is_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+#[cfg(test)]
+mod listener_tests;
+
+/// Return only explicit circuit expiries for relay reservation accounting.
+async fn reconcile_listener_event<B: libp2p::swarm::NetworkBehaviour>(
+    swarm: &mut libp2p::Swarm<B>,
+    network_state: &NetworkState,
+    logs: &mut crate::logging::SwarmListeners,
+    behaviour_confirmed: &mut HashSet<Multiaddr>,
+    event: SwarmEvent<B::ToSwarm>,
+) -> Option<Multiaddr> {
+    match event {
+        SwarmEvent::NewListenAddr {
+            listener_id,
+            address,
+        } => {
+            let is_new = network_state.add_listen_addr(address.to_vec()).await;
+            logs.added(listener_id, &address, is_new);
+            if is_new {
+                if is_unspecified_addr(&address) {
+                    tracing::debug!(%address, "Skipping unspecified listen address");
+                } else {
+                    tracing::debug!(%address, "Promoting listen address to external");
+                    swarm.add_external_address(address);
+                }
+            }
+        }
+        SwarmEvent::ExpiredListenAddr {
+            listener_id,
+            address,
+        } => {
+            logs.expired(listener_id, &address);
+            remove_if_unowned(swarm, network_state, behaviour_confirmed, &address).await;
+            if is_circuit_addr(&address) {
+                return Some(address);
+            }
+        }
+        SwarmEvent::ListenerClosed { addresses, .. } => {
+            for address in addresses {
+                remove_if_unowned(swarm, network_state, behaviour_confirmed, &address).await;
+            }
+        }
+        // Only behaviour actions produce these SwarmEvents. Direct Host calls
+        // broadcast to behaviours but do not feed back into this set.
+        SwarmEvent::ExternalAddrConfirmed { address } => {
+            behaviour_confirmed.insert(address);
+        }
+        SwarmEvent::ExternalAddrExpired { address } => {
+            behaviour_confirmed.remove(&address);
+        }
+        _ => {}
+    }
+    None
+}
+
+async fn remove_if_unowned<B: libp2p::swarm::NetworkBehaviour>(
+    swarm: &mut libp2p::Swarm<B>,
+    network_state: &NetworkState,
+    behaviour_confirmed: &HashSet<Multiaddr>,
+    address: &Multiaddr,
+) {
+    // Swarm removes the expiring address or closed listener before delivering
+    // the event. Any exact match now belongs to another listener.
+    if swarm.listeners().any(|remaining| remaining == address) {
+        return;
+    }
+    if network_state.remove_listen_addr(address.as_ref()).await
+        && !is_unspecified_addr(address)
+        && !behaviour_confirmed.contains(address)
+    {
+        swarm.remove_external_address(address);
+    }
+}
+
 /// Returns true if the multiaddr contains an unspecified IP (0.0.0.0 or ::).
 /// These should not be promoted as external addresses.
 fn is_unspecified_addr(addr: &Multiaddr) -> bool {
@@ -733,6 +807,10 @@ impl Net {
         // Peers already routed, scoped per logical find request.
         let mut routed_peers: HashMap<u64, HashSet<PeerId>> = HashMap::new();
 
+        // AutoNAT and relay confirmations share the swarm's external set with
+        // Host promotions. Listener loss must not revoke their confirmations.
+        let mut behaviour_confirmed = HashSet::new();
+
         // --- NAT traversal state ---
         let mut nat_policy = NatPolicyState::new();
         let mut active_relay_reservations: usize = 0;
@@ -833,22 +911,18 @@ impl Net {
                 }
                 event = self.swarm.select_next_some() => {
                     match event {
-                        SwarmEvent::NewListenAddr { listener_id, address } => {
-                            if !is_unspecified_addr(&address) {
-                                tracing::debug!(%address, "Promoting listen address to external");
-                                self.swarm.add_external_address(address.clone());
-                            } else {
-                                tracing::debug!(%address, "Skipping unspecified listen address");
-                            }
-                            let is_new = network_state.add_listen_addr(address.to_vec()).await;
-                            self.listener_logs.added(listener_id, &address, is_new);
-                        }
-                        SwarmEvent::ExpiredListenAddr { listener_id, address } => {
-                            self.listener_logs.expired(listener_id, &address);
-                            self.swarm.remove_external_address(&address);
-                            network_state.remove_listen_addr(&address.to_vec()).await;
-                            // Track relay reservation expiry.
-                            if is_circuit_addr(&address) {
+                        event @ (SwarmEvent::NewListenAddr { .. }
+                            | SwarmEvent::ExpiredListenAddr { .. }
+                            | SwarmEvent::ListenerClosed { .. }
+                            | SwarmEvent::ExternalAddrConfirmed { .. }
+                            | SwarmEvent::ExternalAddrExpired { .. }) => {
+                            if let Some(address) = reconcile_listener_event(
+                                &mut self.swarm,
+                                &network_state,
+                                &mut self.listener_logs,
+                                &mut behaviour_confirmed,
+                                event,
+                            ).await {
                                 active_relay_reservations =
                                     active_relay_reservations.saturating_sub(1);
                                 tracing::info!(

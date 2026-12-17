@@ -249,9 +249,14 @@ impl NetworkState {
         }
     }
 
-    pub async fn remove_listen_addr(&self, addr: &[u8]) {
+    /// Returns true when the address was present and removed.
+    pub async fn remove_listen_addr(&self, addr: &[u8]) -> bool {
         let mut guard = self.inner.write().await;
-        guard.listen_addrs.retain(|a| a != addr);
+        let Some(index) = guard.listen_addrs.iter().position(|a| a == addr) else {
+            return false;
+        };
+        guard.listen_addrs.remove(index);
+        true
     }
 
     pub async fn set_connected_peer_count(&self, count: usize) {
@@ -904,7 +909,8 @@ mod tests {
         assert_eq!(snap.listen_addrs.len(), 2);
 
         // Remove
-        state.remove_listen_addr(&[10, 20]).await;
+        assert!(state.remove_listen_addr(&[10, 20]).await);
+        assert!(!state.remove_listen_addr(&[10, 20]).await);
         let snap = state.snapshot().await;
         assert_eq!(snap.listen_addrs.len(), 1);
         assert_eq!(snap.listen_addrs[0], vec![30, 40]);

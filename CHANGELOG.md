@@ -294,6 +294,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Keep shared listen addresses in Host snapshots and advertisements until the
+  last listener expires the address or closes. Ignore duplicate address events
+  when updating advertisements.
+
 - Honor `FHS_DIR` in `make run-kernel` and group the CI checks and fixtures in the Makefile.
 - Make `ww image upgrade` verify and recover the complete signed FHS inventory,
   including the welcome Cell, without replacing or restarting the Host.
