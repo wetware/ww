@@ -271,6 +271,9 @@ fn abandoned_rows_and_foreign_handles_never_alias_live_slots() -> Result<(), Err
     tx.equal(stale, v, 0..1)?;
     drop(tx);
     let mut tx = graph.begin(&mut work)?;
+    assert!(matches!(tx.inspect(stale), Err(Error::InvalidHandle)));
+    assert_eq!(tx.commit(), Err(Error::InvalidHandle));
+    let mut tx = graph.begin(&mut work)?;
     let live = tx.concrete([OUT], 1..2)?;
     assert_ne!(stale, live);
     tx.equal(live, v, 2..3)?;
@@ -281,6 +284,9 @@ fn abandoned_rows_and_foreign_handles_never_alias_live_slots() -> Result<(), Err
     let foreign = tx.unknown()?;
     tx.commit()?;
     for bad in [stale, foreign] {
+        let mut tx = graph.begin(&mut work)?;
+        assert!(matches!(tx.inspect(bad), Err(Error::InvalidHandle)));
+        assert_eq!(tx.commit(), Err(Error::InvalidHandle));
         let mut tx = graph.begin(&mut work)?;
         assert_eq!(tx.union(live, bad, 0..1), Err(Error::InvalidHandle));
         assert_eq!(tx.commit(), Err(Error::InvalidHandle));
@@ -319,6 +325,11 @@ fn every_label_position_is_checked_and_overflow_rolls_back() -> Result<(), Error
     assert_eq!(tx.commit(), Err(Error::LabelLimit));
     for (name, row) in names.iter().zip(rows) {
         let mut tx = graph.begin(&mut work)?;
+        let RowExpr::Fixed(mut labels, _) = tx.inspect(row)? else {
+            panic!("expected fixed set")
+        };
+        assert_eq!(labels.next().unwrap().argument(), Some(name.as_str()));
+        assert_eq!(labels.next(), None);
         tx.equal(v, row, 4..5)?;
         assert_eq!(conflict(tx.commit()).label.argument(), Some(name.as_str()));
     }
@@ -494,4 +505,131 @@ fn truncated_conflict_keeps_the_causal_origin_from_the_failed_transaction() -> R
         }
     }
     panic!("failed to reach the explanation limit")
+}
+
+#[test]
+fn inspecting_a_retained_union_preserves_every_solution() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 1000;
+    let mut tx = graph.begin(&mut work)?;
+    let a = tx.unknown()?;
+    tx.commit()?;
+    let mut tx = graph.begin(&mut work)?;
+    let b = tx.unknown()?;
+    tx.commit()?;
+    let mut tx = graph.begin(&mut work)?;
+    let origin = Origin {
+        source: 7,
+        span: 2..8,
+    };
+    let r = tx.union(a, b, origin.clone())?;
+    let output = tx.concrete([OUT], 9..10)?;
+    let empty = tx.concrete([], 10..11)?;
+    tx.equal(r, output, 11..12)?;
+    tx.commit()?;
+
+    let [eq] = graph.constraints() else {
+        panic!("expected one equality")
+    };
+    assert_eq!((eq.left, eq.right), (r, output));
+    let root = eq.left;
+    let mut tx = graph.begin(&mut work)?;
+    let RowExpr::Union(left, right, at) = tx.inspect(root)? else {
+        panic!("expected union")
+    };
+    assert_eq!(at, &origin);
+    assert_eq!((left, right), (a, b));
+    for operand in [left, right] {
+        assert!(matches!(tx.inspect(operand)?, RowExpr::Unknown));
+    }
+    let RowExpr::Fixed(mut labels, _) = tx.inspect(empty)? else {
+        panic!("expected fixed set")
+    };
+    assert_eq!(labels.next(), None);
+    tx.commit()?;
+    assert_eq!(graph.constraints().len(), 1);
+
+    for (x, y) in [
+        (empty, empty),
+        (output, empty),
+        (empty, output),
+        (output, output),
+    ] {
+        let mut tx = graph.begin(&mut work)?;
+        tx.equal(left, x, 12..13)?;
+        tx.equal(right, y, 13..14)?;
+        if x == empty && y == empty {
+            conflict(tx.probe());
+        } else {
+            tx.probe()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inspection_prepays_distinct_labels_and_aborts_on_exhaustion() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 1000;
+    let mut tx = graph.begin(&mut work)?;
+    let origin = Origin {
+        source: 9,
+        span: 1..5,
+    };
+    tx.concrete([IN], 0..1)?;
+    let fixed = tx.concrete([READ, OUT, WRITE, READ], origin.clone())?;
+    tx.commit()?;
+
+    // One tentative allocation, one inspection and three distinct labels.
+    for mut budget in 1..5 {
+        let mut tx = graph.begin(&mut budget)?;
+        let tentative = tx.unknown()?;
+        assert!(matches!(tx.inspect(fixed), Err(Error::WorkLimit)));
+        assert_eq!(tx.commit(), Err(Error::WorkLimit));
+        assert_eq!(budget, 0);
+        let mut tx = graph.begin(&mut work)?;
+        assert!(matches!(tx.inspect(tentative), Err(Error::InvalidHandle)));
+    }
+    let mut budget = 4;
+    let mut tx = graph.begin(&mut budget)?;
+    let RowExpr::Fixed(labels, at) = tx.inspect(fixed)? else {
+        panic!("expected fixed set")
+    };
+    assert_eq!(at, &origin);
+    let members: Vec<_> = labels.map(|l| (l.name(), l.argument())).collect();
+    assert_eq!(members.len(), 3);
+    for expected in [READ, WRITE, OUT] {
+        assert!(members.contains(&expected));
+    }
+    tx.commit()?;
+    assert_eq!(budget, 0);
+    Ok(())
+}
+
+#[test]
+fn inspect_shared_diamonds_once_per_row() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = 2 * MAX_ROWS as u32;
+    let mut tx = graph.begin(&mut work)?;
+    let leaf = tx.unknown()?;
+    let mut root = leaf;
+    for _ in 0..(MAX_ROWS - 1) / 3 {
+        let left = tx.union(root, leaf, 0..1)?;
+        let right = tx.union(leaf, root, 1..2)?;
+        root = tx.union(left, right, 2..3)?;
+    }
+    let mut pending = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(row) = pending.pop() {
+        if seen.insert(row) {
+            match tx.inspect(row)? {
+                RowExpr::Union(a, b, _) => pending.extend([a, b]),
+                RowExpr::Unknown => assert_eq!(row, leaf),
+                RowExpr::Fixed(..) => panic!("unexpected fixed set"),
+            }
+        }
+    }
+    assert_eq!(seen.len(), MAX_ROWS);
+    assert_eq!(tx.remaining(), 0);
+    tx.probe()
 }

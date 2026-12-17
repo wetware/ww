@@ -39,6 +39,27 @@ force both to write. Persisting only a satisfiability verdict would admit
 two pure callbacks. The graph retains the equation and discards all
 temporary assignments.
 
+## Inspecting retained expressions (2c.1)
+
+For `r = union(a, b)` constrained to `{output}`, the equality lists
+only `r` and the fixed row. The future checker needs both operands to
+preserve sharing when it generalizes or instantiates a type.
+`Transaction::inspect` returns one `RowExpr` layer. Unknowns have no
+stored origin. Fixed sets borrow their origin and yield borrowed
+`Label` values, including typed arguments, in unspecified order. An
+empty iterator denotes purity. Unions borrow their origin and return
+both original `Row` handles, even when the handles are identical.
+
+Inspection checks the slot and birth stamp for committed and tentative
+rows. Each operand takes its stamp from its own row. A union can outlive
+neither operand. Inspection changes no constraints or assignments. It
+charges one unit per call and prepays one per distinct fixed label,
+even if iteration stops early. Invalid handles and work exhaustion
+block commit through the same transaction failure path as allocation.
+Inspection takes constant space and time, plus constant time per label
+consumed. It allocates nothing and adds no persistent storage. Callers
+must bound their own traversal work and scratch.
+
 ## Consistency and rollback
 
 At `commit` or `probe`, check the whole graph if the transaction added any
@@ -220,6 +241,25 @@ probe under the existing two billion unit grant. Pages measure linear
 memory before parser reuse. Every case verifies return to baseline live
 requested bytes. These observations establish neither worst-case fuel
 nor simultaneous parser, checker and lowering costs.
+
+### Checkpoint 2c.1 replay
+
+Repeat the commands above from the 2c.1 revision (base `01922183`).
+The native effects suite traverses 21,845 diamonds with an explicit
+stack and a visited set keyed by `Row`. Each of 65,536 distinct rows
+costs one inspection. Each union adds two stack entries at most once.
+The suite also probes all four assignments to the two operands of
+`a ∪ b = {output}` after inspection. Only two empty operands conflict.
+
+All 59 native tests, one doctest, 35 structural fixtures and 47 Cell
+cases passed. The new `inspect` Cell case follows identical operands
+once per union with constant scratch. After a 1,024-step cutoff blocked
+commit, a fresh transaction inspected all 65,534 reachable rows.
+Including setup and retry, the case charged 132,097 units, used at least
+50,190,622 fuel and reached 73 pages and 2,761,021 peak requested bytes.
+The qualification component grew by 2,364 bytes to 191,362 bytes
+(SHA-256 `05644696b302e2f00f8e0fb4348814d20f2434b4495268f4b1a69ebbdaf8ef10`).
+The combined case still reached 465 pages and 26,746,974 requested bytes.
 
 ## Handoff
 

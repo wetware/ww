@@ -1,5 +1,5 @@
 //! Exercise commit, propagation, failure and retry in one ordinary Cell.
-use glia_frontend::types::{Error, Graph, Shape::*, MAX_EQUALITIES, MAX_NODES, MAX_ROWS};
+use glia_frontend::types::{Error, Graph, RowExpr, Shape::*, MAX_EQUALITIES, MAX_NODES, MAX_ROWS};
 
 const WORK: u32 = 1 << 21;
 
@@ -42,6 +42,40 @@ pub fn run(case: &str) -> Result<u32, Error> {
                 tx.equal(a, b, 5..6)?;
             }
             tx.commit()?;
+        }
+        "inspect" => {
+            let mut root = a;
+            for _ in 3..MAX_ROWS {
+                root = tx.union(root, root, 1..2)?;
+            }
+            tx.commit()?;
+
+            // Exhaust a partial walk, then retry from the committed root.
+            for limit in [1024, MAX_ROWS as u32 - 2] {
+                let mut allowance = limit;
+                let mut tx = graph.begin(&mut allowance)?;
+                let mut row = root;
+                loop {
+                    match tx.inspect(row) {
+                        Ok(RowExpr::Union(left, right, _)) => {
+                            assert_eq!(left, right);
+                            row = left;
+                        }
+                        Ok(RowExpr::Unknown) => {
+                            assert_eq!(row, a);
+                            tx.commit()?;
+                            break;
+                        }
+                        Err(Error::WorkLimit) if limit == 1024 => {
+                            assert_eq!(tx.commit(), Err(Error::WorkLimit));
+                            break;
+                        }
+                        _ => panic!("unexpected inspection result"),
+                    }
+                }
+                assert_eq!(allowance, 0);
+                work -= limit;
+            }
         }
         "wide" => {
             for _ in 4..MAX_ROWS {
