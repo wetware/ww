@@ -42,7 +42,7 @@ temporary assignments.
 ## Inspecting retained expressions (2c.1)
 
 For `r = union(a, b)` constrained to `{output}`, the equality lists
-only `r` and the fixed row. The future checker needs both operands to
+only `r` and the fixed row. The [scheme checker](schemes.md) needs both operands to
 preserve sharing when it generalizes or instantiates a type.
 `Transaction::inspect` returns one `RowExpr` layer. Unknowns have no
 stored origin. Fixed sets borrow their origin and yield borrowed
@@ -261,10 +261,8 @@ The qualification component grew by 2,364 bytes to 191,362 bytes
 (SHA-256 `05644696b302e2f00f8e0fb4348814d20f2434b4495268f4b1a69ebbdaf8ef10`).
 The combined case still reached 465 pages and 26,746,974 requested bytes.
 
-## Handoff
+## Scheme replay
 
-Checkpoint 2c needs the residual equations, including private witnesses.
-Determine capture from resolved environment types, preserve monomorphic
-sharing, and bound copying and instantiation. Birth stamps establish
-identity only. Source inference, diagnostic rendering, generalization,
-lowering and whole-compiler qualification remain open.
+[Checkpoint 2c.2](schemes.md) reuses the retained equations and inspection
+interface. See its resource section for additional storage, updated proof
+steps and the scope of the Cell measurements.

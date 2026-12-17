@@ -1,11 +1,13 @@
 //! Finite first-command types. A transaction refines a shared graph.
 //! Commit checks all pending effects before publishing either kind of refinement.
 mod effects;
+mod schemes;
 use effects::EffectRow;
 pub use effects::{
     Conflict, Label, Labels, Origin, Reason, RowExpr, Step, MAX_EQUALITIES, MAX_EVIDENCE,
     MAX_LABELS, MAX_LABEL_BYTES, MAX_ROWS,
 };
+pub use schemes::{BindingId, Declaration, Initializer, Instance, InstanceId, ReplayEvidence};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Implementation budget for the graph, independent of source nesting.
@@ -84,6 +86,7 @@ pub enum Error {
     },
     InfiniteType,
     NodeLimit,
+    SchemeLimit,
     WorkLimit,
     Allocation,
     IdentityLimit,
@@ -115,6 +118,7 @@ pub struct Graph {
     rows: Vec<EffectRow>,
     labels: Vec<Label>,
     epoch: u64,
+    schemes: schemes::Store,
 }
 
 impl Graph {
@@ -138,6 +142,8 @@ impl Graph {
             equalities: self.constraints.len(),
             rows: self.rows.len(),
             labels: self.labels.len(),
+            schemes: self.schemes.mark(),
+            depth: 0,
             graph: self,
             trail: Vec::new(),
             equations: Vec::new(),
@@ -163,6 +169,8 @@ pub struct Transaction<'a> {
     birth: u32,
     work: &'a mut u32,
     failure: Option<Error>,
+    schemes: schemes::Mark,
+    depth: usize,
     trail: Vec<Undo>,
     equations: Vec<(Ty, Ty)>,
     visits: Vec<(Ty, bool)>,
@@ -180,6 +188,7 @@ impl Drop for Transaction<'_> {
         self.graph.constraints.truncate(self.equalities);
         self.graph.rows.truncate(self.rows);
         self.graph.labels.truncate(self.labels);
+        self.graph.schemes.restore(self.schemes);
     }
 }
 
@@ -207,6 +216,9 @@ impl Transaction<'_> {
         if let Some(error) = self.failure.take() {
             return Err(error);
         }
+        if self.depth != 0 {
+            return Err(Error::InvalidHandle);
+        }
         // Fresh rows only define expressions over older rows. Only an
         // equality can restrict a previously consistent system.
         if self.graph.constraints.len() != self.equalities {
@@ -223,6 +235,7 @@ impl Transaction<'_> {
         self.equalities = self.graph.constraints.len();
         self.rows = self.graph.rows.len();
         self.labels = self.graph.labels.len();
+        self.schemes = self.graph.schemes.mark();
         Ok(())
     }
 

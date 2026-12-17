@@ -1,5 +1,7 @@
 //! Exercise commit, propagation, failure and retry in one ordinary Cell.
-use glia_frontend::types::{Error, Graph, RowExpr, Shape::*, MAX_EQUALITIES, MAX_NODES, MAX_ROWS};
+use glia_frontend::types::{
+    Error, Graph, Initializer, Judgment, RowExpr, Shape::*, MAX_EQUALITIES, MAX_NODES, MAX_ROWS,
+};
 
 const WORK: u32 = 1 << 21;
 
@@ -76,6 +78,69 @@ pub fn run(case: &str) -> Result<u32, Error> {
                 assert_eq!(allowance, 0);
                 work -= limit;
             }
+        }
+        "scheme" => {
+            // Each copy needs one fresh leaf and a quarter of the row table
+            // for unions. The declaration and two copies fit. A third cannot.
+            let mark = tx.declaration()?;
+            let mut latent = tx.unknown()?;
+            for _ in 0..MAX_ROWS / 4 {
+                latent = tx.union(latent, latent, 1..2)?;
+            }
+            let ty = tx.alloc(Arrow {
+                argument: unit,
+                latent,
+                result: x,
+            })?;
+            let evaluation = tx.concrete([], 2..3)?;
+            let binding = tx.freeze(
+                mark,
+                Initializer::Function,
+                Judgment { ty, evaluation },
+                0..3,
+            )?;
+            tx.commit()?;
+
+            let mut tx = graph.begin(&mut work)?;
+            tx.unify(x, unit, 3..4)?;
+            tx.pure(a, 4..5)?;
+            tx.instantiate(binding, 5..6)?;
+            tx.instantiate(binding, 6..7)?;
+            assert!(matches!(
+                tx.instantiate(binding, 7..8),
+                Err(Error::RowLimit)
+            ));
+            assert_eq!(tx.commit(), Err(Error::RowLimit));
+
+            // Retry in the same graph with the remaining work. Both copies
+            // share the captured type but admit opposite effect choices.
+            let mut tx = graph.begin(&mut work)?;
+            assert_eq!(tx.resolve(x)?.1, Variable);
+            tx.equal(a, output, 8..9)?;
+            for writing in [false, true] {
+                let instance = tx.instantiate(binding, 9..10)?;
+                let Arrow {
+                    mut latent, result, ..
+                } = tx.resolve(instance.ty)?.1
+                else {
+                    panic!("missing replayed arrow");
+                };
+                assert_eq!(result, x);
+                for _ in 0..MAX_ROWS / 4 {
+                    let RowExpr::Union(left, right, _) = tx.inspect(latent)? else {
+                        panic!("missing replayed union");
+                    };
+                    assert_eq!(left, right);
+                    latent = left;
+                }
+                assert!(matches!(tx.inspect(latent)?, RowExpr::Unknown));
+                if writing {
+                    tx.equal(latent, output, 10..11)?;
+                } else {
+                    tx.pure(latent, 11..12)?;
+                }
+            }
+            tx.commit()?;
         }
         "wide" => {
             for _ in 4..MAX_ROWS {
