@@ -479,7 +479,12 @@ impl Transaction<'_> {
         let row = |r: Row| mapped(&rows, plan.local_rows.start, r.index, r);
         for index in plan.equalities {
             let eq = &self.graph.constraints[index];
-            self.equal(row(eq.left), row(eq.right), eq.origin.clone())?;
+            self.record_equality(
+                row(eq.left),
+                row(eq.right),
+                eq.origin.clone(),
+                self.graph.pinned(index),
+            )?;
         }
         for index in plan.types {
             let (id, shape) = self.graph.schemes.types[index];

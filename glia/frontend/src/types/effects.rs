@@ -66,8 +66,27 @@ pub struct Conflict {
     pub truncated: bool,
 }
 
+impl Conflict {
+    /// A selected explicit restriction from the entire causal derivation.
+    /// The first step is mandatory. Optional steps need not reach the pin.
+    pub fn pin(&self) -> Option<&Pin> {
+        self.absence.first()?.pin.as_ref()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pin {
+    pub origin: Origin,
+    pub replay: Option<ReplayEvidence>,
+    /// More than one distinct pin equation contributed to this derivation.
+    /// A different derivation can select different pins.
+    pub multiple: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
+    /// Selected explicit pin in this subproof, independently of `replay`.
+    pub pin: Option<Pin>,
     pub reason: Reason,
     /// Newest replayed equality in this subproof. The first step retains
     /// the link for the whole conflict even if optional detail runs out.
@@ -126,6 +145,12 @@ impl<'a> Iterator for Labels<'a> {
         let index = self.remaining.trailing_zeros();
         self.remaining &= self.remaining - 1;
         Some(&self.vocabulary[index as usize])
+    }
+}
+
+impl Graph {
+    pub(super) fn pinned(&self, index: usize) -> bool {
+        self.pins[index / 64] & (1 << (index % 64)) != 0
     }
 }
 
@@ -244,13 +269,15 @@ impl Transaction<'_> {
     }
 
     pub fn equal(&mut self, left: Row, right: Row, origin: impl Into<Origin>) -> Result<(), Error> {
-        self.attempt(|tx| tx.record_equality(left, right, origin.into()))
+        self.attempt(|tx| tx.record_equality(left, right, origin.into(), false))
     }
 
+    /// Record an explicit purity requirement. Use ordinary equality with
+    /// an empty fixed row for inferred emptiness.
     pub fn pure(&mut self, row: Row, origin: impl Into<Origin>) -> Result<(), Error> {
         let origin = origin.into();
         let empty = self.concrete([], origin.clone())?;
-        self.equal(row, empty, origin)
+        self.attempt(|tx| tx.record_equality(row, empty, origin, true))
     }
 
     pub(super) fn record_equality(
@@ -258,6 +285,7 @@ impl Transaction<'_> {
         left: Row,
         right: Row,
         origin: Origin,
+        pin: bool,
     ) -> Result<(), Error> {
         self.step()?;
         self.row(left)?;
@@ -267,6 +295,19 @@ impl Transaction<'_> {
         }
         if self.graph.constraints.len() == MAX_EQUALITIES {
             return Err(Error::EqualityLimit);
+        }
+        // One bit per equation. Write both values explicitly because rollback
+        // can leave an abandoned bit in the last live word.
+        let index = self.graph.constraints.len();
+        if index.is_multiple_of(64) {
+            push(&mut self.graph.pins, 0)?;
+        }
+        let word = &mut self.graph.pins[index / 64];
+        let bit = 1 << (index % 64);
+        if pin {
+            *word |= bit;
+        } else {
+            *word &= !bit;
         }
         push(
             &mut self.graph.constraints,
@@ -311,19 +352,27 @@ enum Cause {
     BothAbsent,
 }
 
-// One-based equality indices. Zero means no causal equality yet. Both
-// fit in the previous Option<u32> footprint and are bounded by MAX_EQUALITIES.
+// One-based equality indices bounded by MAX_EQUALITIES. Zero means absent.
 #[derive(Clone, Copy, Default)]
 struct Causes {
     latest: u32,
     replay: u32,
+    pin: u32,
 }
 
 impl Causes {
+    // Keep the flag in a spare bit instead of padding every solver row.
+    const MULTIPLE: u32 = 1 << 31;
+
     fn combine(self, other: Self) -> Self {
+        const { assert!(MAX_EQUALITIES < Causes::MULTIPLE as usize) };
+        let a = self.pin & !Self::MULTIPLE;
+        let b = other.pin & !Self::MULTIPLE;
+        let multiple = (self.pin | other.pin) & Self::MULTIPLE != 0 || (a != 0 && b != 0 && a != b);
         Self {
             latest: self.latest.max(other.latest),
             replay: self.replay.max(other.replay),
+            pin: a.max(b) | if multiple { Self::MULTIPLE } else { 0 },
         }
     }
 }
@@ -351,21 +400,35 @@ struct Solver<'a> {
     state: Vec<State>,
     links: Vec<Link>,
     pending: Vec<u32>,
+    label_text: String,
+    steps: Vec<Step>,
 }
 
 impl<'a> Solver<'a> {
     fn new(graph: &'a Graph, work: &'a mut u32) -> Result<Self, Error> {
         let n = graph.rows.len();
-        // Prepay initialization and adjacency construction before reserving
-        // linear storage. Each union or equality has two watched operands.
-        charge(work, n + graph.constraints.len())?;
+        // Prepay initialization, adjacency construction and both mandatory
+        // evidence reservations. Each union or equality has two watched operands.
+        charge(work, n + graph.constraints.len() + 2)?;
         let mut solver = Self {
             graph,
             work,
             state: Vec::new(),
             links: Vec::new(),
             pending: Vec::new(),
+            label_text: String::new(),
+            steps: Vec::new(),
         };
+        // Admit the largest typed label and the mandatory proof root before
+        // propagation. Its conflicting pop pays for both bounded copies.
+        solver
+            .label_text
+            .try_reserve_exact(MAX_LABEL_BYTES)
+            .map_err(|_| Error::Allocation)?;
+        solver
+            .steps
+            .try_reserve_exact(1)
+            .map_err(|_| Error::Allocation)?;
         solver
             .state
             .try_reserve_exact(n)
@@ -430,7 +493,7 @@ impl<'a> Solver<'a> {
             let causes = self.state[i as usize].causes;
             match &self.graph.rows[i as usize].kind {
                 Kind::Fixed(set, origin) if set & bit != 0 => {
-                    return Err(Error::Conflict(self.conflict(i, label, origin)?));
+                    return Err(Error::Conflict(self.conflict(i, label, origin)));
                 }
                 // A union without this label excludes it from both inputs.
                 Kind::Union(a, b, _) => {
@@ -446,8 +509,14 @@ impl<'a> Solver<'a> {
                 cursor = link.next;
                 match link.watch {
                     Watch::Equality(id) => {
-                        let other = self.graph.constraints[id as usize].other(i);
+                        let eq = &self.graph.constraints[id as usize];
+                        let other = eq.other(i);
                         let edge = Causes {
+                            pin: if self.graph.pinned(id as usize) {
+                                id + 1
+                            } else {
+                                0
+                            },
                             latest: id + 1,
                             replay: if self.graph.schemes.replayed(id) {
                                 id + 1
@@ -478,20 +547,25 @@ impl<'a> Solver<'a> {
 
     // Only the first reason for each removal is needed. Walk a bounded
     // prefix even when shared proofs expand exponentially as trees.
-    fn conflict(&mut self, root: u32, label: &Label, required: &Origin) -> Result<Conflict, Error> {
+    fn conflict(&mut self, root: u32, label: &Label, required: &Origin) -> Conflict {
         // The committed system was consistent. Fresh expressions alone
         // cannot contradict it, so some new equality occurs in this proof.
         let latest = self.state[root as usize].causes.latest - 1;
         let origin = &self.graph.constraints[latest as usize].origin;
+        let mut text = std::mem::take(&mut self.label_text);
+        text.push_str(&label.text);
         let mut proof = Conflict {
             primary: self
                 .graph
                 .schemes
                 .evidence(latest, origin)
                 .map_or_else(|| origin.clone(), |e| e.usage),
-            label: Label::copy(label.name(), label.argument())?,
+            label: Label {
+                text,
+                argument_start: label.argument_start,
+            },
             required: required.clone(),
-            absence: Vec::new(),
+            absence: std::mem::take(&mut self.steps),
             truncated: false,
         };
         let mut todo = [root; MAX_EVIDENCE + 1];
@@ -505,6 +579,10 @@ impl<'a> Solver<'a> {
             }
             if !proof.absence.is_empty() {
                 *self.work -= 1;
+                if proof.absence.try_reserve(1).is_err() {
+                    proof.truncated = true;
+                    break;
+                }
             }
             len -= 1;
             let i = todo[len];
@@ -512,14 +590,18 @@ impl<'a> Solver<'a> {
                 todo[len] = row;
                 len += 1;
             };
-            let replay = self.state[i as usize]
-                .causes
-                .replay
+            let causes = self.state[i as usize].causes;
+            let evidence = |id: u32| {
+                let origin = &self.graph.constraints[id as usize].origin;
+                self.graph.schemes.evidence(id, origin)
+            };
+            let replay = causes.replay.checked_sub(1).and_then(evidence);
+            let pin = (causes.pin & !Causes::MULTIPLE)
                 .checked_sub(1)
-                .and_then(|id| {
-                    self.graph
-                        .schemes
-                        .evidence(id, &self.graph.constraints[id as usize].origin)
+                .map(|id| Pin {
+                    origin: self.graph.constraints[id as usize].origin.clone(),
+                    replay: evidence(id),
+                    multiple: causes.pin & Causes::MULTIPLE != 0,
                 });
             let (reason, origin) = match self.state[i as usize].absent.unwrap() {
                 Cause::Fixed => {
@@ -549,16 +631,14 @@ impl<'a> Solver<'a> {
                     (Reason::BothAbsent, origin)
                 }
             };
-            push(
-                &mut proof.absence,
-                Step {
-                    reason,
-                    replay,
-                    origin: origin.clone(),
-                },
-            )?;
+            proof.absence.push(Step {
+                reason,
+                replay,
+                pin,
+                origin: origin.clone(),
+            });
         }
-        Ok(proof)
+        proof
     }
 }
 

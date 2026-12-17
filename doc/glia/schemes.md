@@ -71,6 +71,8 @@ the latest equality's use site for replay, otherwise its supplied origin.
 The first absence step owns the latest causal replay's original equation,
 instance, alias and original binding IDs and sites when present. The link
 survives truncation and rollback. Later steps describe their own subproofs.
+[Checkpoint 2c.2a](effects.md#mandatory-rejection-evidence-2c2a) also
+copies each explicit pin bit at replay and tracks the selected pin separately.
 The caller retains source texts and must attach use sites to additional
 constraints and type mismatches. This bounded evidence does not reconstruct
 every nested use or every prior constraint.
@@ -89,8 +91,9 @@ saved type and 8 per saved row. Together these four buffers can request
 bytes in the caller. Freeze uses one visit byte per graph type and row,
 plus the unifier's iterative traversal stack. Replay reserves 12 bytes per
 type and row allocated in the RHS interval, including unused slots and late
-captures. At maximum these dense tables need 2.25 MiB. Per-row solver state
-remains 24 bytes. Each of at most 16 diagnostic steps now takes 92 bytes.
+captures. At maximum these dense tables need 2.25 MiB. At 2c.2 per-row
+solver state took 24 bytes and each diagnostic step took 92 bytes. See
+[current effect bounds](effects.md#resource-bounds) for 2c.2a.
 
 The same caller counter pays for declaration and use operations, dense
 scratch initialization, finds, type exits, row scans, inspections, equality
@@ -150,3 +153,11 @@ checks of future optimizations against this reference. Lincoln reported
 a shell error after its combined campaign. Separate verification matched
 all 14 Cell summaries. A clean single invocation of that experimental
 harness remains outstanding.
+
+## Before factoring
+
+Checkpoint 2c.2b must make the correspondence between original obligations,
+frozen slot roles and fresh instance handles recoverable before any rewrite
+changes replay order. The current equality intervals and selected pin
+evidence alone cannot recover every nested substitution. Keep original
+obligations and ordered mappings available for that work.
