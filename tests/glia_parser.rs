@@ -117,6 +117,7 @@ async fn parser_cell() {
     for case in [
         "combined",
         "inspect",
+        "scheme",
         "wide",
         "repeated",
         "chain",

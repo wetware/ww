@@ -1,0 +1,527 @@
+//! Bounded reference replay. Types can change after freeze, so snapshot their
+//! resolved shapes. Rows and equality records are already immutable.
+use super::{
+    effects::charge, push, Error, Graph, Judgment, Origin, Row, RowExpr, Shape, Transaction, Ty,
+    MAX_NODES, MAX_ROWS,
+};
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BindingId {
+    index: u32,
+    birth: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstanceId {
+    index: u32,
+    birth: u32,
+}
+
+/// Classification by the checker, before looking at any effect solution.
+/// Use `alias` for direct references.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Initializer {
+    /// Explicit arguments or a function literal.
+    Function,
+    PartialApplication,
+    Effectful,
+    Other,
+}
+
+/// Single-use, transaction-local boundary. Close nested declarations first.
+#[must_use]
+pub struct Declaration {
+    birth: u32,
+    depth: usize,
+    types: usize,
+    rows: usize,
+    equalities: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instance {
+    pub id: InstanceId,
+    pub binding: BindingId,
+    pub origin: Origin,
+    pub ty: Ty,
+}
+
+/// Owned source links. IDs identify occurrences even after a failed trial.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayEvidence {
+    pub original: Origin,
+    pub instance: InstanceId,
+    pub usage: Origin,
+    pub binding: BindingId,
+    pub binding_origin: Origin,
+    pub declaration: BindingId,
+    pub declaration_origin: Origin,
+}
+
+struct Binding {
+    id: BindingId,
+    origin: Origin,
+    original: BindingId,
+    alias_of: Option<BindingId>,
+    judgment: Judgment,
+    plan: Option<Plan>,
+}
+
+#[derive(Clone)]
+struct Plan {
+    types: Range<usize>,
+    rows: Range<usize>,
+    equalities: Range<usize>,
+    root: Ty,
+    // The local slot intervals size the dense substitutions.
+    local_types: Range<usize>,
+    local_rows: Range<usize>,
+}
+
+struct Use {
+    instance: Instance,
+    equalities: Range<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct Store {
+    bindings: Vec<Binding>,
+    uses: Vec<Use>,
+    types: Vec<(Ty, Shape)>,
+    rows: Vec<Row>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Mark {
+    bindings: usize,
+    uses: usize,
+    types: usize,
+    rows: usize,
+}
+
+impl Store {
+    pub(super) fn mark(&self) -> Mark {
+        Mark {
+            bindings: self.bindings.len(),
+            uses: self.uses.len(),
+            types: self.types.len(),
+            rows: self.rows.len(),
+        }
+    }
+
+    pub(super) fn restore(&mut self, mark: Mark) {
+        self.bindings.truncate(mark.bindings);
+        self.uses.truncate(mark.uses);
+        self.types.truncate(mark.types);
+        self.rows.truncate(mark.rows);
+    }
+
+    fn binding(&self, id: BindingId) -> Result<&Binding, Error> {
+        self.bindings
+            .get(id.index as usize)
+            .filter(|b| b.id == id)
+            .ok_or(Error::InvalidHandle)
+    }
+
+    // Instantiation only appends. Its intervals are disjoint and ordered,
+    // including empty intervals for aliases of weak values. At most 18 probes.
+    pub(super) fn replayed(&self, index: u32) -> bool {
+        self.usage(index).is_some()
+    }
+
+    fn usage(&self, index: u32) -> Option<&Use> {
+        let index = index as usize;
+        let pos = self.uses.partition_point(|u| u.equalities.end <= index);
+        self.uses.get(pos).filter(|u| u.equalities.contains(&index))
+    }
+
+    pub(super) fn evidence(&self, index: u32, original: &Origin) -> Option<ReplayEvidence> {
+        let usage = self.usage(index)?;
+        let instance = &usage.instance;
+        let binding = &self.bindings[instance.binding.index as usize];
+        let declaration = &self.bindings[binding.original.index as usize];
+        Some(ReplayEvidence {
+            original: original.clone(),
+            instance: instance.id,
+            usage: instance.origin.clone(),
+            binding: binding.id,
+            binding_origin: binding.origin.clone(),
+            declaration: declaration.id,
+            declaration_origin: declaration.origin.clone(),
+        })
+    }
+}
+
+impl Graph {
+    /// The initializer was checked once. A use never reruns its evaluation.
+    pub fn initializer(
+        &self,
+        id: BindingId,
+    ) -> Result<(Judgment, &Origin, Option<BindingId>), Error> {
+        let binding = self.schemes.binding(id)?;
+        Ok((binding.judgment, &binding.origin, binding.alias_of))
+    }
+
+    pub fn instance(&self, id: InstanceId) -> Result<&Instance, Error> {
+        self.schemes
+            .uses
+            .get(id.index as usize)
+            .map(|u| &u.instance)
+            .filter(|i| i.id == id)
+            .ok_or(Error::InvalidHandle)
+    }
+}
+
+// Reserve and debit dense scratch before initialization. All lengths are
+// bounded by the type or row table, including on 32-bit guests.
+fn table<T: Copy>(work: &mut u32, n: usize, value: T) -> Result<Vec<T>, Error> {
+    charge(work, n)?;
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(n)
+        .map_err(|_| Error::Allocation)?;
+    entries.resize(n, value);
+    Ok(entries)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Visit {
+    Unseen,
+    Captured,
+    Local,
+}
+
+impl Transaction<'_> {
+    /// Start before allocating any RHS-local variables. All earlier handles
+    /// are exterior, including ambient roots and older equation operands.
+    pub fn declaration(&mut self) -> Result<Declaration, Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            if tx.depth == MAX_NODES {
+                return Err(Error::SchemeLimit);
+            }
+            tx.depth += 1;
+            Ok(Declaration {
+                birth: tx.birth,
+                depth: tx.depth,
+                types: tx.graph.nodes.len(),
+                rows: tx.graph.rows.len(),
+                equalities: tx.graph.constraints.len(),
+            })
+        })
+    }
+
+    /// Keep the checked RHS and every obligation, even for an unused binding.
+    /// The enclosing commit checks satisfiability before publishing the scheme.
+    pub fn freeze(
+        &mut self,
+        start: Declaration,
+        kind: Initializer,
+        rhs: Judgment,
+        origin: impl Into<Origin>,
+    ) -> Result<BindingId, Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            if start.birth != tx.birth || start.depth != tx.depth {
+                return Err(Error::InvalidHandle);
+            }
+            tx.depth -= 1;
+            tx.node(rhs.ty)?;
+            tx.row(rhs.evaluation)?;
+            let plan = if kind == Initializer::Function {
+                Some(tx.plan(start, rhs.ty)?)
+            } else {
+                None
+            };
+            tx.bind(rhs, origin.into(), plan, None)
+        })
+    }
+
+    /// A direct reference inherits the original plan or shared weak type.
+    pub fn alias(
+        &mut self,
+        target: BindingId,
+        origin: impl Into<Origin>,
+    ) -> Result<BindingId, Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            let ty = tx.graph.schemes.binding(target)?.judgment.ty;
+            let origin = origin.into();
+            let evaluation = tx.concrete([], origin.clone())?;
+            tx.bind(Judgment { ty, evaluation }, origin, None, Some(target))
+        })
+    }
+
+    fn bind(
+        &mut self,
+        judgment: Judgment,
+        origin: Origin,
+        plan: Option<Plan>,
+        alias_of: Option<BindingId>,
+    ) -> Result<BindingId, Error> {
+        let store = &mut self.graph.schemes;
+        if store.bindings.len() == MAX_NODES {
+            return Err(Error::SchemeLimit);
+        }
+        let id = BindingId {
+            index: store.bindings.len() as u32,
+            birth: self.birth,
+        };
+        let original = match alias_of {
+            Some(target) => store.binding(target)?.original,
+            None => id,
+        };
+        push(
+            &mut store.bindings,
+            Binding {
+                id,
+                origin,
+                original,
+                alias_of,
+                judgment,
+                plan,
+            },
+        )?;
+        Ok(id)
+    }
+
+    fn plan(&mut self, start: Declaration, ty: Ty) -> Result<Plan, Error> {
+        let mut types = table(self.work, self.graph.nodes.len(), Visit::Unseen)?;
+        let mut rows = table(self.work, self.graph.rows.len(), Visit::Unseen)?;
+        // Re-resolve every older node *after* RHS checking. A new root may
+        // now represent an exterior variable, with entirely new children.
+        for index in 0..start.types {
+            let outer = Ty {
+                index: index as u32,
+                birth: self.graph.nodes[index].birth,
+            };
+            self.walk(outer, Visit::Captured, &mut types, &mut rows)?;
+        }
+        // Every old row references only old operands. Follow the additional
+        // captures discovered under refined arrows before marking local roots.
+        rows[..start.rows].fill(Visit::Captured);
+        self.operands(start.rows, &mut rows, Visit::Captured)?;
+
+        let mark = self.graph.schemes.mark();
+        let root = self.walk(ty, Visit::Local, &mut types, &mut rows)?;
+        let equalities = start.equalities..self.graph.constraints.len();
+        for index in equalities.clone() {
+            self.step()?;
+            let eq = &self.graph.constraints[index];
+            for endpoint in [eq.left, eq.right] {
+                rows[endpoint.index as usize].mark_local();
+            }
+        }
+        self.operands(start.rows, &mut rows, Visit::Local)?;
+        Ok(Plan {
+            types: mark.types..self.graph.schemes.types.len(),
+            rows: mark.rows..self.graph.schemes.rows.len(),
+            equalities,
+            root,
+            local_types: start.types..types.len(),
+            local_rows: start.rows..rows.len(),
+        })
+    }
+
+    // The unifier rejects cycles before returning. Finish each distinct
+    // resolved node once, so a shared arrow never expands into a tree.
+    fn walk(
+        &mut self,
+        ty: Ty,
+        mode: Visit,
+        types: &mut [Visit],
+        rows: &mut [Visit],
+    ) -> Result<Ty, Error> {
+        let root = self.find(ty)?.0;
+        push(&mut self.visits, (root, false))?;
+        while let Some((id, exit)) = self.visits.pop() {
+            let (id, node) = self.find(id)?;
+            let state = &mut types[id.index as usize];
+            if exit {
+                let shape = match node.shape {
+                    Shape::Pair(t) => Shape::Pair(self.find(t)?.0),
+                    Shape::Option(t) => Shape::Option(self.find(t)?.0),
+                    Shape::Arrow {
+                        argument,
+                        latent,
+                        result,
+                    } => Shape::Arrow {
+                        argument: self.find(argument)?.0,
+                        latent,
+                        result: self.find(result)?.0,
+                    },
+                    leaf => leaf,
+                };
+                let plan = &mut self.graph.schemes.types;
+                if plan.len() == MAX_NODES {
+                    return Err(Error::SchemeLimit);
+                }
+                push(plan, (id, shape))?;
+                continue;
+            }
+            if *state != Visit::Unseen {
+                continue;
+            }
+            *state = mode;
+            if mode == Visit::Local {
+                push(&mut self.visits, (id, true))?;
+            }
+            match node.shape {
+                Shape::Option(t) | Shape::Pair(t) => push(&mut self.visits, (t, false))?,
+                Shape::Arrow {
+                    argument,
+                    latent,
+                    result,
+                } => {
+                    let row = &mut rows[latent.index as usize];
+                    if *row == Visit::Unseen {
+                        *row = mode;
+                    }
+                    push(&mut self.visits, (result, false))?;
+                    push(&mut self.visits, (argument, false))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(root)
+    }
+
+    // Unions point strictly backwards. Descending order discovers the
+    // complete closure. Reversing the local list gives a replay order.
+    fn operands(&mut self, first: usize, rows: &mut [Visit], mode: Visit) -> Result<(), Error> {
+        for index in (first..rows.len()).rev() {
+            self.step()?;
+            if rows[index] != mode {
+                continue;
+            }
+            let row = self.graph.rows[index].handle(index);
+            match self.inspect(row)? {
+                RowExpr::Fixed(..) => continue,
+                RowExpr::Union(a, b, _) => {
+                    for operand in [a, b] {
+                        let slot = &mut rows[operand.index as usize];
+                        if *slot == Visit::Unseen {
+                            *slot = mode;
+                        }
+                    }
+                }
+                RowExpr::Unknown => {}
+            }
+            if mode == Visit::Local {
+                let plan = &mut self.graph.schemes.rows;
+                if plan.len() == MAX_ROWS {
+                    return Err(Error::SchemeLimit);
+                }
+                push(plan, row)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn instantiate(
+        &mut self,
+        binding: BindingId,
+        origin: impl Into<Origin>,
+    ) -> Result<Instance, Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            let store = &tx.graph.schemes;
+            if store.uses.len() == MAX_NODES {
+                return Err(Error::SchemeLimit);
+            }
+            let id = InstanceId {
+                index: store.uses.len() as u32,
+                birth: tx.birth,
+            };
+            let original = store.binding(store.binding(binding)?.original)?;
+            let eq = tx.graph.constraints.len();
+            let ty = match original.plan.clone() {
+                Some(plan) => tx.replay(plan)?,
+                None => original.judgment.ty,
+            };
+            let instance = Instance {
+                id,
+                binding,
+                origin: origin.into(),
+                ty,
+            };
+            push(
+                &mut tx.graph.schemes.uses,
+                Use {
+                    instance: instance.clone(),
+                    equalities: eq..tx.graph.constraints.len(),
+                },
+            )?;
+            Ok(instance)
+        })
+    }
+
+    fn replay(&mut self, plan: Plan) -> Result<Ty, Error> {
+        let mut rows = table(self.work, plan.local_rows.len(), None)?;
+        let mut types = table(self.work, plan.local_types.len(), None)?;
+        for index in plan.rows.rev() {
+            let row = self.graph.schemes.rows[index];
+            let fresh = match self.inspect(row)? {
+                RowExpr::Unknown => self.unknown()?,
+                RowExpr::Union(a, b, origin) => {
+                    let origin = origin.clone();
+                    self.union(
+                        mapped(&rows, plan.local_rows.start, a.index, a),
+                        mapped(&rows, plan.local_rows.start, b.index, b),
+                        origin,
+                    )?
+                }
+                RowExpr::Fixed(..) => unreachable!("fixed rows are shared"),
+            };
+            rows[row.index as usize - plan.local_rows.start] = Some(fresh);
+        }
+        let row = |r: Row| mapped(&rows, plan.local_rows.start, r.index, r);
+        for index in plan.equalities {
+            let eq = &self.graph.constraints[index];
+            self.equal(row(eq.left), row(eq.right), eq.origin.clone())?;
+        }
+        for index in plan.types {
+            let (id, shape) = self.graph.schemes.types[index];
+            let ty = |t: Ty| mapped(&types, plan.local_types.start, t.index, t);
+            let fresh = self.alloc(match shape {
+                Shape::Pair(t) => Shape::Pair(ty(t)),
+                Shape::Option(t) => Shape::Option(ty(t)),
+                Shape::Arrow {
+                    argument,
+                    latent,
+                    result,
+                } => Shape::Arrow {
+                    argument: ty(argument),
+                    latent: row(latent),
+                    result: ty(result),
+                },
+                leaf => leaf,
+            })?;
+            types[id.index as usize - plan.local_types.start] = Some(fresh);
+        }
+        Ok(mapped(
+            &types,
+            plan.local_types.start,
+            plan.root.index,
+            plan.root,
+        ))
+    }
+}
+
+impl Visit {
+    fn mark_local(&mut self) {
+        if *self == Self::Unseen {
+            *self = Self::Local;
+        }
+    }
+}
+
+// Only fresh slots have entries. Older handles, late captures and fixed
+// sets retain their identities. The plan visits children before parents.
+fn mapped<T: Copy>(map: &[Option<T>], first: usize, index: u32, original: T) -> T {
+    (index as usize)
+        .checked_sub(first)
+        .and_then(|i| map[i])
+        .unwrap_or(original)
+}

@@ -1,0 +1,1 @@
+let d a b!pure=a(b(a(b(a 0)))) let d a b=let f c=d a c+d c b+d c a+d b c+d c c in 0 let d a b=let f c=d a c+d c b+d c a+d b c+d c c in 0 let d a b=let f c=d a c+d c b+d c a+d b c+d c c in 0 let d a b=let f c=d a c+d c b+d c a+d b c+d c c in 0 let d a b=let f c=d a c+d c b+d c a+d b c+d c c in 0 let d a b=let f c=d a c+d c b+d c a+d b c+d c c in 0

@@ -1,6 +1,6 @@
 //! Positive set equations. Keep the expressions and equalities, never the
 //! scratch assignment used to establish consistency.
-use super::{push, Error, Graph, Row, RowEquality, Transaction};
+use super::{push, Error, Graph, ReplayEvidence, Row, RowEquality, Transaction};
 use crate::{Operation, Span};
 
 pub const MAX_ROWS: usize = 1 << 16;
@@ -69,6 +69,9 @@ pub struct Conflict {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
     pub reason: Reason,
+    /// Newest replayed equality in this subproof. The first step retains
+    /// the link for the whole conflict even if optional detail runs out.
+    pub replay: Option<ReplayEvidence>,
     pub origin: Origin,
 }
 
@@ -83,6 +86,15 @@ pub enum Reason {
 pub(super) struct EffectRow {
     birth: u32,
     kind: Kind,
+}
+
+impl EffectRow {
+    pub(super) fn handle(&self, index: usize) -> Row {
+        Row {
+            index: index as u32,
+            birth: self.birth,
+        }
+    }
 }
 
 enum Kind {
@@ -140,10 +152,7 @@ impl Transaction<'_> {
         // Union creation validated both earlier rows. Rollback cannot remove
         // either while retaining the union. Each has its own birth stamp.
         let rows = &self.graph.rows;
-        let operand = |index: u32| Row {
-            index,
-            birth: rows[index as usize].birth,
-        };
+        let operand = |index: u32| rows[index as usize].handle(index as usize);
         Ok(match &rows[id.index as usize].kind {
             Kind::Unknown => RowExpr::Unknown,
             Kind::Fixed(set, origin) => RowExpr::Fixed(
@@ -284,7 +293,7 @@ impl Transaction<'_> {
     }
 }
 
-fn charge(work: &mut u32, units: usize) -> Result<(), Error> {
+pub(super) fn charge(work: &mut u32, units: usize) -> Result<(), Error> {
     let units = u32::try_from(units).map_err(|_| Error::WorkLimit)?;
     if *work < units {
         *work = 0;
@@ -302,10 +311,27 @@ enum Cause {
     BothAbsent,
 }
 
+// One-based equality indices. Zero means no causal equality yet. Both
+// fit in the previous Option<u32> footprint and are bounded by MAX_EQUALITIES.
+#[derive(Clone, Copy, Default)]
+struct Causes {
+    latest: u32,
+    replay: u32,
+}
+
+impl Causes {
+    fn combine(self, other: Self) -> Self {
+        Self {
+            latest: self.latest.max(other.latest),
+            replay: self.replay.max(other.replay),
+        }
+    }
+}
+
 struct State {
     head: Option<usize>,
     absent: Option<Cause>,
-    latest: Option<u32>,
+    causes: Causes,
 }
 
 #[derive(Clone, Copy)]
@@ -357,7 +383,7 @@ impl<'a> Solver<'a> {
         solver.state.resize_with(n, || State {
             head: None,
             absent: None,
-            latest: None,
+            causes: Causes::default(),
         });
         for (i, row) in graph.rows.iter().enumerate() {
             if let Kind::Union(a, b, _) = row.kind {
@@ -379,11 +405,11 @@ impl<'a> Solver<'a> {
         Ok(())
     }
 
-    fn exclude(&mut self, index: u32, cause: Cause, latest: Option<u32>) {
+    fn exclude(&mut self, index: u32, cause: Cause, causes: Causes) {
         let absent = &mut self.state[index as usize].absent;
         if absent.is_none() {
             *absent = Some(cause);
-            self.state[index as usize].latest = latest;
+            self.state[index as usize].causes = causes;
             // Reserved once for every row. Each row enters at most once.
             self.pending.push(index);
         }
@@ -395,21 +421,21 @@ impl<'a> Solver<'a> {
             self.state[i].absent = None;
             if let Kind::Fixed(set, _) = row.kind {
                 if set & bit == 0 {
-                    self.exclude(i as u32, Cause::Fixed, None);
+                    self.exclude(i as u32, Cause::Fixed, Causes::default());
                 }
             }
         }
         while let Some(i) = self.pending.pop() {
             charge(self.work, 1)?;
-            let latest = self.state[i as usize].latest;
+            let causes = self.state[i as usize].causes;
             match &self.graph.rows[i as usize].kind {
                 Kind::Fixed(set, origin) if set & bit != 0 => {
                     return Err(Error::Conflict(self.conflict(i, label, origin)?));
                 }
                 // A union without this label excludes it from both inputs.
                 Kind::Union(a, b, _) => {
-                    self.exclude(*a, Cause::AbsentResult(i), latest);
-                    self.exclude(*b, Cause::AbsentResult(i), latest);
+                    self.exclude(*a, Cause::AbsentResult(i), causes);
+                    self.exclude(*b, Cause::AbsentResult(i), causes);
                 }
                 _ => {}
             }
@@ -421,7 +447,15 @@ impl<'a> Solver<'a> {
                 match link.watch {
                     Watch::Equality(id) => {
                         let other = self.graph.constraints[id as usize].other(i);
-                        self.exclude(other, Cause::Equality(id), latest.max(Some(id)));
+                        let edge = Causes {
+                            latest: id + 1,
+                            replay: if self.graph.schemes.replayed(id) {
+                                id + 1
+                            } else {
+                                0
+                            },
+                        };
+                        self.exclude(other, Cause::Equality(id), causes.combine(edge));
                     }
                     Watch::Union(id) => {
                         let Kind::Union(a, b, _) = self.graph.rows[id as usize].kind else {
@@ -431,8 +465,8 @@ impl<'a> Solver<'a> {
                             && self.state[b as usize].absent.is_some()
                         {
                             let newest = self.state[a as usize]
-                                .latest
-                                .max(self.state[b as usize].latest);
+                                .causes
+                                .combine(self.state[b as usize].causes);
                             self.exclude(id, Cause::BothAbsent, newest);
                         }
                     }
@@ -447,9 +481,14 @@ impl<'a> Solver<'a> {
     fn conflict(&mut self, root: u32, label: &Label, required: &Origin) -> Result<Conflict, Error> {
         // The committed system was consistent. Fresh expressions alone
         // cannot contradict it, so some new equality occurs in this proof.
-        let latest = self.state[root as usize].latest.unwrap();
+        let latest = self.state[root as usize].causes.latest - 1;
+        let origin = &self.graph.constraints[latest as usize].origin;
         let mut proof = Conflict {
-            primary: self.graph.constraints[latest as usize].origin.clone(),
+            primary: self
+                .graph
+                .schemes
+                .evidence(latest, origin)
+                .map_or_else(|| origin.clone(), |e| e.usage),
             label: Label::copy(label.name(), label.argument())?,
             required: required.clone(),
             absence: Vec::new(),
@@ -473,6 +512,15 @@ impl<'a> Solver<'a> {
                 todo[len] = row;
                 len += 1;
             };
+            let replay = self.state[i as usize]
+                .causes
+                .replay
+                .checked_sub(1)
+                .and_then(|id| {
+                    self.graph
+                        .schemes
+                        .evidence(id, &self.graph.constraints[id as usize].origin)
+                });
             let (reason, origin) = match self.state[i as usize].absent.unwrap() {
                 Cause::Fixed => {
                     let Kind::Fixed(_, origin) = &self.graph.rows[i as usize].kind else {
@@ -505,6 +553,7 @@ impl<'a> Solver<'a> {
                 &mut proof.absence,
                 Step {
                     reason,
+                    replay,
                     origin: origin.clone(),
                 },
             )?;
