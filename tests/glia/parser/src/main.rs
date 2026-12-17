@@ -5,6 +5,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+mod types;
+
 #[global_allocator]
 static HEAP: Meter = Meter;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -43,7 +45,12 @@ fn main() {
     input.read_exact(&mut bytes).unwrap();
     let src = std::str::from_utf8(&bytes).unwrap();
     let before = LIVE.load(Relaxed);
+    let mut work = 0;
     let result = match header[0] {
+        b'T' => {
+            work = types::run(src);
+            Ok(())
+        }
         b'F' => parse_file(src).map(drop),
         b'P' => parse_phrase(src).map(drop),
         b'O' => parse_prelude(src).map(drop),
@@ -62,6 +69,9 @@ fn main() {
     parse_phrase("f (-1)").unwrap();
     parse_prelude("operation f : unit -> unit !{}").unwrap();
 
+    if work != 0 {
+        print!("work={work} ");
+    }
     print!("{SOURCE_BYTES} {TOKEN_BUDGET} {pages} {peak} ");
     match error {
         None => println!("ok"),
