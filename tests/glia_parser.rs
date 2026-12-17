@@ -89,7 +89,7 @@ async fn parser_cell() {
             Some(TerminalFuel::Exact(_) | TerminalFuel::NoLiveGrant) => settled,
             _ => panic!("missing fuel evidence for {case}"),
         };
-        let response = if mode == b'T' {
+        let response = if matches!(mode, b'T' | b'E') {
             let (work, rest) = response.split_once(' ').unwrap();
             println!("{case} {work}");
             rest
@@ -113,6 +113,18 @@ async fn parser_cell() {
 
     for case in ["stages", "aliases", "deep", "shared", "cycle", "exhaust"] {
         run(case, b'T', case, "ok").await;
+    }
+    for case in [
+        "combined",
+        "wide",
+        "repeated",
+        "chain",
+        "conflict",
+        "work",
+        "storage",
+        "allocation",
+    ] {
+        run(case, b'E', case, "ok").await;
     }
     let (size, tokens) = run(
         "small",

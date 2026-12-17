@@ -1,8 +1,9 @@
 # Bounded first-command unification
 
 Checkpoint 2a of [#866](https://github.com/wetware/ww/issues/866) implements
-[value type constraints](../../glia/frontend/src/types.rs). The checker still
-owns source inference, row solving, generalization and phrase commit policy.
+[value type constraints](../../glia/frontend/src/types.rs). [Checkpoint 2b](effects.md) adds
+effect solving to the same transaction. The checker still owns source
+inference, generalization and phrase commit policy.
 The [frontend contract](frontend-contract.md) specifies those obligations.
 
 ## Representation and alternatives
@@ -14,13 +15,13 @@ Use the original handles for bindings and resolve again after refinement.
 A checked transaction stamp rejects discarded handles even after slot reuse.
 
 `Judgment::evaluation` describes evaluating an expression. Each arrow has
-its own latent `Row`. The checker owns row identities and their meanings.
+its own latent `Row`. The graph owns both type and row identities.
 Use the same identity only for the same row. No number means pure by
 convention. Unifying two arrows with different rows adds a `RowEquality`
 at the supplied span. The graph retains the equation when the arrows
-share a representative. A successful type transaction is conditional on
-these equations. The future checker must solve the new constraints before
-accepting a phrase and roll back its own row state on failure.
+share a representative. Type decomposition can succeed while the
+equations are inconsistent. `Transaction::commit` checks all pending
+effects before it releases the type trail.
 
 [OCaml's type checker](https://github.com/ocaml/ocaml/blob/trunk/typing/ctype.ml)
 uses links and levels. [OCaml's backtracking interface](https://github.com/ocaml/ocaml/blob/trunk/typing/btype.ml)
@@ -66,7 +67,10 @@ variables on escape and undoing those writes. Rank serves only union-find.
    `Allocation` and `IdentityLimit` indicate implementation limits.
    `InvalidHandle` indicates caller misuse.
 
-## Qualification limits
+## Checkpoint 2a qualification limits
+
+These layouts and measurements describe the original type-only probe.
+Use the [joint budget](effects.md#resource-bounds) for the current graph.
 
 Use the [parser probe's memory profile](parser.md). Allow 131,072 nodes
 (N), about twice the source token limit. At this size the five buffers
@@ -105,7 +109,7 @@ The probe grants 2,097,152 units per transaction, just over twice the
 largest observed charge, and deliberately cuts one scan short. This
 is a test allowance. Production grants need whole-checker measurements.
 
-## Ordinary Cell results and replay
+## Checkpoint 2a ordinary Cell results and replay
 
 The [guest](../../tests/glia/parser/src/types.rs) runs in the existing
 [parser harness](../../tests/glia_parser.rs) on ARM64 macOS. The combined
@@ -130,4 +134,4 @@ can terminate a Cell before cleanup.
 
 Follow [parser replay](parser.md#replay) including the opt-in Cell suite.
 The same commands run native boundary tests, differential checks and
-the six new Cell cases. Use the layout command there for the buffer sizes.
+the six type cases plus the current effect cases. Use the layout command there for the buffer sizes.

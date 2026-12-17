@@ -1,0 +1,468 @@
+//! Positive set equations. Keep the expressions and equalities, never the
+//! scratch assignment used to establish consistency.
+use super::{push, Error, Graph, Row, RowEquality, Transaction};
+use crate::{Operation, Span};
+
+pub const MAX_ROWS: usize = 1 << 16;
+pub const MAX_EQUALITIES: usize = 1 << 17;
+pub const MAX_LABELS: usize = u32::BITS as usize;
+pub const MAX_LABEL_BYTES: usize = 256;
+pub const MAX_EVIDENCE: usize = 16;
+
+/// The caller identifies the source revision. A bare span refers to source 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub source: u32,
+    pub span: Span,
+}
+
+impl From<Span> for Origin {
+    fn from(span: Span) -> Self {
+        Self { source: 0, span }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Label {
+    // One bounded allocation. Keep the split so (ab,c), (a,bc) and
+    // (abc,None) remain distinct without relying on a separator.
+    text: String,
+    argument_start: Option<usize>,
+}
+
+impl Label {
+    pub fn name(&self) -> &str {
+        &self.text[..self.argument_start.unwrap_or(self.text.len())]
+    }
+
+    pub fn argument(&self) -> Option<&str> {
+        self.argument_start.map(|i| &self.text[i..])
+    }
+
+    fn copy(name: &str, argument: Option<&str>) -> Result<Self, Error> {
+        let mut text = String::new();
+        text.try_reserve_exact(name.len() + argument.map_or(0, str::len))
+            .map_err(|_| Error::Allocation)?;
+        text.push_str(name);
+        if let Some(arg) = argument {
+            text.push_str(arg);
+        }
+        Ok(Self {
+            text,
+            argument_start: argument.map(|_| name.len()),
+        })
+    }
+}
+
+/// A proof of absence in preorder. Equality and AbsentResult have one
+/// premise, BothAbsent has two, and Fixed is a leaf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict {
+    pub label: Label,
+    /// Newest equality in the causal proof, even if its step was truncated.
+    pub primary: Origin,
+    pub required: Origin,
+    pub absence: Vec<Step>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub reason: Reason,
+    pub origin: Origin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Fixed,
+    Equality,
+    AbsentResult,
+    BothAbsent,
+}
+
+pub(super) struct EffectRow {
+    birth: u32,
+    kind: Kind,
+}
+
+enum Kind {
+    Unknown,
+    Fixed(u32, Origin),
+    Union(u32, u32, Origin),
+}
+
+impl Transaction<'_> {
+    pub(super) fn row(&self, id: Row) -> Result<(), Error> {
+        self.graph
+            .rows
+            .get(id.index as usize)
+            .filter(|row| row.birth == id.birth)
+            .map(|_| ())
+            .ok_or(Error::InvalidHandle)
+    }
+
+    fn add_row(&mut self, kind: Kind) -> Result<Row, Error> {
+        self.step()?;
+        let index = self.graph.rows.len();
+        if index == MAX_ROWS {
+            return Err(Error::RowLimit);
+        }
+        let birth = self.birth;
+        push(&mut self.graph.rows, EffectRow { birth, kind })?;
+        Ok(Row {
+            index: index as u32,
+            birth,
+        })
+    }
+
+    pub fn unknown(&mut self) -> Result<Row, Error> {
+        self.attempt(|tx| tx.add_row(Kind::Unknown))
+    }
+
+    /// The graph owns the complete label vocabulary, including declarations
+    /// and constants introduced by later refinements.
+    fn intern(&mut self, name: &str, argument: Option<&str>) -> Result<u32, Error> {
+        self.step()?;
+        if name.len().saturating_add(argument.map_or(0, str::len)) > MAX_LABEL_BYTES {
+            return Err(Error::LabelSizeLimit);
+        }
+        let labels = &self.graph.labels;
+        for (i, label) in labels.iter().enumerate() {
+            charge(self.work, 1)?;
+            if label.name() == name && label.argument() == argument {
+                return Ok(1 << i);
+            }
+        }
+        let i = labels.len();
+        if i == MAX_LABELS {
+            return Err(Error::LabelLimit);
+        }
+        push(&mut self.graph.labels, Label::copy(name, argument)?)?;
+        Ok(1 << i)
+    }
+
+    pub fn concrete<'a>(
+        &mut self,
+        labels: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+        origin: impl Into<Origin>,
+    ) -> Result<Row, Error> {
+        self.attempt(|tx| {
+            let mut set = 0;
+            for (name, argument) in labels {
+                set |= tx.intern(name, argument)?;
+            }
+            tx.add_row(Kind::Fixed(set, origin.into()))
+        })
+    }
+
+    pub fn declared(&mut self, source: u32, op: &Operation) -> Result<Row, Error> {
+        self.concrete(
+            op.effects.value.iter().map(|e| {
+                (
+                    e.name.value.as_str(),
+                    e.argument.as_ref().map(|a| a.value.as_str()),
+                )
+            }),
+            Origin {
+                source,
+                span: op.effects.span.clone(),
+            },
+        )
+    }
+
+    pub fn union(&mut self, a: Row, b: Row, origin: impl Into<Origin>) -> Result<Row, Error> {
+        self.attempt(|tx| {
+            tx.row(a)?;
+            tx.row(b)?;
+            tx.add_row(Kind::Union(a.index, b.index, origin.into()))
+        })
+    }
+
+    pub fn equal(&mut self, left: Row, right: Row, origin: impl Into<Origin>) -> Result<(), Error> {
+        self.attempt(|tx| tx.record_equality(left, right, origin.into()))
+    }
+
+    pub fn pure(&mut self, row: Row, origin: impl Into<Origin>) -> Result<(), Error> {
+        let origin = origin.into();
+        let empty = self.concrete([], origin.clone())?;
+        self.equal(row, empty, origin)
+    }
+
+    pub(super) fn record_equality(
+        &mut self,
+        left: Row,
+        right: Row,
+        origin: Origin,
+    ) -> Result<(), Error> {
+        self.step()?;
+        self.row(left)?;
+        self.row(right)?;
+        if left == right {
+            return Ok(());
+        }
+        if self.graph.constraints.len() == MAX_EQUALITIES {
+            return Err(Error::EqualityLimit);
+        }
+        push(
+            &mut self.graph.constraints,
+            RowEquality {
+                left,
+                right,
+                origin,
+            },
+        )
+    }
+
+    pub(super) fn check_effects(&mut self) -> Result<(), Error> {
+        let graph = &*self.graph;
+        // Without positive constants the all-empty model always exists.
+        // Keep even those equations for the next label introduced.
+        if graph.labels.is_empty() {
+            return Ok(());
+        }
+        let mut solver = Solver::new(graph, self.work)?;
+        for (i, label) in graph.labels.iter().enumerate() {
+            solver.check(1 << i, label)?;
+        }
+        Ok(())
+    }
+}
+
+fn charge(work: &mut u32, units: usize) -> Result<(), Error> {
+    let units = u32::try_from(units).map_err(|_| Error::WorkLimit)?;
+    if *work < units {
+        *work = 0;
+        return Err(Error::WorkLimit);
+    }
+    *work -= units;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Cause {
+    Fixed,
+    Equality(u32),
+    AbsentResult(u32),
+    BothAbsent,
+}
+
+struct State {
+    head: Option<usize>,
+    absent: Option<Cause>,
+    latest: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+enum Watch {
+    Equality(u32),
+    Union(u32),
+}
+
+struct Link {
+    watch: Watch,
+    next: Option<usize>,
+}
+
+struct Solver<'a> {
+    graph: &'a Graph,
+    work: &'a mut u32,
+    state: Vec<State>,
+    links: Vec<Link>,
+    pending: Vec<u32>,
+}
+
+impl<'a> Solver<'a> {
+    fn new(graph: &'a Graph, work: &'a mut u32) -> Result<Self, Error> {
+        let n = graph.rows.len();
+        // Prepay initialization and adjacency construction before reserving
+        // linear storage. Each union or equality has two watched operands.
+        charge(work, n + graph.constraints.len())?;
+        let mut solver = Self {
+            graph,
+            work,
+            state: Vec::new(),
+            links: Vec::new(),
+            pending: Vec::new(),
+        };
+        solver
+            .state
+            .try_reserve_exact(n)
+            .map_err(|_| Error::Allocation)?;
+        // At most n unions. Reserve once so an old edge buffer cannot
+        // overlap the full adjacency at the high-water mark.
+        solver
+            .links
+            .try_reserve_exact(2 * (n + graph.constraints.len()))
+            .map_err(|_| Error::Allocation)?;
+        solver
+            .pending
+            .try_reserve_exact(n)
+            .map_err(|_| Error::Allocation)?;
+        solver.state.resize_with(n, || State {
+            head: None,
+            absent: None,
+            latest: None,
+        });
+        for (i, row) in graph.rows.iter().enumerate() {
+            if let Kind::Union(a, b, _) = row.kind {
+                solver.watch(a, b, Watch::Union(i as u32))?;
+            }
+        }
+        for (i, eq) in graph.constraints.iter().enumerate() {
+            solver.watch(eq.left.index, eq.right.index, Watch::Equality(i as u32))?;
+        }
+        Ok(solver)
+    }
+
+    fn watch(&mut self, a: u32, b: u32, watch: Watch) -> Result<(), Error> {
+        for index in [a, b] {
+            let head = &mut self.state[index as usize].head;
+            let next = head.replace(self.links.len());
+            push(&mut self.links, Link { watch, next })?;
+        }
+        Ok(())
+    }
+
+    fn exclude(&mut self, index: u32, cause: Cause, latest: Option<u32>) {
+        let absent = &mut self.state[index as usize].absent;
+        if absent.is_none() {
+            *absent = Some(cause);
+            self.state[index as usize].latest = latest;
+            // Reserved once for every row. Each row enters at most once.
+            self.pending.push(index);
+        }
+    }
+
+    fn check(&mut self, bit: u32, label: &Label) -> Result<(), Error> {
+        charge(self.work, self.state.len())?;
+        for (i, row) in self.graph.rows.iter().enumerate() {
+            self.state[i].absent = None;
+            if let Kind::Fixed(set, _) = row.kind {
+                if set & bit == 0 {
+                    self.exclude(i as u32, Cause::Fixed, None);
+                }
+            }
+        }
+        while let Some(i) = self.pending.pop() {
+            charge(self.work, 1)?;
+            let latest = self.state[i as usize].latest;
+            match &self.graph.rows[i as usize].kind {
+                Kind::Fixed(set, origin) if set & bit != 0 => {
+                    return Err(Error::Conflict(self.conflict(i, label, origin)?));
+                }
+                // A union without this label excludes it from both inputs.
+                Kind::Union(a, b, _) => {
+                    self.exclude(*a, Cause::AbsentResult(i), latest);
+                    self.exclude(*b, Cause::AbsentResult(i), latest);
+                }
+                _ => {}
+            }
+            let mut cursor = self.state[i as usize].head;
+            while let Some(edge) = cursor {
+                charge(self.work, 1)?;
+                let link = &self.links[edge];
+                cursor = link.next;
+                match link.watch {
+                    Watch::Equality(id) => {
+                        let other = self.graph.constraints[id as usize].other(i);
+                        self.exclude(other, Cause::Equality(id), latest.max(Some(id)));
+                    }
+                    Watch::Union(id) => {
+                        let Kind::Union(a, b, _) = self.graph.rows[id as usize].kind else {
+                            unreachable!()
+                        };
+                        if self.state[a as usize].absent.is_some()
+                            && self.state[b as usize].absent.is_some()
+                        {
+                            let newest = self.state[a as usize]
+                                .latest
+                                .max(self.state[b as usize].latest);
+                            self.exclude(id, Cause::BothAbsent, newest);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Only the first reason for each removal is needed. Walk a bounded
+    // prefix even when shared proofs expand exponentially as trees.
+    fn conflict(&mut self, root: u32, label: &Label, required: &Origin) -> Result<Conflict, Error> {
+        // The committed system was consistent. Fresh expressions alone
+        // cannot contradict it, so some new equality occurs in this proof.
+        let latest = self.state[root as usize].latest.unwrap();
+        let mut proof = Conflict {
+            primary: self.graph.constraints[latest as usize].origin.clone(),
+            label: Label::copy(label.name(), label.argument())?,
+            required: required.clone(),
+            absence: Vec::new(),
+            truncated: false,
+        };
+        let mut todo = [root; MAX_EVIDENCE + 1];
+        let mut len = 1;
+        while len != 0 {
+            // The conflicting pop covers the first step and label copy.
+            if proof.absence.len() == MAX_EVIDENCE || (!proof.absence.is_empty() && *self.work == 0)
+            {
+                proof.truncated = true;
+                break;
+            }
+            if !proof.absence.is_empty() {
+                *self.work -= 1;
+            }
+            len -= 1;
+            let i = todo[len];
+            let mut visit = |row| {
+                todo[len] = row;
+                len += 1;
+            };
+            let (reason, origin) = match self.state[i as usize].absent.unwrap() {
+                Cause::Fixed => {
+                    let Kind::Fixed(_, origin) = &self.graph.rows[i as usize].kind else {
+                        unreachable!()
+                    };
+                    (Reason::Fixed, origin)
+                }
+                Cause::Equality(id) => {
+                    let eq = &self.graph.constraints[id as usize];
+                    visit(eq.other(i));
+                    (Reason::Equality, &eq.origin)
+                }
+                Cause::AbsentResult(parent) => {
+                    let Kind::Union(_, _, origin) = &self.graph.rows[parent as usize].kind else {
+                        unreachable!()
+                    };
+                    visit(parent);
+                    (Reason::AbsentResult, origin)
+                }
+                Cause::BothAbsent => {
+                    let Kind::Union(a, b, origin) = &self.graph.rows[i as usize].kind else {
+                        unreachable!()
+                    };
+                    visit(*b);
+                    visit(*a);
+                    (Reason::BothAbsent, origin)
+                }
+            };
+            push(
+                &mut proof.absence,
+                Step {
+                    reason,
+                    origin: origin.clone(),
+                },
+            )?;
+        }
+        Ok(proof)
+    }
+}
+
+impl RowEquality {
+    fn other(&self, row: u32) -> u32 {
+        if self.left.index == row {
+            self.right.index
+        } else {
+            self.left.index
+        }
+    }
+}
