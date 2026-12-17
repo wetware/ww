@@ -1,0 +1,100 @@
+//! Append-only storage for one parse. IDs identify syntax occurrences within
+//! these tables. Later passes must assign separate identities to bindings.
+use super::{Binder, Name, Operator, Parameter, Span, Spanned};
+use crate::Failure;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DefId(usize);
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExprId(usize);
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NameId(usize);
+
+#[derive(Debug)]
+pub(crate) enum Root {
+    Definition(DefId),
+    Expression(ExprId),
+}
+
+#[derive(Debug)]
+pub(crate) struct Def {
+    pub span: Span,
+    pub binder: Binder,
+    pub parameters: Vec<Parameter>,
+    pub pure: Option<Span>,
+    pub body: ExprId,
+}
+
+#[derive(Debug)]
+pub(crate) enum Node {
+    Name(NameId),
+    Integer(i32),
+    Unit,
+    Group(ExprId),
+    Pair(ExprId, ExprId),
+    Let(DefId, ExprId),
+    Func(Vec<Parameter>, ExprId),
+    Perform(NameId, ExprId),
+    Apply(ExprId, Vec<ExprId>),
+    Negate(Vec<Span>, ExprId),
+    Infix(ExprId, Vec<(Spanned<Operator>, ExprId)>),
+}
+
+// Only the tables own nodes. Abandoning a partial parse drops the same flat
+// buffers as dropping a finished file, even for nodes without a root yet.
+#[derive(Debug, Default)]
+pub(crate) struct Arena {
+    definitions: Vec<Def>,
+    expressions: Vec<Spanned<Node>>,
+    names: Vec<Name>,
+}
+
+impl Arena {
+    pub(crate) fn define(&mut self, def: Def) -> Result<DefId, Failure> {
+        self.definitions
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation(def.span.start))?;
+        let id = DefId(self.definitions.len());
+        self.definitions.push(def);
+        Ok(id)
+    }
+
+    pub(crate) fn push(&mut self, span: Span, value: Node) -> Result<ExprId, Failure> {
+        self.expressions
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation(span.start))?;
+        let id = ExprId(self.expressions.len());
+        self.expressions.push(Spanned { span, value });
+        Ok(id)
+    }
+
+    pub(crate) fn name(&mut self, name: Name) -> Result<NameId, Failure> {
+        self.names
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation(name.member.span.start))?;
+        let id = NameId(self.names.len());
+        self.names.push(name);
+        Ok(id)
+    }
+}
+
+impl std::ops::Index<DefId> for Arena {
+    type Output = Def;
+    fn index(&self, id: DefId) -> &Def {
+        &self.definitions[id.0]
+    }
+}
+
+impl std::ops::Index<ExprId> for Arena {
+    type Output = Spanned<Node>;
+    fn index(&self, id: ExprId) -> &Self::Output {
+        &self.expressions[id.0]
+    }
+}
+
+impl std::ops::Index<NameId> for Arena {
+    type Output = Name;
+    fn index(&self, id: NameId) -> &Name {
+        &self.names[id.0]
+    }
+}

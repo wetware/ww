@@ -1,0 +1,246 @@
+//! Opt-in parser qualification. Each row runs in a fresh ordinary Cell.
+mod support;
+#[path = "support/ticked_executor.rs"]
+mod ticked_executor;
+
+use cell::{
+    engine::compile_component,
+    proc::{FuelScheduler, TerminalFuel},
+    sched::MAX_COMPONENT_BYTES,
+    Builder, Program,
+};
+use std::{fs, sync::Arc, time::Duration};
+use tokio::{
+    io::{duplex, AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
+
+#[tokio::test]
+#[ignore = "requires make test-glia-parser"]
+async fn parser_cell() {
+    let bytes = fs::read("target/glia/parser.wasm").unwrap();
+    assert!(bytes.len() <= MAX_COMPONENT_BYTES);
+    let mut memories = vec![];
+    for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+        if let wasmparser::Payload::MemorySection(section) = payload.unwrap() {
+            for memory in section {
+                memories.push(memory.unwrap().maximum);
+            }
+        }
+    }
+    assert_eq!(memories, [Some(2048)], "expected one capped 128 MiB memory");
+    println!("component bytes: {}", bytes.len());
+
+    let pool = ticked_executor::TickedExecutor::new();
+    let engine = pool.runtime_engine();
+    let image = Arc::new(compile_component(&engine.engine(), &bytes).unwrap());
+    let metrics = engine.fuel_metrics();
+    println!("case,entry,bytes,fuel_lower_bound,pages,peak_requested_bytes,result");
+    let run = async |case: &str, mode: u8, src: &str, expected: &str| {
+        let (mut tx, rx) = duplex(65536);
+        let (out, mut reply) = duplex(4096);
+        let (err, mut stderr) = duplex(4096);
+        let (builder, _handles) = Builder::ordinary(
+            Program::Precompiled(image.clone()),
+            rx,
+            out,
+            err,
+            support::filesystem_ownership(),
+        );
+        let cleanup = builder.filesystem_completion();
+        let before = metrics.snapshot().oneshot_settled_units;
+        let mut proc = builder
+            .with_runtime_engine(engine.clone())
+            .with_fuel_scheduler(FuelScheduler::new_oneshot(2_000_000_000, 10_000_000, 0))
+            .build()
+            .await
+            .unwrap();
+        let ready = tokio::sync::Notify::new();
+        let send = async {
+            ready.notified().await;
+            tx.write_u8(mode).await.unwrap();
+            tx.write_u32_le(src.len().try_into().unwrap())
+                .await
+                .unwrap();
+            tx.write_all(src.as_bytes()).await.unwrap();
+            tx.shutdown().await.unwrap();
+        };
+        let run = proc.run_status_borrowed(|| ready.notify_one());
+        let (status, ()) = timeout(Duration::from_secs(30), async { tokio::join!(run, send) })
+            .await
+            .unwrap_or_else(|_| panic!("timeout in {case}"));
+        let terminal = proc.terminal_fuel();
+        drop(proc);
+        let mut response = String::new();
+        let mut errors = String::new();
+        timeout(Duration::from_secs(5), async {
+            reply.read_to_string(&mut response).await.unwrap();
+            stderr.read_to_string(&mut errors).await.unwrap();
+            cleanup.wait().await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(errors.is_empty(), "{case}: {errors}");
+        assert_eq!(status.unwrap(), 0, "{case}");
+        let settled = metrics.snapshot().oneshot_settled_units - before;
+        // Exact retirements already contribute to the settled counter.
+        let fuel = match terminal {
+            Some(TerminalFuel::LowerBound(x)) => settled + x,
+            Some(TerminalFuel::Exact(_) | TerminalFuel::NoLiveGrant) => settled,
+            _ => panic!("missing fuel evidence for {case}"),
+        };
+        let mut fields = response.trim_end().splitn(5, ' ');
+        let mut number = || fields.next().unwrap().parse::<usize>().unwrap();
+        let limits = (number(), number());
+        let pages = number();
+        let peak = number();
+        let verdict = fields.next().unwrap();
+        println!(
+            "{case},{},{},{fuel},{pages},{peak},{verdict}",
+            mode as char,
+            src.len()
+        );
+        assert_eq!(verdict, expected, "{case}");
+        limits
+    };
+
+    let (size, tokens) = run(
+        "small",
+        b'F',
+        include_str!("glia/conformance/m1/map.glia"),
+        "ok",
+    )
+    .await;
+    // The research medium input repeats the 15 syntactically valid M1 files.
+    let mut paths: Vec<_> = fs::read_dir("tests/glia/conformance/m1")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension().is_some_and(|x| x == "glia") && !path.ends_with("reject-syntax.glia")
+        })
+        .collect();
+    paths.sort();
+    let mut corpus = String::new();
+    for path in paths {
+        corpus.push_str(&fs::read_to_string(path).unwrap());
+        corpus.push('\n');
+    }
+    run("medium", b'F', &corpus.repeat(50), "ok").await;
+    let mut mixed = String::new();
+    for i in 0..1200 {
+        mixed.push_str(&format!(
+            "let combine{i} f n = let a = f (n + {i}) in let b = f (a - {i}) in (a, b)\n"
+        ));
+    }
+    mixed.push_str("let main () = ()");
+    run("mixed", b'F', &mixed, "ok").await;
+
+    for n in [size - 1, size, size + 1] {
+        let limit = format!("SourceLimit {size}..{n}");
+        for (mode, prefix) in [
+            (b'F', "let x = 1"),
+            (b'P', "x"),
+            (b'O', "operation f : a -> b !{}"),
+        ] {
+            let input = format!("{prefix}{}", " ".repeat(n - prefix.len()));
+            run("bytes", mode, &input, if n > size { &limit } else { "ok" }).await;
+        }
+    }
+    run(
+        "split",
+        b'P',
+        &format!("{}π", " ".repeat(size - 1)),
+        &format!("SourceLimit {}..{}", size - 1, size + 1),
+    )
+    .await;
+    for n in [tokens - 1, tokens, tokens + 1] {
+        let option = if n % 2 == 1 { "Option " } else { "" };
+        let effects = (n - 8) / 2;
+        for (mode, input) in [
+            (b'F', format!("let x = f{}", " x".repeat(n - 4))),
+            (b'P', format!("{}1", "-".repeat(n - 1))),
+            (
+                b'O',
+                format!(
+                    "operation f : {option}a -> b !{{{}e}}",
+                    "e,".repeat(effects - 1)
+                ),
+            ),
+        ] {
+            let limit = format!("TokenLimit {}..{}", input.len() - 1, input.len());
+            run(
+                "tokens",
+                mode,
+                &input,
+                if n > tokens { &limit } else { "ok" },
+            )
+            .await;
+        }
+    }
+
+    // Retain every open group through the error, forcing growth and
+    // diagnostic simulation on a long LR stack before cleanup.
+    let open = "(".repeat(tokens);
+    run(
+        "unfinished",
+        b'P',
+        &open,
+        &format!("Syntax {tokens}..{tokens}"),
+    )
+    .await;
+    // Fill both budgets with one long identifier and many short ones.
+    let tail = " x".repeat(tokens - 1);
+    let wide = format!("{}{tail}", "f".repeat(size - tail.len()));
+    run("both", b'P', &wide, "ok").await;
+
+    let depth = (tokens - 4) / 2;
+    let grouped = format!("let f = {}1{}", "(".repeat(depth), ")".repeat(depth));
+    run("groups", b'F', &grouped, "ok").await;
+    run(
+        "products",
+        b'F',
+        &format!("let f = {}1", "1*".repeat(depth)),
+        "ok",
+    )
+    .await;
+    run(
+        "parameters",
+        b'F',
+        &format!("let f{} = 1", " x".repeat(tokens - 4)),
+        "ok",
+    )
+    .await;
+    run(
+        "lambda",
+        b'P',
+        &format!("{}x", "func x -> ".repeat((tokens - 1) / 3)),
+        "ok",
+    )
+    .await;
+    let locals = format!("let f = {}x", "let x = 1 in ".repeat((tokens - 10) / 5));
+    run("locals", b'F', &locals, "ok").await;
+    let late = format!("{locals} let g = 1 + )");
+    run(
+        "late",
+        b'F',
+        &late,
+        &format!("Syntax {}..{}", late.len() - 1, late.len()),
+    )
+    .await;
+    let depth = (tokens - 1) / 5;
+    run(
+        "initializer",
+        b'P',
+        &format!("{}1{}", "let x = ".repeat(depth), " in x".repeat(depth)),
+        "ok",
+    )
+    .await;
+    let partial = "let x = ".repeat(tokens / 3);
+    run(
+        "partial",
+        b'P',
+        &partial,
+        &format!("Syntax {0}..{0}", partial.len()),
+    )
+    .await;
+}

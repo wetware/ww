@@ -1,0 +1,340 @@
+use crate::syntax::arena::*;
+use crate::{
+    lexer, Diagnostic, DiagnosticKind, Failure, File, Identifier, Name, Operation, Operator,
+    ParsedPhrase, Span, Spanned,
+};
+use lalrpop_util::{lalrpop_mod, ParseError};
+
+lalrpop_mod!(
+    #[allow(clippy::type_complexity)]
+    grammar
+);
+lalrpop_mod!(prelude);
+
+/// Maximum UTF-8 bytes per input, before lexing. See doc/glia/parser.md.
+pub const SOURCE_BYTES: usize = 1024 * 1024;
+/// Maximum source tokens. Reserve the mode token and two extra LR states
+/// in the 2T+2 bound. The synthetic token never consumes the source budget.
+pub const TOKEN_BUDGET: usize = (1 << 17) / 2 - 2;
+
+#[derive(Clone, Debug)]
+enum Token<'a> {
+    File,
+    Phrase,
+    Identifier(&'a str),
+    Integer,
+    Symbol(&'a str),
+}
+
+enum Parsed {
+    File(Vec<DefId>),
+    Phrase(Root),
+}
+
+type Error<'a> = ParseError<usize, Token<'a>, Failure>;
+
+/// Parse zero or more definitions. Entry-point checks belong to the checker.
+pub fn parse_file(source: &str) -> Result<File, Diagnostic> {
+    let (arena, Parsed::File(roots)) = parse(source, Token::File)? else {
+        unreachable!()
+    };
+    Ok(File { arena, roots })
+}
+
+/// Parse exactly one definition or expression.
+pub fn parse_phrase(source: &str) -> Result<ParsedPhrase, Diagnostic> {
+    let (arena, Parsed::Phrase(root)) = parse(source, Token::Phrase)? else {
+        unreachable!()
+    };
+    Ok(ParsedPhrase { arena, root })
+}
+
+fn parse(source: &str, mode: Token<'static>) -> Result<(Arena, Parsed), Diagnostic> {
+    let mut arena = Arena::default();
+    let phrase = matches!(mode, Token::Phrase);
+    let input = std::iter::once(Ok((0, mode, 0))).chain(tokens(source, false)?);
+    let parsed = grammar::InputParser::new()
+        .parse(source, &mut arena, input)
+        .map_err(|error| {
+            report(source, error, |expected, prefix| {
+                source_hint(expected, phrase.then_some(prefix))
+            })
+        })?;
+    Ok((arena, parsed))
+}
+
+/// Parse the operation declarations selected by the caller.
+pub fn parse_prelude(source: &str) -> Result<Vec<Operation>, Diagnostic> {
+    prelude::PreludeParser::new()
+        .parse(tokens(source, true)?)
+        .map_err(|error| report(source, error, |expected, _| prelude_hint(expected)))
+}
+
+type Lexeme<'a> = Result<(usize, Token<'a>, usize), Failure>;
+
+fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>>, Diagnostic> {
+    if source.len() > SOURCE_BYTES {
+        let start = source.floor_char_boundary(SOURCE_BYTES);
+        let end = source.ceil_char_boundary(SOURCE_BYTES + 1);
+        return Err(Diagnostic::new(
+            DiagnosticKind::SourceLimit,
+            source,
+            start..end,
+            "at most 1048576 source bytes",
+        ));
+    }
+    let mut offset = 0;
+    let mut remaining = TOKEN_BUDGET;
+    Ok(std::iter::from_fn(move || {
+        let token = lexer::next(source, offset);
+        if token.value.is_empty() {
+            return None;
+        }
+        if remaining == 0 {
+            offset = source.len();
+            return Some(Err(Failure::Tokens(token.span)));
+        }
+        remaining -= 1;
+        offset = token.span.end;
+        let kind = if token.decimal() {
+            Token::Integer
+        } else if token.identifier() && !(prelude && token.value == "Option") {
+            Token::Identifier(token.value)
+        } else {
+            Token::Symbol(token.value)
+        };
+        Some(Ok((token.span.start, kind, offset)))
+    }))
+}
+
+fn append<'a, T>(mut list: Vec<T>, item: T, at: usize) -> Result<Vec<T>, Error<'a>> {
+    // A chain of single-parameter lambdas retains one list per lambda.
+    // Allocate just the first element, then grow geometrically.
+    if list.is_empty() {
+        list.try_reserve_exact(1)
+    } else {
+        list.try_reserve(1)
+    }
+    .map_err(|_| Failure::Allocation(at))?;
+    list.push(item);
+    Ok(list)
+}
+
+fn identifier<'a>(span: Span, text: &str) -> Result<Identifier, Error<'a>> {
+    let mut value = String::new();
+    value
+        .try_reserve_exact(text.len())
+        .map_err(|_| Failure::Allocation(span.start))?;
+    value.push_str(text);
+    Ok(Identifier { span, value })
+}
+
+fn name(first: Identifier, member: Option<Identifier>) -> Name {
+    match member {
+        Some(member) => Name {
+            module: Some(first),
+            member,
+        },
+        None => Name {
+            module: None,
+            member: first,
+        },
+    }
+}
+
+// A decimal can absorb the innermost minus only if application does not
+// bind first. Read the lookahead again without advancing the token stream.
+fn decimal<'a>(
+    source: &str,
+    arena: &mut Arena,
+    at: usize,
+    mut signs: Vec<Span>,
+) -> Result<(Vec<Span>, ExprId), Error<'a>> {
+    let digits = lexer::next(source, at);
+    let sign = if !signs.is_empty() && !lexer::next(source, digits.span.end).starts_atom() {
+        signs.pop()
+    } else {
+        None
+    };
+    let span = sign.as_ref().map_or(digits.span.start, |s| s.start)..digits.span.end;
+    let value = digits
+        .value
+        .parse::<i64>()
+        .ok()
+        .map(|n| if sign.is_some() { -n } else { n })
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| Failure::Literal(span.clone()))?;
+    Ok((signs, arena.push(span, Node::Integer(value))?))
+}
+
+fn unary(
+    arena: &mut Arena,
+    (signs, head): (Vec<Span>, ExprId),
+    args: Vec<ExprId>,
+) -> Result<ExprId, Failure> {
+    let call = match args.last() {
+        None => head,
+        Some(&last) => arena.push(
+            arena[head].span.start..arena[last].span.end,
+            Node::Apply(head, args),
+        )?,
+    };
+    match signs.first() {
+        None => Ok(call),
+        Some(first) => arena.push(first.start..arena[call].span.end, Node::Negate(signs, call)),
+    }
+}
+
+fn infix(
+    arena: &mut Arena,
+    first: ExprId,
+    rest: Vec<(Spanned<Operator>, ExprId)>,
+) -> Result<ExprId, Failure> {
+    match rest.last() {
+        None => Ok(first),
+        Some((_, last)) => arena.push(
+            arena[first].span.start..arena[*last].span.end,
+            Node::Infix(first, rest),
+        ),
+    }
+}
+
+fn report(
+    source: &str,
+    error: Error<'_>,
+    hint: impl FnOnce(&[String], &str) -> &'static str,
+) -> Diagnostic {
+    use DiagnosticKind::*;
+    let (kind, span, expected) = match error {
+        ParseError::User { error } => match error {
+            Failure::Allocation(at) => (AllocationFailure, at..at, "memory for syntax storage"),
+            Failure::Literal(span) => (
+                LiteralOutOfRange,
+                span,
+                "an i32 literal in -2147483648..=2147483647",
+            ),
+            Failure::Tokens(span) => (TokenLimit, span, "at most 65534 source tokens"),
+        },
+        ParseError::UnrecognizedToken {
+            token: (l, _, r),
+            expected,
+        } => (Syntax, l..r, hint(&expected, &source[..l])),
+        ParseError::UnrecognizedEof { expected, .. } => {
+            (Syntax, source.len()..source.len(), hint(&expected, source))
+        }
+        ParseError::ExtraToken { token: (l, _, r) } => (Syntax, l..r, "end of input"),
+        ParseError::InvalidToken { location } => (Syntax, location..location, "a valid token"),
+    };
+    Diagnostic::new(kind, source, span, expected)
+}
+
+// LALRPOP lists viable terminals but omits EOF. When `in` is viable,
+// only the opening `let` of a phrase can also end as a definition.
+// Scan the accepted prefix on this error path only, without building syntax.
+fn at_outer_definition(prefix: &str) -> bool {
+    let first = lexer::next(prefix, 0);
+    if first.value != "let" {
+        return false;
+    }
+    let mut offset = first.span.end;
+    let mut pending = 1;
+    loop {
+        let token = lexer::next(prefix, offset);
+        match token.value {
+            "" => return pending == 1,
+            "let" => pending += 1,
+            "in" if pending == 1 => return false,
+            "in" => pending -= 1,
+            _ => {}
+        }
+        offset = token.span.end;
+    }
+}
+
+// Translate the viable terminals as a set. No generated names or raw
+// terminal lists escape through Diagnostic.
+fn source_hint(expected: &[String], phrase_prefix: Option<&str>) -> &'static str {
+    let has = |s: &str| expected.iter().any(|e| e.trim_matches('"') == s);
+    if has("in") {
+        if !has("*") {
+            return "`in` after the local definition";
+        }
+        return if phrase_prefix.is_some_and(at_outer_definition) {
+            "an expression continuation, `in` after a local definition or end of phrase"
+        } else {
+            "an expression continuation or `in` after the local definition"
+        };
+    }
+    if has("=") {
+        return if has("!pure") {
+            "another parameter, `!pure` or `=`"
+        } else if has("_") {
+            "a parameter or `=`"
+        } else {
+            "`=` before the definition body"
+        };
+    }
+    if has("->") {
+        return "`->` after function parameters";
+    }
+    if has("_") {
+        return if has("(") {
+            "a function parameter"
+        } else {
+            "an identifier or `_`"
+        };
+    }
+    if has(")") {
+        return if has("func") {
+            "an expression or `)`"
+        } else {
+            "`)` to close the expression or parameter"
+        };
+    }
+    if has("let") && !has("func") {
+        return "`let` to start a definition";
+    }
+    if has("*") {
+        return "an expression continuation or end of phrase";
+    }
+    if has("integer") {
+        return "an operand (name, integer or parenthesized expression)";
+    }
+    if has("identifier") {
+        return "an identifier";
+    }
+    "end of phrase"
+}
+
+fn prelude_hint(expected: &[String]) -> &'static str {
+    let has = |s: &str| expected.iter().any(|e| e.trim_matches('"') == s);
+    if has("operation") {
+        return "`operation` to start a declaration";
+    }
+    if has(":") {
+        return "`:` after the operation name";
+    }
+    if has("->") {
+        return "`->` before the result type";
+    }
+    if has("!") {
+        return "`!` before the effect row";
+    }
+    if has("{") {
+        return "`{` to start the effect row";
+    }
+    if has("}") {
+        return if has(",") {
+            "`,` or `}` after the effect"
+        } else {
+            "an effect or `}` to close the effect row"
+        };
+    }
+    if has(")") {
+        return "`)` after the effect argument";
+    }
+    if has("Option") {
+        return "an identifier";
+    }
+    "a type argument after `Option`"
+}

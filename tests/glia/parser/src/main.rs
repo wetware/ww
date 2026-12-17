@@ -1,0 +1,70 @@
+//! Single-request qualification probe. The host supplies a mode byte and
+//! little-endian u32 length. Report metrics only after cleanup and reuse.
+use glia_frontend::{parse_file, parse_phrase, parse_prelude, SOURCE_BYTES, TOKEN_BUDGET};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+#[global_allocator]
+static HEAP: Meter = Meter;
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+struct Meter;
+
+// SAFETY: Forward pointers and layouts unchanged. Counters never allocate.
+// GlobalAlloc's default realloc allocates before freeing the previous buffer,
+// so the peak includes both buffers even for potentially in-place growth.
+unsafe impl GlobalAlloc for Meter {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            PEAK.fetch_max(
+                LIVE.fetch_add(layout.size(), Relaxed) + layout.size(),
+                Relaxed,
+            );
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Relaxed);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn main() {
+    let mut input = std::io::stdin().lock();
+    let mut header = [0; 5];
+    input.read_exact(&mut header).unwrap();
+    let len = u32::from_le_bytes(header[1..].try_into().unwrap()) as usize;
+    assert!(len <= SOURCE_BYTES + 1);
+    let mut bytes = vec![0; len];
+    input.read_exact(&mut bytes).unwrap();
+    let src = std::str::from_utf8(&bytes).unwrap();
+    let before = LIVE.load(Relaxed);
+    let result = match header[0] {
+        b'F' => parse_file(src).map(drop),
+        b'P' => parse_phrase(src).map(drop),
+        b'O' => parse_prelude(src).map(drop),
+        _ => panic!("unknown entry"),
+    };
+    let error = result.err().map(|e| (e.kind, e.span));
+    assert_eq!(LIVE.load(Relaxed), before);
+    let peak = PEAK.load(Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let pages = std::arch::wasm32::memory_size::<0>();
+    #[cfg(not(target_arch = "wasm32"))]
+    let pages = 0;
+    drop(bytes);
+
+    parse_file("let main () = ()").unwrap();
+    parse_phrase("f (-1)").unwrap();
+    parse_prelude("operation f : unit -> unit !{}").unwrap();
+
+    print!("{SOURCE_BYTES} {TOKEN_BUDGET} {pages} {peak} ");
+    match error {
+        None => println!("ok"),
+        Some((kind, span)) => println!("{kind:?} {span:?}"),
+    }
+}
