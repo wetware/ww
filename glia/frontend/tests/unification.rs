@@ -2,10 +2,10 @@ use glia_frontend::types::{
     Constructor, Error, Graph, Judgment, Row, RowEquality, Shape, Shape::*, Ty, MAX_NODES,
 };
 
-fn arrow(argument: Ty, row: u32, result: Ty) -> Shape {
+fn arrow(argument: Ty, row: Row, result: Ty) -> Shape {
     Arrow {
         argument,
-        latent: Row(row),
+        latent: row,
         result,
     }
 }
@@ -13,7 +13,8 @@ fn arrow(argument: Ty, row: u32, result: Ty) -> Shape {
 #[test]
 fn fresh_shared_and_structural() -> Result<(), Error> {
     let mut graph = Graph::default();
-    let mut t = graph.begin(100)?;
+    let mut budget = 100;
+    let mut t = graph.begin(&mut budget)?;
     let x = t.alloc(Variable)?;
     let y = t.alloc(Variable)?;
     let b = t.alloc(Byte)?;
@@ -21,9 +22,10 @@ fn fresh_shared_and_structural() -> Result<(), Error> {
     t.unify(b, other, 0..1)?;
     let input = t.alloc(Option(x))?;
     let output = t.alloc(Pair(x))?;
-    let a = t.alloc(arrow(input, 0, output))?;
+    let r0 = t.unknown()?;
+    let a = t.alloc(arrow(input, r0, output))?;
     let bytes = t.alloc(Option(b))?;
-    let c = t.alloc(arrow(bytes, 0, output))?;
+    let c = t.alloc(arrow(bytes, r0, output))?;
     t.unify(a, c, 0..1)?;
     let (_, Pair(element)) = t.resolve(output)? else {
         panic!()
@@ -37,20 +39,23 @@ fn fresh_shared_and_structural() -> Result<(), Error> {
 #[test]
 fn incompatible_constructors_and_function_results() -> Result<(), Error> {
     let mut graph = Graph::default();
-    let mut t = graph.begin(100)?;
+    let mut budget = 100;
+    let mut t = graph.begin(&mut budget)?;
     let n = t.alloc(I32)?;
     let u = t.alloc(Unit)?;
     let p = t.alloc(Pair(n))?;
     let o = t.alloc(Option(n))?;
-    let a = t.alloc(arrow(n, 1, n))?;
-    let b = t.alloc(arrow(n, 1, u))?;
+    let r1 = t.unknown()?;
+    let a = t.alloc(arrow(n, r1, n))?;
+    let b = t.alloc(arrow(n, r1, u))?;
     t.commit()?;
     for (x, y, expected, actual) in [
         (p, o, Constructor::Pair, Constructor::Option),
         (a, n, Constructor::Function, Constructor::I32),
         (a, b, Constructor::I32, Constructor::Unit),
     ] {
-        let mut t = graph.begin(100)?;
+        let mut budget = 100;
+        let mut t = graph.begin(&mut budget)?;
         assert_eq!(
             t.unify(x, y, 0..1),
             Err(Error::Mismatch { expected, actual })
@@ -62,19 +67,23 @@ fn incompatible_constructors_and_function_results() -> Result<(), Error> {
 #[test]
 fn cycles_through_aliases_and_sibling_equations() -> Result<(), Error> {
     let mut graph = Graph::default();
-    let mut t = graph.begin(100)?;
+    let mut budget = 100;
+    let mut t = graph.begin(&mut budget)?;
     let x = t.alloc(Variable)?;
     let y = t.alloc(Variable)?;
     let p = t.alloc(Pair(x))?;
     let o = t.alloc(Option(y))?;
-    let a = t.alloc(arrow(x, 1, y))?;
-    let b = t.alloc(arrow(o, 1, p))?;
+    let r1 = t.unknown()?;
+    let a = t.alloc(arrow(x, r1, y))?;
+    let b = t.alloc(arrow(o, r1, p))?;
     t.commit()?;
     for (l, r) in [(x, p), (a, b)] {
-        let mut t = graph.begin(100)?;
+        let mut budget = 100;
+        let mut t = graph.begin(&mut budget)?;
         assert_eq!(t.unify(l, r, 0..1), Err(Error::InfiniteType));
     }
-    let mut t = graph.begin(100)?;
+    let mut budget = 100;
+    let mut t = graph.begin(&mut budget)?;
     t.unify(x, y, 0..1)?;
     assert_eq!(t.unify(y, p, 0..1), Err(Error::InfiniteType));
     Ok(())
@@ -83,7 +92,8 @@ fn cycles_through_aliases_and_sibling_equations() -> Result<(), Error> {
 #[test]
 fn committed_monomorphic_refinements_survive_a_failed_batch() -> Result<(), Error> {
     let mut graph = Graph::default();
-    let mut t = graph.begin(100)?;
+    let mut budget = 100;
+    let mut t = graph.begin(&mut budget)?;
     let x = t.alloc(Variable)?;
     let y = t.alloc(Variable)?;
     let z = t.alloc(Variable)?;
@@ -93,7 +103,8 @@ fn committed_monomorphic_refinements_survive_a_failed_batch() -> Result<(), Erro
     t.unify(z, n, 0..1)?;
     t.commit()?;
 
-    let mut t = graph.begin(100)?;
+    let mut budget = 100;
+    let mut t = graph.begin(&mut budget)?;
     let discarded = t.alloc(Byte)?;
     t.unify(y, u, 1..2)?;
     assert_eq!(t.resolve(x)?.1, Unit);
@@ -101,7 +112,8 @@ fn committed_monomorphic_refinements_survive_a_failed_batch() -> Result<(), Erro
     assert!(matches!(error, Error::Mismatch { .. }));
     assert_eq!(t.commit(), Err(error));
 
-    let mut t = graph.begin(100)?;
+    let mut budget = 100;
+    let mut t = graph.begin(&mut budget)?;
     let pair = t.alloc(Pair(n))?;
     assert_eq!(t.resolve(x)?.1, Variable);
     assert_eq!(t.resolve(z)?.1, I32);
@@ -109,11 +121,11 @@ fn committed_monomorphic_refinements_survive_a_failed_batch() -> Result<(), Erro
     assert_eq!(t.resolve(y)?.1, Pair(n));
     t.commit()?;
     assert_eq!(
-        graph.begin(10)?.resolve(discarded),
+        graph.begin(&mut 10)?.resolve(discarded),
         Err(Error::InvalidHandle)
     );
     assert_eq!(
-        Graph::default().begin(10)?.alloc(Pair(x)),
+        Graph::default().begin(&mut 10)?.alloc(Pair(x)),
         Err(Error::InvalidHandle)
     );
     Ok(())
@@ -122,57 +134,70 @@ fn committed_monomorphic_refinements_survive_a_failed_batch() -> Result<(), Erro
 #[test]
 fn staged_application_and_rollback_at_every_work_boundary() -> Result<(), Error> {
     let mut graph = Graph::default();
-    let mut t = graph.begin(100)?;
+    let mut budget = 100;
+    let mut t = graph.begin(&mut budget)?;
     let x = t.alloc(Variable)?;
     let n = t.alloc(I32)?;
-    let second = t.alloc(arrow(x, 2, n))?;
-    let first = t.alloc(arrow(n, 1, second))?;
+    let [r0, r1, r2, r3, r4, r5] = [
+        t.unknown()?,
+        t.unknown()?,
+        t.unknown()?,
+        t.unknown()?,
+        t.unknown()?,
+        t.unknown()?,
+    ];
+    let second = t.alloc(arrow(x, r2, n))?;
+    let first = t.alloc(arrow(n, r1, second))?;
     let value = Judgment {
         ty: first,
-        evaluation: Row(0),
+        evaluation: r0,
     };
-    let inner = t.alloc(arrow(n, 4, n))?;
-    let outer = t.alloc(arrow(n, 3, inner))?;
-    let prior = t.alloc(arrow(n, 5, inner))?;
+    let inner = t.alloc(arrow(n, r4, n))?;
+    let outer = t.alloc(arrow(n, r3, inner))?;
+    let prior = t.alloc(arrow(n, r5, inner))?;
     t.unify(outer, prior, 1..2)?;
     t.commit()?;
 
-    let mut t = graph.begin(100)?;
+    let mut budget = 100;
+    let mut t = graph.begin(&mut budget)?;
     t.unify(value.ty, outer, 3..5)?;
     let cost = 100 - t.remaining();
     drop(t);
     for work in 0..cost {
-        let mut t = graph.begin(work)?;
+        let mut budget = work;
+        let mut t = graph.begin(&mut budget)?;
         assert_eq!(t.unify(value.ty, outer, 3..5), Err(Error::WorkLimit));
         assert_eq!(t.commit(), Err(Error::WorkLimit));
         assert_eq!(
             graph.constraints(),
             &[RowEquality {
-                left: Row(3),
-                right: Row(5),
-                span: 1..2
+                left: r3,
+                right: r5,
+                origin: (1..2).into()
             }]
         );
-        let mut check = graph.begin(100)?;
+        let mut budget = 100;
+        let mut check = graph.begin(&mut budget)?;
         assert_eq!(check.resolve(x)?, (x, Variable));
-        assert_eq!(check.resolve(first)?, (first, arrow(n, 1, second)));
-        assert_eq!(check.resolve(second)?, (second, arrow(x, 2, n)));
+        assert_eq!(check.resolve(first)?, (first, arrow(n, r1, second)));
+        assert_eq!(check.resolve(second)?, (second, arrow(x, r2, n)));
     }
-    let mut t = graph.begin(cost)?;
+    let mut budget = cost;
+    let mut t = graph.begin(&mut budget)?;
     t.unify(value.ty, outer, 3..5)?;
     assert_eq!(t.remaining(), 0);
     assert_eq!(
         t.constraints(),
         &[
             RowEquality {
-                left: Row(1),
-                right: Row(3),
-                span: 3..5
+                left: r1,
+                right: r3,
+                origin: (3..5).into()
             },
             RowEquality {
-                left: Row(2),
-                right: Row(4),
-                span: 3..5
+                left: r2,
+                right: r4,
+                origin: (3..5).into()
             },
         ]
     );
@@ -184,18 +209,21 @@ fn staged_application_and_rollback_at_every_work_boundary() -> Result<(), Error>
 #[test]
 fn allocation_limit_restores_existing_variables() -> Result<(), Error> {
     let mut graph = Graph::default();
-    let mut t = graph.begin(2)?;
+    let mut budget = 2;
+    let mut t = graph.begin(&mut budget)?;
     let x = t.alloc(Variable)?;
     let n = t.alloc(I32)?;
     t.commit()?;
-    let mut t = graph.begin(MAX_NODES as u32 + 10)?;
+    let mut budget = MAX_NODES as u32 + 10;
+    let mut t = graph.begin(&mut budget)?;
     t.unify(x, n, 0..1)?;
     for _ in 2..MAX_NODES {
         t.alloc(Variable)?;
     }
     assert_eq!(t.alloc(Unit), Err(Error::NodeLimit));
     drop(t);
-    let mut t = graph.begin(2)?;
+    let mut budget = 2;
+    let mut t = graph.begin(&mut budget)?;
     assert_eq!(t.resolve(x)?, (x, Variable));
     t.alloc(Byte)?;
     t.commit()
@@ -208,7 +236,8 @@ fn shared_arrows_and_long_alias_sequence_on_small_stack() {
         .spawn(|| {
             let mut graph = Graph::default();
             const N: u32 = 30_000;
-            let mut t = graph.begin(32 * N)?;
+            let mut budget = 32 * N;
+            let mut t = graph.begin(&mut budget)?;
             let x = t.alloc(Variable)?;
             let mut last = x;
             for _ in 0..N {
@@ -216,18 +245,21 @@ fn shared_arrows_and_long_alias_sequence_on_small_stack() {
                 t.unify(next, last, 0..1)?;
                 last = next;
             }
+            let r0 = t.unknown()?;
             let mut a = last;
             let mut b = t.alloc(Unit)?;
             for _ in 0..N {
-                a = t.alloc(arrow(a, 0, a))?;
-                b = t.alloc(arrow(b, 0, b))?;
+                a = t.alloc(arrow(a, r0, a))?;
+                b = t.alloc(arrow(b, r0, b))?;
             }
             t.commit()?;
-            let mut t = graph.begin(10 * N)?;
+            let mut budget = 10 * N;
+            let mut t = graph.begin(&mut budget)?;
             let error = t.unify(x, a, 0..1).unwrap_err();
             assert_eq!(format!("{error:?}"), "InfiniteType");
             drop(t);
-            let mut t = graph.begin(12 * N)?;
+            let mut budget = 12 * N;
+            let mut t = graph.begin(&mut budget)?;
             t.unify(a, b, 0..1)?;
             assert_eq!(t.resolve(x)?.1, Unit);
             t.commit()

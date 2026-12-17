@@ -1,7 +1,11 @@
 //! Finite first-command types. A transaction refines a shared graph.
-//! Only commit after checking the entire batch. Success is conditional
-//! on the row equations in [`Graph::constraints`].
-use crate::Span;
+//! Commit checks all pending effects before publishing either kind of refinement.
+mod effects;
+use effects::EffectRow;
+pub use effects::{
+    Conflict, Label, Origin, Reason, Step, MAX_EQUALITIES, MAX_EVIDENCE, MAX_LABELS,
+    MAX_LABEL_BYTES, MAX_ROWS,
+};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Implementation budget for the graph, independent of source nesting.
@@ -16,7 +20,10 @@ pub struct Ty {
 
 /// Identity in the checker's row table. No identity denotes purity by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Row(pub u32);
+pub struct Row {
+    index: u32,
+    birth: u32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Judgment {
@@ -64,8 +71,13 @@ impl Shape {
 }
 
 /// Attach the checker's source span at the call site. Errors never own a graph.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
+    Conflict(Conflict),
+    RowLimit,
+    EqualityLimit,
+    LabelLimit,
+    LabelSizeLimit,
     Mismatch {
         expected: Constructor,
         actual: Constructor,
@@ -78,12 +90,12 @@ pub enum Error {
     InvalidHandle,
 }
 
-/// An obligation for the row solver, not a proof of row equality.
+/// Retained exact equality. Provenance does not affect solving.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RowEquality {
     pub left: Row,
     pub right: Row,
-    pub span: Span,
+    pub origin: Origin,
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +112,8 @@ struct Node {
 pub struct Graph {
     nodes: Vec<Node>,
     constraints: Vec<RowEquality>,
+    rows: Vec<EffectRow>,
+    labels: Vec<Label>,
     epoch: u64,
 }
 
@@ -110,7 +124,7 @@ impl Graph {
 
     /// The caller supplies one cumulative work allowance for the batch.
     /// Dropping the transaction without committing restores the graph.
-    pub fn begin(&mut self, work: u32) -> Result<Transaction<'_>, Error> {
+    pub fn begin<'a>(&'a mut self, work: &'a mut u32) -> Result<Transaction<'a>, Error> {
         // Never recycle a handle from a failed transaction, even if its slot
         // is reused. One stamp per batch, shared across graph instances.
         static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -121,7 +135,9 @@ impl Graph {
             birth,
             work,
             start: self.nodes.len(),
-            rows: self.constraints.len(),
+            equalities: self.constraints.len(),
+            rows: self.rows.len(),
+            labels: self.labels.len(),
             graph: self,
             trail: Vec::new(),
             equations: Vec::new(),
@@ -141,9 +157,11 @@ struct Undo {
 pub struct Transaction<'a> {
     graph: &'a mut Graph,
     start: usize,
+    equalities: usize,
     rows: usize,
+    labels: usize,
     birth: u32,
-    work: u32,
+    work: &'a mut u32,
     failure: Option<Error>,
     trail: Vec<Undo>,
     equations: Vec<(Ty, Ty)>,
@@ -159,7 +177,9 @@ impl Drop for Transaction<'_> {
             root.shape = undo.shape;
         }
         self.graph.nodes.truncate(self.start);
-        self.graph.constraints.truncate(self.rows);
+        self.graph.constraints.truncate(self.equalities);
+        self.graph.rows.truncate(self.rows);
+        self.graph.labels.truncate(self.labels);
     }
 }
 
@@ -171,35 +191,52 @@ fn push<T>(v: &mut Vec<T>, item: T) -> Result<(), Error> {
 
 impl Transaction<'_> {
     pub fn remaining(&self) -> u32 {
-        self.work
+        *self.work
     }
 
     pub fn constraints(&self) -> &[RowEquality] {
-        &self.graph.constraints[self.rows..]
+        &self.graph.constraints[self.equalities..]
+    }
+
+    /// Check the same obligations as commit, then discard the refinements.
+    pub fn probe(mut self) -> Result<(), Error> {
+        self.validate()
+    }
+
+    fn validate(&mut self) -> Result<(), Error> {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        // Fresh rows only define expressions over older rows. Only an
+        // equality can restrict a previously consistent system.
+        if self.graph.constraints.len() != self.equalities {
+            self.check_effects()?;
+        }
+        Ok(())
     }
 
     /// An ignored failure still aborts the whole batch.
     pub fn commit(mut self) -> Result<(), Error> {
-        if let Some(error) = self.failure {
-            return Err(error);
-        }
+        self.validate()?;
         self.trail.clear();
         self.start = self.graph.nodes.len();
-        self.rows = self.graph.constraints.len();
+        self.equalities = self.graph.constraints.len();
+        self.rows = self.graph.rows.len();
+        self.labels = self.graph.labels.len();
         Ok(())
     }
 
     fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
-        if let Some(error) = self.failure {
-            return Err(error);
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
         }
         let result = f(self);
-        self.failure = result.as_ref().err().copied();
+        self.failure = result.as_ref().err().cloned();
         result
     }
 
     fn step(&mut self) -> Result<(), Error> {
-        self.work = self.work.checked_sub(1).ok_or(Error::WorkLimit)?;
+        *self.work = self.work.checked_sub(1).ok_or(Error::WorkLimit)?;
         Ok(())
     }
 
@@ -220,8 +257,11 @@ impl Transaction<'_> {
                     tx.node(t)?;
                 }
                 Shape::Arrow {
-                    argument, result, ..
+                    argument,
+                    result,
+                    latent,
                 } => {
+                    tx.row(latent)?;
                     tx.node(argument)?;
                     tx.node(result)?;
                 }
@@ -266,11 +306,16 @@ impl Transaction<'_> {
 
     /// Unify the value types. Preserve every nontrivial latent row equation
     /// at the supplied source span. Never compare expression evaluation rows.
-    pub fn unify(&mut self, expected: Ty, actual: Ty, span: Span) -> Result<(), Error> {
-        self.attempt(|tx| tx.solve(expected, actual, span))
+    pub fn unify(
+        &mut self,
+        expected: Ty,
+        actual: Ty,
+        origin: impl Into<Origin>,
+    ) -> Result<(), Error> {
+        self.attempt(|tx| tx.solve(expected, actual, origin.into()))
     }
 
-    fn solve(&mut self, expected: Ty, actual: Ty, span: Span) -> Result<(), Error> {
+    fn solve(&mut self, expected: Ty, actual: Ty, origin: Origin) -> Result<(), Error> {
         use Shape::*;
         push(&mut self.equations, (expected, actual))?;
         let before = self.trail.len();
@@ -295,16 +340,7 @@ impl Transaction<'_> {
                         result: s,
                     },
                 ) => {
-                    if l != m {
-                        push(
-                            &mut self.graph.constraints,
-                            RowEquality {
-                                left: l,
-                                right: m,
-                                span: span.clone(),
-                            },
-                        )?;
-                    }
+                    self.record_equality(l, m, origin.clone())?;
                     push(&mut self.equations, (r, s))?;
                     push(&mut self.equations, (x, y))?;
                 }

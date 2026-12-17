@@ -1,0 +1,230 @@
+# Bounded first-command effect constraints
+
+Checkpoint 2b of [#866](https://github.com/wetware/ww/issues/866) adds
+[effect constraints](../../glia/frontend/src/types/effects.rs) to the
+[type transaction](../../glia/frontend/src/types.rs). The caller supplies
+judgments, equations and origins. This checkpoint does not infer a source
+expression or implement a persistent environment.
+
+## Retained equations
+
+`Graph` stores three kinds of row. An unknown denotes an independent set
+variable. A fixed row denotes exactly its labels, including the empty set
+for purity. A binary union denotes the set union of two earlier rows.
+Repetitions have no multiplicity. A `RowEquality` can relate any two rows,
+including a variable and a union containing that variable.
+
+The graph interns complete pairs of name and optional argument. For each
+selected [prelude declaration](frontend-contract.md#first-command-grammar-866),
+`Transaction::declared` imports the parsed `Operation::effects`. The byte
+profile uses `input`, `output`, `suspend`, `fail(ReadError)` and
+`fail(WriteError)`. The digit fixtures declare just input or output.
+`concrete` accepts the same label pairs from other constraints. A graph
+owns its vocabulary across commits. A new label gets its own bit. Prior
+fixed rows exclude that bit. Prior unknowns remain subject to all
+retained equations. A limit error aborts the transaction before any label
+could be dropped.
+
+`Judgment::evaluation` describes evaluating a value. Each `Shape::Arrow`
+has a separate latent row. Structural unification equates corresponding
+latent rows exactly, even after the arrows acquire a common representative.
+The caller combines evaluation and latent effects at each application
+stage according to the [language judgments](README.md#types-and-effects).
+`pure` adds equality to an empty fixed row. If `r = a ∪ b` and `r = {}`
+commit, a later output requirement on either operand fails.
+
+For `a ∪ b = {output}`, either callback can be pure if the other writes.
+Both can also write. Persisting the greatest satisfying assignment would
+force both to write. Persisting only a satisfiability verdict would admit
+two pure callbacks. The graph retains the equation and discards all
+temporary assignments.
+
+## Consistency and rollback
+
+At `commit` or `probe`, check the whole graph if the transaction added any
+nontrivial equality. Fresh expressions alone always extend an earlier
+solution. With no labels, setting every variable empty witnesses consistency.
+A label absent from all constants can likewise be absent everywhere.
+When new equalities introduce labels, check every interned label, including
+labels from earlier transactions.
+
+For each label independently, start with membership possible everywhere.
+Seed the worklist with fixed rows that exclude the label. Propagate absence
+across equality in both directions. An absent union result excludes the
+label from both inputs. Two absent inputs exclude it from the result.
+Each row enters the worklist at most once per label, including on cycles.
+A fixed row that requires an excluded label proves a contradiction.
+
+Each exclusion holds in every solution. At quiescence, giving every
+remaining row the label satisfies both directions of every union and
+equality, and agrees with every fixed row. Combining the columns therefore
+witnesses consistency. This argument covers finite positive equations.
+It establishes no least recursive effect or polymorphic scheme.
+
+`Ty` and `Row` each carry a slot and a checked transaction birth stamp.
+One atomic counter supplies stamps across graphs in the compiler instance.
+Exhaustion returns `IdentityLimit`. Arrow allocation and effect operations
+validate handles before storing references. Internal union operands need
+only indices because their rows outlive the union. Dropping an uncommitted
+transaction reverses type merges and truncates types, equalities, rows
+and labels to their starting lengths. Reusing a discarded slot cannot
+validate its old handle. Rollback allocates nothing.
+
+A failed operation blocks commit. Only after consistency succeeds does
+commit discard the trail and advance all saved lengths. No fallible step
+remains between the two decisions. A probe runs the same check and always
+rolls back. Both borrow the caller's remaining work counter. Failed
+attempts, abandoned transactions and successful probes never refund work.
+
+## Conflict evidence
+
+An `Origin` pairs a caller-assigned source revision ID with a half-open
+byte span. A bare span selects source 0. Origins never affect membership.
+For each first exclusion, scratch stores the cause and the latest equality
+index in its proof. Taking the maximum over both premises of a union
+preserves the latest causal equality even on shared paths. Since the old
+graph was consistent, at least one such equality belongs to the new batch.
+
+`Error::Conflict` owns the label, that equality's primary origin, the
+requiring constant's origin, and a preorder prefix of the absence proof.
+A step records its origin and rule. `Fixed` has no premises, `Equality`
+and `AbsentResult` have one, and `BothAbsent` has two. The conflicting
+pop covers the label copy and first step. Stop at 16 steps or when work
+runs out and set `truncated`. The two origins survive either cutoff. A
+17-entry iterative stack suffices because each step adds at most one net
+entry. No diagnostic contains solver handles. The caller retains the
+corresponding source revisions.
+
+## Resource bounds
+
+Use the [parser probe profile](parser.md#operating-envelope) unchanged.
+The following bounds use the pinned wasm32 layouts. N = 131,072 type nodes
+and E = 131,072 equalities. R = 65,536 effect rows is close to the parser
+token budget. These are aggregate graph limits across commits. Doubling R
+or E would exceed the 32 MiB planning allowance for later passes under
+this calculation.
+
+| Buffer | Maximum entries | Bytes each | MiB |
+|---|---:|---:|---:|
+| Type nodes | N | 56 | 7 |
+| Type undo records | N | 48 | 6 |
+| Pending type equations | N | 16 | 2 |
+| Type traversal stack | 2N | 12 | 3 |
+| Rows including binary operands | R | 28 | 1.75 |
+| Exact equalities | E | 28 | 3.5 |
+| Per-row solver state | R | 24 | 1.5 |
+| Worklist | R | 4 | 0.25 |
+| Reverse links | 2(R + E) | 16 | 6 |
+
+The table totals 31 MiB. The [type bounds](unification.md#checkpoint-2a-qualification-limits)
+still apply to the number of undo records and stack entries. During
+construction the first six buffers can overlap one old allocation of
+at most 3.5 MiB. Solver scratch exists only after growth stops and
+reserves its three buffers once. Single pushes use the pinned Rust vector
+growth policy. A 32-bit mask admits 32 distinct labels. Each owns a
+20-byte header and at most 256 bytes of identifier text including the
+argument. The graph vocabulary, one copied conflict label and the growing
+vector of 16-byte proof steps together need under 12 KiB. Recheck layouts
+and growth after toolchain changes. Allocator metadata, fragmentation,
+retained diagnostics and the rest of the compiler require separate space.
+
+Charge the [type operations](unification.md) plus each row allocation,
+equality attempt, input label and bounded interner comparison. With r rows,
+e equalities and l labels, precharge r + e for adjacency construction
+and r for each label initialization. Charge each worklist pop, link visit
+and additional explanation step. Each union or equality creates two
+reverse links. The hard caps bound index conversions and twice the sum
+of counts by 393,216. Work is O((1 + l)(r + e)) per solve, with O(r + e)
+scratch. Repeated commits can be quadratic in aggregate. The work counter
+also bounds retries. Charges cover constant-size undo per merge and flat
+cleanup through the original insertions. They do not measure allocator
+copies or translate directly into fuel.
+
+Rebuilding the worklist avoids trailing incremental propagation state.
+For 32 probes against a 2,048-link chain with five labels, recomputation
+fit the existing test allowance. Reconsider incremental maintenance if
+representative checker workloads exhaust the allowance on repeated scans.
+
+`RowLimit`, `EqualityLimit`, `LabelLimit`, `LabelSizeLimit`, `NodeLimit`,
+`IdentityLimit` and `WorkLimit` classify implementation limits. Fallible
+reservations report `Allocation`. `InvalidHandle` identifies caller misuse.
+Hard OOM, fuel interruption or a host trap can terminate the Cell without
+a diagnostic or cleanup.
+
+## Verification and replay
+
+The [independent oracle](../../glia/frontend/tests/effect_oracle.rs)
+evaluates both sides directly as sets over all 64 assignments of two
+labels to three variables. It checks one directed system and 255 generated
+systems (xorshift32 seed 866), five incremental additions each. It probes
+all assignments after every decision, including rejections. Of 1,280
+additions, 963 passed and 317 failed. Of 81,920 probes, 27,858 passed
+and 54,062 failed. There were no differences to minimize. The existing
+[Fast Rust selection](../../scripts/test_fast_rust.sh) runs the oracle.
+[Focused tests](../../glia/frontend/tests/effects.rs) also exercise all
+32 bit positions, each work cutoff on a joint refinement, stale handles,
+truncation and the label, row and equality caps.
+
+Run from the repository root with the [parser prerequisites](parser.md#replay).
+The recorded base is `8e8adb075cdbf62012e128abd71cc76075ed5a91` on macOS
+ARM64, Rust and Cargo 1.99.1, guest nightly `fd7ed57df`, WASI SDK 34.0
+and wasm-tools 1.258.0.
+
+```sh
+cargo fmt --all -- --check
+python3 tests/glia/conformance/validate.py
+cargo clippy --locked -p glia-frontend -p glia-parser-probe --all-targets -- -D warnings
+cargo clippy --locked -p ww --test glia_parser -- -D warnings
+cargo test --locked -p glia-frontend -- --include-ignored
+cargo +nightly-2026-08-30 build --locked -p glia-frontend --lib --target wasm32-wasip3 -Zbuild-std=std,panic_abort
+cargo +nightly-2026-08-30 rustc --locked -p glia-frontend --lib --target wasm32-wasip3 -Zbuild-std=std,panic_abort -- -Zprint-type-sizes
+make test-glia-parser
+shasum -a 256 target/glia/parser.wasm
+```
+
+Local replay passed 56 native tests, one doctest, the Wasm library build
+and 35 structural fixtures. The [ordinary Cell harness](../../tests/glia_parser.rs)
+passed 32 parser, six type and eight [effect cases](../../tests/glia/parser/src/effects.rs).
+The 188,998-byte qualification component had SHA-256
+`2d130fe2697628b5c1a40cd0a75975a1dc8c7ed26b1117cd3cdede1029a99bea`.
+The parser peak remained 167 pages and 7,512,222 requested bytes.
+
+| Case | Charged work | Fuel lower bound | Pages | Peak requested bytes |
+|---|---:|---:|---:|---:|
+| stages | 30 | 90,070 | 17 | 9,270 |
+| aliases | 917,499 | 294,884,854 | 305 | 16,785,639 |
+| deep | 851,964 | 288,168,001 | 289 | 15,736,948 |
+| shared | 720,894 | 275,323,246 | 289 | 15,736,950 |
+| cycle | 262,152 | 152,414,805 | 241 | 12,067,189 |
+| exhaust | 196,615 | 111,781,612 | 241 | 11,018,359 |
+| combined | 1,703,923 | 482,890,383 | 465 | 26,746,974 |
+| wide | 851,958 | 203,071,366 | 174 | 9,707,738 |
+| repeated | 1,501,398 | 185,664,434 | 24 | 427,802 |
+| chain | 1,114,107 | 176,736,941 | 174 | 9,708,161 |
+| conflict | 917,511 | 148,693,647 | 174 | 9,708,468 |
+| work | 786,425 | 129,986,769 | 174 | 9,708,042 |
+| storage | 524,288 | 94,487,532 | 174 | 9,707,985 |
+| allocation | 655,356 | 94,487,768 | 174 | 9,707,988 |
+
+`combined` fills all three graph quotas with the type trail live during
+effect solving. `wide` shares two independent operands among 65,532 unions
+and separately probes each for purity. `chain` commits purity through
+65,532 equalities and rejects a later output. The last four cases reject
+a tentative type merge and purity pin with `Conflict`, `WorkLimit`,
+`RowLimit` or an injected scratch reservation failure. Each then resolves
+the old type variable and commits output in the same graph.
+
+Work includes setup and retries. The effect cases use 2,097,152 units
+each with a smaller allowance for the forced cutoff. Fuel covers a whole
+probe under the existing two billion unit grant. Pages measure linear
+memory before parser reuse. Every case verifies return to baseline live
+requested bytes. These observations establish neither worst-case fuel
+nor simultaneous parser, checker and lowering costs.
+
+## Handoff
+
+Checkpoint 2c needs the residual equations, including private witnesses.
+Determine capture from resolved environment types, preserve monomorphic
+sharing, and bound copying and instantiation. Birth stamps establish
+identity only. Source inference, diagnostic rendering, generalization,
+lowering and whole-compiler qualification remain open.

@@ -1,6 +1,6 @@
 //! Exhaust all depth-one terms over two variables and three primitives.
 //! The reference rewrites tiny trees and shares no graph machinery.
-use glia_frontend::types::{Error, Graph, Row, Shape, Transaction, Ty};
+use glia_frontend::types::{Error, Graph, Shape, Transaction, Ty};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Term {
@@ -49,6 +49,7 @@ fn solvable(mut equations: Vec<(Term, Term)>) -> bool {
 }
 
 fn terms(tx: &mut Transaction<'_>) -> Vec<(Ty, Term)> {
+    let latent = tx.unknown().unwrap();
     let leaves = [
         (tx.alloc(Shape::Variable).unwrap(), Var(0)),
         (tx.alloc(Shape::Variable).unwrap(), Var(1)),
@@ -64,7 +65,7 @@ fn terms(tx: &mut Transaction<'_>) -> Vec<(Ty, Term)> {
         for (b, y) in &leaves {
             let arrow = Shape::Arrow {
                 argument: *a,
-                latent: Row(0),
+                latent,
                 result: *b,
             };
             all.push((
@@ -86,11 +87,12 @@ fn accepts(tx: &mut Transaction<'_>, a: Ty, b: Ty) -> bool {
 
 #[test]
 fn equations_and_subsequent_refinements_match_substitution() {
-    let count = terms(&mut Graph::default().begin(100).unwrap()).len();
+    let count = terms(&mut Graph::default().begin(&mut 100).unwrap()).len();
     for i in 0..count {
         for j in 0..count {
             let mut graph = Graph::default();
-            let mut tx = graph.begin(1000).unwrap();
+            let mut work = 1000;
+            let mut tx = graph.begin(&mut work).unwrap();
             let all = terms(&mut tx);
             let first = (all[i].1.clone(), all[j].1.clone());
             let ok = accepts(&mut tx, all[i].0, all[j].0);
@@ -103,7 +105,8 @@ fn equations_and_subsequent_refinements_match_substitution() {
             // Probe each variable independently. Drop each tentative refinement.
             for (var, x) in &all[..2] {
                 for (ty, t) in &all {
-                    let mut probe = graph.begin(1000).unwrap();
+                    let mut work = 1000;
+                    let mut probe = graph.begin(&mut work).unwrap();
                     assert_eq!(
                         accepts(&mut probe, *var, *ty),
                         solvable(vec![(x.clone(), t.clone()), first.clone()]),

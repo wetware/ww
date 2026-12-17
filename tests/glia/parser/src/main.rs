@@ -3,22 +3,27 @@
 use glia_frontend::{parse_file, parse_phrase, parse_prelude, SOURCE_BYTES, TOKEN_BUDGET};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Read;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
+mod effects;
 mod types;
 
 #[global_allocator]
 static HEAP: Meter = Meter;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
+static FAIL_NEXT: AtomicBool = AtomicBool::new(false);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
 struct Meter;
 
-// SAFETY: Forward pointers and layouts unchanged. Counters never allocate.
+// SAFETY: Return null on injected failure. Otherwise forward pointers and layouts unchanged. Counters never allocate.
 // GlobalAlloc's default realloc allocates before freeing the previous buffer,
 // so the peak includes both buffers even for potentially in-place growth.
 unsafe impl GlobalAlloc for Meter {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if FAIL_NEXT.swap(false, Relaxed) {
+            return std::ptr::null_mut();
+        }
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
             PEAK.fetch_max(
@@ -47,6 +52,10 @@ fn main() {
     let before = LIVE.load(Relaxed);
     let mut work = 0;
     let result = match header[0] {
+        b'E' => {
+            work = effects::run(src).unwrap();
+            Ok(())
+        }
         b'T' => {
             work = types::run(src);
             Ok(())
