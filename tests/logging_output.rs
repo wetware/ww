@@ -278,6 +278,8 @@ fn listener_fields_remain_redacted_outside_the_bound_listener_callsite() {
             assert_eq!(events.len(), 1);
             assert_eq!(events[0]["fields"]["listener"], "[redacted]");
             assert_eq!(events[0]["fields"]["local_addr"], "[redacted]");
+            assert_eq!(events[0]["fields"]["summary_addr"], "[redacted]");
+            assert_eq!(events[0]["fields"]["listener_id"], "[redacted]");
         } else {
             assert!(
                 capture.stderr.contains(r#"local_addr="[redacted]""#),
@@ -574,7 +576,9 @@ fn terminal_shows_one_concise_line_per_swarm_listener() {
             ],
         );
         let (tcp, quic) = bound_swarm_addresses(&terminal);
-        let expected = [(tcp, "swarm TCP"), (quic, "swarm QUIC")].map(|(addr, kind)| {
+        let expected = [(tcp, "swarm TCP"), (quic, "swarm QUIC")].map(|(multiaddr, kind)| {
+            let port = multiaddr.split('/').nth(4).unwrap();
+            let addr = format!("127.0.0.1:{port}");
             if no_color.is_empty() {
                 format!("\x1b[2m[host][\x1b[0m\x1b[92mINFO\x1b[0m\x1b[2m]\x1b[0m listening on {addr} \x1b[2m({kind})\x1b[0m")
             } else {
@@ -928,7 +932,8 @@ fn logging_probe() {
     let probe = std::env::var("WW_LOG_TEST_PROBE");
     if probe.as_deref() == Ok("listener_fields") {
         tracing::info!(target: "ww::listener", event_code = rpc::observability::EventCode::HostListening as u16,
-            listener = "untrusted label", local_addr = "untrusted address".repeat(4096).as_str(), "listening");
+            listener = "untrusted label", local_addr = "untrusted address".repeat(4096).as_str(),
+            summary_addr = "127.0.0.1:2025", listener_id = "123", "listening");
         return;
     }
     if probe.as_deref() == Ok("styles") {
