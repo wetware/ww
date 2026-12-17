@@ -118,6 +118,7 @@ async fn parser_cell() {
         "combined",
         "inspect",
         "scheme",
+        "correspondence",
         "wide",
         "repeated",
         "chain",

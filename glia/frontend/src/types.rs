@@ -7,7 +7,10 @@ pub use effects::{
     Conflict, Label, Labels, Origin, Pin, Reason, RowExpr, Step, MAX_EQUALITIES, MAX_EVIDENCE,
     MAX_LABELS, MAX_LABEL_BYTES, MAX_ROWS,
 };
-pub use schemes::{BindingId, Declaration, Initializer, Instance, InstanceId, ReplayEvidence};
+pub use schemes::{
+    BindingId, Correspondence, Declaration, Initializer, Instance, InstanceId, Mapping, Obligation,
+    ReplayEvidence, Slot,
+};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Implementation budget for the graph, independent of source nesting.

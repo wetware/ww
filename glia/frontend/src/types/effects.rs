@@ -108,6 +108,14 @@ pub(super) struct EffectRow {
 }
 
 impl EffectRow {
+    pub(super) fn fixed(&self) -> bool {
+        matches!(self.kind, Kind::Fixed(..))
+    }
+
+    pub(super) fn references(&self, row: Row) -> bool {
+        matches!(self.kind, Kind::Union(a, b, _) if row.index == a || row.index == b)
+    }
+
     pub(super) fn handle(&self, index: usize) -> Row {
         Row {
             index: index as u32,

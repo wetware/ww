@@ -1,6 +1,7 @@
 //! Exercise commit, propagation, failure and retry in one ordinary Cell.
 use glia_frontend::types::{
-    Error, Graph, Initializer, Judgment, RowExpr, Shape::*, MAX_EQUALITIES, MAX_NODES, MAX_ROWS,
+    Error, Graph, Initializer, Judgment, Mapping, RowExpr, Shape::*, MAX_EQUALITIES, MAX_NODES,
+    MAX_ROWS,
 };
 
 const WORK: u32 = 1 << 21;
@@ -140,6 +141,84 @@ pub fn run(case: &str) -> Result<u32, Error> {
                     tx.pure(latent, 11..12)?;
                 }
             }
+            tx.commit()?;
+        }
+        "correspondence" => {
+            let mark = tx.declaration()?;
+            let latent = tx.unknown()?;
+            let witness = tx.unknown()?;
+            let union = tx.union(latent, witness, 1..2)?;
+            let pinned = tx.union(witness, a, 2..3)?;
+            tx.equal(union, output, 3..4)?;
+            tx.pure(pinned, 4..5)?;
+            let arrow = Arrow {
+                argument: unit,
+                latent,
+                result: unit,
+            };
+            let ty = tx.alloc(arrow)?;
+            let evaluation = tx.concrete([], 5..6)?;
+            let binding = tx.freeze(
+                mark,
+                Initializer::Function,
+                Judgment { ty, evaluation },
+                0..6,
+            )?;
+            let instance = tx.instantiate(binding, 6..7)?;
+            tx.commit()?;
+
+            // Lookup, one type, four rows and two equalities. Reserve one
+            // unit too few from the same budget. No callback may run.
+            const COST: u32 = 1 + 1 + 4 + 2;
+            let mut allowance = COST - 1;
+            work -= allowance;
+            let mut short = graph.correspondence(instance.id, &mut allowance)?;
+            assert_eq!(
+                short.visit(|_| panic!("partial mapping")),
+                Err(Error::WorkLimit)
+            );
+            assert_eq!(allowance, 0);
+
+            let before = work;
+            let mut view = graph.correspondence(instance.id, &mut work)?;
+            let mut rows = [None; 4];
+            let mut edges = [None; 2];
+            let mut count = 0;
+            view.visit(|item| {
+                count += 1;
+                match item {
+                    Mapping::Type {
+                        original,
+                        fresh,
+                        frozen,
+                    } => {
+                        assert_eq!((original, fresh, frozen), (ty, instance.ty, arrow));
+                    }
+                    Mapping::Row { original, fresh } => {
+                        let slot = [latent, witness, union, pinned]
+                            .iter()
+                            .position(|&r| r == original)
+                            .unwrap();
+                        assert_ne!(original, fresh);
+                        assert!(rows[slot].replace(fresh).is_none());
+                    }
+                    Mapping::Equality(edge) => {
+                        let slot = usize::from(edge.pin);
+                        assert_eq!(edge.original, &graph.constraints()[slot]);
+                        assert_eq!(edge.replayed, &graph.constraints()[slot + 2]);
+                        assert!(edges[slot].replace(edge.replayed.left).is_none());
+                    }
+                }
+            })?;
+            assert_eq!((count, before - work), (COST - 1, COST));
+            let [effect, hidden, sum, pin] = rows.map(|row| row.unwrap());
+            assert_eq!(edges, [Some(sum), Some(pin)]);
+            let mut tx = graph.begin(&mut work)?;
+            assert!(matches!(tx.resolve(instance.ty)?.1, Arrow { latent, .. } if latent == effect));
+            assert!(
+                matches!(tx.inspect(sum)?, RowExpr::Union(x, y, _) if (x, y) == (effect, hidden))
+            );
+            assert!(matches!(tx.inspect(pin)?, RowExpr::Union(x, y, _) if (x, y) == (hidden, a)));
             tx.commit()?;
         }
         "wide" => {
