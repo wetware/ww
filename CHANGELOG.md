@@ -85,6 +85,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Use faint metadata and terminal-native severity colors in compact Host logs.
+
 - Pass the CLI stdout terminal hint to each `ww run` invocation. The welcome
   Cell colors terminal output automatically, honors `NO_COLOR`, and prints
   plain text when redirected. Both modes include project links.

@@ -43,6 +43,7 @@ libp2p-core = "0.44.0"
 libp2p-identity = "0.3.0"
 libp2p-stream = { path = "vendor/libp2p-stream", version = "=0.5.0-alpha" }
 log = "0.4"
+nu-ansi-term = "0.50.3"
 rand = "0.9.2"
 reqwest = { version = "0.12.24", default-features = false }
 routing-key = { path = "crates/guest/routing-key" }
@@ -89,6 +90,7 @@ ipfs = { path = "crates/ipfs" }
 release = { path = "crates/release" }
 clap = { version = "4.5.51", features = ["derive", "env"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
+nu-ansi-term.workspace = true
 nix = { version = "0.30.1", features = ["socket"] }
 wasmtime = { workspace = true, features = ["call-hook"] }
 capnp = { workspace = true }
