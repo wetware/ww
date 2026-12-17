@@ -38,7 +38,7 @@ dirs = "5"
 ed25519-dalek = "2"
 futures = "0.3"
 hex = "0.4"
-libp2p = { version = "0.57.0", default-features = false }
+libp2p = { version = "0.57.1", default-features = false }
 libp2p-core = "0.44.0"
 libp2p-identity = "0.3.0"
 libp2p-stream = { path = "vendor/libp2p-stream", version = "=0.5.0-alpha" }

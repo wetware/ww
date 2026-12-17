@@ -85,6 +85,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Update libp2p to 0.57.1 with the existing networking features.
+
 - Summarize confirmed swarm TCP and QUIC listeners by port in compact Host
   logs. Log address additions and expirations at DEBUG (#1033).
 
