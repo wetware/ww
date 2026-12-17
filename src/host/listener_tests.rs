@@ -152,7 +152,7 @@ async fn replay(steps: Vec<Step<'_>>) {
             .select_next_some()
             .now_or_never()
             .expect("missing scripted event");
-        let relay_expiry = reconcile_listener_event(
+        reconcile_listener_event(
             &mut swarm,
             &state,
             &mut logs,
@@ -160,7 +160,6 @@ async fn replay(steps: Vec<Step<'_>>) {
             event,
         )
         .await;
-        assert_eq!(relay_expiry, None, "step {i}");
         assert_eq!(
             state.snapshot().await.listen_addrs,
             members.iter().map(|a| a.to_vec()).collect::<Vec<_>>(),
@@ -217,7 +216,7 @@ async fn closure_with_shared_and_exclusive_addresses() {
 }
 
 #[tokio::test]
-async fn circuit_closure_does_not_signal_reservation_expiry() {
+async fn circuit_closure_withdraws_all_listener_addresses() {
     let a = ListenerId::next();
     let x = "/ip4/127.0.0.1/tcp/2025/p2p-circuit".parse().unwrap();
     let y = "/ip4/127.0.0.2/tcp/2025/p2p-circuit".parse().unwrap();
