@@ -294,6 +294,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Recover relay reservation capacity after a failed request or a closed relay
+  listener. The Host can reserve a replacement without restarting.
+
 - Keep shared listen addresses in Host snapshots and advertisements until the
   last listener expires the address or closes. Ignore duplicate address events
   when updating advertisements.
