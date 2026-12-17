@@ -4,7 +4,7 @@ mod effects;
 mod schemes;
 use effects::EffectRow;
 pub use effects::{
-    Conflict, Label, Labels, Origin, Reason, RowExpr, Step, MAX_EQUALITIES, MAX_EVIDENCE,
+    Conflict, Label, Labels, Origin, Pin, Reason, RowExpr, Step, MAX_EQUALITIES, MAX_EVIDENCE,
     MAX_LABELS, MAX_LABEL_BYTES, MAX_ROWS,
 };
 pub use schemes::{BindingId, Declaration, Initializer, Instance, InstanceId, ReplayEvidence};
@@ -115,6 +115,7 @@ struct Node {
 pub struct Graph {
     nodes: Vec<Node>,
     constraints: Vec<RowEquality>,
+    pins: Vec<u64>,
     rows: Vec<EffectRow>,
     labels: Vec<Label>,
     epoch: u64,
@@ -186,6 +187,7 @@ impl Drop for Transaction<'_> {
         }
         self.graph.nodes.truncate(self.start);
         self.graph.constraints.truncate(self.equalities);
+        self.graph.pins.truncate(self.equalities.div_ceil(64));
         self.graph.rows.truncate(self.rows);
         self.graph.labels.truncate(self.labels);
         self.graph.schemes.restore(self.schemes);
@@ -353,7 +355,7 @@ impl Transaction<'_> {
                         result: s,
                     },
                 ) => {
-                    self.record_equality(l, m, origin.clone())?;
+                    self.record_equality(l, m, origin.clone(), false)?;
                     push(&mut self.equations, (r, s))?;
                     push(&mut self.equations, (x, y))?;
                 }

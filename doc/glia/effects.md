@@ -101,20 +101,48 @@ attempts, abandoned transactions and successful probes never refund work.
 
 An `Origin` pairs a caller-assigned source revision ID with a half-open
 byte span. A bare span selects source 0. Origins never affect membership.
-For each first exclusion, scratch stores the cause and the latest equality
-index in its proof. Taking the maximum over both premises of a union
-preserves the latest causal equality even on shared paths. Since the old
-graph was consistent, at least one such equality belongs to the new batch.
 
-`Error::Conflict` owns the label, that equality's primary origin, the
-requiring constant's origin, and a preorder prefix of the absence proof.
-A step records its origin and rule. `Fixed` has no premises, `Equality`
-and `AbsentResult` have one, and `BothAbsent` has two. The conflicting
-pop covers the label copy and first step. Stop at 16 steps or when work
-runs out and set `truncated`. The two origins survive either cutoff. A
-17-entry iterative stack suffices because each step adds at most one net
-entry. No diagnostic contains solver handles. The caller retains the
-corresponding source revisions.
+### Mandatory rejection evidence (2c.2a)
+
+For each first exclusion the solver tracks three independent equality
+indices in the selected derivation. They identify the latest equality,
+the latest replayed equality and the latest explicit purity requirement.
+A union that needs two exclusions combines both causes. The solver takes
+each maximum independently. An absent union propagates its cause to both
+operands. These records do not affect propagation order or membership.
+
+`Transaction::pure` marks its equation as an explicit pin. Use `equal`
+with an empty constant for inferred emptiness. One bit per equality
+survives [scheme replay](schemes.md). Rollback truncates the bit table
+and each new equality overwrites its bit, including in a reused word.
+
+`Error::Conflict` owns the exact typed label, the requiring constant's
+operation site (`required`) and the newest causal equality's site
+(`primary`, the use site for a replay). Since the old graph was consistent,
+at least one such equality belongs to the new batch. The caller supplies
+the operation and match origins and retains the source revisions.
+
+The first absence step is mandatory. Its `replay` identifies the latest
+causal replay. `Conflict::pin()` reads the independently selected pin
+from that same step, even if the bounded walk never reaches the pin.
+For a replayed pin, the owned record includes the original span, binding,
+declaration and instance IDs and their sites. IDs identify occurrences
+after rollback without requiring a live graph lookup. `Pin::multiple`
+indicates distinct pin equations in this derivation. Two branches using
+one pin count once. When either of two pins suffices, the selected proof
+may use only one. A false flag makes no claim of uniqueness.
+
+Before propagation, the solver reserves the maximum label text and one
+step alongside its three scratch buffers. Insufficient work or capacity
+stops admission with `WorkLimit` or `Allocation`. The prepaid conflicting
+pop covers copying the label, sites and first step. No fallible operation
+remains on the path to the mandatory verdict.
+
+The remaining steps give optional detail in preorder. `Fixed` has no
+premises, `Equality` and `AbsentResult` have one, and `BothAbsent` has two.
+A 17-entry iterative stack suffices. Each additional step costs one unit
+before attempting growth. Exhausted work, failed growth or a pending step
+beyond the 16-step cap sets `truncated` and returns the original conflict.
 
 ## Resource bounds
 
@@ -133,26 +161,31 @@ this calculation.
 | Type traversal stack | 2N | 12 | 3 |
 | Rows including binary operands | R | 28 | 1.75 |
 | Exact equalities | E | 28 | 3.5 |
-| Per-row solver state | R | 24 | 1.5 |
+| Explicit pin bits | E / 64 | 8 | 0.015625 |
+| Per-row solver state | R | 28 | 1.75 |
 | Worklist | R | 4 | 0.25 |
 | Reverse links | 2(R + E) | 16 | 6 |
 
-The table totals 31 MiB. The [type bounds](unification.md#checkpoint-2a-qualification-limits)
+The table totals 31.265625 MiB before scheme storage. The [type bounds](unification.md#checkpoint-2a-qualification-limits)
 still apply to the number of undo records and stack entries. During
-construction the first six buffers can overlap one old allocation of
+construction the first seven buffers can overlap one old allocation of
 at most 3.5 MiB. Solver scratch exists only after growth stops and
 reserves its three buffers once. Single pushes use the pinned Rust vector
 growth policy. A 32-bit mask admits 32 distinct labels. Each owns a
 20-byte header and at most 256 bytes of identifier text including the
-argument. The graph vocabulary, one copied conflict label and the growing
-vector of 16-byte proof steps together need under 12 KiB. Recheck layouts
+argument. The mandatory label and first step reserve 256 + 184 bytes.
+At most 16 steps occupy 2,944 bytes, plus up to 1,472 bytes of old storage
+during growth. Rollback may retain the 16 KiB pin table capacity. The
+additional four bytes per solver row cost at most 256 KiB during solving.
+The solver releases its scratch on return. A returned conflict keeps its
+own label and proof buffers until the caller drops it. Recheck layouts
 and growth after toolchain changes. Allocator metadata, fragmentation,
 retained diagnostics and the rest of the compiler require separate space.
 
 Charge the [type operations](unification.md) plus each row allocation,
 equality attempt, input label and bounded interner comparison. With r rows,
-e equalities and l labels, precharge r + e for adjacency construction
-and r for each label initialization. Charge each worklist pop, link visit
+e equalities and l labels, precharge r + e + 2 for adjacency construction and
+evidence reservation, then r for each label initialization. Charge each worklist pop, link visit
 and additional explanation step. Each union or equality creates two
 reverse links. The hard caps bound index conversions and twice the sum
 of counts by 393,216. Work is O((1 + l)(r + e)) per solve, with O(r + e)
@@ -261,8 +294,56 @@ The qualification component grew by 2,364 bytes to 191,362 bytes
 (SHA-256 `05644696b302e2f00f8e0fb4348814d20f2434b4495268f4b1a69ebbdaf8ef10`).
 The combined case still reached 465 pages and 26,746,974 requested bytes.
 
-## Scheme replay
+### Checkpoint 2c.2a replay
 
-[Checkpoint 2c.2](schemes.md) reuses the retained equations and inspection
-interface. See its resource section for additional storage, updated proof
-steps and the scope of the Cell measurements.
+The base is `aaa1bd2b` on `glia/first-command`, the merge of
+[reference schemes](https://github.com/wetware/ww/pull/1039). Run the
+verification commands above. To print the first decisive budgets and
+allocation cutoffs separately, run
+
+```sh
+cargo test --locked -p glia-frontend --test pins --test conflict_allocation -- --nocapture
+```
+
+The [pin controls](../../glia/frontend/tests/pins.rs) construct judgments
+for a writer `w`, a wrapper `h` that calls `w`, a pinned function `p`
+and a monomorphic partial application `q = p ()`. The tests sweep budgets
+through the first rejection and one unit beyond. Each trial starts from
+the same committed graph. The direct call includes the unused wrapper.
+
+| Call | First rejection before | First rejection after | Pin at first rejection before → after |
+|---|---:|---:|---|
+| `q w` | 43 | 45 | yes → yes |
+| `q h` | 54 | 56 | no → yes |
+| `q h` with 24 extra links | 366 | 368 | no → yes |
+
+Before the correction, the short wrapper exposed the pin at 55 units.
+With 24 links the 16-step prefix missed it even at 100,000 units. The
+corrected root identifies the use of `p` independently of the replay of
+`w ()` in `h`. The tests also cover aliases, competing pins, a maximum
+typed label, stale identities, retries and evidence after graph destruction.
+
+The [allocation test](../../glia/frontend/tests/conflict_allocation.rs)
+injects one failure at each commit request on the test thread. On the base,
+failure at request seven replaced a known conflict with `Allocation` after
+eight steps. Now the first five requests fund admission. Failures at
+requests six through eight preserve `Conflict` with 1, 4 and 8 steps
+respectively on the pinned native toolchain.
+
+On ARM64 macOS, 77 native tests, one doctest, 35 structural fixtures and
+48 ordinary Cell cases passed. The [Cell probe](../../tests/glia/parser/src/effects.rs)
+checks a pin beyond the proof prefix, admission failure, rollback and retry.
+The component grew from 207,215 to 208,650 bytes, SHA-256
+`09f943a6b67b60315a485d6ccacd8f8b65272f7b92348fd1ee72df4ba562b403`.
+
+| Case | Charged work | Fuel lower bound | Pages | Peak requested bytes |
+|---|---:|---:|---:|---:|
+| combined | 1,703,925 | 539,706,979 | 469 | 27,025,942 |
+| conflict | 917,517 | 172,947,398 | 202 | 9,983,086 |
+| allocation | 655,362 | 99,142,415 | 202 | 9,978,760 |
+| scheme | 507,998 | 141,175,733 | 118 | 5,253,556 |
+
+The combined peak increased by 278,968 requested bytes over 2c.2.
+These controls cover graph operations and recoverable failures. Integrated
+inference, whole-compiler resource accounting, diagnostic guarantees under
+interruption and production P3 Cell qualification remain open.

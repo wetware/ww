@@ -214,11 +214,14 @@ pub fn run(case: &str) -> Result<u32, Error> {
                     };
                     assert_eq!(proof.label.name(), "output");
                     assert_eq!(proof.primary.span, 4..5);
+                    let pin = proof.pin().unwrap();
+                    assert_eq!(pin.origin.span, 3..4);
+                    assert!(!pin.multiple);
                     assert!(proof.truncated);
                 }
                 "work" => assert_eq!(tx.commit(), Err(Error::WorkLimit)),
                 "allocation" => {
-                    // The first allocation at commit reserves solver scratch.
+                    // Refuse the mandatory label reservation before propagation.
                     super::FAIL_NEXT.store(true, super::Relaxed);
                     assert_eq!(tx.commit(), Err(Error::Allocation));
                 }
