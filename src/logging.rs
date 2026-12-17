@@ -4,6 +4,7 @@
 //! Listener events also expose the transport-reported local endpoint.
 use std::{error::Error, fmt};
 
+use nu_ansi_term::{Color, Style};
 use serde_json::{json, Map, Value};
 use tracing::{
     field::{Field, Visit},
@@ -367,7 +368,7 @@ where
         let mut output = if self.json {
             record.to_string()
         } else {
-            compact(&record, self.ansi)
+            compact_within_limit(&record, self.ansi)
         };
         if output.len() > MAX_RECORD_BYTES - 1 {
             record["fields"] =
@@ -392,7 +393,7 @@ pub(crate) fn bounded_metadata(value: &str) -> String {
 }
 
 // Render operator summaries from the same validated fields used by JSON.
-fn compact_summary(fields: &Value) -> Option<String> {
+fn compact_summary(fields: &Value) -> Option<(&str, &'static str)> {
     if fields["event_code"].as_u64()? != rpc::observability::EventCode::HostListening as u64 {
         return None;
     }
@@ -407,53 +408,101 @@ fn compact_summary(fields: &Value) -> Option<String> {
         "swarm" if addr.contains("/tcp/") => "swarm TCP",
         _ => return None,
     };
-    Some(format!("listening on {addr} ({kind})"))
+    Some((addr, kind))
+}
+
+fn compact_within_limit(record: &Value, ansi: bool) -> String {
+    let output = compact(record, ansi);
+    // Keep the byte limit and the same visible content as plain compact output.
+    if ansi && output.len() >= MAX_RECORD_BYTES {
+        return compact(record, false);
+    }
+    output
 }
 
 fn compact(record: &Value, ansi: bool) -> String {
     use fmt::Write;
-    let (bold, reset) = if ansi {
-        ("\x1b[1m", "\x1b[0m")
-    } else {
-        ("", "")
-    };
+
+    let plain = Style::default();
+    let faint = if ansi { plain.dimmed() } else { plain };
+    let (dim, reset) = (faint.prefix(), faint.suffix());
     let level = record["level"].as_str().unwrap();
+    let level_style = if ansi {
+        match level {
+            "ERROR" => Color::LightRed.normal(),
+            "WARN" => Color::LightYellow.normal(),
+            "INFO" => Color::LightGreen.normal(),
+            "TRACE" => faint,
+            _ => plain,
+        }
+    } else {
+        plain
+    };
+    let level = level_style.paint(level);
     let fields = &record["fields"];
-    if let Some(summary) = compact_summary(fields) {
+    if let Some((addr, kind)) = compact_summary(fields) {
         let category = fields["category"].as_str().unwrap();
-        return format!("[{category}][{bold}{level}{reset}] {summary}");
+        return format!("{dim}[{category}][{reset}{level}{dim}]{reset} listening on {addr} {dim}({kind}){reset}");
     }
-    let mut text = format!(
-        "{} {bold}{level}{reset}",
-        record["timestamp"].as_str().unwrap()
-    );
-    let _ = write!(
-        text,
-        " {}:{}: ",
-        record["target"].as_str().unwrap(),
-        record["line"]
-    );
+    let timestamp = record["timestamp"].as_str().unwrap();
+    let target = record["target"].as_str().unwrap();
+    let line = &record["line"];
+    let mut text = format!("{dim}{timestamp}{reset} {level} {dim}{target}:{line}:{reset} ");
     if let Some(span) = record.get("span") {
         let _ = write!(text, "{}{{", span["name"].as_str().unwrap());
         for (name, value) in span.as_object().unwrap() {
             if name != "name" {
-                let _ = write!(text, "{name}={value} ");
+                write_compact_attribute(&mut text, faint, ansi, name, value);
+                text.push(' ');
             }
         }
         text.push_str("} ");
     }
-    text.push_str(record["fields"]["message"].as_str().unwrap());
-    for (name, value) in record["fields"].as_object().unwrap() {
+    text.push_str(fields["message"].as_str().unwrap());
+    for (name, value) in fields.as_object().unwrap() {
         if name != "message" {
-            let _ = write!(text, " {name}={value}");
+            text.push(' ');
+            write_compact_attribute(&mut text, faint, ansi, name, value);
         }
     }
     text
 }
 
+fn write_compact_attribute(text: &mut String, faint: Style, ansi: bool, name: &str, value: &Value) {
+    use fmt::Write;
+
+    // Fields::record_error is the only visitor that inserts object values.
+    let style = if ansi && value.is_object() {
+        Color::Red.normal()
+    } else {
+        Style::default()
+    };
+    let (dim, reset) = (faint.prefix(), faint.suffix());
+    let (value_prefix, value_suffix) = (style.prefix(), style.suffix());
+    let _ = write!(
+        text,
+        "{dim}{name}={reset}{value_prefix}{value}{value_suffix}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_uses_plain_text_when_ansi_would_exceed_the_record_limit() {
+        let mut record = json!({
+            "timestamp": "2026-01-01T00:00:00Z", "level": "INFO", "target": "ww", "line": 1,
+            "fields": {"message": "Host started", "count": 42}
+        });
+        let plain_len = compact(&record, false).len();
+        let padding = MAX_RECORD_BYTES - 1 - plain_len;
+        record["fields"]["message"] = format!("Host started{}", "x".repeat(padding)).into();
+        let plain = compact(&record, false);
+        assert_eq!(plain.len() + 1, MAX_RECORD_BYTES);
+        assert!(compact(&record, true).len() >= MAX_RECORD_BYTES);
+        assert_eq!(compact_within_limit(&record, true), plain);
+    }
 
     #[test]
     fn only_direct_ip_transport_endpoints_can_be_announced() {

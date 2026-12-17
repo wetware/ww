@@ -8678,6 +8678,7 @@ dependencies = [
  "libp2p",
  "libp2p-stream",
  "nix",
+ "nu-ansi-term",
  "rand 0.9.4",
  "rcgen",
  "release",
