@@ -89,6 +89,13 @@ async fn parser_cell() {
             Some(TerminalFuel::Exact(_) | TerminalFuel::NoLiveGrant) => settled,
             _ => panic!("missing fuel evidence for {case}"),
         };
+        let response = if mode == b'T' {
+            let (work, rest) = response.split_once(' ').unwrap();
+            println!("{case} {work}");
+            rest
+        } else {
+            &response
+        };
         let mut fields = response.trim_end().splitn(5, ' ');
         let mut number = || fields.next().unwrap().parse::<usize>().unwrap();
         let limits = (number(), number());
@@ -104,6 +111,9 @@ async fn parser_cell() {
         limits
     };
 
+    for case in ["stages", "aliases", "deep", "shared", "cycle", "exhaust"] {
+        run(case, b'T', case, "ok").await;
+    }
     let (size, tokens) = run(
         "small",
         b'F',

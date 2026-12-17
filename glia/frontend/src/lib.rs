@@ -1,9 +1,10 @@
-//! Glia first-command syntax. Parse each input separately. All spans are
+//! Glia first-command frontend. Parse each input separately. All spans are
 //! half-open UTF-8 byte ranges in the corresponding source string.
 
 mod lexer;
 mod parser;
 mod syntax;
+pub mod types;
 
 pub use parser::{parse_file, parse_phrase, parse_prelude, SOURCE_BYTES, TOKEN_BUDGET};
 pub use syntax::*;
