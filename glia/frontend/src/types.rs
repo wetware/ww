@@ -3,8 +3,8 @@
 mod effects;
 use effects::EffectRow;
 pub use effects::{
-    Conflict, Label, Origin, Reason, Step, MAX_EQUALITIES, MAX_EVIDENCE, MAX_LABELS,
-    MAX_LABEL_BYTES, MAX_ROWS,
+    Conflict, Label, Labels, Origin, Reason, RowExpr, Step, MAX_EQUALITIES, MAX_EVIDENCE,
+    MAX_LABELS, MAX_LABEL_BYTES, MAX_ROWS,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -19,7 +19,7 @@ pub struct Ty {
 }
 
 /// Identity in the checker's row table. No identity denotes purity by default.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Row {
     index: u32,
     birth: u32,

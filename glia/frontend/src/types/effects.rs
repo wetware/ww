@@ -91,14 +91,70 @@ enum Kind {
     Union(u32, u32, Origin),
 }
 
+/// One layer of a retained expression, independent of any satisfying assignment.
+pub enum RowExpr<'a> {
+    Unknown,
+    Fixed(Labels<'a>, &'a Origin),
+    Union(Row, Row, &'a Origin),
+}
+
+/// Borrowed members of a fixed set, in unspecified order.
+pub struct Labels<'a> {
+    vocabulary: &'a [Label],
+    remaining: u32,
+}
+
+impl<'a> Iterator for Labels<'a> {
+    type Item = &'a Label;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let index = self.remaining.trailing_zeros();
+        self.remaining &= self.remaining - 1;
+        Some(&self.vocabulary[index as usize])
+    }
+}
+
 impl Transaction<'_> {
-    pub(super) fn row(&self, id: Row) -> Result<(), Error> {
+    pub(super) fn row(&self, id: Row) -> Result<&EffectRow, Error> {
         self.graph
             .rows
             .get(id.index as usize)
             .filter(|row| row.birth == id.birth)
-            .map(|_| ())
             .ok_or(Error::InvalidHandle)
+    }
+
+    /// Charge one step for the row and prepay one per distinct label.
+    /// Callers following unions can deduplicate by Row before inspecting.
+    pub fn inspect(&mut self, id: Row) -> Result<RowExpr<'_>, Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            if let Kind::Fixed(set, _) = tx.row(id)?.kind {
+                charge(tx.work, set.count_ones() as usize)?;
+            }
+            Ok(())
+        })?;
+
+        // Union creation validated both earlier rows. Rollback cannot remove
+        // either while retaining the union. Each has its own birth stamp.
+        let rows = &self.graph.rows;
+        let operand = |index: u32| Row {
+            index,
+            birth: rows[index as usize].birth,
+        };
+        Ok(match &rows[id.index as usize].kind {
+            Kind::Unknown => RowExpr::Unknown,
+            Kind::Fixed(set, origin) => RowExpr::Fixed(
+                Labels {
+                    vocabulary: &self.graph.labels,
+                    remaining: *set,
+                },
+                origin,
+            ),
+            Kind::Union(a, b, origin) => RowExpr::Union(operand(*a), operand(*b), origin),
+        })
     }
 
     fn add_row(&mut self, kind: Kind) -> Result<Row, Error> {
