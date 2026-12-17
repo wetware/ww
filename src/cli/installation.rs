@@ -448,6 +448,86 @@ fn record_image(receipt: &mut Receipt, files: &BTreeMap<String, Vec<u8>>) {
     }
 }
 
+// Only an authenticated first install may issue this grant. A retry or
+// reinstall must never transfer it to a newly configured caller or Host.
+const WELCOME_GRANT: &str = "welcome-grant.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WelcomeGrant {
+    host: String,
+    recipient: String,
+    kernel_blake3: String,
+    welcome_blake3: String,
+}
+
+impl WelcomeGrant {
+    pub(super) fn read(root: &Path) -> Result<Option<Self>> {
+        let Some(record) = durable::read_record(&root.join(WELCOME_GRANT))? else {
+            return Ok(None);
+        };
+        durable::directory(root)?;
+        let grant = serde_json::from_slice(&record).context("invalid welcome-grant.json")?;
+        Ok(Some(grant))
+    }
+
+    pub(super) fn address(&self) -> Result<String> {
+        let peer = self.host.parse::<libp2p::PeerId>()?;
+        Ok(format!("/ip4/127.0.0.1/tcp/2025/p2p/{peer}"))
+    }
+
+    pub(super) async fn authorize(
+        bootstrap: ww::kernel::Bootstrap,
+        peer: libp2p::PeerId,
+        client: &ww::ipfs::HttpClient,
+        root: cid::Cid,
+    ) -> Result<ww::kernel::Bootstrap> {
+        // Never complete a partial operator grant with installer defaults.
+        if std::env::var_os("WW_COMMAND_RECIPIENT").is_some()
+            || std::env::var_os("WW_COMMAND_IMAGE").is_some()
+        {
+            return Ok(bootstrap);
+        }
+        let Some(home) = dirs::home_dir() else {
+            return Ok(bootstrap);
+        };
+        let installation = home.join(".ww");
+        let Some(grant) = Self::read(&installation)? else {
+            return Ok(bootstrap);
+        };
+        if grant.host != peer.to_string() {
+            return Ok(bootstrap);
+        }
+        // Incomplete installs and changed images cannot activate a stale grant.
+        let receipt = Receipt::load(&installation)?;
+        if receipt.additional.get(WELCOME) != Some(&grant.welcome_blake3)
+            || receipt.hashes[1] != grant.kernel_blake3
+        {
+            return Ok(bootstrap);
+        }
+        // PID0 opens the image under this immutable root. Checking the
+        // installed file alone would miss replacements in a higher layer.
+        use ww::cell::image::{read_verified_path, CompositionError};
+        let bytes = match read_verified_path(client, root, "bin/welcome.wasm").await {
+            Ok(bytes) => bytes,
+            Err(error) => match error.downcast_ref::<CompositionError>() {
+                Some(CompositionError::MissingPath(_) | CompositionError::SelectedDirectory) => {
+                    return Ok(bootstrap);
+                }
+                _ => return Err(error),
+            },
+        };
+        if digest(&bytes) != grant.welcome_blake3 {
+            return Ok(bootstrap);
+        }
+        let mut public = [0; 32];
+        hex::decode_to_slice(grant.recipient, &mut public).context("invalid welcome recipient")?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&public)?;
+        ensure!(!key.is_weak(), "weak welcome recipient");
+        Ok(bootstrap.with_welcome(root, grant.kernel_blake3, key))
+    }
+}
+
 pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine HOME")?;
     let lock = MutationLock::acquire(&home)?;
@@ -635,13 +715,40 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
             .or(args.bootstrap_release),
     )?;
     let caller_verifying_key = command_caller(&root, key.as_ref(), &mut changed_paths, args.check)?;
+    let grant_path = root.join(WELCOME_GRANT);
+    let issue_welcome = state.is_none()
+        && next.additional.contains_key(WELCOME)
+        && !durable::exists(&root.join("command-host"))?
+        && !durable::exists(&grant_path)?;
+    if issue_welcome {
+        changed_paths.push(grant_path.clone());
+    }
     if !args.check {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&root)?;
-        if key.is_none() {
-            persist_identity(&identity, &ww::keys::generate()?)?;
+        let host = match key {
+            Some(key) => key,
+            None => {
+                let key = ww::keys::generate()?;
+                persist_identity(&identity, &key)?;
+                key
+            }
+        };
+        if issue_welcome {
+            let grant = WelcomeGrant {
+                host: ww::keys::to_libp2p(&host)?
+                    .public()
+                    .to_peer_id()
+                    .to_string(),
+                recipient: caller_verifying_key
+                    .clone()
+                    .context("missing installed caller")?,
+                kernel_blake3: next.hashes[1].clone(),
+                welcome_blake3: next.additional[WELCOME].clone(),
+            };
+            create_private_file(&grant_path, &serde_json::to_vec(&grant)?)?;
         }
         if next.version == 1 && next.complete {
             next = migrate(&root, state.as_ref().context("missing receipt")?)?;
@@ -709,7 +816,98 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
     Ok(())
 }
 
-// The first-install trial only creates a missing startup file, never replaces one.
+const PATH_LINE: &str = "case \":$PATH:\" in *\":$HOME/.ww/bin:\"*) ;; *) export PATH=\"$HOME/.ww/bin:$PATH\" ;; esac # Wetware PATH\n";
+
+// Keep the startup file's inode, permissions and existing bytes. Check the
+// append descriptor against the regular, user-owned file opened without links.
+fn append_zsh_path(path: &Path) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let input = durable::open_read(path)?;
+    let mut output = std::fs::OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    output.try_lock().context("lock startup file")?;
+    let checked = input.metadata()?;
+    let target = output.metadata()?;
+    ensure!(
+        (target.dev(), target.ino()) == (checked.dev(), checked.ino())
+            && target.nlink() == 1
+            && target.mode() & 0o7222 == 0o200,
+        "unsafe startup file"
+    );
+
+    let mut reader = BufReader::new(input);
+    let mut line = Vec::new();
+    let mut terminated = true;
+    let legacy = PATH_LINE.replace("$PATH:", "${PATH}:");
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        terminated = line.ends_with(b"\n");
+        let text = line.trim_ascii_end();
+        if text == PATH_LINE.trim_end().as_bytes() || text == legacy.trim_end().as_bytes() {
+            return Ok(());
+        }
+    }
+
+    let addition = if terminated {
+        PATH_LINE.to_owned()
+    } else {
+        format!("\n{PATH_LINE}")
+    };
+    let written = output.write(addition.as_bytes())?;
+    if written != addition.len() {
+        if output.metadata()?.len() == target.len() + written as u64 {
+            output.set_len(target.len())?;
+        }
+        anyhow::bail!("incomplete startup file write");
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
+#[test]
+fn existing_zsh_path_is_appended_once() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".zshrc");
+    std::fs::write(&path, "# personal settings").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    append_zsh_path(&path).unwrap();
+    append_zsh_path(&path).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("# personal settings\n{PATH_LINE}")
+    );
+    assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o640);
+}
+
+#[test]
+fn unsafe_zsh_files_are_preserved() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".zshrc");
+    let link = dir.path().join("link");
+    std::fs::write(&path, "unchanged").unwrap();
+    for mode in [0o666, 0o400, 0o4600] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(append_zsh_path(&path).is_err());
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&path, &link).unwrap();
+    assert!(append_zsh_path(&link).is_err());
+    std::fs::hard_link(&path, dir.path().join("hard")).unwrap();
+    assert!(append_zsh_path(&path).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "unchanged");
+}
+
 fn offer_path(home: &Path) -> Result<()> {
     use std::{
         env,
@@ -741,7 +939,11 @@ fn offer_path(home: &Path) -> Result<()> {
         "unexpected home path"
     );
     durable::directory(home)?;
-    ensure!(!durable::exists(&path)?, "preserved existing {file}");
+    let existing = durable::exists(&path)?;
+    ensure!(
+        !existing || (cfg!(target_os = "macos") && file == ".zshrc"),
+        "preserved existing {file}"
+    );
     let mut tty = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -778,7 +980,11 @@ fn offer_path(home: &Path) -> Result<()> {
     let count = tty.read(&mut answer)?;
     let answer = std::str::from_utf8(&answer[..count])?.trim();
     if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
-        create_private_file(&path,b"case \":$PATH:\" in *\":$HOME/.ww/bin:\"*) ;; *) export PATH=\"$HOME/.ww/bin:$PATH\" ;; esac # Wetware PATH\n")?;
+        if existing {
+            append_zsh_path(&path)?;
+        } else {
+            create_private_file(&path, PATH_LINE.as_bytes())?;
+        }
         writeln!(tty, "Open a new terminal to use ww by name.")?;
     }
     Ok(())

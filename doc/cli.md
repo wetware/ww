@@ -62,7 +62,12 @@ ww run SOURCE [ARG...]
 
 On Unix, run one WASI P3 command Cell on an already-running Host. The stock kernel
 can serve an image-bound `Executor` to one provisioned recipient per boot.
-Ordinary `ww boot` leaves the command service disabled.
+A fresh preview install with the bundled welcome Cell and no saved Host pin
+provides a [local welcome grant](installation.md). Run `ww boot` and then
+`ww run welcome` in another terminal. Without a grant the service stays disabled.
+
+The following steps configure an explicit grant. Setting either grant variable
+disables the default. Supply both variables together.
 
 **Identify the caller.** The preview installer creates a separate caller key
 and prints its public **Caller verifying key**. To see the public key again,
@@ -99,7 +104,8 @@ Both `command-host` and `command-identity` contain one line of UTF-8 text.
 `command-identity` stores only the key path. These settings grant no access to a Cell. The operator
 must provision the recipient and image on the Host. For a single invocation,
 `WW_COMMAND_HOST` and `WW_COMMAND_IDENTITY` each override the corresponding
-file. An invalid override fails without falling back to the file.
+file. The CLI uses the installer pin only if both `WW_COMMAND_HOST` and
+`~/.ww/command-host` are absent. An invalid setting fails without fallback.
 
 ```sh
 printf 'input' | ww run ./program.wasm --verbose
@@ -143,7 +149,7 @@ of the mapping from a network locator to those bytes is outside this mode.
 the Host can instead pass a fresh connected Unix stream socket in
 `WW_EXECUTOR_FD` (descriptor 3 or higher). The parent serves the scoped
 session as a two-party Cap’n Proto `Membrane` bootstrap. The CLI still checks
-the Host pin from `WW_COMMAND_HOST` or `~/.ww/command-host`. It skips the
+the Host pin. It skips the
 recipient key lookup. The parent closes its copy of the client
 endpoint after spawning the CLI. The CLI takes ownership of the inherited
 descriptor. Host authentication for this handoff depends on the parent. A

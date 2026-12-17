@@ -53,7 +53,7 @@ class HostInstall(unittest.TestCase):
         self.assertEqual(check.returncode, 0, check.stderr)
         plan = json.loads(check.stdout)
         self.assertNotIn('caller_verifying_key', plan)
-        for path in (caller, setting):
+        for path in (caller, setting, root / "welcome-grant.json"):
             self.assertIn(str(path), plan['changed_paths'])
             self.assertFalse(path.exists())
         first = self.install('--json', umask=0)
@@ -63,7 +63,12 @@ class HostInstall(unittest.TestCase):
         self.assertNotEqual(caller.read_bytes(), (root / 'identity').read_bytes())
         self.assertEqual(setting.read_text(), str(caller) + '\n')
         self.assertFalse((root / 'command-host').exists())
-        for path in (caller, setting):
+        grant = json.loads((root / 'welcome-grant.json').read_text())
+        receipt = json.loads((root / 'installation.json').read_text())
+        self.assertEqual(grant['recipient'], public)
+        self.assertEqual(grant['kernel_blake3'], receipt['fhs']['kernel'])
+        self.assertEqual(grant['welcome_blake3'], receipt['fhs']['welcome'])
+        for path in (caller, setting, root / "welcome-grant.json"):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         before = self.snapshot()
         second = self.install()
@@ -97,6 +102,7 @@ class HostInstall(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['caller_verifying_key'], public)
         self.assertFalse((root / 'command-recipient').exists())
+        self.assertFalse((root / 'welcome-grant.json').exists())
         for name, data in before.items():
             self.assertEqual((self.home / name).read_bytes(), data)
 
@@ -147,6 +153,7 @@ class HostInstall(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         receipt = json.loads((self.home / '.ww/installation.json').read_text())
         self.assertNotIn('welcome', receipt['fhs'])
+        self.assertFalse((self.home / '.ww/welcome-grant.json').exists())
         self.assertEqual(welcome.read_bytes(), b'operator data')
 
     def test_existing_group_writable_directory_is_preserved_and_refused(self):

@@ -26,56 +26,35 @@ beyond the standard command grant.
 
 ## Run the bundled welcome Cell
 
-Use an installation with the named-command CLI, the matching kernel and
-`~/.ww/fhs/bin/welcome.wasm`. Keep Kubo running. Stop any quickstart Host
-that uses the same identity. The preview installer creates separate Host and
-caller identities. It grants no launch access. For the [v0.2.0 release](first-host.md),
-use the [local file walkthrough](#get-the-demo-cell).
+Use a fresh preview installation with Kubo running. The public
+[v0.2.0 release](first-host.md) needs the [local file walkthrough](#get-the-demo-cell).
 
-In terminal 1, replace `HEX` with the 64 hex digits from **Caller verifying key**
-in the installation output. To display the public key again, run
-`"$HOME/.ww/bin/ww" install --check`. Repeat the grant at each boot.
+On macOS with Zsh, enable the preview installer prompt with
+`WW_CONFIGURE_PATH=1 sh` on the receiving side of the installer pipeline.
+At `Add Wetware to your shell PATH? [y/N]`, type `y` and press Enter.
+Wait for the installer to finish. Open a new terminal and run
 
 ```sh
-export PATH="$HOME/.ww/bin:$PATH"
-WW_COMMAND_RECIPIENT=HEX WW_COMMAND_IMAGE=/bin/welcome.wasm \
-  ww boot --listen /ip4/127.0.0.1/tcp/32125 \
-  --with-http-admin 127.0.0.1:32126 --http-listen 127.0.0.1:32180
+ww boot
 ```
 
-Wait for **this boot** to report `[kernel][INFO] ready`. On a trusted local
-machine, read the Peer ID from the admin listener you just started. If the
-port was already in use, stop here and choose free ports. For a remote
-Host, obtain the Peer ID from the operator over a trusted channel.
-
-In terminal 2, save the Host pin once. The installer already saved the
-caller key path. Keep existing settings if they point to the same Host.
-
-```sh
-export PATH="$HOME/.ww/bin:$PATH"
-(
-  set -eC
-  umask 077
-  peer=$(curl -fsS http://127.0.0.1:32126/host/id)
-  test -n "$peer"
-  printf '%s\n' "/ip4/127.0.0.1/tcp/32125/p2p/$peer" > "$HOME/.ww/command-host"
-)
-```
-
-In any directory, run the command. If you previously exported
-`WW_COMMAND_HOST` or `WW_COMMAND_IDENTITY`, unset them to use the saved defaults.
+Wait for `[kernel][INFO] ready`. Leave the Host running.
+In a second new terminal, run
 
 ```sh
 ww run welcome
 echo $?
 ```
 
-Expect the banner above, the same Peer ID and exit status `0`. The updated
+The installer pins the local Host and grants the installed caller access
+only to the bundled welcome Cell. Restarting the Host reuses this grant.
+[Explicit settings](../cli.md#ww-run) take precedence.
+
+Expect the banner above with your Host Peer ID and exit status `0`. The updated
 CLI and welcome Cell use color automatically on a terminal. Run
 `NO_COLOR=1 ww run welcome` to keep the alembic without styling. Redirecting
 stdout to a file or pipe removes the markers and styling. The Cell still
-accepts `--color` for compatibility. Check that
-`curl -fsS http://127.0.0.1:32180/status` still reports `"status":"ok"`.
+accepts `--color` for compatibility.
 Use Ctrl-C in terminal 1 to stop the Host.
 
 ## Get the demo Cell
