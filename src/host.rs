@@ -459,6 +459,10 @@ fn is_lan_ip(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod listener_tests;
 
+// Compile the store in isolation until Finder and stream dials share its selector.
+#[cfg(test)]
+mod peer_store;
+
 mod relays;
 
 async fn reconcile_listener_event<B: libp2p::swarm::NetworkBehaviour>(

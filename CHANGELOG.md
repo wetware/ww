@@ -206,6 +206,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Enable libp2p peer-store and test bounded peer address selection in isolation.
+  Host discovery and stream dialing remain unchanged.
+
 - Add a test-only ARM64 bootstrap for fresh installs without Python.
   The public installer and its verifier pins remain unchanged.
 - On macOS, the preview installer can add `~/.ww/bin` to an existing
