@@ -86,9 +86,8 @@ fn identity_and_unit_command_have_source_derived_judgments() {
             assert_eq!(definition.span, id.span);
             assert_eq!(body.scope, Some(id_binding.id));
             assert_eq!(id_binding.span, id.binder.span);
-            let BindingKind::Function { parameter: Some(x) } = id_binding.kind else {
-                panic!()
-            };
+            assert!(matches!(id_binding.kind, BindingKind::Function { .. }));
+            let x = a.parameters(id_binding.id).unwrap()[0].binding.unwrap();
             let x_fact = a.fact(id.body).unwrap();
             assert_eq!(x_fact.scope, Some(x));
             let x_use = graph.instance(x_fact.reference.unwrap()).unwrap();
@@ -114,7 +113,7 @@ fn identity_and_unit_command_have_source_derived_judgments() {
                     panic!()
                 };
                 let fact = a.fact(expr).unwrap();
-                let call = fact.application.unwrap();
+                let (_, call) = a.stages(expr).unwrap().next().unwrap();
                 let callee = a.fact(name).unwrap();
                 assert_eq!(call.callee, callee.judgment);
                 assert_eq!(

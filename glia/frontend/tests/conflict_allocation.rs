@@ -738,6 +738,7 @@ fn source_analysis_retries_every_post_parse_allocation_and_work_cutoff() {
 
     for source in [
         include_str!("fixtures/identity.glia"),
+        include_str!("fixtures/apply.glia"),
         "let pass f = let call x = f x in call () let main () = ()",
     ] {
         // The parser has its own storage controls. Count the identical parse
