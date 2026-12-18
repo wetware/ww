@@ -120,7 +120,6 @@ impl NatPolicyState {
 struct NatTransitionActions {
     set_status: NatReachability,
     kad_mode: kad::Mode,
-    try_reserve_relay: bool,
 }
 
 fn actions_for_nat_transition(transition: NatTransition) -> NatTransitionActions {
@@ -128,12 +127,10 @@ fn actions_for_nat_transition(transition: NatTransition) -> NatTransitionActions
         NatReachability::Public => NatTransitionActions {
             set_status: NatReachability::Public,
             kad_mode: kad::Mode::Server,
-            try_reserve_relay: false,
         },
         NatReachability::Private => NatTransitionActions {
             set_status: NatReachability::Private,
             kad_mode: kad::Mode::Client,
-            try_reserve_relay: true,
         },
         NatReachability::Unknown => NatTransitionActions {
             set_status: NatReachability::Unknown,
@@ -142,7 +139,6 @@ fn actions_for_nat_transition(transition: NatTransition) -> NatTransitionActions
             } else {
                 kad::Mode::Server
             },
-            try_reserve_relay: false,
         },
     }
 }
@@ -463,14 +459,15 @@ fn is_lan_ip(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod listener_tests;
 
-/// Return only explicit circuit expiries for relay reservation accounting.
+mod relays;
+
 async fn reconcile_listener_event<B: libp2p::swarm::NetworkBehaviour>(
     swarm: &mut libp2p::Swarm<B>,
     network_state: &NetworkState,
     logs: &mut crate::logging::SwarmListeners,
     behaviour_confirmed: &mut HashSet<Multiaddr>,
     event: SwarmEvent<B::ToSwarm>,
-) -> Option<Multiaddr> {
+) {
     match event {
         SwarmEvent::NewListenAddr {
             listener_id,
@@ -493,9 +490,6 @@ async fn reconcile_listener_event<B: libp2p::swarm::NetworkBehaviour>(
         } => {
             logs.expired(listener_id, &address);
             remove_if_unowned(swarm, network_state, behaviour_confirmed, &address).await;
-            if is_circuit_addr(&address) {
-                return Some(address);
-            }
         }
         SwarmEvent::ListenerClosed { addresses, .. } => {
             for address in addresses {
@@ -512,7 +506,6 @@ async fn reconcile_listener_event<B: libp2p::swarm::NetworkBehaviour>(
         }
         _ => {}
     }
-    None
 }
 
 async fn remove_if_unowned<B: libp2p::swarm::NetworkBehaviour>(
@@ -813,16 +806,7 @@ impl Net {
 
         // --- NAT traversal state ---
         let mut nat_policy = NatPolicyState::new();
-        let mut active_relay_reservations: usize = 0;
-        let mut inflight_relay_requests: usize = 0;
-        // Relay reservation attempts not yet confirmed by ReservationReqAccepted.
-        // Keyed by relay peer id so we can unwind inflight counters on terminal
-        // failures (e.g. outgoing dial error / connection close before accept).
-        let mut pending_relay_attempts: HashMap<PeerId, usize> = HashMap::new();
-        // Relay-capable peers discovered via Identify but not yet reserved.
-        let mut relay_candidates: Vec<(PeerId, Multiaddr)> = Vec::new();
-        // Peers already seen as relay candidates (dedup).
-        let mut seen_relay_peers: HashSet<PeerId> = HashSet::new();
+        let mut relays = relays::Relays::default();
 
         // Local UDS admin discovery has been removed. Runtime discovery now
         // relies on libp2p mechanisms and direct multiaddr dialing paths.
@@ -909,36 +893,24 @@ impl Net {
                         routed_peers.remove(&request_id);
                     }
                 }
+                relay = relays.next(nat_policy.status()) => {
+                    relay.reserve(&mut self.swarm);
+                }
                 event = self.swarm.select_next_some() => {
+                    relays.on_event(&event);
                     match event {
                         event @ (SwarmEvent::NewListenAddr { .. }
                             | SwarmEvent::ExpiredListenAddr { .. }
                             | SwarmEvent::ListenerClosed { .. }
                             | SwarmEvent::ExternalAddrConfirmed { .. }
                             | SwarmEvent::ExternalAddrExpired { .. }) => {
-                            if let Some(address) = reconcile_listener_event(
+                            reconcile_listener_event(
                                 &mut self.swarm,
                                 &network_state,
                                 &mut self.listener_logs,
                                 &mut behaviour_confirmed,
                                 event,
-                            ).await {
-                                active_relay_reservations =
-                                    active_relay_reservations.saturating_sub(1);
-                                tracing::info!(
-                                    %address,
-                                    active = active_relay_reservations,
-                                    "Relay reservation expired"
-                                );
-                                // Try to replace the expired reservation.
-                                try_reserve_relay(
-                                    &mut relay_candidates,
-                                    &mut active_relay_reservations,
-                                    &mut inflight_relay_requests,
-                                    &mut pending_relay_attempts,
-                                    &mut self.swarm,
-                                );
-                            }
+                            ).await;
                         }
                         SwarmEvent::ConnectionEstablished { peer_id, .. } => {
                             connected_peers.insert(peer_id);
@@ -963,11 +935,6 @@ impl Net {
                             network_state
                                 .set_connected_peer_count(connected_peers.len())
                                 .await;
-                            clear_pending_relay_attempts(
-                                peer_id,
-                                &mut inflight_relay_requests,
-                                &mut pending_relay_attempts,
-                            );
                         }
                         SwarmEvent::OutgoingConnectionError {
                             peer_id: Some(peer_id),
@@ -979,11 +946,6 @@ impl Net {
                                     let _ = sender.send(Err(error.to_string()));
                                 }
                             }
-                            clear_pending_relay_attempts(
-                                peer_id,
-                                &mut inflight_relay_requests,
-                                &mut pending_relay_attempts,
-                            );
                         }
                         // Classify new peer addresses into the correct DHT.
                         SwarmEvent::NewExternalAddrOfPeer { peer_id, address } => {
@@ -1080,22 +1042,6 @@ impl Net {
                         SwarmEvent::Behaviour(BehaviourEvent::KadLan(ref ev)) => {
                             tracing::debug!("LAN Kad event: {ev:?}");
                         }
-                        // --- Identify: relay discovery ---
-                        SwarmEvent::Behaviour(BehaviourEvent::Identify(
-                            libp2p::identify::Event::Received { peer_id, info, .. },
-                        )) => {
-                            handle_identify_received(
-                                peer_id, &info,
-                                nat_policy.status(),
-                                &mut active_relay_reservations,
-                                &mut inflight_relay_requests,
-                                &mut pending_relay_attempts,
-                                &mut relay_candidates,
-                                &mut seen_relay_peers,
-                                &mut self.swarm,
-                            );
-                        }
-                        SwarmEvent::Behaviour(BehaviourEvent::Identify(_)) => {}
                         // --- AutoNAT v2: supplementary probes ---
                         SwarmEvent::Behaviour(BehaviourEvent::AutonatV2(ev)) => {
                             let success = ev.result.is_ok();
@@ -1125,41 +1071,9 @@ impl Net {
                                 );
                                 network_state.set_nat_status(actions.set_status).await;
                                 self.swarm.behaviour_mut().kad.set_mode(Some(actions.kad_mode));
-                                if actions.try_reserve_relay {
-                                    try_reserve_relay(
-                                        &mut relay_candidates,
-                                        &mut active_relay_reservations,
-                                        &mut inflight_relay_requests,
-                                        &mut pending_relay_attempts,
-                                        &mut self.swarm,
-                                    );
-                                }
                             }
                         }
                         // --- Relay client ---
-                        SwarmEvent::Behaviour(BehaviourEvent::RelayClient(
-                            libp2p::relay::client::Event::ReservationReqAccepted {
-                                relay_peer_id,
-                                renewal,
-                                ..
-                            },
-                        )) => {
-                            clear_pending_relay_attempts(
-                                relay_peer_id,
-                                &mut inflight_relay_requests,
-                                &mut pending_relay_attempts,
-                            );
-                            if !renewal {
-                                active_relay_reservations =
-                                    active_relay_reservations.saturating_add(1);
-                            }
-                            tracing::info!(
-                                relay = %relay_peer_id,
-                                renewal,
-                                active = active_relay_reservations,
-                                "Relay reservation accepted"
-                            );
-                        }
                         SwarmEvent::Behaviour(BehaviourEvent::RelayClient(ev)) => {
                             tracing::debug!("Relay client event: {ev:?}");
                         }
@@ -1778,133 +1692,6 @@ fn cleanup_query(
 fn is_circuit_addr(addr: &Multiaddr) -> bool {
     use libp2p::multiaddr::Protocol;
     addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
-}
-
-/// Handle Identify Received events: discover relay-capable peers.
-#[allow(clippy::too_many_arguments)]
-fn handle_identify_received(
-    peer_id: PeerId,
-    info: &libp2p::identify::Info,
-    nat_status: NatReachability,
-    active_relay_reservations: &mut usize,
-    inflight_relay_requests: &mut usize,
-    pending_relay_attempts: &mut HashMap<PeerId, usize>,
-    relay_candidates: &mut Vec<(PeerId, Multiaddr)>,
-    seen_relay_peers: &mut HashSet<PeerId>,
-    swarm: &mut libp2p::swarm::Swarm<Behaviour>,
-) {
-    // Check if this peer can serve as a relay.
-    if !is_relay_capable(&info.protocols) {
-        return;
-    }
-
-    // Deduplicate: skip peers we've already seen.
-    if !seen_relay_peers.insert(peer_id) {
-        return;
-    }
-
-    tracing::debug!(peer = %peer_id, "Discovered relay-capable peer");
-
-    // Build the relay address from the peer's listen addresses.
-    // Pick the first non-LAN address (or any address as fallback).
-    let relay_addr = info
-        .listen_addrs
-        .iter()
-        .find(|a| !is_lan_addr(a))
-        .or_else(|| info.listen_addrs.first());
-
-    let Some(base_addr) = relay_addr else {
-        tracing::debug!(peer = %peer_id, "Relay-capable peer has no addresses");
-        return;
-    };
-
-    let circuit_addr = base_addr
-        .clone()
-        .with(libp2p::multiaddr::Protocol::P2p(peer_id))
-        .with(libp2p::multiaddr::Protocol::P2pCircuit);
-
-    // If we're known-public, just track the candidate for later.
-    if nat_status == NatReachability::Public {
-        relay_candidates.push((peer_id, circuit_addr));
-        return;
-    }
-
-    // Try to reserve if we're NATted or status is unknown.
-    // Count both active and in-flight to avoid overshooting the cap.
-    if *active_relay_reservations + *inflight_relay_requests < MAX_RELAY_RESERVATIONS {
-        request_relay_reservation(
-            peer_id,
-            circuit_addr.clone(),
-            inflight_relay_requests,
-            pending_relay_attempts,
-            swarm,
-        );
-    } else {
-        // Save for later in case a reservation expires.
-        relay_candidates.push((peer_id, circuit_addr));
-    }
-}
-
-/// Try to reserve relay slots from accumulated candidates.
-fn try_reserve_relay(
-    relay_candidates: &mut Vec<(PeerId, Multiaddr)>,
-    active_relay_reservations: &mut usize,
-    inflight_relay_requests: &mut usize,
-    pending_relay_attempts: &mut HashMap<PeerId, usize>,
-    swarm: &mut libp2p::swarm::Swarm<Behaviour>,
-) {
-    while *active_relay_reservations + *inflight_relay_requests < MAX_RELAY_RESERVATIONS {
-        let Some((peer_id, circuit_addr)) = relay_candidates.pop() else {
-            break;
-        };
-        request_relay_reservation(
-            peer_id,
-            circuit_addr,
-            inflight_relay_requests,
-            pending_relay_attempts,
-            swarm,
-        );
-    }
-}
-
-fn request_relay_reservation(
-    peer_id: PeerId,
-    circuit_addr: Multiaddr,
-    inflight_relay_requests: &mut usize,
-    pending_relay_attempts: &mut HashMap<PeerId, usize>,
-    swarm: &mut libp2p::swarm::Swarm<Behaviour>,
-) {
-    tracing::info!(
-        relay = %peer_id,
-        addr = %circuit_addr,
-        "Requesting relay reservation"
-    );
-    if let Err(e) = swarm.listen_on(circuit_addr) {
-        tracing::warn!(
-            relay = %peer_id,
-            error = %e,
-            "Failed to request relay reservation"
-        );
-    } else {
-        *inflight_relay_requests += 1;
-        *pending_relay_attempts.entry(peer_id).or_insert(0) += 1;
-    }
-}
-
-fn clear_pending_relay_attempts(
-    peer_id: PeerId,
-    inflight_relay_requests: &mut usize,
-    pending_relay_attempts: &mut HashMap<PeerId, usize>,
-) {
-    if let Some(count) = pending_relay_attempts.remove(&peer_id) {
-        *inflight_relay_requests = inflight_relay_requests.saturating_sub(count);
-        tracing::info!(
-            relay = %peer_id,
-            cleared = count,
-            inflight = *inflight_relay_requests,
-            "Cleared pending relay attempts"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -2604,7 +2391,6 @@ mod tests {
             NatTransitionActions {
                 set_status: NatReachability::Public,
                 kad_mode: kad::Mode::Server,
-                try_reserve_relay: false,
             }
         );
     }
@@ -2620,22 +2406,7 @@ mod tests {
             NatTransitionActions {
                 set_status: NatReachability::Private,
                 kad_mode: kad::Mode::Client,
-                try_reserve_relay: true,
             }
         );
-    }
-
-    #[test]
-    fn test_clear_pending_relay_attempts_unwinds_inflight() {
-        let peer: PeerId = "12D3KooWJ3qM19qUUj8JdT9kPEg6VZLoes6eexfUYd6Xn7SPrf8n"
-            .parse()
-            .unwrap();
-        let mut inflight = 3usize;
-        let mut pending = HashMap::new();
-        pending.insert(peer, 2usize);
-
-        clear_pending_relay_attempts(peer, &mut inflight, &mut pending);
-        assert_eq!(inflight, 1);
-        assert!(!pending.contains_key(&peer));
     }
 }
