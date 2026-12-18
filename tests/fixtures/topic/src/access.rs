@@ -79,6 +79,7 @@ async fn scopes(membrane: Membrane, extras: system::Extras<'_>) -> capnp::Result
     assert_eq!(left.next().await.unwrap(), b"A");
     assert_eq!(right.next().await.unwrap(), b"B");
     first.cancel_request().send().promise.await?;
+    assert_eq!(left.next().await, None, "unexpected trailing delivery");
 
     // Each subsequent graft triggers a fixture-controlled revocation.
     let again = membrane.graft_request().send().promise.await?;
@@ -99,6 +100,7 @@ async fn scopes(membrane: Membrane, extras: system::Extras<'_>) -> capnp::Result
     publish(&b, b"B survives").await?;
     assert_eq!(right.next().await.unwrap(), b"B survives");
     second.cancel_request().send().promise.await?;
+    assert_eq!(right.next().await, None, "unexpected trailing delivery");
     membrane.graft_request().send().promise.await?;
     revoked(publish(&b, b"revoked").await);
     publish(&sibling, b"still live").await?;
@@ -154,6 +156,7 @@ pub(super) async fn run(membrane: Membrane, role: &str) -> capnp::Result<()> {
             assert_eq!(rx.next().await.unwrap(), b"forwarder");
             assert_eq!(rx.next().await.unwrap(), b"delegate");
             handle.cancel_request().send().promise.await?;
+            assert_eq!(rx.next().await, None, "unexpected trailing delivery");
         }
         "forwarder" => {
             let relay = topic.cast_to::<relay::Client>();

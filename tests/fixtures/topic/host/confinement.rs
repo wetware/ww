@@ -53,6 +53,23 @@ fn grant(client: Client, keys: &[MethodKey], guard: Rc<RevocationGuard>) -> Clie
     membrane_with_guarded_handoff(client, Rc::new(policy))
 }
 
+// Observe the decision without changing the existing method policy.
+struct NameOnly {
+    policy: Allowlist,
+    publish: MethodKey,
+    denials: Cell<usize>,
+}
+
+impl enforcement::Policy for NameOnly {
+    fn check(&self, interface: u64, method: u16) -> capnp::Result<()> {
+        let result = self.policy.check(interface, method);
+        if result.is_err() && self.publish == MethodKey::new(interface, method) {
+            self.denials.update(|n| n + 1);
+        }
+        result
+    }
+}
+
 struct Grants {
     caps: Vec<(&'static str, Client)>,
     // The test harness retires one preselected grant on each repeated graft.
@@ -153,8 +170,15 @@ async fn restrictions(executor: executor::Client) -> capnp::Result<()> {
     let publish = key(publisher::Client::publish_request);
     let subscribe = key(Subscriber::subscribe_request);
     let cancel = key(subscription::Client::cancel_request);
-    let descriptive = grant(raw.client.clone(), &[name], RevocationGuard::new());
+    let observer = Rc::new(NameOnly {
+        policy: Allowlist::new().allow(name.interface_id, name.method_id),
+        publish,
+        denials: Cell::new(0),
+    });
+    let descriptive = membrane_with_guarded_handoff(raw.client.clone(), observer.clone());
     probe(&executor, "name-only", vec![("grant", descriptive)], vec![]).await?;
+    // One generated streaming send and one request awaiting an RPC result.
+    assert_eq!(observer.denials.get(), 2);
     assert!(server.trace.borrow().is_empty());
     assert_eq!(server.subscriptions.get(), 0);
 
@@ -191,6 +215,7 @@ async fn restrictions(executor: executor::Client) -> capnp::Result<()> {
         }
     )?;
     assert!(server.payload.consumer.borrow().is_none());
+    assert_eq!(server.payload.cancel_calls.get(), 1);
     assert!(guard.is_revoked());
     assert_eq!(server.names.get(), 1);
     assert_eq!(server.subscriptions.get(), 1);
@@ -230,6 +255,7 @@ async fn scopes(executor: executor::Client) -> capnp::Result<()> {
         assert_eq!(topic.names.get(), 1);
         assert_eq!(topic.subscriptions.get(), 1);
         assert!(topic.payload.consumer.borrow().is_none());
+        assert_eq!(topic.payload.cancel_calls.get(), 1);
     }
     assert_eq!(
         *a.trace.borrow(),

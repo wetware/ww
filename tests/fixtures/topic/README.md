@@ -58,7 +58,8 @@ Every call returns the same grant. The timeout only detects a stalled test.
 3. The Frame Cell checks all four messages and sequence numbers 0–3.
    It awaits cancellation before joining the final barrier. The Payload
    Cell stays alive through this barrier. The harness checks the dispatch
-   targets for every publication, both empty slots and all three exit codes.
+   targets for every publication, one cancellation per slot, both empty
+   slots and all three exit codes.
 
 This test covers controlled, non-overloaded delivery. It does not qualify
 loss, slow consumers, queue budgets, automatic teardown or epoch retirement.
@@ -86,6 +87,7 @@ delegation test. Neither test starts a network service.
   pipelined references.
 * Two distinct `Topic(Payload)` servers returned `same`. Both combined
   grants published and subscribed. Each callback received its own bytes.
+  The Cells check for extra messages until each callback is released.
   After the first revocation, the second grant still published and
   delivered. A separate publish-only grant on the first server worked
   after each revocation. A repeated graft returned the same revoked
@@ -107,7 +109,9 @@ cannot enforce a type brand or validate message contents.
 
 **Transport.** The name-only Cell tries a generated streaming publish.
 Completion can indicate available send capacity. The native trace checks
-that no publication reached the server. For an explicit verdict the
+that no publication reached the server. The policy observer counts exactly
+two denied publish attempts, including the streaming call. For an explicit
+verdict the
 [shared probes](src/confinement.rs) also send the generated publish request
 through its ordinary RPC hook and await the response. Permission checks
 require the denial marker and method key. Revocation checks require
@@ -118,5 +122,7 @@ restrictions on results and handoffs. The outbound policy does not narrow
 a caller-supplied callback. The Cell wraps its callback with a consume-only
 policy. The server separately wraps each returned handle with a cancel-only
 policy because a combined parent grant permits more methods. The tests
+count cancellation calls before the server checks whether the handle is
+still active. A revoked call must never reach that check. The Cells
 cancel registrations before revoking combined grants. Active registration
 cleanup, resource bounds, backpressure and epoch retirement remain open.

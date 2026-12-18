@@ -1,6 +1,7 @@
 //! In-memory Topic tests with ordinary P3 Cells.
 mod confinement;
 use capnp::{capability::Client, traits::Owned};
+use futures::FutureExt;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -12,12 +13,14 @@ use ww::system_capnp::{executor, membrane, process};
 
 struct Slot<T: Owned> {
     consumer: RefCell<Option<consumer::Client<T>>>,
+    cancel_calls: Rc<Cell<usize>>,
 }
 
 impl<T: Owned> Slot<T> {
     fn new() -> Rc<Self> {
         Rc::new(Self {
             consumer: RefCell::new(None),
+            cancel_calls: Rc::default(),
         })
     }
 }
@@ -37,7 +40,10 @@ impl<T: Owned + 'static> subscriber::Server<T> for Slot<T> {
         }
         *slot = Some(callback);
         drop(slot);
-        let handle: subscription::Client = capnp_rpc::new_client(Cancel(RefCell::new(Some(self))));
+        let handle: subscription::Client = capnp_rpc::new_client(Cancel {
+            calls: self.cancel_calls.clone(),
+            slot: RefCell::new(Some(self)),
+        });
         // The parent grant can include publish and subscribe. The handle
         // itself only needs cancel, even under a combined grant.
         let policy = enforcement::MethodProfile::new()
@@ -54,7 +60,10 @@ impl<T: Owned + 'static> subscriber::Server<T> for Slot<T> {
     }
 }
 
-struct Cancel<T: Owned>(RefCell<Option<Rc<Slot<T>>>>);
+struct Cancel<T: Owned> {
+    calls: Rc<Cell<usize>>,
+    slot: RefCell<Option<Rc<Slot<T>>>>,
+}
 
 impl<T: Owned + 'static> subscription::Server for Cancel<T> {
     async fn cancel(
@@ -62,7 +71,8 @@ impl<T: Owned + 'static> subscription::Server for Cancel<T> {
         _: subscription::CancelParams,
         _: subscription::CancelResults,
     ) -> capnp::Result<()> {
-        if let Some(slot) = self.0.take() {
+        self.calls.update(|n| n + 1);
+        if let Some(slot) = self.slot.take() {
             slot.consumer.take();
         }
         Ok(())
@@ -209,10 +219,10 @@ async fn check_exit(role: &str, process: &process::Client) -> capnp::Result<()> 
     Ok(())
 }
 
-async fn run(test: impl AsyncFnOnce(executor::Client) -> capnp::Result<()>) -> capnp::Result<()> {
+async fn check(test: impl AsyncFnOnce(executor::Client) -> capnp::Result<()>) {
     let artifact = std::env::var_os("TOPIC_WASM")
         .expect("run make -f Makefile -f tests/fixtures/topic/probe.mk topic-fanout");
-    let wasm = std::fs::read(artifact)?;
+    let wasm = std::fs::read(artifact).expect("read validated Topic component");
     let (owner, resources) = cache::HostFsOwner::start(
         tokio::runtime::Handle::current(),
         cache::HostLimits::default(),
@@ -220,22 +230,38 @@ async fn run(test: impl AsyncFnOnce(executor::Client) -> capnp::Result<()>) -> c
     .unwrap();
     let (_shutdown, rx) = watch::channel(());
     let pool = ww::services::ExecutorPool::new(1, rx, resources.clone());
-    let runtime = ww::launcher::create_runtime_client(
-        false,
-        authority::EpochGuard::fixed(authority::Epoch::zero()),
-        pool.runtime_engine(),
-        None,
-        ww::rpc::CachePolicy::Isolated,
-        resources,
-    );
-    let mut load = runtime.load_request();
-    load.get().set_wasm(&wasm);
-    let executor = load.send().promise.await?.get()?.get_executor()?;
+    // Drop the LocalSet and its RPC tasks before joining the pool, including
+    // on load failure, timeout or a failed assertion in a Cell probe.
+    let exercise = async {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let runtime = ww::launcher::create_runtime_client(
+                    false,
+                    authority::EpochGuard::fixed(authority::Epoch::zero()),
+                    pool.runtime_engine(),
+                    None,
+                    ww::rpc::CachePolicy::Isolated,
+                    resources,
+                );
+                let mut load = runtime.load_request();
+                load.get().set_wasm(&wasm);
+                let executor = load.send().promise.await?.get()?.get_executor()?;
 
-    let result = test(executor).await;
+                test(executor).await
+            })
+            .await
+    };
+    let outcome =
+        std::panic::AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(120), exercise))
+            .catch_unwind()
+            .await;
     pool.shutdown_and_join().await;
     owner.shutdown().await.unwrap();
-    result
+    match outcome {
+        Ok(result) => result.expect("Topic fixture timed out").unwrap(),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 async fn fanout(executor: executor::Client) -> capnp::Result<()> {
@@ -271,20 +297,12 @@ async fn fanout(executor: executor::Client) -> capnp::Result<()> {
     );
     assert!(topic.payload.consumer.borrow().is_none());
     assert!(topic.frame.consumer.borrow().is_none());
+    assert_eq!(topic.payload.cancel_calls.get(), 1);
+    assert_eq!(topic.frame.cancel_calls.get(), 1);
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn ordinary_cells_fan_out_then_cancel_one_subscriber() {
     check(fanout).await;
-}
-
-async fn check(test: impl AsyncFnOnce(executor::Client) -> capnp::Result<()>) {
-    tokio::time::timeout(
-        Duration::from_secs(120),
-        tokio::task::LocalSet::new().run_until(run(test)),
-    )
-    .await
-    .expect("Topic fixture timed out")
-    .unwrap();
 }
