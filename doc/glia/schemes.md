@@ -77,6 +77,59 @@ The caller retains source texts and must attach use sites to additional
 constraints and type mismatches. This bounded evidence does not reconstruct
 every nested use or every prior constraint.
 
+## Declaration-to-instance correspondence (2c.2b)
+
+The engineering base is `c3576660` on `glia/first-command`, the merge of
+[2c.2a](https://github.com/wetware/ww/pull/1051).
+[Integration Fast CI passed](https://github.com/wetware/ww/actions/runs/50175329865).
+
+Call [`Graph::correspondence`](../../glia/frontend/src/types/schemes/correspondence.rs)
+with a committed `InstanceId` and the caller's remaining work. The view borrows
+the graph and counter. `Graph::instance` identifies the use, its origin and
+the binding actually used. Follow `Graph::initializer` for direct alias targets
+and sites. The view's `declaration` identifies the original binding. Its
+`root` is the resolved handle at freeze time. Weak bindings and their aliases
+share the original type, have no frozen root and emit no mappings.
+
+- `visit` emits local types, local rows and obligations in that order. Each
+  group follows its own allocation order. Each type entry includes the frozen
+  shape. A child in that shape names a declaration handle. Repeated children
+  map to the same fresh handle within a use. A frozen variable stays visible
+  after `Transaction::resolve` reports unit or two uses unify.
+- `type_slot` and `row_slot` query exact declaration handles. `Fresh` includes
+  private witnesses and reconstructed unions. A shared handle must occur at
+  the frozen root, in a saved shape, as a local union operand or as an
+  equation endpoint. Shared fixed rows return `Fixed`. Other shared handles
+  return `Captured`. The scan stops at the first shared handle on each path.
+  An unused slot or a child reachable only beyond that boundary returns
+  `None`. Use `Transaction::inspect` on retained rows for ordered operands,
+  repeated operands, typed labels and origins.
+- Each `Obligation` pairs the declaration equation with its replay, including
+  the explicit pin bit, instance and zero-based ordinal in that declaration.
+  `trace` follows one ordinal from the selected use back through earlier
+  replays. The ordinal can change at each level. Equal spans or identical
+  equations do not identify a replay. An absent ordinal returns `false`.
+  The checker supplies no source application roles at this checkpoint.
+
+### Replay layout and lifetime
+
+Record the lengths of the type and row tables immediately before replay.
+For a fresh slot, add its allocation ordinal to the corresponding base and
+use the instance's transaction birth stamp. Types follow the saved plan
+forward. Rows follow it backwards. Replay allocates exactly once per saved
+slot with no interleaving in either table. The equality interval has one
+entry per original equation in forward order. Replay checks all three
+counts before publishing a use. Graph caps bound each index, range sum and
+work debit on wasm32. The counts alone cannot detect permutations.
+
+Committed tables are append-only. Moving a vector preserves indices.
+Refinement changes representatives and leaves the saved plan intact.
+Rollback truncates uses with their slots and retains buffer capacity.
+`InvalidHandle` rejects expired or foreign identities even after slot reuse.
+Extract borrowed evidence while the graph is live. A failed trial publishes
+no view. Its [owned conflict evidence](effects.md#mandatory-rejection-evidence-2c2a)
+survives graph destruction independently.
+
 ## Resources
 
 The [graph quotas](effects.md#resource-bounds) remain unchanged.
@@ -85,9 +138,12 @@ type shapes separately at `MAX_NODES` (131,072), and saved row handles at
 `MAX_ROWS` (65,536). Nested plans share those aggregate storage caps.
 `WorkLimit`, allocation and graph limits give no language verdict.
 
-The pinned wasm32 layouts add 108 bytes per binding, 44 per use, 36 per
-saved type and 8 per saved row. Together these four buffers can request
-24 MiB at their caps, before resize overlap. A declaration mark takes 20
+The two `u32` bases match Lincoln's eight additional bytes per use.
+`Use` grew from 64 to 72 bytes on ARM64 macOS and from 44 to 52 on wasm32.
+At the use cap the increase is 1 MiB, including capacity retained after
+rollback. The pinned wasm32 layouts also require 108 bytes per binding,
+36 per saved type and 8 per saved row. Together these four buffers can
+request 25 MiB at their caps, before resize overlap. A declaration mark takes 20
 bytes in the caller. Freeze uses one visit byte per graph type and row,
 plus the unifier's iterative traversal stack. Replay reserves 12 bytes per
 type and row allocated in the RHS interval, including unused slots and late
@@ -105,13 +161,26 @@ exponentially. The aggregate capacities plus the existing graph can exceed
 the checker planning allowance. Logical charges omit allocator movement,
 fragmentation, retained capacity and whole-compiler cleanup costs.
 
+Inspection uses constant stack space and allocates no buffers. The caller
+pays for any storage or processing in callbacks. Lookup costs one unit.
+For T local types, R local rows and E equations, `visit` prepays T + R + E.
+A valid slot query costs one validation plus a visit. Repeated queries can
+be quadratic. Prefer one visit for bulk inspection. `trace` costs one
+ordinal check and, for an existing path of D replay edges, 2 × (D + 1)
+range lookups. Each lookup takes at most 18 probes. A first pass charges
+for both passes and checks strictly decreasing equation indices through
+the terminal equation. The second pass emits the same immutable path.
+`WorkLimit` delivers no partial visit or trace. Retry with sufficient work.
+
 ## Checks and replay
 
 Run the [effect replay commands](effects.md#verification-and-replay) with
 the same toolchain. To isolate the reference and print expansion counts, run
 
 ```sh
-cargo test --locked -p glia-frontend --test schemes --test scheme_oracle -- --nocapture
+cargo test --locked -p glia-frontend --lib correspondence -- --nocapture
+cargo test --locked -p glia-frontend --test correspondence --test schemes --test scheme_oracle -- --nocapture
+cargo +nightly-2026-08-30 rustc --locked -p glia-frontend --lib --target wasm32-wasip3 -Zbuild-std=std,panic_abort -- -Zprint-type-sizes
 make test-glia-parser
 wc -c target/glia/parser.wasm
 ```
@@ -137,7 +206,7 @@ before solving under one 2,097,152-unit allowance per graph.
 | [867 bytes](../../glia/frontend/tests/fixtures/residual15.glia) | 13 | 49,094 | 604,234 |
 | [348 bytes](../../glia/frontend/tests/fixtures/pin348.glia) | 6 | 24,593 | 351,090 |
 
-On ARM64 macOS, 73 native tests, one doctest, 35 structural fixtures and
+At 2c.2 on ARM64 macOS, 73 native tests, one doctest, 35 structural fixtures and
 48 ordinary Cell cases passed. The [scheme case](../../tests/glia/parser/src/effects.rs)
 freezes 16,384 shared unions. A third use reaches `RowLimit`. After rollback,
 two instances admit opposite choices in the same graph. Setup, failure
@@ -146,18 +215,53 @@ of 138,632,651, 97 pages and 5,056,444 peak requested bytes. The entire
 probe component measured 207,215 bytes, SHA-256
 `41eb793256f675fe128bf4e1817c5fa6ad2b9a96badbc209ff51900a2489e32d`.
 
-Production qualification remains open for mandatory current and prior
-diagnostics, cumulative accounting, integrated physical row measurements,
-retained memory controls, actual integrated P3 Cells and differential
-checks of future optimizations against this reference. Lincoln reported
-a shell error after its combined campaign. Separate verification matched
-all 14 Cell summaries. A clean single invocation of that experimental
-harness remains outstanding.
+### Correspondence checks
+
+The [unit controls](../../glia/frontend/src/types/schemes/correspondence/tests.rs)
+compare reconstructed handles with the actual dense substitutions before
+replay drops them. They also check equation endpoints, origins and pin bits.
+Two uses share a transaction stamp with unrelated allocations between them.
+Separate assertions check omitted slots, late captures, sharing and live
+shapes before and after refinement. This instrumentation runs only in tests.
+
+The [nested controls](../../glia/frontend/tests/correspondence.rs) match
+Lincoln's depth of 257 uses. Each of two obligations costs 518 units
+including lookup. At 517 neither trace calls the visitor. A separate case
+puts identical equations before the inner use to change its ordinals.
+The [ordinary Cell](../../tests/glia/parser/src/effects.rs) visits one type,
+four rows and two equations. Lookup and visit exhaust seven units without
+output and succeed at eight.
+
+At 2c.2b on ARM64 macOS, 83 native tests, one doctest, 35 structural
+fixtures and 49 ordinary Cell cases passed. Both expansion controls above
+still returned `RowLimit` at the recorded levels, equality counts and work.
+The probe grew from 208,650 to 218,691 bytes including the new case.
+SHA-256 was `1d383e589531cad155bd042431b2b810e8dfe79c19c16943fbdb58c95cba793e`.
+
+| Cell case including setup and retries | Charged work | Fuel lower bound | Pages | Peak requested bytes |
+|---|---:|---:|---:|---:|
+| correspondence | 145 | 122,061 | 17 | 11,372 |
+| scheme | 507,998 | 141,176,079 | 118 | 5,253,588 |
+| combined | 1,703,925 | 539,706,949 | 469 | 27,025,942 |
+
+Lincoln subsequently reported a successful clean replay of the prior
+combined campaign with `./replay.sh --previous` after the original shell
+error. Production resource qualification remains open for integrated
+inference, physical row growth, retained capacity, cumulative work,
+diagnostics under interruption and actual integrated P3 Cells.
 
 ## Before factoring
 
-Checkpoint 2c.2b must make the correspondence between original obligations,
-frozen slot roles and fresh instance handles recoverable before any rewrite
-changes replay order. The current equality intervals and selected pin
-evidence alone cannot recover every nested substitution. Keep original
-obligations and ordered mappings available for that work.
+Checkpoint 2c.3 must preserve the original obligations, their order, pin
+bits, declaration and alias sites, distinct uses, frozen slot roles and
+sharing boundaries. Factoring a private witness can remove its slot and
+its equations. Interleaving, deduplication, compaction, merged replay or
+reordering can also invalidate the bases or equality intervals.
+
+Before changing that layout, supply an explicit mapping or audit another
+reconstruction against the reference. Account for each retained or removed
+slot and equation, including the relation between shared physical records
+and distinct logical occurrences. Never infer ownership from proximity.
+Decline a rewrite when required correspondence cannot be established.
+Limit any optional attribution to what the mapping supports. Compare
+admissions and evidence against the reference before qualifying a rewrite.

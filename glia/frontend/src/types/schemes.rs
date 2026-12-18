@@ -6,6 +6,10 @@ use super::{
 };
 use std::ops::Range;
 
+mod correspondence;
+use correspondence::Bases;
+pub use correspondence::{Correspondence, Mapping, Obligation, Slot};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingId {
     index: u32,
@@ -80,6 +84,7 @@ struct Plan {
 }
 
 struct Use {
+    bases: Bases,
     instance: Instance,
     equalities: Range<usize>,
 }
@@ -164,11 +169,14 @@ impl Graph {
     }
 
     pub fn instance(&self, id: InstanceId) -> Result<&Instance, Error> {
+        Ok(&self.checked_use(id)?.instance)
+    }
+
+    fn checked_use(&self, id: InstanceId) -> Result<&Use, Error> {
         self.schemes
             .uses
             .get(id.index as usize)
-            .map(|u| &u.instance)
-            .filter(|i| i.id == id)
+            .filter(|u| u.instance.id == id)
             .ok_or(Error::InvalidHandle)
     }
 }
@@ -436,8 +444,9 @@ impl Transaction<'_> {
             };
             let original = store.binding(store.binding(binding)?.original)?;
             let eq = tx.graph.constraints.len();
+            let bases = Bases::new(tx.graph);
             let ty = match original.plan.clone() {
-                Some(plan) => tx.replay(plan)?,
+                Some(plan) => tx.replay(&plan, bases)?,
                 None => original.judgment.ty,
             };
             let instance = Instance {
@@ -449,6 +458,7 @@ impl Transaction<'_> {
             push(
                 &mut tx.graph.schemes.uses,
                 Use {
+                    bases,
                     instance: instance.clone(),
                     equalities: eq..tx.graph.constraints.len(),
                 },
@@ -457,10 +467,11 @@ impl Transaction<'_> {
         })
     }
 
-    fn replay(&mut self, plan: Plan) -> Result<Ty, Error> {
+    fn replay(&mut self, plan: &Plan, bases: Bases) -> Result<Ty, Error> {
+        let start = self.graph.constraints.len();
         let mut rows = table(self.work, plan.local_rows.len(), None)?;
         let mut types = table(self.work, plan.local_types.len(), None)?;
-        for index in plan.rows.rev() {
+        for index in plan.rows.clone().rev() {
             let row = self.graph.schemes.rows[index];
             let fresh = match self.inspect(row)? {
                 RowExpr::Unknown => self.unknown()?,
@@ -477,7 +488,7 @@ impl Transaction<'_> {
             rows[row.index as usize - plan.local_rows.start] = Some(fresh);
         }
         let row = |r: Row| mapped(&rows, plan.local_rows.start, r.index, r);
-        for index in plan.equalities {
+        for index in plan.equalities.clone() {
             let eq = &self.graph.constraints[index];
             self.record_equality(
                 row(eq.left),
@@ -486,7 +497,7 @@ impl Transaction<'_> {
                 self.graph.pinned(index),
             )?;
         }
-        for index in plan.types {
+        for index in plan.types.clone() {
             let (id, shape) = self.graph.schemes.types[index];
             let ty = |t: Ty| mapped(&types, plan.local_types.start, t.index, t);
             let fresh = self.alloc(match shape {
@@ -505,6 +516,15 @@ impl Transaction<'_> {
             })?;
             types[id.index as usize - plan.local_types.start] = Some(fresh);
         }
+        // The reference layout requires one contiguous allocation per slot
+        // and one equation per obligation. Never publish a partial layout.
+        if !bases.complete(self.graph, plan)
+            || self.graph.constraints.len() - start != plan.equalities.len()
+        {
+            return Err(Error::InvalidHandle);
+        }
+        #[cfg(test)]
+        bases.check_substitutions(self, plan, &types, &rows);
         Ok(mapped(
             &types,
             plan.local_types.start,
