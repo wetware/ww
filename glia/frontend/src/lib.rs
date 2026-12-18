@@ -2,6 +2,9 @@
 //! half-open UTF-8 byte ranges in the corresponding source string.
 
 pub mod analysis;
+// The first production consumer will be command specialization.
+#[cfg_attr(not(test), allow(dead_code))]
+mod ir;
 mod lexer;
 mod parser;
 mod syntax;

@@ -1,0 +1,94 @@
+//! Checked expressions before specialization. Only the builder reads syntax
+//! and analysis facts. The committed graph owns all types, rows and uses.
+use crate::types::{BindingId, Graph, Instance, Judgment, Origin, Row};
+use crate::Span;
+
+mod build;
+#[cfg(test)]
+mod tests;
+
+pub(crate) struct Program<'a> {
+    pub source: &'a str,
+    pub revision: u32,
+    pub graph: &'a Graph,
+    pub entry: BindingId,
+    definitions: Vec<Definition>,
+    top_level: usize,
+    nodes: Vec<Node<'a>>,
+}
+
+impl<'a> Program<'a> {
+    /// Initialize these in order, then invoke entry once.
+    pub fn roots(&self) -> &[Definition] {
+        &self.definitions[..self.top_level]
+    }
+
+    pub fn local(&self, id: Local) -> &Definition {
+        &self.definitions[id.0]
+    }
+
+    pub fn node(&self, id: Id) -> &Node<'a> {
+        &self.nodes[id.0]
+    }
+}
+
+// Indices are local to a program. Storage order has no execution semantics.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Id(usize);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Local(usize);
+
+pub(crate) struct Definition {
+    /// Graph::initializer supplies the binder span and declaration judgment.
+    pub binding: BindingId,
+    pub span: Span,
+    pub discard: bool,
+    pub kind: Initializer,
+    pub body: Id,
+}
+
+pub(crate) enum Initializer {
+    /// Delay the body. None denotes the unit pattern. A discarded
+    /// parameter still has a binding identity.
+    Function {
+        parameter: Option<BindingId>,
+        span: Span,
+    },
+    /// Share the target's scheme or weak type. Keep the RHS occurrence too.
+    Alias(BindingId),
+    /// Evaluate once, even for an unused or discarded binding.
+    Value,
+}
+
+pub(crate) struct Node<'a> {
+    pub span: Span,
+    pub scope: Option<BindingId>,
+    pub judgment: Judgment,
+    pub op: Op<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Op<'a> {
+    Unit,
+    Integer(i32),
+    Reference(&'a Instance),
+    Group(Id),
+    /// Initialize the binding before evaluating the continuation.
+    Let(Local, Id),
+    /// Evaluate callee, evaluate argument, invoke. Preserve the checker's
+    /// latent operand even when a different arrow won a type merge.
+    Apply {
+        callee: Id,
+        argument: Id,
+        latent: Row,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Unsupported(Origin),
+    InconsistentAnalysis(Origin),
+    WorkLimit,
+    Allocation,
+}
