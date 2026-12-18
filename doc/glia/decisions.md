@@ -73,6 +73,23 @@ Revisit the mixed adapter if frontends cannot share a cursor or a real
 parser shows a material cost for caller buffering. The [frontend contract](frontend-contract.md#stdin-lowering)
 records the remaining #1012 and #866 obligations.
 
+## Pipelines and streams
+
+The [language contract](README.md#pipelines-and-incremental-io) applies
+equally to command and shell expressions. Preserve input-first forward
+application, data-last library conventions, explicit capabilities, incremental
+demand and strict UTF-8. Prefer source-backed algorithms. Keep the existing
+first-command and installed compiler checkpoints unchanged.
+
+| Question | Decision or evidence required |
+|---|---|
+| Forward application | [#1135](https://github.com/wetware/ww/issues/1135) checks order and failure traces separately from type and effect judgments. |
+| Consumption | [#1136](https://github.com/wetware/ww/issues/1136) compares pull cursors, persistent streams and folds before choosing representation and latent-effect encoding. Include a retained alias and early termination. |
+| Binary output | [#1012](https://github.com/wetware/ww/issues/1012) compares byte construction and buffering under the existing ABI. Keep indexing and buffer lifetime decisions open. |
+| Text | [#1137](https://github.com/wetware/ww/issues/1137) qualifies decoding across arbitrary splits and defines record boundaries before naming public helpers. |
+| Shell | [#871](https://github.com/wetware/ww/issues/871) separates prompt input and program input and qualifies persistent consumption. |
+| Library | [#1101](https://github.com/wetware/ww/issues/1101) selects the R3 core. [#1099](https://github.com/wetware/ww/issues/1099) shares copy, substring filter, word count and hex probes across profiles. These probes confer no release commitment on individual APIs. |
+
 ## Later decisions
 
 #871 owns the policy for evaluation failure after successful checking. The [session contract](frontend-contract.md) records the recommendation for review. #866/#870 own the public names of checked arithmetic operations and their failure alternatives. #873 owns handler and cancellation details beyond the specified cases, including duplicate-resume diagnostics.
