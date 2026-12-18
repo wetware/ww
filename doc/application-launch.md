@@ -1,11 +1,23 @@
 # Provisioned application launch
 
-This document records the approved contract for stock `ww run`.
+Stock `ww run` resolves UnixFS executable operands. Provisioned launch is the
+planned extension for Cells that need operator-provisioned authority.
 The [remote Executor fixture](../tests/fixtures/remote-executor/README.md#package-bound-supervisor-provisioning)
 exercises package admission and capability delegation under test PID0.
-Stock `ww run` does not yet expose the application launch path.
 
-## Request and admission
+## Operand resolution in stock `ww run`
+
+`main.wasm` is the directory entry-point convention. The CLI selects it when
+the operand resolves to a UnixFS directory. An explicit `main.wasm` file
+uses ordinary file resolution. Both forms use the same execution and
+authorization checks as any other executable file.
+
+When `app` is a directory, `/ipfs/CID/app` and `/ipfs/CID/app/main.wasm` both
+retain `CID` as the immutable root and `app/main.wasm` as the relative
+executable path. They pass identical guest arguments, including `argv[0]`.
+See [`ww run`](cli.md#ww-run) for argument forwarding.
+
+## Planned provisioned launch request and admission
 
 The CLI authenticates the Host against its configured identity and uses the
 existing Terminal challenge and recipient key proof. The session exposes an application-level
@@ -25,10 +37,7 @@ interface ApplicationLauncher {
 The CLI sends the immutable UnixFS package root CID, a relative executable
 path within that package and the application argument vector. Equivalent
 source spellings yield the same package and entry point and the same guest
-arguments. When `app` is a directory, `/ipfs/CID/app` and
-`/ipfs/CID/app/main.wasm` both retain `CID` as the root and `app/main.wasm` as
-the relative executable path.
-The session binds the request to the authenticated recipient and
+arguments. The session binds the request to the authenticated recipient and
 current epoch. The CLI supplies no recipient assertion or child `Membrane`.
 
 The provisioner selects an operator binding for the authenticated recipient,
@@ -92,11 +101,12 @@ by name and refuses launch. The application can diagnose missing capabilities
 in its graft for requirements it checks itself. A declaration of a requirement
 never creates the corresponding capability.
 
-Existing named commands and single-file grants retain the
-[`command.executor` path](cli.md#ww-run). Once the CLI selects the application
-launch path, denial ends the invocation. Directory resolution belongs to
-[#1068](https://github.com/wetware/ww/issues/1068). Stock integration and the
-packaged demonstration belong to [#1069](https://github.com/wetware/ww/issues/1069)
+Stock `ww run` checks the existing [`command.executor` grant](cli.md#ww-run)
+for named commands, explicit file operands, and directory operands. In the
+planned provisioned launch flow, a denial ends the invocation. The trusted
+provisioner selects operator-granted authority and constructs the child
+`Membrane`. Stock provisioned launch integration and the packaged
+demonstration belong to [#1069](https://github.com/wetware/ww/issues/1069)
 under [#1057](https://github.com/wetware/ww/issues/1057).
 
 ## Fixture evidence

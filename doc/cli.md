@@ -135,6 +135,7 @@ to a local file. See [Run the bundled welcome Cell](tutorials/run-command.md#run
 For explicit sources, use a local regular file, a bare CID,
 `/ipfs/CID[/path]`, or `/ipns/NAME[/path]`. Use `./` to select a local
 CID-shaped filename. A UnixFS directory selects its immediate `main.wasm`.
+An explicit `main.wasm` file uses ordinary file resolution and command grants.
 For example, `ww run /ipfs/CID --namespace lab` and
 `ww run /ipfs/CID/main.wasm --namespace lab` select the same executable and
 pass `--namespace` and `lab` to the Cell. A missing entry or a directory at
