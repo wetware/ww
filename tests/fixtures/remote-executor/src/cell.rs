@@ -18,6 +18,22 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let grant = membrane.graft_request().send().promise.await?;
     let grant = grant.get()?;
+    if let [role, root] = args.as_slice() {
+        if role == "supervise" {
+            let bytes = std::fs::read(format!("/ipfs/{root}/worker.wasm")).map_err(failed)?;
+            if !grant.has_runtime() {
+                println!("missing Runtime grant");
+                return Ok(());
+            }
+            let mut load = grant.get_runtime()?.load_request();
+            load.get().set_wasm(&bytes);
+            let worker = load.send().promise.await?.get()?.get_executor()?;
+            let child = spawn_worker(&worker).await?;
+            check_output(&child, b"remote worker\x00\xff\n", 37).await?;
+            println!("worker stdout and exit 37 verified");
+            return Ok(());
+        }
+    }
     if grant.has_runtime() || grant.has_identity() {
         return Err(failed("ordinary Cell received Runtime or Identity"));
     }
@@ -274,6 +290,23 @@ async fn check_worker(
     expected: &[u8],
     expected_code: i32,
 ) -> capnp::Result<()> {
+    let stdout = check_output(child, expected, expected_code).await?;
+    expect_denied(
+        "Process.bootstrap",
+        child.bootstrap_request().send().promise.await,
+    )?;
+    expect_denied(
+        "ByteStream.close",
+        stdout.close_request().send().promise.await,
+    )?;
+    Ok(())
+}
+
+async fn check_output(
+    child: &process::Client,
+    expected: &[u8],
+    expected_code: i32,
+) -> capnp::Result<byte_stream::Client> {
     let stdout = child
         .stdout_request()
         .send()
@@ -318,13 +351,5 @@ async fn check_worker(
             "worker exit code {code}, expected {expected_code}"
         )));
     }
-    expect_denied(
-        "Process.bootstrap",
-        child.bootstrap_request().send().promise.await,
-    )?;
-    expect_denied(
-        "ByteStream.close",
-        stdout.close_request().send().promise.await,
-    )?;
-    Ok(())
+    Ok(stdout)
 }

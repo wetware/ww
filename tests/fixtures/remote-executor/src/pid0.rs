@@ -28,12 +28,78 @@ enum Config {
         #[serde(default)]
         lifetime_io: bool,
     },
+    Supervisor {
+        provisioned: PackageLaunch,
+        substituted: PackageLaunch,
+        bytecode_cid: String,
+    },
     Login {
         peer: String,
         expected_cid: String,
         expected_status: String,
         job_prefix: Option<String>,
     },
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct PackageLaunch {
+    recipient: String,
+    root: String,
+    entry: String,
+}
+
+struct SupervisorGrant {
+    peer_id: Vec<u8>,
+    runtime: Option<runtime::Client>,
+}
+
+impl membrane::Server for SupervisorGrant {
+    async fn graft(
+        self: Rc<Self>,
+        _: membrane::GraftParams,
+        mut results: membrane::GraftResults,
+    ) -> capnp::Result<()> {
+        let mut grant = results.get();
+        grant.set_peer_id(&self.peer_id);
+        if let Some(runtime) = &self.runtime {
+            grant.set_runtime(runtime.clone());
+        }
+        Ok(())
+    }
+}
+
+async fn launch_supervisor(
+    root_membrane: &Membrane,
+    provisioned: &PackageLaunch,
+    requested: &PackageLaunch,
+    bytecode_cid: &str,
+    grant_runtime: bool,
+) -> capnp::Result<Option<process::Client>> {
+    // Fixture config supplies the recipient assertion and canonical root.
+    if provisioned != requested {
+        return Ok(None);
+    }
+    let graft = root_membrane.graft_request().send().promise.await?;
+    let graft = graft.get()?;
+    let runtime = graft.get_runtime()?;
+    let entry = format!("/ipfs/{}/{}", provisioned.root, provisioned.entry);
+    let main = load(&runtime, Path::new(&entry)).await?;
+    let identity = main.bytecode_cid_request().send().promise.await?;
+    if identity.get()?.get_cid()?.to_str()? != bytecode_cid {
+        return Err(failed("supervisor bytecode CID mismatch"));
+    }
+
+    let mut spawn = main.spawn_request();
+    let mut params = spawn.get();
+    params.set_membrane(capnp_rpc::new_client(SupervisorGrant {
+        peer_id: graft.get_peer_id()?.to_vec(),
+        runtime: grant_runtime.then_some(runtime),
+    }));
+    let mut args = params.init_args(3);
+    args.set(0, provisioned.entry.as_str());
+    args.set(1, "supervise");
+    args.set(2, provisioned.root.as_str());
+    Ok(Some(spawn.send().promise.await?.get()?.get_process()?))
 }
 
 struct ChildGrant {
@@ -127,6 +193,7 @@ async fn spawn_probe(
             args.extend(job_prefix);
             (VatGrant::Login(vat.get_dialer()?, signer), args, false)
         }
+        Config::Supervisor { .. } => return Err(failed("unexpected supervisor config")),
     };
     let child: Membrane = capnp_rpc::new_client(ChildGrant {
         peer_id: grant.get_peer_id()?.to_vec(),
@@ -166,6 +233,18 @@ async fn read_report(child: &process::Client) -> capnp::Result<String> {
     Err(failed("probe report exceeds 4096 bytes"))
 }
 
+async fn keep_publisher(child: Option<process::Client>) -> capnp::Result<()> {
+    if let Some(child) = child {
+        // PID0 retains the owning Process while A serves requests.
+        let response = child.wait_request().send().promise.await?;
+        return Err(failed(format!(
+            "publisher exited {}",
+            response.get()?.get_exit_code()
+        )));
+    }
+    Ok(())
+}
+
 static SESSION: Mutex<Option<system::PreparedSession>> = Mutex::new(None);
 
 impl Guest for Probe {
@@ -175,6 +254,32 @@ impl Guest for Probe {
             let root = Path::new(&root);
             let config = std::fs::read(root.join("etc/remote-executor.json"))?;
             let config: Config = serde_json::from_slice(&config).map_err(failed)?;
+            if let Config::Supervisor { provisioned, substituted, bytecode_cid } = &config {
+                if launch_supervisor(&membrane, provisioned, substituted, bytecode_cid, true)
+                    .await?
+                    .is_some()
+                {
+                    return Err(failed("substituted package received a launch grant"));
+                }
+
+                for (grant_runtime, expected) in [
+                    (true, "worker stdout and exit 37 verified\n"),
+                    (false, "missing Runtime grant\n"),
+                ] {
+                    let child = launch_supervisor(
+                        &membrane, provisioned, provisioned, bytecode_cid, grant_runtime,
+                    )
+                    .await?
+                    .ok_or_else(|| failed("authorized package denied"))?;
+                    let report = read_report(&child).await?;
+                    let status = child.wait_request().send().promise.await?.get()?.get_exit_code();
+                    if report != expected || status != 0 {
+                        return Err(failed(format!("supervisor exited {status}: {report:?}")));
+                    }
+                    print!("{report}");
+                }
+                return Ok(keep_publisher(None));
+            }
             let disconnect = matches!(&config, Config::Login { expected_status, .. } if expected_status == "disconnect");
             let (child, publisher) = spawn_probe(membrane, root, config).await?;
             let report = read_report(&child).await?;
@@ -195,17 +300,7 @@ impl Guest for Probe {
                 }
             }
             print!("{report}");
-            Ok(async move {
-                if publisher {
-                    // PID0 retains the owning Process while A serves requests.
-                    let response = child.wait_request().send().promise.await?;
-                    return Err(failed(format!(
-                        "publisher exited {}",
-                        response.get()?.get_exit_code()
-                    )));
-                }
-                Ok(())
-            })
+            Ok(keep_publisher(publisher.then_some(child)))
         })
         .await
         .map_err(|error| BootError {

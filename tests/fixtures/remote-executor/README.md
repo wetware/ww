@@ -197,3 +197,40 @@ An Anchor that must keep a Cell alive after its submitter disconnects needs
 to hold its own owning `Process` reference independently of the submitter's
 vat. A derived stream, an exit observation or instance metadata carries no
 ownership.
+
+## Package-bound supervisor provisioning
+
+The `package_bound_supervisor` test covers checkpoint 1 of
+[wetware/ww#1059](https://github.com/wetware/ww/issues/1059).
+Select that test by adding `package_bound_supervisor` before `--` in the
+Cargo command above. The native harness imports two UnixFS packages into
+the disposable Kubo daemon and boots a single Host. The packages contain
+identical `main.wasm` bytes and different sibling workers. The harness
+checks distinct root and worker CIDs and a shared executable file CID.
+
+Test PID0 is the trusted launching parent. It compares the requested
+recipient, immutable package root CID and entry point with the provisioned
+tuple for package A before it constructs the supervisor's `Membrane`.
+The harness supplies the recipient for the test. The test does not perform
+recipient authentication. The root CID identifies the package tree.
+The UnixFS file CID identifies its executable file object.
+`Executor.bytecodeCid` identifies the loaded bytes as a CIDv1/raw/BLAKE3-256
+value. Matching executable bytes across roots does not authorize package B.
+
+For package A, test PID0 supplies the checked package root as configuration
+and explicitly grants `Runtime`. The ordinary Rust supervisor reads the
+sibling via WASI at `/ipfs/<root>/worker.wasm`, calls `Runtime.load` and
+spawns through the returned `Executor`. The supervisor retains the owning
+`Process` through stdout EOF and `Process.wait`. It checks the exact
+bytes `remote worker\x00\xff\n` and exit status 37. The test also
+rejects package B before grant construction and exercises the supervisor
+with `Runtime` withheld. That supervisor still reads the sibling and reports
+the absent grant before calling `Runtime.load`. The harness observes exactly
+three launches across the cases, two supervisors and one worker.
+
+The checked tuple controls launch grant selection. The shared pinset cache
+can still serve other available content by known CID. A path or package CID
+carries no launch permission. `Runtime.load` accepts compatible component
+bytes from any source available to the supervisor. An image-bound
+`Executor` permits spawns of one loaded component. The fixture leaves
+service authority and delegation to an Anchor for checkpoint 2.
