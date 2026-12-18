@@ -30,30 +30,77 @@ async fn publish(
     serve.send().promise.await.unwrap();
 }
 
+type Terminal = auth_capnp::terminal::Client<system_capnp::membrane::Owned>;
+
+async fn open_terminal(
+    dial: &mut libp2p_stream::Control,
+    peer: libp2p::PeerId,
+    protocol: libp2p::StreamProtocol,
+) -> (ManagedRpc, Terminal) {
+    let stream = dial.open_stream(peer, protocol).await.unwrap();
+    let (reader, writer) = stream.split();
+    let network = VatNetwork::new(reader, writer, Side::Client, Default::default());
+    let mut rpc = RpcSystem::new(Box::new(network), None);
+    let terminal = rpc.bootstrap(Side::Server);
+    (ManagedRpc::spawn(rpc), terminal)
+}
+
+async fn login(
+    terminal: &Terminal,
+    signer: &auth_capnp::signer::Client,
+) -> capnp::Result<Option<system_capnp::membrane::Client>> {
+    let mut login = terminal.login_request();
+    login.get().set_signer(signer.clone());
+    let reply = login.send().promise.await?;
+    let result = reply.get()?;
+    match result.get_status().unwrap() {
+        auth_capnp::LoginStatus::Granted => Ok(Some(result.get_session()?)),
+        auth_capnp::LoginStatus::Denied => {
+            assert!(!result.has_session());
+            Ok(None)
+        }
+        status => panic!("unexpected login result {status:?}"),
+    }
+}
+
 async fn connect(
     client: &mut libp2p_stream::Control,
     peer: libp2p::PeerId,
     signer: &auth_capnp::signer::Client,
 ) -> capnp::Result<(ManagedRpc, system_capnp::membrane::Client)> {
-    let stream = client
-        .open_stream(peer, crate::vat_protocol(SERVICE).unwrap())
-        .await
-        .unwrap();
-    let (reader, writer) = stream.split();
-    let network = VatNetwork::new(reader, writer, Side::Client, Default::default());
-    let mut rpc = RpcSystem::new(Box::new(network), None);
-    let terminal: auth_capnp::terminal::Client<system_capnp::membrane::Owned> =
-        rpc.bootstrap(Side::Server);
-    let owner = ManagedRpc::spawn(rpc);
-    let mut login = terminal.login_request();
-    login.get().set_signer(signer.clone());
-    let reply = login.send().promise.await?;
-    let result = reply.get()?;
-    assert_eq!(
-        result.get_status().unwrap(),
-        auth_capnp::LoginStatus::Granted
-    );
-    Ok((owner, result.get_session()?))
+    let (owner, terminal) =
+        open_terminal(client, peer, crate::vat_protocol(SERVICE).unwrap()).await;
+    Ok((
+        owner,
+        login(&terminal, signer).await?.expect("login granted"),
+    ))
+}
+
+async fn connected_controls() -> (
+    libp2p_stream::Control,
+    libp2p_stream::Control,
+    libp2p::PeerId,
+) {
+    let mut server = memory_swarm();
+    let peer = *server.local_peer_id();
+    let server_control = server.behaviour().new_control();
+    server.listen_on("/memory/0".parse().unwrap()).unwrap();
+    let address = loop {
+        if let SwarmEvent::NewListenAddr { address, .. } = server.select_next_some().await {
+            break address;
+        }
+    };
+    let mut client = memory_swarm();
+    let dial = client.behaviour().new_control();
+    client.dial(address).unwrap();
+    tokio::task::spawn_local(async move { while server.next().await.is_some() {} });
+    while !matches!(
+        client.select_next_some().await,
+        SwarmEvent::ConnectionEstablished { .. }
+    ) {}
+    tokio::task::spawn_local(async move { while client.next().await.is_some() {} });
+
+    (server_control, dial, peer)
 }
 
 #[tokio::test]
@@ -61,25 +108,7 @@ async fn replacement_counts_live_session_until_teardown() {
     tokio::time::timeout(
         Duration::from_secs(10),
         tokio::task::LocalSet::new().run_until(async {
-            let mut server = memory_swarm();
-            let peer = *server.local_peer_id();
-            let mut server_control = server.behaviour().new_control();
-            server.listen_on("/memory/0".parse().unwrap()).unwrap();
-            let address = loop {
-                if let SwarmEvent::NewListenAddr { address, .. } = server.select_next_some().await {
-                    break address;
-                }
-            };
-            let mut client = memory_swarm();
-            let mut dial = client.behaviour().new_control();
-            client.dial(address).unwrap();
-            tokio::task::spawn_local(async move { while server.next().await.is_some() {} });
-            while !matches!(
-                client.select_next_some().await,
-                SwarmEvent::ConnectionEstablished { .. }
-            ) {}
-            tokio::task::spawn_local(async move { while client.next().await.is_some() {} });
-
+            let (mut server_control, mut dial, peer) = connected_controls().await;
             let network = NetworkState {
                 vat_budget: ConnectionBudget::new(1).unwrap(),
                 ..NetworkState::new()
@@ -137,4 +166,125 @@ async fn replacement_counts_live_session_until_teardown() {
     )
     .await
     .expect("replacement and teardown complete");
+}
+
+struct Policy {
+    key: [u8; 32],
+    session: system_capnp::membrane::Client,
+}
+
+impl system_capnp::auth_policy::Server for Policy {
+    async fn authorize(
+        self: capnp::capability::Rc<Self>,
+        params: system_capnp::auth_policy::AuthorizeParams,
+        mut results: system_capnp::auth_policy::AuthorizeResults,
+    ) -> capnp::Result<()> {
+        assert_eq!(params.get()?.get_verifying_key()?, self.key);
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&self.key).unwrap();
+        let id = authority::UserId::from_public_key(&key).unwrap();
+        let mut grant = results.get().init_decision().init_granted();
+        grant.reborrow().init_user_id().set_bytes(&id.to_bytes());
+        grant.set_session(self.session.clone());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
+    use crate::user_terminal::PROTOCOL;
+    use std::{cell::OnceCell, rc::Rc, sync::Arc};
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::LocalSet::new().run_until(async {
+            let (server, mut dial, peer) = connected_controls().await;
+            let network = NetworkState {
+                vat_budget: ConnectionBudget::new(2).unwrap(),
+                ..NetworkState::new()
+            };
+            let (tx, rx) = watch::channel(Epoch::zero());
+            let gate = authority::KernelReadyGate::new(rx.clone());
+            let fixed = EpochGuard::fixed(Epoch::zero());
+            let (key, signer) = crate::graft::terminal_test_signer(fixed.clone());
+            let bind = |issued_seq| -> capnp::Result<_> {
+                let ready = Arc::new(gate.for_generation(issued_seq, true));
+                let policy = Rc::new(OnceCell::new());
+                let owner = network.bind_user_terminal(
+                    server.clone(),
+                    EpochGuard {
+                        issued_seq,
+                        receiver: rx.clone(),
+                    },
+                    ready.clone(),
+                    policy.clone(),
+                )?;
+                ready.bind_generation(issued_seq);
+                ready.begin_registration().unwrap();
+                ready
+                    .register_policy(
+                        &policy,
+                        capnp_rpc::new_client(Policy {
+                            key,
+                            session: authority::membrane_client(
+                                fixed.receiver.clone(),
+                                b"application",
+                            ),
+                        }),
+                    )
+                    .unwrap();
+                Ok((owner, ready))
+            };
+            let (owner, ready) = bind(0).unwrap();
+            assert!(bind(0).is_err());
+            assert_ne!(crate::vat_protocol("terminal").unwrap().as_ref(), PROTOCOL);
+            assert_ne!(
+                crate::stream_protocol("terminal").unwrap().as_ref(),
+                PROTOCOL
+            );
+            let protocol = libp2p::StreamProtocol::new(PROTOCOL);
+            let (_early, early) = open_terminal(&mut dial, peer, protocol.clone()).await;
+            assert_eq!(
+                login(&early, &signer).await.err().expect("unready").kind,
+                capnp::ErrorKind::Disconnected
+            );
+            ready.kernel_ready().unwrap();
+            let (first, original) = open_terminal(&mut dial, peer, protocol.clone()).await;
+            let session = login(&original, &signer)
+                .await
+                .unwrap()
+                .expect("login granted");
+            session.graft_request().send().promise.await.unwrap();
+            assert!(login(&original, &signer).await.unwrap().is_none());
+            let (second, fresh) = open_terminal(&mut dial, peer, protocol.clone()).await;
+            assert!(login(&fresh, &signer).await.unwrap().is_some());
+            assert_eq!(network.vat_budget.active(), 2);
+            let (_excess, excess) = open_terminal(&mut dial, peer, protocol.clone()).await;
+            assert_eq!(
+                login(&excess, &signer)
+                    .await
+                    .err()
+                    .expect("at capacity")
+                    .kind,
+                capnp::ErrorKind::Disconnected
+            );
+
+            tx.send_modify(|epoch| epoch.seq += 1);
+            let _ = first.await.unwrap();
+            let _ = second.await.unwrap();
+            owner.shutdown().await.unwrap();
+            assert_eq!(network.vat_budget.active(), 0);
+            assert!(bind(0).is_err());
+            let (successor, ready) = bind(1).unwrap();
+            ready.kernel_ready().unwrap();
+            let (pending, _terminal) = open_terminal(&mut dial, peer, protocol).await;
+            while network.vat_budget.active() == 0 {
+                tokio::task::yield_now().await;
+            }
+            successor.shutdown().await.unwrap();
+            assert_eq!(network.vat_budget.active(), 0);
+            let _ = pending.await.unwrap();
+        }),
+    )
+    .await
+    .expect("user Terminal replacement completes");
 }

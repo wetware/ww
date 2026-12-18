@@ -1,9 +1,10 @@
 # Live policy Cell proof
 
 The [native harness](../../policy_cell.rs) runs a test PID0, an ordinary
-Rust policy Cell and an ordinary delegate Cell. Clients call native
-`Terminal.login` in process. Calls between Cells and the Host use the
-existing P3 transport. A loopback server supplies read-only UnixFS blocks
+Rust policy Cell and an ordinary delegate Cell. The Host generation test
+uses libp2p memory streams. The other tests call native `Terminal.login`
+in process. Calls between Cells and the Host use the existing P3 transport.
+A loopback server supplies read-only UnixFS blocks
 and size metadata to `CidTree`. The test needs no Kubo daemon.
 
 ## Reproduce
@@ -20,7 +21,7 @@ cargo test --locked --test policy_cell -- --include-ignored
 ```
 
 The build validates three components under `target/policy-cell/`.
-The integration command runs all seven cases. The policy-exit case
+The integration command includes the Host registration test. The policy-exit case
 intentionally stops the policy with status 42. A passing test confirms
 that login failed and PID0 stopped.
 
@@ -31,8 +32,8 @@ Each arrow shows the capabilities supplied to the recipient.
 ```text
 Host → test PID0     root Membrane with private Registrar and pending-test Barrier
 PID0 → policy        child Membrane with Stat, Service and pending-test Barrier
-policy → PID0        AuthPolicy exported via system::serve and Process.bootstrap
-PID0 → Host          AuthPolicy via Registrar.install, once per test generation
+policy → PID0        PolicyService via system::serve and Process.bootstrap
+PID0 → Host          PolicyService via Registrar.install, once per test generation
 client → Terminal    Signer for the login challenge
 Terminal → policy    verified login public key, no capabilities
 policy → Terminal    session Membrane on success, paired with a UserId
@@ -43,22 +44,25 @@ delegate → harness   Delegate.check → Bob's restricted Leaf
 ```
 
 The root graft supplies peer metadata, Stat, Runtime, Authority, stream
-and vat listeners and dialers, Finder and Announcer. The fixture supplies
-no Host signer or HTTP capabilities. PID0 creates the shared Service and
-retains the policy Process. The harness uses its own Runtime to spawn
+and vat listeners and dialers, Finder and Announcer. Only the Host
+generation test supplies a Host signer to PID0. Neither harness supplies
+HTTP capabilities. PID0 creates the shared Service and retains the policy
+Process. The harness uses its own Runtime to spawn
 the delegate and retains that Process. Neither ordinary Cell receives
 Runtime, Authority, network or routing capabilities. Both receive peer
 metadata on graft. The Barrier enters the policy only in the pending test.
 
-PID0 loads `/bin/policy.wasm` from the fixture image. It passes public
+Test PID0 loads `/boot/auth.wasm` from the fixture image. It passes public
 fixture IDs, login keys and a test mode as arguments. The policy signals
 readiness on stdout after its graft succeeds. PID0 registers the export
 from that specific Process before returning from initialization. The
 Host waits for committed PID0 readiness. The registrar rejects a missing
 policy, reuse and stale epochs. Only PID0 receives the registrar. The
 Host trusts PID0 to select the correct Process. The stdout signal indicates
-readiness and does not authenticate the Cell. The registration protocol
-exists only in [fixture.capnp](fixture.capnp).
+readiness and does not authenticate the Cell. Both harnesses use the
+[private bootstrap schema](../../../src/kernel/registration.capnp).
+The registrar calls `PolicyService.ready` on the same export that implements
+`AuthPolicy`. A successful cast alone cannot satisfy the handshake.
 
 Terminal sends only the verified public key to `AuthPolicy.authorize`.
 The policy selects an identity and a live session. The Host checks the
@@ -72,6 +76,13 @@ define no production configuration format.
 
 ## What the proof checks
 
+- The [Host generation test](../../policy_cell/stock.rs) selects
+  `/boot/kernel.wasm` from the effective FHS. With no `/boot/auth.wasm`,
+  PID0 receives no registrar and the Host leaves the user Terminal unbound.
+  With the file present, missing or invalid registration must fail startup.
+  After a valid registration, Alice signs in through the Host listener.
+  Bob's login stops the policy. PID0 exits, the Host clears readiness and
+  the test reacquires the protocol before it tears down the executor.
 - Two keys resolve to Alice. A separate boot with the replacement key
   preserves Alice's ID and denies the removed key. Unknown credentials
   and malformed IDs produce no session.

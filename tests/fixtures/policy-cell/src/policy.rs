@@ -1,4 +1,5 @@
 //! An ordinary Cell. Only PID0 and the native test harness receive its export.
+use crate::registration_capnp::policy_service;
 use crate::{
     failed,
     fixture_capnp::{barrier, leaf, service},
@@ -54,6 +55,19 @@ struct Policy {
     users: [Vec<u8>; 6],
     mode: String,
     ready: Rc<OnceCell<(Grants, Option<barrier::Client>)>>,
+}
+
+impl policy_service::Server for Policy {
+    async fn ready(
+        self: capnp::capability::Rc<Self>,
+        _: policy_service::ReadyParams,
+        _: policy_service::ReadyResults,
+    ) -> capnp::Result<()> {
+        self.ready
+            .get()
+            .map(|_| ())
+            .ok_or_else(|| failed("policy not ready"))
+    }
 }
 
 impl auth_policy::Server for Policy {
@@ -112,7 +126,7 @@ pub(super) async fn run() -> capnp::Result<()> {
         .map_err(|_| failed("expected two IDs and four keys"))?;
     let mode = args.next().ok_or_else(|| failed("missing mode"))?;
     let ready = Rc::new(OnceCell::new());
-    let policy: auth_policy::Client = capnp_rpc::new_client(Policy {
+    let policy: policy_service::Client = capnp_rpc::new_client(Policy {
         users,
         mode: mode.clone(),
         ready: ready.clone(),

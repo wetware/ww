@@ -304,6 +304,7 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                                 granted_rx,
                                 login_timeout,
                                 permit,
+                                std::future::pending(),
                             )
                             .await
                             {
@@ -343,13 +344,14 @@ pub enum AuthenticatedConnectionOutcome {
     LoginTimedOut,
 }
 
-async fn handle_authenticated_vat_connection(
+pub(crate) async fn handle_authenticated_vat_connection(
     bootstrap_cap: capnp::capability::Client,
     stream: impl AsyncRead + AsyncWrite + 'static,
     protocol: &str,
-    granted_rx: tokio::sync::oneshot::Receiver<()>,
+    mut granted_rx: tokio::sync::oneshot::Receiver<()>,
     login_timeout: Duration,
     permit: crate::ConnectionPermit,
+    shutdown: impl std::future::Future<Output = ()>,
 ) -> AuthenticatedConnectionOutcome {
     let (reader, writer) = Box::pin(stream).split();
     let network = VatNetwork::new(reader, writer, Side::Server, Default::default());
@@ -357,22 +359,27 @@ async fn handle_authenticated_vat_connection(
     let mut rpc_system =
         crate::managed_rpc::ManagedRpc::spawn_with_permit(rpc_system, Some(permit));
     let deadline = tokio::time::sleep(login_timeout);
-    tokio::pin!(deadline);
+    tokio::pin!(deadline, shutdown);
 
-    let outcome = tokio::select! {
-        biased;
-        result = granted_rx => {
-            if result.is_ok() {
-                let _ = (&mut rpc_system).await;
-                return AuthenticatedConnectionOutcome::Authenticated;
-            } else {
-                AuthenticatedConnectionOutcome::ConnectionClosed
+    let mut granted = false;
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break AuthenticatedConnectionOutcome::ConnectionClosed,
+            result = &mut granted_rx, if !granted => {
+                if result.is_err() {
+                    break AuthenticatedConnectionOutcome::ConnectionClosed;
+                }
+                granted = true;
             }
-        }
-        _ = &mut deadline => AuthenticatedConnectionOutcome::LoginTimedOut,
-        _ = &mut rpc_system => {
-            tracing::debug!(protocol, "authenticated vat peer disconnected before login");
-            return AuthenticatedConnectionOutcome::ConnectionClosed;
+            _ = &mut deadline, if !granted => break AuthenticatedConnectionOutcome::LoginTimedOut,
+            _ = &mut rpc_system => {
+                if granted {
+                    return AuthenticatedConnectionOutcome::Authenticated;
+                }
+                tracing::debug!(protocol, "authenticated vat peer disconnected before login");
+                return AuthenticatedConnectionOutcome::ConnectionClosed;
+            }
         }
     };
     let _ = rpc_system.shutdown_and_join().await;
@@ -487,6 +494,7 @@ mod tests {
                     granted_rx,
                     Duration::ZERO,
                     ConnectionBudget::new(1).unwrap().try_acquire().unwrap(),
+                    std::future::pending(),
                 )
                 .await;
 

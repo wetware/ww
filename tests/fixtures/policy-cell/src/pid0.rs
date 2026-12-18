@@ -3,11 +3,12 @@
 use std::{cell::Cell, fs, path::PathBuf, sync::Mutex};
 
 use capnp::capability::Rc;
-use system::system_capnp::{auth_policy, membrane, process, stat};
+use system::system_capnp::{membrane, process, stat};
 
 use crate::{
     failed,
-    fixture_capnp::{barrier, leaf, registrar, service},
+    fixture_capnp::{barrier, leaf, service},
+    registration_capnp::{policy_service, registrar},
     Probe,
 };
 
@@ -113,22 +114,43 @@ async fn wait_ready(child: &process::Client) -> capnp::Result<()> {
     Ok(())
 }
 
-async fn install(root: membrane::Client) -> capnp::Result<process::Client> {
+async fn install(root: membrane::Client) -> capnp::Result<Option<process::Client>> {
     let path = PathBuf::from(std::env::var("WW_ROOT").map_err(failed)?);
     let users = fs::read_to_string(path.join("etc/users"))?;
     let mode = fs::read_to_string(path.join("etc/mode"))?;
     let response = root.graft_request().send().promise.await?;
     let grant = response.get()?;
     let extras = grant.get_extras()?;
-    let registrar: registrar::Client = system::get_extra(&extras, "register")?;
+    if mode == "absent" {
+        if !extras.is_empty() {
+            return Err(failed("unexpected root export without /boot/auth.wasm"));
+        }
+        return Ok(None);
+    }
+    let registrar: registrar::Client = system::get_extra(&extras, "auth.register")?;
+    if mode == "invalid" {
+        // A non-null capability cast to PolicyService is insufficient.
+        let mut request = registrar.install_request();
+        request.get().set_policy(policy_service::Client {
+            client: grant.get_stat()?.client,
+        });
+        if request.send().promise.await.is_ok() {
+            return Err(failed("Host accepted Stat as a policy"));
+        }
+        return Ok(None);
+    }
+    if mode == "missing" {
+        // Return success from initialize without installing a policy. The
+        // Host must independently refuse to publish readiness.
+        return Ok(None);
+    }
     let barrier = if mode == "pending" {
         Some(system::get_extra(&extras, "barrier")?)
     } else {
         None
     };
     let mut load = grant.get_runtime()?.load_request();
-    load.get()
-        .set_wasm(&fs::read(path.join("bin/policy.wasm"))?);
+    load.get().set_wasm(&fs::read(path.join("boot/auth.wasm"))?);
     let executor = load.send().promise.await?.get()?.get_executor()?;
     let mut spawn = executor.spawn_request();
     let leaf = capnp_rpc::new_client(Leaf(Cell::new(7)));
@@ -145,7 +167,7 @@ async fn install(root: membrane::Client) -> capnp::Result<process::Client> {
     let child = spawn.send().promise.await?.get()?.get_process()?;
     wait_ready(&child).await?;
     let bootstrap = child.bootstrap_request().send().promise.await?;
-    let policy: auth_policy::Client = bootstrap.get()?.get_cap().get_as_capability()?;
+    let policy: policy_service::Client = bootstrap.get()?.get_cap().get_as_capability()?;
     let mut install = registrar.install_request();
     install.get().set_policy(policy.clone());
     install.send().promise.await?;
@@ -153,7 +175,7 @@ async fn install(root: membrane::Client) -> capnp::Result<process::Client> {
     let mut duplicate = registrar.install_request();
     duplicate.get().set_policy(policy);
     match duplicate.send().promise.await {
-        Err(error) if error.to_string().contains("duplicate registration") => Ok(child),
+        Err(error) if error.to_string().contains("duplicate registration") => Ok(Some(child)),
         Err(error) => Err(error),
         Ok(_) => Err(failed("duplicate policy registration succeeded")),
     }
@@ -166,6 +188,9 @@ impl Guest for Probe {
         let session = system::prepare_session(|root| async move {
             let child = install(root).await?;
             Ok(async move {
+                let Some(child) = child else {
+                    return std::future::pending().await;
+                };
                 let response = child.wait_request().send().promise.await?;
                 Err(failed(format!(
                     "policy exited unexpectedly with status {}",

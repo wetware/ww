@@ -17,6 +17,7 @@ use crate::services::CompileRequest;
 mod compilation;
 pub use compilation::Compilation;
 mod preparation;
+mod registration;
 #[cfg(test)]
 pub(crate) use preparation::test_support;
 pub use preparation::PreparedKernel;
@@ -542,6 +543,8 @@ impl Generation {
                 guest_env.push("WW_COMMAND_IMAGE=/bin/welcome.wasm".into());
             }
         }
+        let readiness_gate =
+            Arc::new(readiness_gate.for_generation(guard.issued_seq, prepared.auth_required()));
         let stdin = kernel_stdin(stdio);
         let (mut builder, mut handles) = Builder::kernel(
             Program::ValidatedKernel(prepared.validated()),
@@ -636,6 +639,21 @@ impl Generation {
             outbound_registry.clone(),
         );
         let registration_scope = RegistrationScope::new();
+        // Reserve the Host protocol before PID0 can initialize. The listener
+        // admits no streams until the same generation commits readiness.
+        let (extras, user_terminal) = if prepared.auth_required() {
+            let policy = std::rc::Rc::new(std::cell::OnceCell::new());
+            let extras = registration::root_export(readiness_gate.clone(), policy.clone())?;
+            let listener = bootstrap.network_state.bind_user_terminal(
+                bootstrap.stream_control.clone(),
+                guard.clone(),
+                readiness_gate.clone(),
+                policy,
+            )?;
+            (extras, Some(listener))
+        } else {
+            (rpc::NamedCapabilities::default(), None)
+        };
         let rpc_system = rpc::graft::build_kernel_membrane_rpc_owned(
             reader,
             writer,
@@ -647,7 +665,7 @@ impl Generation {
             bootstrap.stream_control,
             bootstrap.route_registry,
             runtime_client,
-            rpc::NamedCapabilities::default(),
+            extras,
             bootstrap.http_dial,
             guard.issued_seq,
             registration_scope.receiver(),
@@ -682,6 +700,9 @@ impl Generation {
         readiness_gate.clear();
         drop(registration_scope);
         cleanup.rpc.shutdown();
+        if let Some(terminal) = user_terminal {
+            terminal.shutdown().await?;
+        }
         let (filesystem_result, rpc_result, effects_result) = tokio::join!(
             filesystem_completion.wait(),
             rpc_completion.wait(),

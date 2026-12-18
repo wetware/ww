@@ -42,6 +42,10 @@ impl PreparedKernel {
         self.file.source_file()
     }
 
+    pub(crate) fn auth_required(&self) -> bool {
+        self.file.auth_required()
+    }
+
     pub fn runtime_cid(&self) -> Cid {
         self.validated.runtime_cid()
     }

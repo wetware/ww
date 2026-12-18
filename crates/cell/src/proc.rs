@@ -2362,8 +2362,14 @@ impl Proc {
                 .as_ref()
                 .expect("PID0 gate")
                 .kernel_ready()
-                .map_err(|_| {
-                    KernelStartupFailure("PID0 #initialize has no current graft".into())
+                .map_err(|error| {
+                    let message = match error {
+                        authority::KernelReadyError::MissingPolicy => {
+                            "PID0 #initialize did not register /boot/auth.wasm"
+                        }
+                        _ => "PID0 #initialize has no current graft",
+                    };
+                    KernelStartupFailure(message.into())
                 })?;
             let _ = startup.committed.send(());
         }
