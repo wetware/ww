@@ -6,6 +6,12 @@ pub enum Family {
     Residual,
     Purity,
     Unary(usize),
+    Mixed(usize),
+    Capture(usize),
+    Late(usize),
+    Fixed(usize),
+    Pinned(usize),
+    Nested(usize),
     Neutral,
     Input,
     Pins,
@@ -36,7 +42,78 @@ pub fn run(
         Family::Input => unary(tx, 4, family, depth, identities).map(|_| ()),
         Family::Neutral => unary(tx, 15, family, depth, identities).map(|_| ()),
         Family::Pins => unary(tx, 17, family, depth, identities).map(|_| ()),
+        Family::Mixed(n)
+        | Family::Capture(n)
+        | Family::Late(n)
+        | Family::Fixed(n)
+        | Family::Pinned(n)
+        | Family::Nested(n) => planning(tx, n, family, depth),
     }
+}
+
+// Start with an independent unary definition. Vary only the capture,
+// row or declaration boundary. No calls or main in these controls.
+fn planning(
+    tx: &mut Transaction<'_>,
+    count: usize,
+    family: Family,
+    depth: &mut usize,
+) -> Result<(), Error> {
+    let int = tx.alloc(I32)?;
+    let empty = tx.concrete([], 0..1)?;
+    let mut reverse = false;
+    for level in 0..count {
+        *depth = level;
+        // A refinement that escapes the inner mark is local to the outer.
+        let enclosing = if matches!(family, Family::Nested(_)) {
+            Some(tx.declaration()?)
+        } else {
+            None
+        };
+        let older = match family {
+            Family::Mixed(_) if level % 8 != 0 => None,
+            Family::Fixed(_) | Family::Pinned(_) => None,
+            _ => Some(tx.alloc(Variable)?),
+        };
+        let mark = tx.declaration()?;
+        let x = tx.alloc(Variable)?;
+        tx.unify(int, x, 0..1)?;
+        tx.unify(int, int, 1..2)?;
+        let mut row = tx.join(empty, empty, 2..3)?.row();
+        if matches!(family, Family::Fixed(_)) {
+            row = tx.concrete([], 1..2)?;
+        }
+        if matches!(family, Family::Pinned(_)) {
+            row = tx.unknown()?;
+            tx.pure(row, 1..2)?;
+        }
+        if let Some(old) = older {
+            if !matches!(family, Family::Late(_)) {
+                let operand = tx.unknown()?;
+                row = tx.union(operand, empty, 2..3)?;
+            }
+            // Both merge orientations follow a benign merge. Late changes
+            // an older type without creating any rows.
+            let hidden = arrow(tx, int, row, int)?;
+            if reverse {
+                tx.unify(hidden, old, 3..4)?;
+            } else {
+                tx.unify(old, hidden, 3..4)?;
+            }
+            reverse = !reverse;
+        }
+        let ty = arrow(tx, x, row, int)?;
+        let rhs = Judgment {
+            ty,
+            evaluation: empty,
+        };
+        tx.freeze(mark, Initializer::Function, rhs, 0..6)?;
+        if let Some(outer) = enclosing {
+            tx.freeze(outer, Initializer::Function, rhs, 0..6)?;
+        }
+    }
+    *depth = count;
+    Ok(())
 }
 
 // One hidden pin at the leaf. The two uses at each level share no

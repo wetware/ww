@@ -1,8 +1,8 @@
 //! Bounded scheme replay. Types can change after freeze, so snapshot their
 //! resolved shapes. Rows and equality records are already immutable.
 use super::{
-    effects::charge, push, Error, Graph, Judgment, Origin, ReplayPolicy, Row, RowExpr, Shape,
-    Transaction, Ty, MAX_NODES, MAX_ROWS,
+    effects::charge, push, Error, Graph, Judgment, Origin, Planning, ReplayPolicy, Row, RowExpr,
+    Shape, Transaction, Ty, MAX_NODES, MAX_ROWS,
 };
 use std::ops::Range;
 
@@ -10,6 +10,8 @@ mod correspondence;
 mod endpoint;
 mod factoring;
 mod joins;
+#[cfg(test)]
+mod planning_tests;
 mod prefix;
 mod projection;
 use correspondence::Bases;
@@ -49,6 +51,7 @@ pub enum Initializer {
 pub struct Declaration {
     birth: u32,
     depth: usize,
+    trail: usize,
     joins: u32,
     uses: usize,
     types: usize,
@@ -92,6 +95,7 @@ struct Binding {
 // Only one rewrite can supply replacement rows. A projected plan owns
 // at least one entry in the MAX_ROWS-bounded store of frozen rows.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 enum Reduction {
     None,
     Projection(u16),
@@ -99,6 +103,7 @@ enum Reduction {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct Plan {
     types: Range<usize>,
     rows: Range<usize>,
@@ -259,6 +264,7 @@ impl Transaction<'_> {
             Ok(Declaration {
                 birth: tx.birth,
                 depth: tx.depth,
+                trail: tx.trail.len(),
                 joins: tx.graph.schemes.joins.len() as u32,
                 uses: tx.graph.schemes.uses.len(),
                 types: tx.graph.nodes.len(),
@@ -287,7 +293,7 @@ impl Transaction<'_> {
             tx.row(rhs.evaluation)?;
             let joins = start.joins..tx.graph.schemes.joins.len() as u32;
             let plan = if kind == Initializer::Function {
-                Some(tx.plan(start, rhs)?)
+                Some(tx.plan(&start, rhs)?)
             } else {
                 None
             };
@@ -351,53 +357,54 @@ impl Transaction<'_> {
         Ok(id)
     }
 
-    fn plan(&mut self, start: Declaration, rhs: Judgment) -> Result<Plan, Error> {
-        let mut types = self.scratch(self.graph.nodes.len(), Visit::Unseen)?;
-        let mut rows = self.scratch(self.graph.rows.len(), Visit::Unseen)?;
-        // Re-resolve every older node *after* RHS checking. A new root may
-        // now represent an exterior variable, with entirely new children.
-        for index in 0..start.types {
-            self.stats.planning += 1;
-            let outer = Ty {
-                index: index as u32,
-                birth: self.graph.nodes[index].birth,
-            };
-            self.walk(outer, Visit::Captured, &mut types, &mut rows)?;
+    // No earlier handle can reach a local representative or latent row if
+    // old parents and shapes stayed intact. See doc/glia/schemes.md#guarded-planning.
+    fn can_plan_locally(&mut self, start: &Declaration) -> Result<bool, Error> {
+        self.step()?;
+        if self.graph.constraints.len() != start.equalities {
+            return Ok(false);
         }
-        // Every old row references only old operands. Follow the additional
-        // captures discovered under refined arrows before marking local roots.
-        rows[..start.rows].fill(Visit::Captured);
-        self.operands(start.rows, &mut rows, Visit::Captured)?;
-
-        let mark = self.graph.schemes.mark();
-        let root = self.walk(rhs.ty, Visit::Local, &mut types, &mut rows)?;
-        let equalities = start.equalities..self.graph.constraints.len();
-        for index in equalities.clone() {
-            self.step()?;
-            self.stats.planning += 1;
-            let eq = &self.graph.constraints[index];
-            for endpoint in [eq.left, eq.right] {
-                rows[endpoint.index as usize].mark_local();
+        for undo in &self.trail[start.trail..] {
+            charge(self.work, 1)?;
+            if (undo.child.index as usize) < start.types
+                || ((undo.root.index as usize) < start.types && undo.shape == Shape::Variable)
+            {
+                return Ok(false);
             }
         }
-        self.operands(start.rows, &mut rows, Visit::Local)?;
-        let mut plan = Plan {
-            nested: start.uses as u32..self.graph.schemes.uses.len() as u32,
-            omit: Omissions::default(),
-            reduction: Reduction::None,
-            types: mark.types..self.graph.schemes.types.len(),
-            rows: mark.rows..self.graph.schemes.rows.len(),
-            equalities,
-            root,
-            local_types: start.types..types.len(),
-            local_rows: start.rows..rows.len(),
+        Ok(true)
+    }
+
+    fn plan(&mut self, start: &Declaration, rhs: Judgment) -> Result<Plan, Error> {
+        let local = if self.planning == Planning::Guarded {
+            self.stats.guard_attempts += 1;
+            let before = self.remaining();
+            let result = self.can_plan_locally(start);
+            let cost = before - self.remaining();
+            self.stats.guard_work += cost;
+            let eligible = result?;
+            if !eligible {
+                self.stats.guard_fallbacks += 1;
+                self.stats.guard_declined_work += cost;
+            }
+            eligible
+        } else {
+            false
         };
+        let before = self.remaining();
+        let result = self.discover(start, rhs, local);
+        if !local && self.planning == Planning::Guarded {
+            self.stats.fallback_work += before - self.remaining();
+        }
+        let (mut plan, rows) = result?;
         if self.graph.replay != ReplayPolicy::Full
             && !plan.equalities.is_empty()
             && !plan.rows.is_empty()
         {
+            // Classifiers index the complete table by absolute row handle.
+            debug_assert_eq!(rows.first, 0);
             let before = self.remaining();
-            let result = self.factor(&plan, &rows, rhs.evaluation);
+            let result = self.factor(&plan, &rows.slots, rhs.evaluation);
             self.stats.classification += before - self.remaining();
             plan.omit = result?;
             if matches!(
@@ -405,7 +412,7 @@ impl Transaction<'_> {
                 ReplayPolicy::Projection | ReplayPolicy::Covering | ReplayPolicy::Endpoints
             ) {
                 let before = self.remaining();
-                let result = self.project(&mut plan, &rows, rhs.evaluation);
+                let result = self.project(&mut plan, &rows.slots, rhs.evaluation);
                 self.stats.summary_work += before - self.remaining();
                 if !result? {
                     self.stats.summary_fallbacks += 1;
@@ -421,21 +428,85 @@ impl Transaction<'_> {
         Ok(plan)
     }
 
+    fn discover(
+        &mut self,
+        start: &Declaration,
+        rhs: Judgment,
+        local: bool,
+    ) -> Result<(Plan, Visits), Error> {
+        let type_base = if local { start.types } else { 0 };
+        let row_base = if local { start.rows } else { 0 };
+        let mut types = Visits {
+            first: type_base,
+            slots: self.scratch(self.graph.nodes.len() - type_base, Visit::Unseen)?,
+        };
+        self.stats.planning_types += types.slots.len() as u32;
+        let mut rows = Visits {
+            first: row_base,
+            slots: self.scratch(self.graph.rows.len() - row_base, Visit::Unseen)?,
+        };
+        self.stats.planning_rows += rows.slots.len() as u32;
+        if !local {
+            // Re-resolve every older node *after* RHS checking. A new root may
+            // now represent an exterior variable, with entirely new children.
+            let before = self.remaining();
+            let result = (0..start.types).try_for_each(|index| {
+                self.stats.planning += 1;
+                let outer = Ty {
+                    index: index as u32,
+                    birth: self.graph.nodes[index].birth,
+                };
+                self.walk(outer, Visit::Captured, &mut types, &mut rows)?;
+                Ok::<_, Error>(())
+            });
+            self.stats.older_work += before - self.remaining();
+            result?;
+            // Old rows reference only old operands. Follow additional
+            // captures under refined arrows before marking local roots.
+            rows.slots[..start.rows].fill(Visit::Captured);
+            self.operands(start.rows, &mut rows, Visit::Captured)?;
+        }
+
+        let mark = self.graph.schemes.mark();
+        let root = self.walk(rhs.ty, Visit::Local, &mut types, &mut rows)?;
+        let equalities = start.equalities..self.graph.constraints.len();
+        for index in equalities.clone() {
+            self.step()?;
+            self.stats.planning += 1;
+            let eq = &self.graph.constraints[index];
+            for endpoint in [eq.left, eq.right] {
+                rows.mark(endpoint.index, Visit::Local);
+            }
+        }
+        self.operands(start.rows, &mut rows, Visit::Local)?;
+        let plan = Plan {
+            nested: start.uses as u32..self.graph.schemes.uses.len() as u32,
+            omit: Omissions::default(),
+            reduction: Reduction::None,
+            types: mark.types..self.graph.schemes.types.len(),
+            rows: mark.rows..self.graph.schemes.rows.len(),
+            equalities,
+            root,
+            local_types: start.types..self.graph.nodes.len(),
+            local_rows: start.rows..self.graph.rows.len(),
+        };
+        Ok((plan, rows))
+    }
+
     // The unifier rejects cycles before returning. Finish each distinct
     // resolved node once, so a shared arrow never expands into a tree.
     fn walk(
         &mut self,
         ty: Ty,
         mode: Visit,
-        types: &mut [Visit],
-        rows: &mut [Visit],
+        types: &mut Visits,
+        rows: &mut Visits,
     ) -> Result<Ty, Error> {
         let root = self.find(ty)?.0;
         push(&mut self.visits, (root, false))?;
         while let Some((id, exit)) = self.visits.pop() {
             let (id, node) = self.find(id)?;
             self.stats.planning += 1;
-            let state = &mut types[id.index as usize];
             if exit {
                 let shape = match node.shape {
                     Shape::Pair(t) => Shape::Pair(self.find(t)?.0),
@@ -458,10 +529,9 @@ impl Transaction<'_> {
                 push(plan, (id, shape))?;
                 continue;
             }
-            if *state != Visit::Unseen {
+            if !types.mark(id.index, mode) {
                 continue;
             }
-            *state = mode;
             if mode == Visit::Local {
                 push(&mut self.visits, (id, true))?;
             }
@@ -472,10 +542,7 @@ impl Transaction<'_> {
                     latent,
                     result,
                 } => {
-                    let row = &mut rows[latent.index as usize];
-                    if *row == Visit::Unseen {
-                        *row = mode;
-                    }
+                    rows.mark(latent.index, mode);
                     push(&mut self.visits, (result, false))?;
                     push(&mut self.visits, (argument, false))?;
                 }
@@ -487,11 +554,11 @@ impl Transaction<'_> {
 
     // Unions point strictly backwards. Descending order discovers the
     // complete closure. Reversing the local list gives a replay order.
-    fn operands(&mut self, first: usize, rows: &mut [Visit], mode: Visit) -> Result<(), Error> {
-        for index in (first..rows.len()).rev() {
+    fn operands(&mut self, first: usize, rows: &mut Visits, mode: Visit) -> Result<(), Error> {
+        for index in (first..self.graph.rows.len()).rev() {
             self.step()?;
             self.stats.planning += 1;
-            if rows[index] != mode {
+            if rows.slots[index - rows.first] != mode {
                 continue;
             }
             let row = self.graph.rows[index].handle(index);
@@ -499,10 +566,7 @@ impl Transaction<'_> {
                 RowExpr::Fixed(..) => continue,
                 RowExpr::Union(a, b, _) => {
                     for operand in [a, b] {
-                        let slot = &mut rows[operand.index as usize];
-                        if *slot == Visit::Unseen {
-                            *slot = mode;
-                        }
+                        rows.mark(operand.index, mode);
                     }
                 }
                 RowExpr::Unknown => {}
@@ -663,11 +727,24 @@ impl Transaction<'_> {
     }
 }
 
-impl Visit {
-    fn mark_local(&mut self) {
-        if *self == Self::Unseen {
-            *self = Self::Local;
+// Handles below first are implicitly captured. Only the scratch index
+// is relative. Frozen plans and substitution intervals stay absolute.
+struct Visits {
+    first: usize,
+    slots: Vec<Visit>,
+}
+
+impl Visits {
+    fn mark(&mut self, index: u32, mode: Visit) -> bool {
+        let Some(offset) = (index as usize).checked_sub(self.first) else {
+            return false;
+        };
+        let slot = &mut self.slots[offset];
+        if *slot != Visit::Unseen {
+            return false;
         }
+        *slot = mode;
+        true
     }
 }
 

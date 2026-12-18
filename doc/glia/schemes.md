@@ -36,7 +36,8 @@ revisions, expression and application judgments, unification and pins.
    Use `alias` directly for a resolved reference. Each alias gets a distinct
    `BindingId`, a pure lookup and a link to its target. It inherits the
    original plan or weak handle without a new generalization pass.
-3. For eligible functions, resolve every older type handle **after** checking.
+3. For functions, the full scan resolves every older type **after** checking.
+   [Guarded planning](#guarded-planning) can prove this scan redundant.
    Follow its current children and latent rows. A local arrow can win a
    union by rank against an older variable. Its argument, result and row
    operands then belong to the exterior too. All earlier rows are exterior,
@@ -56,6 +57,75 @@ The graph retains the original declaration and equations. The initializer's
 evaluation belongs to that declaration. Looking up the value does not repeat
 its evaluation. `Graph::initializer` exposes the checked judgment, declaration
 site and direct alias target. Its type handle remains live in the graph.
+
+## Guarded planning
+
+Since 2c.6.1, `Graph::begin` selects `Planning::Guarded` for every replay
+policy. Function initializers that fail the guard use the full scan.
+`Graph::begin_with_planning` accepts `Planning::Full` or `Planning::Guarded`
+for one transaction. Explicit full planning bypasses the guard entirely.
+Use the same graph constructor and union operations when comparing planners.
+The [measurements](planning-measurements.md) separate
+the guard's cost from the cost of the full scan after a decline.
+
+### Why the local walk is sufficient
+
+At declaration entry every existing parent, shape and row expression
+references only existing handles. Save the length of the transaction's
+undo trail alongside the type, row, equality and occurrence boundaries.
+After checking the entire RHS, validate the mark and judgment as usual.
+Charge one step for the guard. If the RHS recorded **any** equality,
+use the full scan. This includes nested obligations and leaves all row
+classifiers on the complete visit table.
+
+Otherwise inspect only the trail suffix since entry. Charge one step
+per inspected merge, including the first disqualifying merge. Decline
+in either of these cases.
+
+- The losing root predates the mark. Its parent can now be local.
+- The winning root predates the mark and its **previous** shape was
+  `Shape::Variable`. Its new shape can reference local children and rows.
+
+Both tests matter. Unifying an older variable and a fresh arrow can
+select either winner on a rank tie. In both orientations the exported
+type can expose the operands of the arrow's latent union separately.
+Freshening either operand would lose sharing. Even a refinement with
+no fresh row can expose local types. Conversely, an older concrete
+`I32` can win against a fresh argument without introducing any edge.
+A new fixed row alone cannot make an earlier handle reach a local node.
+
+[The unifier](../../glia/frontend/src/types.rs) uses no path compression.
+`solve` logs the loser and the previous winner shape before every merge,
+including recursive child equations. A nonvariable winner retains its
+shape. Rank and traversal marks do not affect reachability. Revisit this
+proof before adding any parent or shape write outside that log.
+
+On success no first edge can cross from the old type graph to a new
+node. Rows are immutable and unions reference earlier operands. Thus
+full discovery would capture every older representative and row and no
+local representative or row. The [walker](../../glia/frontend/src/types/schemes.rs)
+resolves each handle **before** testing the boundary. This also covers
+a local handle whose representative is old. Only visit-table offsets
+are relative. Both planners walk the same local DAG in resolved postorder
+and close local union operands in descending order. They retain the same
+absolute handles, substitution intervals, nested uses and join order.
+Consequently freeze, replay and correspondence see the same inputs.
+The original obligations, persistent pins and solver ordering are intact.
+
+Each inner mark tests its own suffix. The outer mark still includes every
+inner mutation. Alias lookup, weak identities and shadowed binding IDs
+use their existing paths. A decline starts full discovery before any
+local scratch allocation or plan write. It never refunds work. Exhausting
+work or failing an allocation poisons the transaction. Dropping it restores
+the graph and a retry gets a distinct birth stamp. Guard charges can move
+a resource cutoff even when both planners would choose identical plans.
+
+[Same-graph snapshots](../../glia/frontend/src/types/schemes/planning_tests.rs)
+compare complete frozen plans and backing slices under all five replay
+policies. [Public tests](../../glia/frontend/tests/planning.rs) check
+capture slots, ordered mappings, nested instances and mandatory evidence.
+[Fault tests](../../glia/frontend/tests/conflict_allocation.rs) exercise
+both successful eligibility and rejection at the last merge.
 
 ## Use, evidence and rollback
 
@@ -156,13 +226,14 @@ type shapes separately at `MAX_NODES` (131,072), and saved row handles at
 The two `u32` bases match Lincoln's eight additional bytes per use.
 `Use` grew from 64 to 72 bytes on ARM64 macOS and from 44 to 52 on wasm32.
 At the use cap the increase is 1 MiB, including capacity retained after
-rollback. The pinned wasm32 layouts also require 108 bytes per binding,
+rollback. At 2c.2 the pinned wasm32 layouts also required 108 bytes per binding,
 36 per saved type and 8 per saved row. Together these four buffers can
-request 25 MiB at their caps, before resize overlap. A declaration mark takes 20
-bytes in the caller. Freeze uses one visit byte per graph type and row,
-plus the unifier's iterative traversal stack. Replay reserves 12 bytes per
-type and row allocated in the RHS interval, including unused slots and late
-captures. At maximum these dense tables need 2.25 MiB. At 2c.2 per-row
+request 25 MiB at their caps, before resize overlap. For current layouts see
+[planning measurements](planning-measurements.md). Freeze uses one visit
+byte per type and row in the graph or, on guard success, in the declaration
+interval. Both planners also use the unifier's iterative traversal stack.
+Replay reserves 12 bytes per type and row allocated in the RHS interval,
+including unused slots and late captures. At maximum these dense tables need 2.25 MiB. At 2c.2 per-row
 solver state took 24 bytes and each diagnostic step took 92 bytes. See
 [current effect bounds](effects.md#resource-bounds) for 2c.2a.
 

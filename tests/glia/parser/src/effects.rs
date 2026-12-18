@@ -26,6 +26,15 @@ pub fn measure(case: &str, mode: u8) -> (measure::Sample, usize) {
         "unary256" => Unary(256),
         "unary512" => Unary(512),
         "unary1024" => Unary(1024),
+        "mixed256" => Mixed(256),
+        "mixed512" => Mixed(512),
+        "mixed1024" => Mixed(1024),
+        "capture256" => Capture(256),
+        "capture512" => Capture(512),
+        "late256" => Late(256),
+        "fixed512" => Fixed(512),
+        "pinned256" => Pinned(256),
+        "nested256" => Nested(256),
         _ => panic!("unknown graph fixture"),
     };
     let before = super::LIVE.load(super::Relaxed);

@@ -9,7 +9,7 @@ use measure::Sample;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-const MODES: [u8; 7] = *b"ABCDEHI";
+const MODES: [u8; 8] = *b"ABCDEHIJ";
 
 thread_local! {
     static BYTES: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -67,6 +67,9 @@ fn occurrences(family: Family, level: usize, mut uses: u32, failed: bool) -> Cou
             (Input, _) => (32, 32),
             (Unary(n), _) if i < n => (0, 1),
             (Unary(_), _) | (Neutral, 15) | (Pins, 17) => (1, 2),
+            (Mixed(_) | Capture(_) | Late(_) | Fixed(_) | Pinned(_) | Nested(_), _) => {
+                (0, u64::from(i < level))
+            }
             (_, 0) => (0, 0),
             (Purity, _) => (5, 0),
             (Residual | Private(_), _) => (2, 0),
@@ -84,7 +87,9 @@ fn occurrences(family: Family, level: usize, mut uses: u32, failed: bool) -> Cou
         // Each staged call binds both latent rows. The unary pin follows
         // all calls. A partial instantiation contributes no logical copies.
         let local_pins = u64::from(
-            !interrupted && matches!((family, i), (Purity | Private(_), 0) | (Pins, 1..=16)),
+            !interrupted
+                && (matches!((family, i), (Purity | Private(_), 0) | (Pins, 1..=16))
+                    || (matches!(family, Pinned(_)) && i < level)),
         );
         let equations = match (family, i) {
             (Residual, 0) => 2,
@@ -107,12 +112,12 @@ fn occurrences(family: Family, level: usize, mut uses: u32, failed: bool) -> Cou
 
 fn measure(family: Family, mode: u8) -> Result<usize, Error> {
     let identities = mode >= b'C';
-    let covering = matches!(mode, b'H' | b'I');
+    let covering = matches!(mode, b'H'..=b'J');
     let projecting = covering || mode == b'E';
     let factoring = projecting || matches!(mode, b'B' | b'D');
     let summarized = projecting && family == Residual;
     let covered = covering && family == Purity;
-    let endpoints = mode == b'I' && family == Pins;
+    let endpoints = matches!(mode, b'I' | b'J') && family == Pins;
     BYTES.set(Some((0, 0)));
     let mut graph = measure::graph(mode);
     let sample = Sample::run(&mut graph, family, mode);
@@ -137,6 +142,35 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
         "matrix {family:?} {} {sample} direct={direct},logical={logical},obligations={obligations},logical_pins={logical_pins},calls={calls},failed_call={failed_call},peak={peak},retained={retained} {}",
         mode as char, sample.outcome()
     );
+    assert_eq!(stats.guard_attempts > 0, mode == b'J');
+    assert!(stats.guard_fallbacks <= stats.guard_attempts);
+    assert_eq!(stats.guard_work > 0, stats.guard_attempts > 0);
+    assert!(stats.guard_declined_work <= stats.guard_work);
+    assert_eq!(stats.guard_declined_work > 0, stats.guard_fallbacks > 0);
+    assert_eq!(stats.fallback_work > 0, stats.guard_fallbacks > 0);
+    if mode == b'J' {
+        let expected = match family {
+            Unary(n) => Some((n + 1, 0)),
+            Fixed(n) => Some((n, 0)),
+            Mixed(n) => Some((n, n.div_ceil(8))),
+            Capture(n) | Late(n) | Pinned(n) => Some((n, n)),
+            Nested(n) => Some((2 * n, n)),
+            _ => None,
+        };
+        if let Some((attempts, fallbacks)) = expected {
+            assert_eq!(stats.guard_attempts as usize, attempts);
+            assert_eq!(stats.guard_fallbacks as usize, fallbacks);
+            if fallbacks == 0 {
+                assert_eq!(stats.older_work, 0);
+            } else if matches!(family, Pinned(_)) {
+                // Equality rejects before scanning any mutations.
+                assert_eq!(stats.guard_declined_work, stats.guard_fallbacks);
+            } else {
+                // The unsafe merge follows a benign one.
+                assert!(stats.guard_declined_work > stats.guard_fallbacks);
+            }
+        }
+    }
     // A/C must bypass classification. B/D must classify without even
     // attempting projection, including when a candidate would decline.
     if family == Residual {
@@ -171,10 +205,10 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
     assert_eq!(stats.prefix_attempts > 0, stats.prefix_work > 0);
     assert!(stats.prefix_declined_work <= stats.prefix_work);
     assert_eq!(stats.prefix_declined_work > 0, stats.prefix_fallbacks > 0);
-    // Only I attempts endpoint recognition, and only after prefix fallback.
+    // Only I and J attempt endpoint recognition, and only after prefix fallback.
     assert_eq!(
         stats.endpoint_attempts,
-        if mode == b'I' {
+        if matches!(mode, b'I' | b'J') {
             stats.prefix_fallbacks
         } else {
             0
@@ -199,7 +233,20 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
     );
     let verdict = sample.verdict;
     let folded = u64::from(stats.empty_left + stats.empty_right + stats.identical);
-    if identities && matches!(family, Neutral | Unary(_) | Input) {
+    if matches!(family, Mixed(_) | Capture(_) | Nested(_)) {
+        assert_eq!(folded, direct);
+        let unions = if matches!(family, Mixed(_)) {
+            depth.div_ceil(8)
+        } else {
+            depth
+        };
+        assert_eq!(stats.physical_unions as usize, unions);
+    } else if identities
+        && matches!(
+            family,
+            Neutral | Unary(_) | Input | Fixed(_) | Pinned(_) | Late(_)
+        )
+    {
         assert_eq!(folded, direct);
         assert_eq!(stats.physical_unions, 0);
     } else if identities && family == Pins {
@@ -274,6 +321,10 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
             verdict?;
             assert_eq!(depth, 15);
         }
+        Mixed(n) | Capture(n) | Late(n) | Fixed(n) | Pinned(n) | Nested(n) => {
+            verdict?;
+            assert_eq!(depth, n);
+        }
         Unary(_) | Private(12) => verdict?,
         Private(_) if factoring => verdict?,
         Neutral | Input if identities => verdict?,
@@ -296,6 +347,32 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
         assert_eq!((equations, stats.unknowns), (1, 1));
     }
     Ok(peak)
+}
+
+#[test]
+fn default_plans_independent_definitions_locally_and_scans_unsafe_merges() -> Result<(), Error> {
+    // Bypass the measurement selector. Unary includes main. Capture alternates
+    // an older variable winning and losing a merge with a fresh arrow.
+    for family in [Unary(256), Capture(2)] {
+        let mut graph = Graph::default();
+        let mut work = family.budget();
+        let mut tx = graph.begin(&mut work)?;
+        families::run(&mut tx, family, &mut 0, true)?;
+        let stats = tx.scheme_stats();
+        tx.commit()?;
+        if let Unary(n) = family {
+            assert_eq!(stats.guard_attempts as usize, n + 1);
+            assert_eq!(stats.guard_fallbacks, 0);
+            assert_eq!(stats.older_work, 0);
+            assert_eq!(stats.planning_rows, 1); // Only main allocates a row.
+        } else {
+            assert_eq!((stats.guard_attempts, stats.guard_fallbacks), (2, 2));
+            assert_eq!(stats.guard_declined_work, stats.guard_work);
+            assert!(stats.older_work > 0);
+            assert!(stats.fallback_work >= stats.older_work);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -375,11 +452,30 @@ fn lincoln_expansion_limits_are_not_language_rejections() -> Result<(), Error> {
 }
 
 #[test]
+fn compare_capture_planning() -> Result<(), Error> {
+    for family in [
+        Mixed(256),
+        Mixed(512),
+        Mixed(1024),
+        Capture(256),
+        Capture(512),
+        Late(256),
+        Fixed(512),
+        Pinned(256),
+        Nested(256),
+    ] {
+        measure(family, b'I')?;
+        measure(family, b'J')?;
+    }
+    Ok(())
+}
+
+#[test]
 fn private_growth_stays_bounded_across_doubling() -> Result<(), Error> {
     for mode in MODES {
         let short = measure(Private(12), mode)?;
         let deep = measure(Private(24), mode)?;
-        if matches!(mode, b'B' | b'D' | b'E' | b'H' | b'I') {
+        if matches!(mode, b'B' | b'D' | b'E' | b'H'..=b'J') {
             // Doubling nesting multiplies logical pin copies by over 4096.
             // Include all correspondence and allocator growth in the comparison.
             assert!(deep <= 4 * short);
@@ -396,7 +492,7 @@ fn reduced_chains_keep_their_exact_latent_sets() -> Result<(), Error> {
         for mode in MODES {
             let mut graph = measure::graph(mode);
             let mut work = family.budget();
-            let mut tx = graph.begin(&mut work)?;
+            let mut tx = measure::begin(&mut graph, &mut work, mode)?;
             let binding = families::unary(&mut tx, 3, family, &mut 0, mode >= b'C')?;
             let instance = tx.instantiate(binding, 20..21)?;
             let ty = instance.ty;
@@ -405,7 +501,7 @@ fn reduced_chains_keep_their_exact_latent_sets() -> Result<(), Error> {
             };
             tx.commit()?;
             for input in [false, true] {
-                let mut tx = graph.begin(&mut work)?;
+                let mut tx = measure::begin(&mut graph, &mut work, mode)?;
                 let expected = tx.concrete(input.then_some(("input", None)), 21..22)?;
                 tx.equal(latent, expected, 22..23)?;
                 if input == (family == Input) {

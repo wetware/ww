@@ -47,7 +47,7 @@ fn declare(calls: &[(usize, usize)], depth: u32, covering: bool) -> Result<Trial
         Graph::reference()
     };
     let mut work = WORK;
-    let mut tx = graph.begin(&mut work)?;
+    let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
     let unit = tx.alloc(Shape::Unit)?;
     let evaluation = tx.concrete([], 0..1)?;
     // Only Read exists while the declaration is checked.
@@ -342,7 +342,7 @@ fn current_writer_replay_and_prior_alias_pin_survive_truncation() -> Result<(), 
             targets,
         } = declare(WRAPPER, 2, covering)?;
         let mut work = WORK;
-        let mut tx = graph.begin(&mut work)?;
+        let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
         let unit = tx.alloc(Shape::Unit)?;
         let evaluation = tx.concrete([], 0..1)?;
         let start = tx.declaration()?;
@@ -412,7 +412,7 @@ fn boundary(
     covering: bool,
 ) -> Result<(Origin, Origin, Origin, Origin), Error> {
     let mut work = WORK;
-    let mut tx = graph.begin(&mut work)?;
+    let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
     let older = tx.alloc(Shape::Variable)?;
     let unit = tx.alloc(Shape::Unit)?;
     let evaluation = tx.concrete([], 0..1)?;

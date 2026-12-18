@@ -1,6 +1,6 @@
 //! Shared graph counters for the native and ordinary Cell probes.
 use super::families::{self, Family};
-use glia_frontend::types::{Error, Graph, SchemeStats};
+use glia_frontend::types::{Error, Graph, Planning, SchemeStats, Transaction};
 use std::fmt;
 
 pub fn graph(mode: u8) -> Graph {
@@ -9,8 +9,21 @@ pub fn graph(mode: u8) -> Graph {
         b'B' | b'D' => Graph::factoring(),
         b'E' => Graph::summarizing(),
         b'H' => Graph::covering(),
-        b'I' => Graph::default(),
+        b'I' | b'J' => Graph::default(),
         _ => panic!("unknown graph policy"),
+    }
+}
+
+pub fn begin<'a>(
+    graph: &'a mut Graph,
+    work: &'a mut u32,
+    mode: u8,
+) -> Result<Transaction<'a>, Error> {
+    // Keep historical modes on the full scan even as the default changes.
+    if mode == b'J' {
+        graph.begin(work)
+    } else {
+        graph.begin_with_planning(work, Planning::Full)
     }
 }
 
@@ -27,7 +40,7 @@ impl Sample {
     pub fn run(graph: &mut Graph, family: Family, mode: u8) -> Self {
         let mut work = family.budget();
         let mut depth = 0;
-        let mut tx = graph.begin(&mut work).unwrap();
+        let mut tx = begin(graph, &mut work, mode).unwrap();
         let build = families::run(&mut tx, family, &mut depth, mode >= b'C');
         // Sample partial physical storage before a failed transaction rolls back.
         let stats = tx.scheme_stats();
@@ -70,6 +83,8 @@ impl fmt::Display for Sample {
                 "work={},depth={},rows={},eq={},uses={},unknowns={},omitted_unknowns={},",
                 "physical_unions={},empty_left={},empty_right={},identical={},",
                 "planning={},classification={},scratch={},replay_work={},removed_rows={},removed_equalities={},",
+                "planning_types={},planning_rows={},older_work={},fallback_work={},",
+                "guard_attempts={},guard_fallbacks={},guard_work={},guard_declined_work={},",
                 "summaries={},summary_interface={},summary_work={},summary_replay={},summary_fallbacks={},",
                 "prefix_attempts={},prefix_fallbacks={},prefix_plans={},prefix_work={},",
                 "prefix_declined_work={},prefix_bytes={},",
@@ -93,6 +108,14 @@ impl fmt::Display for Sample {
             s.replay_work,
             s.removed_rows,
             s.removed_equalities,
+            s.planning_types,
+            s.planning_rows,
+            s.older_work,
+            s.fallback_work,
+            s.guard_attempts,
+            s.guard_fallbacks,
+            s.guard_work,
+            s.guard_declined_work,
             s.summaries,
             s.summary_interface,
             s.summary_work,

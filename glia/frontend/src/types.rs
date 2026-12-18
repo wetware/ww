@@ -125,6 +125,15 @@ enum ReplayPolicy {
     Endpoints,
 }
 
+/// Capture discovery is independent of the graph's replay policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Planning {
+    /// Resolve every older type after checking each function.
+    Full,
+    /// Use declaration-local scratch when the mutation trail proves closure.
+    Guarded,
+}
+
 /// A graph keeps one replay policy for its lifetime. The default factors
 /// independent components, projects eligible connected witnesses and
 /// tries ordered covering prefixes, then certified pinned endpoints.
@@ -185,9 +194,18 @@ impl Graph {
         &self.constraints
     }
 
-    /// The caller supplies one cumulative work allowance for the batch.
+    /// Use guarded planning with one cumulative work allowance for the batch.
     /// Dropping the transaction without committing restores the graph.
     pub fn begin<'a>(&'a mut self, work: &'a mut u32) -> Result<Transaction<'a>, Error> {
+        self.begin_with_planning(work, Planning::Guarded)
+    }
+
+    /// Select capture discovery for this batch, including nested declarations.
+    pub fn begin_with_planning<'a>(
+        &'a mut self,
+        work: &'a mut u32,
+        planning: Planning,
+    ) -> Result<Transaction<'a>, Error> {
         // Never recycle a handle from a failed transaction, even if its slot
         // is reused. One stamp per batch, shared across graph instances.
         static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -202,6 +220,7 @@ impl Graph {
             rows: self.rows.len(),
             labels: self.labels.len(),
             schemes: self.schemes.mark(),
+            planning,
             stats: SchemeStats::default(),
             depth: 0,
             graph: self,
@@ -230,6 +249,7 @@ pub struct Transaction<'a> {
     work: &'a mut u32,
     failure: Option<Error>,
     schemes: schemes::Mark,
+    planning: Planning,
     stats: SchemeStats,
     depth: usize,
     trail: Vec<Undo>,
@@ -367,7 +387,9 @@ impl Transaction<'_> {
         self.attempt(|tx| tx.find(ty).map(|(root, node)| (root, node.shape)))
     }
 
-    // Rank bounds the path without destructive compression.
+    // Rank bounds the path without path compression. Guarded planning
+    // relies on solve logging every change to an existing parent or shape.
+    // See doc/glia/schemes.md#guarded-planning.
     fn find(&mut self, mut id: Ty) -> Result<(Ty, Node), Error> {
         loop {
             self.step()?;
@@ -434,6 +456,9 @@ impl Transaction<'_> {
             } else {
                 (b, right, a, left)
             };
+            // Log each merge before either write. Guarded planning checks
+            // both the loser and the winner's *previous* shape, including
+            // child merges. A nonvariable winner must keep its shape.
             push(
                 &mut self.trail,
                 Undo {

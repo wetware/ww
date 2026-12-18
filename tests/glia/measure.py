@@ -16,7 +16,11 @@ CASES = (
     "residual", "purity", "neutral", "input", "pins",
     "private12", "private24", "unary256", "unary512", "unary1024",
 )
-MODES = "ABCDEHI"
+PLANNING_CASES = (
+    "mixed256", "mixed512", "mixed1024", "capture256", "capture512",
+    "late256", "fixed512", "pinned256", "nested256",
+)
+MODES = "ABCDEHIJ"
 
 
 def run(*command):
@@ -64,6 +68,7 @@ def pair(native, cell, component):
         )
 
     keys = [(case, mode) for case in CASES for mode in MODES]
+    keys.extend((case, mode) for case in PLANNING_CASES for mode in "IJ")
     if rows or set(results) != set(keys):
         raise ValueError(f"unpaired results {list(rows)}, unexpected or missing {set(results) ^ set(keys)}")
     # Declined candidates may incur eligibility work but must preserve
@@ -79,6 +84,33 @@ def pair(native, cell, component):
             for field in stable:
                 if results[case, previous][field] != results[case, mode][field]:
                     raise ValueError(f"{case}: mode {mode} changed {field} outside {eligible}")
+
+    # I and J differ only in capture discovery. Check every replay counter
+    # including failed optimization attempts, even on mixed workloads.
+    variable = {
+        "mode", "work", "planning", "planning_types", "planning_rows", "scratch",
+        "older_work", "fallback_work", "guard_attempts", "guard_fallbacks",
+        "guard_work", "guard_declined_work", "peak", "retained", "cell_peak",
+        "cell_retained", "cell_fuel_lower_bound", "cell_pages",
+    }
+    for case in CASES + PLANNING_CASES:
+        full, guarded = results[case, "I"], results[case, "J"]
+        for field in full.keys() - variable:
+            if full[field] != guarded[field]:
+                raise ValueError(f"{case}: guarded planning changed {field}")
+        if guarded["guard_attempts"] == guarded["guard_fallbacks"]:
+            if guarded["work"] != full["work"] + guarded["guard_work"]:
+                raise ValueError(f"{case}: fallback did not charge exactly the guard overhead")
+
+    # On independent definitions the guarded share of the full cost must
+    # decrease with each doubling. Do not prescribe absolute work budgets.
+    for field in ("planning", "scratch", "work"):
+        previous = 1, 1
+        for case in ("unary256", "unary512", "unary1024"):
+            full, guarded = results[case, "I"][field], results[case, "J"][field]
+            if guarded * previous[1] >= full * previous[0]:
+                raise ValueError(f"{case}: no relative improvement in {field}")
+            previous = guarded, full
     return [results[key] for key in keys]
 
 

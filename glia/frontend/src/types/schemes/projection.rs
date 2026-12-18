@@ -24,6 +24,7 @@ pub struct Derivation {
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct Inclusion {
     target: u8,
     absent: u8,
@@ -31,6 +32,7 @@ struct Inclusion {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct Summary {
     ports: [Row; PORTS],
     rules: [Inclusion; RULES],

@@ -495,6 +495,124 @@ fn endpoint_and_fallback_retry_at_every_allocation_and_work_cutoff() -> Result<(
     exact_retries(Graph::endpoints, endpoint, 2, 7, 2)
 }
 
+fn plan_wrapper(
+    graph: &mut Graph,
+    work: &mut u32,
+    late: bool,
+    pending: &mut Option<(BindingId, InstanceId)>,
+    planning: Planning,
+) -> Result<(InstanceId, Row), Error> {
+    let mut tx = graph.begin_with_planning(work, planning)?;
+    let result = (|| {
+        let unit = tx.alloc(Shape::Unit)?;
+        let evaluation = tx.concrete([], 0..1)?;
+        let arrow = |latent| Shape::Arrow {
+            argument: unit,
+            latent,
+            result: unit,
+        };
+        let mark = tx.declaration()?;
+        let effect = tx.unknown()?;
+        tx.pure(effect, 1..2)?;
+        let ty = tx.alloc(arrow(effect))?;
+        let source = tx.freeze(
+            mark,
+            Initializer::Function,
+            Judgment { ty, evaluation },
+            2..3,
+        )?;
+        let prior = tx.instantiate(source, 3..4)?;
+        *pending = Some((source, prior.id));
+        let pinned = tx.call_effect(prior.id)?;
+
+        // The guard must ignore this older variable winner before the mark.
+        let alias = tx.alloc(Shape::Variable)?;
+        tx.unify(alias, unit, 4..5)?;
+        let weak = tx.alloc(Shape::Variable)?;
+        let mark = tx.declaration()?;
+        for _ in 0..3 {
+            let local = tx.alloc(Shape::Variable)?;
+            tx.unify(unit, local, 5..6)?;
+        }
+        let body = tx.join_constraint(pinned, evaluation, 6..7)?.row();
+        let ty = tx.alloc(arrow(body))?;
+        if late {
+            // Only the last merge makes the local arrow and its union escape.
+            tx.unify(weak, ty, 7..8)?;
+        }
+        let wrapper = tx.freeze(
+            mark,
+            Initializer::Function,
+            Judgment { ty, evaluation },
+            8..9,
+        )?;
+        if planning == Planning::Guarded {
+            let stats = tx.scheme_stats();
+            // Source equality declines immediately. The wrapper checks every
+            // merge after its mark, including the disqualifying last entry.
+            assert_eq!(stats.guard_attempts, 2);
+            assert_eq!(stats.guard_fallbacks, 1 + u32::from(late));
+            assert_eq!(stats.guard_work, 5 + u32::from(late));
+            assert_eq!(stats.guard_declined_work, if late { 6 } else { 1 });
+        }
+        let call = tx.instantiate(wrapper, 9..10)?;
+        *pending = Some((wrapper, call.id));
+        let actual = tx.call_effect(call.id)?.row();
+        assert_eq!(actual == body, late);
+        tx.concrete([("read", None)], 10..11)?;
+        Ok((prior.id, actual))
+    })();
+    let committed = tx.commit();
+    if let Err(error) = &result {
+        assert_eq!(committed.as_ref(), Err(error));
+    }
+    committed?;
+    result
+}
+
+#[test]
+fn guarded_plan_and_late_fallback_retry_at_every_allocation_and_work_cutoff() -> Result<(), Error> {
+    exact_retries(
+        Graph::default,
+        |graph, work, late, pending| plan_wrapper(graph, work, late, pending, Planning::Guarded),
+        1,
+        2,
+        0,
+    )
+}
+
+#[test]
+fn guarded_plan_keeps_declined_work_and_mandatory_conflict_evidence() -> Result<(), Error> {
+    let mut full = 4096;
+    plan_wrapper(
+        &mut Graph::default(),
+        &mut full,
+        true,
+        &mut None,
+        Planning::Full,
+    )?;
+    for late in [false, true] {
+        let mut graph = Graph::default();
+        let mut work = 4096;
+        let (instance, row) =
+            plan_wrapper(&mut graph, &mut work, late, &mut None, Planning::Guarded)?;
+        if late {
+            assert_eq!(full - work, 6);
+        }
+        let proof = mandatory_conflict(&mut graph, row, &[("fail", Some("Write"))])?;
+        assert_eq!(proof.label.argument(), Some("Write"));
+        assert_eq!(proof.required.span, 12..13);
+        assert_eq!(proof.primary.span, 13..14);
+        let pin = proof.pin().unwrap();
+        assert_eq!(pin.origin.span, 1..2);
+        assert!(!pin.multiple);
+        assert_eq!(pin.replay.as_ref().unwrap().instance, instance);
+        assert_eq!(proof.absence[0].replay, pin.replay);
+        assert_eq!(graph.constraints().len(), 2);
+    }
+    Ok(())
+}
+
 type ReplayTrial = fn(
     &mut Graph,
     &mut u32,
