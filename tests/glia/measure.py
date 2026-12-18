@@ -16,7 +16,7 @@ CASES = (
     "residual", "purity", "neutral", "input", "pins",
     "private12", "private24", "unary256", "unary512", "unary1024",
 )
-MODES = "ABCDE"
+MODES = "ABCDEH"
 
 
 def run(*command):
@@ -46,7 +46,7 @@ def pair(native, cell, component):
     # The Cell prints graph counters and retained bytes. The host prints
     # the fixture name again, entry mode, input bytes and runtime metrics.
     for case, graph, mode, fuel, pages, peak, outcome in re.findall(
-        r"^(\w+) (work=\S+)\n\1,([A-E]),\d+,(\d+),(\d+),(\d+),(\w+)$",
+        r"^(\w+) (work=\S+)\n\1,([A-EH]),\d+,(\d+),(\d+),(\d+),(\w+)$",
         cell, re.MULTILINE,
     ):
         key = case, mode
@@ -66,6 +66,19 @@ def pair(native, cell, component):
     keys = [(case, mode) for case in CASES for mode in MODES]
     if rows or set(results) != set(keys):
         raise ValueError(f"unpaired results {list(rows)}, unexpected or missing {set(results) ^ set(keys)}")
+    # Only the repeated purity graph qualifies. Other cases may incur
+    # eligibility work but must preserve the projection-only graph and its replay.
+    stable = (
+        "outcome", "depth", "rows", "eq", "uses", "physical_unions", "replay_work",
+        "logical", "obligations", "logical_pins", "calls", "failed_call",
+    )
+    for case in CASES:
+        if case == "purity":
+            continue
+        summarizing, covering = results[case, "E"], results[case, "H"]
+        for field in stable:
+            if summarizing[field] != covering[field]:
+                raise ValueError(f"{case}: prefix policy changed {field} outside the purity graph")
     return [results[key] for key in keys]
 
 

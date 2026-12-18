@@ -227,6 +227,7 @@ enum Replay {
     Full,
     Factored,
     Summarized,
+    Covering,
 }
 
 // Keep only the mandatory root. Compare identities by occurrence since
@@ -241,7 +242,8 @@ fn observations(
     let mut graph = match replay {
         Replay::Full => Graph::reference(),
         Replay::Factored => Graph::factoring(),
-        Replay::Summarized => Graph::default(),
+        Replay::Summarized => Graph::summarizing(),
+        Replay::Covering => Graph::covering(),
     };
     let mut work = 2_000_000;
     let mut tx = graph.begin(&mut work)?;
@@ -311,6 +313,7 @@ fn every_two_equation_relation() -> Result<(), Error> {
                 (Replay::Full, true),
                 (Replay::Factored, true),
                 (Replay::Summarized, true),
+                (Replay::Covering, true),
             ] {
                 let (actual, _) = observations(replay, simplify, equations, encoding, Some(&uses))?;
                 assert_eq!(
@@ -424,6 +427,7 @@ fn simultaneous_violations_identify_a_causal_use() -> Result<(), Error> {
         (Replay::Full, true),
         (Replay::Factored, true),
         (Replay::Summarized, true),
+        (Replay::Covering, true),
     ] {
         let (answers, uses) =
             observations(mode, simplify, equations, Encoding::WrappedCallbacks, None)?;

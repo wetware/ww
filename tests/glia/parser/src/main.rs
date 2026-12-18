@@ -53,7 +53,7 @@ fn main() {
     let mut work = 0;
     let mut measurement = None;
     let result = match header[0] {
-        mode @ b'A'..=b'E' => {
+        mode @ (b'A'..=b'E' | b'H') => {
             measurement = Some(effects::measure(src, mode));
             Ok(())
         }

@@ -35,10 +35,13 @@ pub fn measure(case: &str, mode: u8) -> (measure::Sample, usize) {
 }
 
 pub fn run(case: &str) -> Result<u32, Error> {
-    let mut graph = if case == "factoring" {
-        Graph::factoring()
-    } else {
-        Graph::default()
+    if case == "prefix" {
+        return families::check_prefix();
+    }
+    let mut graph = match case {
+        "factoring" => Graph::factoring(),
+        "projection" => Graph::summarizing(),
+        _ => Graph::default(),
     };
     let mut work = WORK;
     let mut tx = graph.begin(&mut work)?;

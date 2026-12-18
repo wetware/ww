@@ -220,6 +220,7 @@ fn nested_holes_preserve_source_order_and_alias_identity() -> Result<(), Error> 
     for (reference, mut graph) in [
         (true, Graph::reference()),
         (false, Graph::factoring()),
+        (false, Graph::summarizing()),
         (false, Graph::default()),
     ] {
         let mut work = 100_000;

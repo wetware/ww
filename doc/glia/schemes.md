@@ -7,9 +7,11 @@ does not change how a caller [builds a union](effects.md#construction-boundary).
 |---|---|
 | `Graph::reference()` | Full ordered replay. Pair with `Transaction::union` for the unsimplified reference. |
 | `Graph::factoring()` | [Independent private components](#exact-private-component-factoring-2c3) only. |
-| `Graph::default()` or `Graph::summarizing()` | Factoring followed by [bounded projection](#connected-private-witnesses-2c5a) when eligible. |
+| `Graph::summarizing()` | Factoring followed by [bounded projection](#connected-private-witnesses-2c5a) only. |
+| `Graph::default()` or `Graph::covering()` | Factoring and bounded projection, then [ordered covering prefixes](#ordered-covering-prefixes-2c5b1) when projection declines. |
 
-See the [three-policy comparison](projection-measurements.md) for costs and limits.
+See the [2c.5a comparison](projection-measurements.md) and
+[covering-prefix measurements](prefix-measurements.md) for costs and limits.
 
 Checkpoint 2c.2 of [#866](https://github.com/wetware/ww/issues/866) implements
 [freezing and instantiation](../../glia/frontend/src/types/schemes.rs) for
@@ -611,3 +613,112 @@ projection. The store grew by 24 bytes and its rollback mark by eight.
 Uses remain 52 bytes and effect rows remain 28 bytes. These are pinned
 wasm32 layouts. See the [campaign](projection-measurements.md) for
 observed memory, fuel and graph work.
+
+## Ordered covering prefixes (2c.5b.1)
+
+The [default policy](../../glia/frontend/src/types.rs) tries the
+[prefix check](../../glia/frontend/src/types/schemes/prefix.rs) after
+capture discovery, factoring and unsuccessful projection.
+`Graph::summarizing()` stops after projection. Only a function plan can
+change. Freeze keeps the original declaration, including obligations in
+an unused initializer. The solver checks that declaration at commit.
+
+### Which calls can be omitted?
+
+An *actual* here is a local unknown row allocated before the first
+child call. The *formal* is a fresh row of that child. The planner
+checks the entire physical plan, including the proposed suffix.
+
+1. Require a fixed evaluation row, no previous omissions and a saved
+   local row for every allocation in the declaration. The capture walk
+   excludes captured rows from the saved list. This test also rejects
+   local constants and unused slots. Every exported local arrow must
+   use an actual as its latent row.
+2. Require at least two contiguous replays of the same original binding.
+   Aliases can differ. Each block contains the child's fresh rows and
+   replay equations followed by one or more actual-to-formal equalities.
+   Check the allocation bases, equation ranges and final boundary.
+3. Require a common fixed empty handle on the right of every pin.
+   Each left side must be a binary union. Follow operands in reverse
+   allocation order, marking both operands of every forced-empty result.
+   Reject unmarked, external or derived unions and external operands.
+4. Check every other child equation in order. Both endpoints must be
+   unknowns. The left row precedes the right row and the right row
+   already has a proof of emptiness. Mark the left row empty. Require
+   every child row to have a proof before attaching the actuals.
+   Within a child and at its boundary, each right row can have only
+   one parent. This gives a forest rooted at earlier rows. Two different
+   actuals cannot belong to one child's equality class. Multiple formals
+   can refer to one actual.
+5. Record the first block boundary at which every actual has a proof.
+   Continue checking all remaining blocks. Install omissions only for
+   a nonempty, fully checked suffix within the aggregate map cap.
+   Otherwise use the existing replay. Exhausted work and failed allocations
+   remain transaction errors.
+
+The [348-byte control](../../glia/frontend/tests/fixtures/pin348.glia)
+has one leaf pin on A ∪ B ∪ A ∪ B ∪ A. Each wrapper supplies (A,C),
+(C,B), (C,A), (B,C), (C,C). The first two calls cover A, B and private C.
+The rule uses neither names nor a fixed arity, depth or call count.
+
+### Exactness and causal order
+
+For any label, an empty union excludes the label from each input, and
+equality transfers exclusion. The retained prefix therefore forces
+every actual empty. Restricting a full solution satisfies the prefix.
+Conversely, assign empty sets to all omitted rows. The block checks
+exclude any other boundary dependency, so this assignment satisfies
+all removed links, unions and pins simultaneously. The same extension
+works for later labels. Every retained pin stays in the solver.
+
+[The solver](../../glia/frontend/src/types/effects.rs) records only the
+first reason for each exclusion. Three properties preserve that reason
+at the surviving boundary.
+
+- A caller can supply an earlier exclusion. Inside a removed child,
+  equality can return that exclusion only to the same actual. Upward
+  propagation through a union needs both operands already absent.
+  Propagating back down cannot exclude a different, still-possible input.
+  The child has no positive constant that could itself conflict.
+- On the common empty anchor, newest-first watchers enqueue the union
+  results in reverse equation order. The LIFO work list drains the
+  earliest result and its consequences first. All pin targets are
+  private binary results, so enqueueing a later target cannot itself
+  settle an actual or a linked unknown. If an earlier result was already
+  absent, its inputs either supplied that absence or receive it from the
+  earlier proof. The prefix covers every actual before a suffix pin can
+  supply a new reason there. Different anchors or direct unknown pins
+  do not have this ordering argument.
+- Deletion preserves the relative order and distinct identities of all
+  surviving equations. The newest causal equality, newest replay and
+  selected pin remain independently recoverable. Two causal pin equations
+  with identical spans still set `Pin::multiple`. Original operation
+  origins, typed labels, prior uses and current triggers survive even
+  when optional evidence ends at the mandatory first step.
+
+This argument depends on the solver's scheduling and first-reason rule.
+Recheck both before changing either. Keeping calls two and three also
+forces A, B and C empty, but moves A's selected replay link from the
+left argument to the right. The [counterexample](../../glia/frontend/tests/prefix_oracle.rs)
+guards against substituting another cover.
+
+### Correspondence and costs
+
+The last allocated rows occupy the first indices in the reverse row list.
+Their equations occupy the final indices in source order. The planner saves
+these two slices in the [existing omission map](#ordered-omissions-and-nested-occurrences).
+Only retained rows advance fresh allocation ordinals. `visit` still reports
+removed rows and original equations, including links and pin bits.
+`nested` supplies the child occurrences and their original ranges. Follow
+`trace` through the child uses and `joins` for the ordered operand roles.
+A path of instance IDs distinguishes repeated occurrences of one leaf.
+No expanded history, synthetic endpoint or representative pin is stored.
+
+The existing transaction mark covers the map and all affected uses.
+Rollback discards them together. A retried use has a different birth stamp.
+The classifier charges one entry step, then prepays the type and child
+passes, two passes each over rows and equalities, one scratch entry per
+local row and one write per omission. Early rejection needs only the
+entry step. Each scratch entry uses two bytes on wasm32. Each installed
+omission uses four bytes within the existing aggregate cap. See the
+[measured work, storage and remaining limits](prefix-measurements.md).

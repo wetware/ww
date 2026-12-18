@@ -9,6 +9,7 @@ use std::ops::Range;
 mod correspondence;
 mod factoring;
 mod joins;
+mod prefix;
 mod projection;
 use correspondence::Bases;
 pub use correspondence::{Correspondence, Mapping, Obligation, Slot};
@@ -388,12 +389,18 @@ impl Transaction<'_> {
             let result = self.factor(&plan, &rows, rhs.evaluation);
             self.stats.classification += before - self.remaining();
             plan.omit = result?;
-            if self.graph.replay == ReplayPolicy::Projection {
+            if matches!(
+                self.graph.replay,
+                ReplayPolicy::Projection | ReplayPolicy::Covering
+            ) {
                 let before = self.remaining();
                 let result = self.project(&mut plan, &rows, rhs.evaluation);
                 self.stats.summary_work += before - self.remaining();
                 if !result? {
                     self.stats.summary_fallbacks += 1;
+                    if self.graph.replay == ReplayPolicy::Covering {
+                        self.try_cover(&mut plan, rhs.evaluation)?;
+                    }
                 }
             }
         }
@@ -519,6 +526,7 @@ impl Transaction<'_> {
                 Some(plan) => {
                     let before = tx.remaining();
                     let result = tx.replay(&plan, bases, id);
+                    tx.stats.replay_work += before - tx.remaining();
                     if plan.summary.is_some() {
                         tx.stats.summary_replay += before - tx.remaining();
                     }

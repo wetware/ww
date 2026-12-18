@@ -89,7 +89,7 @@ async fn parser_cell() {
             Some(TerminalFuel::Exact(_) | TerminalFuel::NoLiveGrant) => settled,
             _ => panic!("missing fuel evidence for {case}"),
         };
-        let response = if matches!(mode, b'T' | b'G' | b'A'..=b'E') {
+        let response = if matches!(mode, b'T' | b'G' | b'A'..=b'E' | b'H') {
             let (work, rest) = response.split_once(' ').unwrap();
             println!("{case} {work}");
             rest
@@ -120,6 +120,7 @@ async fn parser_cell() {
         "scheme",
         "factoring",
         "projection",
+        "prefix",
         "identities",
         "correspondence",
         "wide",
@@ -132,24 +133,32 @@ async fn parser_cell() {
     ] {
         run(case, b'G', case, "ok").await;
     }
-    // A and C replay in full. B and D factor. C through E apply join
-    // identities. E adds connected summaries to the factoring policy.
+    // A/C replay in full. B/D factor. C/D/E/H use checked joins.
+    // E stops after bounded projection. H exercises the default with covering prefixes.
     for (case, expected) in [
-        ("private12", ["ok"; 5]),
-        ("private24", ["RowLimit", "ok", "RowLimit", "ok", "ok"]),
+        ("private12", ["ok"; 6]),
+        (
+            "private24",
+            ["RowLimit", "ok", "RowLimit", "ok", "ok", "ok"],
+        ),
         (
             "residual",
-            ["RowLimit", "RowLimit", "RowLimit", "RowLimit", "ok"],
+            ["RowLimit", "RowLimit", "RowLimit", "RowLimit", "ok", "ok"],
         ),
-        ("purity", ["RowLimit"; 5]),
-        ("neutral", ["RowLimit", "RowLimit", "ok", "ok", "ok"]),
-        ("input", ["RowLimit", "RowLimit", "ok", "ok", "ok"]),
-        ("pins", ["RowLimit"; 5]),
-        ("unary256", ["ok"; 5]),
-        ("unary512", ["ok"; 5]),
-        ("unary1024", ["ok"; 5]),
+        (
+            "purity",
+            [
+                "RowLimit", "RowLimit", "RowLimit", "RowLimit", "RowLimit", "ok",
+            ],
+        ),
+        ("neutral", ["RowLimit", "RowLimit", "ok", "ok", "ok", "ok"]),
+        ("input", ["RowLimit", "RowLimit", "ok", "ok", "ok", "ok"]),
+        ("pins", ["RowLimit"; 6]),
+        ("unary256", ["ok"; 6]),
+        ("unary512", ["ok"; 6]),
+        ("unary1024", ["ok"; 6]),
     ] {
-        for (mode, outcome) in (b'A'..=b'E').zip(expected) {
+        for (mode, outcome) in b"ABCDEH".iter().copied().zip(expected) {
             run(case, mode, case, outcome).await;
         }
     }
