@@ -97,6 +97,14 @@ mod wire_type_id_tests {
             0xdb52_c251_06bc_2c5e
         );
         assert_eq!(
+            <crate::system_capnp::user_id::Reader<'static> as HasTypeId>::TYPE_ID,
+            0xbb3b_119b_4827_a34e
+        );
+        assert_eq!(
+            <crate::system_capnp::auth_policy::Client as HasTypeId>::TYPE_ID,
+            0xb132_2fcb_32c1_3bc1
+        );
+        assert_eq!(
             <crate::system_capnp::node_stat::Reader<'static> as HasTypeId>::TYPE_ID,
             0xa003_44c4_66fb_1f93
         );

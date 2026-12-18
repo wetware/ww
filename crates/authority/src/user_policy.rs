@@ -1,4 +1,4 @@
-//! Trusted, Host-local authorization for user sessions.
+//! Trusted authorization for user sessions.
 
 use std::{collections::HashMap, future::Future, rc::Rc};
 
@@ -7,9 +7,10 @@ use call_guard::{membrane_with_guarded_handoff, Policy};
 use ed25519_dalek::VerifyingKey;
 
 use crate::{
-    system_capnp::membrane, user_id::valid_key, AuthPolicy, AuthenticatedIdentity,
-    AuthorizationError, EpochGuard, LocalPolicyFuture, SessionGrant, SessionTemplate,
-    TerminalServer, UserId,
+    system_capnp::{auth_policy, membrane},
+    user_id::valid_key,
+    AuthPolicy, AuthenticatedIdentity, AuthorizationError, EpochGuard, LocalPolicyFuture,
+    SessionGrant, SessionTemplate, TerminalServer, UserId,
 };
 
 /// An immutable credential snapshot for in-process policies. A policy Cell
@@ -63,6 +64,56 @@ pub struct UserGrant {
     pub session: membrane::Client,
 }
 
+// Keep the raw response private. UserPolicy adds the epoch guard before
+// Terminal can commit the grant.
+async fn authorize_with_cell(
+    policy: auth_policy::Client,
+    identity: AuthenticatedIdentity,
+) -> Result<UserGrant, AuthorizationError> {
+    if !valid_key(identity.verifying_key()) {
+        return Err(AuthorizationError::Denied(
+            "invalid login credential".into(),
+        ));
+    }
+    let mut request = policy.authorize_request();
+    request
+        .get()
+        .set_verifying_key(&identity.verifying_key_bytes());
+    let response =
+        request.send().promise.await.map_err(|_| {
+            AuthorizationError::BackendUnavailable("policy Cell unavailable".into())
+        })?;
+
+    // Keep backend diagnostics out of the public login result.
+    let malformed = || AuthorizationError::BackendUnavailable("invalid policy response".into());
+    let result = response.get().map_err(|_| malformed())?;
+    if !result.has_decision() {
+        return Err(malformed());
+    }
+    let decision = result.get_decision().map_err(|_| malformed())?;
+    let grant = match decision.which().map_err(|_| malformed())? {
+        auth_policy::decision::Denied(()) => {
+            return Err(AuthorizationError::Denied("login denied by policy".into()));
+        }
+        auth_policy::decision::Granted(grant) => grant,
+    };
+    let bytes = grant
+        .get_user_id()
+        .and_then(|id| id.get_bytes())
+        .map_err(|_| malformed())?;
+    let user_id = UserId::from_bytes(bytes).map_err(|_| malformed())?;
+    if !grant.has_session() {
+        return Err(malformed());
+    }
+    let session = grant.get_session().map_err(|_| malformed())?;
+    Ok(UserGrant { user_id, session })
+}
+
+// The policy Cell supplies the entire grant. The template has no methods
+// implemented and never crosses the policy RPC boundary.
+struct EmptyTemplate;
+impl membrane::Server for EmptyTemplate {}
+
 struct UserPolicy<F> {
     guard: EpochGuard,
     authorize: F,
@@ -100,6 +151,18 @@ where
 }
 
 impl TerminalServer<membrane::Owned> {
+    /// Select a trusted policy Cell for this generation. Only trusted code
+    /// may hold the policy capability. Its holder can request grants for
+    /// arbitrary keys without a Terminal challenge. Retain the owning Process
+    /// while serving and retire the epoch when the generation stops.
+    pub fn with_policy_cell(guard: EpochGuard, policy: auth_policy::Client) -> Self {
+        Self::with_user_policy(
+            guard,
+            capnp_rpc::new_client(EmptyTemplate),
+            move |identity, _| authorize_with_cell(policy.clone(), identity),
+        )
+    }
+
     /// Bind one trusted policy and its explicitly supplied authority to the
     /// same generation. Terminal owns proof verification, timeout and commit.
     /// The callback may construct a session locally or await a policy service.

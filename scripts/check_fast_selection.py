@@ -30,7 +30,7 @@ DEFERRED_TARGETS = {
             fuel_overhead gate2b_cell_sessions image_check installation_mutation
             ipfs_integration ipns_kubo_interop kad_integration kernel_preparation
             lifecycle_observed lifecycle_overhead lifecycle_service logging_contract
-            logging_output logging_volume metrics_http observability_incident pid0_e2e remote_executor
+            logging_output logging_volume metrics_http observability_incident pid0_e2e policy_cell remote_executor
             runtime_spike_test status_cell_e2e status_cell_http_listener_e2e
             stdin_shutdown_integration stream_dial_selection stream_listener_integration
             worker_liveness_service_overhead
@@ -51,6 +51,7 @@ FIXTURE_TIERS = {
     "routing-key-probe": "full",
     "stream-lifecycle-probe": "full",
     "remote-executor": "manual",
+    "policy-cell": "manual",
 }
 
 # These prefixes select every matching ignored case, including future additions.

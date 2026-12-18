@@ -213,6 +213,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add `AuthPolicy.authorize` and a typed `UserId` to the Cap’n Proto schema.
+  A test PID0 launches a Rust policy Cell that issues live sessions. The
+  fixture checks method restrictions through delegation and retires
+  issued grants when PID0 stops ([#925](https://github.com/wetware/ww/issues/925)).
+
 - Add portable `UserId` values and `TerminalServer::with_user_policy` to
   `wetware-authority`. Trusted policies can map multiple login keys to one
   user and issue epoch-bound sessions. Rotating a login key preserves the
