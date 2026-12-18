@@ -1,4 +1,6 @@
 //! Opt-in parser qualification. Each row runs in a fresh ordinary Cell.
+#[path = "../glia/frontend/tests/fixtures/operation_cases.rs"]
+mod operation_cases;
 mod support;
 #[path = "support/ticked_executor.rs"]
 mod ticked_executor;
@@ -89,7 +91,7 @@ async fn parser_cell() {
             Some(TerminalFuel::Exact(_) | TerminalFuel::NoLiveGrant) => settled,
             _ => panic!("missing fuel evidence for {case}"),
         };
-        let response = if matches!(mode, b'R' | b'S' | b'T' | b'G' | b'A'..=b'E' | b'H'..=b'J') {
+        let response = if matches!(mode, b'R' | b'S' | b'T' | b'G' | b'A'..=b'E' | b'H'..=b'L') {
             let (work, rest) = response.split_once(' ').unwrap();
             println!("{case} {work}");
             rest
@@ -255,6 +257,13 @@ async fn parser_cell() {
     ] {
         for mode in *b"RS" {
             run(case, mode, src, expected).await;
+        }
+    }
+    // K and L supply the same selected declarations to full and default planning.
+    for (name, command, expected) in operation_cases::cases() {
+        let input = format!("{name}\0{}\0{command}", operation_cases::PRELUDE);
+        for mode in *b"KL" {
+            run(&format!("source-op-{name}"), mode, &input, expected).await;
         }
     }
     for count in [64, 256] {

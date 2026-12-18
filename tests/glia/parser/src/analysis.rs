@@ -1,13 +1,18 @@
 //! Check observations from the source fixtures in the guest. The caller
 //! supplies source bytes, including for rejected programs.
 use glia_frontend::{
-    analysis::{analyze, analyze_with_planning, Analysis, Failure},
+    analysis::{
+        analyze, analyze_with_planning, analyze_with_prelude, analyze_with_prelude_and_planning,
+        Analysis, Failure, Prelude,
+    },
     types::{Graph, Planning, RowExpr, SchemeStats, Shape, Ty},
     Expression,
 };
 
 #[path = "../../../../glia/frontend/tests/fixtures/merged_call.rs"]
 mod merged_call;
+#[path = "../../../../glia/frontend/tests/fixtures/operations.rs"]
+mod operations;
 #[path = "../../../../glia/frontend/tests/fixtures/staged.rs"]
 mod staged;
 
@@ -21,7 +26,22 @@ pub struct Sample {
 pub fn run(src: &str, mode: u8) -> Sample {
     const WORK: u32 = 1 << 21;
     let mut work = WORK;
-    let result = if mode == b'R' {
+    let full = matches!(mode, b'R' | b'K');
+    let mut case = None;
+    let result = if matches!(mode, b'K' | b'L') {
+        let (name, inputs) = src.split_once('\0').unwrap();
+        let (source, command) = inputs.split_once('\0').unwrap();
+        case = Some(name);
+        let prelude = Prelude {
+            source,
+            revision: 9,
+        };
+        if full {
+            analyze_with_prelude_and_planning(command, 1, prelude, &mut work, Planning::Full)
+        } else {
+            analyze_with_prelude(command, 1, prelude, &mut work)
+        }
+    } else if full {
         analyze_with_planning(src, 1, &mut work, Planning::Full)
     } else {
         analyze(src, 1, &mut work)
@@ -32,18 +52,29 @@ pub fn run(src: &str, mode: u8) -> Sample {
     let mut stages = 0;
     let verdict = match result {
         Ok(analysis) => {
-            let verdict = check(&analysis, &mut work);
+            let verdict = match case {
+                Some(name) => operations::check(&analysis, name, &mut work),
+                None => check(&analysis, &mut work),
+            };
             stages = analysis.stage_count();
             let planning = analysis.stats();
-            assert_eq!(planning.guard_attempts > 0, mode == b'S');
-            assert_eq!(
-                planning.guard_fallbacks > 0,
-                mode == b'S' && matches!(verdict, "capture" | "merged_call" | "apply")
-            );
+            assert_eq!(planning.guard_attempts > 0, !full);
+            if case.is_none() {
+                assert_eq!(
+                    planning.guard_fallbacks > 0,
+                    mode == b'S' && matches!(verdict, "capture" | "merged_call" | "apply")
+                );
+            }
             stats = Some(planning);
             verdict
         }
         Err(failure) => match failure {
+            Failure::Conflict(proof) if case == Some("conflict") => {
+                let cmd = src.rsplit_once('\0').unwrap().1;
+                assert_eq!(proof.required.source, 1);
+                assert_eq!(&cmd[proof.required.span], "perform IO::write_i32 9");
+                "conflict"
+            }
             Failure::Unresolved(_) => "unresolved",
             Failure::NotCallable(_) => "not_callable",
             Failure::Mismatch { .. } => "mismatch",
