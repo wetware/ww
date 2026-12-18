@@ -95,6 +95,7 @@ def main():
         code.mkdir(mode=0o755)
         for folder in ('scripts', 'tests'):
             regular_tree(checkout / folder, code / folder)
+        shutil.copyfile(checkout / "fhs-sources.json", code / "fhs-sources.json")
         inputs = work / 'inputs'
         regular_tree(args.inputs, inputs)
         verify_build_files(inputs, 'development', owner=0)

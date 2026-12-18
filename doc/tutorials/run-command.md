@@ -1,9 +1,9 @@
 # Welcome to Wetware
 
 ```console
-$ ww run welcome --color
+$ ww run welcome
 
-◈  Welcome to Wetware
+⚗️  Welcome to Wetware
 ────────────────────────────────────────────────────────────────────
 Host Peer ID  12D3KooWMmoxZCyedxjHwQUDUM5Wfh4LHSjTqqjyamoLDwsm9D1c
 Cell          welcome
@@ -11,14 +11,18 @@ Component     WASM · WASI Preview 3
 
 ✓  Your first command Cell ran successfully.
 
+Website  https://wetware.run
+Docs     https://docs.wetware.run
+Issues   https://github.com/wetware/ww/issues
+
 $ echo $?
 0
 ```
 
 The [welcome Cell](../../examples/welcome/src/lib.rs) reads the full Host
 Peer ID from its `Membrane` and returns to the shell. Your Host will have a
-different Peer ID. Omit `--color` for plain text. The Cell needs no input,
-filesystem access, or grants beyond the standard command grant.
+different Peer ID. The Cell needs no input, filesystem access, or grants
+beyond the standard command grant.
 
 ## Run the bundled welcome Cell
 
@@ -50,19 +54,30 @@ machine, read the Peer ID from the admin listener you just started. If the
 port was already in use, stop here and choose free ports. For a remote
 Host, obtain the Peer ID from the operator over a trusted channel.
 
-In terminal 2, pin the Host and select the recipient key.
+In terminal 2, save the Host pin and recipient key path once. These commands
+replace any existing command defaults. Use a CLI that supports command defaults.
 
 ```sh
 export PATH="$HOME/.ww/bin:$PATH"
 peer=$(curl -fsS http://127.0.0.1:32126/host/id)
-export WW_COMMAND_HOST="/ip4/127.0.0.1/tcp/32125/p2p/$peer"
-export WW_COMMAND_IDENTITY="$HOME/.ww/command-recipient"
+umask 077
+printf '%s\n' "/ip4/127.0.0.1/tcp/32125/p2p/$peer" > "$HOME/.ww/command-host"
+printf '%s\n' "$HOME/.ww/command-recipient" > "$HOME/.ww/command-identity"
+```
+
+In any directory, run the command. If you previously exported
+`WW_COMMAND_HOST` or `WW_COMMAND_IDENTITY`, unset them to use the saved defaults.
+
+```sh
 ww run welcome
 echo $?
 ```
 
-Expect the banner above without color, the same Peer ID and exit status
-`0`. Run `ww run welcome --color` for color. Check that
+Expect the banner above, the same Peer ID and exit status `0`. The updated
+CLI and welcome Cell use color automatically on a terminal. Run
+`NO_COLOR=1 ww run welcome` to keep the alembic without styling. Redirecting
+stdout to a file or pipe removes the markers and styling. The Cell still
+accepts `--color` for compatibility. Check that
 `curl -fsS http://127.0.0.1:32180/status` still reports `"status":"ok"`.
 Use Ctrl-C in terminal 1 to stop the Host.
 

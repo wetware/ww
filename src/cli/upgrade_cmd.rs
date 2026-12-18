@@ -325,6 +325,15 @@ async fn select_release_with_consumer(
         )?;
         let root_bytes = ipfs.block_get(&root, MAX_ROOT_BYTES).await?;
         let proof = SignedReleaseProof::capture(root, &root_bytes, &authenticated)?;
+        let deployment = &authenticated.descriptor().deployment;
+        if deployment.schema == 2 && !matches!(scope, Scope::Host) {
+            ww::release::descriptor::verify_fhs_link(root, &root_bytes, deployment.root)?;
+            let mut pending = vec![("fhs/".to_owned(), deployment.root)];
+            while let Some((prefix, cid)) = pending.pop() {
+                let bytes = ipfs.block_get(&cid, MAX_ROOT_BYTES).await?;
+                pending.extend(deployment.verify_directory(&prefix, cid, &bytes)?);
+            }
+        }
         let native = NewUpgradeCandidate::from_proof(proof, &trust, platform()?)?;
         let selection = if let Some((consumer, raw)) = consumer {
             consumer.accept(
@@ -366,9 +375,15 @@ pub(super) async fn run(args: UpgradeArgs) -> Result<()> {
     if args.json {
         println!("{}", serde_json::to_string(&result_json(&result))?);
     } else if let Ok(report) = &result {
+        use std::io::IsTerminal;
+
         eprintln!(
             "{}",
-            super::update_heading(report.outcome.message(args.rollback))
+            report.outcome.heading(
+                args.rollback,
+                std::io::stderr().is_terminal(),
+                super::color_allowed()
+            )
         );
     }
     result.map(|_| ())
@@ -386,6 +401,13 @@ enum CommandOutcome {
 }
 
 impl CommandOutcome {
+    fn heading(&self, rollback: bool, terminal: bool, bold: bool) -> String {
+        let check = matches!(self, Self::Native(Outcome::Checked));
+        let changed =
+            check || (!rollback && matches!(self, Self::Native(Outcome::Installed { .. })));
+        super::update_heading(self.message(rollback), check, changed, terminal, bold)
+    }
+
     fn message(&self, rollback: bool) -> &'static str {
         use ww::upgrade::RecoveryAction;
         match self {
@@ -520,7 +542,48 @@ async fn within_budget<T>(
     }
 }
 
+pub(super) fn install_dev() -> Result<()> {
+    let home = dirs::home_dir().context("cannot determine HOME")?;
+    let executable = std::env::current_exe()?;
+    let target = home.join(".ww/bin/ww");
+    ensure!(
+        executable != target,
+        "run make install-dev from the source checkout"
+    );
+    let bytes = read_bounded(&executable, MAX_HOST_BYTES)?;
+    let mut owner = UpgradeCoordinator::open(&home)?;
+    let mut service = ww::upgrade::service::NativeService::new(&home);
+    let revision = if env!("GIT_COMMIT").ends_with("+dirty") {
+        concat!(env!("WW_BUILD_GIT_SHA"), "+dirty")
+    } else {
+        env!("WW_BUILD_GIT_SHA")
+    };
+    let outcome = owner.install_dev_until(
+        &mut service,
+        Instant::now() + DOWNLOAD_TIMEOUT,
+        &bytes,
+        revision,
+    )?;
+    let status = match outcome {
+        Outcome::AlreadyInstalled => "already installed",
+        Outcome::Installed { live_ready: true } => "restarted and ready",
+        Outcome::Installed { live_ready: false } => "installed, service stopped",
+        _ => bail!("unexpected developer installation outcome {outcome:?}"),
+    };
+    println!("Local Host {revision} at {} ({status})", target.display());
+    Ok(())
+}
+
 async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> {
+    let mut service = ww::upgrade::service::NativeService::new(home);
+    execute_with_service(args, home, &mut service).await
+}
+
+async fn execute_with_service(
+    args: &UpgradeArgs,
+    home: &Path,
+    service: &mut impl ww::upgrade::service::ServiceControl,
+) -> Result<ExecutionReport> {
     let deadline = operation_deadline(args.timeout_secs)?;
     if args.recover_only || args.rollback || args.repair_baseline {
         require_deadline(deadline)?;
@@ -530,7 +593,6 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
     let lock = ww::installation_state::MutationLock::acquire(home)?;
     lock.reject_pending_image()?;
     let pending = ww::upgrade::storage::exists(&root.join("host-upgrade.json"))?;
-    let mut service = ww::upgrade::service::NativeService::new(home);
     if args.repair_baseline {
         let deadline = require_deadline(deadline)?;
         let selected = within_budget(
@@ -568,8 +630,7 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         .await?;
         coordinator.validate_recovery_executable(&authenticated)?;
         let selected_artifact = Some(authenticated.artifact().clone());
-        let outcome =
-            coordinator.recover_authenticated_until(&mut service, deadline, authenticated)?;
+        let outcome = coordinator.recover_authenticated_until(service, deadline, authenticated)?;
         return completed(outcome, selected_artifact, target, before);
     }
     if args.check {
@@ -579,7 +640,7 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         let deadline = require_deadline(deadline)?;
         let mut coordinator = UpgradeCoordinator::from_lock(lock)?;
         let before = observe_artifact(&target)?;
-        let outcome = coordinator.recover_until(&mut service, deadline)?;
+        let outcome = coordinator.recover_until(service, deadline)?;
         return completed(outcome, None, target, before);
     }
     // Recovery, rollback and explicit CID changes retain their explicit budget.
@@ -626,10 +687,9 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         bail!("native provenance is uninitialized; run ww upgrade --repair-baseline --release <INSTALLED_CID> --timeout-secs N and acknowledge unavailable historical rollback when required");
     }
     let mut coordinator = UpgradeCoordinator::from_lock(lock)?;
-    let installed = coordinator.current_generation()?;
+    let (installed, local) = coordinator.signed_baseline()?;
     if args.rollback {
-        let outcome =
-            coordinator.operator_rollback_until(&mut service, require_deadline(deadline)?)?;
+        let outcome = coordinator.operator_rollback_until(service, require_deadline(deadline)?)?;
         return completed(outcome, None, target, before);
     }
     let candidate = within_budget(
@@ -642,7 +702,7 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         ),
     )
     .await?;
-    if installed.artifact() == candidate.native.generation().artifact() {
+    if !local && installed.artifact() == candidate.native.generation().artifact() {
         return completed(
             Outcome::AlreadyInstalled,
             Some(candidate.native.generation().artifact().clone()),
@@ -666,9 +726,9 @@ async fn execute_at(args: &UpgradeArgs, home: &Path) -> Result<ExecutionReport> 
         bytes: std::io::Cursor::new(candidate.host.context("selected native artifact missing")?),
     };
     let outcome = if args.check {
-        coordinator.check_upgrade_until(&mut service, deadline, request)?
+        coordinator.check_upgrade_until(service, deadline, request)?
     } else {
-        coordinator.operator_upgrade_until(&mut service, deadline, || Ok(request))?
+        coordinator.operator_upgrade_until(service, deadline, || Ok(request))?
     };
     completed(outcome, selected_artifact, target, before)
 }
@@ -804,9 +864,8 @@ mod tests {
                 }],
                 deployment: DeploymentArtifact {
                     root: cid(0x70, b"FHS graph"),
-                    kernel: kernel.clone(),
-                    status: status.clone(),
-                    welcome: Some(welcome.clone()),
+                    schema: 1,
+                    files: vec![status.clone(), welcome.clone(), kernel.clone()],
                     compatibility: COMPATIBILITY_PROFILE.into(),
                 },
             };
@@ -1141,12 +1200,12 @@ mod tests {
             .to_string()
             .contains("running recovery executable does not match"));
         assert!(!server.requests.lock().unwrap().iter().any(|path| {
-            path == &format!("cat:/ipfs/{}", fixture.descriptor.deployment.kernel.root)
-                || path == &format!("cat:/ipfs/{}", fixture.descriptor.deployment.status.root)
+            path == &format!("cat:/ipfs/{}", fixture.descriptor.deployment.files[2].root)
+                || path == &format!("cat:/ipfs/{}", fixture.descriptor.deployment.files[0].root)
                 || path
                     == &format!(
                         "cat:/ipfs/{}",
-                        fixture.descriptor.deployment.welcome.as_ref().unwrap().root
+                        fixture.descriptor.deployment.files.get(1).unwrap().root
                     )
         }));
     }
@@ -1176,6 +1235,15 @@ mod tests {
         let ready = CommandOutcome::Native(Outcome::Installed { live_ready: true });
         assert_eq!(ready.message(false), "Host upgraded and ready");
         assert_eq!(ready.message(true), "Host rolled back and ready");
+        assert_eq!(
+            ready.heading(false, true, true),
+            "\x1b[1m✓ Host upgraded and ready\x1b[0m"
+        );
+        assert_eq!(
+            ready.heading(false, true, false),
+            "✓ Host upgraded and ready"
+        );
+        assert_eq!(ready.heading(false, false, true), "Host upgraded and ready");
         let stopped = CommandOutcome::Native(Outcome::Installed { live_ready: false });
         assert_eq!(
             stopped.message(false),
@@ -1185,9 +1253,18 @@ mod tests {
             CommandOutcome::Native(Outcome::AlreadyInstalled).message(false),
             "Already up to date"
         );
+        let checked = CommandOutcome::Native(Outcome::Checked);
         assert_eq!(
-            CommandOutcome::Native(Outcome::Checked).message(false),
+            checked.heading(false, true, true),
+            "\x1b[1m◇ Host upgrade available\x1b[0m"
+        );
+        assert_eq!(
+            checked.heading(false, false, true),
             "Host upgrade available"
+        );
+        assert_eq!(
+            checked.heading(false, true, false),
+            "◇ Host upgrade available"
         );
     }
 
@@ -1299,7 +1376,7 @@ mod tests {
     async fn install_and_image_update_require_the_authenticated_welcome() {
         for scope in [Scope::Both, Scope::Fhs] {
             let mut fixture = Fixture::new(platform().unwrap());
-            let welcome = fixture.descriptor.deployment.welcome.as_ref().unwrap();
+            let welcome = fixture.descriptor.deployment.files.get(1).unwrap();
             fixture.routes.insert(
                 format!("cat:/ipfs/{}", welcome.root),
                 b"substituted".to_vec(),
@@ -1401,7 +1478,7 @@ mod tests {
         std::fs::create_dir_all(root.join("bin")).unwrap();
         std::fs::write(root.join("bin/ww"), bytes).unwrap();
         let receipt = ww::installation_state::Receipt {
-            welcome: None,
+            additional: Default::default(),
             version: 2,
             hashes: [
                 blake3::hash(bytes).to_hex().to_string(),

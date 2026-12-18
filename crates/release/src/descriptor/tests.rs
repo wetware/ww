@@ -180,6 +180,17 @@ fn signed_proof_rejects_noncanonical_unknown_and_oversized_records() {
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const OTHER_TARGET: &str = "aarch64-apple-darwin";
 const HOST: &[u8] = b"native Host executable";
+fn payload(kernel: &[u8], status: &[u8], welcome: Option<&[u8]>) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::from([
+        (KERNEL_PATH.into(), kernel.to_vec()),
+        (STATUS_PATH.into(), status.to_vec()),
+    ]);
+    if let Some(bytes) = welcome {
+        files.insert(WELCOME_PATH.into(), bytes.to_vec());
+    }
+    files
+}
+
 const KERNEL: &[u8] = b"kernel component";
 const STATUS: &[u8] = b"status component";
 
@@ -228,9 +239,8 @@ fn descriptor(name: PeerId, sequence: u64) -> Descriptor {
         ],
         deployment: DeploymentArtifact {
             root: block(0x70, b"FHS graph"),
-            kernel,
-            status,
-            welcome: None,
+            schema: 1,
+            files: vec![status, kernel],
             compatibility: COMPATIBILITY_PROFILE.into(),
         },
     }
@@ -360,7 +370,9 @@ fn canonical_multiplatform_descriptor_preserves_actual_build_provenance() {
     for target in [TARGET, OTHER_TARGET] {
         let selection = release.select(target, COMPATIBILITY_PROFILE).unwrap();
         selection.verify_host(HOST).unwrap();
-        selection.verify_deployment(KERNEL, STATUS, None).unwrap();
+        selection
+            .verify_deployment(&payload(KERNEL, STATUS, None))
+            .unwrap();
     }
     assert!(release.select(TARGET, "unknown-profile").is_err());
     assert!(release
@@ -379,17 +391,22 @@ fn signed_welcome_requires_the_declared_path_digest_and_bytes() {
     };
     let welcome = b"welcome component";
     assert!(select(&d)
-        .verify_deployment(KERNEL, STATUS, Some(welcome))
+        .verify_deployment(&payload(KERNEL, STATUS, Some(welcome)))
         .is_err());
 
-    d.deployment.welcome = Some(file("fhs/bin/welcome.wasm", welcome));
+    d.deployment.schema = 2;
+    d.deployment
+        .files
+        .insert(1, file("fhs/bin/welcome.wasm", welcome));
     let selected = select(&d);
     selected
-        .verify_deployment(KERNEL, STATUS, Some(welcome))
+        .verify_deployment(&payload(KERNEL, STATUS, Some(welcome)))
         .unwrap();
-    assert!(selected.verify_deployment(KERNEL, STATUS, None).is_err());
     assert!(selected
-        .verify_deployment(KERNEL, STATUS, Some(STATUS))
+        .verify_deployment(&payload(KERNEL, STATUS, None))
+        .is_err());
+    assert!(selected
+        .verify_deployment(&payload(KERNEL, STATUS, Some(STATUS)))
         .is_err());
 
     let signed = String::from_utf8(manifest(&d)).unwrap();
@@ -417,7 +434,7 @@ fn signed_welcome_requires_the_declared_path_digest_and_bytes() {
         .is_err());
     }
 
-    d.deployment.welcome = Some(file("examples/welcome/bin/welcome.wasm", welcome));
+    d.deployment.files[1].path = "examples/welcome/bin/welcome.wasm".into();
     assert!(d.encode().is_err());
 }
 
@@ -457,7 +474,7 @@ fn schema_unknown_fields_wrong_types_and_bytes_fail() {
     let original = descriptor.encode().unwrap();
     let map = Map::decode(&original).unwrap();
     for bad in [
-        map.insert("schema", Value::Integer(2)).unwrap(),
+        map.insert("schema", Value::Integer(3)).unwrap(),
         map.insert("sequence", Value::Integer(-1)).unwrap(),
         map.insert("hosts", Value::Text("bad".into())).unwrap(),
         map.insert("unexpected", Value::Null).unwrap(),
@@ -586,7 +603,9 @@ fn manifest_signature_binding_and_artifact_tampering_fail() {
     let mut corrupt = HOST.to_vec();
     corrupt[0] ^= 1;
     assert!(selection.verify_host(&corrupt).is_err());
-    assert!(selection.verify_deployment(STATUS, KERNEL, None).is_err());
+    assert!(selection
+        .verify_deployment(&payload(STATUS, KERNEL, None))
+        .is_err());
 }
 
 #[test]
@@ -919,4 +938,67 @@ fn retired_signing_key_still_proves_floor_but_cannot_authorize_new_discovery() {
         Consumer::open(fixture.directory.path(), fixture.name(), &keyring(&new_key)).unwrap();
     assert_eq!(consumer.accepted_release_sequence(), Some(3));
     assert_eq!(consumer.accepted_ipns_sequence(), Some(30));
+}
+
+#[test]
+fn signed_inventory_rejects_ambiguous_names_and_unlisted_links() {
+    let fixture = Fixture::new();
+    let mut d = descriptor(fixture.name(), 1);
+    d.deployment.schema = 2;
+    let extra = file("fhs/share/guide.txt", b"guide");
+    d.deployment.files.push(extra.clone());
+    let release = authenticate(&d, &fixture.release_key);
+    let selection = release.select(TARGET, COMPATIBILITY_PROFILE).unwrap();
+    let mut bytes = payload(KERNEL, STATUS, None);
+    assert!(selection.verify_deployment(&bytes).is_err());
+    bytes.insert(extra.path.clone(), b"guide".to_vec());
+    selection.verify_deployment(&bytes).unwrap();
+    for wrong in [b"Guide".as_slice(), b"guid"] {
+        bytes.insert(extra.path.clone(), wrong.to_vec());
+        assert!(selection.verify_deployment(&bytes).is_err());
+    }
+    for path in [
+        "fhs/boot/kernel.wasm",
+        "fhs/bin/status.wasm",
+        "fhs/../identity",
+        "fhs/share//guide",
+        "/fhs/share",
+        "fhs/share/Guide",
+        "fhs/bin",
+    ] {
+        let mut bad = d.clone();
+        bad.deployment.files[2].path = path.into();
+        bad.deployment.files.sort_by(|a, b| a.path.cmp(&b.path));
+        assert!(bad.encode().is_err(), "{path}");
+    }
+    for index in 0..2 {
+        let mut bad = d.clone();
+        bad.deployment.files.remove(index);
+        assert!(bad.encode().is_err());
+    }
+    for size in [0, fhs::MAX_FILE_SIZE + 1] {
+        let mut bad = d.clone();
+        bad.deployment.files[2].size = size;
+        assert!(bad.encode().is_err());
+    }
+    for names in [vec!["guide.txt"], vec!["guide.txt", "hidden"], vec![]] {
+        let node = PbNode {
+            data: Some(Bytes::from_static(&[8, 1])),
+            links: names
+                .iter()
+                .map(|name| ipld_dagpb::PbLink {
+                    cid: extra.root,
+                    name: Some(name.to_string()),
+                    size: Some(5),
+                })
+                .collect(),
+        };
+        let raw = node.into_bytes();
+        assert_eq!(
+            d.deployment
+                .verify_directory("fhs/share/", block(0x70, &raw), &raw)
+                .is_ok(),
+            names.len() == 1
+        );
+    }
 }
