@@ -361,3 +361,6 @@ fn run<'s>(
         stats,
     })
 }
+
+#[cfg(test)]
+mod purity_tests;

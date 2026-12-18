@@ -1,4 +1,4 @@
-# Source judgments (2d.1 through 2d.3)
+# Source judgments (2d.1 through 2d.4)
 
 [`analysis::analyze`](../../glia/frontend/src/analysis.rs) checks one
 command file. Pass UTF-8 source, a caller-owned revision number and a
@@ -10,12 +10,13 @@ and replay policy with full capture discovery.
 
 The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32 literals, grouping, function literals,
-grouped parameters, staged calls and operations from a selected prelude.
+grouped parameters, explicit `!pure` requirements, staged calls and
+operations from a selected prelude.
 It checks every initializer, including unused ones.
 
 The command entry is `let main () = ...` with unit result. Multiple entry
 definitions are outside this slice. Unsupported constructs such as
-qualified ordinary names, `!pure`, pairs and arithmetic return
+qualified ordinary names, pairs and arithmetic return
 `Failure::Unsupported`. The checker retains
 parser diagnostics and distinguishes unknown names, invalid entry points,
 non-callable values, type errors and exhausted resources. A limit gives
@@ -190,6 +191,77 @@ checks ordered joins across the callee, supplied arguments and returned
 functions. Observing `1234`, once-only argument evaluation and actual
 runtime authority requires execution of lowered programs.
 
+## Explicit purity (2d.4)
+
+An annotated definition constrains the immediate evaluation of its body.
+The checker calls `Transaction::pure` at the written `!pure` span before
+freezing the scheme. The same row appears in the body judgment and the
+last parameter's latent effect. Earlier applications construct functions.
+The annotation imposes no extra restriction on the latent effects of
+returned functions or the evaluation of arguments supplied by the caller.
+
+```glia
+let apply f x = f x
+let checked f x !pure = apply f x
+let writer () = perform Trace::emit 7
+let make () !pure = func () -> writer ()
+```
+
+With a selected `Trace::emit` signature requiring `output`, constructing
+`make ()` is pure. Calling `make () ()` performs output. So does evaluating
+a writer invocation in an argument, even when the receiving function
+ignores its argument. Passing the writer itself to an ignoring function is
+pure. These are static judgments. A future deferred stream can likewise
+separate construction from consumption.
+
+The callback row of `checked` can remain structurally unknown. Its invocation
+contributes to the body union. Equality of that union to the empty set
+forces each contributor to be empty for every label, including labels
+introduced later. Instantiation replays the restriction with the other
+equations. `checked writer ()` therefore fails. Each direct instance has
+its own substitution. A named partial application shares one substitution
+across uses. A nested unused restriction still applies to a captured row.
+An ordinary inferred equality with the empty set can also explain a
+conflict. Only an explicit equation on the selected proof contributes a pin.
+
+### Preserving the selected proof
+
+The parser records whether any definition, including a local one, has an
+annotation. In such files the checker uses `join_constraint` for operations,
+applications and lets. Each join records its actual ordered operands once.
+An earlier unannotated binding can contribute to a later constraint through
+an alias or capture. The [negative control](../../glia/frontend/src/analysis/purity_tests.rs)
+matches an alias of a pure function and a writer against the same callback
+parameter. Allowing identity folding changes the first mandatory absence
+step from `AbsentResult` to `Equality`. Files without annotations continue
+to use ordinary accumulation. Retaining all binary joins in a mixed file
+can increase replay, planning and solver costs. Narrowing this rule needs
+evidence that the omitted path cannot affect a later proof.
+
+A unit, integer, reference or function literal has no evaluation join.
+At the annotated body boundary, including through parentheses, the checker
+gives such a leaf a physical union of two empty operands. The union is
+empty under every assignment. Its distinct handle lets the explicit
+equation supply the selected absence reason before propagation through
+the operands. Reusing the shared constant lets fixed absence win and loses
+the annotation and alias instance on a later match. No logical join, call
+or operation is fabricated. A literal's delayed body keeps its own effects.
+
+The [source oracle](../../glia/frontend/src/analysis/purity_tests.rs)
+compares both planners and all five replay policies against full replay.
+It compares the label, requiring occurrence, primary equality, first step,
+selected pin, multiplicity and replay sites across independent transactions.
+The [graph controls](../../glia/frontend/tests/pins.rs) distinguish a
+joint proof from competing proofs. The two losing-arrow writer cases
+select the actual `perform` span even though both writers require `output`.
+This establishes neither a general indirect call trace nor runtime order.
+
+The read-only API is unchanged. Use the existing `Definition::pure` span for the
+annotation, body fact for the endpoint and correspondence for replay.
+The unary checked IR returns `Unsupported` at the definition for both
+local and top-level annotated forms. The pair-dependent M1 map case
+still needs pair construction, projections and arithmetic.
+
 ## Identity example
 
 The [55-byte file](../../glia/frontend/tests/fixtures/identity.glia) yields
@@ -234,7 +306,7 @@ with a fresh graph. It does not implement session rollback.
 With the [P3 prerequisites](parser.md#replay), run from the repository root.
 
 ```sh
-cargo test --locked -p glia-frontend --test source --test source_controls --test staged --test operations --test conflict_allocation -- --nocapture
+cargo test --locked -p glia-frontend --test source --test source_controls --test staged --test operations --test purity --test joins --test pins --test conflict_allocation -- --nocapture
 make test-glia-parser
 ```
 
@@ -365,3 +437,95 @@ component grew from 365,182 to 394,537 bytes, including new guest
 assertions. These measurements do not isolate the cost of the checker.
 Production qualification remains open for integrated source inference,
 diagnostic rendering and end-to-end P3 execution.
+
+### Purity measurements (2d.4)
+
+One invocation of `python3 tests/glia/measure.py` ran 286 ordinary Cell
+cases, including 134 source cases. The [35 additional commands](../../glia/frontend/tests/fixtures/purity_cases.rs)
+produced 12 successes and 23 expected conflicts per planner. Three conflicts
+selected no explicit pin. The native oracle also tests two jointly necessary
+captured restrictions. Removing either permits a solution. Using the same
+constrained callback twice selects one pin with `multiple == false`.
+
+The table lists full then guarded planning. A single value applies to
+both. Work covers inference through commit or failure. Fuel and peak
+requested bytes include the probe and result checks. No failed analysis
+publishes stage or planning tables.
+
+| Source | Verdict | Work | Fuel lower bound | Pages | Peak bytes requested |
+|---|---|---:|---:|---:|---:|
+| Unannotated unit body | Accept | 104 / 94 | 305,278 / 300,348 | 17 | 13,225 / 13,221 |
+| Annotated unit body | Accept | 175 / 164 | 316,017 / 312,542 | 17 | 13,408 / 13,402 |
+| Alias matched with writer | Reject output | 1,212 / 860 | 766,700 / 678,171 | 18 | 29,993 |
+| Ignored callback | Accept | 811 / 795 | 587,183 / 581,966 | 18 | 24,615 |
+| Returned writer called outside pin | Accept | 1,031 / 938 | 695,965 / 672,295 | 18 | 28,141 |
+| Read supplied to partial | Accept | 397 / 400 | 452,249 / 452,600 | 18 | 18,528 |
+| Read supplied inside pinned caller | Reject input | 389 / 391 | 420,212 / 420,442 | 18 | 19,971 |
+| Independent polymorphic uses | Accept | 1,492 / 1,399 | 849,674 / 823,765 | 18 | 33,680 |
+| Wrapped writer through helper | Reject output | 1,221 / 1,128 | 740,837 / 716,911 | 18 | 32,218 |
+| Monomorphic partial reused | Reject output | 1,316 / 1,223 | 829,848 / 806,575 | 18 | 34,894 |
+
+The two unit files differ by the annotation. It adds one union row and
+the pin's fixed empty row, one equality and no logical join. Guarded
+planning falls back once because the declaration records an equality.
+To isolate the endpoint, the [alias test](../../glia/frontend/tests/joins.rs)
+keeps the pin in every variant. Through one instantiation the shared
+constant uses three rows and 33 work units. The physical binary union
+uses five rows and 94 units. Each additional row occupies 28 bytes on
+wasm32 before capacity and solver scratch. The logical binary join uses
+five rows and 95 units. Only the two binary variants preserve the selected
+pin and replay site. The checker uses the physical union for the leaf.
+
+The [allocation sweep](../../glia/frontend/tests/conflict_allocation.rs)
+covers every post-parse allocation and every smaller work allowance.
+Successful partial application used 40 allocations per planner and
+459 / 461 work units. Rejection used 56 allocations and 714 / 622 units.
+Six cutoffs per planner retained a conflict with truncated optional
+evidence. Exact-budget retries recovered the original outcome.
+
+Compared with the integrated 2d.3 run at `586f189d`, the 98 graph pairs
+preserved outcomes, failure locations, counters, work and requested memory.
+All five expansion controls and both private depths completed in mode J.
+Graph fuel lower bounds rose by less than 0.111%. All eight `private12`
+modes and `private24` modes A and C used one additional page.
+The 64 existing source cases preserved outcomes, work, stage counts,
+planning counters and peak requested bytes. The apply, eta, nested and
+returned-operation controls used 18 pages in place of 17 under both
+planners. All other page counts matched. Source fuel lower bounds rose
+by 0.035% to 2.26%. The shared component grew from 394,537 to 418,393
+bytes, including the guest assertions. These comparisons do not isolate
+production code size or fuel. Production qualification remains open for
+representative source workloads, diagnostic rendering and end-to-end P3
+execution. Full-scan fallback can still cost quadratic work. Revisit
+seeded discovery if fallback dominates representative workloads.
+
+### Cost of unrelated annotations
+
+A separate native source control exposes a limit of the file-wide rule.
+Start with `let f0 x = x`. Append `let f1 x = f0 x` and so on through
+`fN`, with one definition per line. End with `let main () = ()` or
+`let main () !pure = ()`. The entry never references the chain. Check
+with `analyze_with_planning` and 2,097,152 work units.
+
+Each wrapper contributes two logical joins. Ordinary accumulation folds
+them to the shared empty row. With the annotation, wrapper i replays
+the previous binary expression and contributes two more rows, allocating
+2i rows. Summing the disjoint top-level allocation intervals gives
+N(N + 1) + 2 rows including the annotated entry, excluding the initial
+shared constant. The following measurements use guarded planning.
+
+| Wrappers | Annotation | Rows in definitions | Work | Native peak requested bytes |
+|---:|---|---:|---:|---:|
+| 128 | Absent | 0 | 6,851 | 468,526 |
+| 128 | Present | 16,514 | 124,302 | 2,893,190 |
+| 255 | Present | 65,282 | 474,314 | 5,593,588 |
+| 256 | Absent | 0 | 13,763 | 935,726 |
+| 256 | Present | `RowLimit` | 405,385 | 5,634,942 |
+
+Full planning exhausted the same work allowance at 255 and 256 wrappers
+with the annotation. Native peak includes parsing and inference, excluding
+the source buffer. These are resource failures without a semantic verdict.
+This chain differs from the independent unary graph control. Reducing the
+cost requires proving where binary paths can be omitted without changing
+the selected evidence. Limiting retention to the immediate annotated body
+alone fails the earlier-writer control.

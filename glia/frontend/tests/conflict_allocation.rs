@@ -716,6 +716,10 @@ fn source_analysis_retries_every_post_parse_allocation_and_work_cutoff() {
                    operation store : Option Byte -> unit !{output}";
     for planner in [Planning::Guarded, Planning::Full] {
         sweep_source(source, Some((prelude, planner)));
+        sweep_source(
+            "let p () f !pure = f () let a = p let q = a () let main () = q (func () -> ())",
+            Some((prelude, planner)),
+        );
     }
 }
 
@@ -780,5 +784,74 @@ fn sweep_source(source: &str, profile: Option<(&str, Planning)>) {
             assert_eq!(retry.operations().count(), 2);
             assert_eq!(retry.graph().joins().len(), original.graph().joins().len());
         }
+    }
+}
+
+#[test]
+fn purity_conflicts_survive_optional_failures_and_exact_retry() {
+    use glia_frontend::analysis::{analyze_with_prelude_and_planning, Failure, Prelude};
+    let src="let p () f !pure = f () let a = p let q = a () let writer () = perform emit 7 let main () = q writer";
+    let prelude = Prelude {
+        source: "operation emit : i32 -> unit !{output}",
+        revision: 2,
+    };
+    TRIAL.set(Some((0, 0)));
+    let file = glia_frontend::parse_file(src).unwrap();
+    let ops = glia_frontend::parse_prelude(prelude.source).unwrap();
+    let parse = TRIAL.take().unwrap().0;
+    drop((file, ops));
+    for planner in [Planning::Guarded, Planning::Full] {
+        let trial = |fail, budget| {
+            let mut work = budget;
+            TRIAL.set(Some((0, fail)));
+            let result = analyze_with_prelude_and_planning(src, 1, prelude, &mut work, planner);
+            let total = TRIAL.take().unwrap().0;
+            let failure = result.err().expect("failed analysis published a result");
+            (total, budget - work, failure)
+        };
+        let check = |c: &Conflict| {
+            assert_eq!(c.label.name(), "output");
+            assert_eq!(&src[c.required.span.clone()], "perform emit 7");
+            assert_eq!(&src[c.primary.span.clone()], "writer");
+            let pin = c.pin().unwrap();
+            assert_eq!(&src[pin.origin.span.clone()], "!pure");
+            let prior = pin.replay.as_ref().unwrap();
+            assert_eq!(&src[prior.usage.span.clone()], "a");
+            assert_eq!(&src[prior.declaration_origin.span.clone()], "p");
+            assert!(!pin.multiple);
+        };
+        let (total, cost, Failure::Conflict(full)) = trial(0, 4096) else {
+            panic!()
+        };
+        check(&full);
+        let mut optional = 0;
+        for (fail, budget) in (parse + 1..=total)
+            .map(|i| (i, cost))
+            .chain((0..cost).map(|w| (0, w)))
+        {
+            let (_, spent, failure) = trial(fail, budget);
+            match failure {
+                Failure::Resource(Error::Allocation) if fail != 0 => (),
+                Failure::Resource(Error::WorkLimit) if fail == 0 => assert_eq!(spent, budget),
+                Failure::Conflict(c) => {
+                    assert!(c.truncated);
+                    check(&c);
+                    assert_eq!(c.absence[0].reason, full.absence[0].reason);
+                    optional += 1;
+                }
+                other => panic!("{other:?}"),
+            }
+            let (_, spent, Failure::Conflict(retry)) = trial(0, cost) else {
+                panic!()
+            };
+            assert_eq!(spent, cost);
+            check(&retry);
+            assert_eq!(full.absence.len(), retry.absence.len());
+        }
+        assert!(optional > 0);
+        println!(
+            "purity rejection {planner:?} allocations={} work={cost} optional={optional}",
+            total - parse
+        );
     }
 }
