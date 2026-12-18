@@ -1,4 +1,4 @@
-//! Bounded reference replay. Types can change after freeze, so snapshot their
+//! Bounded scheme replay. Types can change after freeze, so snapshot their
 //! resolved shapes. Rows and equality records are already immutable.
 use super::{
     effects::charge, push, Error, Graph, Judgment, Origin, Row, RowExpr, Shape, Transaction, Ty,
@@ -7,8 +7,11 @@ use super::{
 use std::ops::Range;
 
 mod correspondence;
+mod factoring;
 use correspondence::Bases;
 pub use correspondence::{Correspondence, Mapping, Obligation, Slot};
+use factoring::Omissions;
+pub use factoring::SchemeStats;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingId {
@@ -38,6 +41,7 @@ pub enum Initializer {
 pub struct Declaration {
     birth: u32,
     depth: usize,
+    uses: usize,
     types: usize,
     rows: usize,
     equalities: usize,
@@ -78,6 +82,8 @@ struct Plan {
     rows: Range<usize>,
     equalities: Range<usize>,
     root: Ty,
+    nested: Range<u32>,
+    omit: Omissions,
     // The local slot intervals size the dense substitutions.
     local_types: Range<usize>,
     local_rows: Range<usize>,
@@ -95,10 +101,12 @@ pub(super) struct Store {
     uses: Vec<Use>,
     types: Vec<(Ty, Shape)>,
     rows: Vec<Row>,
+    omitted: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Mark {
+    omitted: usize,
     bindings: usize,
     uses: usize,
     types: usize,
@@ -108,6 +116,7 @@ pub(super) struct Mark {
 impl Store {
     pub(super) fn mark(&self) -> Mark {
         Mark {
+            omitted: self.omitted.len(),
             bindings: self.bindings.len(),
             uses: self.uses.len(),
             types: self.types.len(),
@@ -118,6 +127,7 @@ impl Store {
     pub(super) fn restore(&mut self, mark: Mark) {
         self.bindings.truncate(mark.bindings);
         self.uses.truncate(mark.uses);
+        self.omitted.truncate(mark.omitted);
         self.types.truncate(mark.types);
         self.rows.truncate(mark.rows);
     }
@@ -213,6 +223,7 @@ impl Transaction<'_> {
             Ok(Declaration {
                 birth: tx.birth,
                 depth: tx.depth,
+                uses: tx.graph.schemes.uses.len(),
                 types: tx.graph.nodes.len(),
                 rows: tx.graph.rows.len(),
                 equalities: tx.graph.constraints.len(),
@@ -238,7 +249,7 @@ impl Transaction<'_> {
             tx.node(rhs.ty)?;
             tx.row(rhs.evaluation)?;
             let plan = if kind == Initializer::Function {
-                Some(tx.plan(start, rhs.ty)?)
+                Some(tx.plan(start, rhs)?)
             } else {
                 None
             };
@@ -294,12 +305,13 @@ impl Transaction<'_> {
         Ok(id)
     }
 
-    fn plan(&mut self, start: Declaration, ty: Ty) -> Result<Plan, Error> {
-        let mut types = table(self.work, self.graph.nodes.len(), Visit::Unseen)?;
-        let mut rows = table(self.work, self.graph.rows.len(), Visit::Unseen)?;
+    fn plan(&mut self, start: Declaration, rhs: Judgment) -> Result<Plan, Error> {
+        let mut types = self.scratch(self.graph.nodes.len(), Visit::Unseen)?;
+        let mut rows = self.scratch(self.graph.rows.len(), Visit::Unseen)?;
         // Re-resolve every older node *after* RHS checking. A new root may
         // now represent an exterior variable, with entirely new children.
         for index in 0..start.types {
+            self.stats.planning += 1;
             let outer = Ty {
                 index: index as u32,
                 birth: self.graph.nodes[index].birth,
@@ -312,24 +324,34 @@ impl Transaction<'_> {
         self.operands(start.rows, &mut rows, Visit::Captured)?;
 
         let mark = self.graph.schemes.mark();
-        let root = self.walk(ty, Visit::Local, &mut types, &mut rows)?;
+        let root = self.walk(rhs.ty, Visit::Local, &mut types, &mut rows)?;
         let equalities = start.equalities..self.graph.constraints.len();
         for index in equalities.clone() {
             self.step()?;
+            self.stats.planning += 1;
             let eq = &self.graph.constraints[index];
             for endpoint in [eq.left, eq.right] {
                 rows[endpoint.index as usize].mark_local();
             }
         }
         self.operands(start.rows, &mut rows, Visit::Local)?;
-        Ok(Plan {
+        let mut plan = Plan {
+            nested: start.uses as u32..self.graph.schemes.uses.len() as u32,
+            omit: Omissions::default(),
             types: mark.types..self.graph.schemes.types.len(),
             rows: mark.rows..self.graph.schemes.rows.len(),
             equalities,
             root,
             local_types: start.types..types.len(),
             local_rows: start.rows..rows.len(),
-        })
+        };
+        if !self.graph.reference && !plan.equalities.is_empty() && !plan.rows.is_empty() {
+            let before = self.remaining();
+            let result = self.factor(&plan, &rows, rhs.evaluation);
+            self.stats.classification += before - self.remaining();
+            plan.omit = result?;
+        }
+        Ok(plan)
     }
 
     // The unifier rejects cycles before returning. Finish each distinct
@@ -345,6 +367,7 @@ impl Transaction<'_> {
         push(&mut self.visits, (root, false))?;
         while let Some((id, exit)) = self.visits.pop() {
             let (id, node) = self.find(id)?;
+            self.stats.planning += 1;
             let state = &mut types[id.index as usize];
             if exit {
                 let shape = match node.shape {
@@ -400,6 +423,7 @@ impl Transaction<'_> {
     fn operands(&mut self, first: usize, rows: &mut [Visit], mode: Visit) -> Result<(), Error> {
         for index in (first..rows.len()).rev() {
             self.step()?;
+            self.stats.planning += 1;
             if rows[index] != mode {
                 continue;
             }
@@ -469,9 +493,14 @@ impl Transaction<'_> {
 
     fn replay(&mut self, plan: &Plan, bases: Bases) -> Result<Ty, Error> {
         let start = self.graph.constraints.len();
-        let mut rows = table(self.work, plan.local_rows.len(), None)?;
-        let mut types = table(self.work, plan.local_types.len(), None)?;
+        let mut rows = self.scratch(plan.local_rows.len(), None)?;
+        let mut types = self.scratch(plan.local_types.len(), None)?;
         for index in plan.rows.clone().rev() {
+            if plan.omit.row(&self.graph.schemes, index) {
+                self.step()?;
+                self.stats.removed_rows += 1;
+                continue;
+            }
             let row = self.graph.schemes.rows[index];
             let fresh = match self.inspect(row)? {
                 RowExpr::Unknown => self.unknown()?,
@@ -489,6 +518,11 @@ impl Transaction<'_> {
         }
         let row = |r: Row| mapped(&rows, plan.local_rows.start, r.index, r);
         for index in plan.equalities.clone() {
+            if plan.omit.equality(&self.graph.schemes, index) {
+                self.step()?;
+                self.stats.removed_equalities += 1;
+                continue;
+            }
             let eq = &self.graph.constraints[index];
             self.record_equality(
                 row(eq.left),
@@ -516,10 +550,9 @@ impl Transaction<'_> {
             })?;
             types[id.index as usize - plan.local_types.start] = Some(fresh);
         }
-        // The reference layout requires one contiguous allocation per slot
-        // and one equation per obligation. Never publish a partial layout.
+        // Only retained entries advance a physical allocation ordinal.
         if !bases.complete(self.graph, plan)
-            || self.graph.constraints.len() - start != plan.equalities.len()
+            || self.graph.constraints.len() - start != plan.retained_equalities()
         {
             return Err(Error::InvalidHandle);
         }

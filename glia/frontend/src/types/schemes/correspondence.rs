@@ -1,4 +1,4 @@
-//! Checked inspection of the reference replay layout. No live representative
+//! Checked inspection of ordered replay with explicit omissions. No live representative
 //! is used to infer which handle was allocated for a frozen slot.
 use super::{
     charge, Binding, BindingId, Error, Graph, Instance, InstanceId, Plan, Row, Shape, Store, Ty,
@@ -16,6 +16,7 @@ pub enum Slot<T> {
     Fresh(T),
     Captured,
     Fixed,
+    Removed,
 }
 
 /// One replay edge, from the original declaration to a particular use.
@@ -27,7 +28,7 @@ pub struct Obligation<'g> {
     /// Zero-based position in this declaration, even for identical equations.
     pub ordinal: usize,
     pub original: &'g RowEquality,
-    pub replayed: &'g RowEquality,
+    pub replayed: Option<&'g RowEquality>,
     pub pin: bool,
 }
 
@@ -42,11 +43,14 @@ pub enum Mapping<'g> {
         original: Row,
         fresh: Row,
     },
+    RemovedRow {
+        original: Row,
+    },
     Equality(Obligation<'g>),
 }
 
 // The graph caps bound both bases and their sums with plan ordinals.
-// Reordering, omitting or interleaving allocations requires a new layout.
+// Physical ordinals count only retained slots.
 #[derive(Clone, Copy)]
 pub(super) struct Bases {
     types: u32,
@@ -63,7 +67,7 @@ impl Bases {
 
     pub(super) fn complete(self, graph: &Graph, plan: &Plan) -> bool {
         self.types as usize + plan.types.len() == graph.nodes.len()
-            && self.rows as usize + plan.rows.len() == graph.rows.len()
+            && self.rows as usize + plan.retained_rows() == graph.rows.len()
     }
 
     fn slots<'g>(
@@ -82,18 +86,18 @@ impl Bases {
                 },
             },
         );
-        let rows =
-            store.rows[plan.rows.clone()]
-                .iter()
-                .rev()
-                .enumerate()
-                .map(move |(i, &original)| Mapping::Row {
-                    original,
-                    fresh: Row {
-                        index: self.rows + i as u32,
-                        birth,
-                    },
-                });
+        let mut next = self.rows;
+        let omit = plan.omit.clone();
+        let rows = plan.rows.clone().rev().map(move |index| {
+            let original = store.rows[index];
+            if omit.row(store, index) {
+                Mapping::RemovedRow { original }
+            } else {
+                let fresh = Row { index: next, birth };
+                next += 1;
+                Mapping::Row { original, fresh }
+            }
+        });
         types.chain(rows)
     }
 
@@ -108,22 +112,27 @@ impl Bases {
         rows: &[Option<Row>],
     ) {
         assert_eq!(types.iter().flatten().count(), plan.types.len());
-        assert_eq!(rows.iter().flatten().count(), plan.rows.len());
+        assert_eq!(rows.iter().flatten().count(), plan.retained_rows());
         let graph = &tx.graph;
-        let start = graph.constraints.len() - plan.equalities.len();
+        let start = graph.constraints.len() - plan.retained_equalities();
         let substitute = |r: Row| {
             (r.index as usize)
                 .checked_sub(plan.local_rows.start)
                 .and_then(|i| rows[i])
                 .unwrap_or(r)
         };
-        for (i, original) in plan.equalities.clone().enumerate() {
+        let mut i = 0;
+        for original in plan.equalities.clone() {
+            if plan.omit.equality(&graph.schemes, original) {
+                continue;
+            }
             let from = &graph.constraints[original];
             let to = &graph.constraints[start + i];
             assert_eq!(substitute(from.left), to.left);
             assert_eq!(substitute(from.right), to.right);
             assert_eq!(from.origin, to.origin);
             assert_eq!(graph.pinned(original), graph.pinned(start + i));
+            i += 1;
         }
         let mut emitted = 0;
         for item in self.slots(&graph.schemes, plan, tx.birth) {
@@ -139,6 +148,9 @@ impl Bases {
                     rows[original.index as usize - plan.local_rows.start],
                     Some(fresh)
                 ),
+                Mapping::RemovedRow { original } => {
+                    assert_eq!(rows[original.index as usize - plan.local_rows.start], None)
+                }
                 Mapping::Equality(_) => unreachable!(),
             }
         }
@@ -176,14 +188,15 @@ impl Graph {
         usage: &'g Use,
         declaration: BindingId,
         original: usize,
-        replayed: usize,
+        ordinal: usize,
+        replayed: Option<usize>,
     ) -> Obligation<'g> {
         Obligation {
             instance: &usage.instance,
             declaration,
-            ordinal: replayed - usage.equalities.start,
+            ordinal,
             original: &self.constraints[original],
-            replayed: &self.constraints[replayed],
+            replayed: replayed.map(|i| &self.constraints[i]),
             pin: self.pinned(original),
         }
     }
@@ -192,7 +205,7 @@ impl Graph {
 impl Store {
     fn declaration(&self, usage: &Use) -> Result<&Binding, Error> {
         let binding = self.binding(self.binding(usage.instance.binding)?.original)?;
-        let count = binding.plan.as_ref().map_or(0, |p| p.equalities.len());
+        let count = binding.plan.as_ref().map_or(0, Plan::retained_equalities);
         if count != usage.equalities.len() {
             return Err(Error::InvalidHandle);
         }
@@ -227,13 +240,41 @@ impl<'g> Correspondence<'g, '_> {
         for slot in slots {
             emit(slot);
         }
-        for (original, replayed) in plan.equalities.clone().zip(usage.equalities.clone()) {
+        let mut targets = usage.equalities.clone();
+        for (ordinal, original) in plan.equalities.clone().enumerate() {
+            let replayed = if plan.omit.equality(&self.graph.schemes, original) {
+                None
+            } else {
+                targets.next()
+            };
             emit(Mapping::Equality(self.graph.obligation(
                 usage,
                 self.declaration.id,
                 original,
+                ordinal,
                 replayed,
             )));
+        }
+        Ok(())
+    }
+
+    /// In declaration order, identify nested calls and the exact range of
+    /// declaration ordinals they produced. Empty ranges keep their position.
+    /// Follow the child view to recover its removed rows and obligations.
+    pub fn nested(
+        &mut self,
+        mut emit: impl FnMut(&'g Instance, std::ops::Range<usize>),
+    ) -> Result<(), Error> {
+        if let Some(plan) = &self.declaration.plan {
+            charge(self.work, plan.nested.len())?;
+            let base = plan.equalities.start;
+            for i in plan.nested.clone() {
+                let child = &self.graph.schemes.uses[i as usize];
+                emit(
+                    &child.instance,
+                    child.equalities.start - base..child.equalities.end - base,
+                );
+            }
         }
         Ok(())
     }
@@ -288,6 +329,7 @@ impl<'g> Correspondence<'g, '_> {
             .filter(|r| r.handle(index) == row)
             .ok_or(Error::InvalidHandle)?;
         let mut fresh = None;
+        let mut removed = false;
         let mut referenced = false;
         self.visit(|item| match item {
             Mapping::Type {
@@ -303,11 +345,18 @@ impl<'g> Correspondence<'g, '_> {
                 }
                 referenced |= graph.rows[original.index as usize].references(row);
             }
+            Mapping::RemovedRow { original } => {
+                removed |= original == row;
+                referenced |= graph.rows[original.index as usize].references(row);
+            }
             Mapping::Equality(edge) => {
                 referenced |= edge.original.left == row || edge.original.right == row
             }
             _ => {}
         })?;
+        if removed {
+            return Ok(Some(Slot::Removed));
+        }
         let shared = if source.fixed() {
             Slot::Fixed
         } else {
@@ -325,33 +374,61 @@ impl<'g> Correspondence<'g, '_> {
         mut emit: impl FnMut(Obligation<'g>),
     ) -> Result<bool, Error> {
         charge(self.work, 1)?;
-        if ordinal >= self.usage.equalities.len() {
+        let Some(plan) = &self.declaration.plan else {
+            return Ok(false);
+        };
+        if ordinal >= plan.equalities.len() {
             return Ok(false);
         }
-        let start = self.usage.equalities.start + ordinal;
+        let store = &self.graph.schemes;
         for deliver in [false, true] {
-            let mut index = start;
+            let mut usage = self.usage;
+            let mut binding = self.declaration;
+            let mut ordinal = ordinal;
             loop {
                 if !deliver {
                     charge(self.work, 2)?;
                 }
-                let store = &self.graph.schemes;
-                let Some(usage) = store.usage(index as u32) else {
-                    break;
+                let plan = binding.plan.as_ref().ok_or(Error::InvalidHandle)?;
+                let original = plan.equalities.start + ordinal;
+                let holes = plan.omit.equalities(store);
+                let replayed = match holes.binary_search(&(original as u32)) {
+                    Ok(_) => None,
+                    Err(before) => Some(usage.equalities.start + ordinal - before),
                 };
-                let declaration = store.declaration(usage)?;
-                let plan = declaration.plan.as_ref().ok_or(Error::InvalidHandle)?;
-                let original = plan.equalities.start + (index - usage.equalities.start);
-                if original >= index {
-                    return Err(Error::InvalidHandle);
-                }
                 if deliver {
                     emit(
                         self.graph
-                            .obligation(usage, declaration.id, original, index),
+                            .obligation(usage, binding.id, original, ordinal, replayed),
                     );
                 }
-                index = original;
+                let Some(child) = store.usage(original as u32) else {
+                    if !deliver {
+                        charge(self.work, 2)?;
+                    }
+                    break;
+                };
+                binding = store.declaration(child)?;
+                let inner = binding.plan.as_ref().ok_or(Error::InvalidHandle)?;
+                if inner.equalities.end > child.equalities.start {
+                    return Err(Error::InvalidHandle);
+                }
+                // A hole at source ordinal h with k earlier holes precedes
+                // physical rank r exactly when h - k <= r.
+                let rank = original - child.equalities.start;
+                let holes = inner.omit.equalities(store);
+                let mut low = 0;
+                let mut high = holes.len();
+                while low < high {
+                    let mid = (low + high) / 2;
+                    if holes[mid] as usize - inner.equalities.start - mid <= rank {
+                        low = mid + 1;
+                    } else {
+                        high = mid;
+                    }
+                }
+                ordinal = rank + low;
+                usage = child;
             }
         }
         Ok(true)

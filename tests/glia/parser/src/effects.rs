@@ -1,10 +1,61 @@
 //! Exercise commit, propagation, failure and retry in one ordinary Cell.
 use glia_frontend::types::{
-    Error, Graph, Initializer, Judgment, Mapping, RowExpr, Shape::*, MAX_EQUALITIES, MAX_NODES,
-    MAX_ROWS,
+    Error, Graph, Initializer, Judgment, Mapping, RowExpr, Shape::*, Slot, MAX_EQUALITIES,
+    MAX_NODES, MAX_ROWS,
 };
 
+#[path = "../../../../glia/frontend/tests/fixtures/families.rs"]
+mod families;
+
 const WORK: u32 = 1 << 21;
+
+/// Run the native graph fixtures unchanged. Sample retained requests after
+/// commit or rollback while the graph still owns its backing buffers.
+pub fn measure(case: &str, reference: bool) -> (u32, usize, usize, &'static str) {
+    use families::Family::*;
+    let family = match case {
+        "residual" => Residual,
+        "purity" => Purity,
+        "private12" => Private(12),
+        "private24" => Private(24),
+        "neutral" => Neutral,
+        "input" => Input,
+        "pins" => Pins,
+        "unary256" => Unary(256),
+        "unary512" => Unary(512),
+        "unary1024" => Unary(1024),
+        _ => panic!("unknown graph fixture"),
+    };
+    let limit = family.budget();
+    let before = super::LIVE.load(super::Relaxed);
+    let mut graph = if reference {
+        Graph::reference()
+    } else {
+        Graph::default()
+    };
+    let mut work = limit;
+    let mut depth = 0;
+    let mut tx = graph.begin(&mut work).unwrap();
+    let build = families::run(&mut tx, family, &mut depth);
+    let result = tx.commit();
+    if build.is_err() {
+        assert_eq!(build, result);
+        assert!(graph.constraints().is_empty());
+    }
+    let verdict = match result {
+        Ok(()) => "ok",
+        Err(Error::RowLimit) => "RowLimit",
+        Err(Error::WorkLimit) => "WorkLimit",
+        Err(Error::EqualityLimit) => "EqualityLimit",
+        other => panic!("unexpected graph outcome {other:?}"),
+    };
+    (
+        limit - work,
+        depth,
+        super::LIVE.load(super::Relaxed) - before,
+        verdict,
+    )
+}
 
 pub fn run(case: &str) -> Result<u32, Error> {
     let mut graph = Graph::default();
@@ -143,6 +194,68 @@ pub fn run(case: &str) -> Result<u32, Error> {
             }
             tx.commit()?;
         }
+        "factoring" => {
+            let mark = tx.declaration()?;
+            let private = tx.unknown()?;
+            let hidden = tx.union(private, private, 1..2)?;
+            tx.pure(hidden, 2..3)?;
+            let latent = tx.unknown()?;
+            tx.pure(latent, 3..4)?;
+            let ty = tx.alloc(Arrow {
+                argument: unit,
+                latent,
+                result: unit,
+            })?;
+            let evaluation = tx.concrete([], 4..5)?;
+            let binding = tx.freeze(
+                mark,
+                Initializer::Function,
+                Judgment { ty, evaluation },
+                0..5,
+            )?;
+            tx.commit()?;
+
+            let mut tx = graph.begin(&mut work)?;
+            let stale = tx.instantiate(binding, 5..6)?;
+            super::FAIL_NEXT.store(true, super::Relaxed);
+            assert_eq!(tx.instantiate(binding, 6..7), Err(Error::Allocation));
+            assert_eq!(tx.commit(), Err(Error::Allocation));
+            assert_eq!(graph.constraints().len(), 2);
+
+            let mut tx = graph.begin(&mut work)?;
+            let instance = tx.instantiate(binding, 7..8)?;
+            tx.commit()?;
+            assert_eq!(graph.instance(stale.id), Err(Error::InvalidHandle));
+            assert_eq!(graph.constraints().len(), 3);
+            let mut view = graph.correspondence(instance.id, &mut work)?;
+            assert_eq!(view.row_slot(private)?, Some(Slot::Removed));
+            assert_eq!(view.row_slot(hidden)?, Some(Slot::Removed));
+            let Some(Slot::Fresh(fresh)) = view.row_slot(latent)? else {
+                panic!("missing public row")
+            };
+            let mut count = 0;
+            view.visit(|item| {
+                if let Mapping::Equality(edge) = item {
+                    assert_eq!(edge.ordinal, count);
+                    assert!(edge.pin);
+                    assert_eq!(edge.original, &graph.constraints()[count]);
+                    assert_eq!(
+                        edge.replayed,
+                        (count == 1).then_some(&graph.constraints()[2])
+                    );
+                    count += 1;
+                }
+            })?;
+            assert_eq!(count, 2);
+            let mut tx = graph.begin(&mut work)?;
+            tx.equal(fresh, output, 8..9)?;
+            let Err(Error::Conflict(proof)) = tx.commit() else {
+                panic!("lost public pin")
+            };
+            let pin = proof.pin().unwrap();
+            assert_eq!(pin.origin.span, 3..4);
+            assert_eq!(pin.replay.as_ref().unwrap().instance, instance.id);
+        }
         "correspondence" => {
             let mark = tx.declaration()?;
             let latent = tx.unknown()?;
@@ -202,11 +315,13 @@ pub fn run(case: &str) -> Result<u32, Error> {
                         assert_ne!(original, fresh);
                         assert!(rows[slot].replace(fresh).is_none());
                     }
+                    Mapping::RemovedRow { .. } => panic!("removed connected row"),
                     Mapping::Equality(edge) => {
                         let slot = usize::from(edge.pin);
                         assert_eq!(edge.original, &graph.constraints()[slot]);
-                        assert_eq!(edge.replayed, &graph.constraints()[slot + 2]);
-                        assert!(edges[slot].replace(edge.replayed.left).is_none());
+                        let replayed = edge.replayed.unwrap();
+                        assert_eq!(replayed, &graph.constraints()[slot + 2]);
+                        assert!(edges[slot].replace(replayed.left).is_none());
                     }
                 }
             })?;
