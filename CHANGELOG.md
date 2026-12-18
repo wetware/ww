@@ -213,6 +213,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Resolve UnixFS directory operands in `ww run` to their immediate `main.wasm`.
+  Preserve the immutable root, relative executable path, and application
+  arguments. Directory and explicit file operands use the existing command
+  grant checks ([#1068](https://github.com/wetware/ww/issues/1068)).
+
 - Add test coverage for package-bound supervisor launch and delegation of an
   image-bound Executor. Document the proposed application launch contract (#1059).
 - Add an on-demand two-Host fixture for authenticated remote Cell execution,

@@ -132,10 +132,14 @@ A missing name, an ungranted name or an older kernel without the named
 export fails lookup. The CLI never searches other directories or falls back
 to a local file. See [Run the bundled welcome Cell](tutorials/run-command.md#run-the-bundled-welcome-cell).
 
-For explicit sources, use a local regular file, a bare file CID,
+For explicit sources, use a local regular file, a bare CID,
 `/ipfs/CID[/path]`, or `/ipns/NAME[/path]`. Use `./` to select a local
-CID-shaped filename. For a directory, specify the path to one component.
-The CLI reads at most 8 MiB of component data.
+CID-shaped filename. A UnixFS directory selects its immediate `main.wasm`.
+An explicit `main.wasm` file uses ordinary file resolution and command grants.
+For example, `ww run /ipfs/CID --namespace lab` and
+`ww run /ipfs/CID/main.wasm --namespace lab` select the same executable and
+pass `--namespace` and `lab` to the Cell. A missing entry or a directory at
+that entry path fails resolution. The CLI reads at most 8 MiB of component data.
 
 The CLI trusts the configured Kubo (`IPFS_API`, default
 `http://localhost:5001`) for IPNS resolution and UnixFS path and file
@@ -144,6 +148,9 @@ subpath to the resulting immutable path. It checks the raw BLAKE3 CID of
 the returned bytes against `Executor.bytecodeCid()` before spawn. This
 check binds the invocation to the granted executable. Independent verification
 of the mapping from a network locator to those bytes is outside this mode.
+The resolver retains the original immutable root CID, relative executable path
+and UnixFS file CID. A directory operand uses the same `command.executor`
+checks and child `Membrane` as an explicit file.
 
 **Delegate a session on Unix.** A trusted parent that already authenticated
 the Host can instead pass a fresh connected Unix stream socket in
@@ -162,9 +169,11 @@ the parent controls the environment and both socket endpoints at handoff.
 neither setting. The CLI does not copy the caller's environment. These hints
 describe the caller's output stream. The Cell still writes to a pipe.
 
-**Run and wait.** The CLI passes SOURCE as `argv[0]` and preserves the order
-of the remaining arguments. It requests piped stderr, waits for successful
-spawn and initialization, then pumps stdin, stdout and stderr concurrently.
+**Run and wait.** The CLI passes SOURCE as `argv[0]`. For a UnixFS directory,
+it passes the corresponding explicit `main.wasm` path. Arguments after SOURCE
+pass to the Cell verbatim, including flag-like arguments. The CLI requests
+piped stderr, waits for successful spawn and initialization, then pumps stdin,
+stdout and stderr concurrently.
 Native stdin EOF closes child stdin. The CLI retains the owning `Process`
 through completion and output EOF, then returns the WASI exit status. Closing
 the connection releases the command’s ownership when the Host detects the

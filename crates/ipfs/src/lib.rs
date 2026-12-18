@@ -676,6 +676,14 @@ impl BootClient {
         self.retry("IPFS directory listing", || self.client.ls(path))
             .await
     }
+
+    /// Inspect an immutable UnixFS path under the boot client timeout policy.
+    pub async fn unixfs_stat(&self, path: &str) -> Result<MfsStat> {
+        self.retry("UnixFS stat", || async {
+            self.client.mfs().files_stat(path, false).await
+        })
+        .await
+    }
 }
 
 impl HttpClient {

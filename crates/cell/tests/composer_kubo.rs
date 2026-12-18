@@ -1677,23 +1677,37 @@ async fn immutable_mount_resolution_fetches_remote_roots_and_subpaths_before_ack
 
 #[tokio::test]
 async fn command_resource_selects_one_immutable_file() {
-    use cell::resource::read_component;
+    use cell::resource::{resolve_component, UnixFsExecutable};
     let Some(kubo) = Kubo::start() else { return };
     let client =
         ipfs::BootClient::one_attempt(kubo.client().client().clone(), Duration::from_secs(10));
     let name = "a & #.wasm";
     let root = kubo.add(&[("bin/a & #.wasm", "selected"), ("other.wasm", "other")]);
     let selected = kubo.cid_at(&root, &format!("bin/{name}"));
-    let bytes = read_component(&selected, &client).await.unwrap();
-    assert_eq!(bytes, b"selected");
+    let bare = resolve_component(&selected, &client).await.unwrap();
+    assert_eq!(bare.bytes, b"selected");
+    let file = selected.parse().unwrap();
     assert_eq!(
-        read_component(&format!("/ipfs/{root}/bin/{name}"), &client)
-            .await
-            .unwrap(),
-        bytes
+        bare.unixfs.unwrap(),
+        UnixFsExecutable {
+            root: file,
+            entry: String::new(),
+            file,
+        }
     );
-    assert!(read_component(&root, &client).await.is_err());
-    assert!(read_component(&format!("/ipfs/{root}/missing"), &client)
+    let explicit = resolve_component(&format!("/ipfs/{root}/bin/{name}"), &client)
+        .await
+        .unwrap();
+    assert_eq!(explicit.bytes, bare.bytes);
+    assert_eq!(
+        explicit.unixfs.unwrap(),
+        UnixFsExecutable {
+            root: root.parse().unwrap(),
+            entry: format!("bin/{name}"),
+            file,
+        }
+    );
+    assert!(resolve_component(&format!("/ipfs/{root}/missing"), &client)
         .await
         .is_err());
 
@@ -1705,7 +1719,7 @@ async fn command_resource_selects_one_immutable_file() {
         "--allow-offline",
         &format!("/ipfs/{root}/bin"),
     ]);
-    let frozen = read_component(&address, &client).await.unwrap();
+    let frozen = resolve_component(&address, &client).await.unwrap();
     let next = kubo.add(&[("a & #.wasm", "new")]);
     kubo.cli(&[
         "name",
@@ -1713,13 +1727,100 @@ async fn command_resource_selects_one_immutable_file() {
         "--allow-offline",
         &format!("/ipfs/{next}"),
     ]);
-    assert_eq!(read_component(&address, &client).await.unwrap(), b"new");
-    assert_eq!(frozen, bytes);
+    assert_eq!(
+        resolve_component(&address, &client).await.unwrap().bytes,
+        b"new"
+    );
+    assert_eq!(frozen.bytes, bare.bytes);
+    assert_eq!(frozen.unixfs.unwrap().root.to_string(), root);
 
     let oversized = kubo.add_file(&vec![0; cell::sched::MAX_COMPONENT_BYTES + 1], "1", "true");
-    assert!(read_component(&oversized, &client)
+    assert!(resolve_component(&oversized, &client)
         .await
         .unwrap_err()
         .downcast_ref::<ipfs::KuboResponseLimit>()
         .is_some());
+}
+
+#[tokio::test]
+async fn command_resource_selects_immediate_directory_entry() {
+    use cell::resource::{resolve_component, UnixFsExecutable};
+    let Some(kubo) = Kubo::start() else { return };
+    let client =
+        ipfs::BootClient::one_attempt(kubo.client().client().clone(), Duration::from_secs(10));
+    let root = kubo.add(&[
+        ("main.wasm", "main bytes"),
+        ("sub/main.wasm", "main bytes"),
+        ("missing/bin/main.wasm", "nested bytes"),
+        ("broken/main.wasm/main.wasm", "nested bytes"),
+    ]);
+    let file = kubo.cid_at(&root, "main.wasm").parse().unwrap();
+    let root_path = format!("/ipfs/{root}");
+    for (directory, entry) in [
+        (&root_path, "main.wasm"),
+        (&format!("{root_path}/sub"), "sub/main.wasm"),
+    ] {
+        let explicit = format!("{root_path}/{entry}");
+        for source in [directory, &explicit] {
+            let resolved = resolve_component(source, &client).await.unwrap();
+            assert_eq!(resolved.argv0, explicit);
+            assert_eq!(resolved.bytes, b"main bytes");
+            let location = resolved.unixfs.unwrap();
+            assert_eq!(
+                location,
+                UnixFsExecutable {
+                    root: root.parse().unwrap(),
+                    entry: entry.to_owned(),
+                    file,
+                }
+            );
+            let bytecode = cell::routing_key::derive(&resolved.bytes);
+            assert_ne!(bytecode, location.root);
+            assert_ne!(bytecode, location.file);
+        }
+    }
+    let bare = resolve_component(&root, &client).await.unwrap();
+    assert_eq!(bare.argv0, format!("{root_path}/main.wasm"));
+
+    let sub_root = kubo.cid_at(&root, "sub");
+    let sub = resolve_component(&sub_root, &client).await.unwrap();
+    assert_eq!(sub.bytes, bare.bytes);
+    assert_eq!(
+        sub.unixfs.unwrap(),
+        UnixFsExecutable {
+            root: sub_root.parse().unwrap(),
+            entry: "main.wasm".to_owned(),
+            file,
+        }
+    );
+    let directory_named_main = format!("{root_path}/broken/main.wasm");
+    assert_eq!(
+        resolve_component(&directory_named_main, &client)
+            .await
+            .unwrap()
+            .bytes,
+        b"nested bytes"
+    );
+
+    for (source, diagnostic) in [
+        (format!("{root_path}/missing"), "no link named"),
+        (
+            format!("{root_path}/broken"),
+            "must be a file, found directory",
+        ),
+        (
+            format!("{root_path}/sub/../main.wasm"),
+            "noncanonical subpath",
+        ),
+    ] {
+        let error = resolve_component(&source, &client).await.unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(detail.contains(diagnostic), "{detail}");
+    }
+
+    let absent = cell::routing_key::derive(b"not in the offline Kubo repository");
+    let error = resolve_component(&format!("/ipfs/{absent}"), &client)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("inspect UnixFS source"));
 }
