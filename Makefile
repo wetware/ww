@@ -60,7 +60,8 @@ test: test-deps
 std: kernel status
 
 # Every consumer receives these exact validated bytes, not a home-directory copy.
-fhs: $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
+FHS_COMPONENTS := $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
+fhs: $(FHS_COMPONENTS)
 	cargo run --locked --example stage_fhs -- stage "$(FHS_SOURCES)" "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
 kernel:
@@ -308,8 +309,11 @@ test-glia-stage: glia-stage-fixtures
 	cargo test --locked -p ww --test glia_stage -- --include-ignored
 
 .PHONY: test-glia-installation
-test-glia-installation: fhs glia-stage-fixtures
-	WW_TEST_REQUIRE_KUBO=1 cargo test --locked -p ww --test cli_image_update glia_installation -- --ignored
+# The test stages its own signed inventories from these component outputs.
+test-glia-installation: $(FHS_COMPONENTS) glia-stage-fixtures
+	WW_TEST_REQUIRE_KUBO=1 cargo test --locked -p ww --test cli_image_update -- \
+		--ignored --exact glia_installation::signed_tools_follow_the_running_host_root \
+		--test-threads=1 --format pretty --color never
 
 .PHONY: test-glia-parser
 test-glia-parser:
