@@ -3,9 +3,17 @@
 # Builds std/ components and examples as native wasm32-wasip3 artifacts.
 # Publish a built component image with: ww push std/status
 
+# Refuse the historical entry point before parsing the FHS build prerequisites
+# or starting any other goal in the same invocation.
+ifneq (,$(filter publish,$(MAKECMDGOALS)))
+$(error Official publication requires ww-release-publisher through the restricted infra worker. Production publication remains on hold.)
+endif
+
 P3_BUILD := scripts/build_wasip3_component.sh
 P3_TARGET_DIR ?= $(CURDIR)/target/wasip3
 FHS_DIR ?= target/fhs
+FHS_INVENTORY ?= $(dir $(FHS_DIR))fhs-inventory.json
+FHS_SOURCES ?= fhs-sources.json
 
 P3_CLI_ENV := --allow-import wasi:cli/environment@0.3.0 --allow-import wasi:cli/exit@0.3.0
 P3_CLI_TYPES := --allow-import wasi:cli/types@0.3.0
@@ -22,12 +30,12 @@ P3_INSECURE_SEED := --allow-import wasi:random/insecure-seed@0.3.0
 P3_TRANSPORT := --allow-import wetware:transport/connection@0.2.0
 P3_ROUTING := --allow-import wetware:routing/key@0.1.0
 
-.PHONY: all host std kernel status examples chess echo counter discovery oracle snap-hello-rs clean run-kernel
-.PHONY: publish-std try-publish-std publish test-deps test test-wasm test-p3-fixture test-guest-session-cancel guest-session-cancel-probe authority-probe gate2b-root-probe routing-key-probe stream-lifecycle-probe
+.PHONY: all host install-dev std kernel status examples chess echo counter discovery oracle snap-hello-rs clean run-kernel
+.PHONY: publish-std test-deps test
 .PHONY: p3-chess p3-counter p3-discovery p3-echo p3-oracle p3-snap-hello-rs
 .PHONY: container-build container-run container-dev container-clean
 .PHONY: agent-skills
-.PHONY: fhs verify-fhs package-check
+.PHONY: fhs
 
 all: examples fhs host
 
@@ -36,98 +44,24 @@ all: examples fhs host
 host:
 	cargo build --release --locked --bin ww
 
+install-dev: host
+	"$(or $(CARGO_TARGET_DIR),target)/release/ww" install-dev
+
 test-deps:
 	git submodule update --init contracts/stem/lib/forge-std
 
+# Run workspace tests with the available guest artifacts.
+# Use the CI targets below to build and validate guest fixtures.
 test: test-deps
 	cargo test --workspace --locked
-
-test-p3-fixture:
-	bash scripts/check_native_p3_fixture.sh
-
-target/run-command.wasm: tests/fixtures/run-command.c
-	mkdir -p target
-	"$(WASI_SDK_PATH)/bin/wasm32-wasip3-clang" -O2 -Wall -Werror $< -o $@
-
-guest-session-cancel-probe:
-	bash scripts/check_guest_session_cancel.sh --build-only
-
-test-guest-session-cancel:
-	bash scripts/check_guest_session_cancel.sh
-
-# Build the disposable real-WASM adversarial guest used by the T1 confinement
-# harness. The integration test also builds it on demand in a separate target
-# directory so clean CI runs do not depend on a checked-in binary.
-authority-probe:
-	$(P3_BUILD) \
-		--name authority-probe \
-		--manifest tests/fixtures/authority-probe/Cargo.toml \
-		--artifact authority_probe \
-		--target-dir $(CURDIR)/target/authority-probe \
-		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
-		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_FILESYSTEM) \
-		$(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) $(P3_RANDOM) $(P3_TRANSPORT)
-
-gate2b-root-probe:
-	bash tests/fixtures/gate2b-root/build.sh
-
-.PHONY: glia-stage-fixtures test-glia-stage
-GLIA_P3_IMPORTS = $(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
-	$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) \
-	$(P3_INSECURE_SEED)
-GLIA_FIXTURE = $(P3_BUILD) --manifest tests/glia/stage/Cargo.toml \
-	--artifact glia_stage_fixture --target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT)
-
-glia-stage-fixtures:
-	$(P3_BUILD) --manifest glia/assembler/Cargo.toml --artifact glia_assembler \
-		--target-dir $(P3_TARGET_DIR) --name assembler --output target/glia/assembler.wasm \
-		$(GLIA_P3_IMPORTS)
-	$(GLIA_FIXTURE) --name driver --output target/glia/driver.wasm
-	$(GLIA_FIXTURE) --name tool --features tool --output target/glia/tool.wasm
-
-test-glia-stage: glia-stage-fixtures
-	cargo test --locked -p ww --test glia_stage -- --include-ignored
-
-.PHONY: test-glia-parser
-test-glia-parser:
-	$(P3_BUILD) --manifest tests/glia/parser/Cargo.toml --artifact glia-parser-probe \
-		--target-dir $(P3_TARGET_DIR) --name glia-parser-probe --output target/glia/parser.wasm \
-		$(GLIA_P3_IMPORTS)
-	cargo test --locked -p ww --test glia_parser -- --ignored --nocapture
-
-stream-lifecycle-probe:
-	$(P3_BUILD) \
-		--name stream-lifecycle-probe \
-		--manifest tests/fixtures/stream-lifecycle-probe/Cargo.toml \
-		--artifact stream_lifecycle_probe \
-		--target-dir $(CURDIR)/target/stream-lifecycle-probe \
-		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
-		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) \
-		$(P3_INSECURE_SEED) $(P3_TRANSPORT)
-
-routing-key-probe:
-	$(P3_BUILD) \
-		--name routing-key-probe \
-		--manifest tests/fixtures/routing-key-probe/Cargo.toml \
-		--artifact routing_key_probe \
-		--target-dir $(CURDIR)/target/routing-key-probe \
-		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
-		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) \
-		$(P3_ROUTING)
 
 # --- Std components ----------------------------------------------------------
 
 std: kernel status
 
 # Every consumer receives these exact validated bytes, not a home-directory copy.
-fhs: std p3-welcome
-	cargo run --locked --example stage_fhs -- stage std/kernel/bin/main.wasm std/status/bin/status.wasm examples/welcome/bin/welcome.wasm $(FHS_DIR)
-
-verify-fhs:
-	cargo run --locked --example stage_fhs -- verify std/kernel/bin/main.wasm std/status/bin/status.wasm examples/welcome/bin/welcome.wasm $(FHS_DIR)
-
-package-check: fhs
-	cargo test --locked --test canonical_package -- --include-ignored
+fhs: $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
+	cargo run --locked --example stage_fhs -- stage "$(FHS_SOURCES)" "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
 kernel:
 	$(P3_BUILD) \
@@ -259,12 +193,6 @@ p3-snap-hello-rs:
 
 IPNS_KEY ?=
 
-# Best-effort wrapper for callers that allow publication to fail.
-try-publish-std: fhs
-	@$(MAKE) publish-std 2>/dev/null \
-		&& echo "  std namespace published to IPFS (host IPNS publish is daemon-owned)" \
-		|| echo "  std namespace publish skipped (Kubo not running)"
-
 publish-std: fhs
 	@echo "Assembling std namespace tree..."
 	$(eval STD_TREE := $(shell mktemp -d))
@@ -282,22 +210,10 @@ publish-std: fhs
 	@rm -rf $(STD_TREE)
 	@echo "CID written to target/std-namespace.cid"
 
-# --- Official release publication -------------------------------------------
-# Retain a fail-closed diagnostic for the historical make entry point.
-publish:
-	@echo 'Official publication requires ww-release-publisher through the restricted infra worker. Production publication remains on hold.' >&2
-	@exit 1
-
-# --- Test WASM components ----------------------------------------------------
-# Build every first-party component and verify its P3 command architecture.
-# Runtime integration tests consume these validated artifacts from CI.
-test-wasm: std examples p3-welcome authority-probe gate2b-root-probe routing-key-probe stream-lifecycle-probe
-	bash scripts/check_first_party_wasip3.sh
-
 # --- Run ---------------------------------------------------------------------
 
 run-kernel: fhs
-	cargo run --locked -- boot --fhs-root "$(CURDIR)/target/fhs"
+	cargo run --locked -- boot --fhs-root "$(abspath $(FHS_DIR))"
 
 # --- Clean -------------------------------------------------------------------
 
@@ -339,3 +255,94 @@ container-dev: container-build
 
 container-clean:
 	$(CONTAINER_ENGINE) rmi $(CONTAINER_TAG) || true
+
+# --- CI checks and fixtures --------------------------------------------------
+# Fast CI runs the focused fixture checks. Full CI also runs test-wasm and
+# package-check. These targets can be run locally with the same toolchain.
+
+.PHONY: test-p3-fixture test-guest-session-cancel guest-session-cancel-probe
+.PHONY: authority-probe gate2b-root-probe routing-key-probe stream-lifecycle-probe
+.PHONY: test-wasm verify-fhs package-check
+
+test-p3-fixture:
+	bash scripts/check_native_p3_fixture.sh
+
+target/run-command.wasm: tests/fixtures/run-command.c
+	mkdir -p target
+	"$(WASI_SDK_PATH)/bin/wasm32-wasip3-clang" -O2 -Wall -Werror $< -o $@
+
+guest-session-cancel-probe:
+	bash scripts/check_guest_session_cancel.sh --build-only
+
+test-guest-session-cancel:
+	bash scripts/check_guest_session_cancel.sh
+
+# Build the disposable real-WASM adversarial guest used by the T1 confinement
+# harness. The integration test also builds it on demand in a separate target
+# directory so clean CI runs do not depend on a checked-in binary.
+authority-probe:
+	$(P3_BUILD) \
+		--name authority-probe \
+		--manifest tests/fixtures/authority-probe/Cargo.toml \
+		--artifact authority_probe \
+		--target-dir $(CURDIR)/target/authority-probe \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_FILESYSTEM) \
+		$(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) $(P3_RANDOM) $(P3_TRANSPORT)
+
+.PHONY: glia-stage-fixtures test-glia-stage
+GLIA_P3_IMPORTS = $(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+	$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) \
+	$(P3_INSECURE_SEED)
+GLIA_FIXTURE = $(P3_BUILD) --manifest tests/glia/stage/Cargo.toml \
+	--artifact glia_stage_fixture --target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT)
+
+glia-stage-fixtures:
+	$(P3_BUILD) --manifest glia/assembler/Cargo.toml --artifact glia_assembler \
+		--target-dir $(P3_TARGET_DIR) --name assembler --output target/glia/assembler.wasm \
+		$(GLIA_P3_IMPORTS)
+	$(GLIA_FIXTURE) --name driver --output target/glia/driver.wasm
+	$(GLIA_FIXTURE) --name tool --features tool --output target/glia/tool.wasm
+
+test-glia-stage: glia-stage-fixtures
+	cargo test --locked -p ww --test glia_stage -- --include-ignored
+
+.PHONY: test-glia-parser
+test-glia-parser:
+	$(P3_BUILD) --manifest tests/glia/parser/Cargo.toml --artifact glia-parser-probe \
+		--target-dir $(P3_TARGET_DIR) --name glia-parser-probe --output target/glia/parser.wasm \
+		$(GLIA_P3_IMPORTS)
+	cargo test --locked -p ww --test glia_parser -- --ignored --nocapture
+
+gate2b-root-probe:
+	bash tests/fixtures/gate2b-root/build.sh
+
+stream-lifecycle-probe:
+	$(P3_BUILD) \
+		--name stream-lifecycle-probe \
+		--manifest tests/fixtures/stream-lifecycle-probe/Cargo.toml \
+		--artifact stream_lifecycle_probe \
+		--target-dir $(CURDIR)/target/stream-lifecycle-probe \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) \
+		$(P3_INSECURE_SEED) $(P3_TRANSPORT)
+
+routing-key-probe:
+	$(P3_BUILD) \
+		--name routing-key-probe \
+		--manifest tests/fixtures/routing-key-probe/Cargo.toml \
+		--artifact routing_key_probe \
+		--target-dir $(CURDIR)/target/routing-key-probe \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) \
+		$(P3_ROUTING)
+
+# Build and validate the first-party guest artifacts used by CI.
+test-wasm: std examples p3-welcome authority-probe gate2b-root-probe routing-key-probe stream-lifecycle-probe
+	bash scripts/check_first_party_wasip3.sh
+
+verify-fhs:
+	cargo run --locked --example stage_fhs -- verify "$(FHS_INVENTORY)" "$(FHS_DIR)"
+
+package-check: fhs
+	cargo test --locked --test canonical_package -- --include-ignored

@@ -2,6 +2,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -185,9 +186,9 @@ impl MutationLock {
 pub struct Receipt {
     pub version: u8,
     pub hashes: [String; 5],
-    // Only the scoped receipt can own the additional FHS entry.
+    // Scoped receipts can own arbitrary validated FHS paths.
     #[serde(skip)]
-    pub welcome: Option<String>,
+    pub additional: BTreeMap<String, String>,
     pub previous: Option<[String; 5]>,
     pub complete: bool,
 }
@@ -212,6 +213,8 @@ struct FhsDigests {
     status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     welcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<(String, String)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -222,15 +225,19 @@ struct LegacyDigests {
 }
 
 impl Receipt {
-    /// Only these fixed paths are managed. Slots 3 and 4 retain legacy metadata.
-    pub fn fhs_hashes(&self) -> impl DoubleEndedIterator<Item = (&'static str, &String)> {
-        use crate::release::descriptor::{KERNEL_PATH, STATUS_PATH, WELCOME_PATH};
+    /// Additional names come from a validated inventory. Slots 3 and 4 retain legacy metadata.
+    pub fn fhs_hashes(&self) -> impl DoubleEndedIterator<Item = (&str, &String)> {
+        use crate::release::descriptor::{KERNEL_PATH, STATUS_PATH};
         [
             (KERNEL_PATH, &self.hashes[1]),
             (STATUS_PATH, &self.hashes[2]),
         ]
         .into_iter()
-        .chain(self.welcome.as_ref().map(|hash| (WELCOME_PATH, hash)))
+        .chain(
+            self.additional
+                .iter()
+                .map(|(name, hash)| (name.as_str(), hash)),
+        )
     }
 
     /// Read known complete or incomplete receipts for the existing installer.
@@ -263,9 +270,19 @@ impl Receipt {
         let value: serde_json::Value =
             serde_json::from_slice(bytes).context("invalid installation ownership metadata")?;
         if value["version"] == 2 {
-            let state: ScopedReceipt = serde_json::from_value(value)
+            let state: ScopedReceipt = serde_json::from_slice(bytes)
                 .context("invalid scoped installation ownership metadata")?;
-            return Ok(Self {
+            let mut additional = BTreeMap::new();
+            if let Some(hash) = state.fhs.welcome {
+                additional.insert(crate::release::descriptor::WELCOME_PATH.to_owned(), hash);
+            }
+            for (name, hash) in state.fhs.files {
+                ensure!(
+                    additional.insert(name, hash).is_none(),
+                    "duplicate FHS receipt path"
+                );
+            }
+            let receipt = Self {
                 version: 2,
                 hashes: [
                     state.executable,
@@ -274,10 +291,20 @@ impl Receipt {
                     state.legacy.namespace,
                     state.legacy.service,
                 ],
-                welcome: state.fhs.welcome,
+                additional,
                 previous: state.previous,
                 complete: state.complete,
-            });
+            };
+            let mut paths = receipt
+                .fhs_hashes()
+                .map(|(path, _)| {
+                    path.strip_prefix("fhs/")
+                        .context("invalid FHS receipt path")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            paths.sort_unstable();
+            crate::packaging::validate_paths(&paths)?;
+            return Ok(receipt);
         }
         let state: Self = serde_json::from_value(value)
             .context("invalid installation ownership metadata; preserve the original receipt")?;
@@ -317,7 +344,16 @@ impl Receipt {
                 fhs: FhsDigests {
                     kernel: self.hashes[1].clone(),
                     status: self.hashes[2].clone(),
-                    welcome: self.welcome.clone(),
+                    welcome: self
+                        .additional
+                        .get(crate::release::descriptor::WELCOME_PATH)
+                        .cloned(),
+                    files: self
+                        .additional
+                        .iter()
+                        .filter(|(p, _)| p.as_str() != crate::release::descriptor::WELCOME_PATH)
+                        .map(|(p, h)| (p.clone(), h.clone()))
+                        .collect(),
                 },
                 legacy: LegacyDigests {
                     namespace: self.hashes[3].clone(),
@@ -443,7 +479,7 @@ mod tests {
     fn receipt_preserves_other_ownership_and_requires_complete_known_format() {
         let home = tempfile::tempdir().unwrap();
         let receipt = Receipt {
-            welcome: None,
+            additional: Default::default(),
             version: 1,
             hashes: std::array::from_fn(|n| format!("artifact-{n}")),
             previous: Some(std::array::from_fn(|n| format!("previous-{n}"))),
@@ -487,7 +523,7 @@ mod tests {
             .to_string()
             .contains("64 KiB"));
         let receipt = Receipt {
-            welcome: None,
+            additional: Default::default(),
             version: 1,
             hashes: std::array::from_fn(|_| "hash".into()),
             previous: None,

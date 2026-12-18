@@ -2,7 +2,7 @@
 # Works with: podman build -t wetware:latest .
 #         or: docker build -t wetware:latest -f Containerfile .
 # Requires Docker BuildKit (Dockerfile frontend 1.2+) or Podman 4.1+.
-# First run `make fhs` to produce the validated kernel, status and welcome inputs.
+# First run `make fhs` to produce the validated FHS and inventory.
 # This recipe builds the Host and consumes those exact canonical producer bytes.
 
 # ── Stage 1: Builder ─────────────────────────────────────────────────
@@ -28,21 +28,21 @@ RUN rustup show active-toolchain
 
 # ── Full source build ────────────────────────────────────────────────
 COPY . .
+COPY target/fhs/ /out/fhs/
+COPY target/fhs-inventory.json /out/
 
 # Declare provenance after toolchain installation so SHA changes reuse setup.
 ARG WW_BUILD_GIT_SHA=unknown
 ENV WW_BUILD_GIT_SHA=${WW_BUILD_GIT_SHA}
 
-# Reuse native Cargo dependencies. Stage from the canonical inputs in this
+# Reuse native Cargo dependencies. Verify the canonical inputs in this
 # context; rebuilding P3 here would create a second independent package producer.
 # Refresh local source timestamps when the source layer changes.
 RUN --mount=type=cache,id=wetware-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=wetware-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=wetware-target,target=/usr/src/app/target,sharing=locked \
     find . -path ./target -prune -o -type f -exec touch {} + \
-    && mkdir -p /out \
-    && cargo run --locked --example stage_fhs -- stage \
-       std/kernel/bin/main.wasm std/status/bin/status.wasm examples/welcome/bin/welcome.wasm /out/fhs \
+    && cargo run --locked --example stage_fhs -- verify /out/fhs-inventory.json /out/fhs \
     && cargo build --release --locked \
     && cp target/release/ww /out/ww \
     && mkdir -p /out/home/.ww \

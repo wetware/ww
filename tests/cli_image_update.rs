@@ -99,10 +99,12 @@ impl Fixture {
                 compatibility: COMPATIBILITY_PROFILE.into(),
             }],
             deployment: DeploymentArtifact {
-                welcome: welcome.clone(),
                 root: cid(0x70, b"FHS graph"),
-                kernel: kernel.clone(),
-                status: status.clone(),
+                schema: 1,
+                files: [Some(status.clone()), welcome.clone(), Some(kernel.clone())]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
                 compatibility: COMPATIBILITY_PROFILE.into(),
             },
         };
@@ -290,7 +292,7 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
 
     // Corrupt a same-length payload while retaining the signed descriptor and manifest.
     let mut corrupted = expanded.routes.clone();
-    let artifact = expanded.descriptor.deployment.welcome.as_ref().unwrap();
+    let artifact = expanded.descriptor.deployment.files.get(1).unwrap();
     corrupted
         .get_mut(&format!("cat:/ipfs/{}", artifact.root))
         .unwrap()[0] ^= 1;
@@ -399,7 +401,7 @@ async fn signed_image_update_changes_only_baseline_and_retains_complete_recovery
         std::fs::write(path, name.as_bytes()).unwrap();
     }
     let receipt = Receipt {
-        welcome: None,
+        additional: Default::default(),
         version: 2,
         complete: true,
         previous: None,

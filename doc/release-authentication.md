@@ -38,7 +38,7 @@ Explicit selection, recovery, and offline manifest verification require an
 external keyring.
 
 The installer distributes the release key, expected IPNS identity, and
-per-platform R1 and R2 verifier pins over HTTPS.
+per-platform verifier pins over HTTPS.
 Compromise of the HTTPS origin, redirect target, or reviewed installer can
 replace both verification code and key. The installer requires OpenSSL 3.x or 4.x with
 Ed25519 support. Unsupported OpenSSL/LibreSSL fails closed. On macOS, place a
@@ -177,7 +177,10 @@ compatibility. Artifact verification checks exact reconstructed bytes before use
 After the shell authenticates the staged manifest and payloads,
 the independently pinned verifier authenticates and interprets the typed
 descriptor before installation. The published v0.2.0 root selects its pinned R2
-Host. Other roots use the R1 verifier.
+Host. Other legacy roots use the R1 verifier. Descriptor schema 2 requires
+an independently pinned inventory verifier. Without its immutable root,
+platform size and SHA-256, bootstrap refuses the candidate. See the
+[fresh install cutover](release-publication.md#fresh-install-cutover).
 Zero-argument bootstrap verifies the raw IPNS record locally. A first-time
 consumer can accept an older valid record and has no global freshness proof.
 

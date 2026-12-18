@@ -11,14 +11,17 @@ use ww::upgrade::storage as durable;
 
 use super::upgrade_cmd::{self, ReleaseArgs, Scope};
 
+const EXECUTABLE: &str = "bin/ww";
+
+#[cfg(test)]
 const SOFTWARE: [&str; 4] = ["bin/ww", KERNEL_PATH, STATUS_PATH, WELCOME];
 
-fn software_hashes(state: &Receipt) -> impl DoubleEndedIterator<Item = (&'static str, &String)> {
-    std::iter::once((SOFTWARE[0], &state.hashes[0])).chain(state.fhs_hashes())
+fn software_hashes(state: &Receipt) -> impl DoubleEndedIterator<Item = (&str, &String)> {
+    std::iter::once((EXECUTABLE, &state.hashes[0])).chain(state.fhs_hashes())
 }
 
 // Include removals as well as additions. Only receipt-owned names can be written.
-fn transaction_paths(before: &Receipt, after: &Receipt) -> BTreeSet<&'static str> {
+fn transaction_paths<'a>(before: &'a Receipt, after: &'a Receipt) -> BTreeSet<&'a str> {
     before
         .fhs_hashes()
         .chain(after.fhs_hashes())
@@ -88,6 +91,8 @@ struct FhsDigests {
     status_blake3: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     welcome_blake3: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    files_blake3: BTreeMap<String, String>,
 }
 
 impl From<&Receipt> for FhsDigests {
@@ -95,7 +100,8 @@ impl From<&Receipt> for FhsDigests {
         Self {
             kernel_blake3: receipt.hashes[1].clone(),
             status_blake3: receipt.hashes[2].clone(),
-            welcome_blake3: receipt.welcome.clone(),
+            welcome_blake3: receipt.additional.get(WELCOME).cloned(),
+            files_blake3: receipt.additional.clone(),
         }
     }
 }
@@ -333,12 +339,42 @@ fn startup_guard_at(
     Ok(Some(guard))
 }
 
+fn relative_files(files: BTreeMap<String, Vec<u8>>) -> Result<BTreeMap<String, Vec<u8>>> {
+    files
+        .into_iter()
+        .map(|(path, bytes)| {
+            Ok((
+                path.strip_prefix("fhs/")
+                    .context("invalid FHS path")?
+                    .to_owned(),
+                bytes,
+            ))
+        })
+        .collect()
+}
+
+// The native coordinator retains the two original runtime slots.
+fn record_image(receipt: &mut Receipt, files: &BTreeMap<String, Vec<u8>>) {
+    receipt.additional.clear();
+    for (name, bytes) in files {
+        match name.as_str() {
+            ww::packaging::KERNEL_PATH => receipt.hashes[1] = digest(bytes),
+            ww::packaging::STATUS_PATH => receipt.hashes[2] = digest(bytes),
+            _ => {
+                receipt
+                    .additional
+                    .insert(format!("fhs/{name}"), digest(bytes));
+            }
+        }
+    }
+}
+
 pub(super) async fn install(args: InstallArgs) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine HOME")?;
     let lock = MutationLock::acquire(&home)?;
     lock.reject_pending()?;
     let root = home.join(".ww");
-    let selected = if args.release.release.is_some() {
+    let mut selected = if args.release.release.is_some() {
         Some(upgrade_cmd::select_release(&args.release, Scope::Both).await?)
     } else if let Some(root) = &args.bootstrap_release {
         let mut release = args.release.clone();
@@ -353,57 +389,15 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
     let current = std::env::current_exe()?.canonicalize()?;
     let native = if args.release.release.is_some() {
         selected
-            .as_ref()
-            .and_then(|s| s.host.clone())
+            .as_mut()
+            .and_then(|s| s.host.take())
             .context("selected Host bytes missing")?
     } else {
         std::fs::read(&current)?
     };
-    let (kernel, status) = if args.release.release.is_some() {
-        let s = selected.as_ref().context("selected release missing")?;
-        (
-            s.fhs
-                .get(KERNEL_PATH)
-                .cloned()
-                .context("selected kernel missing")?,
-            s.fhs
-                .get(STATUS_PATH)
-                .cloned()
-                .context("selected status missing")?,
-        )
+    let files = if args.release.release.is_some() {
+        std::mem::take(&mut selected.as_mut().context("missing release")?.fhs)
     } else if let Some(payload) = &args.payload {
-        let kernel = ww::packaging::read_payload(&payload.join("boot/kernel.wasm"))?;
-        let status = ww::packaging::read_payload(&payload.join("bin/status.wasm"))?;
-        (kernel, status)
-    } else {
-        installed_fhs(&root)?;
-        (
-            std::fs::read(root.join(SOFTWARE[1]))?,
-            std::fs::read(root.join(SOFTWARE[2]))?,
-        )
-    };
-    let welcome = if let Some(payload) = &args.payload {
-        let path = payload.join(ww::packaging::WELCOME_PATH);
-        durable::exists(&path)?
-            .then(|| ww::packaging::read_payload(&path))
-            .transpose()?
-    } else if let Some(selected) = &selected {
-        selected.fhs.get(WELCOME).cloned()
-    } else {
-        state
-            .as_ref()
-            .and_then(|s| s.welcome.as_ref())
-            .map(|_| ww::packaging::read_payload(&root.join(WELCOME)))
-            .transpose()?
-    };
-    let bytes = [native, kernel, status];
-    if let Some(selected) = &selected {
-        selected.selection.verify_host(&bytes[0])?;
-        selected
-            .selection
-            .verify_deployment(&bytes[1], &bytes[2], welcome.as_deref())?;
-    }
-    if args.payload.is_some() {
         let keys = ww::release::auth::TrustedKeys::from_bytes(&upgrade_cmd::read_bounded(
             &args.release.keyring_path()?,
             122,
@@ -421,67 +415,86 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
             64,
         )?;
         let authenticated = keys.authenticate(&manifest, &signature)?;
-        let inventory = SOFTWARE[1..3]
-            .iter()
-            .copied()
-            .chain(welcome.as_ref().map(|_| WELCOME));
-        authenticated.verify_fhs_inventory(inventory.clone())?;
-        let platform_path = ww::release::descriptor::platform_path(upgrade_cmd::platform()?)?;
-        authenticated.verify_artifact(platform_path, &bytes[0])?;
-        for (path, data) in inventory.zip(bytes[1..].iter().chain(welcome.iter())) {
-            authenticated.verify_artifact(path, data)?;
+        authenticated.verify_artifact(
+            ww::release::descriptor::platform_path(upgrade_cmd::platform()?)?,
+            &native,
+        )?;
+        let paths = authenticated.fhs_paths().collect::<Vec<_>>();
+        ww::packaging::validate_paths(&paths)?;
+        let mut files = BTreeMap::new();
+        let mut remaining = ww::packaging::MAX_TOTAL_SIZE;
+        for relative in paths {
+            let path = payload.join(relative);
+            parents(payload, &path)?;
+            let bytes = upgrade_cmd::read_bounded(
+                &path,
+                remaining.min(ww::packaging::MAX_FILE_SIZE) as usize,
+            )?;
+            remaining -= bytes.len() as u64;
+            let name = format!("fhs/{relative}");
+            authenticated.verify_artifact(&name, &bytes)?;
+            files.insert(name, bytes);
         }
-    }
-    if let Some(payload) = &args.payload {
-        ww::packaging::verify_install_payload(payload, &bytes[1], &bytes[2], welcome.as_deref())?;
+        files
     } else {
-        ww::packaging::validate_payload(&bytes[1], &bytes[2], welcome.as_deref())?;
+        installed_fhs(&root)?;
+        state
+            .as_ref()
+            .context("missing installation receipt")?
+            .fhs_hashes()
+            .map(|(name, _)| {
+                Ok((
+                    name.to_owned(),
+                    ww::packaging::read_payload(&root.join(name))?,
+                ))
+            })
+            .collect::<Result<_>>()?
+    };
+    if let Some(selected) = &selected {
+        selected.selection.verify_host(&native)?;
+        selected.selection.verify_deployment(&files)?;
     }
-    let welcome_hash = welcome.as_deref().map(digest);
-    if let Some(state) = &state {
-        ensure!(
-            state.welcome == welcome_hash,
-            "welcome differs from recorded FHS; use ww image upgrade --release <CID>"
-        );
+    let files = relative_files(files)?;
+    if let Some(payload) = &args.payload {
+        ww::packaging::verify_tree(payload, &files)?;
+    } else {
+        ww::packaging::validate_files(&files)?;
     }
-    if let Some(expected) = &welcome_hash {
-        let path = root.join(WELCOME);
+    let software = std::iter::once((EXECUTABLE.to_owned(), &native))
+        .chain(
+            files
+                .iter()
+                .map(|(path, bytes)| (format!("fhs/{path}"), bytes)),
+        )
+        .collect::<BTreeMap<_, _>>();
+    let mut next = state.clone().unwrap_or(Receipt {
+        additional: Default::default(),
+        version: 2,
+        hashes: std::array::from_fn(|_| digest(b"")),
+        previous: None,
+        complete: true,
+    });
+    next.previous = Some(next.hashes.clone());
+    next.hashes[0] = digest(&native);
+    record_image(&mut next, &files);
+    if let Some(old) = &state {
+        ensure!(old.hashes[0] == next.hashes[0],"Host differs from the recorded artifact; install made no changes. Use ww upgrade --release <CID>");
+        ensure!(old.fhs_hashes().eq(next.fhs_hashes()), "image differs from the recorded artifact; install made no changes. Use ww image upgrade --release <CID>");
+    }
+    for (name, hash) in software_hashes(&next) {
+        let path = root.join(name);
         parents(&home, &path)?;
-        if let Some(old) = read_regular(&path)? {
-            ensure!(
-                state.is_some() && digest(&old) == *expected,
-                "{}",
-                incompatible(&path)
-            );
-        }
-    }
-    for (index, payload) in bytes.iter().enumerate() {
-        let path = root.join(SOFTWARE[index]);
-        parents(&home, &path)?;
-        if let Some(state) = &state {
-            ensure!(
-                state.hashes[index] == digest(payload),
-                "{} differs from the recorded artifact; install made no changes. Use {}",
-                path.display(),
-                if index == 0 {
-                    "ww upgrade --release <CID>"
-                } else {
-                    "ww image upgrade --release <CID>"
-                }
-            );
-        }
         if let Some(existing) = read_regular(&path)? {
-            let same_running_exe = index == 0
+            let same_running_exe = name == EXECUTABLE
                 && path.canonicalize().is_ok_and(|p| p == current)
-                && existing == *payload;
-            ensure!(
-                same_running_exe
-                    || state
-                        .as_ref()
-                        .is_some_and(|s| recognized(s, index, &existing)),
-                "{}",
-                incompatible(&path)
-            );
+                && existing == native;
+            let owned = state.as_ref().is_some_and(|s| match name {
+                EXECUTABLE => recognized(s, 0, &existing),
+                KERNEL_PATH => recognized(s, 1, &existing),
+                STATUS_PATH => recognized(s, 2, &existing),
+                _ => digest(&existing) == *hash,
+            });
+            ensure!(same_running_exe || owned, "{}", incompatible(&path));
         }
     }
     let identity = root.join("identity");
@@ -517,13 +530,12 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
             }
         }
     }
-    let changed_paths = SOFTWARE
+    let changed_paths = software
         .iter()
-        .zip(bytes.iter().chain(welcome.iter()))
         .filter_map(|(name, bytes)| {
             let path = root.join(name);
             match read_regular(&path) {
-                Ok(Some(old)) if old == *bytes => None,
+                Ok(Some(old)) if old == **bytes => None,
                 _ => Some(path),
             }
         })
@@ -545,29 +557,16 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
         if key.is_none() {
             persist_identity(&identity, &ww::keys::generate()?)?;
         }
-        let mut next = state.clone().unwrap_or(Receipt {
-            welcome: None,
-            version: 2,
-            hashes: std::array::from_fn(|_| digest(b"")),
-            previous: None,
-            complete: true,
-        });
-        // A v1 incomplete receipt is only finalized after all five recorded
-        // identities have been established; no new package is selected.
         if next.version == 1 && next.complete {
-            next = migrate(&root, &next)?;
-        }
-        next.welcome = welcome_hash.clone();
-        next.previous = Some(next.hashes.clone());
-        for (index, payload) in bytes.iter().enumerate() {
-            next.hashes[index] = digest(payload);
+            next = migrate(&root, state.as_ref().context("missing receipt")?)?;
+            next.previous = Some(next.hashes.clone());
         }
         next.complete = false;
         durable::write_record(&root.join("installation.json"), &next.encode()?)?;
-        for (name, payload) in SOFTWARE.iter().zip(bytes.iter().chain(welcome.iter())) {
+        for (name, payload) in &software {
             let path = root.join(name);
             if read_regular(&path)?.as_deref() != Some(payload.as_slice()) {
-                atomic_write(&path, payload, *name == SOFTWARE[0])?;
+                atomic_write(&path, payload, name == EXECUTABLE)?;
             }
         }
         next.complete = true;
@@ -600,7 +599,7 @@ pub(super) async fn install(args: InstallArgs) -> Result<()> {
                 .initialize_completed_installation(selected.native.generation())?;
         }
     }
-    Report { version: 1, operation: "install", changed_paths, target: root, release, fhs: Some(FhsDigests {kernel_blake3: digest(&bytes[1]), status_blake3: digest(&bytes[2]), welcome_blake3: welcome_hash}), previous_fhs: state.as_ref().map(FhsDigests::from), activation: false, check: args.check, recovery: None,
+    Report { version: 1, operation: "install", changed_paths, target: root, release, fhs: Some((&next).into()), previous_fhs: state.as_ref().map(FhsDigests::from), activation: false, check: args.check, recovery: None,
         warnings: vec!["Host, baseline FHS, and identity only. Register a daemon separately with ww daemon install.".into()], service: None }.print(args.json)
 }
 
@@ -653,7 +652,7 @@ fn image_store(root: &Path, hash: &str) -> Result<PathBuf> {
     Ok(root.join(".fhs-recovery").join(hash))
 }
 
-fn image_generation(root: &Path, state: &Receipt) -> Result<BTreeMap<&'static str, Vec<u8>>> {
+fn image_generation<'a>(root: &Path, state: &'a Receipt) -> Result<BTreeMap<&'a str, Vec<u8>>> {
     let mut result = BTreeMap::new();
     for (name, hash) in state.fhs_hashes() {
         let path = image_store(root, hash)?;
@@ -759,24 +758,6 @@ fn image_summary(before: &Receipt, after: &Receipt, check: bool) -> (&'static st
     (heading, lines)
 }
 
-fn image_heading(heading: &str, check: bool, changed: bool, terminal: bool, bold: bool) -> String {
-    if !terminal {
-        return heading.to_owned();
-    }
-    let marker = if !changed {
-        ""
-    } else if check {
-        "◇ "
-    } else {
-        "✓ "
-    };
-    if bold {
-        format!("\x1b[1m{marker}{heading}\x1b[0m")
-    } else {
-        format!("{marker}{heading}")
-    }
-}
-
 pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine HOME")?;
     let lock = MutationLock::acquire(&home)?;
@@ -806,7 +787,7 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
     lock.reject_pending()?;
     installed_fhs(&root)?;
     let before = Receipt::load(&root)?;
-    let installed = read_regular(&root.join(SOFTWARE[0]))?.context("installed Host is missing")?;
+    let installed = read_regular(&root.join(EXECUTABLE))?.context("installed Host is missing")?;
     ensure!(
         digest(&installed) == before.hashes[0],
         "installed Host differs from its ownership receipt"
@@ -819,25 +800,12 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
         args.release_ipns.as_deref(),
     )
     .await?;
-    let payload = selected.fhs;
-    let kernel = payload
-        .get(KERNEL_PATH)
-        .context("selected kernel missing")?;
-    let status = payload
-        .get(STATUS_PATH)
-        .context("selected status missing")?;
-    let welcome = payload.get(WELCOME).map(Vec::as_slice);
-    ww::packaging::validate_payload(kernel, status, welcome)?;
+    let payload = relative_files(selected.fhs)?;
+    ww::packaging::validate_files(&payload)?;
     let mut after = before.clone();
-    after.hashes[1] = digest(kernel);
-    after.hashes[2] = digest(status);
+    record_image(&mut after, &payload);
     after.version = 2;
     after.previous = None;
-    after.welcome = welcome.map(digest);
-    ensure!(
-        payload.len() == after.fhs_hashes().count(),
-        "unsupported signed FHS inventory"
-    );
     for (name, _) in after.fhs_hashes() {
         if !before.fhs_hashes().any(|(owned, _)| owned == name) {
             let path = root.join(name);
@@ -883,7 +851,9 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
             atomic_write(&image_store(&root, hash)?, &bytes, false)?;
         }
         for (name, hash) in after.fhs_hashes() {
-            let bytes = payload.get(name).context("missing signed FHS artifact")?;
+            let bytes = payload
+                .get(name.strip_prefix("fhs/").context("invalid FHS path")?)
+                .context("missing signed FHS artifact")?;
             atomic_write(&image_store(&root, hash)?, bytes, false)?;
         }
         let journal = ImageJournal {
@@ -909,7 +879,7 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
         let indent = if terminal { "  " } else { "" };
         eprintln!(
             "{}",
-            image_heading(
+            super::update_heading(
                 heading,
                 args.check,
                 changed,
@@ -1009,7 +979,7 @@ fn uninstall_with(
         durable::remove(&root.join("installation.json"))?;
         // The tombstone above is usable ownership for a retry after metadata
         // cleanup. Delete the runnable retry entrypoint only as the last step.
-        let native = root.join(SOFTWARE[0]);
+        let native = root.join(EXECUTABLE);
         if let Some(bytes) = read_regular(&native)? {
             ensure!(
                 digest(&bytes) == state.hashes[0],
@@ -1049,20 +1019,22 @@ mod tests {
 
     #[test]
     fn image_heading_uses_default_foreground_and_terminal_only_markers() {
+        use super::super::update_heading;
+
         assert_eq!(
-            image_heading("Image upgrade available", true, true, true, true),
+            update_heading("Image upgrade available", true, true, true, true),
             "\x1b[1m◇ Image upgrade available\x1b[0m"
         );
         assert_eq!(
-            image_heading("Image upgraded", false, true, true, false),
+            update_heading("Image upgraded", false, true, true, false),
             "✓ Image upgraded"
         );
         assert_eq!(
-            image_heading("Already up to date", true, false, true, false),
+            update_heading("Already up to date", true, false, true, false),
             "Already up to date"
         );
         assert_eq!(
-            image_heading("Image upgraded", false, true, false, true),
+            update_heading("Image upgraded", false, true, false, true),
             "Image upgraded"
         );
     }
@@ -1071,7 +1043,7 @@ mod tests {
     fn image_summary_shows_only_changed_files() {
         let (_home, before, _) = fixture();
         let mut after = before.clone();
-        after.welcome = Some(digest(b"welcome"));
+        after.additional.insert(WELCOME.into(), digest(b"welcome"));
         let (heading, lines) = image_summary(&before, &after, true);
         assert_eq!(heading, "Image upgrade available");
         assert_eq!(lines, ["Would add bin/welcome.wasm", "No files installed."]);
@@ -1109,7 +1081,7 @@ mod tests {
         let root = home.path().join(".ww");
         std::fs::create_dir_all(root.join(".fhs-recovery")).unwrap();
         let mut before = Receipt {
-            welcome: None,
+            additional: Default::default(),
             version: 2,
             hashes: std::array::from_fn(|_| digest(b"legacy")),
             previous: None,
@@ -1145,7 +1117,7 @@ mod tests {
         if let Some(bytes) = welcome {
             let hash = digest(bytes);
             atomic_write(&image_store(&root, &hash).unwrap(), bytes, false).unwrap();
-            after.welcome = Some(hash);
+            after.additional.insert(WELCOME.into(), hash);
         }
         let journal = ImageJournal {
             version: 1,
@@ -1163,6 +1135,36 @@ mod tests {
     }
 
     #[test]
+    fn large_inventory_recovery_validates_paths_and_preserves_receipt_limits() {
+        let (home, before, mut after) = fixture();
+        let root = home.path().join(".ww");
+        let hash = digest(b"data");
+        atomic_write(&image_store(&root, &hash).unwrap(), b"data", false).unwrap();
+        for index in 0..126 {
+            after.additional.insert(
+                format!("fhs/share/{index:03}-{}", "x".repeat(220)),
+                hash.clone(),
+            );
+        }
+        let journal = ImageJournal {
+            version: 1,
+            before: before.encode().unwrap(),
+            after: after.encode().unwrap(),
+            release: "test".into(),
+        };
+        let bytes = serde_json::to_vec(&journal).unwrap();
+        assert!(bytes.len() > 65536);
+        assert!(durable::write_record(&root.join("installation.json"), &bytes).is_err());
+        durable::write_record(&root.join("image-update.json"), &bytes).unwrap();
+        recover_image(&root, false).unwrap();
+        installed_fhs(&root).unwrap();
+        assert_eq!(Receipt::load(&root).unwrap().additional, after.additional);
+        after.additional.clear();
+        after.additional.insert("fhs/../identity".into(), hash);
+        assert!(Receipt::decode(&after.encode().unwrap()).is_err());
+    }
+
+    #[test]
     fn welcome_recovery_adds_replaces_and_removes_only_owned_bytes() {
         for (old, new) in [
             (None, Some(b"new".as_slice())),
@@ -1172,8 +1174,14 @@ mod tests {
             for rollback in [false, true] {
                 let (home, mut before, mut after) = fixture();
                 let root = home.path().join(".ww");
-                before.welcome = old.map(digest);
-                after.welcome = new.map(digest);
+                before.additional = old
+                    .map(|b| (WELCOME.into(), digest(b)))
+                    .into_iter()
+                    .collect();
+                after.additional = new
+                    .map(|b| (WELCOME.into(), digest(b)))
+                    .into_iter()
+                    .collect();
                 for bytes in old.into_iter().chain(new) {
                     atomic_write(&image_store(&root, &digest(bytes)).unwrap(), bytes, false)
                         .unwrap();
@@ -1205,7 +1213,14 @@ mod tests {
                 recover_image(&root, false).unwrap();
                 let expected = if rollback { old } else { new };
                 assert_eq!(read_regular(&path).unwrap().as_deref(), expected);
-                assert_eq!(Receipt::load(&root).unwrap().welcome, expected.map(digest));
+                assert_eq!(
+                    Receipt::load(&root)
+                        .unwrap()
+                        .additional
+                        .get(WELCOME)
+                        .cloned(),
+                    expected.map(digest)
+                );
                 installed_fhs(&root).unwrap();
             }
         }
@@ -1274,7 +1289,7 @@ mod tests {
         for (name, data) in image_generation(&root, &after).unwrap() {
             atomic_write(&root.join(name), &data, false).unwrap();
         }
-        let retained = image_store(&root, after.welcome.as_ref().unwrap()).unwrap();
+        let retained = image_store(&root, after.additional.get(WELCOME).unwrap()).unwrap();
         atomic_write(&retained, b"bad welcome", false).unwrap();
         let recovered = recover_image(&root, false).unwrap().unwrap();
         assert_eq!(recovered.fhs, (&before).into());
@@ -1482,7 +1497,7 @@ mod tests {
         let (home, _, _) = fixture();
         let root = home.path().join(".ww");
         recover_image(&root, false).unwrap();
-        atomic_write(&root.join(SOFTWARE[0]), b"legacy", true).unwrap();
+        atomic_write(&root.join(EXECUTABLE), b"legacy", true).unwrap();
         let retained = b"retained historical native generation";
         durable::write_record(&root.join("host-upgrade-retained.json"), retained).unwrap();
         let store = root.join("bin/.ww-host-upgrade");
@@ -1514,7 +1529,7 @@ mod tests {
         let (home, _, _) = fixture();
         let root = home.path().join(".ww");
         recover_image(&root, false).unwrap();
-        atomic_write(&root.join(SOFTWARE[0]), b"legacy", true).unwrap();
+        atomic_write(&root.join(EXECUTABLE), b"legacy", true).unwrap();
         atomic_write(
             &root.join("fhs/custom.wasm"),
             b"unknown operator content",
@@ -1523,7 +1538,7 @@ mod tests {
         .unwrap();
         let lock = MutationLock::acquire(home.path()).unwrap();
         uninstall_with(&lock, true, absent_service).unwrap();
-        assert!(root.join(SOFTWARE[0]).exists());
+        assert!(root.join(EXECUTABLE).exists());
         uninstall_with(&lock, false, absent_service).unwrap();
         for path in SOFTWARE {
             assert!(!root.join(path).exists());
@@ -1561,7 +1576,7 @@ mod tests {
         let (home, _, _) = fixture();
         let root = home.path().join(".ww");
         recover_image(&root, false).unwrap();
-        atomic_write(&root.join(SOFTWARE[0]), b"legacy", true).unwrap();
+        atomic_write(&root.join(EXECUTABLE), b"legacy", true).unwrap();
         let lock = MutationLock::acquire(home.path()).unwrap();
         let boot = root.join("fhs/boot");
         std::fs::set_permissions(&boot, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -1569,9 +1584,9 @@ mod tests {
         std::fs::set_permissions(&boot, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(result.is_err());
         assert!(!root.join(SOFTWARE[2]).exists());
-        assert_eq!(std::fs::read(root.join(SOFTWARE[0])).unwrap(), b"legacy");
+        assert_eq!(std::fs::read(root.join(EXECUTABLE)).unwrap(), b"legacy");
         uninstall_with(&lock, false, absent_service).unwrap();
-        assert!(!root.join(SOFTWARE[0]).exists());
+        assert!(!root.join(EXECUTABLE).exists());
     }
 
     #[test]
@@ -1579,7 +1594,7 @@ mod tests {
         let (home, _, _) = fixture();
         let root = home.path().join(".ww");
         recover_image(&root, false).unwrap();
-        atomic_write(&root.join(SOFTWARE[0]), b"legacy", true).unwrap();
+        atomic_write(&root.join(EXECUTABLE), b"legacy", true).unwrap();
         std::os::unix::fs::symlink(root.join("identity"), root.join("installed-release.json"))
             .unwrap();
         let lock = MutationLock::acquire(home.path()).unwrap();
@@ -1587,7 +1602,7 @@ mod tests {
             "invalid locator must refuse before lifecycle mutation"
         ))
         .is_err());
-        assert!(root.join(SOFTWARE[0]).exists());
+        assert!(root.join(EXECUTABLE).exists());
     }
 
     #[test]

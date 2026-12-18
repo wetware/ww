@@ -27,12 +27,21 @@ fn color_allowed() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 
-fn update_heading(text: &str) -> String {
-    use std::io::IsTerminal;
-    if std::io::stderr().is_terminal() && color_allowed() {
-        format!("\x1b[1;36m{text}\x1b[0m")
+fn update_heading(heading: &str, check: bool, changed: bool, terminal: bool, bold: bool) -> String {
+    if !terminal {
+        return heading.to_owned();
+    }
+    let marker = if !changed {
+        ""
+    } else if check {
+        "◇ "
     } else {
-        text.to_owned()
+        "✓ "
+    };
+    if bold {
+        format!("\x1b[1m{marker}{heading}\x1b[0m")
+    } else {
+        format!("{marker}{heading}")
     }
 }
 
@@ -308,6 +317,10 @@ enum Commands {
 
     /// Install the native Host, baseline FHS, and identity without daemon registration.
     Install(installation::InstallArgs),
+
+    /// Install this locally built Host into the managed installation.
+    #[command(hide = true)]
+    InstallDev,
 
     /// Replace only the native Host through the authenticated upgrade transaction.
     Upgrade(upgrade_cmd::UpgradeArgs),
@@ -790,6 +803,7 @@ impl Commands {
                 }
             },
             Commands::Install(args) => installation::install(args).await,
+            Commands::InstallDev => upgrade_cmd::install_dev(),
             Commands::Uninstall { check, json } => installation::uninstall(check, json).await,
             Commands::Upgrade(args) => upgrade_cmd::run(args).await,
             Commands::Keygen { output } => Self::keygen(output).await,

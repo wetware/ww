@@ -106,7 +106,7 @@ fn setup(running: bool) -> (tempfile::TempDir, UpgradeCoordinator, Managed) {
     )
     .unwrap();
     let receipt = Receipt {
-        welcome: None,
+        additional: Default::default(),
         version: 2,
         hashes: [
             blake3::hash(OLD).to_hex().to_string(),
@@ -200,6 +200,114 @@ fn reduced_forward_rollback_preserve_stopped_and_disabled_running_dispositions()
         assert!(!owner.paths.journal.exists());
     }
 }
+#[test]
+fn dev_install_preserves_signed_history_and_service_disposition_on_rerun() -> Result<()> {
+    for running in [false, true] {
+        let (_home, mut owner, mut service) = setup(running);
+        upgrade(&mut owner, &mut service)?;
+        let signed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&owner.paths.retained)?)?;
+        let locator = std::fs::read(&owner.paths.locator)?;
+        let starts = service.start_count;
+        let bytes = b"local bytes";
+        assert_eq!(
+            owner.install_dev_until(&mut service, end(), bytes, "local-revision")?,
+            Outcome::Installed {
+                live_ready: running
+            }
+        );
+        assert_eq!(service.start_count, starts + usize::from(running));
+        assert_eq!(service.state.running == RunningState::Stopped, !running);
+        assert_eq!(std::fs::read(&owner.paths.executable)?, bytes);
+        assert_eq!(std::fs::read(&owner.paths.locator)?, locator);
+        let (baseline, local) = owner.signed_baseline()?;
+        assert!(local);
+        assert_eq!(baseline.record(), signed_generation(NEW, 2).record());
+        assert!(owner.current_generation().is_err());
+        let retained = std::fs::read(&owner.paths.retained)?;
+        let record: serde_json::Value = serde_json::from_slice(&retained)?;
+        assert_eq!(record["current"], signed["current"]);
+        assert_eq!(record["previous"], signed["previous"]);
+        assert_eq!(record["local_build"]["revision"], "local-revision");
+        let artifact: ArtifactIdentity =
+            serde_json::from_value(record["local_build"]["artifact"].clone())?;
+        let receipt = Receipt::decode(&std::fs::read(&owner.paths.receipt)?)?;
+        assert_eq!(
+            storage::verify(&owner.paths.executable, &artifact)?,
+            receipt.executable_digest()
+        );
+
+        let counts = (service.start_count, service.stop_count);
+        assert_eq!(
+            owner.install_dev_until(&mut service, end(), bytes, "local-revision")?,
+            Outcome::AlreadyInstalled
+        );
+        assert_eq!((service.start_count, service.stop_count), counts);
+        assert_eq!(std::fs::read(&owner.paths.retained)?, retained);
+        assert!(!owner.paths.journal.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_upgrade_from_dev_keeps_the_last_signed_rollback() -> Result<()> {
+    let (_home, mut owner, mut service) = setup(false);
+    owner.install_dev_until(&mut service, end(), b"dev", "local-revision")?;
+    storage::faults::fail_on("native.phase.Installed");
+    let error = upgrade(&mut owner, &mut service).unwrap_err();
+    storage::faults::configure(None);
+    assert!(format!("{error:#}").contains("native.phase.Installed"));
+    assert_eq!(std::fs::read(&owner.paths.executable)?, b"dev");
+    assert!(owner.signed_baseline()?.1);
+    assert!(!owner.paths.journal.exists());
+
+    upgrade(&mut owner, &mut service)?;
+    assert_eq!(std::fs::read(&owner.paths.executable)?, NEW);
+    owner.operator_rollback_until(&mut service, end())?;
+    assert_eq!(std::fs::read(&owner.paths.executable)?, OLD);
+    assert_eq!(
+        owner.current_generation()?.record(),
+        signed_generation(OLD, 1).record()
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_dev_restart_restores_signed_or_local_installation() -> Result<()> {
+    for local in [false, true] {
+        let (_home, mut owner, mut service) = setup(!local);
+        if local {
+            owner.install_dev_until(&mut service, end(), b"first build", "first-revision")?;
+            service.state.running = RunningState::Running { pid: 400 };
+        }
+        let snapshot = |owner: &UpgradeCoordinator| {
+            let paths = &owner.paths;
+            [
+                &paths.executable,
+                &paths.receipt,
+                &paths.retained,
+                &paths.locator,
+            ]
+            .map(|path| std::fs::read(path).unwrap())
+        };
+        let before = snapshot(&owner);
+        service.first_start_fails = true;
+        let error = owner
+            .install_dev_until(&mut service, end(), b"local bytes", "local-revision")
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("readiness failed"));
+        assert_eq!(service.start_count, 2);
+        assert!(matches!(
+            service.state.running,
+            RunningState::Running { .. }
+        ));
+        assert_eq!(snapshot(&owner), before);
+        assert_eq!(owner.signed_baseline()?.1, local);
+        assert!(!owner.paths.journal.exists());
+    }
+    Ok(())
+}
+
 #[test]
 fn rotated_trust_rejects_new_old_key_candidate_and_recovers_exact_retained_generation() -> Result<()>
 {

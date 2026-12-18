@@ -12,12 +12,11 @@ for recipe in Containerfile Containerfile.deploy Containerfile.release; do
   grep -Fq 'VOLUME ["/home/ww"]' "$recipe" || fail "$recipe lacks private-state volume"
   grep -Fq -- '--chown=1000:1000' "$recipe" || fail "$recipe lacks writable HOME"
 done
-grep -Fq 'cargo run --locked --example stage_fhs -- stage' Containerfile || fail 'source recipe bypasses staging'
+grep -Fq 'cargo run --locked --example stage_fhs -- verify /out/fhs-inventory.json /out/fhs' Containerfile || fail 'source recipe bypasses staging'
 ! grep -Eq '^[[:space:]]*(&& )?make (std|host|fhs)|build_wasip3_component' Containerfile || fail 'source recipe rebuilds canonical components'
 grep -Fq 'container-build: fhs' Makefile || fail 'source build lacks canonical producer prerequisite'
-grep -Fq 'cp artifacts/wasm-artifacts/target/fhs/boot/kernel.wasm std/kernel/bin/main.wasm' .github/workflows/rust.yml || fail 'CI source context lacks canonical kernel'
-grep -Fq 'cp artifacts/wasm-artifacts/target/fhs/bin/status.wasm std/status/bin/status.wasm' .github/workflows/rust.yml || fail 'CI source context lacks canonical status'
-grep -Fq 'cp artifacts/wasm-artifacts/target/fhs/bin/welcome.wasm examples/welcome/bin/welcome.wasm' .github/workflows/rust.yml || fail 'CI source context lacks canonical welcome'
+grep -Fq 'cp -R artifacts/wasm-artifacts/target/fhs target/' .github/workflows/rust.yml || fail 'CI source context lacks canonical FHS'
+grep -Fq 'cp artifacts/wasm-artifacts/target/fhs-inventory.json target/' .github/workflows/rust.yml || fail 'CI source context lacks FHS inventory'
 grep -Fq 'COPY fhs/ /usr/share/wetware/kernel/' Containerfile.deploy || fail 'deploy recipe bypasses staging'
 grep -Fq 'COPY fhs/ /usr/share/wetware/kernel/' Containerfile.release || fail 'release recipe bypasses staging'
 grep -Fq '**/.ww/' .dockerignore || fail 'Host private state enters build context'
