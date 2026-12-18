@@ -1,0 +1,3 @@
+let invoke f = f ()
+let done () = ()
+let main () = invoke done
