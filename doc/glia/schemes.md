@@ -1,9 +1,15 @@
 # Bounded effect schemes
 
-[Checkpoint 2c.3](#exact-private-component-factoring-2c3) adds private-component
-factoring to the reference algorithm below. `Graph::default()` selects
-factoring. `Graph::reference()` keeps full ordered replay. See the
-[paired measurements](factoring-measurements.md) for costs and limits.
+Each graph selects one replay policy for its lifetime. The constructor
+does not change how a caller [builds a union](effects.md#construction-boundary).
+
+| Constructor | Replay policy |
+|---|---|
+| `Graph::reference()` | Full ordered replay. Pair with `Transaction::union` for the unsimplified reference. |
+| `Graph::factoring()` | [Independent private components](#exact-private-component-factoring-2c3) only. |
+| `Graph::default()` or `Graph::summarizing()` | Factoring followed by [bounded projection](#connected-private-witnesses-2c5a) when eligible. |
+
+See the [three-policy comparison](projection-measurements.md) for costs and limits.
 
 Checkpoint 2c.2 of [#866](https://github.com/wetware/ww/issues/866) implements
 [freezing and instantiation](../../glia/frontend/src/types/schemes.rs) for
@@ -276,9 +282,9 @@ admissions and evidence against the reference before qualifying a rewrite.
 The engineering base is [`02c52d33`](https://github.com/wetware/ww/commit/02c52d3360bf40fb9b08ff6eff237289b7786bcc),
 the merge of [2c.2b](https://github.com/wetware/ww/pull/1055).
 [Integration Fast CI passed](https://github.com/wetware/ww/actions/runs/50286729227).
-Both graph constructors use the same capture discovery, solver, quotas,
-transaction and ordered replay code. The policy stays fixed for the
-lifetime of a graph. Only the default builds omission maps.
+All three policies use the same capture discovery, solver, quotas,
+transaction and ordered replay code. Both policies with factoring
+build omission maps. Full reference replay skips classification.
 
 ### Independence and consistency
 
@@ -398,7 +404,7 @@ substitutions, interleaved omissions, alias chains and shadowed bindings.
 [Fault injection](../../glia/frontend/tests/conflict_allocation.rs) covered
 23 allocation sites and all 228 insufficient work allowances for the mixed
 trial, with same-graph retries. [Pin tests](../../glia/frontend/tests/pins.rs)
-exercise both policies for `q h`, `q w`, alternatives and joint restrictions.
+exercise all three policies for `q h`, `q w`, alternatives and joint restrictions.
 
 Replay from the repository root with the [Cell prerequisites](parser.md#replay).
 
@@ -491,9 +497,8 @@ include these costs. No graph quota changed.
 ## Connected private witnesses (2c.5a)
 
 [Projection](../../glia/frontend/src/types/schemes/projection.rs) runs
-only on `Graph::summarizing()`. It retains factoring and the caller's
-choice of union constructor. `Graph::default()` keeps the merged 2c.4
-policy. See [measurements and recommendation](projection-measurements.md).
+by default after factoring. `Graph::factoring()` selects the 2c.4 policy
+and skips projection entirely. See [measurements](projection-measurements.md).
 
 ### Eligibility
 

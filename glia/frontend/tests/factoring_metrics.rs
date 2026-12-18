@@ -126,6 +126,17 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
         "matrix {family:?} {} {sample} direct={direct},logical={logical},obligations={obligations},calls={calls},failed_call={failed_call},peak={peak},retained={retained} {}",
         mode as char, sample.outcome()
     );
+    // A/C must bypass classification. B/D must classify without even
+    // attempting projection, including when a candidate would decline.
+    if family == Residual {
+        assert_eq!(stats.classification > 0, factoring);
+    }
+    if mode != b'E' {
+        assert_eq!(
+            (stats.summary_work, stats.summary_replay, stats.summaries),
+            (0, 0, 0)
+        );
+    }
     let verdict = sample.verdict;
     let folded = u64::from(stats.empty_left + stats.empty_right + stats.identical);
     if identities && matches!(family, Neutral | Unary(_) | Input) {
@@ -187,6 +198,24 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
         assert_eq!((equations, stats.unknowns), (1, 1));
     }
     Ok(peak)
+}
+
+#[test]
+fn default_projects_the_867_byte_chain_at_every_freeze() -> Result<(), Error> {
+    // Exercise the constructor directly, independent of the mode selector.
+    let mut graph = Graph::default();
+    let mut work = Residual.budget();
+    let mut depth = 0;
+    let mut tx = graph.begin(&mut work)?;
+    families::run(&mut tx, Residual, &mut depth, true)?;
+    let stats = tx.scheme_stats();
+    tx.commit()?;
+    assert_eq!(depth, 15);
+    assert_eq!(stats.summaries as usize, depth + 1);
+    assert_eq!(stats.summary_fallbacks, 0);
+    assert!(stats.summary_replay > 0);
+    assert!((0..graph.constraints().len()).any(|i| graph.derivation(i).is_some()));
+    Ok(())
 }
 
 #[test]

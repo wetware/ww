@@ -6,8 +6,8 @@ use std::fmt;
 pub fn graph(mode: u8) -> Graph {
     match mode {
         b'A' | b'C' => Graph::reference(),
-        b'B' | b'D' => Graph::default(),
-        b'E' => Graph::summarizing(),
+        b'B' | b'D' => Graph::factoring(),
+        b'E' => Graph::default(),
         _ => panic!("unknown graph policy"),
     }
 }

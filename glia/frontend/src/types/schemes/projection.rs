@@ -39,15 +39,6 @@ pub(super) struct Summary {
 }
 
 impl Graph {
-    /// Factoring plus bounded projection. Keep the merged factoring policy
-    /// available separately for differential checks.
-    pub fn summarizing() -> Self {
-        Self {
-            summarize: true,
-            ..Self::default()
-        }
-    }
-
     /// Index into constraints(). A derived equality's origin is a premise
     /// anchor. The source program did not write the inclusion.
     pub fn derivation(&self, index: usize) -> Option<Derivation> {

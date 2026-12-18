@@ -26,16 +26,6 @@ pub struct SchemeStats {
     pub removed_equalities: u32,
 }
 
-impl Graph {
-    /// Full ordered replay for differential checks. Keep one policy per graph.
-    pub fn reference() -> Self {
-        Self {
-            reference: true,
-            ..Self::default()
-        }
-    }
-}
-
 // Sorted original indices, shared by every use of a plan. At most 18 probes.
 #[derive(Clone, Default)]
 pub(super) struct Omissions {

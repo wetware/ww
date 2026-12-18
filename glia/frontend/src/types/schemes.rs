@@ -1,8 +1,8 @@
 //! Bounded scheme replay. Types can change after freeze, so snapshot their
 //! resolved shapes. Rows and equality records are already immutable.
 use super::{
-    effects::charge, push, Error, Graph, Judgment, Origin, Row, RowExpr, Shape, Transaction, Ty,
-    MAX_NODES, MAX_ROWS,
+    effects::charge, push, Error, Graph, Judgment, Origin, ReplayPolicy, Row, RowExpr, Shape,
+    Transaction, Ty, MAX_NODES, MAX_ROWS,
 };
 use std::ops::Range;
 
@@ -380,12 +380,15 @@ impl Transaction<'_> {
             local_types: start.types..types.len(),
             local_rows: start.rows..rows.len(),
         };
-        if !self.graph.reference && !plan.equalities.is_empty() && !plan.rows.is_empty() {
+        if self.graph.replay != ReplayPolicy::Full
+            && !plan.equalities.is_empty()
+            && !plan.rows.is_empty()
+        {
             let before = self.remaining();
             let result = self.factor(&plan, &rows, rhs.evaluation);
             self.stats.classification += before - self.remaining();
             plan.omit = result?;
-            if self.graph.summarize {
+            if self.graph.replay == ReplayPolicy::Projection {
                 let before = self.remaining();
                 let result = self.project(&mut plan, &rows, rhs.evaluation);
                 self.stats.summary_work += before - self.remaining();

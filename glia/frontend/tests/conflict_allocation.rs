@@ -136,7 +136,7 @@ fn factored_trial(graph: &mut Graph, work: &mut u32) -> Result<InstanceId, Error
 #[test]
 fn every_factoring_allocation_and_work_cutoff_rolls_back() -> Result<(), Error> {
     let mut work = 4096;
-    let mut graph = Graph::default();
+    let mut graph = Graph::factoring();
     TRIAL.set(Some((0, 0)));
     let result = factored_trial(&mut graph, &mut work);
     let requests = TRIAL.take().unwrap().0;
@@ -147,7 +147,7 @@ fn every_factoring_allocation_and_work_cutoff_rolls_back() -> Result<(), Error> 
         .map(|i| (i, cost))
         .chain((0..cost).map(|n| (0, n)))
     {
-        let mut graph = Graph::default();
+        let mut graph = Graph::factoring();
         TRIAL.set(Some((0, fail)));
         let result = factored_trial(&mut graph, &mut budget);
         TRIAL.take();

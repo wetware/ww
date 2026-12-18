@@ -12,8 +12,8 @@ const RESIDUAL: Equations = [(A | H, O), (H | B, B)];
 fn policies() -> [(Graph, bool); 3] {
     [
         (Graph::reference(), false),
-        (Graph::default(), false),
-        (Graph::summarizing(), true),
+        (Graph::factoring(), false),
+        (Graph::default(), true),
     ]
 }
 

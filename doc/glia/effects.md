@@ -359,13 +359,13 @@ and [scheme correspondence](schemes.md#logical-joins-and-physical-rows-2c4).
 
 ### Construction boundary
 
-Keep factoring enabled on `Graph::default()`. I recommend using
+[Scheme replay](schemes.md) defaults to factoring and bounded projection.
+The caller still selects the union constructor. I recommend using
 [`Transaction::join`](../../glia/frontend/src/types/schemes/joins.rs)
 by default for accumulating already checked effects when the caller
 can preserve the source occurrences separately. Keep the existing
 `Transaction::union` wherever the caller requires a binary expression.
-No existing caller silently changes policy. `Graph::reference()` with
-`union` gives the original unsimplified full replay.
+`Graph::reference()` with `union` gives the original unsimplified full replay.
 
 | Constructor | Use | Physical result |
 |---|---|---|

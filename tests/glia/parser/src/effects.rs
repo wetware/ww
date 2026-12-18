@@ -35,8 +35,8 @@ pub fn measure(case: &str, mode: u8) -> (measure::Sample, usize) {
 }
 
 pub fn run(case: &str) -> Result<u32, Error> {
-    let mut graph = if case == "projection" {
-        Graph::summarizing()
+    let mut graph = if case == "factoring" {
+        Graph::factoring()
     } else {
         Graph::default()
     };

@@ -240,8 +240,8 @@ fn observations(
 ) -> Result<(Vec<Option<Conflict>>, Vec<Instance>), Error> {
     let mut graph = match replay {
         Replay::Full => Graph::reference(),
-        Replay::Factored => Graph::default(),
-        Replay::Summarized => Graph::summarizing(),
+        Replay::Factored => Graph::factoring(),
+        Replay::Summarized => Graph::default(),
     };
     let mut work = 2_000_000;
     let mut tx = graph.begin(&mut work)?;

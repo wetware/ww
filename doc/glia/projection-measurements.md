@@ -7,14 +7,11 @@ used 187 rows, 122 physical equalities and 16,563 of 2,097,152 work
 units. The 2c.4 policy exhausted 65,536 rows in the first call at
 level 13. Both measurements include the entire declaration history.
 
-I recommend enabling projection by default on the integration branch
-after architectural review. The same build with only factoring and
-identities retains the level 13 failure. Projection kept the successful
-cases, added at most 209 charged units on any other fixture, and
-preserved the tested joint relations and source evidence. This change
-leaves projection opt-in. Reconsider the recommendation if integrated
-checking exposes a lost occurrence, a changed solution or material
-overhead on small declarations that repeatedly decline projection.
+`Graph::default()` now enables bounded projection after factoring.
+The same build with only factoring and identities retains the level 13
+failure. Projection kept the successful cases, added at most 209 charged
+units on any other fixture, and preserved the tested joint relations
+and source evidence.
 
 The 348-byte and 492-byte controls still hit `RowLimit` at levels 6 and
 16. Repeated explicit purity constraints remain for 2c.5b. Planning
@@ -45,21 +42,40 @@ also parses the fixtures. Both probes construct the same
 graph per case. The 867-byte and 348-byte controls each use 2,097,152
 units. All other cases use 8,000,000. No graph limit changed.
 
-| Mode | Replay | Construction |
+| Mode | Graph | Construction |
 |---|---|---|
-| A | Full reference | Raw unions |
-| B | Factoring | Raw unions |
-| C | Full reference | Checked joins |
-| D | Factoring | Checked joins |
-| E | Factoring and projection | Checked joins |
+| A | `Graph::reference()` | Raw unions |
+| B | `Graph::factoring()` | Raw unions |
+| C | `Graph::reference()` | Checked joins |
+| D | `Graph::factoring()` | Checked joins |
+| E | `Graph::default()` | Checked joins |
 
 The tables compare A, D and E in the same build. The CSV includes
-B and C. Grouped letters mean identical results. D uses the merged
+B and C. Grouped letters mean identical results. D uses the 2c.4
 policy, including binary constraint endpoints. It shares the new
 metadata layout with E. Relative to the [2c.4 build](union-measurements.md),
 the 1,024-definition Cell retained 8,192 additional bytes in both
 D and E from four more bytes per allocated binding. It used 34 pages
 instead of 33. Probe size includes the extra controls and reporting.
+
+## Default policy comparison
+
+A fresh campaign on
+[`32a5cf22`](https://github.com/wetware/ww/commit/32a5cf22a0bed8e7ff1781f09c76ef977bd52224)
+reproduced the previous 50-row CSV byte for byte. After enabling projection
+by default, every corresponding row retained its outcome, failure location,
+graph counters, charged work, requested memory, retained memory and page
+count. The probe shrank from 281,834 to 281,808 bytes. Fuel lower bounds
+changed by −199 to +12,372 units. The 867-byte E case changed from
+2,936,438 to 2,936,346. The tables below use the new build.
+
+The [shared policy selector](../../glia/frontend/tests/fixtures/measure.rs)
+sets replay independently of union construction. On the 867-byte graph,
+A and C skipped classification. B and D each charged 278,366 units for
+classification and zero for projection. E installed 16 summaries with
+no fallback. The [direct constructor test](../../glia/frontend/tests/factoring_metrics.rs)
+bypasses the selector and checks that the default commits the full
+chain with a summary at every level and retained derivation evidence.
 
 ## Counting rules
 
@@ -183,38 +199,38 @@ and [probe](../../tests/glia/parser/src/main.rs).
 
 | Control | Mode | Fuel lower bound | Pages | Peak bytes | Retained bytes |
 |---|---|---:|---:|---:|---:|
-| 867 | A | 138,491,127 | 97 | 5,050,494 | 4,214,800 |
-| 867 | D | 212,303,702 | 108 | 5,050,830 | 4,215,136 |
-| 867 | E | 2,936,438 | 18 | 53,710 | 29,126 |
-| 348 | A | 102,196,308 | 78 | 3,745,954 | 3,029,280 |
-| 348 | D | 135,963,729 | 78 | 3,746,290 | 3,029,616 |
-| 348 | E | 135,964,578 | 78 | 3,746,290 | 3,029,616 |
-| 364 | A | 127,225,433 | 73 | 3,233,383 | 2,371,520 |
-| 364 | D | 1,318,150 | 17 | 28,455 | 15,110 |
-| 364 | E | 1,318,225 | 17 | 28,455 | 15,110 |
-| 392 | A | 75,789,169 | 73 | 2,846,050 | 1,882,384 |
-| 392 | D | 1,024,914 | 18 | 37,306 | 26,187 |
-| 392 | E | 1,024,989 | 18 | 37,306 | 26,187 |
-| 492 | A | 157,010,486 | 87 | 3,696,240 | 3,293,120 |
-| 492 | D | 300,848,588 | 122 | 5,079,313 | 4,217,408 |
-| 492 | E | 300,850,919 | 122 | 5,079,313 | 4,217,408 |
-| Private 12 | A | 18,599,918 | 37 | 992,221 | 762,752 |
-| Private 12 | D | 586,453 | 17 | 18,445 | 8,368 |
-| Private 12 | E | 586,659 | 17 | 18,445 | 8,368 |
-| Private 24 | A | 106,918,593 | 121 | 5,070,813 | 3,948,416 |
-| Private 24 | D | 1,723,491 | 17 | 28,265 | 16,432 |
-| Private 24 | E | 1,723,697 | 17 | 28,265 | 16,432 |
-| Unary 256 | A | 90,536,327 | 21 | 222,622 | 166,182 |
-| Unary 256 | D | 89,313,071 | 21 | 247,310 | 190,870 |
-| Unary 256 | E | 89,313,146 | 21 | 247,310 | 190,870 |
-| Unary 512 | A | 355,255,949 | 25 | 436,638 | 332,070 |
-| Unary 512 | D | 350,630,940 | 26 | 485,902 | 381,334 |
-| Unary 512 | E | 350,631,015 | 26 | 485,902 | 381,334 |
-| Unary 1,024 | A | 1,407,621,473 | 33 | 864,671 | 663,846 |
-| Unary 1,024 | D | 1,389,878,623 | 34 | 963,087 | 762,262 |
-| Unary 1,024 | E | 1,389,878,698 | 34 | 963,087 | 762,262 |
+| 867 | A | 138,490,954 | 97 | 5,050,494 | 4,214,800 |
+| 867 | D | 212,303,761 | 108 | 5,050,830 | 4,215,136 |
+| 867 | E | 2,936,346 | 18 | 53,710 | 29,126 |
+| 348 | A | 102,196,226 | 78 | 3,745,954 | 3,029,280 |
+| 348 | D | 135,963,795 | 78 | 3,746,290 | 3,029,616 |
+| 348 | E | 135,964,496 | 78 | 3,746,290 | 3,029,616 |
+| 364 | A | 127,225,429 | 73 | 3,233,383 | 2,371,520 |
+| 364 | D | 1,318,414 | 17 | 28,455 | 15,110 |
+| 364 | E | 1,318,341 | 17 | 28,455 | 15,110 |
+| 392 | A | 75,789,165 | 73 | 2,846,050 | 1,882,384 |
+| 392 | D | 1,025,046 | 18 | 37,306 | 26,187 |
+| 392 | E | 1,024,973 | 18 | 37,306 | 26,187 |
+| 492 | A | 157,010,300 | 87 | 3,696,240 | 3,293,120 |
+| 492 | D | 300,848,657 | 122 | 5,079,313 | 4,217,408 |
+| 492 | E | 300,850,840 | 122 | 5,079,313 | 4,217,408 |
+| Private 12 | A | 18,599,745 | 37 | 992,221 | 762,752 |
+| Private 12 | D | 586,668 | 17 | 18,445 | 8,368 |
+| Private 12 | E | 586,726 | 17 | 18,445 | 8,368 |
+| Private 24 | A | 106,918,394 | 121 | 5,070,813 | 3,948,416 |
+| Private 24 | D | 1,723,850 | 17 | 28,265 | 16,432 |
+| Private 24 | E | 1,723,908 | 17 | 28,265 | 16,432 |
+| Unary 256 | A | 90,536,323 | 21 | 222,622 | 166,182 |
+| Unary 256 | D | 89,316,227 | 21 | 247,310 | 190,870 |
+| Unary 256 | E | 89,316,154 | 21 | 247,310 | 190,870 |
+| Unary 512 | A | 355,255,945 | 25 | 436,638 | 332,070 |
+| Unary 512 | D | 350,637,168 | 26 | 485,902 | 381,334 |
+| Unary 512 | E | 350,637,095 | 26 | 485,902 | 381,334 |
+| Unary 1,024 | A | 1,407,621,469 | 33 | 864,671 | 663,846 |
+| Unary 1,024 | D | 1,389,890,995 | 34 | 963,087 | 762,262 |
+| Unary 1,024 | E | 1,389,890,922 | 34 | 963,087 | 762,262 |
 
-The probe occupied 281,834 bytes with SHA-256 `c557f4e9cb10f7ce9a36235b4fbbc38d2ce12c2d845ff8bd1c529675b8f4689c`.
+The probe occupied 281,808 bytes with SHA-256 `fb0881861a284cb35701f5a2c544c5be1893452798785128837e719591701afb`.
 
 ## Correctness and recovery
 
@@ -248,7 +264,7 @@ typed label, required operation, current site and prior pin survived.
 The Cell projection control checked a two-premise conflict, discarded
 instance, retry with an additional effect in B and removed witness.
 
-On ARM64 macOS, 107 native tests, one doctest, 35 structural fixtures
+On ARM64 macOS, 108 native tests, one doctest, 35 structural fixtures
 and 102 ordinary Cell cases passed. The campaign above includes the
 Cell cases. Additional validation used these commands.
 
