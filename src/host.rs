@@ -457,13 +457,13 @@ fn is_lan_ip(ip: IpAddr) -> bool {
 }
 
 #[cfg(test)]
+mod delayed_dial_tests;
+#[cfg(test)]
 mod listener_tests;
 
-// Compile the store in isolation until Finder and stream dials share its selector.
-#[cfg(test)]
 mod peer_store;
-
 mod relays;
+mod streams;
 
 async fn reconcile_listener_event<B: libp2p::swarm::NetworkBehaviour>(
     swarm: &mut libp2p::Swarm<B>,
@@ -561,12 +561,13 @@ pub struct KuboBootstrapInfo {
 }
 
 pub use rpc::SwarmCommand;
+pub use streams::Streams;
 
 /// Network behavior for Wetware hosts.
 #[derive(libp2p::swarm::NetworkBehaviour)]
 pub struct Behaviour {
     pub identify: libp2p::identify::Behaviour,
-    pub stream: libp2p_stream::Behaviour,
+    pub stream: Streams,
     /// WAN Kademlia DHT client (Amino protocol `/ipfs/kad/1.0.0`).
     /// Runs in client mode initially.  Promoted to server when AutoNAT confirms
     /// public reachability.
@@ -613,7 +614,7 @@ impl Net {
     ) -> Result<Self> {
         let peer_id = keypair.public().to_peer_id();
 
-        let stream_behaviour = libp2p_stream::Behaviour::new();
+        let stream_behaviour = Streams::default();
         let stream_control = stream_behaviour.new_control();
 
         // PeerID-derived jitter for the WAN periodic bootstrap interval.
@@ -797,8 +798,6 @@ impl Net {
         // Compound (source, query_id) → logical request_id for find_providers.
         let mut find_query_to_req: HashMap<DhtQueryKey, u64> = HashMap::new();
 
-        // Peer address book populated from swarm events and peer routing results.
-        let mut peer_addr_book: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
         // Pending peer routing (RoutedHost-style): compound key → (target PeerId, owning request ID).
         let mut pending_peer_routing: HashMap<DhtQueryKey, (PeerId, Option<u64>)> = HashMap::new();
         // Peers already routed, scoped per logical find request.
@@ -951,9 +950,14 @@ impl Net {
                                 }
                             }
                         }
-                        // Classify new peer addresses into the correct DHT.
+                        SwarmEvent::Behaviour(BehaviourEvent::Identify(
+                            libp2p::identify::Event::Received { peer_id, info, .. },
+                        )) => {
+                            self.swarm.behaviour_mut().stream.store_mut()
+                                .identify(peer_id, &info.listen_addrs);
+                        }
+                        // Generic reports seed Kad but cannot refresh source evidence.
                         SwarmEvent::NewExternalAddrOfPeer { peer_id, address } => {
-                            peer_addr_book.entry(peer_id).or_default().push(address.clone());
                             if is_lan_addr(&address) {
                                 self.swarm.behaviour_mut().kad_lan.add_address(&peer_id, address);
                             } else {
@@ -970,7 +974,7 @@ impl Net {
                                 &mut pending_provides, &mut provide_query_to_req,
                                 &mut pending_provider_claims, &mut provider_ownership,
                                 &mut pending_finds, &mut find_query_to_req,
-                                &mut peer_addr_book, &mut pending_peer_routing,
+                                &mut pending_peer_routing,
                                 &mut routed_peers,
                             );
                             if step.last {
@@ -1013,7 +1017,7 @@ impl Net {
                                 &mut pending_provides, &mut provide_query_to_req,
                                 &mut pending_provider_claims, &mut provider_ownership,
                                 &mut pending_finds, &mut find_query_to_req,
-                                &mut peer_addr_book, &mut pending_peer_routing,
+                                &mut pending_peer_routing,
                                 &mut routed_peers,
                             );
                             if step.last {
@@ -1426,7 +1430,6 @@ fn handle_kad_event(
     provider_ownership: &mut ProviderOwnership,
     pending_finds: &mut HashMap<u64, FindRequest>,
     find_query_to_req: &mut HashMap<DhtQueryKey, u64>,
-    peer_addr_book: &mut HashMap<PeerId, Vec<Multiaddr>>,
     pending_peer_routing: &mut HashMap<DhtQueryKey, (PeerId, Option<u64>)>,
     routed_peers: &mut HashMap<u64, HashSet<PeerId>>,
 ) {
@@ -1496,12 +1499,7 @@ fn handle_kad_event(
                             continue;
                         }
 
-                        let addrs: Vec<Multiaddr> =
-                            peer_addr_book.get(provider).cloned().unwrap_or_default();
-
-                        for addr in &addrs {
-                            swarm.add_peer_address(*provider, addr.clone());
-                        }
+                        let addrs = swarm.behaviour().stream.candidates(provider);
 
                         if !addrs.is_empty() {
                             tracing::debug!(
@@ -1562,18 +1560,14 @@ fn handle_kad_event(
                         addr_count = info.addrs.len(),
                         "Peer routing resolved addresses"
                     );
-                    for addr in &info.addrs {
-                        swarm.add_peer_address(target, addr.clone());
-                    }
-                    peer_addr_book
-                        .entry(target)
-                        .or_default()
-                        .extend(info.addrs.iter().cloned());
+                    let stream = &mut swarm.behaviour_mut().stream;
+                    stream.store_mut().routed(target, source, &info.addrs);
                     // Deliver the now-addressable provider to the owning find request.
                     if let Some(req_id) = owner_req {
                         if let Some(find_req) = pending_finds.get_mut(&req_id) {
-                            if !info.addrs.is_empty() {
-                                find_req.queue_resolved_provider(target, &info.addrs);
+                            let addrs = stream.candidates(&target);
+                            if !addrs.is_empty() {
+                                find_req.queue_resolved_provider(target, &addrs);
                             }
                         }
                     }

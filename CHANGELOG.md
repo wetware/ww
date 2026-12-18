@@ -206,8 +206,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Enable libp2p peer-store and test bounded peer address selection in isolation.
-  Host discovery and stream dialing remain unchanged.
+- Finder and new application stream dials share a bounded libp2p peer store.
+  New stream dials exclude expired and backed-off paths even when Identify
+  or Kademlia still retains them.
 
 - Add a test-only ARM64 bootstrap for fresh installs without Python.
   The public installer and its verifier pins remain unchanged.

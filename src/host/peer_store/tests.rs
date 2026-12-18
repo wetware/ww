@@ -334,3 +334,41 @@ async fn replay_cannot_cancel_backoff_and_restart_discards_ephemeral_state() {
     store.observe(id, &addr(1), LAN, TTL);
     assert_eq!(selected(&store, id), [addr(1).with_p2p(id).unwrap()]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn identify_replaces_only_its_own_evidence_and_kad_sources_age_independently() {
+    let mut store = AddressStore::default();
+    let id = peer(1);
+    let a = addr(1).with_p2p(id).unwrap();
+    let b = addr(2).with_p2p(id).unwrap();
+    store.identify(id, &[addr(1), addr(2), addr(3)]);
+    store.routed(id, DhtSource::Lan, &[a.clone(), addr(1)]);
+    tokio::time::advance(KAD_TTL / 2).await;
+    store.routed(id, DhtSource::Wan, &[addr(1)]);
+    store.identify(id, std::slice::from_ref(&b));
+    assert_eq!(selected(&store, id), [a.clone(), b.clone()]);
+    tokio::time::advance(KAD_TTL / 2).await;
+    assert_eq!(selected(&store, id), [a, b.clone()]);
+    tokio::time::advance(KAD_TTL / 2).await;
+    assert_eq!(selected(&store, id), std::slice::from_ref(&b));
+    tokio::time::advance(IDENTIFY_TTL - KAD_TTL).await;
+    assert!(selected(&store, id).is_empty());
+}
+
+#[test]
+fn one_report_admits_only_a_bounded_set_of_distinct_valid_routes() {
+    let id = peer(1);
+    let mut input = vec![addr(1).with_p2p(peer(2)).unwrap(), addr(1), addr(1)];
+    input.extend((2..1000).map(addr));
+    let mut store = AddressStore::default();
+    store.identify(id, &input);
+    assert_eq!(
+        selected(&store, id),
+        (1..=8)
+            .map(|i| addr(i).with_p2p(id).unwrap())
+            .collect::<Vec<_>>()
+    );
+    store.identify(id, &[]);
+    assert!(store.peers.is_empty());
+    check(&store);
+}

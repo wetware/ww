@@ -28,11 +28,14 @@ const MAX_ADDRESS_BYTES: usize = 512;
 const MAX_PEER_BYTES: usize = 2048;
 const MAX_ROUTES: usize = 4096;
 const MAX_BYTES: usize = 512 * 1024;
-// Bridge short disconnects without treating a dial as a durable advertisement.
+// Identify requests repeat every five minutes. Allow one missed refresh.
+// A one-off routing result gets one interval to serve delayed dials.
+const IDENTIFY_TTL: Duration = Duration::from_secs(600);
+const KAD_TTL: Duration = Duration::from_secs(300);
 const OUTBOUND_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy)]
-pub(super) enum Source {
+enum Source {
     Identify,
     Kad(DhtSource),
     Outbound,
@@ -89,14 +92,53 @@ fn canonical(peer: PeerId, address: &Multiaddr) -> Option<Multiaddr> {
     (address.len() <= MAX_ADDRESS_BYTES).then_some(address)
 }
 
+// Keep only the first distinct routes that fit one peer. A large report
+// cannot repeatedly evict and readmit routes while we process the batch.
+fn batch(peer: PeerId, addresses: &[Multiaddr]) -> Vec<Multiaddr> {
+    let mut routes = Vec::new();
+    let mut bytes = 0;
+    for address in addresses.iter().filter_map(|a| canonical(peer, a)) {
+        if bytes + address.len() > MAX_PEER_BYTES || routes.contains(&address) {
+            continue;
+        }
+        bytes += address.len();
+        routes.push(address);
+        if routes.len() == MAX_ROUTES_PER_PEER {
+            break;
+        }
+    }
+    routes
+}
+
 impl AddressStore {
-    pub(super) fn observe(
-        &mut self,
-        peer: PeerId,
-        address: &Multiaddr,
-        source: Source,
-        ttl: Duration,
-    ) {
+    // Received carries the effective list after libp2p merges partial pushes.
+    // Withdraw only Identify's missing entries, including backed-off routes.
+    pub(super) fn identify(&mut self, peer: PeerId, addresses: &[Multiaddr]) {
+        let current = batch(peer, addresses);
+        let missing: Vec<_> = self
+            .peers
+            .get(&peer)
+            .into_iter()
+            .flatten()
+            .filter(|route| route.deadlines[Source::Identify.slot()].is_some())
+            .filter(|route| !current.contains(&route.address))
+            .map(|route| route.address.clone())
+            .collect();
+        for address in missing {
+            self.withdraw(peer, &address, Source::Identify);
+        }
+        for address in current {
+            self.observe(peer, &address, Source::Identify, IDENTIFY_TTL);
+        }
+    }
+
+    pub(super) fn routed(&mut self, peer: PeerId, dht: DhtSource, addresses: &[Multiaddr]) {
+        for address in batch(peer, addresses) {
+            self.observe(peer, &address, Source::Kad(dht), KAD_TTL);
+        }
+    }
+
+    fn observe(&mut self, peer: PeerId, address: &Multiaddr, source: Source, ttl: Duration) {
         let now = Instant::now();
         let Some(end) = now.checked_add(ttl) else {
             return;
@@ -132,7 +174,7 @@ impl AddressStore {
         });
     }
 
-    pub(super) fn withdraw(&mut self, peer: PeerId, address: &Multiaddr, source: Source) {
+    fn withdraw(&mut self, peer: PeerId, address: &Multiaddr, source: Source) {
         let Some(address) = canonical(peer, address) else {
             return;
         };
