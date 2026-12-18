@@ -410,7 +410,9 @@ struct KernelExecution {
 }
 
 impl KernelExecution {
-    async fn run(mut self) -> Result<()> {
+    async fn run(mut self, _retirement: Option<crate::deployment::Retirement>) -> Result<()> {
+        // Retire when PID0 returns, traps or is cancelled, before the
+        // generation waits for filesystem, RPC and outbound cleanup.
         self.proc.run_borrowed().await
     }
 }
@@ -480,6 +482,13 @@ impl Generation {
     /// Instantiate and run the kernel Cell, its privileged RPC system, and
     /// its generation-scoped registration lifetime.
     pub async fn run(self) -> Result<Outcome> {
+        self.run_with_retirement(None).await
+    }
+
+    pub(crate) async fn run_with_retirement(
+        self,
+        retirement: Option<crate::deployment::Retirement>,
+    ) -> Result<Outcome> {
         let Self {
             prepared,
             root,
@@ -646,7 +655,8 @@ impl Generation {
             effects.origin(),
         );
 
-        let mut proc_task = tokio::spawn(execution.run().in_current_span());
+        let supervised = retirement.is_some();
+        let mut proc_task = tokio::spawn(execution.run(retirement).in_current_span());
         let mut cleanup = GenerationCleanup {
             effects,
             proc_abort: proc_task.abort_handle(),
@@ -657,7 +667,8 @@ impl Generation {
         let outcome = tokio::select! {
             joined = &mut proc_task => map_join_outcome(joined),
             changed = terminate_rx.changed() => {
-                if changed.is_ok() {
+                // Deployment dropping its sender cancels supervision.
+                if changed.is_ok() || supervised {
                     cleanup.effects.close();
                     proc_task.abort();
                     let _ = (&mut proc_task).await;

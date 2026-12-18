@@ -403,13 +403,8 @@ impl<'a> KernelLauncher<'a> {
         }
     }
 
-    fn launch(
-        &self,
-        epoch: Epoch,
-        epoch_rx: watch::Receiver<Epoch>,
-        cid_tree: Arc<CidTree>,
-        prepared: kernel::PreparedKernel,
-    ) -> Result<RunningGeneration> {
+    fn launch(&self, deployment: &Deployment) -> Result<RunningGeneration> {
+        let epoch = deployment.current_epoch();
         let root = epoch
             .root
             .as_ref()
@@ -417,13 +412,14 @@ impl<'a> KernelLauncher<'a> {
         let (terminate_tx, terminate_rx) = watch::channel(());
         let (constructed_tx, constructed_rx) = oneshot::channel();
         let (admitted_tx, admitted_rx) = oneshot::channel();
-        let result_epoch_rx = epoch_rx.clone();
+        let result_epoch_rx = deployment.epoch_rx.clone();
+        let retirement = deployment.retirement(epoch.seq)?;
         let generation = kernel::Generation::new(
-            prepared,
-            kernel::Root::new(*root, cid_tree),
+            deployment.active_kernel.clone(),
+            kernel::Root::new(*root, deployment.cid_tree()),
             EpochGuard {
                 issued_seq: epoch.seq,
-                receiver: epoch_rx,
+                receiver: deployment.epoch_rx.clone(),
             },
             self.identity_state.clone(),
             self.readiness_gate.clone(),
@@ -446,7 +442,7 @@ impl<'a> KernelLauncher<'a> {
                 name: "kernel".into(),
                 factory: Box::new(move |_shutdown| {
                     Box::pin(async move {
-                        let result = generation.run().await;
+                        let result = generation.run_with_retirement(Some(retirement)).await;
                         if result_tx.send(result).is_ok() {
                             let live_seq = result_epoch_rx.borrow().seq;
                             notify_pid0_result_ready(live_seq).await;
@@ -465,6 +461,27 @@ impl<'a> KernelLauncher<'a> {
             effects_completion,
             rpc_completion,
         })
+    }
+}
+
+/// Deployment gives the worker and supervisor independent ways to end the
+/// same generation. Neither can publish a root or revoke a later generation.
+pub(crate) struct Retirement {
+    epoch: watch::Sender<Epoch>,
+    issued: u64,
+    next: u64,
+}
+
+impl Drop for Retirement {
+    fn drop(&mut self) {
+        self.epoch.send_if_modified(|epoch| {
+            if epoch.seq != self.issued {
+                return false;
+            }
+            epoch.seq = self.next;
+            epoch.root = None;
+            true
+        });
     }
 }
 
@@ -816,21 +833,32 @@ impl Deployment {
         }
     }
 
+    fn retirement(&self, issued: u64) -> Result<Retirement> {
+        // Reserve a revocation sequence before admitting any authority.
+        Ok(Retirement {
+            epoch: self.epoch_tx.clone(),
+            issued,
+            next: issued
+                .checked_add(1)
+                .context("deployment epoch counter exhausted")?,
+        })
+    }
+
     /// Launch and supervise the current rooted deployment generation.
     pub async fn run_generation(&mut self, launcher: &KernelLauncher<'_>) -> Result<Outcome> {
+        // A cancelled supervisor did not certify teardown. A queued update
+        // cannot bypass that barrier by starting another run.
+        anyhow::ensure!(
+            self.epoch_rx.borrow().root.is_some(),
+            "cannot launch an unrooted deployment"
+        );
         if let Some(outcome) = self.replace_queued_before_launch().await? {
             return Ok(outcome);
         }
         // The final empty queue observation and enqueue have no intervening
         // await. Generation checks the accepted epoch/root again after async
         // construction before publishing identity or executing guest code.
-        let epoch = self.current_epoch();
-        let running = match launcher.launch(
-            epoch,
-            self.epoch_rx.clone(),
-            self.cid_tree.clone(),
-            self.active_kernel.clone(),
-        ) {
+        let running = match launcher.launch(self) {
             Ok(running) => running,
             Err(error) => {
                 self.shutdown_speculation().await;
@@ -897,6 +925,9 @@ impl Deployment {
     }
 
     async fn await_generation(&mut self, mut running: RunningGeneration) -> Result<Outcome> {
+        // Dropping supervision must revoke grants even if the worker has
+        // not yet observed cancellation or is still performing cleanup.
+        let retirement = self.retirement(running.intended_seq)?;
         loop {
             if !self.candidate_initialized {
                 let candidate = self
@@ -966,6 +997,7 @@ impl Deployment {
                     if !updates.is_empty() {
                         return self.replace(running, updates, Some(result)).await;
                     }
+                    drop(retirement);
                     self.shutdown_speculation().await;
                     return Ok(Outcome::Authoritative {
                         epoch: running.intended_seq,
@@ -1038,6 +1070,8 @@ impl Deployment {
     }
 
     fn accept_update(&mut self, update: Update) -> Result<Target> {
+        // Count accepted updates, not worker exits. If retirement won the
+        // race, this update fills the same unrooted sequence with its head.
         self.epoch_seq = self
             .epoch_seq
             .checked_add(1)
@@ -1989,6 +2023,8 @@ async fn notify_pid0_result_ready(_epoch: u64) {}
 
 #[cfg(test)]
 mod tests {
+    mod retirement;
+
     use super::*;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3170,6 +3206,7 @@ mod tests {
         assert!(result.is_err());
         let error = result.err().unwrap();
 
+        assert!(deployment.retirement(initial.seq).is_err());
         assert!(error.to_string().contains("counter exhausted"));
         let current = deployment.current_epoch();
         assert_eq!(current.seq, initial.seq);
@@ -5338,9 +5375,17 @@ mod tests {
             .send(SourceMessage::Error(anyhow::anyhow!("RPC unavailable")))
             .await
             .unwrap();
+        let epoch = deployment.epoch_rx.clone();
+        let mut supervision = Box::pin(deployment.await_generation(running));
+        assert!(futures::poll!(&mut supervision).is_pending());
+        assert_eq!(
+            epoch.borrow().seq,
+            0,
+            "source error revoked the live generation"
+        );
         result_tx.send(Ok(kernel::Outcome::Exited(0))).unwrap();
 
-        let outcome = deployment.await_generation(running).await.unwrap();
+        let outcome = supervision.await.unwrap();
 
         assert!(matches!(
             outcome,
@@ -5349,7 +5394,7 @@ mod tests {
                 result: Ok(kernel::Outcome::Exited(0))
             }
         ));
-        assert_eq!(deployment.current_epoch().seq, 0);
+        assert_eq!(deployment.current_epoch().seq, 1);
     }
 
     #[tokio::test]
