@@ -495,6 +495,17 @@ struct RunningGeneration {
     rpc_completion: rpc::CleanupObserver,
 }
 
+impl Drop for RunningGeneration {
+    fn drop(&mut self) {
+        // Cancellation drops the supervisor without awaiting the worker.
+        // Signal this generation explicitly, just as on replacement. A watch
+        // receiver observes an unseen request even after the sender closes.
+        if !self.result_rx.is_terminated() {
+            let _ = self.terminate_tx.send(());
+        }
+    }
+}
+
 impl RunningGeneration {
     async fn stopped(
         &mut self,

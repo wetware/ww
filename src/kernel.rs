@@ -655,7 +655,6 @@ impl Generation {
             effects.origin(),
         );
 
-        let supervised = retirement.is_some();
         let mut proc_task = tokio::spawn(execution.run(retirement).in_current_span());
         let mut cleanup = GenerationCleanup {
             effects,
@@ -667,8 +666,7 @@ impl Generation {
         let outcome = tokio::select! {
             joined = &mut proc_task => map_join_outcome(joined),
             changed = terminate_rx.changed() => {
-                // Deployment dropping its sender cancels supervision.
-                if changed.is_ok() || supervised {
+                if changed.is_ok() {
                     cleanup.effects.close();
                     proc_task.abort();
                     let _ = (&mut proc_task).await;

@@ -47,7 +47,10 @@ impl stat::Server for Service {
     }
 }
 
-struct Session(stat::Client);
+struct Session {
+    stat: stat::Client,
+    delegate: Option<membrane::Client>,
+}
 impl membrane::Server for Session {
     async fn graft(
         self: Rc<Self>,
@@ -55,7 +58,14 @@ impl membrane::Server for Session {
         mut results: membrane::GraftResults,
     ) -> capnp::Result<()> {
         results.get().set_peer_id(b"test");
-        results.get().set_stat(self.0.clone());
+        results.get().set_stat(self.stat.clone());
+        if let Some(session) = &self.delegate {
+            let mut export = results.get().init_extras(1).get(0);
+            export.set_name("session");
+            export
+                .init_cap()
+                .set_as_capability(session.client.clone().hook);
+        }
         Ok(())
     }
 }
@@ -74,6 +84,7 @@ async fn stat_from(session: &membrane::Client) -> capnp::Result<stat::Client> {
 enum Stop {
     Exit,
     Cancel,
+    CancelReplacement,
     Replace,
     WorkerFirst,
 }
@@ -140,7 +151,10 @@ async fn exercise(stop: Stop) -> Result<()> {
     }
 
     let service: stat::Client = capnp_rpc::new_client(Service);
-    let raw: membrane::Client = capnp_rpc::new_client(Session(service.clone()));
+    let raw: membrane::Client = capnp_rpc::new_client(Session {
+        stat: service.clone(),
+        delegate: None,
+    });
     let entered = Rc::new(Notify::new());
     let release = Rc::new(Notify::new());
     let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
@@ -182,14 +196,23 @@ async fn exercise(stop: Stop) -> Result<()> {
 
     // Delegate the session over a separate RPC connection and retain a leaf
     // obtained by the recipient before the generation ends.
+    // Export an unguarded control on the same connection. It must still
+    // answer after the delegated Stat reports staleEpoch.
+    let exports: membrane::Client = capnp_rpc::new_client(Session {
+        stat: service,
+        delegate: Some(session.clone()),
+    });
     let (a, b) = tokio::io::duplex(8192);
     let peer = tokio::task::spawn_local(rpc::vat_listener::handle_vat_connection_serve(
-        session.client.clone(),
+        exports.client,
         a.compat(),
         "delegate",
     ));
     let dial = rpc::vat_dial::connect::<_, membrane::Client>(b.compat());
-    let delegated = stat_from(&dial.bootstrap).await?;
+    let response = dial.bootstrap.graft_request().send().promise.await?;
+    let control = response.get()?.get_stat()?;
+    let received = authority::get_extra(&response.get()?.get_extras()?, "session")?;
+    let delegated = stat_from(&received).await?;
     direct.snapshot_request().send().promise.await?;
     delegated.snapshot_request().send().promise.await?;
 
@@ -210,11 +233,26 @@ async fn exercise(stop: Stop) -> Result<()> {
             // No supervisor poll or test cleanup can have revoked the grants.
             Some((running, pool, stop_worker))
         }
-        Stop::Cancel => {
-            let (running, _result, _terminate) = test_running_generation();
+        Stop::Cancel | Stop::CancelReplacement => {
+            let (running, _result, mut terminate) = test_running_generation();
+            if matches!(stop, Stop::CancelReplacement) {
+                source
+                    .send(SourceMessage::Update(Update::Head(Head {
+                        cid: ROOT.parse()?,
+                    })))
+                    .await?;
+            }
             let mut supervision = Box::pin(deployment.await_generation(running));
             assert!(futures::poll!(&mut supervision).is_pending());
+            if matches!(stop, Stop::CancelReplacement) {
+                assert_eq!(epoch.borrow().seq, 1);
+                assert!(epoch.borrow().root.is_none());
+            }
             drop(supervision);
+            terminate
+                .changed()
+                .await
+                .context("supervisor dropped without requesting termination")?;
             None
         }
         Stop::Exit | Stop::Replace => {
@@ -260,7 +298,7 @@ async fn exercise(stop: Stop) -> Result<()> {
             .expect("retained grant worked");
         assert_eq!(call_failure_code(&err), Some(CallFailureCode::StaleEpoch));
     }
-    service.snapshot_request().send().promise.await?;
+    control.snapshot_request().send().promise.await?;
     assert!(!peer.is_finished());
     if let Some((running, pool, _stop_worker)) = worker {
         source
@@ -316,4 +354,9 @@ async fn concurrent_replacement_revokes_only_the_old_generation() -> Result<()> 
 #[tokio::test]
 async fn worker_exit_before_queued_replacement_uses_one_epoch() -> Result<()> {
     check(Stop::WorkerFirst).await
+}
+
+#[tokio::test]
+async fn cancellation_during_replacement_keeps_the_reserved_epoch() -> Result<()> {
+    check(Stop::CancelReplacement).await
 }
