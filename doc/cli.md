@@ -216,6 +216,13 @@ inherit the installed kernel through ordinary directory composition. Invalid or
 unavailable heads cannot become baseline-only deployments. Invalid selected
 kernels fail without falling back to installed, embedded, or previous bytes.
 
+Stock PID0 activates a [trusted policy Cell](capabilities.md#stock-policy-cell)
+when the effective FHS contains `/boot/auth.wasm`. The policy can read its
+own configuration from other layers. Review the [delegated capabilities](capabilities.md#stock-delegation)
+before mounting a policy, including the ability to sign as the node.
+An absent policy leaves the user Terminal disabled. A failed policy blocks
+startup or retires the running generation.
+
 Targets must be absolute and canonical: no trailing slash, repeated slash, `.`,
 `..`, or control characters. Root mounts require directories. Files require an
 explicit target. Source paths reject symlink traversal. A colon separates the

@@ -95,10 +95,14 @@ Inside `initialize`, the Rust PID0 follows this sequence:
 3. If the operator provisions a command grant, load the configured file from
    the effective FHS. Publish its image-bound `Executor` through the
    authenticated `command` vat for the configured recipient.
-4. Return `ok` after route registration.
+4. If the Host supplies `auth.register`, load `$WW_ROOT/boot/auth.wasm` and
+   spawn the policy Cell with a [separate grant](capabilities.md#stock-policy-cell).
+   Register its bootstrap export and wait for the Host's readiness handshake.
+5. Return `ok` only after all selected services initialize.
 
-During `run`, normally remain alive until the Host terminates the generation. With
-   `WW_TTY`, stdin EOF also ends PID0.
+During `run`, PID0 retains the policy `Process` and waits for its exit.
+Any policy exit or loss of the wait fails PID0. Deployment retires the
+generation. With `WW_TTY`, stdin EOF still ends PID0 normally.
 
 PID0 does not poll for stale epochs and does not re-graft. The Host owns epoch
 awareness, PID0 termination, and PID0 replacement.

@@ -3,6 +3,8 @@
 mod acceptance;
 #[path = "policy_cell/image.rs"]
 mod image;
+#[path = "policy_cell/client.rs"]
+mod policy_client;
 #[path = "policy_cell/stock.rs"]
 mod stock;
 mod support;

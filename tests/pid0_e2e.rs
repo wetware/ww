@@ -8,6 +8,13 @@
 //! hard failure: silently skipping would recreate the false-green gap this
 //! baseline exists to close.
 
+#[path = "policy_cell/client.rs"]
+mod policy_client;
+#[path = "pid0_e2e/auth.rs"]
+mod stock_auth;
+pub mod fixture_capnp {
+    include!(concat!(env!("OUT_DIR"), "/fixture_capnp.rs"));
+}
 mod support;
 
 use std::io::{Read, Write};
@@ -2191,8 +2198,7 @@ mod rust_lifecycle {
         }
     }
 
-    // Stock PID0 cannot launch a policy yet. Even a verified regular
-    // file selected by an overlay must require registration.
+    // A valid status component cannot complete the policy handshake.
     #[tokio::test(flavor = "current_thread")]
     async fn rust_pid0_requires_selected_policy_registration() {
         let _guard = e2e_lock().await;
@@ -2210,7 +2216,8 @@ mod rust_lifecycle {
         let logs = node.logs();
         assert_eq!(exit.code(), Some(1), "{logs}");
         assert!(
-            logs.contains("PID0 #initialize did not register /boot/auth.wasm"),
+            logs.contains("PID0 #initialize returned err (code 2)")
+                && logs.contains("failed to activate /boot/auth.wasm"),
             "{logs}"
         );
         assert_route_unavailable(&client, http, "/status").await;
