@@ -242,7 +242,7 @@ fn observations(
     let mut graph = match replay {
         Replay::Full => Graph::reference(),
         Replay::Factored => Graph::factoring(),
-        Replay::Summarized => Graph::default(),
+        Replay::Summarized => Graph::summarizing(),
         Replay::Covering => Graph::covering(),
     };
     let mut work = 2_000_000;

@@ -119,13 +119,14 @@ struct Node {
 enum ReplayPolicy {
     Full,
     Factoring,
-    #[default]
     Projection,
+    #[default]
     Covering,
 }
 
 /// A graph keeps one replay policy for its lifetime. The default factors
-/// independent components and projects eligible connected witnesses.
+/// independent components, projects eligible connected witnesses and
+/// tries ordered covering prefixes when projection declines.
 #[derive(Default)]
 pub struct Graph {
     replay: ReplayPolicy,
@@ -155,7 +156,7 @@ impl Graph {
         }
     }
 
-    /// Explicitly select factoring with bounded projection.
+    /// Factor and project without trying ordered covering prefixes.
     pub fn summarizing() -> Self {
         Self {
             replay: ReplayPolicy::Projection,
@@ -163,7 +164,7 @@ impl Graph {
         }
     }
 
-    /// Opt in to ordered covering prefixes after factoring and projection.
+    /// Explicitly select the default policy, including ordered covering prefixes.
     pub fn covering() -> Self {
         Self {
             replay: ReplayPolicy::Covering,

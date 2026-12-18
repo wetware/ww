@@ -7,8 +7,8 @@ pub fn graph(mode: u8) -> Graph {
     match mode {
         b'A' | b'C' => Graph::reference(),
         b'B' | b'D' => Graph::factoring(),
-        b'E' => Graph::default(),
-        b'H' => Graph::covering(),
+        b'E' => Graph::summarizing(),
+        b'H' => Graph::default(),
         _ => panic!("unknown graph policy"),
     }
 }

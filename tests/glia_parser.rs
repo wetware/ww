@@ -134,7 +134,7 @@ async fn parser_cell() {
         run(case, b'G', case, "ok").await;
     }
     // A/C replay in full. B/D factor. C/D/E/H use checked joins.
-    // E adds bounded projection. H also tries ordered covering prefixes.
+    // E stops after bounded projection. H exercises the default with covering prefixes.
     for (case, expected) in [
         ("private12", ["ok"; 6]),
         (

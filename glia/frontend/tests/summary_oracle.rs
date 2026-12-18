@@ -13,7 +13,7 @@ fn policies() -> [(Graph, bool); 4] {
     [
         (Graph::reference(), false),
         (Graph::factoring(), false),
-        (Graph::default(), true),
+        (Graph::summarizing(), true),
         (Graph::covering(), true),
     ]
 }

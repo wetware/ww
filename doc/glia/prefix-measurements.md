@@ -1,7 +1,6 @@
 # Repeated explicit purity constraints (2c.5b.1)
 
-**Recommend enabling `Graph::covering()` on the integration branch after
-architectural review.** This change keeps it opt-in. The 348-byte control
+**Ordered covering prefixes are enabled by default.** The 348-byte control
 completes under its existing budget. In the same build the other nine
 controls keep their outcomes, graph sizes, replay work and memory. The
 largest increase on those controls is 15 charged units. A change to solver
@@ -27,13 +26,32 @@ python3 tests/glia/measure.py > prefix.csv
 and the ordinary Cell suite from one invocation. It pairs 60 samples
 by fixture and mode and checks every graph counter. The [first five
 modes](projection-measurements.md#replay) remain independent. A and C
-use full replay. B and D use factoring. E uses the default bounded
-projection policy. H adds covering prefixes. A and B use raw unions.
+use full replay. B and D use factoring. E explicitly calls
+`Graph::summarizing()` for bounded projection without covering. H calls
+`Graph::default()`, which selects the same policy as `Graph::covering()`.
+A and B use raw unions.
 C, D, E and H use checked joins. No baseline file is an input.
+
+## Default policy comparison
+
+The tables below use the new default build. Compared with
+[`df2c0f28`](https://github.com/wetware/ww/commit/df2c0f2878eef5c3902d16c25e4bca6a85e074d0),
+all 60 pairs retained their outcome, failure location, graph counters,
+charged work, native and Cell peak and retained bytes, and Cell pages.
+Each of the ten E fuel lower bounds increased by 72 units. Each H
+lower bound decreased by 72. All 40 A through D values were unchanged.
+The component grew by 203 bytes to 296,591 bytes. Its SHA-256 is
+`9e990ea91342f2b2fb713faef3dfa8e7d88167073d1dbdcbcf395335993ea61c`.
+
+The [direct constructor regressions](../../glia/frontend/tests/factoring_metrics.rs)
+bypass the mode selector. The default installs six prefixes on the
+348-byte graph and 16 summaries on the 867-byte graph. The projection
+and prefix fault tests and ordinary Cell probes select their respective
+policies explicitly. Changing the default leaves those controls independent.
 
 ## The 348-byte graph
 
-Before the change, default replay exhausted rows during the second
+Before 2c.5b.1, default replay exhausted rows during the second
 call at level 6. The same failure occurs in A through E in the new
 build. All modes use 2,097,152 work units, 65,536 rows and 131,072
 equalities as limits. The sample includes all declarations. H finishes
@@ -60,7 +78,7 @@ the final declaration. The separate `prefix` control also instantiates it.
 | Native peak / retained bytes | 5,899,900 / 4,734,720 | 422,384 / 339,968 |
 | Cell peak / retained bytes | 3,746,290 / 3,029,616 | 281,958 / 232,304 |
 | Cell pages | 78 | 22 |
-| Cell fuel lower bound | 139,401,509 | 14,796,048 |
+| Cell fuel lower bound | 139,401,581 | 14,795,976 |
 
 [Native arithmetic](../../glia/frontend/tests/factoring_metrics.rs)
 counts complete calls from fixture fan-out. Physical counts include
@@ -93,31 +111,31 @@ There were no installed prefixes on these controls.
 
 | Control | Rows | Equalities | H work | Declines | Pages | E fuel lower bound | H fuel lower bound |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 867 bytes | 187 | 122 | 16,563 | 0 | 18 | 2,969,148 | 2,969,223 |
-| 364 bytes | 2 | 0 | 4,204 | 0 | 17 | 1,324,979 | 1,325,054 |
-| 392 bytes | 3 | 0 | 4,249 | 0 | 18 | 1,032,635 | 1,032,710 |
-| 492 bytes · RowLimit at 16.1 | 65,536 | 65,519 | 1,020,124 | 15 | 122 | 315,729,777 | 315,732,036 |
-| Private 12 | 3 | 1 | 1,442 | 1 | 17 | 593,399 | 593,605 |
-| Private 24 | 3 | 1 | 5,000 | 1 | 17 | 1,730,653 | 1,730,859 |
-| Independent 256 | 2 | 0 | 336,427 | 0 | 21 | 89,319,060 | 89,319,135 |
-| Independent 512 | 2 | 0 | 1,328,171 | 0 | 26 | 350,636,417 | 350,636,492 |
-| Independent 1,024 | 2 | 0 | 5,277,739 | 0 | 34 | 1,389,883,076 | 1,389,883,151 |
+| 867 bytes | 187 | 122 | 16,563 | 0 | 18 | 2,969,220 | 2,969,151 |
+| 364 bytes | 2 | 0 | 4,204 | 0 | 17 | 1,325,051 | 1,324,982 |
+| 392 bytes | 3 | 0 | 4,249 | 0 | 18 | 1,032,707 | 1,032,638 |
+| 492 bytes · RowLimit at 16.1 | 65,536 | 65,519 | 1,020,124 | 15 | 122 | 315,729,849 | 315,731,964 |
+| Private 12 | 3 | 1 | 1,442 | 1 | 17 | 593,471 | 593,533 |
+| Private 24 | 3 | 1 | 5,000 | 1 | 17 | 1,730,725 | 1,730,787 |
+| Independent 256 | 2 | 0 | 336,427 | 0 | 21 | 89,319,132 | 89,319,063 |
+| Independent 512 | 2 | 0 | 1,328,171 | 0 | 26 | 350,636,489 | 350,636,420 |
+| Independent 1,024 | 2 | 0 | 5,277,739 | 0 | 34 | 1,389,883,148 | 1,389,883,079 |
 
 These controls exercise cheap declines. A late mismatch can still pay
 for the whole eligibility scan and scratch before retaining full replay.
 The malformed final link in the allocation test costs 518 total work
 units including replay and commit, versus 501 on the eligible version.
 
-Against the [integration campaign](projection-measurements.md), the
-50 existing pairs matched every previous CSV field except component
-size, digest and fuel. The default 492-byte case rose from 300,850,840
-to 315,729,777 fuel units (+4.95%). Only 2,259 units separate E and H
-in the new build. The cross-build change includes code generation, new
+In the original opt-in build (`df2c0f28`), the 50 existing pairs
+matched the [integration campaign](projection-measurements.md) except
+for component size, digest and fuel. The 492-byte E case rose from
+300,850,840 to 315,729,777 fuel units (+4.95%). E and H differed by
+2,259 units in that build. The cross-build change includes code generation, new
 tests and counter reporting. The campaign cannot isolate their shares.
 
 On wasm32, `SchemeStats` grew from 68 to 96 bytes. `Binding` remains
-140 bytes, `Use` 52 bytes and an effect row 28 bytes. The probe grew
-from 281,808 to 296,388 bytes. Its SHA-256 is
+140 bytes, `Use` 52 bytes and an effect row 28 bytes. The original
+opt-in probe grew from 281,808 to 296,388 bytes. Its SHA-256 was
 `a7ec5ba5f024a6d2ce58ce4361590ed52132f5415236fc36ba27227dcf6beedf`.
 
 ## Correctness and recovery
@@ -144,7 +162,7 @@ from 281,808 to 296,388 bytes. Its SHA-256 is
   same-graph retries. Tests reject stale IDs and preserve mandatory
   evidence when optional allocation or work fails.
 
-Local validation passed 116 native tests, one compile-fail doctest,
+Local validation passed 117 native tests, one compile-fail doctest,
 35 structural source fixtures and 113 ordinary Cell cases. The structural
 validator checks the manifest and sources without executing Glia programs.
 Additional validation used the following commands.

@@ -359,7 +359,8 @@ and [scheme correspondence](schemes.md#logical-joins-and-physical-rows-2c4).
 
 ### Construction boundary
 
-[Scheme replay](schemes.md) defaults to factoring and bounded projection.
+[Scheme replay](schemes.md) defaults to factoring, bounded projection
+and [ordered covering prefixes](schemes.md#ordered-covering-prefixes-2c5b1).
 The caller still selects the union constructor. I recommend using
 [`Transaction::join`](../../glia/frontend/src/types/schemes/joins.rs)
 by default for accumulating already checked effects when the caller

@@ -509,6 +509,10 @@ impl<'a> Solver<'a> {
         Ok(solver)
     }
 
+    // Covering prefixes rely on newest-first watchers, first reasons and LIFO
+    // processing. Before changing any of them, revisit the proof in
+    // doc/glia/schemes.md#exactness-and-causal-order and the regression
+    // equivalent_cover_changes_the_selected_replay in tests/prefix_oracle.rs.
     fn watch(&mut self, a: u32, b: u32, watch: Watch) -> Result<(), Error> {
         for index in [a, b] {
             let head = &mut self.state[index as usize].head;
@@ -520,6 +524,7 @@ impl<'a> Solver<'a> {
 
     fn exclude(&mut self, index: u32, cause: Cause, causes: Causes) {
         let absent = &mut self.state[index as usize].absent;
+        // Keep the first cause, including its selected pin. See watch above.
         if absent.is_none() {
             *absent = Some(cause);
             self.state[index as usize].causes = causes;
@@ -538,6 +543,7 @@ impl<'a> Solver<'a> {
                 }
             }
         }
+        // LIFO drains the earliest pin first after newest-first insertion. See watch.
         while let Some(i) = self.pending.pop() {
             charge(self.work, 1)?;
             let causes = self.state[i as usize].causes;

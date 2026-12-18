@@ -1,7 +1,8 @@
 # Connected private witnesses, checkpoint 2c.5a
 
 These are the 2c.5a measurements. The [2c.5b.1 campaign](prefix-measurements.md)
-adds an opt-in sixth mode to the replay script.
+adds mode H for ordered covering prefixes. To reproduce the 2c.5a
+policy today, use mode E (`Graph::summarizing()`).
 
 The [867-byte graph](../../glia/frontend/tests/fixtures/residual15.glia)
 completed level 15 in the native frontend and an ordinary Wetware P3
@@ -10,15 +11,15 @@ used 187 rows, 122 physical equalities and 16,563 of 2,097,152 work
 units. The 2c.4 policy exhausted 65,536 rows in the first call at
 level 13. Both measurements include the entire declaration history.
 
-`Graph::default()` now enables bounded projection after factoring.
+At 2c.5a, `Graph::default()` enabled bounded projection after factoring.
 The same build with only factoring and identities retains the level 13
 failure. Projection kept the successful cases, added at most 209 charged
 units on any other fixture, and preserved the tested joint relations
 and source evidence.
 
-The 348-byte and 492-byte controls still hit `RowLimit` at levels 6 and
-16. Repeated explicit purity constraints remain for 2c.5b. Planning
-still scales quadratically on the independent unary definitions (2c.6).
+Under that policy the 348-byte and 492-byte controls hit `RowLimit` at
+levels 6 and 16. Planning still scales quadratically on the independent
+unary definitions (2c.6).
 The fixtures use hand-built judgments. Production qualification remains
 open, including integrated source inference and end-to-end P3 resources.
 

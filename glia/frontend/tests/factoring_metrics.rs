@@ -258,6 +258,20 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
 }
 
 #[test]
+fn default_covers_all_six_wrappers_of_the_348_byte_graph() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = Purity.budget();
+    let mut depth = 0;
+    let mut tx = graph.begin(&mut work)?;
+    families::run(&mut tx, Purity, &mut depth, true)?;
+    let stats = tx.scheme_stats();
+    tx.commit()?;
+    assert_eq!((depth, stats.prefix_plans), (6, 6));
+    assert_eq!(graph.constraints().len(), 1_516);
+    Ok(())
+}
+
+#[test]
 fn default_projects_the_867_byte_chain_at_every_freeze() -> Result<(), Error> {
     // Exercise the constructor directly, independent of the mode selector.
     let mut graph = Graph::default();

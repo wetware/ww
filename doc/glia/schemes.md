@@ -7,8 +7,8 @@ does not change how a caller [builds a union](effects.md#construction-boundary).
 |---|---|
 | `Graph::reference()` | Full ordered replay. Pair with `Transaction::union` for the unsimplified reference. |
 | `Graph::factoring()` | [Independent private components](#exact-private-component-factoring-2c3) only. |
-| `Graph::default()` or `Graph::summarizing()` | Factoring followed by [bounded projection](#connected-private-witnesses-2c5a) when eligible. |
-| `Graph::covering()` | Opt in to [ordered covering prefixes](#ordered-covering-prefixes-2c5b1) when bounded projection declines. |
+| `Graph::summarizing()` | Factoring followed by [bounded projection](#connected-private-witnesses-2c5a) only. |
+| `Graph::default()` or `Graph::covering()` | Factoring and bounded projection, then [ordered covering prefixes](#ordered-covering-prefixes-2c5b1) when projection declines. |
 
 See the [2c.5a comparison](projection-measurements.md) and
 [covering-prefix measurements](prefix-measurements.md) for costs and limits.
@@ -616,12 +616,12 @@ observed memory, fuel and graph work.
 
 ## Ordered covering prefixes (2c.5b.1)
 
-[`Graph::covering()`](../../glia/frontend/src/types.rs) tries the
+The [default policy](../../glia/frontend/src/types.rs) tries the
 [prefix check](../../glia/frontend/src/types/schemes/prefix.rs) after
-capture discovery, factoring and unsuccessful projection. The default
-remains bounded projection. Only a function plan can change. Freeze
-keeps the original declaration, including obligations in an unused
-initializer. The solver checks that declaration at commit.
+capture discovery, factoring and unsuccessful projection.
+`Graph::summarizing()` stops after projection. Only a function plan can
+change. Freeze keeps the original declaration, including obligations in
+an unused initializer. The solver checks that declaration at commit.
 
 ### Which calls can be omitted?
 

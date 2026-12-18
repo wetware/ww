@@ -67,7 +67,7 @@ def pair(native, cell, component):
     if rows or set(results) != set(keys):
         raise ValueError(f"unpaired results {list(rows)}, unexpected or missing {set(results) ^ set(keys)}")
     # Only the repeated purity graph qualifies. Other cases may incur
-    # eligibility work but must preserve the default graph and its replay.
+    # eligibility work but must preserve the projection-only graph and its replay.
     stable = (
         "outcome", "depth", "rows", "eq", "uses", "physical_unions", "replay_work",
         "logical", "obligations", "logical_pins", "calls", "failed_call",
@@ -75,9 +75,9 @@ def pair(native, cell, component):
     for case in CASES:
         if case == "purity":
             continue
-        default, covering = results[case, "E"], results[case, "H"]
+        summarizing, covering = results[case, "E"], results[case, "H"]
         for field in stable:
-            if default[field] != covering[field]:
+            if summarizing[field] != covering[field]:
                 raise ValueError(f"{case}: prefix policy changed {field} outside the purity graph")
     return [results[key] for key in keys]
 
