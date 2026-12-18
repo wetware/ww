@@ -181,6 +181,21 @@ Sink failure, epoch expiry, and a 30-second deadline cancel the remaining
 provider and peer-routing queries through a per-request cancellation token. The
 deadline includes swarm-command admission.
 
+Finder returns a snapshot of eligible routes from the Host's bounded peer
+store. Identify snapshots, exact LAN and WAN peer-routing results, and
+authenticated outbound connections supply independent evidence. A lookup
+does not extend an evidence deadline. Failed routes enter temporary backoff.
+
+When an application stream needs a new connection, the Host selects routes
+again for the requested PeerID. An explicit address list excludes additional
+Identify and Kademlia candidates for that dial. An empty list fails the dial.
+The Host allows two concurrent transport attempts per application dial.
+The pinned Swarm starts every candidate's timeout before polling the first
+transport. A second attempt lets a healthy alternative negotiate while the
+first stalls. Existing connections and Kademlia's own dials retain their
+usual behavior.
+Peer authentication grants no application capability.
+
 Each Announcer has an owner lease. Duplicate provision by one lease is
 idempotent. Multiple leases can own the same CID. The final owner release
 removes the local WAN and LAN provider records, which stops future

@@ -32,7 +32,8 @@ DEFERRED_TARGETS = {
             lifecycle_observed lifecycle_overhead lifecycle_service logging_contract
             logging_output logging_volume metrics_http observability_incident pid0_e2e
             runtime_spike_test status_cell_e2e status_cell_http_listener_e2e
-            stdin_shutdown_integration stream_listener_integration worker_liveness_service_overhead
+            stdin_shutdown_integration stream_dial_selection stream_listener_integration
+            worker_liveness_service_overhead
         """.split()),
     },
 }
