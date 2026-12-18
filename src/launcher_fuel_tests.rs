@@ -6,9 +6,9 @@ use std::rc::Rc;
 use std::time::Duration;
 use system_capnp::{executor, membrane, process};
 
-const COMMAND: &str = include_str!("../tests/fixtures/counted-start-component.wat");
+pub(super) const COMMAND: &str = include_str!("../tests/fixtures/counted-start-component.wat");
 
-async fn derive(
+pub(super) async fn derive(
     executor: &executor::Client,
     lifetime: Option<u64>,
     per_epoch: Option<u64>,
@@ -24,13 +24,13 @@ async fn derive(
 }
 
 #[derive(Copy, Clone)]
-enum Policy {
+pub(super) enum Policy {
     Omitted,
     Scheduled,
     Oneshot(u64),
 }
 
-async fn spawn(
+pub(super) async fn spawn(
     executor: &executor::Client,
     membrane: &membrane::Client,
     policy: Policy,
@@ -55,7 +55,7 @@ async fn spawn(
         .get_process()
 }
 
-async fn exit_code(process: process::Client) -> i32 {
+pub(super) async fn exit_code(process: process::Client) -> i32 {
     let wait = process.wait_request().send();
     tokio::time::timeout(Duration::from_secs(5), wait.promise)
         .await
@@ -66,7 +66,10 @@ async fn exit_code(process: process::Client) -> i32 {
         .get_exit_code()
 }
 
-async fn load(runtime: &system_capnp::runtime::Client, bytes: &[u8]) -> executor::Client {
+pub(super) async fn load(
+    runtime: &system_capnp::runtime::Client,
+    bytes: &[u8],
+) -> executor::Client {
     let mut load = runtime.load_request();
     load.get().set_wasm(bytes);
     load.send()
@@ -285,7 +288,7 @@ async fn strict_native_derivation_releases_intermediate_views() {
             });
             let parent = Rc::new(ExecutorImpl {
                 image: image.clone(),
-                limits: FuelLimits::default(),
+                grant: ExecutionGrant::default(),
             });
             let weak = Rc::downgrade(&parent);
             let mut current = capnp_rpc::new_client_from_rc(parent);
@@ -372,7 +375,7 @@ async fn measure_spawn_after_one_and_one_hundred_derivations() {
                     fuel_observer: None,
                     outbound_registry: OutboundRegistry::default(),
                 }),
-                limits: FuelLimits::default(),
+                grant: ExecutionGrant::default(),
             });
             let shallow = derive(&root, Some(100_000), None).await.unwrap();
             let mut deep = root;

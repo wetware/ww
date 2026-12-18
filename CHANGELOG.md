@@ -213,6 +213,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Preserve the administrative `UserId` of privately issued execution grants
+  through `Runtime.load`, `Executor.withLimits` and spawn. Grants can share
+  compiled code while retaining separate fuel limits. Existing public
+  constructors still issue unattributed grants ([#926](https://github.com/wetware/ww/issues/926)).
+
 - Add `AuthPolicy.authorize` and a typed `UserId` to the Cap’n Proto schema.
   A test PID0 launches a Rust policy Cell that issues live sessions. The
   fixture checks method restrictions through delegation and retires
