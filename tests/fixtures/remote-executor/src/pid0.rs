@@ -24,6 +24,7 @@ use kernel_runtime::exports::wetware::kernel_runtime::boot::{BootError, Guest};
 enum Config {
     Publish {
         recipient: String,
+        spawn_recipient: Option<String>,
     },
     Login {
         peer: String,
@@ -88,14 +89,21 @@ async fn spawn_probe(
     let probe = load(&runtime, &root.join("bin/probe.wasm")).await?;
     let vat = grant.get_network()?.get_vat();
     let (vat, args, publisher) = match config {
-        Config::Publish { recipient } => (
-            VatGrant::Publish(
-                vat.get_listener()?,
-                load(&runtime, &root.join("bin/worker.wasm")).await?,
-            ),
-            vec!["publish".to_owned(), recipient],
-            true,
-        ),
+        Config::Publish {
+            recipient,
+            spawn_recipient,
+        } => {
+            let mut args = vec!["publish".to_owned(), recipient];
+            args.extend(spawn_recipient);
+            (
+                VatGrant::Publish(
+                    vat.get_listener()?,
+                    load(&runtime, &root.join("bin/worker.wasm")).await?,
+                ),
+                args,
+                true,
+            )
+        }
         Config::Login {
             peer,
             expected_cid,

@@ -1,6 +1,14 @@
 //! Two independent Host compositions with test PID0 and ordinary Rust Cells.
 
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::SigningKey;
@@ -8,6 +16,7 @@ use libp2p::{Multiaddr, PeerId};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, LocalSet};
+use tracing_subscriber::{layer::SubscriberExt, Layer};
 use ww::{
     ipfs, kernel,
     rpc::{NetworkState, SwarmCommand},
@@ -207,18 +216,28 @@ fn image(config: Value, worker: Option<&[u8]>) -> Result<tempfile::TempDir> {
     Ok(image)
 }
 
-async fn checkpoint() -> Result<()> {
+async fn checkpoint(worker_path: &str, launches: Option<&AtomicUsize>) -> Result<()> {
     let api =
         std::env::var("IPFS_API_URL").context("set IPFS_API_URL to the disposable Kubo API")?;
     let backend = ipfs::HttpClient::new(api);
-    let worker =
-        fs::read("examples/echo/bin/echo.wasm").context("run make remote-executor-probes first")?;
+    let worker = fs::read(worker_path).context("run make remote-executor-probes first")?;
     let expected_cid = kernel::runtime_cid(&worker).to_string();
     let recipient = SigningKey::from_bytes(&[22; 32]);
-    let publisher = image(
-        json!({"role": "publish", "recipient": hex::encode(recipient.verifying_key().as_bytes())}),
-        Some(&worker),
-    )?;
+    let unlisted = SigningKey::from_bytes(&[23; 32]);
+    let mut config =
+        json!({"role": "publish", "recipient": hex::encode(recipient.verifying_key().as_bytes())});
+    let cases = if launches.is_some() {
+        let spawn_recipient = SigningKey::from_bytes(&[24; 32]);
+        config["spawn_recipient"] = json!(hex::encode(spawn_recipient.verifying_key().as_bytes()));
+        vec![
+            (recipient, "inspect", 1),
+            (spawn_recipient, "spawn", 2),
+            (unlisted, "denied", 1),
+        ]
+    } else {
+        vec![(recipient, "granted", 1), (unlisted, "denied", 1)]
+    };
+    let publisher = image(config, Some(&worker))?;
     let (stop_a, terminate_a) = watch::channel(());
     let (ready_a, endpoint_a) = oneshot::channel();
     let publisher_backend = backend.clone();
@@ -244,10 +263,7 @@ async fn checkpoint() -> Result<()> {
     // Boot B again with an unlisted identity for the negative control. A's
     // publication and policy stay fixed between the two connections.
     let mut client_results = Vec::new();
-    for (key, status) in [
-        (recipient, "granted"),
-        (SigningKey::from_bytes(&[23; 32]), "denied"),
-    ] {
+    for (key, status, expected_launches) in cases {
         let client = image(
             json!({
                 "role": "login",
@@ -258,6 +274,7 @@ async fn checkpoint() -> Result<()> {
             None,
         )?;
         let (_stop_b, terminate_b) = watch::channel(());
+        let before = launches.map(|count| count.load(Ordering::Relaxed));
         let outcome = run_host(
             key,
             client.path(),
@@ -267,16 +284,26 @@ async fn checkpoint() -> Result<()> {
             None,
         )
         .await;
-        client_results.push((status, outcome));
+        let observed_launches = launches
+            .zip(before)
+            .map(|(count, before)| count.load(Ordering::Relaxed) - before);
+        client_results.push((status, outcome, observed_launches, expected_launches));
     }
     let _ = stop_a.send(());
     assert_eq!(host_a.await??, kernel::Outcome::Terminated);
-    for (status, outcome) in client_results {
+    for (status, outcome, observed_launches, expected_launches) in client_results {
         assert_eq!(
             outcome.with_context(|| format!("Host B ({status})"))?,
             kernel::Outcome::Exited(0),
             "Host B ({status})"
         );
+        if let Some(observed) = observed_launches {
+            assert_eq!(
+                observed, expected_launches,
+                "executor launches during Host B ({status})"
+            );
+            println!("{status}: {observed} executor launches, including Host B's client Cell");
+        }
     }
     Ok(())
 }
@@ -286,9 +313,44 @@ async fn checkpoint() -> Result<()> {
 async fn authenticated_remote_executor() {
     tokio::time::timeout(
         Duration::from_secs(120),
-        LocalSet::new().run_until(checkpoint()),
+        LocalSet::new().run_until(checkpoint("examples/echo/bin/echo.wasm", None)),
     )
     .await
     .expect("remote Executor checkpoint timed out")
     .expect("remote Executor checkpoint failed");
+}
+
+// Executor.spawn creates this span after checking its parameters and before
+// constructing a Cell. Both Hosts drive their RPC servers on this LocalSet.
+struct CountLaunches(Arc<AtomicUsize>);
+
+impl<S: tracing::Subscriber> Layer<S> for CountLaunches {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _: &tracing::Id,
+        _: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if attrs.metadata().target() == "ww::launcher" && attrs.metadata().name() == "cell" {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires make remote-executor-probes and a disposable Kubo API; see tests/fixtures/remote-executor/README.md"]
+async fn authenticated_remote_spawn() {
+    let launches = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(CountLaunches(launches.clone()));
+    let _trace = tracing::subscriber::set_default(subscriber);
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        LocalSet::new().run_until(checkpoint(
+            "target/remote-executor/worker.wasm",
+            Some(&launches),
+        )),
+    )
+    .await
+    .expect("remote spawn checkpoint timed out")
+    .expect("remote spawn checkpoint failed");
 }

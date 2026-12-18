@@ -7,7 +7,8 @@ publish = false
 [workspace]
 
 [features]
-pid0 = ["system/pid0", "dep:auth", "dep:capnp-rpc", "dep:serde", "dep:serde_json", "dep:wit-bindgen"]
+worker = ["dep:wit-bindgen"]
+pid0 = ["system/pid0", "dep:auth", "dep:serde", "dep:serde_json", "dep:wit-bindgen"]
 
 [lib]
 crate-type = ["cdylib"]
@@ -15,7 +16,7 @@ crate-type = ["cdylib"]
 [dependencies]
 auth = { path = "../../../crates/guest/auth", optional = true }
 capnp = "0.25.3"
-capnp-rpc = { version = "0.25.0", optional = true }
+capnp-rpc = "0.25.0"
 hex = "0.4"
 membrane = { package = "wetware-membrane", path = "../../../crates/membrane" }
 serde = { version = "1", features = ["derive"], optional = true }
