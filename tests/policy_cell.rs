@@ -36,7 +36,11 @@ impl registrar::Server for Registrar {
         params: registrar::InstallParams,
         _: registrar::InstallResults,
     ) -> capnp::Result<()> {
-        let policy = params.get()?.get_policy()?;
+        let params = params.get()?;
+        if !params.has_policy() {
+            return Err(capnp::Error::failed("missing policy".into()));
+        }
+        let policy = params.get_policy()?;
         let epoch = self.guard.receiver.borrow();
         if self.guard.issued_seq != epoch.seq {
             return Err(capnp::Error::failed("stale registration".into()));
@@ -70,6 +74,28 @@ impl barrier::Server for Barrier {
     }
 }
 
+// The fixture owns one generation. Retire it when PID0 exits or is
+// cancelled, even if the harness has not joined the worker yet.
+struct Generation {
+    gate: Arc<KernelReadyGate>,
+    epoch: watch::Sender<Epoch>,
+    issued_seq: u64,
+}
+
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.gate.clear();
+        self.epoch.send_if_modified(|epoch| {
+            if epoch.seq != self.issued_seq {
+                return false;
+            }
+            epoch.seq += 1;
+            epoch.root = None;
+            true
+        });
+    }
+}
+
 struct Kernel {
     worker: JoinHandle<Result<i32>>,
     rpc: ManagedRpc,
@@ -84,7 +110,7 @@ struct Kernel {
 impl Kernel {
     async fn join(mut self) -> Result<()> {
         let result = self.worker.await;
-        self.gate.clear();
+        assert!(!self.gate.is_ready());
         // Outer success certifies RPC teardown even when PID0 disconnected.
         let _driver = self.rpc.shutdown_and_join().await?;
         self.tasks.shutdown();
@@ -169,14 +195,15 @@ impl Fixture {
             installed: RefCell::new(Some(install)),
         });
         let entered = Rc::new(Notify::new());
-        let barrier: barrier::Client = capnp_rpc::new_client(Barrier {
-            entered: entered.clone(),
-            epoch: receiver.clone(),
-        });
-        let extras = rpc::NamedCapabilities::try_from_pairs([
-            ("register", registrar.client),
-            ("barrier", barrier.client),
-        ])?;
+        let mut extras = vec![("register", registrar.client)];
+        if mode == "pending" {
+            let barrier: barrier::Client = capnp_rpc::new_client(Barrier {
+                entered: entered.clone(),
+                epoch: receiver.clone(),
+            });
+            extras.push(("barrier", barrier.client));
+        }
+        let extras = rpc::NamedCapabilities::try_from_pairs(extras)?;
         let (reader, writer) = handles
             .take_host_split()
             .context("missing PID0 transport")?;
@@ -199,7 +226,13 @@ impl Fixture {
             scope_rx,
         );
         let (committed, ready) = oneshot::channel();
+        let generation = Generation {
+            gate: gate.clone(),
+            epoch: epoch.clone(),
+            issued_seq: guard.issued_seq,
+        };
         let worker = tokio::task::spawn_local(async move {
+            let _generation = generation;
             pid0.run_status_borrowed(|| {
                 let _ = committed.send(());
             })
@@ -260,7 +293,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn stale_registrar_rejects_first_install() {
+async fn missing_and_stale_policies_cannot_register() {
     struct Policy;
     impl auth_policy::Server for Policy {}
     let (epoch, receiver) = watch::channel(Epoch::zero());
@@ -272,6 +305,18 @@ async fn stale_registrar_rejects_first_install() {
         },
         installed: RefCell::new(Some(tx)),
     });
+    let error = register
+        .install_request()
+        .send()
+        .promise
+        .await
+        .err()
+        .expect("missing policy");
+    assert!(error.to_string().contains("missing policy"));
+    assert!(matches!(
+        installed.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
     let mut request = register.install_request();
     request.get().set_policy(capnp_rpc::new_client(Policy));
     epoch.send_modify(|epoch| epoch.seq += 1);
@@ -308,11 +353,35 @@ async fn policy_exit_fails_closed() -> Result<()> {
         LocalSet::new().run_until(async {
             let fixture = Fixture::boot("exit").await?;
             let terminal = fixture.terminal();
+            let session = acceptance::login(&terminal, 3)
+                .await
+                .expect("Alice can log in");
+            let stat = session
+                .graft_request()
+                .send()
+                .promise
+                .await?
+                .get()?
+                .get_stat()?;
+            stat.snapshot_request().send().promise.await?;
             assert_eq!(
-                acceptance::login(&terminal, 3).await.err(),
+                acceptance::login(&terminal, 5).await.err(),
                 Some(LoginStatus::BackendUnavailable)
             );
-            let gate = fixture.kernel.gate.clone();
+            fixture.guard.receiver.clone().changed().await?;
+            // Readiness and live grants must expire before harness cleanup.
+            assert!(!fixture.kernel.gate.is_ready());
+            let error = stat
+                .snapshot_request()
+                .send()
+                .promise
+                .await
+                .err()
+                .context("stale Stat succeeded")?;
+            assert_eq!(
+                authority::call_failure_code(&error),
+                Some(authority::CallFailureCode::StaleEpoch)
+            );
             let failure = fixture
                 .kernel
                 .join()
@@ -324,10 +393,9 @@ async fn policy_exit_fails_closed() -> Result<()> {
                     .contains("guest returned non-zero exit status"),
                 "{failure:#}"
             );
-            assert!(!gate.is_ready());
             assert_eq!(
                 acceptance::login(&terminal, 3).await.err(),
-                Some(LoginStatus::BackendUnavailable)
+                Some(LoginStatus::StaleEpoch)
             );
             Ok(())
         }),

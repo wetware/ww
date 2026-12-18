@@ -144,6 +144,18 @@ A disconnected policy fails closed. Terminal applies its own deadline.
 The local `SessionGrant` holds the binding until commit. The login result
 contains only the session and status information.
 
+Every holder of `AuthPolicy` can request a session for a public key.
+The RPC carries no proof of possession. Keep the export private to the
+trusted installer and Terminal. The policy must construct each session
+from the capabilities it intends to distribute. The epoch guard limits
+their lifetime but cannot decide which capabilities belong in a session.
+
+The wire contract uses a byte string, a union and a live capability.
+The default union arm denies access. A grant requires both fields.
+Another language can implement the service without adopting Rust's
+credential store or method profiles. A Glia binding would need to
+preserve the capability reference across the asynchronous reply.
+
 The [policy Cell fixture](../tests/fixtures/policy-cell/README.md) shows
 how a Rust Cell can omit capabilities and attenuate a shared service.
 The fixture registers its export privately. Stock PID0 does not activate

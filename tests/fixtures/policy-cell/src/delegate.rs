@@ -16,10 +16,18 @@ impl delegate::Server for Delegate {
     ) -> capnp::Result<()> {
         let response = self.0.graft_request().send().promise.await?;
         let grant = response.get()?;
-        if grant.has_stat() {
-            return Err(failed("delegate recovered withheld Stat"));
+        let extras = grant.get_extras()?;
+        if grant.has_stat()
+            || grant.has_runtime()
+            || grant.has_identity()
+            || grant.has_network()
+            || grant.has_routing()
+            || grant.has_authority()
+            || extras.len() != 1
+        {
+            return Err(failed("unexpected delegated authority"));
         }
-        let service: service::Client = system::get_extra(&grant.get_extras()?, "service")?;
+        let service: service::Client = system::get_extra(&extras, "service")?;
         let leaf = service
             .open_request()
             .send()

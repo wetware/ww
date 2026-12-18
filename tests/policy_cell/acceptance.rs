@@ -6,11 +6,11 @@ use anyhow::{Context, Result};
 use authority::{
     auth_capnp::{self, LoginStatus},
     call_failure_code,
-    system_capnp::membrane,
+    system_capnp::{auth_policy, membrane},
     CallFailureCode, TerminalServer, UserId,
 };
 use ed25519_dalek::SigningKey;
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{rc::Rc, time::Duration};
 use tokio::{task::LocalSet, time::timeout};
 
 type Terminal = auth_capnp::terminal::Client<membrane::Owned>;
@@ -84,29 +84,43 @@ async fn run_test(future: impl std::future::Future<Output = Result<()>>) -> Resu
     timeout(Duration::from_secs(120), LocalSet::new().run_until(future)).await?
 }
 
-// Observe the trusted adapter result locally, without adding identity to login.
+// Check the Cell's response on the trusted side. All logins still go
+// through the same Terminal adapter and its native UserId validation.
+struct ExpectBinding {
+    policy: auth_policy::Client,
+    expected: UserId,
+}
+
+impl auth_policy::Server for ExpectBinding {
+    async fn authorize(
+        self: Rc<Self>,
+        params: auth_policy::AuthorizeParams,
+        mut results: auth_policy::AuthorizeResults,
+    ) -> capnp::Result<()> {
+        let mut request = self.policy.authorize_request();
+        request
+            .get()
+            .set_verifying_key(params.get()?.get_verifying_key()?);
+        let response = request.send().promise.await?;
+        let decision = response.get()?.get_decision()?;
+        if let auth_policy::decision::Granted(grant) = decision.which()? {
+            assert_eq!(grant.get_user_id()?.get_bytes()?, self.expected.to_bytes());
+        }
+        results.get().set_decision(decision)
+    }
+}
+
 async fn bound_login(fixture: &Fixture, seed: u8, expected: UserId) -> Result<membrane::Client> {
-    let policy = fixture.policy.clone();
-    let seen = Rc::new(Cell::new(None));
-    let observed = seen.clone();
-    let terminal = capnp_rpc::new_client(TerminalServer::with_user_policy(
+    let terminal = capnp_rpc::new_client(TerminalServer::with_policy_cell(
         fixture.guard.clone(),
-        authority::membrane_client(fixture.guard.receiver.clone(), b"unused"),
-        move |identity, _| {
-            let policy = policy.clone();
-            let observed = observed.clone();
-            async move {
-                let grant = authority::authorize_with_cell(policy, identity).await?;
-                observed.set(Some(grant.user_id));
-                Ok(grant)
-            }
-        },
+        capnp_rpc::new_client(ExpectBinding {
+            policy: fixture.policy.clone(),
+            expected,
+        }),
     ));
-    let session = login(&terminal, seed)
+    login(&terminal, seed)
         .await
-        .map_err(|s| anyhow::anyhow!("login: {s:?}"))?;
-    assert_eq!(seen.get(), Some(expected));
-    Ok(session)
+        .map_err(|s| anyhow::anyhow!("login: {s:?}"))
 }
 
 async fn open(session: &membrane::Client, stat: bool) -> Result<leaf::Client> {
@@ -164,6 +178,12 @@ async fn users_share_service_and_delegate_only_their_rights() -> Result<()> {
         assert_eq!(read(&open(&alice_second, true).await?).await?, 41);
         let reader = open(&bob, false).await?;
         assert_eq!(read(&reader).await?, 41);
+        // A second graft must expose exactly the same restricted surface.
+        let reopened = open(&bob, false).await?;
+        assert_eq!(
+            call_failure_code(&write(&reopened, 99).await.unwrap_err()),
+            Some(CallFailureCode::PermissionDenied)
+        );
         assert_eq!(
             call_failure_code(&write(&reader, 99).await.unwrap_err()),
             Some(CallFailureCode::PermissionDenied)
@@ -208,7 +228,7 @@ async fn users_share_service_and_delegate_only_their_rights() -> Result<()> {
             .err()
             .context("stale session granted")?;
         assert_eq!(call_failure_code(&stale), Some(CallFailureCode::StaleEpoch));
-        for leaf in [writer, reader, returned] {
+        for leaf in [writer, reader, reopened, returned] {
             assert_eq!(
                 call_failure_code(&read(&leaf).await.unwrap_err()),
                 Some(CallFailureCode::StaleEpoch)
@@ -231,8 +251,13 @@ async fn replacement_credential_keeps_identity() -> Result<()> {
             Some(LoginStatus::Denied)
         );
         let session = bound_login(&fixture, 6, user(1)).await?;
-        open(&session, true).await?;
-        fixture.shutdown().await
+        let leaf = open(&session, true).await?;
+        fixture.shutdown().await?;
+        assert_eq!(
+            call_failure_code(&read(&leaf).await.unwrap_err()),
+            Some(CallFailureCode::StaleEpoch)
+        );
+        Ok(())
     })
     .await
 }

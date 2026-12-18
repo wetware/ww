@@ -64,10 +64,9 @@ pub struct UserGrant {
     pub session: membrane::Client,
 }
 
-/// Ask the trusted policy Cell to issue a session for a verified credential.
-/// Use inside `with_user_policy` so Terminal enforces the deadline and epoch.
-/// Never accept the policy capability from the login caller.
-pub async fn authorize_with_cell(
+// Keep the raw response private. UserPolicy adds the epoch guard before
+// Terminal can commit the grant.
+async fn authorize_with_cell(
     policy: auth_policy::Client,
     identity: AuthenticatedIdentity,
 ) -> Result<UserGrant, AuthorizationError> {
@@ -103,6 +102,9 @@ pub async fn authorize_with_cell(
         .and_then(|id| id.get_bytes())
         .map_err(|_| malformed())?;
     let user_id = UserId::from_bytes(bytes).map_err(|_| malformed())?;
+    if !grant.has_session() {
+        return Err(malformed());
+    }
     let session = grant.get_session().map_err(|_| malformed())?;
     Ok(UserGrant { user_id, session })
 }
@@ -149,8 +151,10 @@ where
 }
 
 impl TerminalServer<membrane::Owned> {
-    /// Select a trusted policy Cell for this generation. The deployer must
-    /// retain the Cell's owning Process while the policy is in use.
+    /// Select a trusted policy Cell for this generation. Only trusted code
+    /// may hold the policy capability. Its holder can request grants for
+    /// arbitrary keys without a Terminal challenge. Retain the owning Process
+    /// while serving and retire the epoch when the generation stops.
     pub fn with_policy_cell(guard: EpochGuard, policy: auth_policy::Client) -> Self {
         Self::with_user_policy(
             guard,

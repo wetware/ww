@@ -29,12 +29,13 @@ that login failed and PID0 stopped.
 Each arrow shows the capabilities supplied to the recipient.
 
 ```text
-Host → test PID0     root Membrane, including private Registrar and Barrier
+Host → test PID0     root Membrane with private Registrar and pending-test Barrier
 PID0 → policy        child Membrane with Stat, Service and pending-test Barrier
 policy → PID0        AuthPolicy exported via system::serve and Process.bootstrap
 PID0 → Host          AuthPolicy via Registrar.install, once per test generation
 client → Terminal    Signer for the login challenge
-policy → Terminal    session Membrane on success, paired with a validated UserId
+Terminal → policy    verified login public key, no capabilities
+policy → Terminal    session Membrane on success, paired with a UserId
 Terminal → Alice     session → Stat and Service → Leaf.read and Leaf.write
 Terminal → Bob       session → Service → Leaf.read
 harness → delegate   Bob's session as the entire child Membrane
@@ -53,17 +54,21 @@ PID0 loads `/bin/policy.wasm` from the fixture image. It passes public
 fixture IDs, login keys and a test mode as arguments. The policy signals
 readiness on stdout after its graft succeeds. PID0 registers the export
 from that specific Process before returning from initialization. The
-Host waits for committed PID0 readiness. The registrar rejects reuse
-and checks its issuing epoch. This registration protocol exists only
-in [fixture.capnp](fixture.capnp).
+Host waits for committed PID0 readiness. The registrar rejects a missing
+policy, reuse and stale epochs. Only PID0 receives the registrar. The
+Host trusts PID0 to select the correct Process. The stdout signal indicates
+readiness and does not authenticate the Cell. The registration protocol
+exists only in [fixture.capnp](fixture.capnp).
 
 Terminal sends only the verified public key to `AuthPolicy.authorize`.
 The policy selects an identity and a live session. The Host checks the
 [canonical ID](../../../doc/capabilities.md#portable-user-identity) and
 applies recursive epoch checks. The login client receives no identity
-assertion. The test observes the returned binding inside the trusted
-callback. The public fixture data and the two user roles define no
-production configuration format.
+assertion. A test proxy checks the expected binding on selected replies
+before forwarding the decision to Terminal. Session grafts expose only
+the fields listed above. Neither the registrar nor the policy export
+enters the session. The public fixture data and the two user roles
+define no production configuration format.
 
 ## What the proof checks
 
@@ -77,8 +82,12 @@ production configuration format.
 - A barrier advances the epoch while authorization is pending. The old
   decision cannot commit. A separate test checks that an epoch change
   invalidates an issued session and direct and delegated references.
-- Failed startup blocks readiness. Policy exit fails login. Native adapter
-  tests cover missing fields, a disconnected service and a policy deadline.
+- Failed startup blocks readiness. PID0 waits on the policy Process.
+  When Bob's login triggers policy exit, that login fails and PID0 exits.
+  The fixture clears readiness and retires the epoch at PID0 exit or
+  cancellation. Alice's retained Stat fails before harness teardown.
+  Native adapter tests cover missing fields, a disconnected service and
+  a policy deadline.
 
 This proof does not activate a stock policy, exercise the native CLI or
 bind administrative ownership to Executors. A UserId alone grants no rights.

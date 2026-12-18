@@ -153,7 +153,7 @@ async fn install(root: membrane::Client) -> capnp::Result<process::Client> {
     let mut duplicate = registrar.install_request();
     duplicate.get().set_policy(policy);
     match duplicate.send().promise.await {
-        Err(error) if error.kind == capnp::ErrorKind::Failed => Ok(child),
+        Err(error) if error.to_string().contains("duplicate registration") => Ok(child),
         Err(error) => Err(error),
         Ok(_) => Err(failed("duplicate policy registration succeeded")),
     }

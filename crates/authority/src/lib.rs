@@ -157,4 +157,4 @@ pub use terminal::{
     LocalPolicyFuture, SessionGrant, SessionTemplate, TerminalServer, DEFAULT_POLICY_TIMEOUT,
 };
 pub use user_id::{InvalidUserId, UserId};
-pub use user_policy::{authorize_with_cell, InMemoryUsers, UserGrant};
+pub use user_policy::{InMemoryUsers, UserGrant};

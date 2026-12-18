@@ -63,11 +63,12 @@ impl auth_policy::Server for Policy {
         mut results: auth_policy::AuthorizeResults,
     ) -> capnp::Result<()> {
         let (source, barrier) = self.ready.get().ok_or_else(|| failed("policy not ready"))?;
-        if self.mode == "exit" {
-            std::process::exit(42);
-        }
         let [alice, bob, first, second, third, replacement] = &self.users;
         let key = params.get()?.get_verifying_key()?;
+        // Let Alice retain a live grant while Bob's login stops the policy.
+        if self.mode == "exit" && key == third {
+            std::process::exit(42);
+        }
         let active = if self.mode == "rotated" {
             replacement
         } else {
@@ -121,7 +122,8 @@ pub(super) async fn run() -> capnp::Result<()> {
         let grant = response.get()?;
         let extras = grant.get_extras()?;
         let pending = mode == "pending";
-        if grant.has_runtime()
+        if !grant.has_stat()
+            || grant.has_runtime()
             || grant.has_identity()
             || grant.has_network()
             || grant.has_routing()

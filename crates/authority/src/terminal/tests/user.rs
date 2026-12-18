@@ -317,6 +317,7 @@ mod policy_cell {
 
     enum Reply {
         Denied,
+        DefaultDecision,
         MissingDecision,
         MissingId,
         InvalidId,
@@ -340,6 +341,10 @@ mod policy_cell {
             match &*self {
                 Self::Denied => {
                     results.get().init_decision().set_denied(());
+                    return Ok(());
+                }
+                Self::DefaultDecision => {
+                    results.get().init_decision();
                     return Ok(());
                 }
                 Self::MissingDecision => return Ok(()),
@@ -378,6 +383,7 @@ mod policy_cell {
                 let (_tx, rx) = watch::channel(test_epoch(1));
                 for (reply, expected) in [
                     (Reply::Denied, Denied),
+                    (Reply::DefaultDecision, Denied),
                     (Reply::MissingDecision, BackendUnavailable),
                     (Reply::MissingId, BackendUnavailable),
                     (Reply::InvalidId, BackendUnavailable),
