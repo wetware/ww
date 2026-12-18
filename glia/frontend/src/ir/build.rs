@@ -1,7 +1,7 @@
 use super::{Definition, Failure, Id, Initializer, Local, Node, Op, Program};
-use crate::analysis::{Analysis, Application, Binding, BindingKind};
+use crate::analysis::{Analysis, Binding, BindingKind};
 use crate::types::Origin;
-use crate::{Arguments, Expr, Expression, Parameter};
+use crate::{Expr, Expression, Parameter};
 
 fn reserve<T>(count: usize) -> Result<Vec<T>, Failure> {
     let mut table = Vec::new();
@@ -30,7 +30,7 @@ impl<'a> Program<'a> {
         let revision = analysis.revision();
         let graph = analysis.graph();
         for (def, binding) in analysis.definitions() {
-            definitions.push(definition(def, binding, revision)?);
+            definitions.push(definition(analysis, def, binding)?);
         }
         let top_level = definitions.len();
         for expr in expressions {
@@ -54,11 +54,21 @@ impl<'a> Program<'a> {
                         .and_then(|id| analysis.binding(id))
                         .ok_or_else(inconsistent)?;
                     let local = Local(definitions.len());
-                    definitions.push(definition(def, binding, revision)?);
+                    definitions.push(definition(analysis, def, binding)?);
                     Op::Let(local, index(tail))
                 }
-                Expression::Apply(callee, args) => {
-                    application(callee, args, fact.application, site())?
+                Expression::Apply(callee, _) => {
+                    let mut stages = analysis.stages(expr).ok_or_else(inconsistent)?;
+                    let (argument, stage) = stages.next().ok_or_else(inconsistent)?;
+                    if stages.len() != 0 {
+                        return Err(Failure::Unsupported(site()));
+                    }
+                    Op::Apply {
+                        callee: index(callee),
+                        argument: index(argument),
+                        latent: &stage.latent,
+                        effect: &stage.effect,
+                    }
                 }
                 _ => return Err(Failure::Unsupported(site())),
             };
@@ -85,53 +95,38 @@ fn index(expr: Expr<'_>) -> Id {
     Id(expr.index())
 }
 
-// Only unary calls have committed judgments today. Never flatten extra
-// arguments or reconstruct intermediate stages from the final type.
-fn application<'a>(
-    callee: Expr<'a>,
-    args: Arguments<'a>,
-    call: Option<Application>,
-    site: Origin,
-) -> Result<Op<'a>, Failure> {
-    let mut args = args.iter();
-    let (Some(argument), None) = (args.next(), args.next()) else {
-        return Err(Failure::Unsupported(site));
-    };
-    Ok(Op::Apply {
-        callee: index(callee),
-        argument: index(argument),
-        latent: call.ok_or(Failure::InconsistentAnalysis(site))?.latent,
-    })
-}
-
 fn definition(
+    analysis: &Analysis<'_>,
     def: crate::Definition<'_>,
     binding: &Binding,
-    revision: u32,
 ) -> Result<Definition, Failure> {
     let site = || Origin {
-        source: revision,
+        source: analysis.revision(),
         span: def.span.clone(),
     };
     if def.pure.is_some() || def.parameters.len() > 1 {
         return Err(Failure::Unsupported(site()));
     }
     let kind = match (binding.kind, def.parameters) {
-        (BindingKind::Function { parameter: None }, [Parameter::Unit(span)]) => {
+        (BindingKind::Function { .. }, [param]) => {
+            let Some([formal]) = analysis.parameters(binding.id) else {
+                return Err(Failure::InconsistentAnalysis(site()));
+            };
+            let span = match (param, formal.binding) {
+                (Parameter::Unit(span), None) => span,
+                (Parameter::Bind(binder), Some(_)) => &binder.span,
+                _ => return Err(Failure::InconsistentAnalysis(site())),
+            };
             Initializer::Function {
-                parameter: None,
+                parameter: formal.binding,
                 span: span.clone(),
             }
         }
-        (
-            BindingKind::Function {
-                parameter: Some(id),
-            },
-            [Parameter::Bind(b)],
-        ) => Initializer::Function {
-            parameter: Some(id),
-            span: b.span.clone(),
-        },
+        // Direct literals generalize like explicit functions. Groups
+        // preserve the literal facts even with no written formals here.
+        (BindingKind::Function { .. }, []) if analysis.literal_parameters(def.body).is_some() => {
+            return Err(Failure::Unsupported(site()));
+        }
         (BindingKind::Alias(target), []) => Initializer::Alias(target),
         (BindingKind::Value, []) => Initializer::Value,
         _ => return Err(Failure::InconsistentAnalysis(site())),
@@ -143,34 +138,4 @@ fn definition(
         kind,
         body: index(def.body),
     })
-}
-
-#[cfg(test)]
-#[test]
-fn unsupported_stages_are_distinct_from_missing_call_facts() {
-    // The merged checker rejects multiple arguments before IR construction.
-    // Exercise the adapter directly with parser output at that boundary.
-    for (source, unsupported) in [
-        ("let main () = f () ()", true),
-        ("let main () = f ()", false),
-    ] {
-        let file = crate::parse_file(source).unwrap();
-        let body = file.definitions().next().unwrap().body;
-        let Expression::Apply(callee, args) = body.kind() else {
-            panic!()
-        };
-        let site = Origin {
-            source: 8,
-            span: body.span(),
-        };
-        let error = application(callee, args, None, site.clone()).unwrap_err();
-        assert_eq!(
-            error,
-            if unsupported {
-                Failure::Unsupported(site)
-            } else {
-                Failure::InconsistentAnalysis(site)
-            }
-        );
-    }
 }

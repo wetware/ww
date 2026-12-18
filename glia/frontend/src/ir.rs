@@ -1,6 +1,6 @@
 //! Checked expressions before specialization. Only the builder reads syntax
 //! and analysis facts. The committed graph owns all types, rows and uses.
-use crate::types::{BindingId, Graph, Instance, Judgment, Origin, Row};
+use crate::types::{BindingId, Graph, Instance, JoinOperand, Judgment, Origin, Row};
 use crate::Span;
 
 mod build;
@@ -81,7 +81,10 @@ pub(crate) enum Op<'a> {
     Apply {
         callee: Id,
         argument: Id,
-        latent: Row,
+        // Borrow both from the same committed stage. Equal evaluation
+        // rows can have distinct JoinSource::Join occurrences.
+        latent: &'a Row,
+        effect: &'a JoinOperand,
     },
 }
 

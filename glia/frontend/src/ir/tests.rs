@@ -1,13 +1,14 @@
 use super::*;
-use crate::analysis::{analyze, analyze_with_planning, Failure as CheckFailure};
-use crate::types::{JoinSource, Planning, RowExpr, Shape, Slot, Ty};
+use crate::analysis::{analyze_with_planning, Failure as CheckFailure};
+use crate::types::{Join, JoinSource, Planning, RowExpr, Shape, Slot, Ty};
 
+const PLANNERS: [Planning; 2] = [Planning::Guarded, Planning::Full];
 const UNIT: &str = include_str!("../../../../tests/glia/conformance/m1/unit-main.glia");
 const IDENTITY: &str = include_str!("../../tests/fixtures/identity.glia");
 const MERGED: &str = include_str!("../../tests/fixtures/merged-call.glia");
 
 fn check(source: &str, inspect: impl Fn(&Program<'_>)) {
-    for planner in [Planning::Guarded, Planning::Full] {
+    for planner in PLANNERS {
         let mut work = 4096;
         let analysis = analyze_with_planning(source, 19, &mut work, planner).unwrap();
         let ir = Program::build(&analysis, &mut work).unwrap();
@@ -28,18 +29,26 @@ fn check(source: &str, inspect: impl Fn(&Program<'_>)) {
             if let Op::Let(local, _) = node.op {
                 assert_eq!(Some(ir.local(local).binding), fact.binding);
             }
-            if let Some(call) = fact.application {
+            if let Some(mut stages) = analysis.stages(expr) {
+                assert_eq!(stages.len(), 1);
+                let (arg, call) = stages.next().unwrap();
                 let Op::Apply {
                     callee,
                     argument,
                     latent,
+                    effect,
                 } = node.op
                 else {
                     panic!()
                 };
                 assert_eq!(ir.node(callee).judgment, call.callee);
                 assert_eq!(ir.node(argument).judgment, call.argument);
-                assert_eq!(latent, call.latent);
+                assert_eq!(argument.0, arg.index());
+                assert_eq!(node.span, call.span);
+                assert_eq!(node.judgment, call.result);
+                assert_eq!(*latent, call.latent);
+                assert!(std::ptr::eq(effect, &call.effect));
+                assert_eq!(effect.row(), node.judgment.evaluation);
             }
         }
         inspect(&ir);
@@ -61,6 +70,20 @@ impl Program<'_> {
             panic!()
         };
         (self.local(local), tail)
+    }
+
+    // Identify the exact join directly, including its birth stamp.
+    fn applied(&self, id: Id) -> &Join {
+        let Op::Apply { effect, latent, .. } = self.node(id).op else {
+            panic!()
+        };
+        let JoinSource::Join { index, .. } = effect.source() else {
+            panic!()
+        };
+        let join = &self.graph.joins()[index as usize];
+        assert_eq!(join.result, *effect);
+        assert_eq!(join.right.row(), *latent);
+        join
     }
 
     fn shape(&self, ty: Ty) -> Shape {
@@ -218,6 +241,15 @@ fn local_function_captures_the_outer_parameter_before_shadowing() {
                 panic!()
             };
             let (keep, tail) = ir.binding_at(outer.body);
+            let Initializer::Function {
+                parameter: Some(discard),
+                ref span,
+            } = keep.kind
+            else {
+                panic!()
+            };
+            assert_eq!(&ir.source[span.clone()], "_");
+            assert_ne!(discard, x);
             assert_eq!(ir.reference(keep.body).binding, x);
             let (inner, call) = ir.binding_at(tail);
             assert_ne!(x, inner.binding);
@@ -245,7 +277,12 @@ fn merged_arrow_keeps_the_invoked_occurrence_and_its_own_latent_row() {
         };
         let passed = ir.reference(argument);
         let call = ir.node(last);
-        let Op::Apply { callee, latent, .. } = call.op else {
+        let Op::Apply {
+            callee,
+            latent: &latent,
+            ..
+        } = call.op
+        else {
             panic!()
         };
         let invoked = ir.reference(callee);
@@ -261,13 +298,10 @@ fn merged_arrow_keeps_the_invoked_occurrence_and_its_own_latent_row() {
         };
         assert_eq!((winner, latent), (eq.left, eq.right));
         assert_eq!(call.judgment.evaluation, latent);
-        assert!(ir
-            .graph
-            .joins()
-            .iter()
-            .any(|join| join.origin.span == call.span
-                && join.right.source() == JoinSource::Call(invoked.id)
-                && join.right.row() == latent));
+        assert_eq!(
+            ir.applied(last).right.source(),
+            JoinSource::Call(invoked.id)
+        );
     });
 }
 
@@ -279,7 +313,12 @@ fn refined_variable_keeps_the_unknown_row_without_inventing_a_call_link() {
             let [_, use_g, _] = ir.roots() else { panic!() };
             let (_, tail) = ir.binding_at(use_g.body);
             let call = ir.node(tail);
-            let Op::Apply { callee, latent, .. } = call.op else {
+            let Op::Apply {
+                callee,
+                latent: &latent,
+                ..
+            } = call.op
+            else {
                 panic!()
             };
             let instance = ir.reference(callee);
@@ -290,17 +329,75 @@ fn refined_variable_keeps_the_unknown_row_without_inventing_a_call_link() {
                 ir.graph.inspect(latent, &mut 1),
                 Ok(RowExpr::Unknown)
             ));
-            let join = ir
-                .graph
-                .joins()
-                .iter()
-                .rev()
-                .find(|j| j.origin.span == call.span)
-                .unwrap();
-            assert_eq!(join.right.source(), JoinSource::Row);
-            assert_eq!(join.right.row(), latent);
+            assert_eq!(ir.applied(tail).right.source(), JoinSource::Row);
         },
     );
+}
+
+#[test]
+fn equal_rows_keep_distinct_call_occurrences() {
+    check("let f () = () let main () = let _ = f () in f ()", |ir| {
+        let [_, main] = ir.roots() else { panic!() };
+        let (discard, tail) = ir.binding_at(main.body);
+        let first = ir.applied(discard.body);
+        let last = ir.applied(tail);
+        assert_eq!(first.result.row(), last.result.row());
+        assert_ne!(first.result.source(), last.result.source());
+        for id in [discard.body, tail] {
+            let Op::Apply { callee, .. } = ir.node(id).op else {
+                panic!()
+            };
+            assert_eq!(
+                ir.applied(id).right.source(),
+                JoinSource::Call(ir.reference(callee).id)
+            );
+        }
+    });
+}
+
+#[test]
+fn computed_callee_does_not_inherit_the_inner_reference() {
+    check("let id x = x let main () = (id id) ()", |ir| {
+        let [_, main] = ir.roots() else { panic!() };
+        let Op::Apply { callee, .. } = ir.node(main.body).op else {
+            panic!()
+        };
+        let Op::Group(inner) = ir.node(callee).op else {
+            panic!()
+        };
+        assert!(matches!(
+            ir.applied(inner).right.source(),
+            JoinSource::Call(_)
+        ));
+        assert_eq!(ir.applied(main.body).right.source(), JoinSource::Row);
+    });
+}
+
+#[test]
+fn checked_forms_beyond_unary_ir_are_unsupported_even_when_unused() {
+    for (source, unsupported) in [
+        ("let f x y = x let main () = ()", "let f x y = x"),
+        (
+            "let id = func x -> x let main () = ()",
+            "let id = func x -> x",
+        ),
+        (
+            "let id = ((func x -> x)) let main () = ()",
+            "let id = ((func x -> x))",
+        ),
+        ("let main () = (func x -> x) ()", "func x -> x"),
+        ("let id x = x let _ = id id () let main () = ()", "id id ()"),
+    ] {
+        for planner in PLANNERS {
+            let analysis = analyze_with_planning(source, 19, &mut 4096, planner).unwrap();
+            let Some(Failure::Unsupported(site)) = Program::build(&analysis, &mut 4096).err()
+            else {
+                panic!("expected unsupported lowering for {source}")
+            };
+            assert_eq!(site.source, 19);
+            assert_eq!(&source[site.span], unsupported);
+        }
+    }
 }
 
 #[path = "../../tests/fixtures/faults.rs"]
@@ -309,43 +406,47 @@ mod faults;
 #[test]
 fn every_work_cutoff_and_failed_reservation_leave_the_analysis_reusable() {
     for source in [UNIT, IDENTITY, MERGED] {
-        let analysis = analyze(source, 1, &mut 4096).unwrap();
-        let cost = (analysis.bindings().len() + analysis.file().expression_count()) as u32;
-        for mut work in 0..cost {
-            assert_eq!(
-                Program::build(&analysis, &mut work).err(),
-                Some(Failure::WorkLimit)
-            );
-            assert_eq!(work, 0);
-        }
-        for fail in [1, 2, 0] {
-            let mut work = cost;
-            faults::TRIAL.set(Some((0, fail)));
-            let result = Program::build(&analysis, &mut work);
-            let (requests, _) = faults::TRIAL.take().unwrap();
-            assert_eq!(work, 0);
-            if fail == 0 {
-                assert_eq!(requests, 2);
-                assert_eq!(result.unwrap().entry, analysis.entry());
-            } else {
-                assert_eq!(requests, fail);
-                assert_eq!(result.err(), Some(Failure::Allocation));
+        for planner in PLANNERS {
+            let analysis = analyze_with_planning(source, 1, &mut 4096, planner).unwrap();
+            let cost = (analysis.bindings().len() + analysis.file().expression_count()) as u32;
+            for mut work in 0..cost {
+                assert_eq!(
+                    Program::build(&analysis, &mut work).err(),
+                    Some(Failure::WorkLimit)
+                );
+                assert_eq!(work, 0);
             }
+            for fail in [1, 2, 0] {
+                let mut work = cost;
+                faults::TRIAL.set(Some((0, fail)));
+                let result = Program::build(&analysis, &mut work);
+                let (requests, _) = faults::TRIAL.take().unwrap();
+                assert_eq!(work, 0);
+                if fail == 0 {
+                    assert_eq!(requests, 2);
+                    assert_eq!(result.unwrap().entry, analysis.entry());
+                } else {
+                    assert_eq!(requests, fail);
+                    assert_eq!(result.err(), Some(Failure::Allocation));
+                }
+            }
+            println!("{} bytes, {cost} work units", source.len());
         }
-        println!("{} bytes, {cost} work units", source.len());
     }
 }
 
 #[test]
 fn invalid_or_unsupported_unused_initializers_stop_before_ir() {
-    assert!(matches!(
-        analyze("let unused = 42 () let main () = ()", 7, &mut 4096),
-        Err(CheckFailure::NotCallable(_))
-    ));
-    assert!(matches!(
-        analyze("let main () = let _ = 1 + 1 in ()", 7, &mut 4096),
-        Err(CheckFailure::Unsupported(_))
-    ));
+    for planner in PLANNERS {
+        assert!(matches!(
+            analyze_with_planning("let unused = 42 () let main () = ()", 7, &mut 4096, planner),
+            Err(CheckFailure::NotCallable(_))
+        ));
+        assert!(matches!(
+            analyze_with_planning("let main () = let _ = 1 + 1 in ()", 7, &mut 4096, planner),
+            Err(CheckFailure::Unsupported(_))
+        ));
+    }
 }
 
 #[test]
@@ -356,13 +457,15 @@ fn deep_and_wide_programs_build_and_drop_on_a_small_stack() {
             let deep = format!("let main () = {}()", "let _ = () in ".repeat(6000));
             let wide = format!("let main () = () {}", "let _ = 42 ".repeat(6000));
             for (src, roots) in [(deep, 1), (wide, 6001)] {
-                let mut work = 1_000_000;
-                let analysis = analyze(&src, 1, &mut work).unwrap();
-                let ir = Program::build(&analysis, &mut work).unwrap();
-                assert_eq!(ir.roots().len(), roots);
-                assert_eq!(ir.definitions.len(), 6001);
-                assert_eq!(ir.roots()[0].binding, ir.entry);
-                assert!(ir.definitions[1..].iter().all(|d| d.discard));
+                for planner in PLANNERS {
+                    let mut work = 1_000_000;
+                    let analysis = analyze_with_planning(&src, 1, &mut work, planner).unwrap();
+                    let ir = Program::build(&analysis, &mut work).unwrap();
+                    assert_eq!(ir.roots().len(), roots);
+                    assert_eq!(ir.definitions.len(), 6001);
+                    assert_eq!(ir.roots()[0].binding, ir.entry);
+                    assert!(ir.definitions[1..].iter().all(|d| d.discard));
+                }
             }
         })
         .unwrap()
