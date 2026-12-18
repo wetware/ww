@@ -8,10 +8,12 @@ use std::ops::Range;
 
 mod correspondence;
 mod factoring;
+mod joins;
 use correspondence::Bases;
 pub use correspondence::{Correspondence, Mapping, Obligation, Slot};
 use factoring::Omissions;
 pub use factoring::SchemeStats;
+pub use joins::{Identity, Join, JoinOperand, JoinSource};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingId {
@@ -41,6 +43,7 @@ pub enum Initializer {
 pub struct Declaration {
     birth: u32,
     depth: usize,
+    joins: u32,
     uses: usize,
     types: usize,
     rows: usize,
@@ -68,6 +71,7 @@ pub struct ReplayEvidence {
 }
 
 struct Binding {
+    joins: Range<u32>,
     id: BindingId,
     origin: Origin,
     original: BindingId,
@@ -102,11 +106,13 @@ pub(super) struct Store {
     types: Vec<(Ty, Shape)>,
     rows: Vec<Row>,
     omitted: Vec<u32>,
+    joins: Vec<Join>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Mark {
     omitted: usize,
+    joins: usize,
     bindings: usize,
     uses: usize,
     types: usize,
@@ -117,6 +123,7 @@ impl Store {
     pub(super) fn mark(&self) -> Mark {
         Mark {
             omitted: self.omitted.len(),
+            joins: self.joins.len(),
             bindings: self.bindings.len(),
             uses: self.uses.len(),
             types: self.types.len(),
@@ -128,6 +135,7 @@ impl Store {
         self.bindings.truncate(mark.bindings);
         self.uses.truncate(mark.uses);
         self.omitted.truncate(mark.omitted);
+        self.joins.truncate(mark.joins);
         self.types.truncate(mark.types);
         self.rows.truncate(mark.rows);
     }
@@ -223,6 +231,7 @@ impl Transaction<'_> {
             Ok(Declaration {
                 birth: tx.birth,
                 depth: tx.depth,
+                joins: tx.graph.schemes.joins.len() as u32,
                 uses: tx.graph.schemes.uses.len(),
                 types: tx.graph.nodes.len(),
                 rows: tx.graph.rows.len(),
@@ -248,12 +257,13 @@ impl Transaction<'_> {
             tx.depth -= 1;
             tx.node(rhs.ty)?;
             tx.row(rhs.evaluation)?;
+            let joins = start.joins..tx.graph.schemes.joins.len() as u32;
             let plan = if kind == Initializer::Function {
                 Some(tx.plan(start, rhs)?)
             } else {
                 None
             };
-            tx.bind(rhs, origin.into(), plan, None)
+            tx.bind(rhs, origin.into(), plan, None, joins)
         })
     }
 
@@ -268,7 +278,13 @@ impl Transaction<'_> {
             let ty = tx.graph.schemes.binding(target)?.judgment.ty;
             let origin = origin.into();
             let evaluation = tx.concrete([], origin.clone())?;
-            tx.bind(Judgment { ty, evaluation }, origin, None, Some(target))
+            tx.bind(
+                Judgment { ty, evaluation },
+                origin,
+                None,
+                Some(target),
+                0..0,
+            )
         })
     }
 
@@ -278,6 +294,7 @@ impl Transaction<'_> {
         origin: Origin,
         plan: Option<Plan>,
         alias_of: Option<BindingId>,
+        joins: Range<u32>,
     ) -> Result<BindingId, Error> {
         let store = &mut self.graph.schemes;
         if store.bindings.len() == MAX_NODES {
@@ -294,6 +311,7 @@ impl Transaction<'_> {
         push(
             &mut store.bindings,
             Binding {
+                joins,
                 id,
                 origin,
                 original,
@@ -487,6 +505,7 @@ impl Transaction<'_> {
                     equalities: eq..tx.graph.constraints.len(),
                 },
             )?;
+            tx.stats.uses += 1;
             Ok(instance)
         })
     }
@@ -499,6 +518,8 @@ impl Transaction<'_> {
             if plan.omit.row(&self.graph.schemes, index) {
                 self.step()?;
                 self.stats.removed_rows += 1;
+                let original = self.graph.schemes.rows[index];
+                self.stats.omitted_unknowns += u32::from(self.row(original)?.unknown());
                 continue;
             }
             let row = self.graph.schemes.rows[index];

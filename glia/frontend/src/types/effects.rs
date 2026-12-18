@@ -115,6 +115,10 @@ impl EffectRow {
         }
     }
 
+    pub(super) fn unknown(&self) -> bool {
+        matches!(self.kind, Kind::Unknown)
+    }
+
     pub(super) fn fixed(&self) -> bool {
         matches!(self.kind, Kind::Fixed(..))
     }
@@ -221,7 +225,11 @@ impl Transaction<'_> {
     }
 
     pub fn unknown(&mut self) -> Result<Row, Error> {
-        self.attempt(|tx| tx.add_row(Kind::Unknown))
+        self.attempt(|tx| {
+            let row = tx.add_row(Kind::Unknown)?;
+            tx.stats.unknowns += 1;
+            Ok(row)
+        })
     }
 
     /// The graph owns the complete label vocabulary, including declarations
@@ -275,11 +283,15 @@ impl Transaction<'_> {
         )
     }
 
+    /// Construct an inspectable binary expression, including during replay.
+    /// For accumulating effects with separate occurrence evidence see `join`.
     pub fn union(&mut self, a: Row, b: Row, origin: impl Into<Origin>) -> Result<Row, Error> {
         self.attempt(|tx| {
             tx.row(a)?;
             tx.row(b)?;
-            tx.add_row(Kind::Union(a.index, b.index, origin.into()))
+            let row = tx.add_row(Kind::Union(a.index, b.index, origin.into()))?;
+            tx.stats.physical_unions += 1;
+            Ok(row)
         })
     }
 

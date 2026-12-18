@@ -8,8 +8,8 @@ pub use effects::{
     MAX_LABELS, MAX_LABEL_BYTES, MAX_ROWS,
 };
 pub use schemes::{
-    BindingId, Correspondence, Declaration, Initializer, Instance, InstanceId, Mapping, Obligation,
-    ReplayEvidence, SchemeStats, Slot,
+    BindingId, Correspondence, Declaration, Identity, Initializer, Instance, InstanceId, Join,
+    JoinOperand, JoinSource, Mapping, Obligation, ReplayEvidence, SchemeStats, Slot,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 

@@ -6,6 +6,13 @@ use crate::types::{MAX_EQUALITIES, MAX_ROWS};
 /// the transitive expansion of nested uses.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SchemeStats {
+    pub uses: u32,
+    pub unknowns: u32,
+    pub omitted_unknowns: u32,
+    pub physical_unions: u32,
+    pub empty_left: u32,
+    pub empty_right: u32,
+    pub identical: u32,
     pub planning: u32,
     pub classification: u32,
     pub scratch: u32,

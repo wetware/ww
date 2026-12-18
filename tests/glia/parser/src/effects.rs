@@ -1,7 +1,7 @@
 //! Exercise commit, propagation, failure and retry in one ordinary Cell.
 use glia_frontend::types::{
-    Error, Graph, Initializer, Judgment, Mapping, RowExpr, Shape::*, Slot, MAX_EQUALITIES,
-    MAX_NODES, MAX_ROWS,
+    Error, Graph, Identity, Initializer, JoinSource, Judgment, Mapping, RowExpr, Shape::*, Slot,
+    MAX_EQUALITIES, MAX_NODES, MAX_ROWS,
 };
 
 #[path = "../../../../glia/frontend/tests/fixtures/families.rs"]
@@ -11,7 +11,7 @@ const WORK: u32 = 1 << 21;
 
 /// Run the native graph fixtures unchanged. Sample retained requests after
 /// commit or rollback while the graph still owns its backing buffers.
-pub fn measure(case: &str, reference: bool) -> (u32, usize, usize, &'static str) {
+pub fn measure(case: &str, mode: u8) -> (u32, usize, usize, &'static str) {
     use families::Family::*;
     let family = match case {
         "residual" => Residual,
@@ -28,7 +28,7 @@ pub fn measure(case: &str, reference: bool) -> (u32, usize, usize, &'static str)
     };
     let limit = family.budget();
     let before = super::LIVE.load(super::Relaxed);
-    let mut graph = if reference {
+    let mut graph = if matches!(mode, b'A' | b'C') {
         Graph::reference()
     } else {
         Graph::default()
@@ -36,7 +36,7 @@ pub fn measure(case: &str, reference: bool) -> (u32, usize, usize, &'static str)
     let mut work = limit;
     let mut depth = 0;
     let mut tx = graph.begin(&mut work).unwrap();
-    let build = families::run(&mut tx, family, &mut depth);
+    let build = families::run(&mut tx, family, &mut depth, matches!(mode, b'C' | b'D'));
     let result = tx.commit();
     if build.is_err() {
         assert_eq!(build, result);
@@ -193,6 +193,126 @@ pub fn run(case: &str) -> Result<u32, Error> {
                 }
             }
             tx.commit()?;
+        }
+        "identities" => {
+            // Refuse the first occurrence record, then reuse the rolled-back
+            // empty row's slot. Even a discarded operand needs a valid stamp.
+            let stale = tx.concrete([], 1..2)?;
+            super::FAIL_NEXT.store(true, super::Relaxed);
+            assert!(matches!(tx.join(stale, a, 2..3), Err(Error::Allocation)));
+            assert_eq!(tx.commit(), Err(Error::Allocation));
+            assert!(graph.joins().is_empty());
+            let mut tx = graph.begin(&mut work)?;
+            let empty = tx.concrete([], 1..2)?;
+            tx.commit()?;
+            let mut tx = graph.begin(&mut work)?;
+            assert!(matches!(
+                tx.join(empty, stale, 2..3),
+                Err(Error::InvalidHandle)
+            ));
+            assert_eq!(tx.commit(), Err(Error::InvalidHandle));
+            let mut exhausted = 0;
+            let mut tx = graph.begin(&mut exhausted)?;
+            assert!(matches!(tx.join(empty, a, 2..3), Err(Error::WorkLimit)));
+            assert_eq!(tx.commit(), Err(Error::WorkLimit));
+            assert!(graph.joins().is_empty());
+
+            let mut tx = graph.begin(&mut work)?;
+            let start = tx.declaration()?;
+            let hidden = tx.unknown()?;
+            let private = tx.join(hidden, hidden, 2..3)?;
+            tx.pure(private.row(), 3..4)?;
+            let latent = tx.unknown()?;
+            let rows = tx.row_count();
+            let left = tx.join(empty, latent, 4..5)?;
+            let right = tx.join(left, empty, 4..5)?;
+            assert_eq!((left.row(), right.row()), (latent, latent));
+            assert_eq!(tx.row_count(), rows);
+            tx.pure(right.row(), 5..6)?;
+            let ty = tx.alloc(Arrow {
+                argument: unit,
+                latent: right.row(),
+                result: unit,
+            })?;
+            let binding = tx.freeze(
+                start,
+                Initializer::Function,
+                Judgment {
+                    ty,
+                    evaluation: empty,
+                },
+                1..6,
+            )?;
+            let start = tx.declaration()?;
+            let alias = tx.alias(binding, 6..7)?;
+            let child = tx.instantiate(alias, 7..8)?;
+            let call = tx.call_effect(child.id)?;
+            assert_eq!(call.source(), JoinSource::Call(child.id));
+            let parent = tx.join(call, empty, 7..8)?;
+            let ty = tx.alloc(Arrow {
+                argument: unit,
+                latent: parent.row(),
+                result: unit,
+            })?;
+            let wrapper = tx.freeze(
+                start,
+                Initializer::Function,
+                Judgment {
+                    ty,
+                    evaluation: empty,
+                },
+                6..8,
+            )?;
+            let outer = tx.instantiate(wrapper, 8..9)?;
+            let Arrow { latent: fresh, .. } = tx.resolve(outer.ty)?.1 else {
+                panic!("missing wrapper arrow")
+            };
+            tx.commit()?;
+            assert_eq!(graph.joins().len(), 4);
+            assert_eq!(graph.joins()[2].left, left);
+            assert_eq!(graph.joins()[2].right.row(), empty);
+            assert_ne!(left, right);
+            let mut view = graph.correspondence(child.id, &mut work)?;
+            assert_eq!(view.row_slot(hidden)?, Some(Slot::Removed));
+            let mut seen = 0;
+            view.joins(|join, uses, equations| {
+                let (rule, result, at) = [
+                    (Identity::Identical, private, 0),
+                    (Identity::EmptyLeft, left, 1),
+                    (Identity::EmptyRight, right, 1),
+                ][seen];
+                assert_eq!(join.identity, Some(rule));
+                assert_eq!(join.result, result);
+                assert_eq!((uses, equations), (0, at));
+                seen += 1;
+            })?;
+            assert_eq!(seen, 3);
+            let mut path = 0;
+            let mut view = graph.correspondence(outer.id, &mut work)?;
+            view.joins(|join, uses, equations| {
+                assert_eq!((uses, equations), (1, 1));
+                assert_eq!((join.left, join.result), (call, parent));
+                seen += 1;
+            })?;
+            assert_eq!(seen, 4);
+            assert!(view.trace(0, |edge| {
+                assert!(edge.pin);
+                assert_eq!(edge.instance.id, [outer.id, child.id][path]);
+                assert_eq!(edge.ordinal, path);
+                path += 1;
+            })?);
+            assert_eq!(path, 2);
+            let mut tx = graph.begin(&mut work)?;
+            tx.equal(fresh, output, 9..10)?;
+            let Err(Error::Conflict(proof)) = tx.commit() else {
+                panic!("lost nested pin")
+            };
+            assert_eq!(proof.label.name(), "output");
+            assert_eq!(proof.required.span, 0..1);
+            assert_eq!(proof.primary.span, 9..10);
+            let pin = proof.pin().unwrap();
+            assert_eq!(pin.origin.span, 5..6);
+            assert_eq!(pin.replay.as_ref().unwrap().instance, outer.id);
         }
         "factoring" => {
             let mark = tx.declaration()?;

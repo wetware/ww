@@ -37,55 +37,108 @@ unsafe impl GlobalAlloc for Requests {
     }
 }
 
-fn measure(family: Family, reference: bool) -> Result<usize, Error> {
+// Independent arithmetic over fixture fan-out. Count only complete calls.
+// A failing instantiate can leave partial physical rows before rollback.
+// In these fixtures all direct joins in a layer follow its calls.
+fn occurrences(family: Family, level: usize, mut uses: u32, failed: bool) -> (u64, u64) {
+    let (mut direct, mut logical, mut previous) = (0, 0, 0);
+    for i in 0..=level {
+        let (calls, joins) = match (family, i) {
+            (Residual, 0) => (0, 2),
+            (Purity, 0) => (0, 4),
+            (Input, 0) => (0, 2),
+            (Input, 4) => (0, 1),
+            (Input, _) => (32, 32),
+            (Unary(n), _) if i < n => (0, 1),
+            (Unary(_), _) | (Neutral, 15) | (Pins, 17) => (1, 2),
+            (_, 0) => (0, 0),
+            (Purity, _) => (5, 0),
+            (Residual | Private(_), _) => (2, 0),
+            (Neutral | Pins, _) => (2, 2),
+        };
+        let completed = uses.min(calls);
+        uses -= completed;
+        let interrupted = i == level && failed;
+        assert_eq!(completed < calls, interrupted);
+        let local = if interrupted { 0 } else { joins };
+        previous = local + u64::from(completed) * previous;
+        logical += previous;
+        direct += local;
+    }
+    assert_eq!(uses, 0);
+    (direct, logical)
+}
+
+fn measure(family: Family, mode: char) -> Result<usize, Error> {
+    let identities = matches!(mode, 'C' | 'D');
+    let factoring = matches!(mode, 'B' | 'D');
     let mut work = family.budget();
     let mut level = 0;
     BYTES.set(Some((0, 0)));
-    let mut graph = if reference {
-        Graph::reference()
-    } else {
+    let mut graph = if factoring {
         Graph::default()
+    } else {
+        Graph::reference()
     };
     let mut tx = graph.begin(&mut work)?;
-    let result = run(&mut tx, family, &mut level);
+    let result = run(&mut tx, family, &mut level, identities);
     let stats = tx.scheme_stats();
     let rows = tx.row_count();
     let equations = tx.constraints().len();
     let verdict = tx.commit();
     let (retained, peak) = BYTES.take().unwrap();
-    println!("{family:?} reference={reference} level={level} rows={rows} eq={equations} work={} peak={peak} retained={retained} {verdict:?} {stats:?}", family.budget()-work);
+    let (direct, logical) = occurrences(family, level, stats.uses, verdict.is_err());
+    println!("{family:?} mode={mode} level={level} direct={direct} logical={logical} rows={rows} eq={equations} work={} peak={peak} retained={retained} {verdict:?} {stats:?}", family.budget()-work);
     assert_eq!(verdict, result);
-    let (expected_level, expected_rows, expected_eq) = match family {
-        Residual => (13, MAX_ROWS, 49094),
-        Purity => (6, MAX_ROWS, 24593),
-        Neutral => (15, MAX_ROWS, 0),
-        Input => (3, MAX_ROWS, 0),
-        Pins => (15, MAX_ROWS, 32752),
-        Unary(n) => (n, n + 5, 0),
-        Private(n) if !reference => (n, 3, 1),
-        Private(12) => (12, 8193, 8191),
-        Private(_) => (15, MAX_ROWS, 49151),
-    };
-    assert_eq!(
-        (level, rows, equations),
-        (expected_level, expected_rows, expected_eq)
-    );
-    if expected_rows == MAX_ROWS {
-        assert_eq!(verdict, Err(Error::RowLimit));
-        assert!(graph.constraints().is_empty());
+    let folded = u64::from(stats.empty_left + stats.empty_right + stats.identical);
+    if identities && matches!(family, Neutral | Unary(_) | Input) {
+        assert_eq!(folded, direct);
+        assert_eq!(stats.physical_unions, 0);
+    } else if identities && family == Pins {
+        assert_eq!(folded * 2, direct);
     } else {
-        verdict?;
-        assert_eq!(graph.constraints().len(), equations);
+        assert_eq!(folded, 0);
+        if verdict.is_ok() {
+            assert_eq!(logical, u64::from(stats.physical_unions));
+        } else {
+            assert!(logical <= u64::from(stats.physical_unions));
+        }
     }
-    let skips = if !reference && matches!(family, Private(_)) {
+    let skips = if factoring && matches!(family, Private(_)) {
         2
     } else {
         0
     };
     assert_eq!(
-        (stats.removed_rows, stats.removed_equalities),
-        (skips, skips)
+        (
+            stats.removed_rows,
+            stats.removed_equalities,
+            stats.omitted_unknowns
+        ),
+        (skips, skips, skips)
     );
+    if verdict.is_err() {
+        assert!(graph.constraints().is_empty());
+        assert!(graph.joins().is_empty());
+    } else {
+        assert_eq!(graph.constraints().len(), equations);
+        assert_eq!(
+            graph.joins().len() as u64,
+            if identities { direct } else { 0 }
+        );
+    }
+    match family {
+        Unary(_) | Private(12) => verdict?,
+        Private(_) if factoring => verdict?,
+        Neutral | Input if identities => verdict?,
+        _ => {
+            assert_eq!(verdict, Err(Error::RowLimit));
+            assert_eq!(rows, MAX_ROWS);
+        }
+    }
+    if factoring && matches!(family, Private(_)) {
+        assert_eq!((equations, stats.unknowns), (1, 1));
+    }
     Ok(peak)
 }
 
@@ -100,8 +153,8 @@ fn lincoln_expansion_limits_are_not_language_rejections() -> Result<(), Error> {
     ] {
         assert_eq!(src.len(), len);
         glia_frontend::parse_file(src).unwrap();
-        for reference in [true, false] {
-            measure(family, reference)?;
+        for mode in ['A', 'B', 'C', 'D'] {
+            measure(family, mode)?;
         }
     }
     for n in [256, 512, 1024] {
@@ -111,8 +164,8 @@ fn lincoln_expansion_limits_are_not_language_rejections() -> Result<(), Error> {
         }
         src.push_str("let main () = perform IO::write_i32 (tok1 41)");
         glia_frontend::parse_file(&src).unwrap();
-        for reference in [true, false] {
-            measure(Unary(n), reference)?;
+        for mode in ['A', 'B', 'C', 'D'] {
+            measure(Unary(n), mode)?;
         }
     }
     Ok(())
@@ -120,12 +173,68 @@ fn lincoln_expansion_limits_are_not_language_rejections() -> Result<(), Error> {
 
 #[test]
 fn private_growth_stays_bounded_across_doubling() -> Result<(), Error> {
-    measure(Private(12), true)?;
-    measure(Private(24), true)?;
-    let short = measure(Private(12), false)?;
-    let deep = measure(Private(24), false)?;
-    // Doubling nesting multiplies logical pin copies by over 4096.
-    // Include all correspondence and allocator growth in the comparison.
-    assert!(deep <= 4 * short);
+    for mode in ['A', 'B', 'C', 'D'] {
+        let short = measure(Private(12), mode)?;
+        let deep = measure(Private(24), mode)?;
+        if matches!(mode, 'B' | 'D') {
+            // Doubling nesting multiplies logical pin copies by over 4096.
+            // Include all correspondence and allocator growth in the comparison.
+            assert!(deep <= 4 * short);
+        }
+    }
+    Ok(())
+}
+
+// Compare smaller chains on which every policy reaches a decision. Probe
+// the last wrapper directly, even where the command never calls it.
+#[test]
+fn reduced_chains_keep_their_exact_latent_sets() -> Result<(), Error> {
+    for family in [Neutral, Input, Pins] {
+        for mode in ['A', 'B', 'C', 'D'] {
+            let mut graph = if matches!(mode, 'A' | 'C') {
+                Graph::reference()
+            } else {
+                Graph::default()
+            };
+            let mut work = family.budget();
+            let mut tx = graph.begin(&mut work)?;
+            let binding = families::unary(&mut tx, 3, family, &mut 0, matches!(mode, 'C' | 'D'))?;
+            let instance = tx.instantiate(binding, 20..21)?;
+            let ty = instance.ty;
+            let Shape::Arrow { latent, .. } = tx.resolve(ty)?.1 else {
+                panic!("expected arrow")
+            };
+            tx.commit()?;
+            for input in [false, true] {
+                let mut tx = graph.begin(&mut work)?;
+                let expected = tx.concrete(input.then_some(("input", None)), 21..22)?;
+                tx.equal(latent, expected, 22..23)?;
+                if input == (family == Input) {
+                    tx.probe()?;
+                } else {
+                    let Err(Error::Conflict(proof)) = tx.probe() else {
+                        panic!("missing conflict")
+                    };
+                    assert_eq!(proof.label.name(), "input");
+                    assert_eq!(proof.required.span, if input { 21..22 } else { 2..3 });
+                    assert_eq!(proof.primary.span, 22..23);
+                    if family == Pins {
+                        let pin = proof.pin().expect("lost explicit restriction");
+                        assert_eq!(pin.origin.span, 4..5);
+                        assert!(!pin.multiple);
+                        let replay = pin.replay.as_ref().unwrap();
+                        assert_eq!(replay.instance, instance.id);
+                        assert_eq!(replay.usage.span, 20..21);
+                        assert_eq!(replay.original, pin.origin);
+                        assert_eq!((replay.binding, replay.declaration), (binding, binding));
+                        assert_eq!(proof.absence[0].replay, pin.replay);
+                    } else {
+                        assert_eq!(proof.pin(), None);
+                        assert_eq!(proof.absence[0].replay, None);
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }

@@ -42,7 +42,20 @@ fn parts(tx: &mut Transaction<'_>, ty: Ty) -> Result<(Ty, Row, Ty), Error> {
     Ok((argument, latent, result))
 }
 
-fn check_use(mut graph: Graph, alias: bool, wrapper: bool, links: usize) -> Result<(), Error> {
+#[derive(Clone, Copy)]
+enum Construction {
+    Original,
+    Binary,
+    Joined,
+}
+
+fn check_use(
+    mut graph: Graph,
+    alias: bool,
+    wrapper: bool,
+    links: usize,
+    mode: Construction,
+) -> Result<(), Error> {
     let mut work = 100_000;
     let mut tx = graph.begin(&mut work)?;
     let unit = tx.alloc(Unit)?;
@@ -71,6 +84,17 @@ fn check_use(mut graph: Graph, alias: bool, wrapper: bool, links: usize) -> Resu
         tx.equal(next, latent, site(0, "w ()"))?;
         latent = next;
     }
+    latent = match mode {
+        Construction::Original => latent,
+        Construction::Binary => {
+            let left = tx.union(evaluation, latent, site(0, "w ()"))?;
+            tx.union(left, left, site(0, "w ()"))?
+        }
+        Construction::Joined => {
+            let left = tx.join(evaluation, latent, site(0, "w ()"))?;
+            tx.join(left, left, site(0, "w ()"))?.row()
+        }
+    };
     let ty = arrow(&mut tx, unit, latent, unit)?;
     let h = function(&mut tx, start, ty, "h () =")?;
 
@@ -79,7 +103,14 @@ fn check_use(mut graph: Graph, alias: bool, wrapper: bool, links: usize) -> Resu
     let hidden = tx.unknown()?;
     tx.pure(hidden, site(0, "!pure"))?;
     let effect = tx.unknown()?;
-    tx.pure(effect, site(0, "!pure"))?;
+    let endpoint = match mode {
+        Construction::Original => effect,
+        Construction::Binary => tx.union(effect, evaluation, site(0, "f ()"))?,
+        Construction::Joined => tx
+            .join_constraint(effect, evaluation, site(0, "f ()"))?
+            .row(),
+    };
+    tx.pure(endpoint, site(0, "!pure"))?;
     let callback = arrow(&mut tx, unit, effect, unit)?;
     let result = arrow(&mut tx, callback, effect, unit)?;
     let ty = arrow(&mut tx, unit, evaluation, result)?;
@@ -206,9 +237,15 @@ fn check_use(mut graph: Graph, alias: bool, wrapper: bool, links: usize) -> Resu
 fn pin_survives_writer_replay_and_truncation() -> Result<(), Error> {
     for alias in [false, true] {
         for policy in [Graph::reference, Graph::default] {
-            check_use(policy(), alias, false, 0)?;
-            check_use(policy(), alias, true, 0)?;
-            check_use(policy(), alias, true, 24)?;
+            for mode in [
+                Construction::Original,
+                Construction::Binary,
+                Construction::Joined,
+            ] {
+                check_use(policy(), alias, false, 0, mode)?;
+                check_use(policy(), alias, true, 0, mode)?;
+                check_use(policy(), alias, true, 24, mode)?;
+            }
         }
     }
     Ok(())

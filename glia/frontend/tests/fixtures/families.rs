@@ -21,14 +21,21 @@ impl Family {
     }
 }
 
-pub fn run(tx: &mut Transaction<'_>, family: Family, depth: &mut usize) -> Result<(), Error> {
+pub fn run(
+    tx: &mut Transaction<'_>,
+    family: Family,
+    depth: &mut usize,
+    identities: bool,
+) -> Result<(), Error> {
     match family {
-        Family::Residual | Family::Purity => wrappers(tx, family == Family::Purity, depth),
+        Family::Residual | Family::Purity => {
+            wrappers(tx, family == Family::Purity, depth, identities)
+        }
         Family::Private(levels) => private(tx, levels, depth),
-        Family::Unary(n) => unary(tx, n, family, depth),
-        Family::Input => unary(tx, 4, family, depth),
-        Family::Neutral => unary(tx, 15, family, depth),
-        Family::Pins => unary(tx, 17, family, depth),
+        Family::Unary(n) => unary(tx, n, family, depth, identities).map(|_| ()),
+        Family::Input => unary(tx, 4, family, depth, identities).map(|_| ()),
+        Family::Neutral => unary(tx, 15, family, depth, identities).map(|_| ()),
+        Family::Pins => unary(tx, 17, family, depth, identities).map(|_| ()),
     }
 }
 
@@ -59,14 +66,62 @@ fn private(tx: &mut Transaction<'_>, levels: usize, depth: &mut usize) -> Result
     Ok(())
 }
 
+// Only direct construction varies. Carry the preceding occurrence into
+// the next join instead of discarding it when the physical result is shared.
+fn join(
+    tx: &mut Transaction<'_>,
+    identities: bool,
+    a: impl Into<JoinOperand>,
+    b: impl Into<JoinOperand>,
+    at: std::ops::Range<usize>,
+) -> Result<JoinOperand, Error> {
+    let (a, b) = (a.into(), b.into());
+    if identities {
+        tx.join(a, b, at)
+    } else {
+        Ok(tx.union(a.row(), b.row(), at)?.into())
+    }
+}
+
+fn endpoint(
+    tx: &mut Transaction<'_>,
+    identities: bool,
+    a: impl Into<JoinOperand>,
+    b: impl Into<JoinOperand>,
+    at: std::ops::Range<usize>,
+) -> Result<JoinOperand, Error> {
+    if identities {
+        tx.join_constraint(a, b, at)
+    } else {
+        Ok(tx.union(a.into().row(), b.into().row(), at)?.into())
+    }
+}
+
+// All unary calls in these controls consume exactly one arrow.
+fn call(
+    tx: &mut Transaction<'_>,
+    identities: bool,
+    binding: BindingId,
+) -> Result<(Ty, JoinOperand, Ty), Error> {
+    let instance = tx.instantiate(binding, 1..2)?;
+    let (argument, latent, result) = parts(tx, instance.ty)?;
+    let operand = if identities {
+        tx.call_effect(instance.id)?
+    } else {
+        latent.into()
+    };
+    Ok((argument, operand, result))
+}
+
 // Reproduce the graph calls of Lincoln's unary client, including empty
 // joins. Allocate all callees before checking arguments, then unwind.
-fn unary(
+pub fn unary(
     tx: &mut Transaction<'_>,
     count: usize,
     family: Family,
     depth: &mut usize,
-) -> Result<(), Error> {
+    identities: bool,
+) -> Result<BindingId, Error> {
     let int = tx.alloc(I32)?;
     let unit = tx.alloc(Unit)?;
     let empty = tx.concrete([], 0..0)?;
@@ -80,35 +135,40 @@ fn unary(
             Family::Unary(_) => {
                 tx.unify(int, x, 0..1)?;
                 tx.unify(int, int, 1..2)?;
-                (int, tx.union(empty, empty, 2..3)?)
+                (int, join(tx, identities, empty, empty, 2..3)?.row())
             }
             Family::Input if level == 0 => {
                 tx.unify(int, x, 0..1)?;
                 tx.unify(unit, unit, 1..2)?;
                 let input = tx.concrete([("input", None)], 2..3)?;
-                let read = tx.union(input, empty, 3..4)?;
+                let read = join(tx, identities, input, empty, 3..4)?;
                 tx.unify(int, int, 4..5)?;
-                (int, tx.union(empty, read, 5..6)?)
+                (int, join(tx, identities, empty, read, 5..6)?.row())
             }
             _ if level == 0 => (x, empty),
             _ => {
                 let copies = if family == Family::Input { 32 } else { 2 };
-                let mut calls = [(unit, empty, unit); 32];
-                for call in &mut calls[..copies] {
-                    let ty = tx.instantiate(previous.unwrap(), 1..2)?.ty;
-                    *call = parts(tx, ty)?;
+                let mut calls = [(unit, JoinOperand::from(empty), unit); 32];
+                for target in &mut calls[..copies] {
+                    *target = call(tx, identities, previous.unwrap())?;
                 }
                 let mut arg = x;
-                let mut row = empty;
-                for &(argument, latent, result) in calls[..copies].iter().rev() {
+                let mut row = JoinOperand::from(empty);
+                for (i, &(argument, latent, result)) in calls[..copies].iter().enumerate().rev() {
                     tx.unify(argument, arg, 2..3)?;
                     arg = result;
-                    row = tx.union(latent, row, 3..4)?;
+                    // Preserve the pin's own endpoint. Using the fixed empty
+                    // here can remove the selected pin from the conflict.
+                    row = if family == Family::Pins && i == 0 {
+                        endpoint(tx, identities, latent, row, 3..4)?
+                    } else {
+                        join(tx, identities, latent, row, 3..4)?
+                    };
                 }
                 if family == Family::Pins {
-                    tx.pure(row, 4..5)?;
+                    tx.pure(row.row(), 4..5)?;
                 }
-                (arg, row)
+                (arg, row.row())
             }
         };
         let ty = arrow(tx, x, latent, result)?;
@@ -134,16 +194,15 @@ fn unary(
     *depth = count;
     let mark = tx.declaration()?;
     let (result, row) = if let Some(binding) = main_call {
-        let ty = tx.instantiate(binding, 1..2)?.ty;
-        let (argument, latent, result) = parts(tx, ty)?;
+        let (argument, latent, result) = call(tx, identities, binding)?;
         tx.unify(argument, int, 2..3)?;
-        (result, tx.union(latent, empty, 3..4)?)
+        (result, join(tx, identities, latent, empty, 3..4)?)
     } else {
-        (int, empty)
+        (int, empty.into())
     };
     tx.unify(int, result, 4..5)?;
     let output = tx.concrete([("output", None)], 5..6)?;
-    let latent = tx.union(output, row, 6..7)?;
+    let latent = join(tx, identities, output, row, 6..7)?.row();
     tx.unify(unit, unit, 7..8)?;
     let ty = arrow(tx, unit, latent, unit)?;
     tx.freeze(
@@ -155,7 +214,7 @@ fn unary(
         },
         0..8,
     )?;
-    Ok(())
+    Ok(previous.unwrap())
 }
 
 fn arrow(tx: &mut Transaction<'_>, argument: Ty, latent: Row, result: Ty) -> Result<Ty, Error> {
@@ -180,7 +239,12 @@ fn parts(tx: &mut Transaction<'_>, ty: Ty) -> Result<(Ty, Row, Ty), Error> {
 
 // Hand-built effect graphs for the original two fixtures. Use two staged
 // latent rows as the ordered A,B interface. Omit syntax and call lowering.
-fn wrappers(tx: &mut Transaction<'_>, pins: bool, depth: &mut usize) -> Result<(), Error> {
+fn wrappers(
+    tx: &mut Transaction<'_>,
+    pins: bool,
+    depth: &mut usize,
+    identities: bool,
+) -> Result<(), Error> {
     let unit = tx.alloc(Unit)?;
     let evaluation = tx.concrete([], 0..1)?;
     let mut previous = None;
@@ -205,18 +269,19 @@ fn wrappers(tx: &mut Transaction<'_>, pins: bool, depth: &mut usize) -> Result<(
                 tx.equal(right, y, 3..4)?;
             }
         } else if pins {
-            let mut body = a;
-            for r in [b, a, b, a] {
-                body = tx.union(body, r, 4..5)?;
+            let mut body = JoinOperand::from(a);
+            for r in [b, a, b] {
+                body = join(tx, identities, body, r, 4..5)?;
             }
-            tx.pure(body, 5..6)?;
+            body = endpoint(tx, identities, body, a, 4..5)?;
+            tx.pure(body.row(), 5..6)?;
         } else {
             let h = tx.unknown()?;
             let output = tx.concrete([("output", None)], 6..7)?;
-            let ah = tx.union(a, h, 7..8)?;
-            let hb = tx.union(h, b, 8..9)?;
-            tx.equal(ah, output, 9..10)?;
-            tx.equal(hb, b, 10..11)?;
+            let ah = endpoint(tx, identities, a, h, 7..8)?;
+            let hb = endpoint(tx, identities, h, b, 8..9)?;
+            tx.equal(ah.row(), output, 9..10)?;
+            tx.equal(hb.row(), b, 10..11)?;
         }
         let next = arrow(tx, unit, b, unit)?;
         let ty = arrow(tx, unit, a, next)?;

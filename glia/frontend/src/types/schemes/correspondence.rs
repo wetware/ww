@@ -279,6 +279,26 @@ impl<'g> Correspondence<'g, '_> {
         Ok(())
     }
 
+    /// Direct joins in construction order. The counts before each join are
+    /// relative to this declaration's nested uses and equation ordinals.
+    pub fn joins(
+        &mut self,
+        mut emit: impl FnMut(&'g super::Join, usize, usize),
+    ) -> Result<(), Error> {
+        if let Some(plan) = &self.declaration.plan {
+            charge(self.work, self.declaration.joins.len())?;
+            for i in self.declaration.joins.clone() {
+                let join = &self.graph.joins()[i as usize];
+                emit(
+                    join,
+                    (join.uses - plan.nested.start) as usize,
+                    join.equations as usize - plan.equalities.start,
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Query an exact frozen handle, not a current union-find representative.
     /// A valid but unreferenced handle returns None.
     pub fn type_slot(&mut self, ty: Ty) -> Result<Option<Slot<Ty>>, Error> {

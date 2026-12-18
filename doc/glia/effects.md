@@ -347,3 +347,94 @@ The combined peak increased by 278,968 requested bytes over 2c.2.
 These controls cover graph operations and recoverable failures. Integrated
 inference, whole-compiler resource accounting, diagnostic guarantees under
 interruption and production P3 Cell qualification remain open.
+
+## Exact union identities (2c.4)
+
+This checkpoint starts at [`de682e73`](https://github.com/wetware/ww/commit/de682e7309abcc2b4ce154d4751057dd8422d828),
+the merge of [2c.3](https://github.com/wetware/ww/pull/1056).
+[Integration Fast CI passed](https://github.com/wetware/ww/actions/runs/50307408371).
+See [measurements for all four configurations](union-measurements.md)
+and [scheme correspondence](schemes.md#logical-joins-and-physical-rows-2c4).
+
+### Construction boundary
+
+Keep factoring enabled on `Graph::default()`. I recommend using
+[`Transaction::join`](../../glia/frontend/src/types/schemes/joins.rs)
+by default for accumulating already checked effects when the caller
+can preserve the source occurrences separately. Keep the existing
+`Transaction::union` wherever the caller requires a binary expression.
+No existing caller silently changes policy. `Graph::reference()` with
+`union` gives the original unsimplified full replay.
+
+| Constructor | Use | Physical result |
+|---|---|---|
+| `union` | Exact inspection, reference construction and replay | New binary row |
+| `join` | Combine checked effects and record ordered occurrences | Selected operand or new binary row |
+| `join_constraint` | Record both operands and keep an explicit equation or pin endpoint | New binary row |
+
+Check both occurrence identities and both row handles before selecting an
+operand. Check fixed empty on the left first, then on the right, then
+equal row handles including their birth stamps. For two empty operands
+the right handle wins. Each success counts once. No assignment, pin,
+ordinary equation, name, span or comparison of nonempty masks establishes
+one of these identities.
+
+For any assignment of sets to the unknowns and any label, the union bit
+equals the disjunction of its operand bits. False is neutral on either
+side and a bit disjoined with itself is unchanged. This holds for future
+labels, arbitrary correlations and all later refinements. Substituting
+the surviving handle before freezing therefore preserves joint membership.
+A raw binary row still has both ordered operands through `inspect`.
+Inspecting `join(...).row()` describes the selected physical expression.
+Use the separate join record to inspect the construction.
+
+The caller must check both operands in source order before joining.
+A join neither invokes a function nor executes an operation. Check each
+application stage separately. Keep its occurrence, arguments, handlers,
+failure boundaries and evaluation order even if two applications return
+the same physical effect row. Distinct calls can select the same fixed
+input row. Distinct fixed operations with identical labels still require
+a binary row. The checker still owns source occurrences, including stages
+outside the single-arrow call helper. There is no source inference or
+operation lowering here.
+
+### When to retain the binary expression
+
+A different propagation graph can select a different proof. Keep
+`join_constraint` for the final join of an explicit purity requirement
+or equality. Also retain intermediate binary expressions when a caller
+depends on the exact diagnostic path or cannot establish that folding
+preserves the required evidence. The choice is made at construction.
+Projecting to `Row` does not carry an occurrence into a later constraint.
+In particular, an equality between the same two physical handles would
+be skipped by the existing equality recorder.
+
+The [pin counterexample](../../glia/frontend/tests/joins.rs) distinguishes
+this policy from folding every union. If a pinned result collapses to a
+fixed empty row, the solver seeds absence from that constant. A later
+input requirement can then reject without the selected pin or instance.
+Keeping the endpoint preserves both. Applying the identities inside
+`union` itself would also break its inspection contract. Simplifying at
+replay would require a new substitution map and would still pay for
+the original rows. Reconsider broader use only with evidence that the
+selected causes and occurrence mappings survive those changes.
+
+[Four scheme configurations](../../glia/frontend/tests/scheme_oracle.rs)
+agree on 252,844 decisions including 94,780 mandatory rejection roots.
+The [two-label oracle](../../glia/frontend/tests/effect_oracle.rs)
+checks 1,280 additions and 81,920 assignment probes. The reference and
+`join_constraint` agree on all 54,379 rejected cases, including label,
+current match and required operation. A separate negative control folds
+directly inside these equation premises. Membership still agrees but
+861 selected matches and 2,091 required origins change. The oracle checks
+each selected positive site independently by relaxing all other positive
+sites for that label. A separate two-use control shows that when both
+uses violate the same relation, either use can provide a causal match.
+These controls do not establish identical evidence for arbitrary folding.
+
+The solver and mandatory evidence reservations are unchanged. Folding
+can shorten an optional proof or replace a union step with an equality
+step. [Pin regressions](../../glia/frontend/tests/pins.rs) cover `q h`,
+`q w`, aliases, long paths, joint and alternative pins. [Allocation
+tests](../../glia/frontend/tests/conflict_allocation.rs) cover the mandatory
+root, optional growth and failure to save a join after row construction.
