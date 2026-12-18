@@ -78,6 +78,79 @@ client.
   ordinal mistakes; it is not a security boundary against malicious deployer
   code.
 
+## Portable user identity
+
+`authority::UserId` identifies an Ed25519 identity public key across Hosts.
+Each Host separately decides which login credentials map to that identity
+and which capabilities to issue. Rotating a login credential preserves the
+ID. Replacing the identity key changes it. Even when one key serves both
+roles, login requires explicit authorization. An ID alone conveys no rights.
+
+### Canonical v1 bytes
+
+The wire value is exactly 49 bytes. Offsets start at zero. Byte values use hexadecimal.
+Offsets and lengths use decimal.
+
+| Offset | Bytes | Meaning |
+|---|---|---|
+| 0 | `00` | Identity multihash code |
+| 1 | `2f` | Payload length, 47 bytes |
+| 2–12 | `77 77 3a 75 73 65 72 3a 76 31 00` | ASCII `ww:user:v1` and one NUL byte |
+| 13–14 | `08 01` | libp2p PublicKey protobuf field 1, Ed25519 |
+| 15–16 | `12 20` | Field 2, length 32 |
+| 17–48 | 32 bytes | Canonical compressed Ed25519 public key |
+
+The versioned domain separates user IDs from transport peer IDs even for
+the same key. The identity multihash embeds the complete tagged key. A
+decoder can validate the key offline without a key lookup or a second
+copy of the key. A digest would shorten the ID but require the original
+key to check its encoding. The ID exposes the public key and permits
+correlation across Hosts. It proves neither possession nor enrollment.
+
+Require a canonical compressed point in the prime-order subgroup. Reject
+the identity point, weak keys, invalid points and alternate encodings.
+Decode the multihash and tagged Ed25519 protobuf, derive the ID again,
+and compare all 49 bytes. Reject other codes, lengths, domains, field
+orders, key types and trailing data.
+
+The first [golden vector](../crates/authority/src/user_id.rs) uses the
+first Ed25519 public key from RFC 8032 §7.1. Both lines use hex.
+
+```text
+key  d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+id   002f77773a757365723a76310008011220d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+```
+
+A future policy RPC can carry these bytes in a dedicated Cap'n Proto
+`Data` field and validate them with `UserId::from_bytes`. For text, a
+single canonical multibase encoding such as unpadded lowercase base32
+would preserve the bytes in 80 characters including the prefix. This
+checkpoint defines no text parser or new RPC fields.
+
+### Trusted policy boundary
+
+`Terminal.login` accepts a `Signer`. Terminal verifies the challenge
+and passes `AuthenticatedIdentity` to the installed policy. Trusted native
+code selects the callback in `TerminalServer::with_user_policy`.
+Only that path binds a `UserId` to a local `SessionGrant`. Callers of
+`Authority.guard` and `VatListener.serveAuthenticated` can select methods
+on capabilities they supply. Their profile names and recipient keys never
+supply an administrative identity.
+
+The callback may await a live policy response. A future adapter must
+accept `UserGrant` decisions only from the policy capability selected for
+the active FHS generation. It must validate the ID and require a live
+session on success. `InMemoryUsers` is one implementation. The policy
+can omit capabilities or return attenuated references without a profile
+table. The binding is available locally until commit. Login returns only
+the session capability and status information. Executor attribution and
+FHS activation remain separate work.
+
+Terminal checks the epoch before dispatching policy work and again while
+committing a successful result. A new epoch invalidates the registration,
+the issued session and references obtained through it. The recursive
+guard checks subsequent calls. It does not roll back work already started.
+
 ## Capabilities exposed at bootstrap
 
 `Membrane.graft()` returns the typed surface below. Every successful graft has

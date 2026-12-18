@@ -55,8 +55,9 @@ impl InMemoryUsers {
     }
 }
 
-/// A trusted policy decision. The issuer uses the resolved user when
-/// constructing the live session. Only the session crosses Terminal.login.
+/// A policy decision. Trust comes from selecting the policy capability,
+/// never from decoding a UserId or receiving this pair from a caller.
+/// Only the session crosses Terminal.login.
 pub struct UserGrant {
     pub user_id: UserId,
     pub session: membrane::Client,

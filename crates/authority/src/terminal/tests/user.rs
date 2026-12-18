@@ -233,3 +233,80 @@ async fn trusted_grant_keeps_user_until_commit_without_changing_fixed_sessions()
     let fixed = SessionGrant::<membrane::Owned>::new(session);
     assert_eq!(fixed.user_id(), None);
 }
+
+#[tokio::test]
+async fn caller_supplied_method_policy_cannot_bind_a_user() {
+    // Authority.guard and VatListener.serveAuthenticated both compile this
+    // wire type. Even a profile named after a user is just a method selector.
+    let credential = key(3).verifying_key();
+    let name = hex::encode(user(1).to_bytes());
+    let mut message = capnp::message::Builder::new_default();
+    let mut policy = message.init_root::<auth_capnp::authority_policy::Builder>();
+    let mut profile = policy.reborrow().init_profiles(1).get(0);
+    profile.set_name(&name);
+    let mut method = profile.init_methods(1).get(0);
+    method.set_interface_id(membrane::Client::TYPE_ID);
+    method.set_ordinal(0);
+    let mut recipient = policy.reborrow().init_recipients(1).get(0);
+    recipient.set_verifying_key(credential.as_bytes());
+    recipient.set_profile(&name);
+
+    let (_tx, rx) = watch::channel(test_epoch(1));
+    let policy =
+        crate::KeyMethodAuthorization::from_policy(rx.clone(), policy.into_reader()).unwrap();
+    let session = auth_capnp::opaque_session::Client {
+        client: membrane_client(rx, b"host").client,
+    };
+    let grant = policy
+        .authorize(
+            AuthenticatedIdentity {
+                verifying_key: credential,
+            },
+            SessionTemplate::new(session),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant.user_id(), None);
+}
+
+#[tokio::test]
+async fn asynchronous_policy_can_supply_a_live_session_without_a_profile() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_tx, rx) = watch::channel(test_epoch(1));
+            let online = Cell::new(true);
+            let terminal = capnp_rpc::new_client(TerminalServer::with_user_policy(
+                guard(&rx),
+                membrane_client(rx.clone(), b"unused-template"),
+                move |identity, _| {
+                    let available = online.replace(false);
+                    async move {
+                        tokio::task::yield_now().await;
+                        assert_eq!(identity.verifying_key(), &key(3).verifying_key());
+                        if !available {
+                            return Err(AuthorizationError::BackendUnavailable("offline".into()));
+                        }
+                        Ok(crate::UserGrant {
+                            user_id: user(1),
+                            session: capnp_rpc::new_client(Session("live")),
+                        })
+                    }
+                },
+            ));
+
+            let session = login(&terminal, 3).await.unwrap();
+            let response = session.graft_request().send().promise.await.unwrap();
+            let extras = response.get().unwrap().get_extras().unwrap();
+            let service: leaf::Client = get_extra(&extras, "service").unwrap();
+            let result = service.read_request().send().promise.await.unwrap();
+            assert_eq!(
+                result.get().unwrap().get_value().unwrap().to_str().unwrap(),
+                "live"
+            );
+            assert_eq!(
+                login(&terminal, 3).await.err(),
+                Some(auth_capnp::LoginStatus::BackendUnavailable)
+            );
+        })
+        .await;
+}

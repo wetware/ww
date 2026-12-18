@@ -85,13 +85,20 @@ mod tests {
         "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
     ];
 
+    // Complete wire vectors, independent of the encoder and its constants.
+    const WIRE: [&str; 2] = [
+        "002f77773a757365723a76310008011220d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        "002f77773a757365723a763100080112203d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    ];
+
     #[test]
     fn canonical_identity_vectors() {
-        let ids = KEYS.map(|hex_key| {
+        let ids = [0, 1].map(|i| {
+            let hex_key = KEYS[i];
             let bytes = hex::decode(hex_key).unwrap().try_into().unwrap();
             let key = VerifyingKey::from_bytes(&bytes).unwrap();
             let id = UserId::from_public_key(&key).unwrap();
-            let wire = hex::decode(format!("002f77773a757365723a76310008011220{hex_key}")).unwrap();
+            let wire = hex::decode(WIRE[i]).unwrap();
             assert_eq!(id.to_bytes(), wire);
             assert_eq!(UserId::from_bytes(&wire), Ok(id));
             let public = PublicKey::from(ed25519::PublicKey::try_from_bytes(&bytes).unwrap());
@@ -104,8 +111,7 @@ mod tests {
 
     #[test]
     fn reject_invalid_or_noncanonical_ids() {
-        let mut wire =
-            hex::decode(format!("002f77773a757365723a76310008011220{}", KEYS[0])).unwrap();
+        let mut wire = hex::decode(WIRE[0]).unwrap();
         assert!(UserId::from_bytes(&wire[1..]).is_err());
         let mut trailing = wire.clone();
         trailing.push(0);
