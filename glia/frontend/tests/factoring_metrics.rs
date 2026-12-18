@@ -9,7 +9,7 @@ use measure::Sample;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-const MODES: [u8; 6] = *b"ABCDEH";
+const MODES: [u8; 7] = *b"ABCDEHI";
 
 thread_local! {
     static BYTES: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
@@ -107,10 +107,12 @@ fn occurrences(family: Family, level: usize, mut uses: u32, failed: bool) -> Cou
 
 fn measure(family: Family, mode: u8) -> Result<usize, Error> {
     let identities = mode >= b'C';
-    let factoring = matches!(mode, b'B' | b'D' | b'E' | b'H');
-    let projecting = matches!(mode, b'E' | b'H');
+    let covering = matches!(mode, b'H' | b'I');
+    let projecting = covering || mode == b'E';
+    let factoring = projecting || matches!(mode, b'B' | b'D');
     let summarized = projecting && family == Residual;
-    let covered = mode == b'H' && family == Purity;
+    let covered = covering && family == Purity;
+    let endpoints = mode == b'I' && family == Pins;
     BYTES.set(Some((0, 0)));
     let mut graph = measure::graph(mode);
     let sample = Sample::run(&mut graph, family, mode);
@@ -147,7 +149,7 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
         );
     }
     // A–E must never attempt prefix recognition or retain its proofs.
-    if mode == b'H' {
+    if covering {
         assert_eq!(stats.prefix_attempts, stats.summary_fallbacks);
     } else {
         assert_eq!(
@@ -169,6 +171,32 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
     assert_eq!(stats.prefix_attempts > 0, stats.prefix_work > 0);
     assert!(stats.prefix_declined_work <= stats.prefix_work);
     assert_eq!(stats.prefix_declined_work > 0, stats.prefix_fallbacks > 0);
+    // Only I attempts endpoint recognition, and only after prefix fallback.
+    assert_eq!(
+        stats.endpoint_attempts,
+        if mode == b'I' {
+            stats.prefix_fallbacks
+        } else {
+            0
+        }
+    );
+    assert_eq!(
+        stats.endpoint_attempts,
+        stats.endpoint_plans + stats.endpoint_fallbacks
+    );
+    assert_eq!(stats.endpoint_attempts > 0, stats.endpoint_work > 0);
+    assert!(stats.endpoint_declined_work <= stats.endpoint_work);
+    assert_eq!(
+        stats.endpoint_declined_work > 0,
+        stats.endpoint_fallbacks > 0
+    );
+    assert_eq!(stats.endpoint_plans > 0, endpoints);
+    assert_eq!(stats.endpoint_bytes > 0, endpoints);
+    assert_eq!(stats.endpoint_replay > 0, endpoints);
+    assert_eq!(
+        stats.endpoint_work > stats.endpoint_declined_work,
+        endpoints
+    );
     let verdict = sample.verdict;
     let folded = u64::from(stats.empty_left + stats.empty_right + stats.identical);
     if identities && matches!(family, Neutral | Unary(_) | Input) {
@@ -188,7 +216,7 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
             assert!(logical <= u64::from(stats.physical_unions));
         }
     }
-    if !summarized && !covered {
+    if !summarized && !covered && !endpoints {
         let skips = if factoring && matches!(family, Private(_)) {
             2
         } else {
@@ -214,6 +242,19 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
         );
     }
     match family {
+        Pins if endpoints => {
+            verdict?;
+            assert_eq!((depth, stats.uses, stats.endpoint_plans), (17, 33, 15));
+            assert_eq!(
+                (logical, obligations, logical_pins, calls),
+                (393_180, 196_589, 196_589, 393_179)
+            );
+            // Each wrapper contributes one pin. All calls except the two
+            // to the unpinned identity replay one pin on a fresh union.
+            assert_eq!(equations, 16 + stats.uses as usize - 2);
+            assert_eq!(stats.physical_unions as usize, equations + 1); // main joins output
+            assert_eq!((stats.removed_rows, stats.removed_equalities), (58, 58));
+        }
         Purity if covered => {
             verdict?;
             assert_eq!((depth, rows, equations), (6, 2_771, 1_516));
@@ -255,6 +296,21 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
         assert_eq!((equations, stats.unknowns), (1, 1));
     }
     Ok(peak)
+}
+
+#[test]
+fn default_completes_the_492_byte_graph_through_main() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = Pins.budget();
+    let mut depth = 0;
+    let mut tx = graph.begin(&mut work)?;
+    families::run(&mut tx, Pins, &mut depth, true)?;
+    let plans = tx.scheme_stats().endpoint_plans;
+    let rows = tx.row_count();
+    tx.commit()?;
+    assert_eq!((depth, plans), (17, 15));
+    assert_eq!((rows, graph.constraints().len()), (66, 47));
+    Ok(())
 }
 
 #[test]
@@ -323,7 +379,7 @@ fn private_growth_stays_bounded_across_doubling() -> Result<(), Error> {
     for mode in MODES {
         let short = measure(Private(12), mode)?;
         let deep = measure(Private(24), mode)?;
-        if matches!(mode, b'B' | b'D' | b'E' | b'H') {
+        if matches!(mode, b'B' | b'D' | b'E' | b'H' | b'I') {
             // Doubling nesting multiplies logical pin copies by over 4096.
             // Include all correspondence and allocator growth in the comparison.
             assert!(deep <= 4 * short);
@@ -385,4 +441,9 @@ fn reduced_chains_keep_their_exact_latent_sets() -> Result<(), Error> {
 #[test]
 fn covering_keeps_ordered_occurrences_and_late_pins() -> Result<(), Error> {
     families::check_prefix().map(|_| ())
+}
+
+#[test]
+fn endpoint_paths_and_persistent_pin() -> Result<(), Error> {
+    families::check_endpoint().map(|_| ())
 }

@@ -9,12 +9,13 @@ const O: u8 = 8;
 type Equations = [(u8, u8); 2];
 const RESIDUAL: Equations = [(A | H, O), (H | B, B)];
 
-fn policies() -> [(Graph, bool); 4] {
+fn policies() -> [(Graph, bool); 5] {
     [
         (Graph::reference(), false),
         (Graph::factoring(), false),
         (Graph::summarizing(), true),
         (Graph::covering(), true),
+        (Graph::endpoints(), true),
     ]
 }
 
@@ -222,7 +223,7 @@ fn every_pair_of_nontrivial_union_equations() -> Result<(), Error> {
         .collect();
     let mut shapes = 0;
     let mut summaries = 0;
-    let mut accepted = [0; 4];
+    let mut accepted = [0; 5];
     for (i, &first) in pairs.iter().enumerate() {
         for &second in &pairs[i..] {
             let equations = [first, second];

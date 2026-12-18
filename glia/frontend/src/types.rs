@@ -8,9 +8,9 @@ pub use effects::{
     MAX_LABELS, MAX_LABEL_BYTES, MAX_ROWS,
 };
 pub use schemes::{
-    BindingId, Correspondence, Declaration, Derivation, Identity, Initializer, Instance,
-    InstanceId, Join, JoinOperand, JoinSource, Mapping, Obligation, ReplayEvidence, SchemeStats,
-    Slot,
+    BindingId, Correspondence, Declaration, Derivation, Endpoint, EndpointOperand, Identity,
+    Initializer, Instance, InstanceId, Join, JoinOperand, JoinSource, Mapping, Obligation,
+    ReplayEvidence, SchemeStats, Slot,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -120,13 +120,14 @@ enum ReplayPolicy {
     Full,
     Factoring,
     Projection,
-    #[default]
     Covering,
+    #[default]
+    Endpoints,
 }
 
 /// A graph keeps one replay policy for its lifetime. The default factors
 /// independent components, projects eligible connected witnesses and
-/// tries ordered covering prefixes when projection declines.
+/// tries ordered covering prefixes, then certified pinned endpoints.
 #[derive(Default)]
 pub struct Graph {
     replay: ReplayPolicy,
@@ -164,10 +165,18 @@ impl Graph {
         }
     }
 
-    /// Explicitly select the default policy, including ordered covering prefixes.
+    /// Stop after ordered covering prefixes, without trying pinned endpoints.
     pub fn covering() -> Self {
         Self {
             replay: ReplayPolicy::Covering,
+            ..Self::default()
+        }
+    }
+
+    /// Explicitly select the default policy, including certified pinned endpoints.
+    pub fn endpoints() -> Self {
+        Self {
+            replay: ReplayPolicy::Endpoints,
             ..Self::default()
         }
     }

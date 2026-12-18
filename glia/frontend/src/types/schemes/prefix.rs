@@ -1,8 +1,7 @@
 //! A repeated child can supply an independent emptiness proof for each
 //! actual. Keep the first complete prefix, including all its original pins.
 //! Check the physical replay once at freeze. Never expand nested histories.
-use super::{charge, push, Error, Graph, Omissions, Plan, Row, Shape, Transaction, MAX_ROWS};
-use crate::types::MAX_EQUALITIES;
+use super::{charge, Error, Graph, Plan, Row, Shape, Transaction};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Default)]
@@ -17,19 +16,20 @@ struct Cut {
 }
 
 impl Transaction<'_> {
-    pub(super) fn try_cover(&mut self, plan: &mut Plan, evaluation: Row) -> Result<(), Error> {
+    pub(super) fn try_cover(&mut self, plan: &mut Plan, evaluation: Row) -> Result<bool, Error> {
         self.stats.prefix_attempts += 1;
         let before = self.remaining();
         let result = self.cover(plan, evaluation);
         let cost = before - self.remaining();
         self.stats.prefix_work += cost;
-        if result? {
+        let covered = result?;
+        if covered {
             self.stats.prefix_plans += 1;
         } else {
             self.stats.prefix_fallbacks += 1;
             self.stats.prefix_declined_work += cost;
         }
-        Ok(())
+        Ok(covered)
     }
 
     fn cover(&mut self, plan: &mut Plan, evaluation: Row) -> Result<bool, Error> {
@@ -66,24 +66,9 @@ impl Transaction<'_> {
         let rows = plan.rows.start..plan.rows.start + (plan.local_rows.end - cut.row);
         let equations = cut.equality..plan.equalities.end;
         let count = rows.len() + equations.len();
-        let omitted = &mut self.graph.schemes.omitted;
-        if omitted.len() + count > MAX_ROWS + MAX_EQUALITIES {
+        if !self.omit_ranges(plan, rows, equations)? {
             return Ok(false);
         }
-        charge(self.work, count)?;
-        let start = omitted.len() as u32;
-        for i in rows {
-            push(omitted, i as u32)?;
-        }
-        let split = omitted.len() as u32;
-        for i in equations {
-            push(omitted, i as u32)?;
-        }
-        plan.omit = Omissions {
-            start,
-            split,
-            end: omitted.len() as u32,
-        };
         self.stats.prefix_bytes += count as u32 * size_of::<u32>() as u32;
         Ok(true)
     }

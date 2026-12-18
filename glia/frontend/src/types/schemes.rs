@@ -7,12 +7,14 @@ use super::{
 use std::ops::Range;
 
 mod correspondence;
+mod endpoint;
 mod factoring;
 mod joins;
 mod prefix;
 mod projection;
 use correspondence::Bases;
 pub use correspondence::{Correspondence, Mapping, Obligation, Slot};
+pub use endpoint::{Endpoint, EndpointOperand};
 use factoring::Omissions;
 pub use factoring::SchemeStats;
 pub use joins::{Identity, Join, JoinOperand, JoinSource};
@@ -87,6 +89,15 @@ struct Binding {
     plan: Option<Plan>,
 }
 
+// Only one rewrite can supply replacement rows. A projected plan owns
+// at least one entry in the MAX_ROWS-bounded store of frozen rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reduction {
+    None,
+    Projection(u16),
+    Endpoint,
+}
+
 #[derive(Clone)]
 struct Plan {
     types: Range<usize>,
@@ -95,7 +106,7 @@ struct Plan {
     root: Ty,
     nested: Range<u32>,
     omit: Omissions,
-    summary: Option<std::num::NonZeroU32>,
+    reduction: Reduction,
     // The local slot intervals size the dense substitutions.
     local_types: Range<usize>,
     local_rows: Range<usize>,
@@ -373,7 +384,7 @@ impl Transaction<'_> {
         let mut plan = Plan {
             nested: start.uses as u32..self.graph.schemes.uses.len() as u32,
             omit: Omissions::default(),
-            summary: None,
+            reduction: Reduction::None,
             types: mark.types..self.graph.schemes.types.len(),
             rows: mark.rows..self.graph.schemes.rows.len(),
             equalities,
@@ -391,15 +402,18 @@ impl Transaction<'_> {
             plan.omit = result?;
             if matches!(
                 self.graph.replay,
-                ReplayPolicy::Projection | ReplayPolicy::Covering
+                ReplayPolicy::Projection | ReplayPolicy::Covering | ReplayPolicy::Endpoints
             ) {
                 let before = self.remaining();
                 let result = self.project(&mut plan, &rows, rhs.evaluation);
                 self.stats.summary_work += before - self.remaining();
                 if !result? {
                     self.stats.summary_fallbacks += 1;
-                    if self.graph.replay == ReplayPolicy::Covering {
-                        self.try_cover(&mut plan, rhs.evaluation)?;
+                    if self.graph.replay != ReplayPolicy::Projection {
+                        let covered = self.try_cover(&mut plan, rhs.evaluation)?;
+                        if !covered && self.graph.replay == ReplayPolicy::Endpoints {
+                            self.try_endpoint(&mut plan, rhs.evaluation)?;
+                        }
                     }
                 }
             }
@@ -527,8 +541,12 @@ impl Transaction<'_> {
                     let before = tx.remaining();
                     let result = tx.replay(&plan, bases, id);
                     tx.stats.replay_work += before - tx.remaining();
-                    if plan.summary.is_some() {
-                        tx.stats.summary_replay += before - tx.remaining();
+                    match plan.reduction {
+                        Reduction::Projection(_) => {
+                            tx.stats.summary_replay += before - tx.remaining()
+                        }
+                        Reduction::Endpoint => tx.stats.endpoint_replay += before - tx.remaining(),
+                        Reduction::None => {}
                     }
                     result?
                 }
@@ -570,12 +588,18 @@ impl Transaction<'_> {
                 RowExpr::Unknown => self.unknown()?,
                 RowExpr::Union(a, b, origin) => {
                     let origin = origin.clone();
-                    self.binary(
-                        mapped(&rows, plan.local_rows.start, a.index, a),
-                        mapped(&rows, plan.local_rows.start, b.index, b),
-                        origin,
-                        self.row(row)?.derived(),
-                    )?
+                    if plan.reduction == Reduction::Endpoint {
+                        charge(self.work, 2)?;
+                        let [a, b] = [a, b].map(|r| self.graph.endpoint_leaf(r));
+                        self.binary(a, b, origin, true)?
+                    } else {
+                        self.binary(
+                            mapped(&rows, plan.local_rows.start, a.index, a),
+                            mapped(&rows, plan.local_rows.start, b.index, b),
+                            origin,
+                            self.row(row)?.derived(),
+                        )?
+                    }
                 }
                 RowExpr::Fixed(..) => unreachable!("fixed rows are shared"),
             };

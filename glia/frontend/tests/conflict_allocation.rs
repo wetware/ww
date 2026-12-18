@@ -35,6 +35,9 @@ unsafe impl GlobalAlloc for Faults {
     }
 }
 
+// Three solver buffers, one label buffer and the mandatory first step.
+const REQUIRED: usize = 5;
+
 fn trial(fail: usize) -> Result<(usize, Result<(), Error>), Error> {
     let mut graph = Graph::default();
     let mut work = 4096;
@@ -70,8 +73,6 @@ fn trial(fail: usize) -> Result<(usize, Result<(), Error>), Error> {
 
 #[test]
 fn admission_and_every_optional_growth_failure() -> Result<(), Error> {
-    // Three solver buffers, one label buffer and the mandatory first step.
-    const REQUIRED: usize = 5;
     let (requests, baseline) = trial(0)?;
     let Err(Error::Conflict(full)) = baseline else {
         panic!("expected conflict")
@@ -285,10 +286,13 @@ fn mandatory_conflict(
     };
     let minimum = cost - (proof.absence.len() - 1) as u32;
     assert_eq!(attempt(minimum - 1, 0)?.0, Err(Error::WorkLimit));
-    assert!(requests > 5);
+    assert!(requests > REQUIRED);
+    for fail in 1..=REQUIRED {
+        assert_eq!(attempt(cost, fail)?.0, Err(Error::Allocation));
+    }
     for (budget, fail) in [(minimum, 0)]
         .into_iter()
-        .chain((6..=requests).map(|i| (cost, i)))
+        .chain((REQUIRED + 1..=requests).map(|i| (cost, i)))
     {
         let (Err(Error::Conflict(partial)), _, _) = attempt(budget, fail)? else {
             panic!()
@@ -400,26 +404,129 @@ fn cover(
     Ok((call.id, a))
 }
 
+// Only the wrapper endpoint escapes. The negative control also exposes a
+// child through the result type, so the planner must keep both child pins.
+fn endpoint(
+    graph: &mut Graph,
+    work: &mut u32,
+    exposed: bool,
+    pending: &mut Option<(BindingId, InstanceId)>,
+) -> Result<(InstanceId, Row), Error> {
+    let mut tx = graph.begin(work)?;
+    let unit = tx.alloc(Shape::Unit)?;
+    let evaluation = tx.concrete([], 0..1)?;
+    let arrow = |latent, result| Shape::Arrow {
+        argument: unit,
+        latent,
+        result,
+    };
+    let mark = tx.declaration()?;
+    let body = tx.join_constraint(evaluation, evaluation, 1..2)?.row();
+    tx.pure(body, 2..3)?;
+    let ty = tx.alloc(arrow(body, unit))?;
+    let leaf = tx.freeze(
+        mark,
+        Initializer::Function,
+        Judgment { ty, evaluation },
+        3..4,
+    )?;
+
+    let before = tx.scheme_stats();
+    let mark = tx.declaration()?;
+    let first = tx.instantiate(leaf, 4..5)?;
+    let left = tx.call_effect(first.id)?;
+    let second = tx.instantiate(leaf, 5..6)?;
+    let right = tx.call_effect(second.id)?;
+    let root = tx.join_constraint(left, right, 6..7)?.row();
+    tx.pure(root, 7..8)?;
+    let result = if exposed {
+        tx.alloc(arrow(right.row(), unit))?
+    } else {
+        unit
+    };
+    let ty = tx.alloc(arrow(root, result))?;
+    let wrapper = tx.freeze(
+        mark,
+        Initializer::Function,
+        Judgment { ty, evaluation },
+        8..9,
+    )?;
+    let call = tx.instantiate(wrapper, 9..10)?;
+    *pending = Some((wrapper, call.id));
+    let actual = tx.call_effect(call.id)?.row();
+    assert_ne!(actual, root);
+    assert_eq!(tx.derived_union(actual)?, !exposed);
+    assert!(matches!(tx.inspect(actual)?, RowExpr::Union(_, _, origin) if origin.span == (6..7)));
+    let stats = tx.scheme_stats();
+    assert_eq!(stats.endpoint_attempts - before.endpoint_attempts, 1);
+    let work = stats.endpoint_work - before.endpoint_work;
+    // One guard, frozen arrows, three equalities, four local rows and
+    // two child uses with two leaves each. Success writes four omissions.
+    assert_eq!(work, if exposed { 16 } else { 19 });
+    assert_eq!(
+        stats.endpoint_declined_work - before.endpoint_declined_work,
+        if exposed { work } else { 0 }
+    );
+    assert_eq!(stats.endpoint_plans, u32::from(!exposed));
+    assert_eq!(
+        stats.endpoint_fallbacks - before.endpoint_fallbacks,
+        u32::from(exposed)
+    );
+    // Two omitted row ordinals and two omitted pin ordinals.
+    let bytes = 4 * size_of::<u32>() as u32;
+    assert_eq!(stats.endpoint_bytes, if exposed { 0 } else { bytes });
+    assert_eq!(stats.endpoint_replay > 0, !exposed);
+    assert_eq!(
+        (stats.removed_rows, stats.removed_equalities),
+        if exposed { (0, 0) } else { (2, 2) }
+    );
+    tx.concrete([("read", None)], 10..11)?;
+    tx.commit()?;
+    Ok((call.id, actual))
+}
+
 #[test]
 fn prefix_and_fallback_retry_at_every_allocation_and_work_cutoff() -> Result<(), Error> {
+    exact_retries(Graph::covering, cover, 1, 13, 3)
+}
+
+#[test]
+fn endpoint_and_fallback_retry_at_every_allocation_and_work_cutoff() -> Result<(), Error> {
+    exact_retries(Graph::endpoints, endpoint, 2, 7, 2)
+}
+
+type ReplayTrial = fn(
+    &mut Graph,
+    &mut u32,
+    bool,
+    &mut Option<(BindingId, InstanceId)>,
+) -> Result<(InstanceId, Row), Error>;
+
+fn exact_retries(
+    policy: fn() -> Graph,
+    replay: ReplayTrial,
+    joins: usize,
+    full_equalities: usize,
+    skips: usize,
+) -> Result<(), Error> {
     for malformed in [false, true] {
-        let mut graph = Graph::covering();
+        let mut graph = policy();
         let mut work = 4096;
         TRIAL.set(Some((0, 0)));
-        let baseline = cover(&mut graph, &mut work, malformed, &mut None);
+        let baseline = replay(&mut graph, &mut work, malformed, &mut None);
         let requests = TRIAL.take().unwrap().0;
         baseline?;
         let cost = 4096 - work;
-        println!("prefix malformed={malformed}, {requests} allocations, {cost} work");
+        println!("joins={joins}, malformed={malformed}, {requests} allocations, {cost} work");
         let mut stale = 0;
         for (fail, mut budget) in (1..=requests)
             .map(|i| (i, cost))
             .chain((0..cost).map(|n| (0, n)))
         {
-            let mut graph = Graph::covering();
+            let mut graph = policy();
             let mut abandoned = None;
             TRIAL.set(Some((0, fail)));
-            let result = cover(&mut graph, &mut budget, malformed, &mut abandoned);
+            let result = replay(&mut graph, &mut budget, malformed, &mut abandoned);
             let attempts = TRIAL.take().unwrap().0;
             if fail == 0 {
                 assert_eq!(result, Err(Error::WorkLimit));
@@ -431,17 +538,18 @@ fn prefix_and_fallback_retry_at_every_allocation_and_work_cutoff() -> Result<(),
             assert!(graph.constraints().is_empty());
             assert!(graph.joins().is_empty());
             let mut exact = cost;
-            let (id, _) = cover(&mut graph, &mut exact, malformed, &mut None)?;
+            let (id, _) = replay(&mut graph, &mut exact, malformed, &mut None)?;
             assert_eq!(exact, 0);
-            assert_eq!(graph.constraints().len(), if malformed { 13 } else { 10 });
-            assert_eq!(graph.joins().len(), 1);
+            let expected = if malformed { 0 } else { skips };
+            assert_eq!(graph.constraints().len(), full_equalities - expected);
+            assert_eq!(graph.joins().len(), joins);
             let mut omitted = 0;
             graph.correspondence(id, &mut 100)?.visit(|item| {
                 if let Mapping::Equality(edge) = item {
                     omitted += usize::from(edge.replayed.is_none());
                 }
             })?;
-            assert_eq!(omitted, if malformed { 0 } else { 3 });
+            assert_eq!(omitted, expected);
             if let Some((binding, call)) = abandoned {
                 stale += 1;
                 assert_eq!(graph.initializer(binding), Err(Error::InvalidHandle));
@@ -478,5 +586,30 @@ fn covered_pin_and_replay_survive_optional_proof_failures() -> Result<(), Error>
     let mut tx = graph.begin(&mut work)?;
     let empty = tx.concrete([], 14..15)?;
     tx.equal(a, empty, 15..16)?;
+    tx.commit()
+}
+
+#[test]
+fn endpoint_pin_and_replay_survive_optional_proof_failures() -> Result<(), Error> {
+    let mut graph = Graph::endpoints();
+    let (instance, row) = endpoint(&mut graph, &mut 4096, false, &mut None)?;
+    let proof = mandatory_conflict(&mut graph, row, &[("fail", Some("Write"))])?;
+    assert_eq!(proof.label.name(), "fail");
+    assert_eq!(proof.label.argument(), Some("Write"));
+    assert_eq!(proof.required.span, 12..13);
+    assert_eq!(proof.primary.span, 13..14);
+    let pin = proof.pin().unwrap();
+    assert_eq!(pin.origin.span, 7..8);
+    assert!(!pin.multiple);
+    let replay = pin.replay.as_ref().unwrap();
+    assert_eq!(replay.instance, instance);
+    assert_eq!(replay.original, pin.origin);
+    assert_eq!(replay.usage.span, 9..10);
+    assert_eq!(proof.absence[0].replay, pin.replay);
+    assert_eq!(graph.constraints().len(), 5);
+    let mut work = 4096;
+    let mut tx = graph.begin(&mut work)?;
+    let empty = tx.concrete([], 14..15)?;
+    tx.equal(row, empty, 15..16)?;
     tx.commit()
 }

@@ -1,5 +1,7 @@
 //! Choose whole components only after the reference capture and shape walks.
-use super::{table, Error, Graph, Plan, Row, RowExpr, Shape, Store, Transaction, Visit};
+use super::{
+    charge, push, table, Error, Graph, Plan, Row, RowExpr, Shape, Store, Transaction, Visit,
+};
 use crate::types::{MAX_EQUALITIES, MAX_ROWS};
 
 /// Transaction-local counters. Removed counts are direct replay skips, not
@@ -8,6 +10,14 @@ use crate::types::{MAX_EQUALITIES, MAX_ROWS};
 pub struct SchemeStats {
     /// Charged replay of all frozen plans, including skips and failed uses.
     pub replay_work: u32,
+    pub endpoint_attempts: u32,
+    pub endpoint_fallbacks: u32,
+    pub endpoint_plans: u32,
+    pub endpoint_work: u32,
+    pub endpoint_declined_work: u32,
+    /// Live omission entries. The fixed-size reduction tag replaces the summary ID.
+    pub endpoint_bytes: u32,
+    pub endpoint_replay: u32,
     pub prefix_attempts: u32,
     pub prefix_fallbacks: u32,
     pub prefix_plans: u32,
@@ -229,5 +239,34 @@ impl Transaction<'_> {
             split: split as u32,
             end: self.graph.schemes.omitted.len() as u32,
         })
+    }
+
+    // Prefix and endpoint plans both remove one contiguous range per table.
+    pub(super) fn omit_ranges(
+        &mut self,
+        plan: &mut Plan,
+        rows: std::ops::Range<usize>,
+        equations: std::ops::Range<usize>,
+    ) -> Result<bool, Error> {
+        let count = rows.len() + equations.len();
+        let omitted = &mut self.graph.schemes.omitted;
+        if omitted.len() + count > MAX_ROWS + MAX_EQUALITIES {
+            return Ok(false);
+        }
+        charge(self.work, count)?;
+        let start = omitted.len() as u32;
+        for i in rows {
+            push(omitted, i as u32)?;
+        }
+        let split = omitted.len() as u32;
+        for i in equations {
+            push(omitted, i as u32)?;
+        }
+        plan.omit = Omissions {
+            start,
+            split,
+            end: omitted.len() as u32,
+        };
+        Ok(true)
     }
 }

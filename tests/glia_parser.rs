@@ -89,7 +89,7 @@ async fn parser_cell() {
             Some(TerminalFuel::Exact(_) | TerminalFuel::NoLiveGrant) => settled,
             _ => panic!("missing fuel evidence for {case}"),
         };
-        let response = if matches!(mode, b'T' | b'G' | b'A'..=b'E' | b'H') {
+        let response = if matches!(mode, b'T' | b'G' | b'A'..=b'E' | b'H' | b'I') {
             let (work, rest) = response.split_once(' ').unwrap();
             println!("{case} {work}");
             rest
@@ -121,6 +121,7 @@ async fn parser_cell() {
         "factoring",
         "projection",
         "prefix",
+        "endpoint",
         "identities",
         "correspondence",
         "wide",
@@ -133,8 +134,8 @@ async fn parser_cell() {
     ] {
         run(case, b'G', case, "ok").await;
     }
-    // A/C replay in full. B/D factor. C/D/E/H use checked joins.
-    // E stops after bounded projection. H exercises the default with covering prefixes.
+    // A/C replay in full. B/D factor. C/D/E/H/I use checked joins.
+    // E stops after projection. H stops after covering. I exercises the default.
     for (case, expected) in [
         ("private12", ["ok"; 6]),
         (
@@ -161,6 +162,8 @@ async fn parser_cell() {
         for (mode, outcome) in b"ABCDEH".iter().copied().zip(expected) {
             run(case, mode, case, outcome).await;
         }
+        // The default must complete every fixture, including main.
+        run(case, b'I', case, "ok").await;
     }
     let (size, tokens) = run(
         "small",

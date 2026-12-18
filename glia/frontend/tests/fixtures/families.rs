@@ -396,3 +396,104 @@ pub fn check_prefix() -> Result<u32, Error> {
     tx.commit()?;
     Ok(Family::Purity.budget() - work)
 }
+
+/// Inspect a path through all fifteen reductions without expanding the tree.
+pub fn check_endpoint() -> Result<u32, Error> {
+    let mut graph = Graph::endpoints();
+    let mut work = Family::Pins.budget();
+    let mut tx = graph.begin(&mut work)?;
+    let binding = unary(&mut tx, 17, Family::Pins, &mut 0, true)?;
+    assert_eq!(tx.scheme_stats().endpoint_plans, 15);
+    let alias = tx.alias(binding, 20..21)?;
+    let instance = tx.instantiate(alias, 21..22)?;
+    let result = tx.call_effect(instance.id)?.row();
+    assert!(tx.derived_union(result)?);
+    let RowExpr::Union(left, right, at) = tx.inspect(result)? else {
+        panic!("lost endpoint")
+    };
+    assert_eq!(at.span, 3..4);
+    tx.commit()?;
+
+    let mut id = instance.id;
+    let mut row = result;
+    for depth in (2..=16).rev() {
+        let mut view = graph.correspondence(id, &mut work)?;
+        let endpoint = view.endpoint()?.unwrap();
+        assert_eq!(endpoint.fresh, row);
+        assert_eq!(view.row_slot(endpoint.original)?, Some(Slot::Fresh(row)));
+        if depth == 16 {
+            assert_eq!(view.declaration(), binding);
+            assert_eq!(endpoint.operands.map(|op| op.replacement), [left, right]);
+        }
+        let [a, b] = endpoint.operands;
+        assert_ne!(a.child, b.child);
+        let mut calls = 0;
+        view.nested(|child, range| {
+            assert_eq!(range, calls..calls + 1);
+            assert_eq!(Some(child.id), endpoint.operands[calls].child);
+            calls += 1;
+        })?;
+        assert_eq!(calls, 2);
+        let mut joins = 0;
+        view.joins(|join, uses, equations| {
+            assert_eq!((uses, equations), (2, 2));
+            if joins == 0 {
+                assert_eq!(join.left.source(), JoinSource::Call(b.child.unwrap()));
+                assert_eq!(join.result.row(), b.original);
+            } else {
+                assert_eq!(join.left.source(), JoinSource::Call(a.child.unwrap()));
+                assert_eq!(join.right.row(), b.original);
+                assert_eq!(join.result.row(), endpoint.original);
+            }
+            joins += 1;
+        })?;
+        assert_eq!(joins, 2);
+        for (i, operand) in endpoint.operands.iter().enumerate() {
+            assert_eq!(view.row_slot(operand.original)?, Some(Slot::Removed));
+            assert_eq!(view.row_slot(operand.replacement)?, Some(Slot::Fixed));
+            let mut steps = 0;
+            assert!(view.trace(i, |edge| {
+                assert!(edge.pin);
+                assert_eq!(edge.original.origin.span, 4..5);
+                if steps == 0 {
+                    assert_eq!(edge.instance.id, id);
+                    assert!(edge.replayed.is_none());
+                } else {
+                    assert_eq!(edge.instance.id, operand.child.unwrap());
+                    assert_eq!(edge.replayed.unwrap().left, operand.original);
+                }
+                steps += 1;
+            })?);
+            assert_eq!(steps, 2);
+        }
+        assert!(view.trace(2, |edge| {
+            assert!(edge.pin);
+            assert_eq!(edge.original.left, endpoint.original);
+            assert_eq!(edge.replayed.unwrap().left, row);
+        })?);
+        id = b.child.unwrap();
+        row = b.original;
+    }
+    assert!(graph.correspondence(id, &mut work)?.endpoint()?.is_none());
+    let mut tx = graph.begin(&mut work)?;
+    let write = tx.concrete([("fail", Some("Write"))], 22..23)?;
+    tx.equal(result, write, 23..24)?;
+    let Err(Error::Conflict(proof)) = tx.commit() else {
+        panic!("lost endpoint pin")
+    };
+    assert_eq!(proof.label.argument(), Some("Write"));
+    assert_eq!(proof.required.span, 22..23);
+    assert_eq!(proof.primary.span, 23..24);
+    let pin = proof.pin().unwrap();
+    assert!(!pin.multiple);
+    assert_eq!(pin.origin.span, 4..5);
+    let replay = pin.replay.as_ref().unwrap();
+    assert_eq!(replay.instance, instance.id);
+    assert_eq!(replay.binding, alias);
+    assert_eq!(replay.declaration, binding);
+    let mut tx = graph.begin(&mut work)?;
+    let empty = tx.concrete([], 24..25)?;
+    tx.equal(result, empty, 25..26)?;
+    tx.commit()?;
+    Ok(Family::Pins.budget() - work)
+}
