@@ -1,4 +1,5 @@
 //! An ordinary Cell. Only PID0 and the native test harness receive its export.
+use crate::registration_capnp::policy_service;
 use crate::{
     failed,
     fixture_capnp::{barrier, leaf, service},
@@ -56,6 +57,19 @@ struct Policy {
     ready: Rc<OnceCell<(Grants, Option<barrier::Client>)>>,
 }
 
+impl policy_service::Server for Policy {
+    async fn ready(
+        self: capnp::capability::Rc<Self>,
+        _: policy_service::ReadyParams,
+        _: policy_service::ReadyResults,
+    ) -> capnp::Result<()> {
+        self.ready
+            .get()
+            .map(|_| ())
+            .ok_or_else(|| failed("policy not ready"))
+    }
+}
+
 impl auth_policy::Server for Policy {
     async fn authorize(
         self: capnp::capability::Rc<Self>,
@@ -65,7 +79,15 @@ impl auth_policy::Server for Policy {
         let (source, barrier) = self.ready.get().ok_or_else(|| failed("policy not ready"))?;
         let [alice, bob, first, second, third, replacement] = &self.users;
         let key = params.get()?.get_verifying_key()?;
-        // Let Alice retain a live grant while Bob's login stops the policy.
+        // Signal the harness through Alice's existing service, then keep
+        // her second authorization in flight until Bob stops the policy.
+        if self.mode == "exit" && key == second {
+            let response = source.service.open_request().send().promise.await?;
+            let mut write = response.get()?.get_leaf()?.write_request();
+            write.get().set_value(42);
+            write.send().promise.await?;
+            return std::future::pending().await;
+        }
         if self.mode == "exit" && key == third {
             std::process::exit(42);
         }
@@ -112,7 +134,7 @@ pub(super) async fn run() -> capnp::Result<()> {
         .map_err(|_| failed("expected two IDs and four keys"))?;
     let mode = args.next().ok_or_else(|| failed("missing mode"))?;
     let ready = Rc::new(OnceCell::new());
-    let policy: auth_policy::Client = capnp_rpc::new_client(Policy {
+    let policy: policy_service::Client = capnp_rpc::new_client(Policy {
         users,
         mode: mode.clone(),
         ready: ready.clone(),

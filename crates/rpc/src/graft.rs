@@ -319,6 +319,7 @@ impl RootMembraneBuilder {
         &self,
         guard: &EpochGuard,
         mut builder: system_capnp::membrane::graft_results::Builder<'_>,
+        command_gate: Option<Arc<authority::KernelReadyGate>>,
     ) -> Result<(), capnp::Error> {
         builder.set_peer_id(self.network_state.local_peer_id());
 
@@ -342,7 +343,8 @@ impl RootMembraneBuilder {
             capnp_rpc::new_client(stream_dialer);
         let vat_listener: system_capnp::vat_listener::Client = capnp_rpc::new_client(
             self.network_state
-                .vat_listener(self.stream_control.clone(), guard.clone()),
+                .vat_listener(self.stream_control.clone(), guard.clone())
+                .with_command_gate(command_gate),
         );
         let mut vat_dialer =
             super::vat_client::VatClientImpl::new(self.stream_control.clone(), guard.clone());
@@ -430,7 +432,7 @@ impl GraftBuilder for RootMembraneBuilder {
         guard: &EpochGuard,
         builder: system_capnp::membrane::graft_results::Builder<'_>,
     ) -> Result<(), capnp::Error> {
-        self.build_graft(guard, builder)
+        self.build_graft(guard, builder, None)
     }
 }
 
@@ -546,7 +548,12 @@ impl GraftBuilder for KernelRootGraftBuilder {
             issued_seq: self.intended_seq,
             receiver: guard.receiver.clone(),
         };
-        self.inner.build_graft(&intended_guard, builder)?;
+        let command_gate = self
+            .readiness_gate
+            .requires_policy()
+            .then(|| self.readiness_gate.clone());
+        self.inner
+            .build_graft(&intended_guard, builder, command_gate)?;
         self.readiness_gate.bind_generation(self.intended_seq);
         drop(live_epoch);
         Ok(())

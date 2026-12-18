@@ -65,10 +65,13 @@ impl auth_capnp::signer::Server for FixtureSigner {
     }
 }
 
+pub(super) fn signer(seed: u8) -> auth_capnp::signer::Client {
+    capnp_rpc::new_client(FixtureSigner(ww::keys::to_libp2p(&key(seed)).unwrap()))
+}
+
 pub(super) async fn login(terminal: &Terminal, seed: u8) -> Result<membrane::Client, LoginStatus> {
-    let signer = FixtureSigner(ww::keys::to_libp2p(&key(seed)).unwrap());
     let mut request = terminal.login_request();
-    request.get().set_signer(capnp_rpc::new_client(signer));
+    request.get().set_signer(signer(seed));
     let response = request.send().promise.await.unwrap();
     let result = response.get().unwrap();
     let status = result.get_status().unwrap();

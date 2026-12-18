@@ -21,6 +21,7 @@ use crate::sched::MAX_COMPONENT_BYTES;
 pub struct VerifiedKernelFile {
     effective_root: Cid,
     source_file: Cid,
+    auth_required: bool,
     bytes: Arc<[u8]>,
 }
 
@@ -31,6 +32,11 @@ impl VerifiedKernelFile {
 
     pub fn source_file(&self) -> Cid {
         self.source_file
+    }
+
+    /// The same verified directory contained a regular `/boot/auth.wasm` file.
+    pub fn auth_required(&self) -> bool {
+        self.auth_required
     }
 
     pub fn bytes(&self) -> &Arc<[u8]> {
@@ -116,6 +122,8 @@ impl std::error::Error for KernelFileError {
 /// Composer v1 verifies SHA-256 block identity, structure, lengths, and DAG limits.
 /// Declared logical length and assembled bytes separately obey the 8 MiB limit.
 /// Ordinary UnixFS mode and mtime metadata are accepted.
+/// If `/boot/auth.wasm` exists, selection also verifies its regular file DAG.
+/// Only a missing directory entry permits boot without authentication.
 ///
 /// A missing directory entry yields `MissingPath`. Missing blocks, timeouts, and
 /// transport failures yield `Unavailable`. Invalid content and resource limits
@@ -153,16 +161,22 @@ async fn select_from(
 ) -> Result<VerifiedKernelFile, KernelFileError> {
     async {
         let mut inspection = InspectionBudget::default();
-        let selected = composer::inspect_path(
+        let (selected, auth) = composer::inspect_path_with_sibling(
             source,
             effective_root,
             &["boot".into(), "kernel.wasm".into()],
+            Some("auth.wasm"),
             &mut inspection,
         )
         .await?;
         ensure!(
             selected.kind() == SourceKind::File,
             CompositionError::InvalidSource("/boot/kernel.wasm is not a regular file".into())
+        );
+        ensure!(
+            auth.as_ref()
+                .is_none_or(|file| file.kind() == SourceKind::File),
+            CompositionError::InvalidSource("/boot/auth.wasm is not a regular file".into())
         );
         // Retain only verified selected-file blocks. Both inspection passes share
         // the existing cumulative DAG allowance; assembly has separate budgets.
@@ -171,6 +185,7 @@ async fn select_from(
         Ok(VerifiedKernelFile {
             effective_root,
             source_file: selected.cid(),
+            auth_required: auth.is_some(),
             bytes: bytes.into(),
         })
     }
@@ -474,6 +489,11 @@ mod tests {
             self.dir(&[("boot", &boot)]).cid
         }
 
+        fn auth_root(&mut self, kernel: &Entry, auth: &Entry) -> Cid {
+            let boot = self.dir(&[("auth.wasm", auth), ("kernel.wasm", kernel)]);
+            self.dir(&[("boot", &boot)]).cid
+        }
+
         fn symlink(&mut self) -> Entry {
             self.pb(vec![8, 4, 0x12, 1, b'x'], Vec::new(), 0)
         }
@@ -607,6 +627,52 @@ mod tests {
         let root_b = store.root(&b);
         assert_eq!(select(&store, root_b).await.unwrap().bytes().as_ref(), b"b");
         assert_eq!(select(&store, root_a).await.unwrap().bytes().as_ref(), b"a");
+    }
+
+    // Value: protects=auth selection follows the effective root; fails_when=an unrelated path enables auth or a cached kernel hides auth; why_new=optional sibling selection; seam=none
+    #[tokio::test]
+    async fn auth_requires_the_exact_sibling_in_the_selected_root() {
+        let mut store = Store::default();
+        let kernel = store.raw(b"kernel");
+        let auth = store.raw(b"policy");
+        let boot = store.dir(&[("auth.wasm.bak", &auth), ("kernel.wasm", &kernel)]);
+        let absent = store.dir(&[("auth.wasm", &auth), ("boot", &boot)]).cid;
+        let present = store.auth_root(&kernel, &auth);
+
+        assert!(!select(&store, absent).await.unwrap().auth_required());
+        assert!(!store.reads.lock().unwrap().contains(&auth.cid));
+        assert!(select(&store, present).await.unwrap().auth_required());
+        let chunked = store.file(&[], &[auth], false);
+        let root = store.auth_root(&kernel, &chunked);
+        assert!(select(&store, root).await.unwrap().auth_required());
+    }
+
+    // Value: protects=failed auth lookup cannot disable authentication; fails_when=a linked but unreadable or malformed file counts as absent; why_new=raw siblings normally remain opaque; seam=none
+    #[tokio::test]
+    async fn linked_auth_must_be_a_readable_verified_regular_file() {
+        let mut store = Store::default();
+        let kernel = store.raw(b"kernel");
+        let auth = store.raw(b"policy");
+        let mut wrong_size = auth.clone();
+        wrong_size.dag_size += 1;
+        for invalid in [store.dir(&[]), store.symlink(), wrong_size] {
+            let root = store.auth_root(&kernel, &invalid);
+            assert_eq!(
+                kind(select(&store, root).await.unwrap_err()),
+                KernelFileFailure::InvalidSource
+            );
+        }
+        let root = store.auth_root(&kernel, &auth);
+        store.blocks.get_mut(&auth.cid).unwrap()[0] ^= 1;
+        assert_eq!(
+            kind(select(&store, root).await.unwrap_err()),
+            KernelFileFailure::InvalidSource
+        );
+        store.blocks.remove(&auth.cid);
+        assert_eq!(
+            kind(select(&store, root).await.unwrap_err()),
+            KernelFileFailure::Unavailable
+        );
     }
 
     #[tokio::test]
