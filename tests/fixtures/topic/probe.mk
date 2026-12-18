@@ -13,4 +13,4 @@ topic-probe:
 .PHONY: topic-fanout
 topic-fanout: topic-probe
 	TOPIC_WASM="$(abspath $(P3_TARGET_DIR))/wasm32-wasip3/release/topic_probe.wasm" \
-		cargo test --locked --manifest-path tests/fixtures/topic/host/Cargo.toml --test fanout
+		cargo test --locked --manifest-path tests/fixtures/topic/host/Cargo.toml --test fanout -- --format pretty --color never

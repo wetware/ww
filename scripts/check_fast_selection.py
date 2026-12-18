@@ -38,10 +38,11 @@ DEFERRED_TARGETS = {
     },
 }
 
-# Standalone generated guests under tests/fixtures. The two-Host checkpoint
+# Standalone test workspaces under tests/fixtures. The two-Host checkpoint
 # uses a disposable Kubo daemon and runs on demand.
 NATIVE = "p3::tests::p3_"
 SESSION = "p3::session_tests::p3_guest_session_"
+TOPIC = "topic-fanout"  # Standalone native and P3 tests, outside the cell library.
 FIXTURE_TIERS = {
     "native-p3": NATIVE,
     "guest-session-cancel/parent": SESSION,
@@ -52,6 +53,8 @@ FIXTURE_TIERS = {
     "stream-lifecycle-probe": "full",
     "remote-executor": "manual",
     "policy-cell": "manual",
+    "topic": TOPIC,
+    "topic/host": TOPIC,
 }
 
 # These prefixes select every matching ignored case, including future additions.
@@ -100,9 +103,9 @@ def check_targets(metadata, fast_packages):
 
 
 def check_fixtures(paths):
-    check_members("fixture tiers", set(FIXTURE_TIERS.values()), P3_CASES.keys() | {"full", "manual"})
+    check_members("fixture tiers", set(FIXTURE_TIERS.values()), P3_CASES.keys() | {"full", "manual", TOPIC})
     expected = {f"tests/fixtures/{fixture}/Cargo.toml" for fixture in FIXTURE_TIERS}
-    check_members("standalone guest manifests", set(paths), expected)
+    check_members("standalone fixture manifests", set(paths), expected)
 
 
 def fixture_selector(manifests):
