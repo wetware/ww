@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="130" height="20" viewBox="0 0 130 20" role="img" aria-label="Docs: wetware.run">
+  <title>Wetware documentation</title>
+  <defs>
+    <linearGradient id="glass" x2="1" y2=".35">
+      <stop stop-color="#f8ffff"/>
+      <stop offset=".46" stop-color="#9cbdce"/>
+      <stop offset=".8" stop-color="#e2f5ff"/>
+      <stop offset="1" stop-color="#89a5bd"/>
+    </linearGradient>
+    <linearGradient id="liquid" x2=".2" y2="1">
+      <stop stop-color="#9afaff"/>
+      <stop offset=".4" stop-color="#48d9ec"/>
+      <stop offset="1" stop-color="#009bbe"/>
+    </linearGradient>
+    <linearGradient id="shine" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".12"/>
+      <stop offset="1" stop-opacity=".06"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="130" height="20" rx="3"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <path fill="#505050" d="M0 0h54v20H0z"/>
+    <path fill="#48d9ec" d="M54 0h76v20H54z"/>
+    <path fill="url(#shine)" d="M0 0h130v20H0z"/>
+  </g>
+  <g transform="translate(3 1)" stroke-linejoin="round" stroke-linecap="round">
+    <path fill="url(#glass)" stroke="#dbf6ff" stroke-width=".6" d="M5.2 1.5h3v2.1Q9.7 4 11 5.2l7.5 6.1-.7 1L11 8.6c3.4 3.8.4 8.5-4.3 8.5S-.9 12.4 2.5 8.6Q.7 5.4 5.2 3.5Z"/>
+    <path fill="#344b5c" d="M3 9Q.8 5 6.8 4.1q1.6 0 4 1.9l5.1 4.2L10 7.6Z"/>
+    <path fill="#47758b" d="M3 9.6 10 8q5 7-3.3 8.4Q.2 16 3 9.6"/>
+    <path fill="url(#liquid)" d="M2.1 11q2-1 4.7 0t4.6-.3C13.2 17.4 1 18.2 2.1 11"/>
+    <path stroke="white" fill="none" stroke-width=".9" d="M3.3 6.8q.4-1.3 2-1.6M3.2 12.2q.1 1.7 1.6 2.3M4.6 1.4h4.2"/>
+    <path stroke="#efffff" stroke-width=".8" d="m2.5 9.4 8.4-1.9"/>
+    <circle cx="8.5" cy="12.6" r=".7" fill="#dcffff"/>
+  </g>
+  <g font-family="Verdana,DejaVu Sans,sans-serif" font-size="11" text-anchor="middle">
+    <text x="37" y="14" fill="#fff">docs</text>
+    <text x="92" y="14" fill="#083344">wetware.run</text>
+  </g>
+</svg>
