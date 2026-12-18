@@ -200,6 +200,9 @@ ownership.
 
 ## Package-bound supervisor provisioning
 
+The [application launch contract](../../../doc/application-launch.md) describes
+the approved stock design. This fixture uses test PID0.
+
 The `package_bound_supervisor` test covers checkpoint 1 of
 [wetware/ww#1059](https://github.com/wetware/ww/issues/1059).
 Select that test by adding `package_bound_supervisor` before `--` in the

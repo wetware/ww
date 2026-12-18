@@ -371,7 +371,8 @@ The image root visible to pid0 follows the FHS convention:
 
 PID0 uses explicit FHS paths for the status component and the optional command
 image. The command recipient and image path come from the Host operator.
-See [command provisioning](cli.md#ww-run).
+See [command provisioning](cli.md#ww-run). The proposed stock application path uses
+the [provisioned application launch contract](application-launch.md).
 Image layers may be merged per file. Their composition and Stem integration
 are described in [images.md](images.md); neither changes the ordinary-child
 grant rule described above.
