@@ -209,6 +209,36 @@ async fn parser_cell() {
             include_str!("../glia/frontend/tests/fixtures/merged-call.glia"),
             "merged_call",
         ),
+        (
+            "source-apply",
+            include_str!("../glia/frontend/tests/fixtures/apply.glia"),
+            "apply",
+        ),
+        (
+            "source-eta",
+            include_str!("../glia/frontend/tests/fixtures/eta.glia"),
+            "eta",
+        ),
+        (
+            "source-weak",
+            include_str!("../glia/frontend/tests/fixtures/weak.glia"),
+            "mismatch",
+        ),
+        (
+            "source-nested",
+            include_str!("../glia/frontend/tests/fixtures/nested.glia"),
+            "nested",
+        ),
+        (
+            "source-occurs",
+            "let bad = func f -> f f let main () = ()",
+            "infinite",
+        ),
+        (
+            "source-excess",
+            "let k () = () let main () = k () () missing",
+            "not_callable",
+        ),
         ("source-name", "let main () = missing", "unresolved"),
         ("source-call", "let main () = 42 ()", "not_callable"),
         (
@@ -225,6 +255,13 @@ async fn parser_cell() {
     ] {
         for mode in *b"RS" {
             run(case, mode, src, expected).await;
+        }
+    }
+    for count in [64, 256] {
+        let args = "() ".repeat(count);
+        let source = format!("let main () = (func {args}-> ()) {args}");
+        for mode in *b"RS" {
+            run(&format!("source-wide{count}"), mode, &source, "wide").await;
         }
     }
     let (size, tokens) = run(
