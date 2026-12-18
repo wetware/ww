@@ -1,7 +1,7 @@
 //! Exercise lexical scope and the value restriction through the source checker.
 use glia_frontend::{
     analysis::{analyze_with_planning, Failure},
-    types::{Planning, RowExpr, Shape},
+    types::{JoinSource, Planning, RowExpr, Shape},
     Expr, Expression,
 };
 
@@ -184,5 +184,45 @@ fn command_entry_errors_are_distinct_from_unsupported_features() {
         ] {
             assert!(matches!(rejected(src, planner), Failure::Unsupported(_)));
         }
+    }
+}
+
+#[path = "fixtures/merged_call.rs"]
+mod merged_call;
+
+#[test]
+fn merged_arrow_keeps_the_invoked_instance_and_original_latent() {
+    for planner in PLANNERS {
+        let src = include_str!("fixtures/merged-call.glia");
+        let analysis = analyze_with_planning(src, 7, &mut 4096, planner).unwrap();
+        merged_call::check(&analysis, &mut 4096);
+    }
+}
+
+#[test]
+fn variable_merged_into_an_arrow_uses_the_resolved_row() {
+    let src = "let apply f = f () let use g = let _ = apply g in g () let main () = ()";
+    for planner in PLANNERS {
+        let analysis = analyze_with_planning(src, 7, &mut 4096, planner).unwrap();
+        let graph = analysis.graph();
+        let body = analysis.file().definitions().nth(1).unwrap().body;
+        let Expression::Let(_, call) = body.kind() else {
+            panic!()
+        };
+        let app = analysis.fact(call).unwrap().application.unwrap();
+        let (root, shape) = graph.resolve(app.callee.ty, &mut 32).unwrap();
+        assert_ne!(root, app.callee.ty);
+        let Shape::Arrow { latent, .. } = shape else {
+            panic!()
+        };
+        assert_eq!(app.latent, latent);
+        let applied = graph
+            .joins()
+            .iter()
+            .rev()
+            .find(|j| j.origin.span == call.span())
+            .unwrap();
+        assert_eq!(applied.right.source(), JoinSource::Row);
+        assert_eq!(applied.right.row(), latent);
     }
 }

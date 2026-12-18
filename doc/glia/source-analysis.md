@@ -47,6 +47,15 @@ no language verdict.
   Each call records both input judgments, the invoked latent row and
   the result judgment. Ordered joins combine evaluation and call effects.
 
+For a named call, the checker uses the resolved arrow to check the argument
+and obtain the result type. It reads the instance's own node for
+[call provenance](schemes.md#logical-joins-and-physical-rows-2c4).
+If that node stores an arrow, the application fact and the final join
+retain its latent handle. The join records `JoinSource::Call` even if a
+different arrow won a merge. Unification equates the two latent rows.
+If the instance node still stores a variable, only its representative
+has an arrow. The checker uses the resolved row without a call link.
+
 ## Identity example
 
 The [55-byte file](../../glia/frontend/tests/fixtures/identity.glia) yields
@@ -95,16 +104,18 @@ include input, parsing, checking, inspection, cleanup and reporting.
 
 | Source | Planner | Work | Visits | Type / row slots | Local / fallback | Cell fuel lower bound | Peak requested bytes |
 |---|---|---:|---:|---:|---:|---:|---:|
-| [Unit](../../tests/glia/conformance/m1/unit-main.glia) | Full | 27 | 5 | 3 / 1 | — | 122,256 | 10,769 |
-| Unit | Guarded | 28 | 5 | 3 / 0 | 1 / 0 | 120,918 | 10,769 |
-| Identity | Full | 116 | 16 | 12 / 2 | — | 202,952 | 14,355 |
-| Identity | Guarded | 111 | 10 | 10 / 0 | 2 / 0 | 200,021 | 14,355 |
-| Shadowing | Full | 96 | 19 | 12 / 2 | — | 185,754 | 13,881 |
-| Shadowing | Guarded | 87 | 11 | 9 / 0 | 2 / 0 | 181,498 | 13,881 |
-| Capture | Full | 186 | 50 | 24 / 6 | — | 225,152 | 15,361 |
-| Capture | Guarded | 155 | 25 | 16 / 3 | 2 / 1 | 215,503 | 15,361 |
+| [Unit](../../tests/glia/conformance/m1/unit-main.glia) | Full | 27 | 5 | 3 / 1 | — | 122,345 | 10,769 |
+| Unit | Guarded | 28 | 5 | 3 / 0 | 1 / 0 | 121,038 | 10,769 |
+| Identity | Full | 116 | 16 | 12 / 2 | — | 203,374 | 14,355 |
+| Identity | Guarded | 111 | 10 | 10 / 0 | 2 / 0 | 200,474 | 14,355 |
+| Shadowing | Full | 96 | 19 | 12 / 2 | — | 186,043 | 13,881 |
+| Shadowing | Guarded | 87 | 11 | 9 / 0 | 2 / 0 | 181,818 | 13,881 |
+| Capture | Full | 186 | 50 | 24 / 6 | — | 225,276 | 15,361 |
+| Capture | Guarded | 155 | 25 | 16 / 3 | 2 / 1 | 215,635 | 15,361 |
+| [Merged call](../../glia/frontend/tests/fixtures/merged-call.glia) | Full | 417 | 95 | 51 / 7 | — | 344,563 | 20,308 |
+| Merged call | Guarded | 385 | 70 | 42 / 4 | 3 / 1 | 334,426 | 20,308 |
 
-All eight runs used 17 pages. In `let pass f = let call x = f x in call ()`,
+All ten runs used 17 pages. In `let pass f = let call x = f x in call ()`,
 checking `f x` refines an older variable to an arrow containing a local
 type. The guard charged seven units across three attempts. Full discovery
 for the inner declaration cost another 21. The callback and both functions
@@ -120,10 +131,16 @@ exercised 48 post-parse allocation failures and 266 work cutoffs across
 identity and capture. Every retry succeeded with exactly the original
 successful allowance.
 
-The ordinary suite ran 170 cases, including 18 source cases. The
+The [merged call checks](../../glia/frontend/tests/fixtures/merged_call.rs)
+verify that passing `g` to `apply` changes the representative. The later
+`g ()` retains its own instance ID and the original empty latent row.
+The native variable control checks the fallback when the losing node
+still stores a variable.
+
+The ordinary suite ran 172 cases, including 20 source cases. The
 [measurement replay](../../tests/glia/measure.py) retained all 98 graph
 pairs. Compared with `2f6fb3ea`, outcomes, failure locations, counters,
 work, peak and retained requests and pages matched. Fuel lower bounds
-changed by −7.12% to +2.55%. The shared test component grew from 317,896
-to 342,288 bytes. These figures include the probes. They do not measure
+changed by −7.12% to +3.02%. The shared test component grew from 317,896
+to 346,358 bytes. These figures include the probes. They do not measure
 an integrated compiler or establish production qualification.

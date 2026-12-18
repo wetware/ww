@@ -204,6 +204,11 @@ async fn parser_cell() {
             "let pass f = let call x = f x in call () let main () = ()",
             "capture",
         ),
+        (
+            "source-merged-call",
+            include_str!("../glia/frontend/tests/fixtures/merged-call.glia"),
+            "merged_call",
+        ),
         ("source-name", "let main () = missing", "unresolved"),
         ("source-call", "let main () = 42 ()", "not_callable"),
         (

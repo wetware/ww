@@ -438,15 +438,15 @@ impl<'f> Checker<'_, 'f, '_> {
         let site = self.origin(expr.span());
         let evaluated = self.tx.join(f.effect, x.effect, site.clone())?;
         let call = match f.reference {
-            Some(id) if root == f.judgment.ty => self.tx.call_effect(id)?,
-            _ => latent.into(),
+            Some(id) => self.tx.call_operand(id, Some(latent))?,
+            None => latent.into(),
         };
         let effect = self.tx.join(evaluated, call, site)?;
         let mut fact = Fact::new(f.scope, result, effect);
         fact.application = Some(Application {
             callee: f.judgment,
             argument: x.judgment,
-            latent,
+            latent: call.row(),
         });
         Ok(fact)
     }

@@ -1,0 +1,6 @@
+let make () = let k () = () in k
+let apply f = f ()
+let main () =
+  let g = make () in
+  let _ = apply g in
+  g ()

@@ -96,18 +96,29 @@ impl Graph {
 impl Transaction<'_> {
     /// Identify the first arrow's latent effect at this particular use.
     pub fn call_effect(&mut self, id: InstanceId) -> Result<JoinOperand, Error> {
+        self.call_operand(id, None)
+    }
+
+    /// Only a variable that lost its merge lacks a stored arrow at a
+    /// checked call site. Use the resolved latent row for that case alone.
+    pub(crate) fn call_operand(
+        &mut self,
+        id: InstanceId,
+        refined: Option<Row>,
+    ) -> Result<JoinOperand, Error> {
         self.attempt(|tx| {
             tx.step()?;
             let ty = tx.graph.checked_use(id)?.instance.ty;
             // The instance's arrow can lose a later union by rank. Retain
             // the original latent handle, even after an exact equality.
-            let Shape::Arrow { latent, .. } = tx.node(ty)?.shape else {
-                return Err(Error::InvalidHandle);
-            };
-            Ok(JoinOperand {
-                row: latent,
-                source: JoinSource::Call(id),
-            })
+            match tx.node(ty)?.shape {
+                Shape::Arrow { latent, .. } => Ok(JoinOperand {
+                    row: latent,
+                    source: JoinSource::Call(id),
+                }),
+                Shape::Variable => refined.map(JoinOperand::from).ok_or(Error::InvalidHandle),
+                _ => Err(Error::InvalidHandle),
+            }
         })
     }
 

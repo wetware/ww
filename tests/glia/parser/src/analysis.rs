@@ -6,6 +6,9 @@ use glia_frontend::{
     Expression,
 };
 
+#[path = "../../../../glia/frontend/tests/fixtures/merged_call.rs"]
+mod merged_call;
+
 pub struct Sample {
     pub verdict: &'static str,
     pub work: u32,
@@ -30,7 +33,7 @@ pub fn run(src: &str, mode: u8) -> Sample {
             assert_eq!(planning.guard_attempts > 0, mode == b'S');
             assert_eq!(
                 planning.guard_fallbacks > 0,
-                mode == b'S' && verdict == "capture"
+                mode == b'S' && matches!(verdict, "capture" | "merged_call")
             );
             stats = Some(planning);
             verdict
@@ -67,14 +70,20 @@ fn pure_arrow(graph: &Graph, ty: Ty, work: &mut u32) -> (Ty, Ty) {
 }
 
 fn check(analysis: &Analysis<'_>, work: &mut u32) -> &'static str {
+    let mut defs = analysis.file().definitions();
+    let main = defs.next_back().unwrap();
+    // The merged-call fixture has a constrained unknown in main's effect.
+    if matches!(main.body.kind(), Expression::Let(_, tail) if matches!(tail.kind(), Expression::Let(..)))
+    {
+        merged_call::check(analysis, work);
+        return "merged_call";
+    }
     let graph = analysis.graph();
     let entry = graph.initializer(analysis.entry()).unwrap().0;
     let (param, result) = pure_arrow(graph, entry.ty, work);
     for ty in [param, result] {
         assert_eq!(graph.resolve(ty, work).unwrap().1, Shape::Unit);
     }
-    let mut defs = analysis.file().definitions();
-    let main = defs.next_back().unwrap();
     let Expression::Let(local, body) = main.body.kind() else {
         return if defs.next().is_none() {
             "unit"
