@@ -194,10 +194,10 @@ impl Graph {
         &self.constraints
     }
 
-    /// The caller supplies one cumulative work allowance for the batch.
+    /// Use guarded planning with one cumulative work allowance for the batch.
     /// Dropping the transaction without committing restores the graph.
     pub fn begin<'a>(&'a mut self, work: &'a mut u32) -> Result<Transaction<'a>, Error> {
-        self.begin_with_planning(work, Planning::Full)
+        self.begin_with_planning(work, Planning::Guarded)
     }
 
     /// Select capture discovery for this batch, including nested declarations.

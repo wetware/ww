@@ -19,12 +19,12 @@ pub fn begin<'a>(
     work: &'a mut u32,
     mode: u8,
 ) -> Result<Transaction<'a>, Error> {
-    let planning = if mode == b'J' {
-        Planning::Guarded
+    // Keep historical modes on the full scan even as the default changes.
+    if mode == b'J' {
+        graph.begin(work)
     } else {
-        Planning::Full
-    };
-    graph.begin_with_planning(work, planning)
+        graph.begin_with_planning(work, Planning::Full)
+    }
 }
 
 pub struct Sample {

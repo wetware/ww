@@ -47,7 +47,7 @@ fn identical_frozen_plans_including_nested_replay() -> Result<(), Error> {
             let mut graph = make();
             let mut work = 100_000;
             let mut tx = graph.begin(&mut work)?;
-            assert_eq!(tx.planning, Planning::Full);
+            assert_eq!(tx.planning, Planning::Guarded);
             let evaluation = tx.concrete([], 0..1)?;
             let ambient = tx.unknown()?;
             let old = tx.alloc(Shape::I32)?;

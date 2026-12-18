@@ -230,7 +230,7 @@ fn every_pair_of_nontrivial_union_equations() -> Result<(), Error> {
             shapes += 1;
             for (count, (mut graph, summarized)) in accepted.iter_mut().zip(policies()) {
                 let mut work = 100_000;
-                let mut tx = graph.begin(&mut work)?;
+                let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
                 let id = leaf(&mut tx, equations)?;
                 if summarized {
                     summaries += tx.scheme_stats().summaries;
@@ -278,7 +278,7 @@ fn residual_composes_and_each_use_chooses_its_own_witness() -> Result<(), Error>
     assert!(!admits(RESIDUAL, 3, 0, 1)); // Read forbidden in A.
     for (mut graph, summarized) in policies() {
         let mut work = 100_000;
-        let mut tx = graph.begin(&mut work)?;
+        let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
         let mut id = leaf(&mut tx, RESIDUAL)?;
         for _ in 0..2 {
             let mark = tx.declaration()?;
@@ -312,7 +312,7 @@ fn the_third_port_can_be_an_older_operand_or_a_late_capture() -> Result<(), Erro
     for late in [false, true] {
         for (mut graph, summarized) in policies() {
             let mut work = 100_000;
-            let mut tx = graph.begin(&mut work)?;
+            let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
             let (mark, output, observed, exterior) = if late {
                 let older = tx.alloc(Shape::Variable)?;
                 let mark = tx.declaration()?;

@@ -248,7 +248,7 @@ fn observations(
         Replay::Endpoints => Graph::endpoints(),
     };
     let mut work = 2_000_000;
-    let mut tx = graph.begin(&mut work)?;
+    let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
     let (id, c, constants) = declare(&mut tx, equations, encoding, false, simplify)?;
     let mut answers = vec![rejection(tx.commit())?];
     if answers[0].is_some() {
@@ -366,7 +366,7 @@ fn sharing_a_private_witness_loses_both_mixed_orders() -> Result<(), Error> {
     let mut work = 2_000_000;
     for (shared, share_h, count) in [(0, false, 9), (1, false, 5), (2, false, 3), (0, true, 7)] {
         let mut graph = Graph::default();
-        let mut tx = graph.begin(&mut work)?;
+        let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
         let (id, _, constants) = declare(&mut tx, witness, Encoding::Direct, share_h, false)?;
         let first = tx.instantiate(id, 3..4)?;
         let second = tx.instantiate(id, 5..6)?;
@@ -401,7 +401,7 @@ fn replacing_a_union_endpoint_with_an_unknown_admits_two_pure_callbacks() -> Res
         // Keep the equality to output. H stands in for a replay that lost
         // both edges from the union endpoint to A and B.
         let mut graph = Graph::default();
-        let mut tx = graph.begin(&mut work)?;
+        let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
         let (id, _, constants) = declare(
             &mut tx,
             [(term, OUTPUT), (0, 0)],

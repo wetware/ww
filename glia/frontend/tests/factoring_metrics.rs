@@ -350,6 +350,32 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
 }
 
 #[test]
+fn default_plans_independent_definitions_locally_and_scans_unsafe_merges() -> Result<(), Error> {
+    // Bypass the measurement selector. Unary includes main. Capture alternates
+    // an older variable winning and losing a merge with a fresh arrow.
+    for family in [Unary(256), Capture(2)] {
+        let mut graph = Graph::default();
+        let mut work = family.budget();
+        let mut tx = graph.begin(&mut work)?;
+        families::run(&mut tx, family, &mut 0, true)?;
+        let stats = tx.scheme_stats();
+        tx.commit()?;
+        if let Unary(n) = family {
+            assert_eq!(stats.guard_attempts as usize, n + 1);
+            assert_eq!(stats.guard_fallbacks, 0);
+            assert_eq!(stats.older_work, 0);
+            assert_eq!(stats.planning_rows, 1); // Only main allocates a row.
+        } else {
+            assert_eq!((stats.guard_attempts, stats.guard_fallbacks), (2, 2));
+            assert_eq!(stats.guard_declined_work, stats.guard_work);
+            assert!(stats.older_work > 0);
+            assert!(stats.fallback_work >= stats.older_work);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn default_completes_the_492_byte_graph_through_main() -> Result<(), Error> {
     let mut graph = Graph::default();
     let mut work = Pins.budget();

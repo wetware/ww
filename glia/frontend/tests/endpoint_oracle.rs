@@ -20,7 +20,7 @@ struct Trial {
 
 fn declare(mut graph: Graph, depth: u32, fold: bool) -> Result<Trial, Error> {
     let mut work = WORK;
-    let mut tx = graph.begin(&mut work)?;
+    let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
     let unit = tx.alloc(Shape::Unit)?;
     let evaluation = tx.concrete([], 0..1)?;
     // Read exists at declaration time. Introduce Write after all uses.
@@ -293,7 +293,7 @@ fn prior_and_current_replays_survive_truncation() -> Result<(), Error> {
             ..
         } = declare(graph, 13, false)?;
         let mut work = WORK;
-        let mut tx = graph.begin(&mut work)?;
+        let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
         let unit = tx.alloc(Shape::Unit)?;
         let evaluation = tx.concrete([], 0..1)?;
         let start = tx.declaration()?;
@@ -446,7 +446,7 @@ fn boundary(
 ) -> Result<(Origin, Origin, Option<Origin>), Error> {
     use ShapeCase::*;
     let mut work = WORK;
-    let mut tx = graph.begin(&mut work)?;
+    let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
     let older = tx.alloc(Shape::Variable)?;
     let unit = tx.alloc(Shape::Unit)?;
     let evaluation = tx.concrete([], 0..1)?;
@@ -576,7 +576,7 @@ fn ordinary_wrapper_copies_the_derived_row_and_preserves_its_source() -> Result<
         mut graph, uses, ..
     } = declare(Graph::endpoints(), 3, false)?;
     let mut work = WORK;
-    let mut tx = graph.begin(&mut work)?;
+    let mut tx = graph.begin_with_planning(&mut work, Planning::Full)?;
     let evaluation = tx.concrete([], 0..1)?;
     let start = tx.declaration()?;
     let child = tx.instantiate(uses[1].binding, site(40, 1))?;

@@ -60,11 +60,12 @@ site and direct alias target. Its type handle remains live in the graph.
 
 ## Guarded planning
 
-Checkpoint 2c.6.1 adds an opt-in capture check for function initializers.
-`Graph::begin` keeps the full scan. `Graph::begin_with_planning` accepts
-`Planning::Full` or `Planning::Guarded` for one transaction under any
-replay policy. Use the same graph constructor and union operations when
-comparing planners. The [measurements](planning-measurements.md) separate
+Since 2c.6.1, `Graph::begin` selects `Planning::Guarded` for every replay
+policy. Function initializers that fail the guard use the full scan.
+`Graph::begin_with_planning` accepts `Planning::Full` or `Planning::Guarded`
+for one transaction. Explicit full planning bypasses the guard entirely.
+Use the same graph constructor and union operations when comparing planners.
+The [measurements](planning-measurements.md) separate
 the guard's cost from the cost of the full scan after a decline.
 
 ### Why the local walk is sufficient

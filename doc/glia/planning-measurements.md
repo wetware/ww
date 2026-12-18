@@ -1,7 +1,7 @@
 # Guarded planning measurements (2c.6.1)
 
 **Independent unary definitions now cost 24n + 36 work units with the
-opt-in planner.** At 1,024 definitions the full scan costs 5,277,739 units
+default planner.** At 1,024 definitions the full scan costs 5,277,739 units
 and guarded planning costs 24,612. A constant fraction of full scans
 still gives quadratic growth. See the [proof](schemes.md#guarded-planning)
 and the [deferred alternative](#seeded-capture-discovery-deferred).
@@ -18,9 +18,10 @@ python3 tests/glia/measure.py > planning.csv
 [The script](../../tests/glia/measure.py) runs the serial native probe and
 the ordinary Cell suite once each. It pairs outcomes, graph counters and
 work for all 98 samples. Ten cases run the [previous seven modes](endpoint-measurements.md#replay-and-scope)
-and J. Nine additional cases run I and J. A through I select
-`Planning::Full`. I and J both use checked joins and `Graph::default()`.
-Only J selects `Planning::Guarded`. Each Cell fuel figure is a lower bound
+and J. Nine additional cases run I and J. The historical modes
+A, B, C, D, E, H and I explicitly select `Planning::Full`. I and J both
+use checked joins and `Graph::default()`. J calls `Graph::begin` directly
+to exercise the guarded default. Each Cell fuel figure is a lower bound
 for one request, including reporting. The scheduler still grants up to
 2,000,000,000 units. The graph quotas and fixture budgets are unchanged.
 
@@ -50,25 +51,25 @@ workload the exact extra charge equals guard work.
 
 | Case | Local / full | Guard / declined | Full discovery after decline | Total work I → J | Cell fuel I → J |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| residual | 0 / 16 | 16 / 16 | 5,865 | 16,563 → 16,579 | 3,063,862 → 3,065,955 |
-| purity | 0 / 7 | 7 / 7 | 16,169 | 63,122 → 63,129 | 14,979,518 → 14,980,546 |
-| neutral | 15 / 1 | 45 / 2 | 451 | 4,204 → 1,302 | 1,381,046 → 566,984 |
-| input | 5 / 0 | 9 / 0 | 0 | 4,249 → 3,157 | 1,061,609 → 708,769 |
-| pins | 1 / 17 | 18 / 17 | 5,454 | 8,361 → 8,372 | 2,184,172 → 2,183,194 |
-| private12 | 12 / 1 | 13 / 1 | 21 | 1,443 → 334 | 629,224 → 265,959 |
-| private24 | 24 / 1 | 25 / 1 | 21 | 5,001 → 622 | 1,826,002 → 389,778 |
-| unary256 | 257 / 0 | 513 / 0 | 0 | 336,427 → 6,180 | 93,045,716 → 2,415,203 |
-| unary512 | 513 / 0 | 1,025 / 0 | 0 | 1,328,171 → 12,324 | 365,320,439 → 4,672,175 |
-| unary1024 | 1,025 / 0 | 2,049 / 0 | 0 | 5,277,739 → 24,612 | 1,448,021,382 → 9,180,703 |
-| mixed256 | 224 / 32 | 544 / 96 | 46,080 | 379,986 → 52,258 | 103,388,092 → 14,846,219 |
-| mixed512 | 448 / 64 | 1,088 / 192 | 185,344 | 1,505,442 → 197,698 | 407,586,617 → 54,663,342 |
-| mixed1024 | 896 / 128 | 2,176 / 384 | 743,424 | 5,992,770 → 768,130 | 1,618,771,403 → 209,641,004 |
-| capture256 | 0 / 256 | 768 / 768 | 692,992 | 698,626 → 699,394 | 179,911,207 → 179,965,035 |
-| capture512 | 0 / 512 | 1,536 / 1,536 | 2,762,240 | 2,773,506 → 2,775,042 | 711,547,350 → 711,654,849 |
-| late256 | 0 / 256 | 768 / 768 | 625,664 | 630,786 → 631,554 | 177,299,526 → 177,353,354 |
-| fixed512 | 512 / 0 | 1,024 / 0 | 0 | 1,454,850 → 14,338 | 368,462,061 → 5,334,889 |
-| pinned256 | 0 / 256 | 256 / 256 | 397,824 | 414,978 → 415,234 | 95,577,098 → 95,606,734 |
-| nested256 | 256 / 256 | 1,536 / 768 | 692,992 | 1,390,978 → 705,538 | 357,254,724 → 181,756,240 |
+| residual | 0 / 16 | 16 / 16 | 5,865 | 16,563 → 16,579 | 3,063,864 → 3,065,963 |
+| purity | 0 / 7 | 7 / 7 | 16,169 | 63,122 → 63,129 | 14,979,520 → 14,980,554 |
+| neutral | 15 / 1 | 45 / 2 | 451 | 4,204 → 1,302 | 1,381,048 → 566,992 |
+| input | 5 / 0 | 9 / 0 | 0 | 4,249 → 3,157 | 1,061,611 → 708,777 |
+| pins | 1 / 17 | 18 / 17 | 5,454 | 8,361 → 8,372 | 2,184,174 → 2,183,202 |
+| private12 | 12 / 1 | 13 / 1 | 21 | 1,443 → 334 | 629,226 → 265,967 |
+| private24 | 24 / 1 | 25 / 1 | 21 | 5,001 → 622 | 1,826,004 → 389,786 |
+| unary256 | 257 / 0 | 513 / 0 | 0 | 336,427 → 6,180 | 93,045,718 → 2,415,211 |
+| unary512 | 513 / 0 | 1,025 / 0 | 0 | 1,328,171 → 12,324 | 365,320,441 → 4,672,183 |
+| unary1024 | 1,025 / 0 | 2,049 / 0 | 0 | 5,277,739 → 24,612 | 1,448,021,384 → 9,180,711 |
+| mixed256 | 224 / 32 | 544 / 96 | 46,080 | 379,986 → 52,258 | 103,388,094 → 14,846,227 |
+| mixed512 | 448 / 64 | 1,088 / 192 | 185,344 | 1,505,442 → 197,698 | 407,586,619 → 54,663,350 |
+| mixed1024 | 896 / 128 | 2,176 / 384 | 743,424 | 5,992,770 → 768,130 | 1,618,771,405 → 209,641,012 |
+| capture256 | 0 / 256 | 768 / 768 | 692,992 | 698,626 → 699,394 | 179,911,209 → 179,965,043 |
+| capture512 | 0 / 512 | 1,536 / 1,536 | 2,762,240 | 2,773,506 → 2,775,042 | 711,547,352 → 711,654,857 |
+| late256 | 0 / 256 | 768 / 768 | 625,664 | 630,786 → 631,554 | 177,299,528 → 177,353,362 |
+| fixed512 | 512 / 0 | 1,024 / 0 | 0 | 1,454,850 → 14,338 | 368,462,063 → 5,334,897 |
+| pinned256 | 0 / 256 | 256 / 256 | 397,824 | 414,978 → 415,234 | 95,577,100 → 95,606,742 |
+| nested256 | 256 / 256 | 1,536 / 768 | 692,992 | 1,390,978 → 705,538 | 357,254,726 → 181,756,248 |
 
 At mixed 1,024 the 128 declines cost 384 guard steps. The subsequent
 full discoveries cost 743,424 units, about 97% of total work. The nested
@@ -132,15 +133,31 @@ On wasm32 the declaration mark grew from 28 to 32 bytes. The transaction
 grew from 284 to 320 bytes including eight new counters. Binding and use
 records stayed at 136 and 52 bytes. No persistent index is required.
 
-Against the [previous build](endpoint-measurements.md#default-compared-with-opt-in)
-all 70 existing cases retained outcomes, failure positions, counters,
-work, retained bytes and pages. Discovery now releases type scratch before
+### Default compared with opt-in
+
+The tables above use the default build. Against
+[`9b9e45a1`](https://github.com/wetware/ww/commit/9b9e45a1a9b5cc475d2791ac6d3c662c9252898b),
+all 98 pairs preserved outcomes, failure locations, logical and physical
+counts, planning and replay counters, charged work, native and Cell peak
+and retained requests, and Cell pages. Each Cell fuel lower bound changed
+by −1 unit in A through E, −2 in H, +2 in I and +8 in J. The probe grew
+by 52 bytes to 317,896 bytes. Its SHA-256 is
+`59a5b05d2f23d50da0289846a4b776906ace9b2f14756ec478ea55e909f37086`.
+
+### Earlier cross-build observations
+
+The [opt-in build](https://github.com/wetware/ww/commit/9b9e45a1a9b5cc475d2791ac6d3c662c9252898b)
+gave the following results against the [previous build](endpoint-measurements.md#default-compared-with-opt-in).
+All 70 existing cases retained outcomes, failure positions, counters,
+work, retained bytes and pages. Discovery released type scratch before
 classification. On pins, mode B requested 88 fewer peak bytes on each
 target. Cell peaks also fell by 21 bytes in D, E and H. Other peaks held.
 Fuel lower bounds rose by 0.21% (input A) to 5.18% (private24 D).
 This comparison includes changed code generation, instrumentation and
 reporting. The probe grew by 4,120 bytes to 317,844 bytes, SHA-256
 `dcf60871eafd4d07429137737862c4bbb040f16f8e801ca183da6f12365e9698`.
+The [4.95% increase](prefix-measurements.md#other-controls-in-the-same-component)
+on the 492-byte E graph belongs to the earlier prefix comparison.
 
 ## Seeded capture discovery (deferred)
 
@@ -187,7 +204,7 @@ on the existing full path.
 ## Validation
 
 The [validation commands](prefix-measurements.md#correctness-and-recovery)
-passed formatting, targeted Clippy, 35 structural fixtures, 134 native
+passed formatting, targeted Clippy, 35 structural fixtures, 135 native
 tests, one compile-fail doctest and the pinned WASI P3 builds. The ordinary
 suite ran 152 Cell cases including the 98 paired samples.
 
@@ -195,22 +212,30 @@ suite ran 152 Cell cases including the 98 paired samples.
   replay policies. Public checks covered both merge orientations, shared
   weak types, aliases, nested occurrences, ordered slots, unused obligations
   and a prior pin under a subsequent typed constraint.
-- The existing differential oracles passed. The projection oracle checked
-  5,565 shapes. Each of the five policies accepted 49,276 assignments.
-- The new guarded trials injected 63 allocation failures and 407 work
-  cutoffs across local discovery and late fallback. They checked transaction
-  poisoning, rollback, stale IDs and retry with exactly the successful
-  budget. Failing optional evidence preserved the typed conflict and pin
-  instance. Two declines in the late trial added six work units.
+- The [direct constructor test](../../glia/frontend/tests/factoring_metrics.rs)
+  observed 257 local plans on unary256 including main. Both merge
+  orientations in the capture control required a full scan.
+- The scheme, projection, prefix and endpoint oracles explicitly use full
+  planning when freezing declarations. This isolates replay differences.
+  The projection oracle checked 5,565 shapes. Each of the five policies
+  accepted 49,276 assignments.
+- The [fault sweeps](../../glia/frontend/tests/conflict_allocation.rs)
+  measure each successful budget before injecting failures. Factoring,
+  projection, prefix and endpoint trials use the default. Together with
+  the explicit planner trials they exercised 264 allocation failures and
+  2,771 work cutoffs. All rolled back and retried with the exact budget.
+  The planner subset covered 63 allocation failures and 407 cutoffs across
+  local discovery and late fallback. It also checked poisoning and stale IDs.
+  Optional evidence failures preserved the typed conflict and pin instance.
+  Two declines in the late trial added six work units over full planning.
 
-## Recommendation and limits
+## Limits
 
-After independent review, prefer guarded planning as the default and
-keep the full scan selectable. The guard removes both quadratic terms
-on independent declarations. The extra charge on declines can move a
-work cutoff. These graph controls do not establish the decline rate in
-source programs. Large nested intervals, repeated finite checks,
-exponential prefix growth and unsupported replay shapes remain risks.
+The guard removes both quadratic terms on independent declarations.
+The extra charge on declines can move a work cutoff. These graph
+controls do not establish the decline rate in source programs. Large
+nested intervals, repeated finite checks, exponential prefix growth and
+unsupported replay shapes remain risks.
 
 **Revisit seeded capture discovery during 2d if full-scan fallback
 dominates representative source workloads or exceeds practical budgets.**
