@@ -1,0 +1,90 @@
+#[allow(clippy::extra_unused_type_parameters)]
+pub mod topic_capnp {
+    include!(concat!(env!("OUT_DIR"), "/topic_capnp.rs"));
+}
+
+use capnp::capability::{FromClientHook, FromTypelessPipeline};
+use capnp::traits::{Owned, Pipelined};
+use std::rc::Rc;
+use topic_capnp::{consumer, frame, payload, publisher, subscriber, topic};
+
+pub struct Probe;
+
+impl consumer::Server<payload::Owned> for Probe {
+    async fn consume(
+        self: Rc<Self>,
+        params: consumer::ConsumeParams<payload::Owned>,
+    ) -> capnp::Result<()> {
+        assert_eq!(params.get()?.get_msg()?.get_data()?, b"payload");
+        Ok(())
+    }
+}
+
+impl consumer::Server<frame::Owned> for Probe {
+    async fn consume(
+        self: Rc<Self>,
+        params: consumer::ConsumeParams<frame::Owned>,
+    ) -> capnp::Result<()> {
+        let msg = params.get()?.get_msg()?;
+        assert_eq!(msg.get_sequence(), 7);
+        assert_eq!(msg.get_data()?, b"frame");
+        Ok(())
+    }
+}
+
+pub async fn inspect<T>(client: topic::Client<T>) -> capnp::Result<()>
+where
+    T: Owned + Unpin + Pipelined + 'static,
+    T::Pipeline: FromTypelessPipeline,
+    Probe: consumer::Server<T>,
+{
+    let response = client.name_request().send().promise.await?;
+    assert_eq!(response.get()?.get_name()?, "example");
+
+    let publisher: publisher::Client = client.clone().cast_to();
+    let mut publish = publisher.publish_request();
+    publish.get().set_msg(b"probe");
+    publish.send().await?;
+
+    let subscriber: subscriber::Client<T> = client.cast_to();
+    let mut subscribe = subscriber.subscribe_request();
+    subscribe.get().set_consumer(capnp_rpc::new_client(Probe));
+    // Send cancellation before the subscribe response, then repeat it
+    // through the resolved handle. Both calls must acknowledge success.
+    let pending = subscribe.send();
+    let first = pending.pipeline.get_subscription().cancel_request().send();
+    let response = pending.promise.await?;
+    first.promise.await?;
+    response
+        .get()?
+        .get_subscription()?
+        .cancel_request()
+        .send()
+        .promise
+        .await?;
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+mod cell {
+    use super::*;
+    use system::{system_capnp::membrane::Client as Membrane, Guest};
+
+    impl Guest for Probe {
+        async fn run() -> Result<(), ()> {
+            system::run(|membrane: Membrane| async move {
+                let graft = membrane.graft_request().send().promise.await?;
+                let extras = graft.get()?.get_extras()?;
+                inspect::<payload::Owned>(system::get_extra(&extras, "payload")?).await?;
+                inspect::<frame::Owned>(system::get_extra(&extras, "frame")?).await
+            })
+            .await
+            .map_err(|error| eprintln!("Topic probe failed: {error}"))
+        }
+    }
+
+    system::export!(Probe);
+}
+
+#[cfg(test)]
+mod tests;
