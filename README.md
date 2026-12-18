@@ -1,5 +1,8 @@
 # Wetware
 
+[![CI](https://github.com/wetware/ww/actions/workflows/fast.yml/badge.svg)](https://github.com/wetware/ww/actions/workflows/fast.yml)
+[![Documentation](https://img.shields.io/badge/docs-wetware.run-287C70)](https://docs.wetware.run/)
+
 **Build AI swarms across machines you don't own.**
 
 [Get started](doc/tutorials/first-host.md) · [Documentation](https://docs.wetware.run/) · [Architecture map](https://wetware.github.io/ww/) · [Changelog](CHANGELOG.md)
@@ -116,8 +119,6 @@ The Host passes through `WW_CELL_MODE` if the caller sets it.
 </details>
 
 ## Development
-
-[![CI](https://github.com/wetware/ww/actions/workflows/fast.yml/badge.svg)](https://github.com/wetware/ww/actions/workflows/fast.yml)
 
 Follow [distributed execution](https://github.com/wetware/ww/issues/1057)
 and [Glia](doc/glia/README.md), a functional language for Wetware.
