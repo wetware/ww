@@ -213,6 +213,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add an on-demand two-Host fixture for authenticated remote Cell execution,
+  result capability delegation, and Process ownership cleanup.
 - Add a test-only ARM64 bootstrap for fresh installs without Python.
   The public installer and its verifier pins remain unchanged.
 - On macOS, the preview installer can add `~/.ww/bin` to an existing
