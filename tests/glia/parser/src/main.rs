@@ -97,7 +97,12 @@ fn main() {
         return;
     }
     if let Some(sample) = source {
-        print!("work={}", sample.work);
+        print!(
+            "work={},stages={},stage_bytes={}",
+            sample.work,
+            sample.stages,
+            sample.stages * std::mem::size_of::<glia_frontend::analysis::Application>()
+        );
         if let Some(s) = sample.stats {
             print!(
                 ",planning={},planning_types={},planning_rows={},attempts={},fallbacks={},guard_work={},fallback_work={}",
