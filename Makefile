@@ -307,6 +307,10 @@ glia-stage-fixtures:
 test-glia-stage: glia-stage-fixtures
 	cargo test --locked -p ww --test glia_stage -- --include-ignored
 
+.PHONY: test-glia-installation
+test-glia-installation: fhs glia-stage-fixtures
+	WW_TEST_REQUIRE_KUBO=1 cargo test --locked -p ww --test cli_image_update glia_installation -- --ignored
+
 .PHONY: test-glia-parser
 test-glia-parser:
 	$(P3_BUILD) --manifest tests/glia/parser/Cargo.toml --artifact glia-parser-probe \
