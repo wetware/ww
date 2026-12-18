@@ -85,6 +85,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Finder and new application stream dials share a bounded peer address store.
+  New stream dials exclude expired and backed-off routes. They try up to
+  two routes concurrently so one stalled negotiation can no longer block
+  the second route. Rust callers constructing `host::Behaviour` can set
+  `stream` to `host::Streams::default()` instead of `libp2p_stream::Behaviour::new()`.
+  `Net::stream_control()` and `stream.new_control()` keep their signatures.
+
 - Update libp2p to 0.57.1 with the existing networking features.
 
 - Summarize confirmed swarm TCP and QUIC listeners by port in compact Host
@@ -205,10 +212,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
-
-- Finder and new application stream dials share a bounded libp2p peer store.
-  New stream dials exclude expired and backed-off paths even when Identify
-  or Kademlia still retains them.
 
 - Add a test-only ARM64 bootstrap for fresh installs without Python.
   The public installer and its verifier pins remain unchanged.

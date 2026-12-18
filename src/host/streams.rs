@@ -1,7 +1,10 @@
 //! Select routes only for new application stream dials. Kad, explicit
 //! connects, relays and DCUtR keep their own dial options.
 
-use std::task::{Context, Poll};
+use std::{
+    num::NonZeroU8,
+    task::{Context, Poll},
+};
 
 use libp2p::{
     core::{transport::PortUse, Endpoint},
@@ -107,6 +110,10 @@ impl NetworkBehaviour for Streams {
                 let peer = opts.get_peer_id().expect("stream requests name a peer");
                 let opts = DialOpts::peer_id(peer)
                     .condition(PeerCondition::DisconnectedAndNotDialing)
+                    // Swarm starts every transport timeout before polling the
+                    // first route. Give one alternative time to negotiate even
+                    // if the first stalls. Keep the global dial limit unchanged.
+                    .override_dial_concurrency_factor(NonZeroU8::new(2).unwrap())
                     .addresses(self.candidates(&peer))
                     .build();
                 Poll::Ready(ToSwarm::Dial { opts })

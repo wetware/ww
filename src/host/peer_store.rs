@@ -127,51 +127,61 @@ impl AddressStore {
         for address in missing {
             self.withdraw(peer, &address, Source::Identify);
         }
-        for address in current {
-            self.observe(peer, &address, Source::Identify, IDENTIFY_TTL);
-        }
+        self.apply_batch(peer, &current, Source::Identify, IDENTIFY_TTL);
     }
 
     pub(super) fn routed(&mut self, peer: PeerId, dht: DhtSource, addresses: &[Multiaddr]) {
-        for address in batch(peer, addresses) {
-            self.observe(peer, &address, Source::Kad(dht), KAD_TTL);
-        }
+        self.apply_batch(peer, &batch(peer, addresses), Source::Kad(dht), KAD_TTL);
     }
 
     fn observe(&mut self, peer: PeerId, address: &Multiaddr, source: Source, ttl: Duration) {
+        if ttl.is_zero() {
+            return self.withdraw(peer, address, source);
+        }
+        if let Some(address) = canonical(peer, address) {
+            self.apply_batch(peer, &[address], source, ttl);
+        }
+    }
+
+    // Only canonical batches that fit one peer reach this point.
+    fn apply_batch(
+        &mut self,
+        peer: PeerId,
+        addresses: &[Multiaddr],
+        source: Source,
+        ttl: Duration,
+    ) {
         let now = Instant::now();
         let Some(end) = now.checked_add(ttl) else {
             return;
         };
-        if ttl.is_zero() {
-            return self.withdraw(peer, address, source);
-        }
-        let Some(address) = canonical(peer, address) else {
-            return;
-        };
-        if let Some(routes) = self.peers.get_mut(&peer) {
-            if let Some(route) = routes.iter_mut().find(|r| r.address == address) {
+        for address in addresses {
+            if let Some(route) = self
+                .peers
+                .get_mut(&peer)
+                .and_then(|routes| routes.iter_mut().find(|r| &r.address == address))
+            {
                 if matches!(source, Source::Outbound) {
                     route.retry_at = None;
                     route.delay = Duration::ZERO;
                 }
                 route.deadlines[source.slot()] = Some(end);
-                return;
+                continue;
             }
-        }
 
-        self.make_room(peer, address.len(), now);
-        let mut deadlines = [None; 4];
-        deadlines[source.slot()] = Some(end);
-        self.bytes += address.len();
-        self.routes += 1;
-        self.peers.entry(peer).or_default().push(Route {
-            // Detach from potentially much larger caller-owned backing buffers.
-            address: Multiaddr::try_from(address.to_vec()).expect("validated multiaddr"),
-            deadlines,
-            retry_at: None,
-            delay: Duration::ZERO,
-        });
+            self.make_room(peer, address.len(), now, addresses);
+            let mut deadlines = [None; 4];
+            deadlines[source.slot()] = Some(end);
+            self.bytes += address.len();
+            self.routes += 1;
+            self.peers.entry(peer).or_default().push(Route {
+                // Detach from potentially much larger caller-owned backing buffers.
+                address: Multiaddr::try_from(address.to_vec()).expect("validated multiaddr"),
+                deadlines,
+                retry_at: None,
+                delay: Duration::ZERO,
+            });
+        }
     }
 
     fn withdraw(&mut self, peer: PeerId, address: &Multiaddr, source: Source) {
@@ -206,7 +216,9 @@ impl AddressStore {
     // peers. Peer pressure costs a whole peer, ranked by its best path.
     // Ties evict the lowest PeerId, then the earliest inserted route.
     // Only scan the global table under pressure. No eviction/expiry queue.
-    fn make_room(&mut self, peer: PeerId, len: usize, now: Instant) {
+    // Evict outside this batch so a replay cannot recreate a failed route
+    // without its backoff. The batch fits even if every other route must go.
+    fn make_room(&mut self, peer: PeerId, len: usize, now: Instant, batch: &[Multiaddr]) {
         while let Some(routes) = self.peers.get(&peer) {
             let bytes: usize = routes.iter().map(|r| r.address.len()).sum();
             if routes.len() < MAX_ROUTES_PER_PEER && bytes + len <= MAX_PEER_BYTES {
@@ -215,6 +227,7 @@ impl AddressStore {
             let (index, _) = routes
                 .iter()
                 .enumerate()
+                .filter(|(_, r)| !batch.contains(&r.address))
                 .min_by_key(|(_, r)| r.priority(now))
                 .unwrap();
             self.remove(peer, index);
@@ -234,6 +247,7 @@ impl AddressStore {
                 .peers
                 .iter()
                 .flat_map(|(id, routes)| routes.iter().enumerate().map(move |(i, r)| (id, i, r)))
+                .filter(|(id, _, r)| **id != peer || !batch.contains(&r.address))
                 .min_by_key(|(_, _, r)| r.priority(now))
                 .unwrap();
             self.remove(victim, index);

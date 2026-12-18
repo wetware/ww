@@ -8,15 +8,27 @@ use rpc::{outbound::OutboundRegistry, stream_dialer::StreamDialerImpl};
 async fn granted_stream_redials_after_finder_completion_and_disconnect() {
     tokio::time::timeout(
         Duration::from_secs(10),
-        tokio::task::LocalSet::new().run_until(delayed_dial()),
+        tokio::task::LocalSet::new().run_until(delayed_dial(None)),
     )
     .await
     .expect("discovery, disconnect and granted service response within deadline");
 }
 
-async fn delayed_dial() {
+#[tokio::test]
+async fn granted_stream_survives_stalled_first_transport() {
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Bound the entire invocation by the StreamDialer caller's dial budget.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::task::LocalSet::new().run_until(delayed_dial(Some(stalled))),
+    )
+    .await
+    .expect("stalled first route exhausted the caller deadline");
+}
+
+async fn delayed_dial(stalled: Option<tokio::net::TcpListener>) {
     // No Identify or Kad on the server. Only a successful outbound connection
-    // can supply the Host with a route to this provider.
+    // can supply the Host with the working route to this provider.
     let mut server = SwarmBuilder::with_new_identity()
         .with_tokio()
         .with_tcp(
@@ -45,6 +57,19 @@ async fn delayed_dial() {
     };
 
     let mut client = Net::new(vec![], Keypair::generate_ed25519(), None, vec![]).unwrap();
+    let mut expected = Vec::new();
+    if let Some(listener) = &stalled {
+        let socket = listener.local_addr().unwrap();
+        let first =
+            Multiaddr::from(socket.ip()).with(libp2p::multiaddr::Protocol::Tcp(socket.port()));
+        client.swarm.behaviour_mut().stream.store_mut().routed(
+            provider,
+            DhtSource::Lan,
+            std::slice::from_ref(&first),
+        );
+        expected.push(first.with_p2p(provider).unwrap().to_vec());
+    }
+    expected.push(address.clone().with_p2p(provider).unwrap().to_vec());
     let key = b"delayed-stream".to_vec();
     client
         .swarm
@@ -101,7 +126,7 @@ async fn delayed_dial() {
         .unwrap();
     let found = providers.recv().await.expect("provider");
     assert_eq!(found.peer_id, provider.to_bytes());
-    assert_eq!(found.addrs, [address.with_p2p(provider).unwrap().to_vec()]);
+    assert_eq!(found.addrs, expected);
     assert!(providers.recv().await.is_none());
     server.disconnect_peer_id(client_id).unwrap();
     while !matches!(server.select_next_some().await, SwarmEvent::ConnectionClosed { connection_id, .. } if connection_id == original)
@@ -112,8 +137,27 @@ async fn delayed_dial() {
     }
 
     // Authenticate a second connection before accepting the service stream.
+    let started = std::time::Instant::now();
     let response = read_service(control, found.peer_id);
     tokio::pin!(response);
+    // Require real negotiation traffic before driving the healthy server.
+    // Keep the first socket open without replying until the operation ends.
+    let stalled_socket = if let Some(listener) = stalled {
+        let (mut socket, _) = tokio::select! {
+            () = &mut response => panic!("service returned before stalled dial"),
+            result = listener.accept() => result.unwrap(),
+        };
+        tokio::io::AsyncReadExt::read_exact(&mut socket, &mut [0; 1])
+            .await
+            .unwrap();
+        eprintln!(
+            "first connection accepted and negotiation started at {:?}",
+            started.elapsed()
+        );
+        Some(socket)
+    } else {
+        None
+    };
     let redial = loop {
         tokio::select! {
             () = &mut response => panic!("service returned before redial"),
@@ -140,6 +184,16 @@ async fn delayed_dial() {
             _ = &mut exchange => break,
             _ = server.select_next_some() => {}
         }
+    }
+    eprintln!(
+        "granted service byte received within {:?}",
+        started.elapsed()
+    );
+    if let Some(mut socket) = stalled_socket {
+        // The losing attempt must close before the Host shuts down.
+        tokio::io::AsyncReadExt::read_to_end(&mut socket, &mut Vec::new())
+            .await
+            .unwrap();
     }
     drop(commands);
     task.await.unwrap().unwrap();
@@ -179,7 +233,7 @@ async fn finder_routes_only_the_exact_peer_and_stream_reselects_after_expiry() {
     let full = bare.clone().with_p2p(peer).unwrap();
     let conflict = bare.clone().with_p2p(other).unwrap();
     let query = client.swarm.behaviour_mut().kad_lan.get_closest_peers(peer);
-    let mut routing = HashMap::from([((DhtSource::Lan, query), (peer, Some(1)))]);
+    let mut routing = HashMap::from([((DhtSource::Lan, query), (peer, 1))]);
     let (sender, _rx) = mpsc::channel(1);
     let (_cancel, cancellation) = watch::channel(false);
     let mut finds = HashMap::from([(
@@ -223,7 +277,6 @@ async fn finder_routes_only_the_exact_peer_and_stream_reselects_after_expiry() {
         &mut finds,
         &mut HashMap::new(),
         &mut routing,
-        &mut HashMap::new(),
     );
     assert!(routing.is_empty());
     assert_eq!(finds[&1].pending[0].info.addrs, [full.to_vec()]);
@@ -315,4 +368,46 @@ async fn stale_route_falls_back_but_wrong_identity_fails_the_open() {
         }
         assert_eq!(client.swarm.behaviour().stream.candidates(&server_id), [live.with_p2p(server_id).unwrap()]);
     }).await.expect("wrong identity and fallback within deadline");
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_backoff_recovers_and_network_restart_forgets_learned_routes() {
+    let identity = Keypair::generate_ed25519();
+    let mut client = Net::new(vec![], identity.clone(), None, vec![]).unwrap();
+    let peer = PeerId::random();
+    // An unsupported transport produces deterministic Swarm failure feedback.
+    let route: Multiaddr = "/memory/42".parse().unwrap();
+    let full = route.clone().with_p2p(peer).unwrap();
+    client
+        .swarm
+        .behaviour_mut()
+        .stream
+        .store_mut()
+        .identify(peer, std::slice::from_ref(&route));
+    client
+        .swarm
+        .dial(
+            DialOpts::peer_id(peer)
+                .addresses(vec![route.clone()])
+                .build(),
+        )
+        .unwrap();
+    while !matches!(client.swarm.select_next_some().await,
+        SwarmEvent::OutgoingConnectionError { peer_id: Some(id), .. } if id == peer)
+    {}
+    assert!(client.swarm.behaviour().stream.candidates(&peer).is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        client.swarm.behaviour().stream.candidates(&peer),
+        std::slice::from_ref(&full)
+    );
+
+    let local = client.local_peer_id();
+    drop(client);
+    let mut restarted = Net::new(vec![], identity, None, vec![]).unwrap();
+    assert_eq!(restarted.local_peer_id(), local);
+    let stream = &mut restarted.swarm.behaviour_mut().stream;
+    assert!(stream.candidates(&peer).is_empty());
+    stream.store_mut().identify(peer, &[route]);
+    assert_eq!(stream.candidates(&peer), [full]);
 }

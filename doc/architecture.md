@@ -189,7 +189,11 @@ does not extend an evidence deadline. Failed routes enter temporary backoff.
 When an application stream needs a new connection, the Host selects routes
 again for the requested PeerID. An explicit address list excludes additional
 Identify and Kademlia candidates for that dial. An empty list fails the dial.
-Existing connections and Kademlia's own dials retain their usual behavior.
+The Host allows two concurrent transport attempts per application dial.
+The pinned Swarm starts every candidate's timeout before polling the first
+transport. A second attempt lets a healthy alternative negotiate while the
+first stalls. Existing connections and Kademlia's own dials retain their
+usual behavior.
 Peer authentication grants no application capability.
 
 Each Announcer has an owner lease. Duplicate provision by one lease is

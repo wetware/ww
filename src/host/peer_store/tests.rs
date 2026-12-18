@@ -226,9 +226,15 @@ async fn global_pressure_evicts_routes_and_whole_peers_at_exact_limits() {
         assert!(store.bytes == MAX_BYTES || store.routes == MAX_ROUTES);
         assert_eq!(store.peers.len(), MAX_PEERS);
         check(&store);
+        // Peer 2 would lose the tie with peer 5 if global eviction could
+        // discard a route that this same report refreshes.
+        let retry = long(peer(2), 0, size);
+        store.failed(peer(2), &retry);
         store.failed(peer(5), &long(peer(5), 0, size));
-        store.observe(peer(8), &addr(10), WAN, TTL);
+        store.routed(peer(2), DhtSource::Wan, &[addr(10), retry.clone()]);
         assert_eq!(store.peers[&peer(5)].len(), per_peer - 1);
+        assert_eq!(store.peers[&peer(2)].len(), per_peer + 1);
+        assert!(!selected(&store, peer(2)).contains(&retry.with_p2p(peer(2)).unwrap()));
         check(&store);
         store.observe(peer(2000), &addr(1), LAN, TTL);
         assert!(!store.peers.contains_key(&peer(0)));
@@ -371,4 +377,34 @@ fn one_report_admits_only_a_bounded_set_of_distinct_valid_routes() {
     store.identify(id, &[]);
     assert!(store.peers.is_empty());
     check(&store);
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_batches_preserve_backoff_under_pressure() {
+    let id = peer(1);
+    for identify in [false, true] {
+        for first in [false, true] {
+            let mut store = AddressStore::default();
+            let routes: Vec<_> = (0..MAX_ROUTES_PER_PEER as u64).map(addr).collect();
+            store.routed(id, DhtSource::Lan, &routes);
+            store.failed(id, &addr(0));
+            let mut update = [addr(99), addr(0).with_p2p(id).unwrap()];
+            if first {
+                update.reverse();
+            }
+            for _ in 0..2 {
+                if identify {
+                    store.identify(id, &update);
+                } else {
+                    store.routed(id, DhtSource::Wan, &update);
+                }
+                let candidates = selected(&store, id);
+                assert!(!candidates.contains(&addr(0).with_p2p(id).unwrap()));
+                assert!(candidates.contains(&addr(99).with_p2p(id).unwrap()));
+                check(&store);
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(selected(&store, id).contains(&addr(0).with_p2p(id).unwrap()));
+        }
+    }
 }
