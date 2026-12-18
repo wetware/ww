@@ -10,6 +10,7 @@
 
 use crate::auth_capnp;
 use crate::epoch::Epoch;
+use crate::UserId;
 use auth::SigningDomain;
 use capnp::capability::Promise;
 use capnp::Error;
@@ -97,6 +98,7 @@ where
     Session: capnp::traits::Owned,
 {
     session: <Session as capnp::traits::Owned>::Reader<'static>,
+    user_id: Option<UserId>,
 }
 
 impl<Session> SessionGrant<Session>
@@ -104,7 +106,27 @@ where
     Session: capnp::traits::Owned,
 {
     pub fn new(session: <Session as capnp::traits::Owned>::Reader<'static>) -> Self {
-        Self { session }
+        Self {
+            session,
+            user_id: None,
+        }
+    }
+
+    /// The binding supplied by a trusted user policy, available to local
+    /// issuance code before commit. Generic capability policies have none.
+    /// Terminal never serializes this metadata in login results.
+    pub fn user_id(&self) -> Option<UserId> {
+        self.user_id
+    }
+
+    pub(crate) fn for_user(
+        user_id: UserId,
+        session: <Session as capnp::traits::Owned>::Reader<'static>,
+    ) -> Self {
+        Self {
+            session,
+            user_id: Some(user_id),
+        }
     }
 
     pub fn from_template(template: SessionTemplate<Session>) -> Self {
@@ -523,6 +545,17 @@ where
                 }
             };
             drop(proof_permits);
+            // Signing can outlive the policy generation. Avoid starting work
+            // on a retired policy. Authorization can also suspend, so check
+            // again under the watch borrow at commit.
+            if self.epoch_rx.borrow().seq != epoch_seq {
+                set_login_outcome(
+                    &mut results,
+                    auth_capnp::LoginStatus::StaleEpoch,
+                    "epoch advanced during signing",
+                );
+                return Ok(());
+            }
             let identity = AuthenticatedIdentity { verifying_key };
 
             let grant = match tokio::time::timeout(
@@ -583,6 +616,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    mod user;
+
     use super::*;
     use crate::system_capnp;
     use crate::test_session_capnp::{leaf, structured_session};
@@ -1217,8 +1252,16 @@ mod tests {
         local
             .run_until(async {
                 let sk = SigningKey::generate(&mut rand::rngs::OsRng);
-                let vk = sk.verifying_key();
-                let (terminal, tx) = terminal_with_epoch(vk, test_epoch(1));
+                let (tx, rx) = watch::channel(test_epoch(1));
+                let terminal: auth_capnp::terminal::Client<system_capnp::membrane::Owned> =
+                    capnp_rpc::new_client(TerminalServer::with_user_policy(
+                        crate::EpochGuard {
+                            issued_seq: 1,
+                            receiver: rx.clone(),
+                        },
+                        crate::membrane_client(rx, b"host"),
+                        |_, _| async { panic!("stale proof reached the policy") },
+                    ));
 
                 let ed_kp =
                     libp2p_identity::ed25519::Keypair::try_from_bytes(&mut sk.to_keypair_bytes())

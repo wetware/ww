@@ -1,0 +1,312 @@
+use super::*;
+use crate::{
+    call_failure_code, get_extra, membrane_client, system_capnp::membrane, CallFailureCode,
+    EpochGuard, InMemoryUsers,
+};
+use call_guard::{membrane_with_guarded_handoff, Allowlist};
+use capnp::traits::HasTypeId;
+
+type Terminal = auth_capnp::terminal::Client<membrane::Owned>;
+
+fn key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn user(seed: u8) -> UserId {
+    UserId::from_public_key(&key(seed).verifying_key()).unwrap()
+}
+
+fn snapshot(entries: &[(u8, UserId)]) -> Result<InMemoryUsers, AuthorizationError> {
+    InMemoryUsers::new(
+        entries
+            .iter()
+            .map(|&(seed, id)| (key(seed).verifying_key(), id)),
+    )
+}
+
+#[test]
+fn ambiguous_or_weak_credentials_fail_closed() {
+    let alice = user(1);
+    assert!(snapshot(&[(3, alice), (3, user(2))]).is_err());
+    assert!(snapshot(&[(3, alice), (3, alice)]).is_err());
+    assert!(InMemoryUsers::new([(VerifyingKey::from_bytes(&[0; 32]).unwrap(), alice)]).is_err());
+}
+
+struct Session(&'static str);
+
+impl membrane::Server for Session {
+    async fn graft(
+        self: CapRc<Self>,
+        _: membrane::GraftParams,
+        mut results: membrane::GraftResults,
+    ) -> capnp::Result<()> {
+        let leaf: leaf::Client = capnp_rpc::new_client(LeafServer(self.0));
+        let mut grant = results.get();
+        grant.set_peer_id(b"same-host");
+        let mut extra = grant.init_extras(1).get(0);
+        extra.set_name("service");
+        extra.init_cap().set_as_capability(leaf.client.hook);
+        Ok(())
+    }
+}
+
+fn guard(receiver: &watch::Receiver<Epoch>) -> EpochGuard {
+    EpochGuard {
+        issued_seq: receiver.borrow().seq,
+        receiver: receiver.clone(),
+    }
+}
+
+fn terminal(
+    receiver: &watch::Receiver<Epoch>,
+    users: InMemoryUsers,
+    grants: Vec<(UserId, &'static str)>,
+) -> Terminal {
+    capnp_rpc::new_client(TerminalServer::with_user_policy(
+        guard(receiver),
+        membrane_client(receiver.clone(), b"unused-template"),
+        move |identity, _| {
+            let result = users.authorize(&identity, |user_id| {
+                let (_, service) = grants
+                    .iter()
+                    .find(|(id, _)| *id == user_id)
+                    .ok_or_else(|| AuthorizationError::Denied("no grant".into()))?;
+                let session: membrane::Client = capnp_rpc::new_client(Session(service));
+                let methods = Allowlist::new()
+                    .allow(membrane::Client::TYPE_ID, 0)
+                    .allow(leaf::Client::TYPE_ID, 0);
+                Ok(membrane_with_guarded_handoff(session, Rc::new(methods)))
+            });
+            std::future::ready(result)
+        },
+    ))
+}
+
+async fn login(terminal: &Terminal, seed: u8) -> Result<membrane::Client, auth_capnp::LoginStatus> {
+    let mut request = terminal.login_request();
+    request
+        .get()
+        .set_signer(capnp_rpc::new_client(TestSigner::from_ed25519(&key(seed))));
+    let response = request.send().promise.await.unwrap();
+    let result = response.get().unwrap();
+    let status = result.get_status().unwrap();
+    if status == auth_capnp::LoginStatus::Granted {
+        Ok(result.get_session().unwrap())
+    } else {
+        assert!(!result.has_session());
+        Err(status)
+    }
+}
+
+async fn service(session: &membrane::Client, expected: &str) -> leaf::Client {
+    let response = session.graft_request().send().promise.await.unwrap();
+    let grant = response.get().unwrap();
+    assert_eq!(grant.get_peer_id().unwrap(), b"same-host");
+    let leaf: leaf::Client = get_extra(&grant.get_extras().unwrap(), "service").unwrap();
+    let result = leaf.read_request().send().promise.await.unwrap();
+    assert_eq!(
+        result.get().unwrap().get_value().unwrap().to_str().unwrap(),
+        expected
+    );
+    let error = leaf.write_request().send().promise.await.err().unwrap();
+    assert_eq!(
+        call_failure_code(&error),
+        Some(CallFailureCode::PermissionDenied)
+    );
+    leaf
+}
+
+#[tokio::test]
+async fn rotation_preserves_user_and_retires_old_sessions() {
+    use auth_capnp::LoginStatus::{Denied, StaleEpoch};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (tx, rx) = watch::channel(test_epoch(1));
+            let (alice, bob) = (user(1), user(2));
+            let grants = vec![(alice, "alice"), (bob, "bob")];
+            let first = terminal(
+                &rx,
+                snapshot(&[(3, alice), (4, alice), (5, bob)]).unwrap(),
+                grants.clone(),
+            );
+            let session = login(&first, 3).await.unwrap();
+            let delegated = service(&session, "alice").await;
+            service(&login(&first, 4).await.unwrap(), "alice").await;
+            service(&login(&first, 5).await.unwrap(), "bob").await;
+            // The identity key has no implicit login authority.
+            assert_eq!(login(&first, 1).await.err(), Some(Denied));
+            assert_eq!(login(&first, 6).await.err(), Some(Denied));
+
+            tx.send_replace(test_epoch(2));
+            assert_eq!(login(&first, 3).await.err(), Some(StaleEpoch));
+            let expired = session.graft_request().send().promise.await.err().unwrap();
+            assert_eq!(
+                call_failure_code(&expired),
+                Some(CallFailureCode::StaleEpoch)
+            );
+            let expired = delegated.read_request().send().promise.await.err().unwrap();
+            assert_eq!(
+                call_failure_code(&expired),
+                Some(CallFailureCode::StaleEpoch)
+            );
+
+            let next = terminal(
+                &rx,
+                snapshot(&[(6, alice), (4, alice), (5, bob)]).unwrap(),
+                grants,
+            );
+            assert_eq!(login(&next, 3).await.err(), Some(Denied));
+            service(&login(&next, 6).await.unwrap(), "alice").await;
+            service(&login(&next, 4).await.unwrap(), "alice").await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn hosts_choose_grants_independently_for_the_same_user() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let alice = user(1);
+            let users = || snapshot(&[(1, alice)]).unwrap();
+            let (_tx, rx) = watch::channel(test_epoch(1));
+            let (_other_tx, other) = watch::channel(test_epoch(1));
+            let first = terminal(&rx, users(), vec![(alice, "local")]);
+            let second = terminal(&other, users(), vec![]);
+            service(&login(&first, 1).await.unwrap(), "local").await;
+            assert_eq!(
+                login(&second, 1).await.err(),
+                Some(auth_capnp::LoginStatus::Denied)
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn epoch_change_during_user_lookup_blocks_commit() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (tx, rx) = watch::channel(test_epoch(1));
+            let users = snapshot(&[(3, user(1))]).unwrap();
+            let terminal = capnp_rpc::new_client(TerminalServer::with_user_policy(
+                guard(&rx),
+                membrane_client(rx.clone(), b"first"),
+                move |identity, template| {
+                    let grant = users.authorize(&identity, |_| Ok(template.into_session()));
+                    let tx = tx.clone();
+                    async move {
+                        tokio::task::yield_now().await;
+                        tx.send_replace(test_epoch(2));
+                        grant
+                    }
+                },
+            ));
+            assert_eq!(
+                login(&terminal, 3).await.err(),
+                Some(auth_capnp::LoginStatus::StaleEpoch)
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn trusted_grant_keeps_user_until_commit_without_changing_fixed_sessions() {
+    let (alice, bob) = (user(1), user(2));
+    let users = snapshot(&[(3, alice), (4, alice), (5, bob)]).unwrap();
+    let (_tx, rx) = watch::channel(test_epoch(1));
+    let session = membrane_client(rx.clone(), b"host");
+    let server =
+        TerminalServer::with_user_policy(guard(&rx), session.clone(), move |identity, template| {
+            std::future::ready(users.authorize(&identity, |_| Ok(template.into_session())))
+        });
+    for (seed, expected) in [(3, alice), (4, alice), (5, bob)] {
+        let identity = AuthenticatedIdentity {
+            verifying_key: key(seed).verifying_key(),
+        };
+        let grant = server
+            .policy
+            .authorize(identity, server.template.clone())
+            .await
+            .unwrap();
+        assert_eq!(grant.user_id(), Some(expected));
+    }
+    let fixed = SessionGrant::<membrane::Owned>::new(session);
+    assert_eq!(fixed.user_id(), None);
+}
+
+#[tokio::test]
+async fn caller_supplied_method_policy_cannot_bind_a_user() {
+    // Authority.guard and VatListener.serveAuthenticated both compile this
+    // wire type. Even a profile named after a user is just a method selector.
+    let credential = key(3).verifying_key();
+    let name = hex::encode(user(1).to_bytes());
+    let mut message = capnp::message::Builder::new_default();
+    let mut policy = message.init_root::<auth_capnp::authority_policy::Builder>();
+    let mut profile = policy.reborrow().init_profiles(1).get(0);
+    profile.set_name(&name);
+    let mut method = profile.init_methods(1).get(0);
+    method.set_interface_id(membrane::Client::TYPE_ID);
+    method.set_ordinal(0);
+    let mut recipient = policy.reborrow().init_recipients(1).get(0);
+    recipient.set_verifying_key(credential.as_bytes());
+    recipient.set_profile(&name);
+
+    let (_tx, rx) = watch::channel(test_epoch(1));
+    let policy =
+        crate::KeyMethodAuthorization::from_policy(rx.clone(), policy.into_reader()).unwrap();
+    let session = auth_capnp::opaque_session::Client {
+        client: membrane_client(rx, b"host").client,
+    };
+    let grant = policy
+        .authorize(
+            AuthenticatedIdentity {
+                verifying_key: credential,
+            },
+            SessionTemplate::new(session),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant.user_id(), None);
+}
+
+#[tokio::test]
+async fn asynchronous_policy_can_supply_a_live_session_without_a_profile() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_tx, rx) = watch::channel(test_epoch(1));
+            let online = Cell::new(true);
+            let terminal = capnp_rpc::new_client(TerminalServer::with_user_policy(
+                guard(&rx),
+                membrane_client(rx.clone(), b"unused-template"),
+                move |identity, _| {
+                    let available = online.replace(false);
+                    async move {
+                        tokio::task::yield_now().await;
+                        assert_eq!(identity.verifying_key(), &key(3).verifying_key());
+                        if !available {
+                            return Err(AuthorizationError::BackendUnavailable("offline".into()));
+                        }
+                        Ok(crate::UserGrant {
+                            user_id: user(1),
+                            session: capnp_rpc::new_client(Session("live")),
+                        })
+                    }
+                },
+            ));
+
+            let session = login(&terminal, 3).await.unwrap();
+            let response = session.graft_request().send().promise.await.unwrap();
+            let extras = response.get().unwrap().get_extras().unwrap();
+            let service: leaf::Client = get_extra(&extras, "service").unwrap();
+            let result = service.read_request().send().promise.await.unwrap();
+            assert_eq!(
+                result.get().unwrap().get_value().unwrap().to_str().unwrap(),
+                "live"
+            );
+            assert_eq!(
+                login(&terminal, 3).await.err(),
+                Some(auth_capnp::LoginStatus::BackendUnavailable)
+            );
+        })
+        .await;
+}

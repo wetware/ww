@@ -213,6 +213,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add portable `UserId` values and `TerminalServer::with_user_policy` to
+  `wetware-authority`. Trusted policies can map multiple login keys to one
+  user and issue epoch-bound sessions. Rotating a login key preserves the
+  user ID ([#925](https://github.com/wetware/ww/issues/925)).
+
 - Resolve UnixFS directory operands in `ww run` to their immediate `main.wasm`.
   Preserve the immutable root, relative executable path, and application
   arguments. Directory and explicit file operands use the existing command
