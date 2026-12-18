@@ -216,26 +216,45 @@ fn image(config: Value, worker: Option<&[u8]>) -> Result<tempfile::TempDir> {
     Ok(image)
 }
 
-async fn checkpoint(worker_path: &str, launches: Option<&AtomicUsize>) -> Result<()> {
+#[derive(Clone, Copy)]
+enum Checkpoint {
+    Access,
+    Spawn,
+    Callback,
+}
+
+async fn checkpoint(mode: Checkpoint, launches: Option<&AtomicUsize>) -> Result<()> {
     let api =
         std::env::var("IPFS_API_URL").context("set IPFS_API_URL to the disposable Kubo API")?;
     let backend = ipfs::HttpClient::new(api);
+    let worker_path = match mode {
+        Checkpoint::Access => "examples/echo/bin/echo.wasm",
+        Checkpoint::Spawn => "target/remote-executor/worker.wasm",
+        Checkpoint::Callback => "target/remote-executor/callback-worker.wasm",
+    };
     let worker = fs::read(worker_path).context("run make remote-executor-probes first")?;
     let expected_cid = kernel::runtime_cid(&worker).to_string();
     let recipient = SigningKey::from_bytes(&[22; 32]);
     let unlisted = SigningKey::from_bytes(&[23; 32]);
     let mut config =
         json!({"role": "publish", "recipient": hex::encode(recipient.verifying_key().as_bytes())});
-    let cases = if launches.is_some() {
-        let spawn_recipient = SigningKey::from_bytes(&[24; 32]);
-        config["spawn_recipient"] = json!(hex::encode(spawn_recipient.verifying_key().as_bytes()));
-        vec![
-            (recipient, "inspect", 1),
-            (spawn_recipient, "spawn", 2),
-            (unlisted, "denied", 1),
-        ]
-    } else {
-        vec![(recipient, "granted", 1), (unlisted, "denied", 1)]
+    let cases = match mode {
+        Checkpoint::Access => vec![(recipient, "granted", 1), (unlisted, "denied", 1)],
+        Checkpoint::Spawn | Checkpoint::Callback => {
+            let spawn_recipient = SigningKey::from_bytes(&[24; 32]);
+            config["spawn_recipient"] =
+                json!(hex::encode(spawn_recipient.verifying_key().as_bytes()));
+            let (case, expected_launches) = if matches!(mode, Checkpoint::Callback) {
+                ("callback", 3)
+            } else {
+                ("spawn", 2)
+            };
+            vec![
+                (recipient, "inspect", 1),
+                (spawn_recipient, case, expected_launches),
+                (unlisted, "denied", 1),
+            ]
+        }
     };
     let publisher = image(config, Some(&worker))?;
     let (stop_a, terminate_a) = watch::channel(());
@@ -261,18 +280,19 @@ async fn checkpoint(worker_path: &str, launches: Option<&AtomicUsize>) -> Result
     };
 
     // Boot B again with an unlisted identity for the negative control. A's
-    // publication and policy stay fixed between the two connections.
+    // publication and policy stay fixed between connections.
     let mut client_results = Vec::new();
     for (key, status, expected_launches) in cases {
-        let client = image(
-            json!({
-                "role": "login",
-                "peer": hex::encode(endpoint.peer.to_bytes()),
-                "expected_cid": expected_cid,
-                "expected_status": status,
-            }),
-            None,
-        )?;
+        let mut config = json!({
+            "role": "login",
+            "peer": hex::encode(endpoint.peer.to_bytes()),
+            "expected_cid": expected_cid,
+            "expected_status": status,
+        });
+        if status == "callback" {
+            config["job_prefix"] = json!(hex::encode(rand::random::<[u8; 16]>()));
+        }
+        let client = image(config, None)?;
         let (_stop_b, terminate_b) = watch::channel(());
         let before = launches.map(|count| count.load(Ordering::Relaxed));
         let outcome = run_host(
@@ -313,7 +333,7 @@ async fn checkpoint(worker_path: &str, launches: Option<&AtomicUsize>) -> Result
 async fn authenticated_remote_executor() {
     tokio::time::timeout(
         Duration::from_secs(120),
-        LocalSet::new().run_until(checkpoint("examples/echo/bin/echo.wasm", None)),
+        LocalSet::new().run_until(checkpoint(Checkpoint::Access, None)),
     )
     .await
     .expect("remote Executor checkpoint timed out")
@@ -340,17 +360,24 @@ impl<S: tracing::Subscriber> Layer<S> for CountLaunches {
 #[tokio::test]
 #[ignore = "requires make remote-executor-probes and a disposable Kubo API; see tests/fixtures/remote-executor/README.md"]
 async fn authenticated_remote_spawn() {
+    observed_checkpoint(Checkpoint::Spawn).await;
+}
+
+#[tokio::test]
+#[ignore = "requires make remote-executor-probes and a disposable Kubo API; see tests/fixtures/remote-executor/README.md"]
+async fn authenticated_remote_callback() {
+    observed_checkpoint(Checkpoint::Callback).await;
+}
+
+async fn observed_checkpoint(mode: Checkpoint) {
     let launches = Arc::new(AtomicUsize::new(0));
     let subscriber = tracing_subscriber::registry().with(CountLaunches(launches.clone()));
     let _trace = tracing::subscriber::set_default(subscriber);
     tokio::time::timeout(
         Duration::from_secs(120),
-        LocalSet::new().run_until(checkpoint(
-            "target/remote-executor/worker.wasm",
-            Some(&launches),
-        )),
+        LocalSet::new().run_until(checkpoint(mode, Some(&launches))),
     )
     .await
-    .expect("remote spawn checkpoint timed out")
-    .expect("remote spawn checkpoint failed");
+    .expect("remote Executor checkpoint timed out")
+    .expect("remote Executor checkpoint failed");
 }

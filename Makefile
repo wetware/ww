@@ -355,3 +355,13 @@ remote-executor-probes: echo
 		--output target/remote-executor/worker.wasm \
 		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
 		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK)
+	$(P3_BUILD) \
+		--name remote-executor-callback-worker \
+		--manifest tests/fixtures/remote-executor/Cargo.toml \
+		--features callback-worker \
+		--artifact remote_executor_probe \
+		--target-dir $(P3_TARGET_DIR) \
+		--output target/remote-executor/callback-worker.wasm \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) \
+		$(P3_INSECURE_SEED) $(P3_TRANSPORT)

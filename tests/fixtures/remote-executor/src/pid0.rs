@@ -30,6 +30,7 @@ enum Config {
         peer: String,
         expected_cid: String,
         expected_status: String,
+        job_prefix: Option<String>,
     },
 }
 
@@ -108,6 +109,7 @@ async fn spawn_probe(
             peer,
             expected_cid,
             expected_status,
+            job_prefix,
         } => {
             let identity = grant.get_identity()?;
             let mut request = identity.signer_request();
@@ -115,11 +117,9 @@ async fn spawn_probe(
                 .get()
                 .set_domain(auth::SigningDomain::terminal_membrane().as_str());
             let signer = request.send().promise.await?.get()?.get_signer()?;
-            (
-                VatGrant::Login(vat.get_dialer()?, signer),
-                vec!["login".to_owned(), peer, expected_cid, expected_status],
-                false,
-            )
+            let mut args = vec!["login".to_owned(), peer, expected_cid, expected_status];
+            args.extend(job_prefix);
+            (VatGrant::Login(vat.get_dialer()?, signer), args, false)
         }
     };
     let child: Membrane = capnp_rpc::new_client(ChildGrant {

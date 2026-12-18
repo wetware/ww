@@ -277,6 +277,7 @@ dependencies = [
  "auth",
  "capnp",
  "capnp-rpc",
+ "capnpc",
  "hex",
  "serde",
  "serde_json",

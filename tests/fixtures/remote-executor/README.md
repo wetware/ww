@@ -1,4 +1,4 @@
-# Authenticated remote Executor and spawn checkpoints
+# Authenticated remote Executor checkpoints
 
 The harness boots independent Wetware Hosts in one native test process. Each
 Host has its own identity, supervisor, swarm, Wasmtime engine, epoch and WASM
@@ -6,7 +6,7 @@ PID0. The Hosts share a disposable offline Kubo daemon for fixture files. Host A
 serves one image-bound Executor per test. The harness boots Host B with a fresh
 identity for each login case against the same publication.
 
-These tests cover checkpoints 1 and 2 of
+These tests cover the first three checkpoints of
 [wetware/ww#1058](https://github.com/wetware/ww/issues/1058) under
 [wetware/ww#1057](https://github.com/wetware/ww/issues/1057).
 The harness uses the explicit `SwarmCommand::Connect` pattern from the
@@ -41,7 +41,9 @@ PY
 `authenticated_remote_executor` retains the Echo image, CID, method denial
 and unlisted-identity checks from checkpoint 1. `authenticated_remote_spawn`
 uses a dedicated Rust worker that writes the bytes `remote worker\x00\xff\n`
-and exits with status 37. The Host tests use Cargo's development test profile.
+and exits with status 37. `authenticated_remote_callback` uses a separate Rust
+worker for the delegated sink and withheld-sink cases. The Host tests use
+Cargo's development test profile.
 
 ## Call trace
 
@@ -105,3 +107,43 @@ The `spawn` profile permits repeated spawns of the fixed image. The policy
 filters method calls and leaves the existing `Executor.spawn` argument
 contract in force. `Runtime` stays in the process-local PID0 graft.
 `bytecodeCid` identifies the loaded WASM bytes.
+
+## Reverse delegation
+
+The callback test uses the same `inspect` and `spawn` profiles. The native
+harness gives Host B PID0 a random 16-byte run prefix. The ordinary client
+appends a distinct job byte for each of its two spawns. The token tags the
+submission. The capability reference gives the worker permission to submit.
+
+1. Host B's client logs in once and creates a local `ResultSink` server. It
+   wraps the bootstrap in a guarded method profile that permits
+   `Membrane.graft` and recursively permits `ResultSink.submit` on the
+   returned sink.
+2. The client passes its `Membrane` in `Executor.spawn`. Cap'n Proto
+   exports the reference on the existing authenticated vat. Host A's
+   launcher forwards that reference as the worker's bootstrap over the
+   process-local P3 transport.
+3. The worker calls `Membrane.graft` back through that bootstrap. The reply
+   carries the restricted sink as `Membrane.extras["result-sink"]`. The
+   worker expects `PermissionDenied` from `ResultSink.unrelated`, sums the
+   integers 1 through 12, then calls `ResultSink.submit(token, 78)`. Host B
+   accepts one submission with the expected token and value.
+4. Host B retains the owning `Process` through stdout EOF and
+   `Process.wait`. It verifies `callback result=78\n` and exit 37.
+5. On the same connection, Host B spawns the same worker with a new token
+   and a `Membrane` whose extras omit the sink. The worker reports
+   `callback capability absent\n` and exits 38. Host B verifies both and
+   checks that the submission count stays at one.
+
+The policies apply in two directions. Host A's Terminal wraps its exported
+`Executor` and recursively wraps the returned `Process` and `ByteStream`.
+Host B supplies the bootstrap as a foreign capability parameter. The Terminal
+passes foreign parameters through with their existing authority. Host B's
+separate reverse profile governs both `graft` and the returned sink. The
+Terminal profile needs neither `Membrane.graft` nor `ResultSink.submit`.
+
+The worker's graft contains the supplied peer metadata and, for the first job
+only, the scoped sink. The worker checks that the graft omits all typed
+platform capabilities. Callback calls and replies use the authenticated vat
+that carried `spawn`. The worker receives no listener, dialer, discovery or
+registry authority. PID0 retains `Runtime` on each Host.

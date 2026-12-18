@@ -7,6 +7,9 @@ use system::system_capnp::{
 
 use super::{failed, Membrane, LOGIN_SIGNER, WORKER};
 
+#[path = "callback_client.rs"]
+mod callback_client;
+
 const PROTOCOL: &str = "remote-executor-checkpoint";
 
 pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
@@ -31,9 +34,19 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
             )
             .await
         }
-        [role, peer, expected_cid, case] if role == "login" => {
+        [role, peer, expected_cid, case, job_prefix @ ..]
+            if role == "login" && job_prefix.len() <= 1 =>
+        {
             let signer = system::get_extra(&extras, LOGIN_SIGNER).map_err(failed)?;
-            login(vat.get_dialer()?, signer, peer, expected_cid, case).await
+            login(
+                vat.get_dialer()?,
+                signer,
+                peer,
+                expected_cid,
+                case,
+                job_prefix.first().map(String::as_str),
+            )
+            .await
         }
         _ => Err(failed("unexpected remote-executor Cell arguments")),
     }
@@ -129,9 +142,11 @@ async fn login(
     peer: &str,
     expected_cid: &str,
     case: &str,
+    job_prefix: Option<&str>,
 ) -> capnp::Result<()> {
+    let peer = hex::decode(peer).map_err(failed)?;
     let mut request = dialer.dial_request();
-    request.get().set_peer(&hex::decode(peer).map_err(failed)?);
+    request.get().set_peer(&peer);
     request.get().set_protocol(PROTOCOL);
     let connection = request
         .send()
@@ -151,7 +166,7 @@ async fn login(
     let status = result.get_status()?;
     match (case, status, result.has_session()) {
         ("denied", LoginStatus::Denied, false) => println!("denied without session"),
-        ("granted" | "inspect" | "spawn", LoginStatus::Granted, true) => {
+        ("granted" | "inspect" | "spawn" | "callback", LoginStatus::Granted, true) => {
             let worker = result.get_session()?;
             check_executor(&worker, expected_cid).await?;
             match case {
@@ -163,8 +178,12 @@ async fn login(
                     let child = spawn_worker(&worker)
                         .await
                         .map_err(|error| failed(format!("Executor.spawn: {error}")))?;
-                    check_worker(child).await?;
+                    check_worker(&child, b"remote worker\x00\xff\n", 37).await?;
                     println!("verified bytecodeCid {expected_cid}; withLimits denied; worker stdout and exit 37 verified");
+                }
+                "callback" => {
+                    let prefix = job_prefix.ok_or_else(|| failed("missing job token prefix"))?;
+                    callback_client::run(&worker, &peer, prefix).await?;
                 }
                 _ => println!("verified bytecodeCid {expected_cid}; withLimits denied"),
             }
@@ -219,8 +238,11 @@ async fn spawn_worker(worker: &executor::Client) -> capnp::Result<process::Clien
     spawn.send().promise.await?.get()?.get_process()
 }
 
-async fn check_worker(child: process::Client) -> capnp::Result<()> {
-    const EXPECTED: &[u8] = b"remote worker\x00\xff\n";
+async fn check_worker(
+    child: &process::Client,
+    expected: &[u8],
+    expected_code: i32,
+) -> capnp::Result<()> {
     let stdout = child
         .stdout_request()
         .send()
@@ -229,7 +251,7 @@ async fn check_worker(child: process::Client) -> capnp::Result<()> {
         .map_err(|error| failed(format!("Process.stdout: {error}")))?
         .get()?
         .get_stream()?;
-    let mut offset = 0;
+    let mut output = Vec::new();
     loop {
         let mut read = stdout.read_request();
         read.get().set_max_bytes(4);
@@ -242,16 +264,16 @@ async fn check_worker(child: process::Client) -> capnp::Result<()> {
         if bytes.is_empty() {
             break;
         }
-        let end = offset + bytes.len();
-        if EXPECTED.get(offset..end) != Some(bytes) {
-            return Err(failed(format!(
-                "unexpected worker stdout at offset {offset}: {bytes:?}"
-            )));
+        output.extend_from_slice(bytes);
+        if output.len() > 4096 {
+            return Err(failed("worker stdout exceeded 4096 bytes"));
         }
-        offset = end;
     }
-    if offset != EXPECTED.len() {
-        return Err(failed(format!("worker stdout ended at offset {offset}")));
+    if output != expected {
+        return Err(failed(format!(
+            "unexpected worker stdout: {:?}",
+            String::from_utf8_lossy(&output)
+        )));
     }
     let wait = child
         .wait_request()
@@ -260,8 +282,10 @@ async fn check_worker(child: process::Client) -> capnp::Result<()> {
         .await
         .map_err(|error| failed(format!("Process.wait: {error}")))?;
     let code = wait.get()?.get_exit_code();
-    if code != 37 {
-        return Err(failed(format!("worker exit code {code}, expected 37")));
+    if code != expected_code {
+        return Err(failed(format!(
+            "worker exit code {code}, expected {expected_code}"
+        )));
     }
     expect_denied(
         "Process.bootstrap",
@@ -271,7 +295,5 @@ async fn check_worker(child: process::Client) -> capnp::Result<()> {
         "ByteStream.close",
         stdout.close_request().send().promise.await,
     )?;
-    // Keep the owning Process across stream EOF, wait, and the denial checks.
-    drop(child);
     Ok(())
 }
