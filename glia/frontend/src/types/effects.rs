@@ -108,6 +108,13 @@ pub(super) struct EffectRow {
 }
 
 impl EffectRow {
+    pub(super) fn constant(&self) -> Option<u32> {
+        match self.kind {
+            Kind::Fixed(set, _) => Some(set),
+            _ => None,
+        }
+    }
+
     pub(super) fn fixed(&self) -> bool {
         matches!(self.kind, Kind::Fixed(..))
     }

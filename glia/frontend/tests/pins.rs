@@ -42,8 +42,7 @@ fn parts(tx: &mut Transaction<'_>, ty: Ty) -> Result<(Ty, Row, Ty), Error> {
     Ok((argument, latent, result))
 }
 
-fn check_use(alias: bool, wrapper: bool, links: usize) -> Result<(), Error> {
-    let mut graph = Graph::default();
+fn check_use(mut graph: Graph, alias: bool, wrapper: bool, links: usize) -> Result<(), Error> {
     let mut work = 100_000;
     let mut tx = graph.begin(&mut work)?;
     let unit = tx.alloc(Unit)?;
@@ -76,6 +75,9 @@ fn check_use(alias: bool, wrapper: bool, links: usize) -> Result<(), Error> {
     let h = function(&mut tx, start, ty, "h () =")?;
 
     let start = tx.declaration()?;
+    // A disconnected pin with the same site precedes the selected pin.
+    let hidden = tx.unknown()?;
+    tx.pure(hidden, site(0, "!pure"))?;
     let effect = tx.unknown()?;
     tx.pure(effect, site(0, "!pure"))?;
     let callback = arrow(&mut tx, unit, effect, unit)?;
@@ -203,9 +205,11 @@ fn check_use(alias: bool, wrapper: bool, links: usize) -> Result<(), Error> {
 #[test]
 fn pin_survives_writer_replay_and_truncation() -> Result<(), Error> {
     for alias in [false, true] {
-        check_use(alias, false, 0)?;
-        check_use(alias, true, 0)?;
-        check_use(alias, true, 24)?;
+        for policy in [Graph::reference, Graph::default] {
+            check_use(policy(), alias, false, 0)?;
+            check_use(policy(), alias, true, 0)?;
+            check_use(policy(), alias, true, 24)?;
+        }
     }
     Ok(())
 }
@@ -217,38 +221,57 @@ fn multiple_distinguishes_joint_pins_from_alternative_derivations() -> Result<()
     for joint in [false, true] {
         for order in [[0, 1], [1, 0]] {
             for mask in 0usize..4 {
-                let mut graph = Graph::default();
-                let mut tx = graph.begin(&mut work)?;
-                let x = tx.unknown()?;
-                let y = tx.unknown()?;
-                let target = if joint { tx.union(x, y, 0..1)? } else { x };
-                let required = tx.concrete([("fail", Some(payload.as_str()))], 2..3)?;
-                for i in order {
-                    if mask & (1 << i) != 0 {
-                        tx.pure(if joint && i == 1 { y } else { x }, 10 + i..11 + i)?;
+                let mut selected = None;
+                for mut graph in [Graph::reference(), Graph::default()] {
+                    let mut tx = graph.begin(&mut work)?;
+                    let start = tx.declaration()?;
+                    let hidden = tx.unknown()?;
+                    tx.pure(hidden, 10..11)?;
+                    let x = tx.unknown()?;
+                    let y = tx.unknown()?;
+                    let target = if joint { tx.union(x, y, 0..1)? } else { x };
+                    let required = tx.concrete([("fail", Some(payload.as_str()))], 2..3)?;
+                    for i in order {
+                        if mask & (1 << i) != 0 {
+                            tx.pure(if joint && i == 1 { y } else { x }, 10 + i..11 + i)?;
+                        }
+                    }
+                    let unit = tx.alloc(Unit)?;
+                    let ty = arrow(&mut tx, unit, target, unit)?;
+                    let evaluation = tx.concrete([], 0..1)?;
+                    let binding = tx.freeze(
+                        start,
+                        Initializer::Function,
+                        Judgment { ty, evaluation },
+                        0..1,
+                    )?;
+                    let instance = tx.instantiate(binding, 1..2)?;
+                    let fresh = parts(&mut tx, instance.ty)?.1;
+                    tx.commit()?;
+                    for (target, replay) in [(target, None), (fresh, Some(instance.id))] {
+                        let mut tx = graph.begin(&mut work)?;
+                        tx.equal(target, required, 14..15)?;
+                        let rejects = if joint { mask == 3 } else { mask != 0 };
+                        if !rejects {
+                            tx.probe()?;
+                            continue;
+                        }
+                        let Err(Error::Conflict(proof)) = tx.probe() else {
+                            panic!("missing conflict")
+                        };
+                        assert_eq!(proof.label.name(), "fail");
+                        assert_eq!(proof.label.argument(), Some(payload.as_str()));
+                        assert_eq!(proof.primary.span, 14..15);
+                        assert_eq!(proof.required.span, 2..3);
+                        let pin = proof.pin().unwrap();
+                        assert!(order
+                            .iter()
+                            .any(|&i| mask & (1 << i) != 0 && pin.origin.span == (10 + i..11 + i)));
+                        assert_eq!(pin.multiple, joint);
+                        assert_eq!(pin.replay.as_ref().map(|r| r.instance), replay);
+                        assert_eq!(&pin.origin, selected.get_or_insert(pin.origin.clone()));
                     }
                 }
-                tx.commit()?;
-                let mut tx = graph.begin(&mut work)?;
-                tx.equal(target, required, 14..15)?;
-                let rejects = if joint { mask == 3 } else { mask != 0 };
-                if !rejects {
-                    tx.probe()?;
-                    continue;
-                }
-                let Err(Error::Conflict(proof)) = tx.probe() else {
-                    panic!("missing conflict")
-                };
-                assert_eq!(proof.label.name(), "fail");
-                assert_eq!(proof.label.argument(), Some(payload.as_str()));
-                assert_eq!(proof.primary.span, 14..15);
-                assert_eq!(proof.required.span, 2..3);
-                let pin = proof.pin().unwrap();
-                assert!(order
-                    .iter()
-                    .any(|&i| mask & (1 << i) != 0 && pin.origin.span == (10 + i..11 + i)));
-                assert_eq!(pin.multiple, joint);
-                assert!(pin.replay.is_none());
             }
         }
     }

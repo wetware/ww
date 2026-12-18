@@ -51,7 +51,12 @@ fn main() {
     let src = std::str::from_utf8(&bytes).unwrap();
     let before = LIVE.load(Relaxed);
     let mut work = 0;
+    let mut measurement = None;
     let result = match header[0] {
+        b'R' | b'D' => {
+            measurement = Some(effects::measure(src, header[0] == b'R'));
+            Ok(())
+        }
         b'E' => {
             work = effects::run(src).unwrap();
             Ok(())
@@ -78,6 +83,10 @@ fn main() {
     parse_phrase("f (-1)").unwrap();
     parse_prelude("operation f : unit -> unit !{}").unwrap();
 
+    if let Some((work, depth, retained, verdict)) = measurement {
+        println!("work={work},depth={depth},retained={retained} {SOURCE_BYTES} {TOKEN_BUDGET} {pages} {peak} {verdict}");
+        return;
+    }
     if work != 0 {
         print!("work={work} ");
     }

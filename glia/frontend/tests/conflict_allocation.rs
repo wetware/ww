@@ -103,3 +103,73 @@ fn admission_and_every_optional_growth_failure() -> Result<(), Error> {
     println!("{requests} requests, retained steps {lengths:?}");
     Ok(())
 }
+
+fn factored_trial(graph: &mut Graph, work: &mut u32) -> Result<InstanceId, Error> {
+    let mut tx = graph.begin(work)?;
+    let start = tx.declaration()?;
+    let unit = tx.alloc(Shape::Unit)?;
+    let latent = tx.unknown()?;
+    tx.pure(latent, 1..2)?;
+    for _ in 0..5 {
+        let private = tx.unknown()?;
+        let repeated = tx.union(private, private, 2..3)?;
+        tx.pure(repeated, 3..4)?;
+    }
+    let ty = tx.alloc(Shape::Arrow {
+        argument: unit,
+        latent,
+        result: unit,
+    })?;
+    let evaluation = tx.concrete([], 4..5)?;
+    let id = tx.freeze(
+        start,
+        Initializer::Function,
+        Judgment { ty, evaluation },
+        5..6,
+    )?;
+    let instance = tx.instantiate(id, 6..7)?;
+    assert_eq!(tx.scheme_stats().removed_rows, 10);
+    tx.commit()?;
+    Ok(instance.id)
+}
+
+#[test]
+fn every_factoring_allocation_and_work_cutoff_rolls_back() -> Result<(), Error> {
+    let mut work = 4096;
+    let mut graph = Graph::default();
+    TRIAL.set(Some((0, 0)));
+    let result = factored_trial(&mut graph, &mut work);
+    let requests = TRIAL.take().unwrap().0;
+    result?;
+    let cost = 4096 - work;
+    println!("freeze and replay: {requests} allocations, {cost} work");
+    for (fail, mut budget) in (1..=requests)
+        .map(|i| (i, cost))
+        .chain((0..cost).map(|n| (0, n)))
+    {
+        let mut graph = Graph::default();
+        TRIAL.set(Some((0, fail)));
+        let result = factored_trial(&mut graph, &mut budget);
+        TRIAL.take();
+        if fail == 0 {
+            assert_eq!(result, Err(Error::WorkLimit));
+            assert_eq!(budget, 0);
+        } else {
+            assert_eq!(result, Err(Error::Allocation));
+        }
+        assert!(graph.constraints().is_empty());
+        let mut exact = cost;
+        let id = factored_trial(&mut graph, &mut exact)?;
+        assert_eq!(exact, 0);
+        assert_eq!(graph.constraints().len(), 7);
+        let mut removed = 0;
+        graph.correspondence(id, &mut 100)?.visit(|item| {
+            if let Mapping::Equality(edge) = item {
+                assert!(edge.pin);
+                removed += usize::from(edge.replayed.is_none());
+            }
+        })?;
+        assert_eq!(removed, 5);
+    }
+    Ok(())
+}

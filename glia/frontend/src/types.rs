@@ -9,7 +9,7 @@ pub use effects::{
 };
 pub use schemes::{
     BindingId, Correspondence, Declaration, Initializer, Instance, InstanceId, Mapping, Obligation,
-    ReplayEvidence, Slot,
+    ReplayEvidence, SchemeStats, Slot,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -116,6 +116,7 @@ struct Node {
 
 #[derive(Default)]
 pub struct Graph {
+    reference: bool,
     nodes: Vec<Node>,
     constraints: Vec<RowEquality>,
     pins: Vec<u64>,
@@ -147,6 +148,7 @@ impl Graph {
             rows: self.rows.len(),
             labels: self.labels.len(),
             schemes: self.schemes.mark(),
+            stats: SchemeStats::default(),
             depth: 0,
             graph: self,
             trail: Vec::new(),
@@ -174,6 +176,7 @@ pub struct Transaction<'a> {
     work: &'a mut u32,
     failure: Option<Error>,
     schemes: schemes::Mark,
+    stats: SchemeStats,
     depth: usize,
     trail: Vec<Undo>,
     equations: Vec<(Ty, Ty)>,

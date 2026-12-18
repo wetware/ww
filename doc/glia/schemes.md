@@ -1,4 +1,9 @@
-# Bounded reference schemes
+# Bounded effect schemes
+
+[Checkpoint 2c.3](#exact-private-component-factoring-2c3) adds private-component
+factoring to the reference algorithm below. `Graph::default()` selects
+factoring. `Graph::reference()` keeps full ordered replay. See the
+[paired measurements](factoring-measurements.md) for costs and limits.
 
 Checkpoint 2c.2 of [#866](https://github.com/wetware/ww/issues/866) implements
 [freezing and instantiation](../../glia/frontend/src/types/schemes.rs) for
@@ -60,7 +65,7 @@ alone can discard the union relation entirely.
 The transaction owns every tentative binding, occurrence and plan entry.
 `commit` checks all pending effects even if nobody used the binding. A failed
 operation poisons the transaction. An unclosed declaration blocks commit.
-Drop or `probe` restores the four scheme buffers alongside the existing
+Drop or `probe` restores the scheme buffers alongside the existing
 type trail and effect tables. Birth stamps reject stale and foreign IDs
 even after slot reuse. Rollback preserves capacity and spends no new work.
 
@@ -179,7 +184,7 @@ the same toolchain. To isolate the reference and print expansion counts, run
 
 ```sh
 cargo test --locked -p glia-frontend --lib correspondence -- --nocapture
-cargo test --locked -p glia-frontend --test correspondence --test schemes --test scheme_oracle -- --nocapture
+cargo test --locked -p glia-frontend --test correspondence --test schemes --test scheme_oracle --test factoring_metrics -- --nocapture
 cargo +nightly-2026-08-30 rustc --locked -p glia-frontend --lib --target wasm32-wasip3 -Zbuild-std=std,panic_abort -- -Zprint-type-sizes
 make test-glia-parser
 wc -c target/glia/parser.wasm
@@ -265,3 +270,161 @@ and distinct logical occurrences. Never infer ownership from proximity.
 Decline a rewrite when required correspondence cannot be established.
 Limit any optional attribution to what the mapping supports. Compare
 admissions and evidence against the reference before qualifying a rewrite.
+
+## Exact private-component factoring (2c.3)
+
+The engineering base is [`02c52d33`](https://github.com/wetware/ww/commit/02c52d3360bf40fb9b08ff6eff237289b7786bcc),
+the merge of [2c.2b](https://github.com/wetware/ww/pull/1055).
+[Integration Fast CI passed](https://github.com/wetware/ww/actions/runs/50286729227).
+Both graph constructors use the same capture discovery, solver, quotas,
+transaction and ordered replay code. The policy stays fixed for the
+lifetime of a graph. Only the default builds omission maps.
+
+### Independence and consistency
+
+[Classification](../../glia/frontend/src/types/schemes/factoring.rs)
+runs after the full reference plan, when both local rows and equations
+exist. Start with one component per local nonconstant row.
+
+1. Connect every union result to both operands and every equality endpoint
+   to its peer. Treat the edges as undirected, including repeated operands,
+   nested declarations and replayed constraints. Scan even unused local
+   unions. This can conservatively connect two otherwise independent parts.
+2. Keep any component touching an older nonconstant row, a late capture,
+   a latent row in any exported shape or the initializer evaluation row.
+   The earlier capture walk already closed over resolved exterior types and
+   union operands. This covers older weak bindings and equation operands
+   without relying on names, current representatives or a chosen solution.
+3. Fixed sets are immutable parameters. Sharing a constant creates no
+   variable dependency. Record its full typed label mask on each incident
+   component. Keep components touching two different masks. Keep equations
+   between shared endpoints. The classifier never substitutes a constant
+   for a row or simplifies a union.
+4. Omit only the replay slots and equations of the remaining components.
+   Every original stays in the graph for the normal transaction check,
+   including obligations of unused declarations. An inconsistent component
+   cannot pass step 3. No extra solve or early conflict changes which
+   declaration or use supplies the mandatory evidence.
+
+For each omitted component, assign every unknown its single incident
+constant, or the empty set if none occurs. Every union then has that
+value and every equality holds. This certificate works for future labels
+too. For **every joint assignment** of public and shared variables satisfying
+the retained equations, extend the assignment independently with these
+witnesses. Conversely, restricting a full solution satisfies every retained
+equation. Both directions still hold after any refinement of the retained
+interface. The certificate is never installed in the solver. An exposed
+witness such as H in the A, B example above still needs a fresh identity
+per use. Even a satisfiable private constraint such as H = ∅ together with
+H ∪ {output} = {output} retains full replay under the two-mask rule.
+
+The solver visits retained rows and watchers in the same relative order.
+For any label, all constants touching an omitted component agree. If they
+exclude the label, the solver seeds their absence before propagation.
+A private edge cannot replace that cause. If they require the label, no
+absence starts inside the component and the solver rejects on popping a
+contradictory constant before following its watchers. Thus removed copies
+supply no causal restrictions on retained variables. Original pin bits,
+selected causes and use links still come from the existing solver. Work
+available for optional detail can change. Exhaustion before a decision
+remains a resource failure.
+
+### Ordered omissions and nested occurrences
+
+Each plan saves two sorted slices of original indices in one append-only
+buffer, one for saved rows and one for equations. All aliases and uses
+share the slices. Replay skips the named indices. Only retained entries
+advance physical ordinals. Type allocation order stays unchanged. Replay
+checks the retained counts before publishing a use. Transaction rollback
+truncates the omission buffer with the other tables.
+
+- `visit` still walks the declaration plan in full. `Mapping::RemovedRow`
+  and `Slot::Removed` identify an omitted local slot by its original row.
+  `Obligation::replayed` is `None` for an omitted equation. The original
+  equation, ordinal, use, declaration and pin remain available. No handle
+  stands in for a removed witness. Shared slots still require a reference.
+- `trace` takes an ordinal in the immediate declaration. Subtract earlier
+  omissions to find a retained target. Inverting the map for a child use
+  adds the number of skipped indices preceding the physical rank. A hole
+  at ordinal h with k earlier holes precedes rank r when h − k ≤ r.
+  Binary search uses this monotone predicate. The two-pass walk can start
+  at an omitted equation and continue through retained child replays.
+- An omitted child equation has no physical ordinal in the enclosing
+  declaration. `nested` reports the exact uses recorded between declaration
+  and freeze, in order, and each child's half-open range of parent source
+  ordinals. Replace each range with the child view to recover logical
+  order. Pair its retained targets with the range in order. Insert omitted
+  entries at their child positions. Preserve empty ranges, even multiple
+  uses at the same offset. A path of instance IDs plus a local slot or
+  ordinal identifies an occurrence without a flattened counter. For
+  example, two calls that each omit the same pin yield two distinct
+  children at `0..0`. Both point to the leaf plan. Follow one level at a
+  time with the same work counter. Expanding every path can be exponential.
+
+The layout requires ordered, non-interleaved allocation for retained slots.
+A future rewrite that changes this property needs a different mapping.
+The checker still owns lexical resolution and source occurrence roles.
+No evaluation, call, operation or failure boundary is removed.
+
+### Bounds and checks
+
+Union by size limits each iterative root search to 16 parent hops. For R
+rows allocated in the RHS, T saved types and E declaration equations,
+classification adds O((R + T + E) log(R + 2)) time and O(R) temporary
+space. Each table entry, scan and inspection spends work. Endpoint visits
+include the bounded root searches. Sorted omission queries take at most
+18 probes per slot or equation under the graph caps. The same bound
+applies to the inverse lookup per trace edge. `nested` prepays one unit
+per child. No inspection allocates or recursively expands a plan.
+
+A plan that cannot fit even its worst-case map in the remaining
+`MAX_ROWS + MAX_EQUALITIES` index allowance keeps reference replay.
+Allocation and work failures propagate through the transaction. Logical
+map storage is at most 196,608 four-byte entries. Geometric growth can
+retain 1 MiB plus 512 KiB of old capacity during the last resize on the
+tested toolchain. On wasm32 the classifier uses 24 bytes per local row
+(up to 1.5 MiB). Each binding grew from 108 to 128 bytes, including the
+nested use range and three map boundaries. That adds 2.5 MiB at the
+binding cap. A declaration mark takes 24 bytes. Each use remains 52 bytes.
+The dense replay substitutions still cover the original local intervals.
+
+Against the [independent oracle](../../glia/frontend/tests/scheme_oracle.rs),
+four encodings of 1,807 tables matched on 252,844 paired decisions,
+including the mandatory roots of 94,780 rejections. Compare graph-specific
+IDs by checked occurrence. [Correspondence tests](../../glia/frontend/tests/correspondence.rs)
+recover 2⁴⁸ pin occurrences from one physical equation, check the map cap
+and compare used and unused hidden conflicts. The unit tests compare live
+substitutions, interleaved omissions, alias chains and shadowed bindings.
+[Fault injection](../../glia/frontend/tests/conflict_allocation.rs) covered
+23 allocation sites and all 228 insufficient work allowances for the mixed
+trial, with same-graph retries. [Pin tests](../../glia/frontend/tests/pins.rs)
+exercise both policies for `q h`, `q w`, alternatives and joint restrictions.
+
+Replay from the repository root with the [Cell prerequisites](parser.md#replay).
+
+```sh
+cargo fmt --all -- --check
+python3 tests/glia/conformance/validate.py
+cargo clippy --locked -p glia-frontend -p glia-parser-probe --all-targets -- -D warnings
+cargo clippy --locked -p ww --test glia_parser -- -D warnings
+cargo test --locked -p glia-frontend -- --include-ignored --nocapture
+cargo +nightly-2026-08-30 build --locked -p glia-frontend --lib --target wasm32-wasip3 -Zbuild-std=std,panic_abort
+cargo +nightly-2026-08-30 rustc --locked -p glia-frontend --lib --target wasm32-wasip3 -Zbuild-std=std,panic_abort -- -Zprint-type-sizes
+make test-glia-parser
+wc -c target/glia/parser.wasm
+shasum -a 256 target/glia/parser.wasm
+```
+
+On ARM64 macOS, 90 native tests, one doctest, 35 structural checks and
+70 ordinary Cell cases passed. The probe grew from 218,691 to 244,270
+bytes including the new controls. Its SHA-256 was
+`31158a4d50fcc52b0a3e6ea0a4075ebbe90a74d6a531e8eff38ca1d2a658baff`.
+The mixed Cell case included allocation failure, rollback, stale handle
+rejection, retry and a conflict. It charged 260 work units and used at
+least 154,199 fuel, 17 pages and 11,959 peak requested bytes.
+
+[Paired measurements](factoring-measurements.md) show savings on the
+private chain and additional classification cost on connected graphs.
+All five Lincoln chains still reach `RowLimit`. Union identities, exact
+small summaries and planning scalability remain separate checkpoints.
+Source inference and production qualification remain open.

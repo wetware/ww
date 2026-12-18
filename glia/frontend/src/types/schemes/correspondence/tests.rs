@@ -80,6 +80,7 @@ fn replay_matches_substitutions_before_and_after_refinement() -> Result<(), Erro
                 fresh,
                 frozen,
             } => types.push((original, fresh, frozen)),
+            Mapping::RemovedRow { .. } => panic!("unexpected omission"),
             Mapping::Row { original, fresh } => rows.push((original, fresh)),
             Mapping::Equality(edge) => assert_eq!(edge.instance, instance),
         })?;
@@ -207,6 +208,121 @@ fn captured_root_and_invalid_slot_queries() -> Result<(), Error> {
         } else {
             assert!(matches!(result?, Some(Slot::Fresh(_))));
             assert_eq!(budget, cap - 7);
+        }
+    }
+    Ok(())
+}
+
+// Compare live substitutions for interleaved retained and removed indices.
+// The second use of the same alias has no exposed result in the parent.
+#[test]
+fn nested_holes_preserve_source_order_and_alias_identity() -> Result<(), Error> {
+    for reference in [true, false] {
+        let mut graph = if reference {
+            Graph::reference()
+        } else {
+            Graph::default()
+        };
+        let mut work = 100_000;
+        let mut tx = graph.begin(&mut work)?;
+        let unit = tx.alloc(Shape::Unit)?;
+        let evaluation = tx.concrete([], 0..1)?;
+        let output = tx.concrete([("output", None)], 0..1)?;
+        let start = tx.declaration()?;
+        let hidden = tx.unknown()?;
+        tx.pure(hidden, 1..2)?;
+        let latent = tx.unknown()?;
+        tx.equal(latent, evaluation, 1..2)?;
+        let repeated = tx.union(hidden, hidden, 1..2)?;
+        tx.pure(repeated, 1..2)?;
+        let private = tx.unknown()?;
+        tx.equal(output, private, 1..2)?;
+        let connected = tx.unknown()?;
+        let joint = tx.union(connected, latent, 1..2)?;
+        tx.pure(joint, 1..2)?;
+        tx.pure(hidden, 1..2)?;
+        let ty = tx.alloc(Shape::Arrow {
+            argument: unit,
+            latent,
+            result: unit,
+        })?;
+        let leaf = tx.freeze(
+            start,
+            Initializer::Function,
+            Judgment { ty, evaluation },
+            2..3,
+        )?;
+        let alias = tx.alias(leaf, 3..4)?;
+        let name = tx.alias(alias, 3..4)?;
+        let mark = tx.declaration()?;
+        let first = tx.instantiate(name, 4..5)?;
+        let second = tx.instantiate(name, 4..5)?;
+        let name = tx.freeze(
+            mark,
+            Initializer::Function,
+            Judgment {
+                ty: first.ty,
+                evaluation,
+            },
+            3..4,
+        )?;
+        let outer = tx.instantiate(name, 5..6)?;
+        tx.commit()?;
+        assert_eq!(graph.initializer(first.binding)?.2, Some(alias));
+        assert_eq!(graph.initializer(alias)?.2, Some(leaf));
+        assert_ne!(outer.binding, first.binding);
+        let mut children = vec![];
+        let mut outer_work = 512;
+        let mut parent = graph.correspondence(outer.id, &mut outer_work)?;
+        let n = if reference { 6 } else { 2 };
+        parent.nested(|instance, range| children.push((instance.id, range)))?;
+        assert_eq!(children, [(first.id, 0..n), (second.id, n..2 * n)]);
+        let mut short = 2;
+        assert_eq!(
+            graph
+                .correspondence(outer.id, &mut short)?
+                .nested(|_, _| panic!("partial")),
+            Err(Error::WorkLimit)
+        );
+        for (child, range) in children {
+            let mut view = graph.correspondence(child, &mut work)?;
+            assert_eq!(view.declaration(), leaf);
+            assert_eq!(view.row_slot(output)?, Some(Slot::Fixed));
+            for row in [hidden, repeated, private] {
+                assert_eq!(view.row_slot(row)? == Some(Slot::Removed), !reference);
+            }
+            for row in [latent, connected, joint] {
+                assert!(matches!(view.row_slot(row)?, Some(Slot::Fresh(_))));
+            }
+            let mut retained = range;
+            for (ordinal, pin) in [true, false, true, false, true, true]
+                .into_iter()
+                .enumerate()
+            {
+                let present = reference || matches!(ordinal, 1 | 4);
+                assert!(view.trace(ordinal, |edge| {
+                    assert_eq!((edge.ordinal, edge.pin), (ordinal, pin));
+                    assert_eq!(edge.original, &graph.constraints()[ordinal]);
+                    assert_eq!(edge.replayed.is_some(), present);
+                })?);
+                if present {
+                    let source = retained.next().unwrap();
+                    let mut path = vec![];
+                    assert!(parent.trace(source, |edge| path.push((
+                        edge.instance.id,
+                        edge.ordinal,
+                        edge.replayed.is_some()
+                    )))?);
+                    assert_eq!(
+                        path,
+                        [
+                            (outer.id, source, reference || child == first.id),
+                            (child, ordinal, true)
+                        ]
+                    );
+                }
+            }
+            assert!(retained.is_empty());
         }
     }
     Ok(())

@@ -89,7 +89,7 @@ async fn parser_cell() {
             Some(TerminalFuel::Exact(_) | TerminalFuel::NoLiveGrant) => settled,
             _ => panic!("missing fuel evidence for {case}"),
         };
-        let response = if matches!(mode, b'T' | b'E') {
+        let response = if matches!(mode, b'T' | b'E' | b'R' | b'D') {
             let (work, rest) = response.split_once(' ').unwrap();
             println!("{case} {work}");
             rest
@@ -118,6 +118,7 @@ async fn parser_cell() {
         "combined",
         "inspect",
         "scheme",
+        "factoring",
         "correspondence",
         "wide",
         "repeated",
@@ -128,6 +129,22 @@ async fn parser_cell() {
         "allocation",
     ] {
         run(case, b'E', case, "ok").await;
+    }
+    // Both replay policies run the same checker-supplied judgments.
+    for (case, reference, factored) in [
+        ("private12", "ok", "ok"),
+        ("private24", "RowLimit", "ok"),
+        ("residual", "RowLimit", "RowLimit"),
+        ("purity", "RowLimit", "RowLimit"),
+        ("neutral", "RowLimit", "RowLimit"),
+        ("input", "RowLimit", "RowLimit"),
+        ("pins", "RowLimit", "RowLimit"),
+        ("unary256", "ok", "ok"),
+        ("unary512", "ok", "ok"),
+        ("unary1024", "ok", "ok"),
+    ] {
+        run(case, b'R', case, reference).await;
+        run(case, b'D', case, factored).await;
     }
     let (size, tokens) = run(
         "small",
