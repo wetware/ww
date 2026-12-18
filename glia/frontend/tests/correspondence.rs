@@ -316,7 +316,7 @@ fn inconsistent_hidden_witness_preserves_the_decisive_occurrence() -> Result<(),
             Graph::reference(),
             Graph::factoring(),
             Graph::summarizing(),
-            Graph::default(),
+            Graph::covering(),
             Graph::endpoints(),
         ] {
             let mut work = 4096;
@@ -376,7 +376,7 @@ fn older_equations_and_weak_aliases_keep_reverse_union_dependencies() -> Result<
         Graph::reference(),
         Graph::factoring(),
         Graph::summarizing(),
-        Graph::default(),
+        Graph::covering(),
         Graph::endpoints(),
     ] {
         let mut work = 4096;

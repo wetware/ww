@@ -1,17 +1,12 @@
 # Explicit pin replay (2c.5b.2)
 
-`Graph::endpoints()` completes the [492-byte control](../../glia/frontend/tests/fixtures/pinned492.glia)
-through `main` in native and ordinary P3 Cells. The default still
-exhausts rows on the first call at level 16. The [proof](schemes.md#pinned-endpoints)
-covers closed private descendants and retains the exposed binary and
-its explicit pin for every use.
-
-**Recommendation.** Keep the change opt-in for review. After independent
-review of eligibility, first reasons and correspondence, I recommend
-enabling endpoints by default. All five regression graphs then complete.
-The largest extra charge on the other nine controls is one unit per graph.
-A conflicting trace, a change to solver order or significant costs on a
-broader corpus would warrant keeping the covering default.
+**All five expansion regressions complete by default** in native and
+ordinary P3 Cells. `Graph::default()` and `Graph::endpoints()` complete
+the [492-byte control](../../glia/frontend/tests/fixtures/pinned492.glia)
+through `main`. `Graph::covering()` exhausts rows on the first call at
+level 16. The [proof](schemes.md#pinned-endpoints) covers closed private
+descendants and retains the exposed binary and its explicit pin for
+every use. The other nine controls each cost at most one extra work unit.
 
 Production qualification remains open. These are hand-built graph
 judgments. The structural checks do not execute Glia programs. Integrated
@@ -35,8 +30,27 @@ seven modes and checks the physical counters, charged work and outcomes.
 All 70 pairs matched. The native harness separately counts logical
 occurrences from fixture fan-out through complete calls. Mode A uses raw
 unions and full replay. B uses raw unions and factoring. C and D repeat
-those policies with checked joins. E selects bounded projection, H selects
-the covering default and I adds endpoints. All three use checked joins.
+those policies with checked joins. E selects `Graph::summarizing()`,
+H selects `Graph::covering()` and I exercises `Graph::default()`.
+All three use checked joins. The differential oracles and fault tests
+select the individual policies explicitly.
+
+The [direct constructor regressions](../../glia/frontend/tests/factoring_metrics.rs)
+bypass the mode selector. The default installs 16 summaries on the
+867-byte graph, six prefixes on the 348-byte graph and 15 endpoint
+reductions on the 492-byte graph.
+
+## Default compared with opt-in
+
+The tables below use the default build. Against
+[`1ce05e9e`](https://github.com/wetware/ww/commit/1ce05e9e87a6c4bf6e06382e849ba2e64e5e3fce),
+all 70 pairs retained their outcomes, failure locations, logical and
+physical counts, optimization counters, charged work, native and Cell
+peak and retained bytes, and Cell pages. Each H fuel lower bound rose
+by 72 units. Each I lower bound fell by 72 units. All 50 A through E
+values were unchanged. The component grew by three bytes to 313,724
+bytes. Its SHA-256 is
+`255e59b472740a90a88ed7f11b80cbad7dd1acce608b4003cecf6140ae7858c3`.
 
 ## The 492-byte graph
 
@@ -67,7 +81,7 @@ rollback. The successful sample includes more calls and commits.
 | Native peak / retained bytes | 7,563,320 / 6,316,416 | 48,142 / 36,038 |
 | Cell peak / retained bytes | 5,079,249 / 4,217,344 | 46,362 / 28,790 |
 | Cell pages | 122 | 18 |
-| Cell fuel lower bound | 315,868,928 | 2,117,423 |
+| Cell fuel lower bound | 315,869,000 | 2,117,351 |
 
 The first pinned declaration has no pinned children to omit. The final
 `main` has no direct outer pin. Each decline costs one unit. Each of the
@@ -93,22 +107,22 @@ the entire Cell request.
 
 | Control | Rows | Equalities | I work | Declines | Pages | H fuel | I fuel |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 867 bytes | 187 | 122 | 16,563 | 0 | 18 | 2,980,416 | 2,980,487 |
-| 348 bytes | 2,771 | 1,516 | 63,122 | 1 | 22 | 14,809,111 | 14,809,322 |
-| 364 bytes | 2 | 0 | 4,204 | 0 | 18 | 1,330,769 | 1,330,840 |
-| 392 bytes | 3 | 0 | 4,249 | 0 | 18 | 1,033,115 | 1,033,186 |
-| Private 12 | 3 | 1 | 1,443 | 1 | 17 | 599,172 | 599,383 |
-| Private 24 | 3 | 1 | 5,001 | 1 | 18 | 1,735,984 | 1,736,195 |
-| Independent 256 | 2 | 0 | 336,427 | 0 | 21 | 89,342,752 | 89,342,823 |
-| Independent 512 | 2 | 0 | 1,328,171 | 0 | 26 | 350,677,517 | 350,677,588 |
-| Independent 1,024 | 2 | 0 | 5,277,739 | 0 | 34 | 1,389,958,992 | 1,389,959,063 |
+| 867 bytes | 187 | 122 | 16,563 | 0 | 18 | 2,980,488 | 2,980,415 |
+| 348 bytes | 2,771 | 1,516 | 63,122 | 1 | 22 | 14,809,183 | 14,809,250 |
+| 364 bytes | 2 | 0 | 4,204 | 0 | 18 | 1,330,841 | 1,330,768 |
+| 392 bytes | 3 | 0 | 4,249 | 0 | 18 | 1,033,187 | 1,033,114 |
+| Private 12 | 3 | 1 | 1,443 | 1 | 17 | 599,244 | 599,311 |
+| Private 24 | 3 | 1 | 5,001 | 1 | 18 | 1,736,056 | 1,736,123 |
+| Independent 256 | 2 | 0 | 336,427 | 0 | 21 | 89,342,824 | 89,342,751 |
+| Independent 512 | 2 | 0 | 1,328,171 | 0 | 26 | 350,677,589 | 350,677,516 |
+| Independent 1,024 | 2 | 0 | 5,277,739 | 0 | 34 | 1,389,959,064 | 1,389,958,991 |
 
 A late mismatch can still pay for the entire type scan. Exposing a child
 in a second arrow in the allocation test costs 16 eligibility units
 and 331 total units. The corresponding successful plan costs 19 units
 including writes and 307 total units.
 
-## Cross-build comparison
+## Original opt-in build compared with integration
 
 The [previous 60 samples](prefix-measurements.md) came from the same
 source tree as the integration merge. Every existing mode retained its
@@ -155,6 +169,6 @@ Cross-build measurements cannot isolate their individual costs.
   proof allocation and work failures.
 
 The [validation commands](prefix-measurements.md#correctness-and-recovery)
-passed formatting, targeted Clippy, 126 native tests, one compile-fail
+passed formatting, targeted Clippy, 127 native tests, one compile-fail
 doctest, 35 structural fixtures and the pinned WASI P3 build. The
 measurement command built the P3 probe and ran 124 ordinary Cell cases.

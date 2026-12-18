@@ -120,14 +120,14 @@ enum ReplayPolicy {
     Full,
     Factoring,
     Projection,
-    #[default]
     Covering,
+    #[default]
     Endpoints,
 }
 
 /// A graph keeps one replay policy for its lifetime. The default factors
 /// independent components, projects eligible connected witnesses and
-/// tries ordered covering prefixes when projection declines.
+/// tries ordered covering prefixes, then certified pinned endpoints.
 #[derive(Default)]
 pub struct Graph {
     replay: ReplayPolicy,
@@ -165,7 +165,7 @@ impl Graph {
         }
     }
 
-    /// Explicitly select the default policy, including ordered covering prefixes.
+    /// Stop after ordered covering prefixes, without trying pinned endpoints.
     pub fn covering() -> Self {
         Self {
             replay: ReplayPolicy::Covering,
@@ -173,7 +173,7 @@ impl Graph {
         }
     }
 
-    /// Opt in to private descendant removal after ordered covering declines.
+    /// Explicitly select the default policy, including certified pinned endpoints.
     pub fn endpoints() -> Self {
         Self {
             replay: ReplayPolicy::Endpoints,

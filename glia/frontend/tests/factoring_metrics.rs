@@ -299,6 +299,21 @@ fn measure(family: Family, mode: u8) -> Result<usize, Error> {
 }
 
 #[test]
+fn default_completes_the_492_byte_graph_through_main() -> Result<(), Error> {
+    let mut graph = Graph::default();
+    let mut work = Pins.budget();
+    let mut depth = 0;
+    let mut tx = graph.begin(&mut work)?;
+    families::run(&mut tx, Pins, &mut depth, true)?;
+    let plans = tx.scheme_stats().endpoint_plans;
+    let rows = tx.row_count();
+    tx.commit()?;
+    assert_eq!((depth, plans), (17, 15));
+    assert_eq!((rows, graph.constraints().len()), (66, 47));
+    Ok(())
+}
+
+#[test]
 fn default_covers_all_six_wrappers_of_the_348_byte_graph() -> Result<(), Error> {
     let mut graph = Graph::default();
     let mut work = Purity.budget();

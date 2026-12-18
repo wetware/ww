@@ -10,7 +10,8 @@ on a broader workload would require reassessment.
 The [algorithm and proof](schemes.md#ordered-covering-prefixes-2c5b1)
 apply to hand-built graph judgments. Production qualification remains
 open, including integrated source inference and end-to-end P3 resource
-measurements. The [492-byte endpoint experiment](endpoint-measurements.md) remains opt-in.
+measurements. The [492-byte endpoint follow-up](endpoint-measurements.md)
+also enables certified pinned endpoints by default.
 Independent-definition planning remains quadratic.
 
 ## Replay
@@ -28,14 +29,15 @@ by fixture and mode and checked every graph counter. The current script adds
 ten samples in mode I. The [first five
 modes](projection-measurements.md#replay) remain independent. A and C
 use full replay. B and D use factoring. E explicitly calls
-`Graph::summarizing()` for bounded projection without covering. H calls
-`Graph::default()`, which selects the same policy as `Graph::covering()`.
+`Graph::summarizing()` for bounded projection without covering. H now calls
+`Graph::covering()` to preserve the policy measured here. I calls
+`Graph::default()` to include certified pinned endpoints.
 A and B use raw unions.
-C, D, E and H use checked joins. No baseline file is an input.
+C, D, E, H and I use checked joins. No baseline file is an input.
 
 ## Default policy comparison
 
-The tables below use the new default build. Compared with
+The tables below use the 2c.5b.1 build. Compared with
 [`df2c0f28`](https://github.com/wetware/ww/commit/df2c0f2878eef5c3902d16c25e4bca6a85e074d0),
 all 60 pairs retained their outcome, failure location, graph counters,
 charged work, native and Cell peak and retained bytes, and Cell pages.

@@ -8,8 +8,8 @@ pub fn graph(mode: u8) -> Graph {
         b'A' | b'C' => Graph::reference(),
         b'B' | b'D' => Graph::factoring(),
         b'E' => Graph::summarizing(),
-        b'H' => Graph::default(),
-        b'I' => Graph::endpoints(),
+        b'H' => Graph::covering(),
+        b'I' => Graph::default(),
         _ => panic!("unknown graph policy"),
     }
 }

@@ -8,8 +8,8 @@ does not change how a caller [builds a union](effects.md#construction-boundary).
 | `Graph::reference()` | Full ordered replay. Pair with `Transaction::union` for the unsimplified reference. |
 | `Graph::factoring()` | [Independent private components](#exact-private-component-factoring-2c3) only. |
 | `Graph::summarizing()` | Factoring followed by [bounded projection](#connected-private-witnesses-2c5a) only. |
-| `Graph::default()` or `Graph::covering()` | Factoring and bounded projection, then [ordered covering prefixes](#ordered-covering-prefixes-2c5b1) when projection declines. |
-| `Graph::endpoints()` | Opt in to [pinned endpoints](#pinned-endpoints) after the covering-prefix check declines. |
+| `Graph::covering()` | Factoring and bounded projection, then [ordered covering prefixes](#ordered-covering-prefixes-2c5b1) when projection declines. |
+| `Graph::default()` or `Graph::endpoints()` | Try [certified pinned endpoints](#pinned-endpoints) when ordered covering declines. |
 
 See the [projection](projection-measurements.md),
 [covering-prefix](prefix-measurements.md) and
@@ -727,8 +727,9 @@ omission uses four bytes within the existing aggregate cap. See the
 
 ## Pinned endpoints
 
-Checkpoint 2c.5b.2 adds [an opt-in check](../../glia/frontend/src/types/schemes/endpoint.rs)
+Since 2c.5b.2, the default policy tries the [endpoint check](../../glia/frontend/src/types/schemes/endpoint.rs)
 after capture discovery, factoring, projection and ordered covering.
+`Graph::covering()` stops before the endpoint check.
 The original declaration stays in the graph for checking at commit,
 even if nobody instantiates the binding.
 
