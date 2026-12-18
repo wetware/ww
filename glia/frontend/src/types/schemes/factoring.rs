@@ -39,6 +39,18 @@ pub struct SchemeStats {
     pub empty_right: u32,
     pub identical: u32,
     pub planning: u32,
+    /// Initialized type and row visit slots, also counted in scratch.
+    pub planning_types: u32,
+    pub planning_rows: u32,
+    /// Work resolving older type handles and traversing their shapes.
+    pub older_work: u32,
+    pub guard_attempts: u32,
+    pub guard_fallbacks: u32,
+    /// All guard charges, including the subset that declined.
+    pub guard_work: u32,
+    pub guard_declined_work: u32,
+    /// Full discovery after a decline, excluding guard and classification.
+    pub fallback_work: u32,
     pub classification: u32,
     pub scratch: u32,
     pub removed_rows: u32,
@@ -47,6 +59,7 @@ pub struct SchemeStats {
 
 // Sorted original indices, shared by every use of a plan. At most 18 probes.
 #[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct Omissions {
     pub(super) start: u32,
     pub(super) split: u32,
