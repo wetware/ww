@@ -3,7 +3,6 @@
 [![CI](https://github.com/wetware/ww/actions/workflows/fast.yml/badge.svg)](https://github.com/wetware/ww/actions/workflows/fast.yml)
 [![Version](https://img.shields.io/github/v/tag/wetware/ww?filter=v%2A&sort=semver&label=version&color=6750A4)](https://github.com/wetware/ww/tags)
 [![Documentation](https://img.shields.io/badge/docs-wetware.run-287C70)](https://docs.wetware.run/)
-[![Last commit](https://img.shields.io/github/last-commit/wetware/ww/master?color=287C70)](https://github.com/wetware/ww/commits/master/)
 
 [![WASI Preview 3](https://img.shields.io/badge/WASI-Preview%203-654FF0?logo=webassembly&logoColor=white)](doc/cli.md#native-wasi-p3-toolchain)
 [![libp2p](https://img.shields.io/badge/libp2p-5A67D8)](https://libp2p.io/)
