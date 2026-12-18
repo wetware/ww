@@ -233,6 +233,14 @@ Deployment then terminates the current PID0 while it pins, merges, and pre-warms
 the candidate root. The physical `CidTree` root remains unchanged during this
 work.
 
+PID0 exit and cancellation of supervision also retire the current generation.
+Deployment reserves the next sequence before launch. The worker and supervisor
+can each publish that sequence with `root: None` only while the retiring
+sequence is current. Pending logins cannot commit after retirement. Direct and
+delegated epoch-scoped references expire before cleanup finishes. If an update
+races with exit, the first update uses the same reserved sequence. Retirement
+alone does not start another PID0.
+
 After preparation and old-generation teardown both complete, deployment drains
 queued Source updates. A newer update discards the prepared candidate and
 starts preparation for the newer local epoch. Otherwise deployment swaps
