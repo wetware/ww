@@ -342,9 +342,17 @@ jobs:
       if: github.event_name != 'workflow_dispatch'
       run: make test-guest-session-cancel
 
-    - name: Test Glia driver and tool Cells
+    - uses: ./.github/actions/setup-kubo
       if: github.event_name != 'workflow_dispatch'
-      run: make test-glia-stage
+
+    - name: Test Glia stages and signed installation with isolated Kubo
+      if: github.event_name != 'workflow_dispatch'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Share the stage fixtures and finish each Host build before the next test.
+        make -j1 test-glia-stage test-glia-installation | tee "$RUNNER_TEMP/glia.log"
+        grep -Fxq 'test glia_installation::signed_tools_follow_the_running_host_root ... ok' "$RUNNER_TEMP/glia.log"
 
     - name: Test recursive attenuation through real Wasm
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
@@ -359,9 +367,6 @@ jobs:
         cargo test --locked -p ww --test child_authority_confinement -- \
           --exact "$case_name" --format pretty --color never | tee "$log"
         grep -Fxq "test $case_name ... ok" "$log"
-
-    - uses: ./.github/actions/setup-kubo
-      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
 
     - name: Test guest CID reads and cache retention with isolated Kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
