@@ -121,6 +121,7 @@ enum ReplayPolicy {
     Factoring,
     #[default]
     Projection,
+    Covering,
 }
 
 /// A graph keeps one replay policy for its lifetime. The default factors
@@ -158,6 +159,14 @@ impl Graph {
     pub fn summarizing() -> Self {
         Self {
             replay: ReplayPolicy::Projection,
+            ..Self::default()
+        }
+    }
+
+    /// Opt in to ordered covering prefixes after factoring and projection.
+    pub fn covering() -> Self {
+        Self {
+            replay: ReplayPolicy::Covering,
             ..Self::default()
         }
     }

@@ -35,6 +35,9 @@ pub fn measure(case: &str, mode: u8) -> (measure::Sample, usize) {
 }
 
 pub fn run(case: &str) -> Result<u32, Error> {
+    if case == "prefix" {
+        return families::check_prefix();
+    }
     let mut graph = if case == "factoring" {
         Graph::factoring()
     } else {

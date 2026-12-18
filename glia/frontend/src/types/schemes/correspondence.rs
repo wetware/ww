@@ -56,7 +56,7 @@ pub enum Mapping<'g> {
 #[derive(Clone, Copy)]
 pub(super) struct Bases {
     types: u32,
-    rows: u32,
+    pub(super) rows: u32,
 }
 
 impl Bases {

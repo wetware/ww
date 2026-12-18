@@ -117,6 +117,13 @@ impl EffectRow {
         }
     }
 
+    pub(super) fn operands(&self) -> Option<[usize; 2]> {
+        match self.kind {
+            Kind::Union(a, b, ..) => Some([a as usize, b as usize]),
+            _ => None,
+        }
+    }
+
     pub(super) fn derived(&self) -> bool {
         matches!(self.kind, Kind::Union(_, _, _, true))
     }

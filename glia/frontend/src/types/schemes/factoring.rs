@@ -6,6 +6,15 @@ use crate::types::{MAX_EQUALITIES, MAX_ROWS};
 /// the transitive expansion of nested uses.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SchemeStats {
+    /// Charged replay of all frozen plans, including skips and failed uses.
+    pub replay_work: u32,
+    pub prefix_attempts: u32,
+    pub prefix_fallbacks: u32,
+    pub prefix_plans: u32,
+    pub prefix_work: u32,
+    pub prefix_declined_work: u32,
+    /// Live u32 omission entries installed by covering, excluding spare capacity.
+    pub prefix_bytes: u32,
     pub summaries: u32,
     /// Maximum number of exposed operands in an installed summary.
     pub summary_interface: u32,

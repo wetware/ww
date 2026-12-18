@@ -8,6 +8,7 @@ pub fn graph(mode: u8) -> Graph {
         b'A' | b'C' => Graph::reference(),
         b'B' | b'D' => Graph::factoring(),
         b'E' => Graph::default(),
+        b'H' => Graph::covering(),
         _ => panic!("unknown graph policy"),
     }
 }
@@ -67,8 +68,10 @@ impl fmt::Display for Sample {
             concat!(
                 "work={},depth={},rows={},eq={},uses={},unknowns={},omitted_unknowns={},",
                 "physical_unions={},empty_left={},empty_right={},identical={},",
-                "planning={},classification={},scratch={},removed_rows={},removed_equalities={},",
-                "summaries={},summary_interface={},summary_work={},summary_replay={},summary_fallbacks={}"
+                "planning={},classification={},scratch={},replay_work={},removed_rows={},removed_equalities={},",
+                "summaries={},summary_interface={},summary_work={},summary_replay={},summary_fallbacks={},",
+                "prefix_attempts={},prefix_fallbacks={},prefix_plans={},prefix_work={},",
+                "prefix_declined_work={},prefix_bytes={}"
             ),
             self.work,
             self.depth,
@@ -84,6 +87,7 @@ impl fmt::Display for Sample {
             s.planning,
             s.classification,
             s.scratch,
+            s.replay_work,
             s.removed_rows,
             s.removed_equalities,
             s.summaries,
@@ -91,6 +95,12 @@ impl fmt::Display for Sample {
             s.summary_work,
             s.summary_replay,
             s.summary_fallbacks,
+            s.prefix_attempts,
+            s.prefix_fallbacks,
+            s.prefix_plans,
+            s.prefix_work,
+            s.prefix_declined_work,
+            s.prefix_bytes,
         )
     }
 }

@@ -1,5 +1,8 @@
 # Connected private witnesses, checkpoint 2c.5a
 
+These are the 2c.5a measurements. The [2c.5b.1 campaign](prefix-measurements.md)
+adds an opt-in sixth mode to the replay script.
+
 The [867-byte graph](../../glia/frontend/tests/fixtures/residual15.glia)
 completed level 15 in the native frontend and an ordinary Wetware P3
 Cell. [Bounded projection](schemes.md#connected-private-witnesses-2c5a)

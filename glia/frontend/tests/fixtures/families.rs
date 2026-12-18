@@ -29,7 +29,7 @@ pub fn run(
 ) -> Result<(), Error> {
     match family {
         Family::Residual | Family::Purity => {
-            wrappers(tx, family == Family::Purity, depth, identities)
+            wrappers(tx, family == Family::Purity, depth, identities).map(|_| ())
         }
         Family::Private(levels) => private(tx, levels, depth),
         Family::Unary(n) => unary(tx, n, family, depth, identities).map(|_| ()),
@@ -244,7 +244,7 @@ fn wrappers(
     pins: bool,
     depth: &mut usize,
     identities: bool,
-) -> Result<(), Error> {
+) -> Result<BindingId, Error> {
     let unit = tx.alloc(Unit)?;
     let evaluation = tx.concrete([], 0..1)?;
     let mut previous = None;
@@ -292,5 +292,107 @@ fn wrappers(
             0..11,
         )?);
     }
-    Ok(())
+    Ok(previous.unwrap())
+}
+
+// Separate from the cost sample. Instantiate level six, follow omitted
+// occurrences to the original leaf, then constrain the committed use.
+pub fn check_prefix() -> Result<u32, Error> {
+    let mut graph = Graph::covering();
+    let mut work = Family::Purity.budget();
+    let mut tx = graph.begin(&mut work)?;
+    let binding = wrappers(&mut tx, true, &mut 0, true)?;
+    let instance = tx.instantiate(binding, 20..21)?;
+    let (_, a, next) = parts(&mut tx, instance.ty)?;
+    let (_, b, _) = parts(&mut tx, next)?;
+    tx.commit()?;
+
+    let mut id = instance.id;
+    for depth in (1..=6).rev() {
+        let mut view = graph.correspondence(id, &mut work)?;
+        let mut children = Vec::new();
+        view.nested(|child, range| children.push((child.id, range)))?;
+        assert_eq!(children.len(), 5);
+        let width = children[0].1.len();
+        let stride = width + 2;
+        let mut actuals = Vec::new();
+        let mut removed = None;
+        let mut equations = 0;
+        view.visit(|item| match item {
+            Mapping::Row { original, .. } if actuals.len() < 3 => actuals.push(original),
+            Mapping::RemovedRow { original } => removed = Some(original),
+            Mapping::Equality(edge) => {
+                assert_eq!(edge.ordinal, equations);
+                assert_eq!(edge.replayed.is_some(), edge.ordinal < 2 * stride);
+                let role = edge.ordinal % stride;
+                if role >= width {
+                    let pair = [[0, 2], [2, 1], [2, 0], [1, 2], [2, 2]][edge.ordinal / stride];
+                    assert_eq!(edge.original.left, actuals[pair[role - width]]);
+                    assert!(!edge.pin);
+                }
+                equations += 1;
+            }
+            _ => {}
+        })?;
+        assert_eq!(equations, 5 * stride);
+        assert_eq!(view.row_slot(removed.unwrap())?, Some(Slot::Removed));
+        for (i, (child, range)) in children.iter().enumerate() {
+            assert_eq!(range.clone(), i * stride..i * stride + width);
+            assert!(!children[..i].iter().any(|(earlier, _)| earlier == child));
+            let mut steps = 0;
+            assert!(view.trace(range.start, |edge| {
+                assert!(edge.pin);
+                assert_eq!(edge.original.origin.span, 5..6);
+                if steps == 0 {
+                    assert_eq!(edge.instance.id, id);
+                    assert_eq!(edge.replayed.is_some(), i < 2);
+                } else if steps == 1 {
+                    assert_eq!(edge.instance.id, *child);
+                }
+                steps += 1;
+            })?);
+            assert_eq!(steps, depth + 1);
+        }
+        id = children[4].0;
+    }
+    let mut joins = Vec::new();
+    graph
+        .correspondence(id, &mut work)?
+        .joins(|j, _, _| joins.push(j))?;
+    assert_eq!(joins.len(), 4);
+    for pair in joins.windows(2) {
+        assert_eq!(pair[0].result, pair[1].left);
+    }
+    assert_eq!(joins[0].left, joins[1].right);
+    assert_eq!(joins[0].right, joins[2].right);
+    assert_eq!(joins[0].left, joins[3].right);
+
+    for mask in 1..=3 {
+        let mut tx = graph.begin(&mut work)?;
+        let write = tx.concrete([("fail", Some("Write"))], 21..22)?;
+        let target = match mask {
+            1 => a,
+            2 => b,
+            _ => tx.union(a, b, 22..23)?,
+        };
+        tx.equal(target, write, 23..24)?;
+        let Err(Error::Conflict(proof)) = tx.commit() else {
+            panic!("lost persistent pin")
+        };
+        assert_eq!(proof.required.span, 21..22);
+        assert_eq!(proof.primary.span, 23..24);
+        assert_eq!(proof.label.argument(), Some("Write"));
+        let pin = proof.pin().unwrap();
+        assert_eq!(pin.multiple, mask == 3);
+        assert_eq!(pin.replay.as_ref().unwrap().instance, instance.id);
+        let link = proof.absence[0].replay.as_ref().unwrap();
+        assert_eq!(link.instance, instance.id);
+        assert_eq!(link.original.span, if mask == 1 { 2..3 } else { 3..4 });
+    }
+    let mut tx = graph.begin(&mut work)?;
+    let empty = tx.concrete([], 24..25)?;
+    tx.equal(a, empty, 25..26)?;
+    tx.equal(b, empty, 26..27)?;
+    tx.commit()?;
+    Ok(Family::Purity.budget() - work)
 }
