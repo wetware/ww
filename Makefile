@@ -374,3 +374,16 @@ remote-executor-probes: echo
 		--output target/remote-executor/lifetime-worker.wasm \
 		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
 		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK)
+
+# Isolated PID0 and ordinary policy and delegate Cells for the opt-in proof.
+POLICY_PROBE := $(P3_BUILD) --artifact policy_cell_probe \
+	--manifest tests/fixtures/policy-cell/Cargo.toml --target-dir $(P3_TARGET_DIR) \
+	$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+	$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) \
+	$(P3_INSECURE_SEED) $(P3_TRANSPORT)
+
+.PHONY: policy-cell-probes
+policy-cell-probes:
+	$(POLICY_PROBE) --name policy-cell --output target/policy-cell/policy.wasm $(P3_SYSTEM_CLOCK)
+	$(POLICY_PROBE) --name policy-cell-pid0 --features pid0 --output target/policy-cell/kernel.wasm $(P3_FILESYSTEM)
+	$(POLICY_PROBE) --name policy-cell-delegate --features delegate --output target/policy-cell/delegate.wasm $(P3_SYSTEM_CLOCK)
