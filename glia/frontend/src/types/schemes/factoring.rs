@@ -6,6 +6,12 @@ use crate::types::{MAX_EQUALITIES, MAX_ROWS};
 /// the transitive expansion of nested uses.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SchemeStats {
+    pub summaries: u32,
+    /// Maximum number of exposed operands in an installed summary.
+    pub summary_interface: u32,
+    pub summary_work: u32,
+    pub summary_replay: u32,
+    pub summary_fallbacks: u32,
     pub uses: u32,
     pub unknowns: u32,
     pub omitted_unknowns: u32,
@@ -33,9 +39,9 @@ impl Graph {
 // Sorted original indices, shared by every use of a plan. At most 18 probes.
 #[derive(Clone, Default)]
 pub(super) struct Omissions {
-    start: u32,
-    split: u32,
-    end: u32,
+    pub(super) start: u32,
+    pub(super) split: u32,
+    pub(super) end: u32,
 }
 
 impl Omissions {

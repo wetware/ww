@@ -28,6 +28,8 @@ pub struct Obligation<'g> {
     /// Zero-based position in this declaration, even for identical equations.
     pub ordinal: usize,
     pub original: &'g RowEquality,
+    /// When present, this original is a nested derived inclusion.
+    pub derivation: Option<super::Derivation>,
     pub replayed: Option<&'g RowEquality>,
     pub pin: bool,
 }
@@ -67,7 +69,10 @@ impl Bases {
 
     pub(super) fn complete(self, graph: &Graph, plan: &Plan) -> bool {
         self.types as usize + plan.types.len() == graph.nodes.len()
-            && self.rows as usize + plan.retained_rows() == graph.rows.len()
+            && self.rows as usize
+                + plan.retained_rows()
+                + graph.schemes.summary(plan).map_or(0, |s| s.unions as usize)
+                == graph.rows.len()
     }
 
     fn slots<'g>(
@@ -114,7 +119,7 @@ impl Bases {
         assert_eq!(types.iter().flatten().count(), plan.types.len());
         assert_eq!(rows.iter().flatten().count(), plan.retained_rows());
         let graph = &tx.graph;
-        let start = graph.constraints.len() - plan.retained_equalities();
+        let start = graph.constraints.len() - graph.schemes.emitted(plan);
         let substitute = |r: Row| {
             (r.index as usize)
                 .checked_sub(plan.local_rows.start)
@@ -196,6 +201,7 @@ impl Graph {
             declaration,
             ordinal,
             original: &self.constraints[original],
+            derivation: self.derivation(original),
             replayed: replayed.map(|i| &self.constraints[i]),
             pin: self.pinned(original),
         }
@@ -205,7 +211,7 @@ impl Graph {
 impl Store {
     fn declaration(&self, usage: &Use) -> Result<&Binding, Error> {
         let binding = self.binding(self.binding(usage.instance.binding)?.original)?;
-        let count = binding.plan.as_ref().map_or(0, Plan::retained_equalities);
+        let count = binding.plan.as_ref().map_or(0, |p| self.emitted(p));
         if count != usage.equalities.len() {
             return Err(Error::InvalidHandle);
         }
@@ -254,6 +260,29 @@ impl<'g> Correspondence<'g, '_> {
                 ordinal,
                 replayed,
             )));
+        }
+        Ok(())
+    }
+
+    /// Visit the physical inclusions replacing this plan's obligations.
+    /// Each premise bit indexes the original order in visit() and trace().
+    pub fn projections(
+        &mut self,
+        mut emit: impl FnMut(&'g RowEquality, super::Derivation),
+    ) -> Result<(), Error> {
+        if self
+            .declaration
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.summary.is_some())
+        {
+            charge(self.work, self.usage.equalities.len())?;
+            for i in self.usage.equalities.clone() {
+                emit(
+                    &self.graph.constraints[i],
+                    self.graph.derivation(i).ok_or(Error::InvalidHandle)?,
+                );
+            }
         }
         Ok(())
     }
@@ -430,6 +459,11 @@ impl<'g> Correspondence<'g, '_> {
                 };
                 binding = store.declaration(child)?;
                 let inner = binding.plan.as_ref().ok_or(Error::InvalidHandle)?;
+                // A summary is many-to-many. The emitted obligation names
+                // the child use and exact premises. Never invert its rank.
+                if inner.summary.is_some() {
+                    break;
+                }
                 if inner.equalities.end > child.equalities.start {
                     return Err(Error::InvalidHandle);
                 }

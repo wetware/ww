@@ -6,12 +6,14 @@ use glia_frontend::types::{
 
 #[path = "../../../../glia/frontend/tests/fixtures/families.rs"]
 mod families;
+#[path = "../../../../glia/frontend/tests/fixtures/measure.rs"]
+mod measure;
 
 const WORK: u32 = 1 << 21;
 
 /// Run the native graph fixtures unchanged. Sample retained requests after
 /// commit or rollback while the graph still owns its backing buffers.
-pub fn measure(case: &str, mode: u8) -> (u32, usize, usize, &'static str) {
+pub fn measure(case: &str, mode: u8) -> (measure::Sample, usize) {
     use families::Family::*;
     let family = match case {
         "residual" => Residual,
@@ -26,39 +28,18 @@ pub fn measure(case: &str, mode: u8) -> (u32, usize, usize, &'static str) {
         "unary1024" => Unary(1024),
         _ => panic!("unknown graph fixture"),
     };
-    let limit = family.budget();
     let before = super::LIVE.load(super::Relaxed);
-    let mut graph = if matches!(mode, b'A' | b'C') {
-        Graph::reference()
-    } else {
-        Graph::default()
-    };
-    let mut work = limit;
-    let mut depth = 0;
-    let mut tx = graph.begin(&mut work).unwrap();
-    let build = families::run(&mut tx, family, &mut depth, matches!(mode, b'C' | b'D'));
-    let result = tx.commit();
-    if build.is_err() {
-        assert_eq!(build, result);
-        assert!(graph.constraints().is_empty());
-    }
-    let verdict = match result {
-        Ok(()) => "ok",
-        Err(Error::RowLimit) => "RowLimit",
-        Err(Error::WorkLimit) => "WorkLimit",
-        Err(Error::EqualityLimit) => "EqualityLimit",
-        other => panic!("unexpected graph outcome {other:?}"),
-    };
-    (
-        limit - work,
-        depth,
-        super::LIVE.load(super::Relaxed) - before,
-        verdict,
-    )
+    let mut graph = measure::graph(mode);
+    let sample = measure::Sample::run(&mut graph, family, mode);
+    (sample, super::LIVE.load(super::Relaxed) - before)
 }
 
 pub fn run(case: &str) -> Result<u32, Error> {
-    let mut graph = Graph::default();
+    let mut graph = if case == "projection" {
+        Graph::summarizing()
+    } else {
+        Graph::default()
+    };
     let mut work = WORK;
     let mut tx = graph.begin(&mut work)?;
     let x = tx.alloc(Variable)?;
@@ -313,6 +294,78 @@ pub fn run(case: &str) -> Result<u32, Error> {
             let pin = proof.pin().unwrap();
             assert_eq!(pin.origin.span, 5..6);
             assert_eq!(pin.replay.as_ref().unwrap().instance, outer.id);
+        }
+        "projection" => {
+            let empty = tx.concrete([], 1..2)?;
+            let mark = tx.declaration()?;
+            let first = tx.unknown()?;
+            let second = tx.unknown()?;
+            let hidden = tx.unknown()?;
+            let left = tx.union(first, hidden, 2..3)?;
+            let right = tx.union(hidden, second, 3..4)?;
+            tx.equal(left, output, 4..5)?;
+            tx.equal(right, second, 5..6)?;
+            let mut ty = unit;
+            for latent in [second, first] {
+                ty = tx.alloc(Arrow {
+                    argument: unit,
+                    latent,
+                    result: ty,
+                })?;
+            }
+            let binding = tx.freeze(
+                mark,
+                Initializer::Function,
+                Judgment {
+                    ty,
+                    evaluation: empty,
+                },
+                1..6,
+            )?;
+            tx.commit()?;
+
+            // A = B = empty loses the required output. The rejected use
+            // rolls back, but its proof must still identify both premises.
+            let apply = |tx: &mut glia_frontend::types::Transaction<'_>, value| {
+                let call = tx.instantiate(binding, 6..7)?;
+                let mut ty = call.ty;
+                for (expected, site) in [(empty, 7..8), (value, 8..9)] {
+                    let Arrow { latent, result, .. } = tx.resolve(ty)?.1 else {
+                        panic!("missing public row");
+                    };
+                    tx.equal(latent, expected, site)?;
+                    ty = result;
+                }
+                Ok::<_, Error>(call.id)
+            };
+            let mut tx = graph.begin(&mut work)?;
+            let stale = apply(&mut tx, empty)?;
+            let Err(Error::Conflict(proof)) = tx.commit() else {
+                panic!("lost projected obligation");
+            };
+            assert_eq!(proof.primary.span, 8..9);
+            assert_eq!(proof.required.span, 0..1);
+            let replay = proof.absence[0].replay.as_ref().unwrap();
+            let derived = replay.derivation.unwrap();
+            assert_eq!((derived.instance, derived.premises), (stale, 0b11));
+            assert_eq!(graph.derivation(2), None);
+
+            // Retry with output and a new typed label on B only.
+            let mut tx = graph.begin(&mut work)?;
+            let extra = tx.concrete([("output", None), ("fail", Some("Read"))], 9..10)?;
+            let valid = apply(&mut tx, extra)?;
+            tx.commit()?;
+            assert_eq!(graph.instance(stale), Err(Error::InvalidHandle));
+            let mut view = graph.correspondence(valid, &mut work)?;
+            assert_eq!(view.row_slot(hidden)?, Some(Slot::Removed));
+            let mut count = 0;
+            view.projections(|eq, derivation| {
+                assert_eq!(derivation.instance, valid);
+                assert_eq!(graph.derivation(2 + count), Some(derivation));
+                assert_eq!(eq, &graph.constraints()[2 + count]);
+                count += 1;
+            })?;
+            assert_eq!(count, 2);
         }
         "factoring" => {
             let mark = tx.declaration()?;

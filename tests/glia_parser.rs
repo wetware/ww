@@ -89,7 +89,7 @@ async fn parser_cell() {
             Some(TerminalFuel::Exact(_) | TerminalFuel::NoLiveGrant) => settled,
             _ => panic!("missing fuel evidence for {case}"),
         };
-        let response = if matches!(mode, b'T' | b'A'..=b'E') {
+        let response = if matches!(mode, b'T' | b'G' | b'A'..=b'E') {
             let (work, rest) = response.split_once(' ').unwrap();
             println!("{case} {work}");
             rest
@@ -119,6 +119,7 @@ async fn parser_cell() {
         "inspect",
         "scheme",
         "factoring",
+        "projection",
         "identities",
         "correspondence",
         "wide",
@@ -129,22 +130,26 @@ async fn parser_cell() {
         "storage",
         "allocation",
     ] {
-        run(case, b'E', case, "ok").await;
+        run(case, b'G', case, "ok").await;
     }
-    // A and C replay in full. B and D factor. C and D apply join identities.
+    // A and C replay in full. B and D factor. C through E apply join
+    // identities. E adds connected summaries to the factoring policy.
     for (case, expected) in [
-        ("private12", ["ok"; 4]),
-        ("private24", ["RowLimit", "ok", "RowLimit", "ok"]),
-        ("residual", ["RowLimit"; 4]),
-        ("purity", ["RowLimit"; 4]),
-        ("neutral", ["RowLimit", "RowLimit", "ok", "ok"]),
-        ("input", ["RowLimit", "RowLimit", "ok", "ok"]),
-        ("pins", ["RowLimit"; 4]),
-        ("unary256", ["ok"; 4]),
-        ("unary512", ["ok"; 4]),
-        ("unary1024", ["ok"; 4]),
+        ("private12", ["ok"; 5]),
+        ("private24", ["RowLimit", "ok", "RowLimit", "ok", "ok"]),
+        (
+            "residual",
+            ["RowLimit", "RowLimit", "RowLimit", "RowLimit", "ok"],
+        ),
+        ("purity", ["RowLimit"; 5]),
+        ("neutral", ["RowLimit", "RowLimit", "ok", "ok", "ok"]),
+        ("input", ["RowLimit", "RowLimit", "ok", "ok", "ok"]),
+        ("pins", ["RowLimit"; 5]),
+        ("unary256", ["ok"; 5]),
+        ("unary512", ["ok"; 5]),
+        ("unary1024", ["ok"; 5]),
     ] {
-        for (mode, outcome) in (b'A'..=b'D').zip(expected) {
+        for (mode, outcome) in (b'A'..=b'E').zip(expected) {
             run(case, mode, case, outcome).await;
         }
     }

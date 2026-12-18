@@ -1,8 +1,11 @@
 //! Native graph measurements. Parse each source separately from the graph.
 #[path = "fixtures/families.rs"]
 mod families;
-use families::{run, Family, Family::*};
+#[path = "fixtures/measure.rs"]
+mod measure;
+use families::{Family, Family::*};
 use glia_frontend::types::*;
+use measure::Sample;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -37,11 +40,21 @@ unsafe impl GlobalAlloc for Requests {
     }
 }
 
+#[derive(Default)]
+struct Counts {
+    direct: u64,
+    logical: u64,
+    obligations: u64,
+    calls: u64,
+    failed_call: u32,
+}
+
 // Independent arithmetic over fixture fan-out. Count only complete calls.
 // A failing instantiate can leave partial physical rows before rollback.
 // In these fixtures all direct joins in a layer follow its calls.
-fn occurrences(family: Family, level: usize, mut uses: u32, failed: bool) -> (u64, u64) {
-    let (mut direct, mut logical, mut previous) = (0, 0, 0);
+fn occurrences(family: Family, level: usize, mut uses: u32, failed: bool) -> Counts {
+    let mut total = Counts::default();
+    let (mut previous, mut obligations, mut nested) = (0, 0, 0);
     for i in 0..=level {
         let (calls, joins) = match (family, i) {
             (Residual, 0) => (0, 2),
@@ -61,35 +74,59 @@ fn occurrences(family: Family, level: usize, mut uses: u32, failed: bool) -> (u6
         let interrupted = i == level && failed;
         assert_eq!(completed < calls, interrupted);
         let local = if interrupted { 0 } else { joins };
-        previous = local + u64::from(completed) * previous;
-        logical += previous;
-        direct += local;
+        if interrupted {
+            total.failed_call = completed + 1;
+        }
+        let count = u64::from(completed);
+        // Each staged call binds both latent rows. The unary pin follows
+        // all calls. A partial instantiation contributes no logical copies.
+        let equations = match (family, i) {
+            (Residual, 0) => 2,
+            (Purity | Private(_), 0) => 1,
+            (Residual | Purity, _) => 2 * count,
+            (Pins, 1..=16) if !interrupted => 1,
+            _ => 0,
+        };
+        previous = local + count * previous;
+        obligations = equations + count * obligations;
+        nested = count * (1 + nested);
+        total.logical += previous;
+        total.direct += local;
+        total.obligations += obligations;
+        total.calls += nested;
     }
     assert_eq!(uses, 0);
-    (direct, logical)
+    total
 }
 
-fn measure(family: Family, mode: char) -> Result<usize, Error> {
-    let identities = matches!(mode, 'C' | 'D');
-    let factoring = matches!(mode, 'B' | 'D');
-    let mut work = family.budget();
-    let mut level = 0;
+fn measure(family: Family, mode: u8) -> Result<usize, Error> {
+    let identities = mode >= b'C';
+    let factoring = matches!(mode, b'B' | b'D' | b'E');
+    let summarized = mode == b'E' && family == Residual;
     BYTES.set(Some((0, 0)));
-    let mut graph = if factoring {
-        Graph::default()
-    } else {
-        Graph::reference()
-    };
-    let mut tx = graph.begin(&mut work)?;
-    let result = run(&mut tx, family, &mut level, identities);
-    let stats = tx.scheme_stats();
-    let rows = tx.row_count();
-    let equations = tx.constraints().len();
-    let verdict = tx.commit();
+    let mut graph = measure::graph(mode);
+    let sample = Sample::run(&mut graph, family, mode);
     let (retained, peak) = BYTES.take().unwrap();
-    let (direct, logical) = occurrences(family, level, stats.uses, verdict.is_err());
-    println!("{family:?} mode={mode} level={level} direct={direct} logical={logical} rows={rows} eq={equations} work={} peak={peak} retained={retained} {verdict:?} {stats:?}", family.budget()-work);
-    assert_eq!(verdict, result);
+    let Sample {
+        depth,
+        rows,
+        equations,
+        stats,
+        ref verdict,
+        ..
+    } = sample;
+    let Counts {
+        direct,
+        logical,
+        obligations,
+        calls,
+        failed_call,
+    } = occurrences(family, depth, stats.uses, verdict.is_err());
+    println!(
+        "matrix {family:?} {} {sample} direct={direct},logical={logical},obligations={obligations},calls={calls},failed_call={failed_call},peak={peak},retained={retained} {}",
+        mode as char, sample.outcome()
+    );
+    let verdict = sample.verdict;
     let folded = u64::from(stats.empty_left + stats.empty_right + stats.identical);
     if identities && matches!(family, Neutral | Unary(_) | Input) {
         assert_eq!(folded, direct);
@@ -98,29 +135,35 @@ fn measure(family: Family, mode: char) -> Result<usize, Error> {
         assert_eq!(folded * 2, direct);
     } else {
         assert_eq!(folded, 0);
-        if verdict.is_ok() {
+        if summarized {
+            assert!(stats.summaries > 0);
+            assert!(logical > u64::from(stats.physical_unions));
+            assert!(obligations > equations as u64);
+        } else if verdict.is_ok() {
             assert_eq!(logical, u64::from(stats.physical_unions));
         } else {
             assert!(logical <= u64::from(stats.physical_unions));
         }
     }
-    let skips = if factoring && matches!(family, Private(_)) {
-        2
-    } else {
-        0
-    };
-    assert_eq!(
-        (
-            stats.removed_rows,
-            stats.removed_equalities,
-            stats.omitted_unknowns
-        ),
-        (skips, skips, skips)
-    );
-    if verdict.is_err() {
-        assert!(graph.constraints().is_empty());
-        assert!(graph.joins().is_empty());
-    } else {
+    if !summarized {
+        let skips = if factoring && matches!(family, Private(_)) {
+            2
+        } else {
+            0
+        };
+        assert_eq!(
+            (
+                stats.removed_rows,
+                stats.removed_equalities,
+                stats.omitted_unknowns
+            ),
+            (skips, skips, skips)
+        );
+        if skips == 0 && verdict.is_ok() {
+            assert_eq!(obligations, equations as u64);
+        }
+    }
+    if verdict.is_ok() {
         assert_eq!(graph.constraints().len(), equations);
         assert_eq!(
             graph.joins().len() as u64,
@@ -128,6 +171,10 @@ fn measure(family: Family, mode: char) -> Result<usize, Error> {
         );
     }
     match family {
+        Residual if summarized => {
+            verdict?;
+            assert_eq!(depth, 15);
+        }
         Unary(_) | Private(12) => verdict?,
         Private(_) if factoring => verdict?,
         Neutral | Input if identities => verdict?,
@@ -153,7 +200,7 @@ fn lincoln_expansion_limits_are_not_language_rejections() -> Result<(), Error> {
     ] {
         assert_eq!(src.len(), len);
         glia_frontend::parse_file(src).unwrap();
-        for mode in ['A', 'B', 'C', 'D'] {
+        for mode in b'A'..=b'E' {
             measure(family, mode)?;
         }
     }
@@ -164,7 +211,7 @@ fn lincoln_expansion_limits_are_not_language_rejections() -> Result<(), Error> {
         }
         src.push_str("let main () = perform IO::write_i32 (tok1 41)");
         glia_frontend::parse_file(&src).unwrap();
-        for mode in ['A', 'B', 'C', 'D'] {
+        for mode in b'A'..=b'E' {
             measure(Unary(n), mode)?;
         }
     }
@@ -173,10 +220,10 @@ fn lincoln_expansion_limits_are_not_language_rejections() -> Result<(), Error> {
 
 #[test]
 fn private_growth_stays_bounded_across_doubling() -> Result<(), Error> {
-    for mode in ['A', 'B', 'C', 'D'] {
+    for mode in b'A'..=b'E' {
         let short = measure(Private(12), mode)?;
         let deep = measure(Private(24), mode)?;
-        if matches!(mode, 'B' | 'D') {
+        if matches!(mode, b'B' | b'D' | b'E') {
             // Doubling nesting multiplies logical pin copies by over 4096.
             // Include all correspondence and allocator growth in the comparison.
             assert!(deep <= 4 * short);
@@ -190,15 +237,11 @@ fn private_growth_stays_bounded_across_doubling() -> Result<(), Error> {
 #[test]
 fn reduced_chains_keep_their_exact_latent_sets() -> Result<(), Error> {
     for family in [Neutral, Input, Pins] {
-        for mode in ['A', 'B', 'C', 'D'] {
-            let mut graph = if matches!(mode, 'A' | 'C') {
-                Graph::reference()
-            } else {
-                Graph::default()
-            };
+        for mode in b'A'..=b'E' {
+            let mut graph = measure::graph(mode);
             let mut work = family.budget();
             let mut tx = graph.begin(&mut work)?;
-            let binding = families::unary(&mut tx, 3, family, &mut 0, matches!(mode, 'C' | 'D'))?;
+            let binding = families::unary(&mut tx, 3, family, &mut 0, mode >= b'C')?;
             let instance = tx.instantiate(binding, 20..21)?;
             let ty = instance.ty;
             let Shape::Arrow { latent, .. } = tx.resolve(ty)?.1 else {

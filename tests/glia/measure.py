@@ -1,0 +1,85 @@
+"""Run both graph probes from the repository root and write paired results as CSV.
+
+Use the P3 prerequisites in doc/glia/parser.md. The ordinary Cell test also
+runs the existing parser and effect controls. No previous logs are consumed.
+"""
+
+import csv
+import hashlib
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+CASES = (
+    "residual", "purity", "neutral", "input", "pins",
+    "private12", "private24", "unary256", "unary512", "unary1024",
+)
+MODES = "ABCDE"
+
+
+def run(*command):
+    result = subprocess.run(command, text=True, stdout=subprocess.PIPE)
+    if result.returncode:
+        print(result.stdout, file=sys.stderr)
+        result.check_returncode()
+    return result.stdout
+
+
+def counters(fields):
+    return {key: int(value) for key, value in (pair.split("=") for pair in fields.split(","))}
+
+
+def pair(native, cell, component):
+    digest = hashlib.sha256(component).hexdigest()
+    rows = {}
+    for case, mode, graph, logical, outcome in re.findall(
+        r"matrix (\S+) (\w) (\S+) (\S+) (\w+)$", native, re.MULTILINE
+    ):
+        key = case.lower().replace("(", "").replace(")", ""), mode
+        if key in rows:
+            raise ValueError(f"duplicate native result for {key}")
+        rows[key] = counters(graph), counters(logical), outcome
+
+    results = {}
+    # The Cell prints graph counters and retained bytes. The host prints
+    # the fixture name again, entry mode, input bytes and runtime metrics.
+    for case, graph, mode, fuel, pages, peak, outcome in re.findall(
+        r"^(\w+) (work=\S+)\n\1,([A-E]),\d+,(\d+),(\d+),(\d+),(\w+)$",
+        cell, re.MULTILINE,
+    ):
+        key = case, mode
+        if key in results:
+            raise ValueError(f"duplicate Cell result for {key}")
+        expected, logical, verdict = rows.pop(key)
+        actual = counters(graph)
+        retained = actual.pop("retained")
+        if (expected, verdict) != (actual, outcome):
+            raise ValueError(f"{key}: native {expected} {verdict} vs Cell {actual} {outcome}")
+        results[key] = dict(
+            case=case, mode=mode, outcome=outcome, **expected, **logical,
+            cell_fuel_lower_bound=fuel, cell_pages=pages, cell_peak=peak,
+            cell_retained=retained, component_bytes=len(component), component_sha256=digest,
+        )
+
+    keys = [(case, mode) for case in CASES for mode in MODES]
+    if rows or set(results) != set(keys):
+        raise ValueError(f"unpaired results {list(rows)}, unexpected or missing {set(results) ^ set(keys)}")
+    return [results[key] for key in keys]
+
+
+def main():
+    native = run(
+        "cargo", "test", "--locked", "-p", "glia-frontend", "--test",
+        "factoring_metrics", "--", "--nocapture", "--test-threads=1",
+    )
+    cell = run("make", "test-glia-parser")
+    results = pair(native, cell, Path("target/glia/parser.wasm").read_bytes())
+    writer = csv.DictWriter(sys.stdout, fieldnames=results[0], lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(results)
+
+
+if __name__ == "__main__":
+    main()

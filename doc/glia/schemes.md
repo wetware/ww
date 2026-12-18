@@ -487,3 +487,122 @@ the last resize. Each binding grew by eight bytes to 136 bytes, adding
 1 MiB at capacity even with raw construction. A mark takes 28 bytes.
 Each use remains 52 bytes. The [paired measurements](union-measurements.md)
 include these costs. No graph quota changed.
+
+## Connected private witnesses (2c.5a)
+
+[Projection](../../glia/frontend/src/types/schemes/projection.rs) runs
+only on `Graph::summarizing()`. It retains factoring and the caller's
+choice of union constructor. `Graph::default()` keeps the merged 2c.4
+policy. See [measurements and recommendation](projection-measurements.md).
+
+### Eligibility
+
+Use the full exterior scan, resolved type walk, union operand closure
+and disconnected-component classifier above. Consider the complete
+declaration as one block. Decline projection when factoring already
+omitted a row, any equation is an explicit pin, the evaluation row is
+nonconstant, or there is no private unknown. A slot captured through
+a late refinement or an older equation remains shared. An alias still
+inherits its binding's policy. A weak initializer gets no plan.
+
+Limit the candidate to 24 local rows including unused allocations, 24
+frozen types and 16 original equations. Count up to three distinct
+interface rows by checked handle. Include local unknowns on frozen arrows
+and any fixed or captured operands used in the equations or local unions.
+Shared expressions are opaque inputs. Decline a local union on a public
+arrow. Preserve each exposed local unknown as a fresh slot. Keep every
+original row and obligation at the declaration, including unused ones.
+Only the representation at subsequent uses changes.
+
+### Exact projection
+
+For each label independently, represent absence by a fact. For a union
+`Z = X ∪ Y`, absence of Z forces both X and Y absent. Absence of both
+inputs forces Z absent. Encode an equality as `Z = X ∪ X`. These rules
+hold for each complete typed label, including labels introduced later.
+
+Start with each nonempty proper subset S of the interface absent.
+Propagate until no fact changes. For each additional absent interface
+row P, emit the inclusion `P ⊆ ⋃S`. Process subsets before supersets
+and skip an implication already covered by a smaller seed for P. The
+empty seed forces nothing and the full seed leaves no target.
+
+Every emitted implication follows from the original equations. Conversely,
+fix an assignment satisfying the implications and seed all its absent
+interface rows. Closure cannot exclude a present interface row. Assign
+every unexcluded private row present. The two propagation directions
+make every union and equality exact under that assignment. Thus the
+assignment extends to a witness. This also covers the two skipped seeds.
+Combining these bitwise extensions gives sets. The proof holds for
+arbitrary simultaneous valuations of fixed and captured inputs, so it
+still holds after substituting their actual values or sharing them.
+
+For example, eliminating H from `A ∪ H = O` and `H ∪ B = B` gives
+`A ⊆ O` and `O ⊆ A ∪ B`. The latter follows since H is a subset of B.
+Conversely choose `H = O ∖ A`. B can contain other labels. Independent
+bounds on A and B would lose the requirement that together they cover O.
+
+Replay each inclusion as `P ∪ Q = Q`, where Q is one port or a union
+of two. Decline an empty result, more than two inclusions, or any
+increase in row or equality count. There is no search for a smaller
+equivalent basis after a decline. At the next freeze the generated
+unions and equations enter the same bounded procedure with the wrapper's
+own equalities. For the 867-byte chain, both children constrain the same
+two wrapper ports. Each child's private choices are independent. The
+wrapper again emits two inclusions. No special case examines fixture
+names, spans, label text or nesting depth.
+
+### Correspondence and failure
+
+`visit` still enumerates every declaration slot and original equation.
+Projected private rows and union expressions report `Removed`. Their
+equations have no one-to-one replay target. Only surviving slots advance
+the allocation bases. Replay appends the derived unions separately and
+checks the combined physical counts. No new handle stands for H.
+
+Use `Correspondence::projections` for the derived equalities in emission
+order. A `Derivation` identifies the generating instance, inclusion ordinal
+and a 16-bit set of supporting declaration equation ordinals. When
+propagation first proves a fact, it combines the premises of the facts
+it used and adds the current equality bit. Union definitions are available
+in the original row graph. The selected premises suffice for the
+implication. They need not be unique or minimal.
+
+Follow each indicated ordinal with `trace`. A projected child has no
+inverse ordinal. The trace stops at that edge and `Obligation::derivation`
+identifies the child and its premises. An ordinary wrapper that replays a
+derived equality copies its derivation. Use `nested` and the enclosing
+instance path to distinguish repeated uses, including those outside the
+selected support. Inspect only the needed paths with a cumulative work
+budget. The solver never expands the logical tree.
+
+The sparse derivation index follows physical equality order. For an
+index in the corresponding `constraints()` slice, `Graph::derivation`
+and `Transaction::derivation` distinguish inclusions from written
+equations. `Transaction::derived_union` marks the generated expression
+rows. See [conflict evidence](effects.md#derived-inclusions-2c5a).
+Rollback restores both new tables with the existing omission and use
+ranges. Checked occurrence IDs reject references to abandoned slots.
+
+### Bounds
+
+At most six seeds each visit at most 40 edges per pass. Each changing
+pass adds at least one fact among at most 27 slots. One final pass
+establishes closure. Charge the edge table, type and equation scans,
+inspections, each seed's scratch and interface, each pass, and installation.
+The block uses 688 bytes on wasm32 plus fixed arrays including 27
+optional 16-bit supports. No recursive traversal or heap search is
+needed. Bound failures return to ordinary replay. Actual allocation
+failure or exhausted charged work aborts the transaction.
+
+Each installed summary consumes at least one of the 65,536 saved row
+slots. A 36-byte summary therefore costs at most 2.25 MiB in aggregate.
+Each physical equality has at most one 16-byte sparse index entry
+(2 MiB at the equality cap). Binary search takes at most 18 probes.
+The existing aggregate omission bound still applies. Vector growth can
+temporarily retain half the final capacity in an old buffer. A binding
+grew from 136 to 140 bytes, adding 512 KiB at capacity even without
+projection. The store grew by 24 bytes and its rollback mark by eight.
+Uses remain 52 bytes and effect rows remain 28 bytes. These are pinned
+wasm32 layouts. See the [campaign](projection-measurements.md) for
+observed memory, fuel and graph work.

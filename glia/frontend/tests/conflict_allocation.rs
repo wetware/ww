@@ -209,3 +209,110 @@ fn failing_to_save_a_join_rewinds_its_binary_row() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[path = "fixtures/projected.rs"]
+mod projected;
+
+// Both the summary and its instance are new in this transaction. Failure
+// at any point must leave neither the sparse proof index nor a binding.
+fn project(graph: &mut Graph, work: &mut u32) -> Result<(InstanceId, Row), Error> {
+    let mut tx = graph.begin(work)?;
+    let (id, _) = projected::leaf(&mut tx)?;
+    let call = tx.instantiate(id, 10..11)?;
+    let [a, b] = projected::ports(&mut tx, &call)?;
+    tx.pure(a, 11..12)?;
+    assert_eq!(tx.scheme_stats().summaries, 1);
+    tx.commit()?;
+    Ok((call.id, b))
+}
+
+#[test]
+fn summary_storage_and_work_cutoffs_allow_exact_retry() -> Result<(), Error> {
+    let mut graph = Graph::summarizing();
+    let mut work = 4096;
+    TRIAL.set(Some((0, 0)));
+    let result = project(&mut graph, &mut work);
+    let requests = TRIAL.take().unwrap().0;
+    result?;
+    let cost = 4096 - work;
+    for (fail, mut budget) in (1..=requests)
+        .map(|i| (i, cost))
+        .chain((0..cost).map(|n| (0, n)))
+    {
+        let mut graph = Graph::summarizing();
+        TRIAL.set(Some((0, fail)));
+        let result = project(&mut graph, &mut budget);
+        TRIAL.take();
+        assert_eq!(
+            result,
+            Err(if fail == 0 {
+                Error::WorkLimit
+            } else {
+                Error::Allocation
+            })
+        );
+        assert!(graph.constraints().is_empty());
+        assert!(graph.joins().is_empty());
+        assert!(graph.derivation(2).is_none());
+        let mut exact = cost;
+        let (instance, _) = project(&mut graph, &mut exact)?;
+        assert_eq!(exact, 0);
+        for i in [2, 3] {
+            assert_eq!(graph.derivation(i).unwrap().instance, instance);
+        }
+    }
+    println!("summary admission: {requests} allocations, {cost} work");
+    Ok(())
+}
+
+#[test]
+fn projected_conflict_precedes_optional_work_and_allocation() -> Result<(), Error> {
+    let mut graph = Graph::summarizing();
+    let (instance, b) = project(&mut graph, &mut 4096)?;
+    let mut attempt = |budget: u32, fail: usize| -> Result<_, Error> {
+        let mut work = budget;
+        let mut tx = graph.begin(&mut work)?;
+        let empty = tx.concrete([], 12..13)?;
+        tx.equal(b, empty, 13..14)?;
+        TRIAL.set(Some((0, fail)));
+        let result = tx.commit();
+        let requests = TRIAL.take().unwrap().0;
+        Ok((result, requests, budget - work))
+    };
+    let (Err(Error::Conflict(proof)), requests, cost) = attempt(4096, 0)? else {
+        panic!()
+    };
+    assert_eq!(proof.label.argument(), Some("Write"));
+    assert_eq!(proof.required.span, 1..2);
+    assert_eq!(proof.primary.span, 13..14);
+    assert_eq!(proof.pin().unwrap().origin.span, 11..12);
+    let root = &proof.absence[0];
+    let replay = root.replay.as_ref().unwrap();
+    assert_eq!(replay.instance, instance);
+    assert_eq!(replay.original.span, 5..6);
+    let derived = replay.derivation.unwrap();
+    assert_eq!((derived.instance, derived.premises), (instance, 3));
+    assert!(proof.absence.iter().any(|s| s.derived));
+    let minimum = cost - (proof.absence.len() - 1) as u32;
+    assert_eq!(attempt(minimum - 1, 0)?.0, Err(Error::WorkLimit));
+    assert!(requests > 5);
+    for (budget, fail) in [(minimum, 0)]
+        .into_iter()
+        .chain((6..=requests).map(|i| (cost, i)))
+    {
+        let (Err(Error::Conflict(partial)), _, _) = attempt(budget, fail)? else {
+            panic!()
+        };
+        assert!(partial.truncated);
+        assert_eq!(partial.label, proof.label);
+        assert_eq!(partial.primary, proof.primary);
+        assert_eq!(partial.required, proof.required);
+        assert_eq!(&partial.absence[0], root);
+    }
+    assert_eq!(graph.constraints().len(), 5);
+    let mut work = 4096;
+    let mut tx = graph.begin(&mut work)?;
+    let writer = tx.concrete([("fail", Some("Write"))], 14..15)?;
+    tx.equal(b, writer, 15..16)?;
+    tx.commit()
+}
