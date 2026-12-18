@@ -23,6 +23,10 @@ The reference materializes every use in the [existing graph](effects.md).
 The checker still supplies lexical resolution, syntax classification, source
 revisions, expression and application judgments, unification and pins.
 
+The [first source checker](source-analysis.md) supplies these judgments
+for a subset of command files. It retains syntax, binding identities and
+expression facts for inspection after commit.
+
 ## Declaration and capture boundary
 
 1. Call `Transaction::declaration` before allocating any local type or row

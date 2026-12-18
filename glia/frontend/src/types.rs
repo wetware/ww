@@ -190,6 +190,33 @@ impl Graph {
         }
     }
 
+    fn node(&self, id: Ty) -> Result<Node, Error> {
+        self.nodes
+            .get(id.index as usize)
+            .copied()
+            .filter(|node| node.birth == id.birth)
+            .ok_or(Error::InvalidHandle)
+    }
+
+    // Rank bounds the path without path compression. Guarded planning
+    // relies on solve logging every change to an existing parent or shape.
+    // See doc/glia/schemes.md#guarded-planning.
+    fn find(&self, mut id: Ty, work: &mut u32) -> Result<(Ty, Node), Error> {
+        loop {
+            effects::charge(work, 1)?;
+            let node = self.node(id)?;
+            if node.parent == id {
+                return Ok((id, node));
+            }
+            id = node.parent;
+        }
+    }
+
+    /// Inspect a committed type without opening a new transaction.
+    pub fn resolve(&self, ty: Ty, work: &mut u32) -> Result<(Ty, Shape), Error> {
+        self.find(ty, work).map(|(root, node)| (root, node.shape))
+    }
+
     pub fn constraints(&self) -> &[RowEquality] {
         &self.constraints
     }
@@ -274,7 +301,7 @@ impl Drop for Transaction<'_> {
     }
 }
 
-fn push<T>(v: &mut Vec<T>, item: T) -> Result<(), Error> {
+pub(crate) fn push<T>(v: &mut Vec<T>, item: T) -> Result<(), Error> {
     v.try_reserve(1).map_err(|_| Error::Allocation)?;
     v.push(item);
     Ok(())
@@ -336,12 +363,15 @@ impl Transaction<'_> {
     }
 
     fn node(&self, id: Ty) -> Result<Node, Error> {
-        self.graph
-            .nodes
-            .get(id.index as usize)
-            .copied()
-            .filter(|node| node.birth == id.birth)
-            .ok_or(Error::InvalidHandle)
+        self.graph.node(id)
+    }
+
+    pub(crate) fn charge(&mut self, units: usize) -> Result<(), Error> {
+        self.attempt(|tx| effects::charge(tx.work, units))
+    }
+
+    pub(crate) fn node_count(&self) -> usize {
+        self.graph.nodes.len()
     }
 
     pub fn alloc(&mut self, shape: Shape) -> Result<Ty, Error> {
@@ -387,18 +417,8 @@ impl Transaction<'_> {
         self.attempt(|tx| tx.find(ty).map(|(root, node)| (root, node.shape)))
     }
 
-    // Rank bounds the path without path compression. Guarded planning
-    // relies on solve logging every change to an existing parent or shape.
-    // See doc/glia/schemes.md#guarded-planning.
-    fn find(&mut self, mut id: Ty) -> Result<(Ty, Node), Error> {
-        loop {
-            self.step()?;
-            let node = self.node(id)?;
-            if node.parent == id {
-                return Ok((id, node));
-            }
-            id = node.parent;
-        }
+    fn find(&mut self, id: Ty) -> Result<(Ty, Node), Error> {
+        self.graph.find(id, self.work)
     }
 
     /// Unify the value types. Preserve every nontrivial latent row equation

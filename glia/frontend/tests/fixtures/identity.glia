@@ -1,0 +1,5 @@
+let id x = x
+
+let main () =
+  let _ = id 42 in
+  id ()
