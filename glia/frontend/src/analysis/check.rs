@@ -1,5 +1,7 @@
 use super::{
-    Allocation, Application, Binding, BindingKind, Fact, ParameterFact, Parameters, Problem, Tables,
+    operations::{signature_type, Operations},
+    Allocation, Application, Binding, BindingKind, Detail, Fact, OperationId, OperationUse,
+    ParameterFact, Parameters, Problem, Tables,
 };
 use crate::types::{
     push, BindingId, Declaration, Error, Initializer, JoinOperand, Judgment, Origin, Row, Shape,
@@ -23,6 +25,7 @@ enum Task<'f> {
     Eval(Expr<'f>, Scope),
     Group(Expr<'f>, Expr<'f>),
     Apply(Expr<'f>, usize),
+    Perform(Expr<'f>, Expr<'f>, OperationId),
     Func(Expr<'f>, Scope, Parameters),
     Let(Expr<'f>, Expr<'f>, BindingId, JoinOperand),
     Bind {
@@ -52,7 +55,12 @@ pub(super) fn command(
     source: &str,
     revision: u32,
     span: &mut Span,
+    declarations: Option<(u32, Vec<crate::Operation>)>,
 ) -> Result<(BindingId, Tables)> {
+    let operations = match declarations {
+        Some((source, ops)) => Some(Operations::select(tx, source, ops)?),
+        None => None,
+    };
     let count = file.expression_count();
     tx.charge(count)?;
     let mut facts = Vec::new();
@@ -76,6 +84,7 @@ pub(super) fn command(
         tasks: Vec::new(),
         tables: Tables {
             facts,
+            operations,
             ..Tables::default()
         },
         top: None,
@@ -103,7 +112,7 @@ impl Fact {
             },
             reference: None,
             stage: None,
-            parameters: None,
+            detail: Detail::Ordinary,
             binding: None,
             effect,
         }
@@ -321,7 +330,9 @@ impl<'f> Checker<'_, 'f, '_> {
                 (id, BindingKind::Function { parameters }, self.empty.into())
             }
             Rhs::Literal(mark) => {
-                let parameters = body.parameters.expect("checked function literal");
+                let Detail::Literal(parameters) = body.detail else {
+                    unreachable!()
+                };
                 let id = self
                     .tx
                     .freeze(mark, Initializer::Function, body.judgment, site)?;
@@ -402,6 +413,17 @@ impl<'f> Checker<'_, 'f, '_> {
                         push(&mut self.tasks, Task::Eval(body, inner))?;
                         return Ok(());
                     }
+                    Expression::Perform(name, arg) => {
+                        let id = self
+                            .tables
+                            .operations
+                            .as_ref()
+                            .ok_or(Problem::Unsupported)?
+                            .lookup(self.tx, name, self.span)?;
+                        push(&mut self.tasks, Task::Perform(expr, arg, id))?;
+                        push(&mut self.tasks, Task::Eval(arg, scope))?;
+                        return Ok(());
+                    }
                     Expression::Apply(callee, args) => {
                         push(&mut self.tasks, Task::Apply(expr, 0))?;
                         push(&mut self.tasks, Task::Eval(args.get(0).unwrap(), scope))?;
@@ -420,7 +442,9 @@ impl<'f> Checker<'_, 'f, '_> {
                 let mut group = Fact::new(child.scope, child.judgment.ty, child.effect);
                 // Parentheses preserve the callee occurrence without creating a use.
                 group.reference = child.reference;
-                group.parameters = child.parameters;
+                if let Detail::Literal(_) = child.detail {
+                    group.detail = child.detail;
+                }
                 (expr, group)
             }
             Task::Let(expr, tail, id, initializer) => {
@@ -443,9 +467,10 @@ impl<'f> Checker<'_, 'f, '_> {
                 };
                 let function = self.function(parameters, self.fact(body).judgment)?;
                 let mut fact = Fact::new(scope, function.ty, function.evaluation);
-                fact.parameters = Some(parameters);
+                fact.detail = Detail::Literal(parameters);
                 (expr, fact)
             }
+            Task::Perform(expr, arg, declaration) => (expr, self.perform(expr, arg, declaration)?),
             Task::Apply(expr, index) => {
                 let Expression::Apply(callee, args) = expr.kind() else {
                     unreachable!()
@@ -471,6 +496,37 @@ impl<'f> Checker<'_, 'f, '_> {
         };
         self.tables.facts[expr.index()] = Some(fact);
         Ok(())
+    }
+
+    fn perform(&mut self, expr: Expr<'_>, arg: Expr<'_>, declaration: OperationId) -> Result<Fact> {
+        let argument = self.fact(arg);
+        let input_site = self.origin(arg.span());
+        let site = self.origin(expr.span());
+        let ops = self.tables.operations.as_mut().expect("selected prelude");
+        let op = ops.get(declaration);
+        *self.span = arg.span();
+        let input = signature_type(self.tx, &op.input)?;
+        self.tx.unify(input, argument.judgment.ty, input_site)?;
+        let output = signature_type(self.tx, &op.output)?;
+        // A conflict must point to the requiring occurrence, even if
+        // the transaction rolls back and discards all source facts.
+        *self.span = expr.span();
+        let declared = self.tx.declared_at(op, site.clone())?;
+        let effect = self.tx.join(argument.effect, declared, site)?;
+        let mut fact = Fact::new(argument.scope, output, effect);
+        fact.detail = Detail::Perform(ops.uses.len());
+        push(
+            &mut ops.uses,
+            OperationUse {
+                declaration,
+                span: expr.span(),
+                argument: argument.judgment,
+                result: fact.judgment,
+                declared,
+                effect,
+            },
+        )?;
+        Ok(fact)
     }
 
     fn apply(&mut self, f: Fact, prefix: Span, arg: Expr<'_>) -> Result<Fact> {

@@ -704,49 +704,81 @@ fn endpoint_pin_and_replay_survive_optional_proof_failures() -> Result<(), Error
 
 #[test]
 fn source_analysis_retries_every_post_parse_allocation_and_work_cutoff() {
-    use glia_frontend::analysis::{analyze, Failure};
-
     for source in [
         include_str!("fixtures/identity.glia"),
         include_str!("fixtures/apply.glia"),
         "let pass f = let call x = f x in call () let main () = ()",
     ] {
-        // The parser has its own storage controls. Count the identical parse
-        // prefix before targeting the fallible inference buffers.
-        TRIAL.set(Some((0, 0)));
-        let file = glia_frontend::parse_file(source).unwrap();
-        let parse = TRIAL.take().unwrap().0;
-        drop(file);
-        let mut work = 4096;
-        TRIAL.set(Some((0, 0)));
-        let original = analyze(source, 1, &mut work).unwrap();
-        let total = TRIAL.take().unwrap().0;
-        let cost = 4096 - work;
-        assert!(total > parse);
-        println!(
-            "source inference: {} allocations, {cost} work",
-            total - parse
-        );
-        for (fail, mut budget) in (parse + 1..=total)
-            .map(|i| (i, cost))
-            .chain((0..cost).map(|w| (0, w)))
-        {
-            TRIAL.set(Some((0, fail)));
-            let result = analyze(source, 2, &mut budget);
-            TRIAL.take();
-            let failure = result.err().expect("failed analysis published a result");
-            assert!(failure.is_resource());
-            if fail == 0 {
-                assert_eq!(failure, Failure::Resource(Error::WorkLimit));
-                assert_eq!(budget, 0);
-            } else {
-                assert_eq!(failure, Failure::Resource(Error::Allocation));
-            }
-            let mut exact = cost;
-            let retry = analyze(source, 2, &mut exact).unwrap();
-            assert_eq!(exact, 0);
-            assert!(retry.binding(original.entry()).is_none());
-            assert!(original.binding(original.entry()).is_some());
+        sweep_source(source, None);
+    }
+    let source = "let send x = perform store (perform load x) let main () = send ()";
+    let prelude = "operation load : unit -> Option Byte !{input,fail(E)}
+                   operation store : Option Byte -> unit !{output}";
+    for planner in [Planning::Guarded, Planning::Full] {
+        sweep_source(source, Some((prelude, planner)));
+    }
+}
+
+fn sweep_source(source: &str, profile: Option<(&str, Planning)>) {
+    use glia_frontend::analysis::{analyze, analyze_with_prelude_and_planning, Failure, Prelude};
+    let check = |revision, work: &mut u32| {
+        match profile {
+            None => analyze(source, revision, work),
+            Some((declarations, planner)) => analyze_with_prelude_and_planning(
+                source,
+                revision,
+                Prelude {
+                    source: declarations,
+                    revision: 3,
+                },
+                work,
+                planner,
+            ),
+        }
+        .map_err(|failure| match failure {
+            Failure::Resource(error) => error,
+            other => panic!("expected inference resource failure, got {other:?}"),
+        })
+    };
+    // Count both production parses before targeting inference buffers.
+    TRIAL.set(Some((0, 0)));
+    let file = glia_frontend::parse_file(source).unwrap();
+    let ops = profile.map(|(p, _)| glia_frontend::parse_prelude(p).unwrap());
+    let parse = TRIAL.take().unwrap().0;
+    drop((file, ops));
+    let mut work = 4096;
+    TRIAL.set(Some((0, 0)));
+    let original = check(1, &mut work).unwrap();
+    let total = TRIAL.take().unwrap().0;
+    let cost = 4096 - work;
+    assert!(total > parse);
+    println!(
+        "source inference: {} allocations, {cost} work",
+        total - parse
+    );
+    for (fail, mut budget) in (parse + 1..=total)
+        .map(|i| (i, cost))
+        .chain((0..cost).map(|w| (0, w)))
+    {
+        TRIAL.set(Some((0, fail)));
+        let result = check(2, &mut budget);
+        TRIAL.take();
+        let failure = result.err().expect("failed analysis published a result");
+        if fail == 0 {
+            assert_eq!(failure, Error::WorkLimit);
+            assert_eq!(budget, 0);
+        } else {
+            assert_eq!(failure, Error::Allocation);
+        }
+        let mut exact = cost;
+        let retry = check(2, &mut exact).unwrap();
+        assert_eq!(exact, 0);
+        assert!(retry.binding(original.entry()).is_none());
+        assert!(original.binding(original.entry()).is_some());
+        if let Some((id, _)) = original.operations().next() {
+            assert!(retry.operation(id).is_none());
+            assert_eq!(retry.operations().count(), 2);
+            assert_eq!(retry.graph().joins().len(), original.graph().joins().len());
         }
     }
 }

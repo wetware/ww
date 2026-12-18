@@ -295,6 +295,16 @@ impl Transaction<'_> {
     }
 
     pub fn declared(&mut self, source: u32, op: &Operation) -> Result<Row, Error> {
+        self.declared_at(
+            op,
+            Origin {
+                source,
+                span: op.effects.span.clone(),
+            },
+        )
+    }
+
+    pub(crate) fn declared_at(&mut self, op: &Operation, site: Origin) -> Result<Row, Error> {
         self.concrete(
             op.effects.value.iter().map(|e| {
                 (
@@ -302,10 +312,7 @@ impl Transaction<'_> {
                     e.argument.as_ref().map(|a| a.value.as_str()),
                 )
             }),
-            Origin {
-                source,
-                span: op.effects.span.clone(),
-            },
+            site,
         )
     }
 

@@ -7,6 +7,8 @@ use crate::types::{
 use crate::{parse_file, DiagnosticKind, Expr, Expression, File, Span};
 
 mod check;
+mod operations;
+pub use operations::{OperationId, OperationUse, Prelude};
 
 /// Retain the parser diagnostic and the solver's owned conflict record.
 /// Resource failures give no language verdict.
@@ -17,6 +19,7 @@ pub enum Failure {
         diagnostic: crate::Diagnostic,
     },
     Entry(Origin),
+    DuplicateOperation(Origin),
     Unresolved(Origin),
     NotCallable(Origin),
     Unsupported(Origin),
@@ -48,6 +51,8 @@ impl Failure {
 
 enum Problem {
     Entry,
+    DuplicateOperation(Origin),
+    UnsupportedType(Origin),
     Unresolved,
     NotCallable,
     Unsupported,
@@ -63,6 +68,8 @@ impl From<Error> for Problem {
 impl Problem {
     fn at(self, site: Origin) -> Failure {
         match self {
+            Self::DuplicateOperation(origin) => Failure::DuplicateOperation(origin),
+            Self::UnsupportedType(origin) => Failure::Unsupported(origin),
             Self::Entry => Failure::Entry(site),
             Self::Unresolved => Failure::Unresolved(site),
             Self::NotCallable => Failure::NotCallable(site),
@@ -148,14 +155,22 @@ pub struct Fact {
     pub reference: Option<InstanceId>,
     // Every argument occurrence belongs to exactly one application stage.
     stage: Option<usize>,
-    parameters: Option<Parameters>,
+    detail: Detail,
     /// Binding introduced by this local let, even when discarded.
     pub binding: Option<BindingId>,
     effect: JoinOperand,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Detail {
+    Ordinary,
+    Literal(Parameters),
+    Perform(usize),
+}
+
 #[derive(Default)]
 struct Tables {
+    operations: Option<operations::Operations>,
     bindings: Vec<Binding>,
     facts: Vec<Option<Fact>>,
     parameters: Vec<ParameterFact>,
@@ -165,6 +180,7 @@ struct Tables {
 pub struct Analysis<'s> {
     source: &'s str,
     revision: u32,
+    prelude: Option<Prelude<'s>>,
     file: File,
     graph: Graph,
     entry: BindingId,
@@ -218,7 +234,9 @@ impl<'s> Analysis<'s> {
     }
 
     pub fn literal_parameters(&self, expr: Expr<'_>) -> Option<&[ParameterFact]> {
-        let parameters = self.fact(expr)?.parameters?;
+        let Detail::Literal(parameters) = self.fact(expr)?.detail else {
+            return None;
+        };
         Some(&self.tables.parameters[parameters.range()])
     }
 
@@ -259,7 +277,7 @@ pub fn analyze<'s>(
     revision: u32,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
-    run(source, revision, work, None)
+    run(source, revision, work, None, None)
 }
 
 /// Use the same source checker with an explicitly selected capture planner.
@@ -269,7 +287,28 @@ pub fn analyze_with_planning<'s>(
     work: &mut u32,
     planning: Planning,
 ) -> Result<Analysis<'s>, Failure> {
-    run(source, revision, work, Some(planning))
+    run(source, revision, work, Some(planning), None)
+}
+
+/// Check against caller-selected operation signatures using the default planner.
+pub fn analyze_with_prelude<'s>(
+    source: &'s str,
+    revision: u32,
+    prelude: Prelude<'s>,
+    work: &mut u32,
+) -> Result<Analysis<'s>, Failure> {
+    run(source, revision, work, None, Some(prelude))
+}
+
+/// Use the same prelude and checker with an explicit planner.
+pub fn analyze_with_prelude_and_planning<'s>(
+    source: &'s str,
+    revision: u32,
+    prelude: Prelude<'s>,
+    work: &mut u32,
+    planning: Planning,
+) -> Result<Analysis<'s>, Failure> {
+    run(source, revision, work, Some(planning), Some(prelude))
 }
 
 fn run<'s>(
@@ -277,11 +316,22 @@ fn run<'s>(
     revision: u32,
     work: &mut u32,
     planning: Option<Planning>,
+    prelude: Option<Prelude<'s>>,
 ) -> Result<Analysis<'s>, Failure> {
     let file = parse_file(source).map_err(|diagnostic| Failure::Parse {
         revision,
         diagnostic,
     })?;
+    let declarations = prelude
+        .map(|p| {
+            crate::parse_prelude(p.source)
+                .map(|ops| (p.revision, ops))
+                .map_err(|diagnostic| Failure::Parse {
+                    revision: p.revision,
+                    diagnostic,
+                })
+        })
+        .transpose()?;
     let mut graph = Graph::default();
     let mut span = 0..source.len();
     let checked = (|| {
@@ -289,7 +339,7 @@ fn run<'s>(
             Some(policy) => graph.begin_with_planning(work, policy)?,
             None => graph.begin(work)?,
         };
-        let result = check::command(&mut tx, &file, source, revision, &mut span)?;
+        let result = check::command(&mut tx, &file, source, revision, &mut span, declarations)?;
         let stats = tx.scheme_stats();
         tx.commit()?;
         Ok((result, stats))
@@ -303,6 +353,7 @@ fn run<'s>(
     Ok(Analysis {
         source,
         revision,
+        prelude,
         file,
         graph,
         entry,

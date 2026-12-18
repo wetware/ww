@@ -308,6 +308,11 @@ pub(crate) fn push<T>(v: &mut Vec<T>, item: T) -> Result<(), Error> {
 }
 
 impl Transaction<'_> {
+    /// Stamp declaration identities created by the source checker.
+    pub(crate) fn birth(&self) -> u32 {
+        self.birth
+    }
+
     pub fn remaining(&self) -> u32 {
         *self.work
     }
