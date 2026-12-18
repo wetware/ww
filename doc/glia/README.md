@@ -89,6 +89,97 @@ A CID identifies content. Retention during handoff, remote availability, and rel
 
 A shell session keeps the environment from each successful phrase. An effectful binding executes once. With a granted worker, `let p = spawn worker` followed by `wait p` observes the process created by that binding. A failed or unauthorized phrase reports a diagnostic and preserves earlier successful bindings. This makes no promise to undo external work that occurred before failure. Each session owns its bindings and handles. Closing the session releases its owned resources through the ordinary capability lifecycle. Interpretation, compilation, and caching must preserve these observations.
 
+## Pipelines and incremental I/O
+
+This section defines behavior for profiles that support these facilities.
+The [first-command grammar](frontend-contract.md) and its
+[five bootstrap entries](command-contract.md#source-operations) remain
+unchanged. The same source rules apply at a prompt and in a compiled file.
+A named transformation can move between them under the same module snapshot,
+profile and grants. These decisions make no claim of installed support.
+
+### Forward application
+
+`input |> transform` evaluates `input` once, then `transform` once, then
+invokes the resulting function on the input value. An escaping failure
+skips all remaining steps. Ordinary application still evaluates its callee
+first. Rewriting the pipe as `transform input` would reverse the two
+operand evaluations.
+
+The pipe associates to the left. Application, arithmetic and comparisons
+bind more tightly where supported. The pipe belongs inside a binding's
+right-hand side. Thus `x |> f a |> g` first evaluates `x`, then evaluates
+`f a` by ordinary staged application, applies that result to the value of
+`x`, then evaluates and applies `g`. A partial application supplied as a
+stage follows the existing value restriction. No intermediate value gains
+a polymorphic scheme through the pipe.
+
+For `input : A ! α` and `transform : (A →{ε} B) ! β`, the result is
+`B ! (α ∪ β ∪ ε)`. Retain both operand spans, the pipe location, each
+intermediate judgment and ordered effect occurrences. Equal effect sets do
+not determine evaluation order. Report a type mismatch at the incompatible
+stage using the preceding result and expected input. Internal temporaries
+must stay out of source diagnostics.
+
+### Library and authority
+
+Prefer configuration, callbacks and destinations first, with the data
+being transformed or consumed last. This convention supports ordinary
+partial application. It introduces no argument reordering rule.
+
+Ship reusable algorithms as inspectable Glia source wherever expressible.
+Keep representation operations, language semantics and provider adapters
+at their existing boundaries. The compiler and shell select one authenticated
+library snapshot per compilation or session. Importing a module grants no
+authority. Do not silently rebind live values to an updated library.
+
+In profiles with explicit stream handles, the environment may prebind
+`stdin` and `stdout` as values for the supplied input and output capabilities.
+The library supplies their interfaces. The command profile retains its
+existing byte operation syntax. The shell owns command-entry input separately.
+A program receives only its supplied input. Sharing a terminal requires an
+explicit handoff with defined return and cancellation behavior.
+
+### Demand, effects and lifetime
+
+Constructing a deferred transformation evaluates its arguments normally,
+including any effects of constructing a callback. Construction alone does
+not pull input or invoke the callback on elements. Consumption accounts for
+source effects, observable cursor changes, invoked callback effects and sink
+effects, including suspension and typed failures. A consumer that can read
+a live input cannot become pure by wrapping it in a transformation.
+
+Process incrementally with bounded buffering and downstream backpressure.
+Allow bounded read-ahead. Stop demanding upstream work when the consumer
+finishes. Never run callbacks for elements beyond the requested logical
+prefix. Preserve the unread suffix according to the reader's ownership
+contract. A retained live cursor continues from its current state across
+phrases. Aliasing a handle cannot reopen or replay the underlying input.
+An immutable collection can independently supply fresh traversals.
+
+Release owned buffers and pending operations on termination or cancellation.
+Respect caller ownership of supplied handles. A failed phrase cannot undo
+effects already observed. Session teardown releases session-owned resources.
+The [command I/O contract](command-contract.md) still governs the shared
+cursor, short reads, sticky EOF, buffered bytes before terminal failure,
+and transfer completion. Preserve each explicit byte write and failure
+boundary. Use explicit contiguous operations for bulk output. Never retry
+a failed write implicitly, even after partial visibility.
+
+### Text and open questions
+
+Bytes are arbitrary octets. Text is valid UTF-8. Strict decoding retains
+incomplete sequences across short reads and reports malformed input and a
+truncated final sequence explicitly. Preserve a transport failure as such.
+Chunk boundaries alone must not change decoded values or record boundaries.
+
+The stream representation, encoding of latent effects and cursor state,
+byte construction, indexing and bounds failures, read-ahead ownership details,
+buffer sizes, flush policy, record limits, line endings and word boundaries
+remain subject to experiments. Library names and illustrative programs
+remain provisional. The [decision log](decisions.md#pipelines-and-streams)
+records the qualification work.
+
 ## Delivery profiles and non-goals
 
 | Profile | Required boundary |
