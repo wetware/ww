@@ -6,7 +6,7 @@ Glia is a language for distributed systems and decentralized protocols. It runs 
 
 ## Where to start
 
-- [Write your first function](/docs/tutorials/) and call it twice in a shell session.
+- [Learn Glia](/docs/tutorials/) from your first function to the design of a peer-to-peer file-sharing app.
 - [Keep a validator pure](/docs/how-to/) when a dependency starts talking to a peer.
 - [Look up syntax and shell behavior](/docs/reference/) for the examples on this site.
 - [Browse the API preview](/docs/reference/api/) for byte conversions, command streams and the shell’s example worker.
