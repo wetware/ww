@@ -1,6 +1,6 @@
 //! Test-only PID0. Load the fixture images and grant each child its own Membrane.
 
-use std::{path::Path, sync::Mutex};
+use std::{io::Write, path::Path, sync::Mutex};
 
 use capnp::capability::Rc;
 use serde::Deserialize;
@@ -25,6 +25,8 @@ enum Config {
     Publish {
         recipient: String,
         spawn_recipient: Option<String>,
+        #[serde(default)]
+        lifetime_io: bool,
     },
     Login {
         peer: String,
@@ -93,9 +95,13 @@ async fn spawn_probe(
         Config::Publish {
             recipient,
             spawn_recipient,
+            lifetime_io,
         } => {
             let mut args = vec!["publish".to_owned(), recipient];
             args.extend(spawn_recipient);
+            if lifetime_io {
+                args.push("lifetime-io".into());
+            }
             (
                 VatGrant::Publish(
                     vat.get_listener()?,
@@ -168,9 +174,16 @@ impl Guest for Probe {
             let root = std::env::var("WW_ROOT").map_err(failed)?;
             let root = Path::new(&root);
             let config = std::fs::read(root.join("etc/remote-executor.json"))?;
-            let config = serde_json::from_slice(&config).map_err(failed)?;
+            let config: Config = serde_json::from_slice(&config).map_err(failed)?;
+            let disconnect = matches!(&config, Config::Login { expected_status, .. } if expected_status == "disconnect");
             let (child, publisher) = spawn_probe(membrane, root, config).await?;
             let report = read_report(&child).await?;
+            if disconnect && report == "disconnect ready\n" {
+                // The native harness kills Host B after this signal. The
+                // client still owns the remote Process when PID0 reports it.
+                print!("{report}");
+                std::io::stdout().flush()?;
+            }
             if publisher && report != "published\n" {
                 return Err(failed(format!("publisher failed: {report:?}")));
             }

@@ -9,6 +9,7 @@ publish = false
 [features]
 worker = ["dep:wit-bindgen"]
 callback-worker = []
+lifetime-worker = ["dep:wit-bindgen"]
 pid0 = ["system/pid0", "dep:auth", "dep:serde", "dep:serde_json", "dep:wit-bindgen"]
 
 [lib]

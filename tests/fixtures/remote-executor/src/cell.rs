@@ -9,6 +9,8 @@ use super::{failed, Membrane, LOGIN_SIGNER, WORKER};
 
 #[path = "callback_client.rs"]
 mod callback_client;
+#[path = "lifetime_client.rs"]
+mod lifetime_client;
 
 const PROTOCOL: &str = "remote-executor-checkpoint";
 
@@ -22,15 +24,17 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
     let vat = grant.get_network()?.get_vat();
     let extras = grant.get_extras()?;
     match args.as_slice() {
-        [role, recipient, spawn_recipient @ ..]
-            if role == "publish" && spawn_recipient.len() <= 1 =>
+        [role, recipient, policy @ ..]
+            if role == "publish"
+                && (policy.len() <= 1 || (policy.len() == 2 && policy[1] == "lifetime-io")) =>
         {
             let worker = system::get_extra(&extras, WORKER).map_err(failed)?;
             publish(
                 vat.get_listener()?,
                 worker,
                 recipient,
-                spawn_recipient.first().map(String::as_str),
+                policy.first().map(String::as_str),
+                policy.len() == 2,
             )
             .await
         }
@@ -70,6 +74,7 @@ fn set_policy(
     mut policy: authority_policy::Builder<'_>,
     recipient: &str,
     spawn_recipient: Option<&str>,
+    lifetime_io: bool,
 ) -> capnp::Result<()> {
     let inspect = MethodProfile::new()
         .allow_method(executor::Client::bytecode_cid_request)
@@ -93,6 +98,20 @@ fn set_policy(
                 .map_err(failed)?
                 .method_keys(),
         );
+        if lifetime_io {
+            methods.extend(
+                MethodProfile::new()
+                    .allow_method(process::Client::stdin_request)
+                    .map_err(failed)?
+                    .method_keys(),
+            );
+            methods.extend(
+                MethodProfile::new()
+                    .allow_method(byte_stream::Client::write_request)
+                    .map_err(failed)?
+                    .method_keys(),
+            );
+        }
         methods.extend(
             MethodProfile::new()
                 .allow_method(byte_stream::Client::read_request)
@@ -118,6 +137,7 @@ async fn publish(
     worker: executor::Client,
     recipient: &str,
     spawn_recipient: Option<&str>,
+    lifetime_io: bool,
 ) -> capnp::Result<()> {
     let mut request = listener.serve_authenticated_request();
     let mut params = request.get();
@@ -126,7 +146,12 @@ async fn publish(
         .reborrow()
         .init_cap()
         .set_as_capability(worker.client.hook);
-    set_policy(params.init_policy(), recipient, spawn_recipient)?;
+    set_policy(
+        params.init_policy(),
+        recipient,
+        spawn_recipient,
+        lifetime_io,
+    )?;
     request
         .send()
         .promise
@@ -166,7 +191,11 @@ async fn login(
     let status = result.get_status()?;
     match (case, status, result.has_session()) {
         ("denied", LoginStatus::Denied, false) => println!("denied without session"),
-        ("granted" | "inspect" | "spawn" | "callback", LoginStatus::Granted, true) => {
+        (
+            "granted" | "inspect" | "spawn" | "callback" | "lifetimes" | "disconnect",
+            LoginStatus::Granted,
+            true,
+        ) => {
             let worker = result.get_session()?;
             check_executor(&worker, expected_cid).await?;
             match case {
@@ -185,6 +214,8 @@ async fn login(
                     let prefix = job_prefix.ok_or_else(|| failed("missing job token prefix"))?;
                     callback_client::run(&worker, &peer, prefix).await?;
                 }
+                "lifetimes" => lifetime_client::run(&worker).await?,
+                "disconnect" => lifetime_client::await_disconnect(&worker).await?,
                 _ => println!("verified bytecodeCid {expected_cid}; withLimits denied"),
             }
         }

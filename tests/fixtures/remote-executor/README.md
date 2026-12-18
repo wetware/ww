@@ -1,12 +1,12 @@
 # Authenticated remote Executor checkpoints
 
-The harness boots independent Wetware Hosts in one native test process. Each
+The harness normally boots independent Wetware Hosts in one native test process. Each
 Host has its own identity, supervisor, swarm, Wasmtime engine, epoch and WASM
 PID0. The Hosts share a disposable offline Kubo daemon for fixture files. Host A
 serves one image-bound Executor per test. The harness boots Host B with a fresh
 identity for each login case against the same publication.
 
-These tests cover the first three checkpoints of
+These tests cover the first four checkpoints of
 [wetware/ww#1058](https://github.com/wetware/ww/issues/1058) under
 [wetware/ww#1057](https://github.com/wetware/ww/issues/1057).
 The harness uses the explicit `SwarmCommand::Connect` pattern from the
@@ -43,7 +43,9 @@ and unlisted-identity checks from checkpoint 1. `authenticated_remote_spawn`
 uses a dedicated Rust worker that writes the bytes `remote worker\x00\xff\n`
 and exits with status 37. `authenticated_remote_callback` uses a separate Rust
 worker for the delegated sink and withheld-sink cases. The Host tests use
-Cargo's development test profile.
+Cargo's development test profile. `lifetimes::distributed_process_ownership`
+uses a worker controlled by stdin and a separate Host B subprocess for abrupt
+disconnection.
 
 ## Call trace
 
@@ -147,3 +149,43 @@ only, the scoped sink. The worker checks that the graft omits all typed
 platform capabilities. Callback calls and replies use the authenticated vat
 that carried `spawn`. The worker receives no listener, dialer, discovery or
 registry authority. PID0 retains `Runtime` on each Host.
+
+## Distributed Process ownership
+
+The lifetime worker prints `started\n`, then blocks on stdin. It replies
+`alive\n` to `?` and exits with status 0 on `!`. The lifetime publication
+adds `Process.stdin` and `ByteStream.write` to the fixture's spawn profile
+for this protocol. The worker uses WASI stdio with the empty bootstrap from
+checkpoint 2.
+
+| Case | Host B | Independent Host A observer |
+|---|---|---|
+| Retained | Retains `Process` across `alive\n`, then sends `!` and waits for exit 0. | Observes cleanup with status 0 before the vat closes. |
+| Shared | Clones the owning reference, drops the first copy, and verifies `alive\n` using the survivor. Drops both streams and the final owner. A dispatched `Process.wait` returns 137. | Observes the termination request and cleanup with status 137 while the vat remains open. |
+| Stream only | Drops the sole `Process` owner and keeps only stdout for this worker. Reads EOF without an outstanding `Process.wait`. | Observes the termination request before the vat closes and cleanup with status 137. |
+| Abrupt disconnect | Reports that it has read `started\n`, drops stdout, and parks with `Process` live and no outstanding worker request. The harness kills Host B's subprocess. | Observes authenticated RPC driver closure, a termination request, and cleanup with status 137. |
+
+The observer uses existing tracing spans on Host A. It associates each worker
+with the authenticated server RPC driver that dispatched `Executor.spawn`.
+It holds no `Process` or stream references. It checks the termination request
+consumed by the backend separately from the launcher's `CellExited` event
+after teardown and rejects cleanup failures. During the abrupt run, Host A
+observed the termination request, then driver closure, then cleanup. Driver
+closure marks RPC terminalization. Initial loss detection can precede that
+observation.
+
+The clients take the resolved capability out of each spawn response before
+running a case. Request and response temporaries drop before owner release.
+No spawn pipeline survives the handoff. In the shared case, the stream round
+trip follows the dispatched wait on the same connection. The successful wait
+after final release demonstrates that the pending observation did not retain
+ownership. EOF in the stream-only case establishes writer closure. Host A
+supplies the separate evidence of completed backend cleanup.
+
+The shared case tests two references to one import on one vat. The abrupt case
+tests peer process loss with a single remote owner. It does not measure failure
+detection during a silent partition or test multiple independent remote vats.
+An Anchor that must keep a Cell alive after its submitter disconnects needs
+to hold its own owning `Process` reference independently of the submitter's
+vat. A derived stream, an exit observation or instance metadata carries no
+ownership.

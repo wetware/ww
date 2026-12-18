@@ -23,6 +23,9 @@ use ww::{
     services::{CompilationService, ExecutorPool, Host, SwarmService, SwarmServiceParams},
 };
 
+#[path = "remote_executor/lifetimes.rs"]
+mod lifetimes;
+
 #[derive(Clone)]
 struct Endpoint {
     peer: PeerId,
@@ -216,6 +219,37 @@ fn image(config: Value, worker: Option<&[u8]>) -> Result<tempfile::TempDir> {
     Ok(image)
 }
 
+async fn start_publisher(
+    publisher: tempfile::TempDir,
+    backend: ipfs::HttpClient,
+) -> Result<(
+    Endpoint,
+    watch::Sender<()>,
+    JoinHandle<Result<kernel::Outcome>>,
+)> {
+    let (stop_a, terminate_a) = watch::channel(());
+    let (ready_a, endpoint_a) = oneshot::channel();
+    let mut host_a = tokio::task::spawn_local(async move {
+        run_host(
+            SigningKey::from_bytes(&[21; 32]),
+            publisher.path(),
+            backend,
+            None,
+            terminate_a,
+            Some(ready_a),
+        )
+        .await
+    });
+    let endpoint = tokio::select! {
+        result = &mut host_a => return Err(anyhow!("Host A exited during publication: {:?}", result??)),
+        endpoint = endpoint_a => match endpoint {
+            Ok(endpoint) => endpoint,
+            Err(_) => return Err(anyhow!("Host A failed to publish: {:?}", host_a.await??)),
+        },
+    };
+    Ok((endpoint, stop_a, host_a))
+}
+
 #[derive(Clone, Copy)]
 enum Checkpoint {
     Access,
@@ -257,27 +291,7 @@ async fn checkpoint(mode: Checkpoint, launches: Option<&AtomicUsize>) -> Result<
         }
     };
     let publisher = image(config, Some(&worker))?;
-    let (stop_a, terminate_a) = watch::channel(());
-    let (ready_a, endpoint_a) = oneshot::channel();
-    let publisher_backend = backend.clone();
-    let mut host_a = tokio::task::spawn_local(async move {
-        run_host(
-            SigningKey::from_bytes(&[21; 32]),
-            publisher.path(),
-            publisher_backend,
-            None,
-            terminate_a,
-            Some(ready_a),
-        )
-        .await
-    });
-    let endpoint = tokio::select! {
-        result = &mut host_a => return Err(anyhow!("Host A exited during publication: {:?}", result??)),
-        endpoint = endpoint_a => match endpoint {
-            Ok(endpoint) => endpoint,
-            Err(_) => return Err(anyhow!("Host A failed to publish: {:?}", host_a.await??)),
-        },
-    };
+    let (endpoint, stop_a, host_a) = start_publisher(publisher, backend.clone()).await?;
 
     // Boot B again with an unlisted identity for the negative control. A's
     // publication and policy stay fixed between connections.

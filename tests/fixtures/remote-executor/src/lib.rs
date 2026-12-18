@@ -1,6 +1,10 @@
 //! Ordinary Rust Cells for the authenticated remote Executor checkpoints.
 
-#[cfg(not(any(feature = "worker", feature = "callback-worker")))]
+#[cfg(not(any(
+    feature = "worker",
+    feature = "callback-worker",
+    feature = "lifetime-worker"
+)))]
 mod probe;
 
 #[cfg(feature = "worker")]
@@ -11,7 +15,7 @@ mod callback_worker;
 
 #[cfg(any(
     feature = "callback-worker",
-    not(any(feature = "worker", feature = "pid0"))
+    not(any(feature = "worker", feature = "pid0", feature = "lifetime-worker"))
 ))]
 mod result_capnp {
     include!(concat!(env!("OUT_DIR"), "/result_capnp.rs"));
@@ -19,6 +23,9 @@ mod result_capnp {
 
 #[cfg(any(
     feature = "callback-worker",
-    not(any(feature = "worker", feature = "pid0"))
+    not(any(feature = "worker", feature = "pid0", feature = "lifetime-worker"))
 ))]
 const RESULT_SINK: &str = "result-sink";
+
+#[cfg(feature = "lifetime-worker")]
+mod lifetime_worker;
