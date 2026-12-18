@@ -102,7 +102,9 @@ If an application schema later imports platform schemas, map their file IDs to
 `system` with `crate_provides`, and provide the schema import path. Pass only
 the application schema to `.file()`. `crate_provides` redirects imported Rust
 paths; it does not suppress generation of files explicitly passed to `.file()`.
-The current application schemas need no provider mapping.
+The [policy Cell fixture](../tests/fixtures/policy-cell/fixture.capnp)
+imports `system.capnp`. Its guest build maps that file to `system`, while
+the native test build maps it to `authority`.
 
 ## Build-script requirements
 

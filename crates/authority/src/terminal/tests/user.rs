@@ -310,3 +310,132 @@ async fn asynchronous_policy_can_supply_a_live_session_without_a_profile() {
         })
         .await;
 }
+
+mod policy_cell {
+    use super::*;
+    use crate::system_capnp::auth_policy;
+
+    enum Reply {
+        Denied,
+        MissingDecision,
+        MissingId,
+        InvalidId,
+        MissingSession,
+        Disconnected,
+        Pending,
+        Advance(watch::Sender<Epoch>),
+        Granted,
+    }
+
+    impl auth_policy::Server for Reply {
+        async fn authorize(
+            self: CapRc<Self>,
+            params: auth_policy::AuthorizeParams,
+            mut results: auth_policy::AuthorizeResults,
+        ) -> capnp::Result<()> {
+            assert_eq!(
+                params.get()?.get_verifying_key()?,
+                key(3).verifying_key().as_bytes()
+            );
+            match &*self {
+                Self::Denied => {
+                    results.get().init_decision().set_denied(());
+                    return Ok(());
+                }
+                Self::MissingDecision => return Ok(()),
+                Self::Disconnected => return Err(Error::disconnected("policy offline".into())),
+                Self::Pending => return std::future::pending().await,
+                Self::Advance(tx) => {
+                    tokio::task::yield_now().await;
+                    tx.send_replace(test_epoch(2));
+                }
+                _ => {}
+            }
+            let mut grant = results.get().init_decision().init_granted();
+            if !matches!(*self, Self::MissingId) {
+                let mut bytes = user(1).to_bytes();
+                if matches!(*self, Self::InvalidId) {
+                    bytes[2] ^= 1;
+                }
+                grant.reborrow().init_user_id().set_bytes(&bytes);
+            }
+            if !matches!(*self, Self::MissingSession) {
+                grant.set_session(capnp_rpc::new_client(Session("issued")));
+            }
+            Ok(())
+        }
+    }
+
+    fn server(rx: &watch::Receiver<Epoch>, reply: Reply) -> TerminalServer<membrane::Owned> {
+        TerminalServer::with_policy_cell(guard(rx), capnp_rpc::new_client(reply))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejects_incomplete_or_unavailable_decisions() {
+        use auth_capnp::LoginStatus::{BackendUnavailable, Denied, TimedOut};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_tx, rx) = watch::channel(test_epoch(1));
+                for (reply, expected) in [
+                    (Reply::Denied, Denied),
+                    (Reply::MissingDecision, BackendUnavailable),
+                    (Reply::MissingId, BackendUnavailable),
+                    (Reply::InvalidId, BackendUnavailable),
+                    (Reply::MissingSession, BackendUnavailable),
+                    (Reply::Disconnected, BackendUnavailable),
+                    (Reply::Pending, TimedOut),
+                ] {
+                    let terminal = capnp_rpc::new_client(server(&rx, reply));
+                    assert_eq!(login(&terminal, 3).await.err(), Some(expected));
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn epoch_change_during_rpc_blocks_commit() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (tx, rx) = watch::channel(test_epoch(1));
+                let terminal = capnp_rpc::new_client(server(&rx, Reply::Advance(tx)));
+                assert_eq!(
+                    login(&terminal, 3).await.err(),
+                    Some(auth_capnp::LoginStatus::StaleEpoch)
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn binds_the_returned_user_and_guards_the_issued_session() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (tx, rx) = watch::channel(test_epoch(1));
+                let server = server(&rx, Reply::Granted);
+                let identity = AuthenticatedIdentity {
+                    verifying_key: key(3).verifying_key(),
+                };
+                let grant = server
+                    .policy
+                    .authorize(identity, server.template.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(grant.user_id(), Some(user(1)));
+
+                let terminal = capnp_rpc::new_client(server);
+                let session = login(&terminal, 3).await.unwrap();
+                let response = session.graft_request().send().promise.await.unwrap();
+                let leaf: leaf::Client =
+                    get_extra(&response.get().unwrap().get_extras().unwrap(), "service").unwrap();
+                let value = leaf.read_request().send().promise.await.unwrap();
+                assert_eq!(
+                    value.get().unwrap().get_value().unwrap().to_str().unwrap(),
+                    "issued"
+                );
+                tx.send_replace(test_epoch(2));
+                let error = leaf.read_request().send().promise.await.err().unwrap();
+                assert_eq!(call_failure_code(&error), Some(CallFailureCode::StaleEpoch));
+            })
+            .await;
+    }
+}

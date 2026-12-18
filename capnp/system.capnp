@@ -65,6 +65,27 @@ interface Membrane @0xdb52c25106bc2c5e {
   # Repeated graft calls expose only the authority held by this Membrane.
 }
 
+struct UserId @0xbb3b119b4827a34e {
+  bytes @0 :Data;
+  # Canonical 49-byte ww:user:v1 identity. The ID carries no authority.
+}
+
+interface AuthPolicy @0xb1322fcb32c13bc1 {
+  authorize @0 (verifyingKey :Data) -> (decision :Decision);
+  # Terminal sends the 32-byte Ed25519 key from a verified challenge.
+  # Only the trusted policy selected for this generation can bind a user.
+
+  struct Decision {
+    union {
+      denied @0 :Void;
+      granted :group {
+        userId @1 :UserId;
+        session @2 :Membrane;
+      }
+    }
+  }
+}
+
 interface Runtime {
   load @0 (wasm :Data) -> (executor :Executor);
   # Compile or retrieve cached code and return an Executor bound to the supplied WASM bytes.

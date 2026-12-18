@@ -121,11 +121,10 @@ key  d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
 id   002f77773a757365723a76310008011220d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
 ```
 
-A future policy RPC can carry these bytes in a dedicated Cap'n Proto
-`Data` field and validate them with `UserId::from_bytes`. For text, a
-single canonical multibase encoding such as unpadded lowercase base32
-would preserve the bytes in 80 characters including the prefix. This
-checkpoint defines no text parser or new RPC fields.
+The Cap’n Proto `UserId` struct in [system.capnp](../capnp/system.capnp)
+wraps the canonical bytes in its `bytes` field. Native code validates the
+field with `UserId::from_bytes`. A future text format could use unpadded
+lowercase base32 with a multibase prefix (80 characters total).
 
 ### Trusted policy boundary
 
@@ -137,14 +136,18 @@ Only that path binds a `UserId` to a local `SessionGrant`. Callers of
 on capabilities they supply. Their profile names and recipient keys never
 supply an administrative identity.
 
-The callback may await a live policy response. A future adapter must
-accept `UserGrant` decisions only from the policy capability selected for
-the active FHS generation. It must validate the ID and require a live
-session on success. `InMemoryUsers` is one implementation. The policy
-can omit capabilities or return attenuated references without a profile
-table. The binding is available locally until commit. Login returns only
-the session capability and status information. Executor attribution and
-FHS activation remain separate work.
+`TerminalServer::with_policy_cell` adapts a trusted `AuthPolicy` capability
+to this callback. Terminal sends only the verified 32-byte Ed25519 public
+key. The policy returns denial or a `UserId` and a session `Membrane`.
+The adapter rejects missing or invalid IDs and missing session capabilities.
+A disconnected policy fails closed. Terminal applies its own deadline.
+The local `SessionGrant` holds the binding until commit. The login result
+contains only the session and status information.
+
+The [policy Cell fixture](../tests/fixtures/policy-cell/README.md) shows
+how a Rust Cell can omit capabilities and attenuate a shared service.
+The fixture registers its export privately. Stock PID0 does not activate
+this path. Executor attribution remains separate work.
 
 Terminal checks the epoch before dispatching policy work and again while
 committing a successful result. A new epoch invalidates the registration,
