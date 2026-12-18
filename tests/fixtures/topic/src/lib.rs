@@ -66,19 +66,32 @@ where
 }
 
 #[cfg(target_arch = "wasm32")]
+mod fanout;
+
+#[cfg(target_arch = "wasm32")]
 mod cell {
     use super::*;
     use system::{system_capnp::membrane::Client as Membrane, Guest};
 
     impl Guest for Probe {
         async fn run() -> Result<(), ()> {
+            let completion = system::CompletionGuard::new();
+            let done = completion.clone();
             system::run(|membrane: Membrane| async move {
+                if let Some(role) = std::env::args().nth(1) {
+                    fanout::run(membrane, &role).await?;
+                    done.complete();
+                    return Ok(());
+                }
                 let graft = membrane.graft_request().send().promise.await?;
                 let extras = graft.get()?.get_extras()?;
                 inspect::<payload::Owned>(system::get_extra(&extras, "payload")?).await?;
-                inspect::<frame::Owned>(system::get_extra(&extras, "frame")?).await
+                inspect::<frame::Owned>(system::get_extra(&extras, "frame")?).await?;
+                done.complete();
+                Ok(())
             })
             .await
+            .and_then(|()| completion.require("Topic probe"))
             .map_err(|error| eprintln!("Topic probe failed: {error}"))
         }
     }

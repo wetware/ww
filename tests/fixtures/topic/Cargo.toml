@@ -7,18 +7,19 @@ publish = false
 [workspace]
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 capnp = "0.25.3"
 capnp-rpc = "0.25.0"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+futures = "0.3"
 system = { path = "../../../std/system" }
 
 [dev-dependencies]
-membrane = { package = "wetware-membrane", path = "../../../crates/membrane" }
 futures = "0.3"
+membrane = { package = "wetware-membrane", path = "../../../crates/membrane" }
 
 [build-dependencies]
 capnpc = "0.25.3"
