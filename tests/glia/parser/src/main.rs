@@ -5,6 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
+mod analysis;
 mod effects;
 mod types;
 
@@ -52,9 +53,14 @@ fn main() {
     let before = LIVE.load(Relaxed);
     let mut work = 0;
     let mut measurement = None;
+    let mut source = None;
     let result = match header[0] {
         mode @ (b'A'..=b'E' | b'H'..=b'J') => {
             measurement = Some(effects::measure(src, mode));
+            Ok(())
+        }
+        mode @ (b'R' | b'S') => {
+            source = Some(analysis::run(src, mode));
             Ok(())
         }
         b'G' => {
@@ -87,6 +93,21 @@ fn main() {
         let verdict = sample.outcome();
         println!(
             "{sample},retained={retained} {SOURCE_BYTES} {TOKEN_BUDGET} {pages} {peak} {verdict}"
+        );
+        return;
+    }
+    if let Some(sample) = source {
+        print!("work={}", sample.work);
+        if let Some(s) = sample.stats {
+            print!(
+                ",planning={},planning_types={},planning_rows={},attempts={},fallbacks={},guard_work={},fallback_work={}",
+                s.planning, s.planning_types, s.planning_rows, s.guard_attempts, s.guard_fallbacks,
+                s.guard_work, s.fallback_work
+            );
+        }
+        println!(
+            " {SOURCE_BYTES} {TOKEN_BUDGET} {pages} {peak} {}",
+            sample.verdict
         );
         return;
     }

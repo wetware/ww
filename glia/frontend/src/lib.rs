@@ -1,6 +1,7 @@
 //! Glia first-command frontend. Parse each input separately. All spans are
 //! half-open UTF-8 byte ranges in the corresponding source string.
 
+pub mod analysis;
 mod lexer;
 mod parser;
 mod syntax;

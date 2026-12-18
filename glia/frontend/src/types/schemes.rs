@@ -25,7 +25,7 @@ use projection::Summary;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingId {
-    index: u32,
+    pub(crate) index: u32,
     birth: u32,
 }
 
@@ -580,6 +580,10 @@ impl Transaction<'_> {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn instance_binding(&self, id: InstanceId) -> Result<BindingId, Error> {
+        Ok(self.graph.instance(id)?.binding)
     }
 
     pub fn instantiate(

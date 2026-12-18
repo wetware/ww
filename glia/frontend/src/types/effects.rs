@@ -184,43 +184,56 @@ impl Graph {
     pub(super) fn pinned(&self, index: usize) -> bool {
         self.pins[index / 64] & (1 << (index % 64)) != 0
     }
-}
-
-impl Transaction<'_> {
     pub(super) fn row(&self, id: Row) -> Result<&EffectRow, Error> {
-        self.graph
-            .rows
+        self.rows
             .get(id.index as usize)
             .filter(|row| row.birth == id.birth)
             .ok_or(Error::InvalidHandle)
     }
 
-    /// Charge one step for the row and prepay one per distinct label.
-    /// Callers following unions can deduplicate by Row before inspecting.
-    pub fn inspect(&mut self, id: Row) -> Result<RowExpr<'_>, Error> {
-        self.attempt(|tx| {
-            tx.step()?;
-            if let Kind::Fixed(set, _) = tx.row(id)?.kind {
-                charge(tx.work, set.count_ones() as usize)?;
-            }
-            Ok(())
-        })?;
+    fn check_inspection(&self, id: Row, work: &mut u32) -> Result<(), Error> {
+        charge(work, 1)?;
+        if let Kind::Fixed(set, _) = self.row(id)?.kind {
+            charge(work, set.count_ones() as usize)?;
+        }
+        Ok(())
+    }
 
+    /// Inspect one committed expression, charging the row and its distinct labels.
+    pub fn inspect(&self, id: Row, work: &mut u32) -> Result<RowExpr<'_>, Error> {
+        self.check_inspection(id, work)?;
+        Ok(self.expression(id))
+    }
+
+    fn expression(&self, id: Row) -> RowExpr<'_> {
         // Union creation validated both earlier rows. Rollback cannot remove
         // either while retaining the union. Each has its own birth stamp.
-        let rows = &self.graph.rows;
+        let rows = &self.rows;
         let operand = |index: u32| rows[index as usize].handle(index as usize);
-        Ok(match &rows[id.index as usize].kind {
+        match &rows[id.index as usize].kind {
             Kind::Unknown => RowExpr::Unknown,
             Kind::Fixed(set, origin) => RowExpr::Fixed(
                 Labels {
-                    vocabulary: &self.graph.labels,
+                    vocabulary: &self.labels,
                     remaining: *set,
                 },
                 origin,
             ),
             Kind::Union(a, b, origin, _) => RowExpr::Union(operand(*a), operand(*b), origin),
-        })
+        }
+    }
+}
+
+impl Transaction<'_> {
+    pub(super) fn row(&self, id: Row) -> Result<&EffectRow, Error> {
+        self.graph.row(id)
+    }
+
+    /// Charge one step for the row and prepay one per distinct label.
+    /// Callers following unions can deduplicate by Row before inspecting.
+    pub fn inspect(&mut self, id: Row) -> Result<RowExpr<'_>, Error> {
+        self.attempt(|tx| tx.graph.check_inspection(id, tx.work))?;
+        Ok(self.graph.expression(id))
     }
 
     fn add_row(&mut self, kind: Kind) -> Result<Row, Error> {

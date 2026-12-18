@@ -6,7 +6,7 @@ use crate::Failure;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DefId(usize);
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ExprId(usize);
+pub(crate) struct ExprId(pub(super) usize);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NameId(usize);
 
@@ -45,7 +45,7 @@ pub(crate) enum Node {
 #[derive(Debug, Default)]
 pub(crate) struct Arena {
     definitions: Vec<Def>,
-    expressions: Vec<Spanned<Node>>,
+    pub(super) expressions: Vec<Spanned<Node>>,
     names: Vec<Name>,
 }
 

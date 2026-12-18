@@ -731,3 +731,51 @@ fn endpoint_pin_and_replay_survive_optional_proof_failures() -> Result<(), Error
     tx.equal(row, empty, 15..16)?;
     tx.commit()
 }
+
+#[test]
+fn source_analysis_retries_every_post_parse_allocation_and_work_cutoff() {
+    use glia_frontend::analysis::{analyze, Failure};
+
+    for source in [
+        include_str!("fixtures/identity.glia"),
+        "let pass f = let call x = f x in call () let main () = ()",
+    ] {
+        // The parser has its own storage controls. Count the identical parse
+        // prefix before targeting the fallible inference buffers.
+        TRIAL.set(Some((0, 0)));
+        let file = glia_frontend::parse_file(source).unwrap();
+        let parse = TRIAL.take().unwrap().0;
+        drop(file);
+        let mut work = 4096;
+        TRIAL.set(Some((0, 0)));
+        let original = analyze(source, 1, &mut work).unwrap();
+        let total = TRIAL.take().unwrap().0;
+        let cost = 4096 - work;
+        assert!(total > parse);
+        println!(
+            "source inference: {} allocations, {cost} work",
+            total - parse
+        );
+        for (fail, mut budget) in (parse + 1..=total)
+            .map(|i| (i, cost))
+            .chain((0..cost).map(|w| (0, w)))
+        {
+            TRIAL.set(Some((0, fail)));
+            let result = analyze(source, 2, &mut budget);
+            TRIAL.take();
+            let failure = result.err().expect("failed analysis published a result");
+            assert!(failure.is_resource());
+            if fail == 0 {
+                assert_eq!(failure, Failure::Resource(Error::WorkLimit));
+                assert_eq!(budget, 0);
+            } else {
+                assert_eq!(failure, Failure::Resource(Error::Allocation));
+            }
+            let mut exact = cost;
+            let retry = analyze(source, 2, &mut exact).unwrap();
+            assert_eq!(exact, 0);
+            assert!(retry.binding(original.entry()).is_none());
+            assert!(original.binding(original.entry()).is_some());
+        }
+    }
+}

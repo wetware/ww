@@ -34,6 +34,14 @@ pub struct File {
 }
 
 impl File {
+    pub(crate) fn expression_count(&self) -> usize {
+        self.arena.expressions.len()
+    }
+
+    pub(crate) fn owns(&self, expr: Expr<'_>) -> bool {
+        std::ptr::eq(expr.arena, &self.arena)
+    }
+
     /// Top-level definitions in source order.
     pub fn definitions(
         &self,
@@ -105,6 +113,10 @@ pub struct Expr<'a> {
 }
 
 impl<'a> Expr<'a> {
+    pub(crate) fn index(self) -> usize {
+        self.id.0
+    }
+
     pub fn span(self) -> Span {
         self.arena[self.id].span.clone()
     }

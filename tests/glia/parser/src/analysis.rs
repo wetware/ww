@@ -1,0 +1,122 @@
+//! Check observations from the source fixtures in the guest. The caller
+//! supplies source bytes, including for rejected programs.
+use glia_frontend::{
+    analysis::{analyze, analyze_with_planning, Analysis, Failure},
+    types::{Graph, Planning, RowExpr, SchemeStats, Shape, Ty},
+    Expression,
+};
+
+pub struct Sample {
+    pub verdict: &'static str,
+    pub work: u32,
+    pub stats: Option<SchemeStats>,
+}
+
+pub fn run(src: &str, mode: u8) -> Sample {
+    const WORK: u32 = 1 << 21;
+    let mut work = WORK;
+    let result = if mode == b'R' {
+        analyze_with_planning(src, 1, &mut work, Planning::Full)
+    } else {
+        analyze(src, 1, &mut work)
+    };
+    // Report analysis work separately from the cost of checking the result.
+    let spent = WORK - work;
+    let mut stats = None;
+    let verdict = match result {
+        Ok(analysis) => {
+            let verdict = check(&analysis, &mut work);
+            let planning = analysis.stats();
+            assert_eq!(planning.guard_attempts > 0, mode == b'S');
+            assert_eq!(
+                planning.guard_fallbacks > 0,
+                mode == b'S' && verdict == "capture"
+            );
+            stats = Some(planning);
+            verdict
+        }
+        Err(failure) => match failure {
+            Failure::Unresolved(_) => "unresolved",
+            Failure::NotCallable(_) => "not_callable",
+            Failure::Mismatch { .. } => "mismatch",
+            Failure::Unsupported(_) => "unsupported",
+            _ => panic!("unexpected source failure"),
+        },
+    };
+    Sample {
+        verdict,
+        work: spent,
+        stats,
+    }
+}
+
+fn pure_arrow(graph: &Graph, ty: Ty, work: &mut u32) -> (Ty, Ty) {
+    let Shape::Arrow {
+        argument,
+        latent,
+        result,
+    } = graph.resolve(ty, work).unwrap().1
+    else {
+        panic!("expected function")
+    };
+    let RowExpr::Fixed(mut labels, _) = graph.inspect(latent, work).unwrap() else {
+        panic!("expected a fixed body effect")
+    };
+    assert!(labels.next().is_none());
+    (argument, result)
+}
+
+fn check(analysis: &Analysis<'_>, work: &mut u32) -> &'static str {
+    let graph = analysis.graph();
+    let entry = graph.initializer(analysis.entry()).unwrap().0;
+    let (param, result) = pure_arrow(graph, entry.ty, work);
+    for ty in [param, result] {
+        assert_eq!(graph.resolve(ty, work).unwrap().1, Shape::Unit);
+    }
+    let mut defs = analysis.file().definitions();
+    let main = defs.next_back().unwrap();
+    let Expression::Let(local, body) = main.body.kind() else {
+        return if defs.next().is_none() {
+            "unit"
+        } else {
+            "capture"
+        };
+    };
+    if local.binder.value.is_some() {
+        let id = analysis.fact(body).unwrap().reference.unwrap();
+        let target = graph.instance(id).unwrap().binding;
+        assert_eq!(graph.initializer(target).unwrap().1.span, local.binder.span);
+        return "shadow";
+    }
+
+    // The exported scheme still shares one variable between the argument
+    // and result. The two references have distinct instances of that scheme.
+    let id = defs.next().unwrap();
+    let mut first = None;
+    for (call, expected) in [(local.body, Shape::I32), (body, Shape::Unit)] {
+        let Expression::Apply(callee, _) = call.kind() else {
+            panic!("expected call")
+        };
+        let fact = analysis.fact(call).unwrap();
+        assert!(fact.application.is_some());
+        assert_eq!(graph.resolve(fact.judgment.ty, work).unwrap().1, expected);
+        let reference = analysis.fact(callee).unwrap().reference.unwrap();
+        let instance = graph.instance(reference).unwrap();
+        let (param, result) = pure_arrow(graph, instance.ty, work);
+        assert_eq!(graph.resolve(param, work).unwrap().1, expected);
+        assert_eq!(graph.resolve(result, work).unwrap().1, expected);
+        if let Some((binding, prior)) = first {
+            assert_eq!(instance.binding, binding);
+            assert_ne!(reference, prior);
+        } else {
+            first = Some((instance.binding, reference));
+            let (original, site, _) = graph.initializer(instance.binding).unwrap();
+            assert_eq!(site.span, id.binder.span);
+            let (param, result) = pure_arrow(graph, original.ty, work);
+            let var = graph.resolve(param, work).unwrap();
+            assert_eq!(var.1, Shape::Variable);
+            assert_eq!(var, graph.resolve(result, work).unwrap());
+        }
+    }
+    "identity"
+}

@@ -89,7 +89,7 @@ async fn parser_cell() {
             Some(TerminalFuel::Exact(_) | TerminalFuel::NoLiveGrant) => settled,
             _ => panic!("missing fuel evidence for {case}"),
         };
-        let response = if matches!(mode, b'T' | b'G' | b'A'..=b'E' | b'H'..=b'J') {
+        let response = if matches!(mode, b'R' | b'S' | b'T' | b'G' | b'A'..=b'E' | b'H'..=b'J') {
             let (work, rest) = response.split_once(' ').unwrap();
             println!("{case} {work}");
             rest
@@ -180,6 +180,46 @@ async fn parser_cell() {
     ] {
         for mode in *b"IJ" {
             run(case, mode, case, "ok").await;
+        }
+    }
+    // R uses the full scan. S exercises the default from the same source.
+    for (case, src, expected) in [
+        (
+            "source-unit",
+            include_str!("glia/conformance/m1/unit-main.glia"),
+            "unit",
+        ),
+        (
+            "source-id",
+            include_str!("../glia/frontend/tests/fixtures/identity.glia"),
+            "identity",
+        ),
+        (
+            "source-shadow",
+            "let x () = () let main () = let x = x () in x",
+            "shadow",
+        ),
+        (
+            "source-capture",
+            "let pass f = let call x = f x in call () let main () = ()",
+            "capture",
+        ),
+        ("source-name", "let main () = missing", "unresolved"),
+        ("source-call", "let main () = 42 ()", "not_callable"),
+        (
+            "source-unused",
+            "let main () = let unused = 42 () in ()",
+            "not_callable",
+        ),
+        (
+            "source-shared",
+            "let bad f = let _ = f 42 in f () let main () = ()",
+            "mismatch",
+        ),
+        ("source-pair", "let main () = (1, 2)", "unsupported"),
+    ] {
+        for mode in *b"RS" {
+            run(case, mode, src, expected).await;
         }
     }
     let (size, tokens) = run(
