@@ -53,11 +53,11 @@ fn main() {
     let mut work = 0;
     let mut measurement = None;
     let result = match header[0] {
-        mode @ b'A'..=b'D' => {
+        mode @ b'A'..=b'E' => {
             measurement = Some(effects::measure(src, mode));
             Ok(())
         }
-        b'E' => {
+        b'G' => {
             work = effects::run(src).unwrap();
             Ok(())
         }
@@ -83,8 +83,11 @@ fn main() {
     parse_phrase("f (-1)").unwrap();
     parse_prelude("operation f : unit -> unit !{}").unwrap();
 
-    if let Some((work, depth, retained, verdict)) = measurement {
-        println!("work={work},depth={depth},retained={retained} {SOURCE_BYTES} {TOKEN_BUDGET} {pages} {peak} {verdict}");
+    if let Some((sample, retained)) = measurement {
+        let verdict = sample.outcome();
+        println!(
+            "{sample},retained={retained} {SOURCE_BYTES} {TOKEN_BUDGET} {pages} {peak} {verdict}"
+        );
         return;
     }
     if work != 0 {

@@ -85,6 +85,8 @@ pub struct Pin {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
+    /// The origin anchors a derived inclusion or one of its unions.
+    pub derived: bool,
     /// Selected explicit pin in this subproof, independently of `replay`.
     pub pin: Option<Pin>,
     pub reason: Reason,
@@ -115,6 +117,10 @@ impl EffectRow {
         }
     }
 
+    pub(super) fn derived(&self) -> bool {
+        matches!(self.kind, Kind::Union(_, _, _, true))
+    }
+
     pub(super) fn unknown(&self) -> bool {
         matches!(self.kind, Kind::Unknown)
     }
@@ -124,7 +130,7 @@ impl EffectRow {
     }
 
     pub(super) fn references(&self, row: Row) -> bool {
-        matches!(self.kind, Kind::Union(a, b, _) if row.index == a || row.index == b)
+        matches!(self.kind, Kind::Union(a, b, ..) if row.index == a || row.index == b)
     }
 
     pub(super) fn handle(&self, index: usize) -> Row {
@@ -138,7 +144,7 @@ impl EffectRow {
 enum Kind {
     Unknown,
     Fixed(u32, Origin),
-    Union(u32, u32, Origin),
+    Union(u32, u32, Origin, bool),
 }
 
 /// One layer of a retained expression, independent of any satisfying assignment.
@@ -206,7 +212,7 @@ impl Transaction<'_> {
                 },
                 origin,
             ),
-            Kind::Union(a, b, origin) => RowExpr::Union(operand(*a), operand(*b), origin),
+            Kind::Union(a, b, origin, _) => RowExpr::Union(operand(*a), operand(*b), origin),
         })
     }
 
@@ -286,10 +292,20 @@ impl Transaction<'_> {
     /// Construct an inspectable binary expression, including during replay.
     /// For accumulating effects with separate occurrence evidence see `join`.
     pub fn union(&mut self, a: Row, b: Row, origin: impl Into<Origin>) -> Result<Row, Error> {
+        self.binary(a, b, origin.into(), false)
+    }
+
+    pub(super) fn binary(
+        &mut self,
+        a: Row,
+        b: Row,
+        origin: Origin,
+        derived: bool,
+    ) -> Result<Row, Error> {
         self.attempt(|tx| {
             tx.row(a)?;
             tx.row(b)?;
-            let row = tx.add_row(Kind::Union(a.index, b.index, origin.into()))?;
+            let row = tx.add_row(Kind::Union(a.index, b.index, origin, derived))?;
             tx.stats.physical_unions += 1;
             Ok(row)
         })
@@ -476,7 +492,7 @@ impl<'a> Solver<'a> {
             causes: Causes::default(),
         });
         for (i, row) in graph.rows.iter().enumerate() {
-            if let Kind::Union(a, b, _) = row.kind {
+            if let Kind::Union(a, b, ..) = row.kind {
                 solver.watch(a, b, Watch::Union(i as u32))?;
             }
         }
@@ -523,7 +539,7 @@ impl<'a> Solver<'a> {
                     return Err(Error::Conflict(self.conflict(i, label, origin)));
                 }
                 // A union without this label excludes it from both inputs.
-                Kind::Union(a, b, _) => {
+                Kind::Union(a, b, ..) => {
                     self.exclude(*a, Cause::AbsentResult(i), causes);
                     self.exclude(*b, Cause::AbsentResult(i), causes);
                 }
@@ -554,7 +570,7 @@ impl<'a> Solver<'a> {
                         self.exclude(other, Cause::Equality(id), causes.combine(edge));
                     }
                     Watch::Union(id) => {
-                        let Kind::Union(a, b, _) = self.graph.rows[id as usize].kind else {
+                        let Kind::Union(a, b, ..) = self.graph.rows[id as usize].kind else {
                             unreachable!()
                         };
                         if self.state[a as usize].absent.is_some()
@@ -630,35 +646,49 @@ impl<'a> Solver<'a> {
                     replay: evidence(id),
                     multiple: causes.pin & Causes::MULTIPLE != 0,
                 });
-            let (reason, origin) = match self.state[i as usize].absent.unwrap() {
+            let (reason, origin, derived) = match self.state[i as usize].absent.unwrap() {
                 Cause::Fixed => {
                     let Kind::Fixed(_, origin) = &self.graph.rows[i as usize].kind else {
                         unreachable!()
                     };
-                    (Reason::Fixed, origin)
+                    (Reason::Fixed, origin, false)
                 }
                 Cause::Equality(id) => {
                     let eq = &self.graph.constraints[id as usize];
                     visit(eq.other(i));
-                    (Reason::Equality, &eq.origin)
+                    (
+                        Reason::Equality,
+                        &eq.origin,
+                        self.graph.derivation(id as usize).is_some(),
+                    )
                 }
                 Cause::AbsentResult(parent) => {
-                    let Kind::Union(_, _, origin) = &self.graph.rows[parent as usize].kind else {
+                    let Kind::Union(_, _, origin, _) = &self.graph.rows[parent as usize].kind
+                    else {
                         unreachable!()
                     };
                     visit(parent);
-                    (Reason::AbsentResult, origin)
+                    (
+                        Reason::AbsentResult,
+                        origin,
+                        self.graph.rows[parent as usize].derived(),
+                    )
                 }
                 Cause::BothAbsent => {
-                    let Kind::Union(a, b, origin) = &self.graph.rows[i as usize].kind else {
+                    let Kind::Union(a, b, origin, _) = &self.graph.rows[i as usize].kind else {
                         unreachable!()
                     };
                     visit(*b);
                     visit(*a);
-                    (Reason::BothAbsent, origin)
+                    (
+                        Reason::BothAbsent,
+                        origin,
+                        self.graph.rows[i as usize].derived(),
+                    )
                 }
             };
             proof.absence.push(Step {
+                derived,
                 reason,
                 replay,
                 pin,

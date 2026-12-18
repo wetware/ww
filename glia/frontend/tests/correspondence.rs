@@ -312,7 +312,7 @@ fn empty_intervals_preserve_each_nested_use_without_expansion() -> Result<(), Er
 fn inconsistent_hidden_witness_preserves_the_decisive_occurrence() -> Result<(), Error> {
     for used in [false, true] {
         let mut expected = None;
-        for mut graph in [Graph::reference(), Graph::default()] {
+        for mut graph in [Graph::reference(), Graph::factoring(), Graph::default()] {
             let mut work = 4096;
             let mut tx = graph.begin(&mut work)?;
             let ty = tx.alloc(Shape::Unit)?;
@@ -366,7 +366,7 @@ fn inconsistent_hidden_witness_preserves_the_decisive_occurrence() -> Result<(),
 
 #[test]
 fn older_equations_and_weak_aliases_keep_reverse_union_dependencies() -> Result<(), Error> {
-    for mut graph in [Graph::reference(), Graph::default()] {
+    for mut graph in [Graph::reference(), Graph::factoring(), Graph::default()] {
         let mut work = 4096;
         let mut tx = graph.begin(&mut work)?;
         let unit = tx.alloc(Shape::Unit)?;

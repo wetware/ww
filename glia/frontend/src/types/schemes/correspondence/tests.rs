@@ -217,12 +217,11 @@ fn captured_root_and_invalid_slot_queries() -> Result<(), Error> {
 // The second use of the same alias has no exposed result in the parent.
 #[test]
 fn nested_holes_preserve_source_order_and_alias_identity() -> Result<(), Error> {
-    for reference in [true, false] {
-        let mut graph = if reference {
-            Graph::reference()
-        } else {
-            Graph::default()
-        };
+    for (reference, mut graph) in [
+        (true, Graph::reference()),
+        (false, Graph::factoring()),
+        (false, Graph::default()),
+    ] {
         let mut work = 100_000;
         let mut tx = graph.begin(&mut work)?;
         let unit = tx.alloc(Shape::Unit)?;

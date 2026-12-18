@@ -236,7 +236,7 @@ fn check_use(
 #[test]
 fn pin_survives_writer_replay_and_truncation() -> Result<(), Error> {
     for alias in [false, true] {
-        for policy in [Graph::reference, Graph::default] {
+        for policy in [Graph::reference, Graph::factoring, Graph::default] {
             for mode in [
                 Construction::Original,
                 Construction::Binary,
@@ -259,7 +259,7 @@ fn multiple_distinguishes_joint_pins_from_alternative_derivations() -> Result<()
         for order in [[0, 1], [1, 0]] {
             for mask in 0usize..4 {
                 let mut selected = None;
-                for mut graph in [Graph::reference(), Graph::default()] {
+                for mut graph in [Graph::reference(), Graph::factoring(), Graph::default()] {
                     let mut tx = graph.begin(&mut work)?;
                     let start = tx.declaration()?;
                     let hidden = tx.unknown()?;

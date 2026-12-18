@@ -18,9 +18,10 @@ wc -c target/glia/parser.wasm
 [Native tests](../../glia/frontend/tests/factoring_metrics.rs) parse the
 five fixed inputs and generate the three unary inputs. The native tests and
 the ordinary Cell supply [the same hand-built judgments](../../glia/frontend/tests/fixtures/families.rs)
-to the graph. They compare `Graph::reference()` and `Graph::default()`
-on fresh graphs with the same work allowance. Neither harness infers
-judgments from syntax or runs the source program.
+to the graph. The original comparison used full replay and factoring
+on fresh graphs with the same work allowance. Use `Graph::reference()`
+and `Graph::factoring()` to select those policies after 2c.5a.
+Neither harness infers judgments from syntax or runs the source program.
 
 - [867 bytes](../../glia/frontend/tests/fixtures/residual15.glia) and
   [348 bytes](../../glia/frontend/tests/fixtures/pin348.glia) use the

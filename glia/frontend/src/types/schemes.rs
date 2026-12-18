@@ -1,19 +1,22 @@
 //! Bounded scheme replay. Types can change after freeze, so snapshot their
 //! resolved shapes. Rows and equality records are already immutable.
 use super::{
-    effects::charge, push, Error, Graph, Judgment, Origin, Row, RowExpr, Shape, Transaction, Ty,
-    MAX_NODES, MAX_ROWS,
+    effects::charge, push, Error, Graph, Judgment, Origin, ReplayPolicy, Row, RowExpr, Shape,
+    Transaction, Ty, MAX_NODES, MAX_ROWS,
 };
 use std::ops::Range;
 
 mod correspondence;
 mod factoring;
 mod joins;
+mod projection;
 use correspondence::Bases;
 pub use correspondence::{Correspondence, Mapping, Obligation, Slot};
 use factoring::Omissions;
 pub use factoring::SchemeStats;
 pub use joins::{Identity, Join, JoinOperand, JoinSource};
+pub use projection::Derivation;
+use projection::Summary;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingId {
@@ -61,6 +64,9 @@ pub struct Instance {
 /// Owned source links. IDs identify occurrences even after a failed trial.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayEvidence {
+    /// For an inclusion, original is the newest contributing premise's
+    /// anchor. The inclusion itself is not a written equality.
+    pub derivation: Option<Derivation>,
     pub original: Origin,
     pub instance: InstanceId,
     pub usage: Origin,
@@ -88,6 +94,7 @@ struct Plan {
     root: Ty,
     nested: Range<u32>,
     omit: Omissions,
+    summary: Option<std::num::NonZeroU32>,
     // The local slot intervals size the dense substitutions.
     local_types: Range<usize>,
     local_rows: Range<usize>,
@@ -107,11 +114,15 @@ pub(super) struct Store {
     rows: Vec<Row>,
     omitted: Vec<u32>,
     joins: Vec<Join>,
+    summaries: Vec<Summary>,
+    derived: Vec<(u32, Derivation)>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Mark {
     omitted: usize,
+    summaries: usize,
+    derived: usize,
     joins: usize,
     bindings: usize,
     uses: usize,
@@ -123,6 +134,8 @@ impl Store {
     pub(super) fn mark(&self) -> Mark {
         Mark {
             omitted: self.omitted.len(),
+            summaries: self.summaries.len(),
+            derived: self.derived.len(),
             joins: self.joins.len(),
             bindings: self.bindings.len(),
             uses: self.uses.len(),
@@ -135,6 +148,8 @@ impl Store {
         self.bindings.truncate(mark.bindings);
         self.uses.truncate(mark.uses);
         self.omitted.truncate(mark.omitted);
+        self.summaries.truncate(mark.summaries);
+        self.derived.truncate(mark.derived);
         self.joins.truncate(mark.joins);
         self.types.truncate(mark.types);
         self.rows.truncate(mark.rows);
@@ -165,6 +180,7 @@ impl Store {
         let binding = &self.bindings[instance.binding.index as usize];
         let declaration = &self.bindings[binding.original.index as usize];
         Some(ReplayEvidence {
+            derivation: self.derivation(index as usize),
             original: original.clone(),
             instance: instance.id,
             usage: instance.origin.clone(),
@@ -356,6 +372,7 @@ impl Transaction<'_> {
         let mut plan = Plan {
             nested: start.uses as u32..self.graph.schemes.uses.len() as u32,
             omit: Omissions::default(),
+            summary: None,
             types: mark.types..self.graph.schemes.types.len(),
             rows: mark.rows..self.graph.schemes.rows.len(),
             equalities,
@@ -363,11 +380,22 @@ impl Transaction<'_> {
             local_types: start.types..types.len(),
             local_rows: start.rows..rows.len(),
         };
-        if !self.graph.reference && !plan.equalities.is_empty() && !plan.rows.is_empty() {
+        if self.graph.replay != ReplayPolicy::Full
+            && !plan.equalities.is_empty()
+            && !plan.rows.is_empty()
+        {
             let before = self.remaining();
             let result = self.factor(&plan, &rows, rhs.evaluation);
             self.stats.classification += before - self.remaining();
             plan.omit = result?;
+            if self.graph.replay == ReplayPolicy::Projection {
+                let before = self.remaining();
+                let result = self.project(&mut plan, &rows, rhs.evaluation);
+                self.stats.summary_work += before - self.remaining();
+                if !result? {
+                    self.stats.summary_fallbacks += 1;
+                }
+            }
         }
         Ok(plan)
     }
@@ -488,7 +516,14 @@ impl Transaction<'_> {
             let eq = tx.graph.constraints.len();
             let bases = Bases::new(tx.graph);
             let ty = match original.plan.clone() {
-                Some(plan) => tx.replay(&plan, bases)?,
+                Some(plan) => {
+                    let before = tx.remaining();
+                    let result = tx.replay(&plan, bases, id);
+                    if plan.summary.is_some() {
+                        tx.stats.summary_replay += before - tx.remaining();
+                    }
+                    result?
+                }
                 None => original.judgment.ty,
             };
             let instance = Instance {
@@ -510,7 +545,7 @@ impl Transaction<'_> {
         })
     }
 
-    fn replay(&mut self, plan: &Plan, bases: Bases) -> Result<Ty, Error> {
+    fn replay(&mut self, plan: &Plan, bases: Bases, id: InstanceId) -> Result<Ty, Error> {
         let start = self.graph.constraints.len();
         let mut rows = self.scratch(plan.local_rows.len(), None)?;
         let mut types = self.scratch(plan.local_types.len(), None)?;
@@ -527,10 +562,11 @@ impl Transaction<'_> {
                 RowExpr::Unknown => self.unknown()?,
                 RowExpr::Union(a, b, origin) => {
                     let origin = origin.clone();
-                    self.union(
+                    self.binary(
                         mapped(&rows, plan.local_rows.start, a.index, a),
                         mapped(&rows, plan.local_rows.start, b.index, b),
                         origin,
+                        self.row(row)?.derived(),
                     )?
                 }
                 RowExpr::Fixed(..) => unreachable!("fixed rows are shared"),
@@ -545,12 +581,19 @@ impl Transaction<'_> {
                 continue;
             }
             let eq = &self.graph.constraints[index];
+            let derived = self.graph.schemes.derivation(index);
             self.record_equality(
                 row(eq.left),
                 row(eq.right),
                 eq.origin.clone(),
                 self.graph.pinned(index),
             )?;
+            if let Some(proof) = derived {
+                self.save_derivation(proof)?;
+            }
+        }
+        if let Some(summary) = self.graph.schemes.summary(plan).copied() {
+            self.emit_summary(plan, id, summary, row)?;
         }
         for index in plan.types.clone() {
             let (id, shape) = self.graph.schemes.types[index];
@@ -573,7 +616,7 @@ impl Transaction<'_> {
         }
         // Only retained entries advance a physical allocation ordinal.
         if !bases.complete(self.graph, plan)
-            || self.graph.constraints.len() - start != plan.retained_equalities()
+            || self.graph.constraints.len() - start != self.graph.schemes.emitted(plan)
         {
             return Err(Error::InvalidHandle);
         }

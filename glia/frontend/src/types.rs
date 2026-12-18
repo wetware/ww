@@ -8,8 +8,9 @@ pub use effects::{
     MAX_LABELS, MAX_LABEL_BYTES, MAX_ROWS,
 };
 pub use schemes::{
-    BindingId, Correspondence, Declaration, Identity, Initializer, Instance, InstanceId, Join,
-    JoinOperand, JoinSource, Mapping, Obligation, ReplayEvidence, SchemeStats, Slot,
+    BindingId, Correspondence, Declaration, Derivation, Identity, Initializer, Instance,
+    InstanceId, Join, JoinOperand, JoinSource, Mapping, Obligation, ReplayEvidence, SchemeStats,
+    Slot,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -114,9 +115,19 @@ struct Node {
     visit: u64,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReplayPolicy {
+    Full,
+    Factoring,
+    #[default]
+    Projection,
+}
+
+/// A graph keeps one replay policy for its lifetime. The default factors
+/// independent components and projects eligible connected witnesses.
 #[derive(Default)]
 pub struct Graph {
-    reference: bool,
+    replay: ReplayPolicy,
     nodes: Vec<Node>,
     constraints: Vec<RowEquality>,
     pins: Vec<u64>,
@@ -127,6 +138,30 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// Full ordered replay. Use Transaction::union for unsimplified construction.
+    pub fn reference() -> Self {
+        Self {
+            replay: ReplayPolicy::Full,
+            ..Self::default()
+        }
+    }
+
+    /// Factor independent private components without connected projection.
+    pub fn factoring() -> Self {
+        Self {
+            replay: ReplayPolicy::Factoring,
+            ..Self::default()
+        }
+    }
+
+    /// Explicitly select factoring with bounded projection.
+    pub fn summarizing() -> Self {
+        Self {
+            replay: ReplayPolicy::Projection,
+            ..Self::default()
+        }
+    }
+
     pub fn constraints(&self) -> &[RowEquality] {
         &self.constraints
     }

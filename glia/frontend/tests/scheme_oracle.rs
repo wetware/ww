@@ -222,19 +222,26 @@ fn probe(
     rejection(tx.probe())
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Replay {
+    Full,
+    Factored,
+    Summarized,
+}
+
 // Keep only the mandatory root. Compare identities by occurrence since
 // transactions on different graphs never share birth stamps.
 fn observations(
-    factor: bool,
+    replay: Replay,
     simplify: bool,
     equations: Equations,
     encoding: Encoding,
     reference: Option<&[Instance]>,
 ) -> Result<(Vec<Option<Conflict>>, Vec<Instance>), Error> {
-    let mut graph = if factor {
-        Graph::default()
-    } else {
-        Graph::reference()
+    let mut graph = match replay {
+        Replay::Full => Graph::reference(),
+        Replay::Factored => Graph::factoring(),
+        Replay::Summarized => Graph::default(),
     };
     let mut work = 2_000_000;
     let mut tx = graph.begin(&mut work)?;
@@ -259,8 +266,9 @@ fn observations(
         .iter()
         .filter(|e| e.origin.span == (8..9))
         .count();
-    assert_eq!(pins, if factor { 1 } else { 3 });
-    if !factor {
+    let full = matches!(replay, Replay::Full);
+    assert_eq!(pins, if full { 3 } else { 1 });
+    if full {
         assert_eq!(graph.constraints().len(), 3 * before);
     }
     for bits in 0..32 {
@@ -297,12 +305,17 @@ fn every_two_equation_relation() -> Result<(), Error> {
     ] {
         let mut counts = (0, 0);
         for (&table, &equations) in &relations {
-            let (answers, uses) = observations(false, false, equations, encoding, None)?;
-            for (factor, simplify) in [(true, false), (false, true), (true, true)] {
-                let (actual, _) = observations(factor, simplify, equations, encoding, Some(&uses))?;
+            let (answers, uses) = observations(Replay::Full, false, equations, encoding, None)?;
+            for (replay, simplify) in [
+                (Replay::Factored, false),
+                (Replay::Full, true),
+                (Replay::Factored, true),
+                (Replay::Summarized, true),
+            ] {
+                let (actual, _) = observations(replay, simplify, equations, encoding, Some(&uses))?;
                 assert_eq!(
                     actual, answers,
-                    "{encoding:?} {equations:?} {factor} {simplify}"
+                    "{encoding:?} {equations:?} {replay:?} {simplify}"
                 );
             }
             assert_eq!(answers[0].is_none(), table != 0);
@@ -405,14 +418,15 @@ fn replacing_a_union_endpoint_with_an_unknown_admits_two_pure_callbacks() -> Res
 fn simultaneous_violations_identify_a_causal_use() -> Result<(), Error> {
     // H = ∅ and A = C ∪ B. Either use alone can contradict this relation.
     let equations = [(0, 8), (2, 1 | 4)];
-    for (factor, simplify) in [(false, false), (true, false), (false, true), (true, true)] {
-        let (answers, uses) = observations(
-            factor,
-            simplify,
-            equations,
-            Encoding::WrappedCallbacks,
-            None,
-        )?;
+    for (mode, simplify) in [
+        (Replay::Full, false),
+        (Replay::Factored, false),
+        (Replay::Full, true),
+        (Replay::Factored, true),
+        (Replay::Summarized, true),
+    ] {
+        let (answers, uses) =
+            observations(mode, simplify, equations, Encoding::WrappedCallbacks, None)?;
         for bits in 0..32 {
             let c = bits & 1;
             let violates = |offset: usize| {
@@ -447,7 +461,7 @@ fn simultaneous_violations_identify_a_causal_use() -> Result<(), Error> {
             }
             if bits == 0b01100 {
                 println!(
-                    "factor={factor} simplify={simplify} primary={:?} use={i}",
+                    "mode={mode:?} simplify={simplify} primary={:?} use={i}",
                     proof.primary.span
                 );
             }

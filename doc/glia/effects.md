@@ -173,8 +173,9 @@ at most 3.5 MiB. Solver scratch exists only after growth stops and
 reserves its three buffers once. Single pushes use the pinned Rust vector
 growth policy. A 32-bit mask admits 32 distinct labels. Each owns a
 20-byte header and at most 256 bytes of identifier text including the
-argument. The mandatory label and first step reserve 256 + 184 bytes.
-At most 16 steps occupy 2,944 bytes, plus up to 1,472 bytes of old storage
+argument. With [projection evidence](#derived-inclusions-2c5a) the mandatory
+label and first step reserve 256 + 208 bytes. At most 16 steps occupy
+3,328 bytes, plus up to 1,664 bytes of old storage
 during growth. Rollback may retain the 16 KiB pin table capacity. The
 additional four bytes per solver row cost at most 256 KiB during solving.
 The solver releases its scratch on return. A returned conflict keeps its
@@ -358,13 +359,13 @@ and [scheme correspondence](schemes.md#logical-joins-and-physical-rows-2c4).
 
 ### Construction boundary
 
-Keep factoring enabled on `Graph::default()`. I recommend using
+[Scheme replay](schemes.md) defaults to factoring and bounded projection.
+The caller still selects the union constructor. I recommend using
 [`Transaction::join`](../../glia/frontend/src/types/schemes/joins.rs)
 by default for accumulating already checked effects when the caller
 can preserve the source occurrences separately. Keep the existing
 `Transaction::union` wherever the caller requires a binary expression.
-No existing caller silently changes policy. `Graph::reference()` with
-`union` gives the original unsimplified full replay.
+`Graph::reference()` with `union` gives the original unsimplified full replay.
 
 | Constructor | Use | Physical result |
 |---|---|---|
@@ -438,3 +439,33 @@ step. [Pin regressions](../../glia/frontend/tests/pins.rs) cover `q h`,
 `q w`, aliases, long paths, joint and alternative pins. [Allocation
 tests](../../glia/frontend/tests/conflict_allocation.rs) cover the mandatory
 root, optional growth and failure to save a join after row construction.
+
+## Derived inclusions (2c.5a)
+
+[Bounded projection](schemes.md#connected-private-witnesses-2c5a)
+can replace a replay block with inclusions. A generated equality or
+union carries the origin of the highest numbered equation in its
+selected support. That site identifies a contributing premise. It
+does not assert that the source wrote the generated expression.
+
+`ReplayEvidence::derivation` records the generating instance, inclusion
+ordinal and all immediate supporting equation ordinals. The enclosing
+replay still owns the binding, original declaration and use sites.
+`Step::derived` distinguishes generated steps, including union steps
+that have no equality of their own. `required` still names a real
+fixed operation. The solver copies the typed label, current site,
+selected replay and explicit pin before optional explanation growth.
+The first step grew from 184 to 208 bytes on wasm32. The solver keeps
+the same work and evidence limits.
+
+A rolled-back use leaves owned sites and descriptive occurrence IDs.
+It cannot provide a live correspondence view after rollback. For
+committed declarations, follow the premise mask through the original
+plan. Alternative valid proofs can select different premises. The
+solver never tries to reconstruct a complete proof tree on rejection.
+
+[Allocation controls](../../glia/frontend/tests/conflict_allocation.rs)
+exercise the first decisive budget and failed optional growth after a
+prior pin on A and a current match on B. [Correspondence controls](../../glia/frontend/tests/projection.rs)
+also cover a pinned wrapper around a projected child and a conflicting
+unused declaration over a weak alias.
