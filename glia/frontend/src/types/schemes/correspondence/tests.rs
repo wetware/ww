@@ -222,6 +222,7 @@ fn nested_holes_preserve_source_order_and_alias_identity() -> Result<(), Error> 
         (false, Graph::factoring()),
         (false, Graph::summarizing()),
         (false, Graph::default()),
+        (false, Graph::endpoints()),
     ] {
         let mut work = 100_000;
         let mut tx = graph.begin(&mut work)?;

@@ -9,9 +9,11 @@ does not change how a caller [builds a union](effects.md#construction-boundary).
 | `Graph::factoring()` | [Independent private components](#exact-private-component-factoring-2c3) only. |
 | `Graph::summarizing()` | Factoring followed by [bounded projection](#connected-private-witnesses-2c5a) only. |
 | `Graph::default()` or `Graph::covering()` | Factoring and bounded projection, then [ordered covering prefixes](#ordered-covering-prefixes-2c5b1) when projection declines. |
+| `Graph::endpoints()` | Opt in to [pinned endpoints](#pinned-endpoints) after the covering-prefix check declines. |
 
-See the [2c.5a comparison](projection-measurements.md) and
-[covering-prefix measurements](prefix-measurements.md) for costs and limits.
+See the [projection](projection-measurements.md),
+[covering-prefix](prefix-measurements.md) and
+[endpoint measurements](endpoint-measurements.md) for costs and limits.
 
 Checkpoint 2c.2 of [#866](https://github.com/wetware/ww/issues/866) implements
 [freezing and instantiation](../../glia/frontend/src/types/schemes.rs) for
@@ -722,3 +724,103 @@ local row and one write per omission. Early rejection needs only the
 entry step. Each scratch entry uses two bytes on wasm32. Each installed
 omission uses four bytes within the existing aggregate cap. See the
 [measured work, storage and remaining limits](prefix-measurements.md).
+
+## Pinned endpoints
+
+Checkpoint 2c.5b.2 adds [an opt-in check](../../glia/frontend/src/types/schemes/endpoint.rs)
+after capture discovery, factoring, projection and ordered covering.
+The original declaration stays in the graph for checking at commit,
+even if nobody instantiates the binding.
+
+### Eligibility and replay
+
+Consider a binary result R with a direct explicit purity equation
+R = E. E is the last local row, a new fixed empty created by the pin.
+R immediately precedes E. The check requires fixed empty evaluation,
+at least one frozen arrow and R as the only local latent row exposed
+by frozen arrows. It accepts no previous omissions in this plan.
+
+Each input is an older fixed empty or the result of a private child
+use. There must be one or two such uses. The same child can occupy
+both positions. A child can be called through an alias.
+
+- The child uses account for **every** local row before R, one binary
+  result each, and every equation before the final pin, one explicit
+  pin each. Check the use bases, intervals, declaration plans and
+  actual equation endpoints. Each child result must occur in R.
+- Each child has two fixed empty inputs older than its own fixed
+  empty pin anchor. That anchor predates the enclosing declaration.
+  The child can itself be a certified endpoint. A generated inclusion
+  cannot serve as this certificate.
+- The frozen list must contain all the nonconstant local rows. Capture
+  discovery follows late refinements through older types and both
+  operands of captured unions. A captured result therefore fails the
+  count check. Extra edges, exported children, unknown inputs and
+  unsupported shapes retain ordinary replay.
+
+Keep R and its pin in the plan. Omit the child rows and child equations.
+For each use, allocate a **fresh binary** with R's original origin.
+Retain each fixed input. Replace each removed input by its first fixed
+empty leaf. Replay the original explicit pin against E at its original
+site. The two ordered input roles remain distinct even if both now
+point to one leaf. No new constant or pin anchor is allocated.
+
+### Joint solutions and first reasons
+
+For each label, every removed child is the union of two empty sets.
+It has exactly one value and satisfies its own pin. Restrict any full
+solution to the surviving rows. Both inputs to the new binary have
+the same values as before. Conversely extend a reduced solution by
+assigning empty to each removed child. The private children have no
+other edges. Induction through certified child uses gives the same
+extension for all descendants. The argument applies independently to
+every use, every shared exterior assignment and every future label.
+Subsequent equations on surviving rows preserve this equivalence.
+
+The solver seeds **all** absent constants before draining pending rows
+in LIFO order. E is newer than every child anchor, fixed input and
+replacement leaf. Only processing one of those older seeds could start
+an internal upward derivation at R. The solver processes E first and
+its equality excludes R. If a caller already excluded R, first-reason
+selection retains the caller's cause in both graphs. A downward step
+from R can only visit private children or already seeded empties. It
+cannot change an exterior reason, trigger a positive operation conflict
+or return a new cause to R. Skipping those steps preserves the order
+of surviving work, including competing proofs on other uses.
+
+Consequently the same equations contribute to the selected proof in
+the same relative order. The newest match, newest replay and selected
+pin remain separately identifiable. Distinct causal pins still set
+`Pin::multiple`, even at identical spans. Operations retain their
+origins and typed labels. The persistent pin participates in each new
+label check. Revisit this proof before changing seed order, scheduling
+or first-reason selection in [the solver](../../glia/frontend/src/types/effects.rs).
+The [three-definition counterexample](../../glia/frontend/tests/endpoint_oracle.rs)
+shows why folding R into a constant fails. An initially absent constant
+already has a reason and loses both the pin and its replay instance.
+
+### Correspondence and failure
+
+`Transaction::inspect` shows the physical expression.
+`Transaction::derived_union` marks the rebuilt binary, including on an
+ordinary enclosing replay. `Correspondence::endpoint` reports the
+original and fresh result and both ordered substitutions for the use
+that performed the rewrite. Each operand records its original handle,
+fixed replacement and optional child instance. Follow `nested` through
+an ordinary wrapper to the child that introduced the rewrite.
+
+`visit` still reports removed rows and obligations at their original
+positions. `row_slot` returns `Slot::Removed` for a removed child.
+`trace` maps the retained pin past earlier omissions and follows the
+original child use for a skipped pin. Traverse `nested` and `joins`
+to recover deeper paths, including empty call ranges and repetitions.
+Each path starts at the particular caller. No expanded history is stored.
+
+The plan reuses the four-byte reduction field. A zero-based projection
+index fits in 16 bits because each summary owns at least one of the
+65,536 frozen row slots. Each removed child costs two omission indices.
+The planner charges the guard, scans and writes. Replay charges both
+operand lookups. Capacity refusal leaves the plan intact. Work or
+allocation failure aborts the transaction. Existing marks restore
+omissions, bindings, uses, joins, rows and equations together. Birth
+checks reject discarded IDs after retry.

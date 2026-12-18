@@ -241,6 +241,7 @@ fn pin_survives_writer_replay_and_truncation() -> Result<(), Error> {
             Graph::factoring,
             Graph::summarizing,
             Graph::default,
+            Graph::endpoints,
         ] {
             for mode in [
                 Construction::Original,
@@ -269,6 +270,7 @@ fn multiple_distinguishes_joint_pins_from_alternative_derivations() -> Result<()
                     Graph::factoring(),
                     Graph::summarizing(),
                     Graph::default(),
+                    Graph::endpoints(),
                 ] {
                     let mut tx = graph.begin(&mut work)?;
                     let start = tx.declaration()?;

@@ -361,6 +361,9 @@ and [scheme correspondence](schemes.md#logical-joins-and-physical-rows-2c4).
 
 [Scheme replay](schemes.md) defaults to factoring, bounded projection
 and [ordered covering prefixes](schemes.md#ordered-covering-prefixes-2c5b1).
+`Graph::endpoints()` additionally permits [rebuilding a pinned binary](schemes.md#pinned-endpoints)
+with fixed inputs when replaying a certified scheme. Use
+`Correspondence::endpoint` for the original operand roles.
 The caller still selects the union constructor. I recommend using
 [`Transaction::join`](../../glia/frontend/src/types/schemes/joins.rs)
 by default for accumulating already checked effects when the caller

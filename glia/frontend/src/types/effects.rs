@@ -513,6 +513,9 @@ impl<'a> Solver<'a> {
     // processing. Before changing any of them, revisit the proof in
     // doc/glia/schemes.md#exactness-and-causal-order and the regression
     // equivalent_cover_changes_the_selected_replay in tests/prefix_oracle.rs.
+    // Pinned endpoints also depend on seeding every absent constant before
+    // draining the newest seed first. See doc/glia/schemes.md#pinned-endpoints
+    // and tests/endpoint_oracle.rs for competing reasons.
     fn watch(&mut self, a: u32, b: u32, watch: Watch) -> Result<(), Error> {
         for index in [a, b] {
             let head = &mut self.state[index as usize].head;

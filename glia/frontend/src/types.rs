@@ -8,9 +8,9 @@ pub use effects::{
     MAX_LABELS, MAX_LABEL_BYTES, MAX_ROWS,
 };
 pub use schemes::{
-    BindingId, Correspondence, Declaration, Derivation, Identity, Initializer, Instance,
-    InstanceId, Join, JoinOperand, JoinSource, Mapping, Obligation, ReplayEvidence, SchemeStats,
-    Slot,
+    BindingId, Correspondence, Declaration, Derivation, Endpoint, EndpointOperand, Identity,
+    Initializer, Instance, InstanceId, Join, JoinOperand, JoinSource, Mapping, Obligation,
+    ReplayEvidence, SchemeStats, Slot,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -122,6 +122,7 @@ enum ReplayPolicy {
     Projection,
     #[default]
     Covering,
+    Endpoints,
 }
 
 /// A graph keeps one replay policy for its lifetime. The default factors
@@ -168,6 +169,14 @@ impl Graph {
     pub fn covering() -> Self {
         Self {
             replay: ReplayPolicy::Covering,
+            ..Self::default()
+        }
+    }
+
+    /// Opt in to private descendant removal after ordered covering declines.
+    pub fn endpoints() -> Self {
+        Self {
+            replay: ReplayPolicy::Endpoints,
             ..Self::default()
         }
     }

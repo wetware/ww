@@ -209,7 +209,7 @@ impl Graph {
 }
 
 impl Store {
-    fn declaration(&self, usage: &Use) -> Result<&Binding, Error> {
+    pub(super) fn declaration(&self, usage: &Use) -> Result<&Binding, Error> {
         let binding = self.binding(self.binding(usage.instance.binding)?.original)?;
         let count = binding.plan.as_ref().map_or(0, |p| self.emitted(p));
         if count != usage.equalities.len() {
@@ -264,6 +264,39 @@ impl<'g> Correspondence<'g, '_> {
         Ok(())
     }
 
+    /// Recover both operand roles without expanding any child history.
+    pub fn endpoint(&mut self) -> Result<Option<super::Endpoint>, Error> {
+        let Some(plan) = &self.declaration.plan else {
+            return Ok(None);
+        };
+        if plan.reduction != super::Reduction::Endpoint {
+            return Ok(None);
+        }
+        charge(self.work, 3)?;
+        let store = &self.graph.schemes;
+        let original = store.rows[plan.rows.start];
+        let fresh = self.usage.bases.rows as usize;
+        let inputs = self.graph.rows[original.index as usize]
+            .operands()
+            .ok_or(Error::InvalidHandle)?;
+        Ok(Some(super::Endpoint {
+            original,
+            fresh: self.graph.rows[fresh].handle(fresh),
+            operands: inputs.map(|i| {
+                let original = self.graph.rows[i].handle(i);
+                super::EndpointOperand {
+                    original,
+                    replacement: self.graph.endpoint_leaf(original),
+                    child: plan.local_rows.contains(&i).then(|| {
+                        store.uses[plan.nested.start as usize + (i - plan.local_rows.start)]
+                            .instance
+                            .id
+                    }),
+                }
+            }),
+        }))
+    }
+
     /// Visit the physical inclusions replacing this plan's obligations.
     /// Each premise bit indexes the original order in visit() and trace().
     pub fn projections(
@@ -274,7 +307,7 @@ impl<'g> Correspondence<'g, '_> {
             .declaration
             .plan
             .as_ref()
-            .is_some_and(|p| p.summary.is_some())
+            .is_some_and(|p| matches!(p.reduction, super::Reduction::Projection(_)))
         {
             charge(self.work, self.usage.equalities.len())?;
             for i in self.usage.equalities.clone() {
@@ -461,7 +494,7 @@ impl<'g> Correspondence<'g, '_> {
                 let inner = binding.plan.as_ref().ok_or(Error::InvalidHandle)?;
                 // A summary is many-to-many. The emitted obligation names
                 // the child use and exact premises. Never invert its rank.
-                if inner.summary.is_some() {
+                if matches!(inner.reduction, super::Reduction::Projection(_)) {
                     break;
                 }
                 if inner.equalities.end > child.equalities.start {

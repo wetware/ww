@@ -56,8 +56,10 @@ impl Store {
     }
 
     pub(super) fn summary(&self, plan: &Plan) -> Option<&Summary> {
-        plan.summary
-            .map(|id| &self.summaries[id.get() as usize - 1])
+        match plan.reduction {
+            super::Reduction::Projection(index) => Some(&self.summaries[index as usize]),
+            _ => None,
+        }
     }
 
     pub(super) fn emitted(&self, plan: &Plan) -> usize {
@@ -216,7 +218,8 @@ impl Transaction<'_> {
         self.graph.derivation(self.equalities.checked_add(index)?)
     }
 
-    /// Distinguish a generated inclusion's union from a source expression.
+    /// True for generated inclusion unions and rebuilt pinned endpoints.
+    /// Inspect the source operands through the corresponding declaration.
     pub fn derived_union(&mut self, row: Row) -> Result<bool, Error> {
         self.attempt(|tx| {
             tx.step()?;
@@ -322,8 +325,10 @@ impl Transaction<'_> {
             split,
             end: store.omitted.len() as u32,
         };
+        const { assert!(MAX_ROWS <= u16::MAX as usize + 1) };
+        let index = u16::try_from(store.summaries.len()).map_err(|_| Error::SchemeLimit)?;
         push(&mut store.summaries, summary)?;
-        plan.summary = std::num::NonZeroU32::new(store.summaries.len() as u32);
+        plan.reduction = super::Reduction::Projection(index);
         self.stats.summaries += 1;
         self.stats.summary_interface = self.stats.summary_interface.max(block.size as u32);
         Ok(true)

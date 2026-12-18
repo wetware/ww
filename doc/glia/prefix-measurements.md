@@ -10,7 +10,7 @@ on a broader workload would require reassessment.
 The [algorithm and proof](schemes.md#ordered-covering-prefixes-2c5b1)
 apply to hand-built graph judgments. Production qualification remains
 open, including integrated source inference and end-to-end P3 resource
-measurements. The 492-byte endpoint transformation remains separate.
+measurements. The [492-byte endpoint experiment](endpoint-measurements.md) remains opt-in.
 Independent-definition planning remains quadratic.
 
 ## Replay
@@ -23,8 +23,9 @@ python3 tests/glia/measure.py > prefix.csv
 ```
 
 [The script](../../tests/glia/measure.py) runs the serial native probe
-and the ordinary Cell suite from one invocation. It pairs 60 samples
-by fixture and mode and checks every graph counter. The [first five
+and the ordinary Cell suite from one invocation. This campaign paired 60 samples
+by fixture and mode and checked every graph counter. The current script adds
+ten samples in mode I. The [first five
 modes](projection-measurements.md#replay) remain independent. A and C
 use full replay. B and D use factoring. E explicitly calls
 `Graph::summarizing()` for bounded projection without covering. H calls

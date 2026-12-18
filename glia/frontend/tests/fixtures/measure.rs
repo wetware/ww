@@ -9,6 +9,7 @@ pub fn graph(mode: u8) -> Graph {
         b'B' | b'D' => Graph::factoring(),
         b'E' => Graph::summarizing(),
         b'H' => Graph::default(),
+        b'I' => Graph::endpoints(),
         _ => panic!("unknown graph policy"),
     }
 }
@@ -71,7 +72,9 @@ impl fmt::Display for Sample {
                 "planning={},classification={},scratch={},replay_work={},removed_rows={},removed_equalities={},",
                 "summaries={},summary_interface={},summary_work={},summary_replay={},summary_fallbacks={},",
                 "prefix_attempts={},prefix_fallbacks={},prefix_plans={},prefix_work={},",
-                "prefix_declined_work={},prefix_bytes={}"
+                "prefix_declined_work={},prefix_bytes={},",
+                "endpoint_attempts={},endpoint_fallbacks={},endpoint_plans={},endpoint_work={},",
+                "endpoint_declined_work={},endpoint_bytes={},endpoint_replay={}"
             ),
             self.work,
             self.depth,
@@ -101,6 +104,13 @@ impl fmt::Display for Sample {
             s.prefix_work,
             s.prefix_declined_work,
             s.prefix_bytes,
+            s.endpoint_attempts,
+            s.endpoint_fallbacks,
+            s.endpoint_plans,
+            s.endpoint_work,
+            s.endpoint_declined_work,
+            s.endpoint_bytes,
+            s.endpoint_replay,
         )
     }
 }
