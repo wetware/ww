@@ -1,0 +1,2 @@
+let id x = x
+let main () = let f = id id in let _ = f 1 in f ()

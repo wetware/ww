@@ -400,9 +400,6 @@ fn checked_forms_beyond_unary_ir_are_unsupported_even_when_unused() {
     }
 }
 
-#[path = "../../tests/fixtures/faults.rs"]
-mod faults;
-
 #[test]
 fn every_work_cutoff_and_failed_reservation_leave_the_analysis_reusable() {
     for source in [UNIT, IDENTITY, MERGED] {
