@@ -213,6 +213,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add test coverage for package-bound supervisor launch and delegation of an
+  image-bound Executor. Document the proposed application launch contract (#1059).
 - Add an on-demand two-Host fixture for authenticated remote Cell execution,
   result capability delegation, and Process ownership cleanup.
 - Add a test-only ARM64 bootstrap for fresh installs without Python.

@@ -4,44 +4,11 @@ use membrane::{membrane_with_guarded_handoff, Allowlist, MethodProfile};
 use system::system_capnp::{executor, membrane as graft};
 
 use super::{check_worker, failed, Membrane};
-use crate::{result_capnp::result_sink, RESULT_SINK};
+use crate::{job_result::JobResult, result_capnp::result_sink, RESULT_SINK};
 
-struct JobResult {
-    token: Vec<u8>,
-    calls: Rc<Cell<usize>>,
-}
-
-impl result_sink::Server for JobResult {
-    async fn submit(
-        self: Rc<Self>,
-        params: result_sink::SubmitParams,
-        _: result_sink::SubmitResults,
-    ) -> capnp::Result<()> {
-        self.calls.set(self.calls.get() + 1);
-        let params = params.get()?;
-        if self.calls.get() != 1 || params.get_token()? != self.token || params.get_value() != 78 {
-            return Err(failed(format!(
-                "unexpected result submission: count={}, token_matches={}, value={}",
-                self.calls.get(),
-                params.get_token()? == self.token,
-                params.get_value()
-            )));
-        }
-        Ok(())
-    }
-
-    async fn unrelated(
-        self: Rc<Self>,
-        _: result_sink::UnrelatedParams,
-        _: result_sink::UnrelatedResults,
-    ) -> capnp::Result<()> {
-        Ok(())
-    }
-}
-
-struct JobGrant {
-    peer: Vec<u8>,
-    sink: Option<result_sink::Client>,
+pub(super) struct JobGrant {
+    pub(super) peer: Vec<u8>,
+    pub(super) sink: Option<result_sink::Client>,
 }
 
 impl graft::Server for JobGrant {

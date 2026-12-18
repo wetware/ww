@@ -197,3 +197,78 @@ An Anchor that must keep a Cell alive after its submitter disconnects needs
 to hold its own owning `Process` reference independently of the submitter's
 vat. A derived stream, an exit observation or instance metadata carries no
 ownership.
+
+## Package-bound supervisor provisioning
+
+The [application launch contract](../../../doc/application-launch.md) describes
+the approved stock design. This fixture uses test PID0.
+
+The `package_bound_supervisor` test covers checkpoint 1 of
+[wetware/ww#1059](https://github.com/wetware/ww/issues/1059).
+Select that test by adding `package_bound_supervisor` before `--` in the
+Cargo command above. The native harness imports two UnixFS packages into
+the disposable Kubo daemon and boots a single Host. The packages contain
+identical `main.wasm` bytes and different sibling workers. The harness
+checks distinct root and worker CIDs and a shared executable file CID.
+
+Test PID0 is the trusted launching parent. It compares the requested
+recipient, immutable package root CID and entry point with the provisioned
+tuple for package A before it constructs the supervisor's `Membrane`.
+The harness supplies the recipient for the test. The test does not perform
+recipient authentication. The root CID identifies the package tree.
+The UnixFS file CID identifies its executable file object.
+`Executor.bytecodeCid` identifies the loaded bytes as a CIDv1/raw/BLAKE3-256
+value. Matching executable bytes across roots does not authorize package B.
+
+For package A, test PID0 supplies the checked package root as configuration
+and explicitly grants `Runtime`. The ordinary Rust supervisor reads the
+sibling via WASI at `/ipfs/<root>/worker.wasm`, calls `Runtime.load` and
+spawns through the returned `Executor`. The supervisor retains the owning
+`Process` through stdout EOF and `Process.wait`. It checks the exact
+bytes `remote worker\x00\xff\n` and exit status 37. The test also
+rejects package B before grant construction and exercises the supervisor
+with `Runtime` withheld. That supervisor still reads the sibling and reports
+the absent grant before calling `Runtime.load`. The harness observes exactly
+three launches across the cases, two supervisors and one worker.
+
+The checked tuple controls launch grant selection. The shared pinset cache
+can still serve other available content by known CID. A path or package CID
+carries no launch permission. `Runtime.load` accepts compatible component
+bytes from any source available to the supervisor. An image-bound
+`Executor` permits spawns of one loaded component. Checkpoint 2 exercises service authority and delegation to a stand-in.
+
+## Supervisor authority delegation
+
+`package_supervisor_delegation` covers checkpoint 2 of
+[wetware/ww#1059](https://github.com/wetware/ww/issues/1059).
+It uses the same package grant selection as checkpoint 1. Package A now
+contains the callback worker as `worker.wasm`. The harness computes the
+expected worker bytecode CID from that artifact before booting the Host.
+
+| Parent | Child | Bootstrap built by the parent | Process owner |
+| --- | --- | --- | --- |
+| Test PID0 | Supervisor | Peer ID, general `Runtime`, and a `ResultSink` restricted to `submit` | PID0 through supervisor stdout and wait |
+| Supervisor | Anchor stand-in | Peer ID and the selected subset of the worker `Executor` and restricted `ResultSink` | Supervisor through stand-in stdout EOF and wait |
+| Anchor stand-in | Worker | Peer ID and the restricted `ResultSink` when supplied | Stand-in through worker stdout EOF and wait |
+
+The supervisor reads and loads the sibling worker, then starts a separate
+ordinary Cell in the stand-in role of `main.wasm`. The stand-in verifies
+`Executor.bytecodeCid` before spawning. Both the stand-in and callback worker
+check that their bootstrap omits `Runtime`. The worker requires
+`PermissionDenied` from `ResultSink.unrelated`, then successfully calls
+`ResultSink.submit` and exits with status 37. PID0 verifies exactly one
+submission with the expected token and result 78.
+
+The supervisor runs two additional stand-ins. With only the `Executor`,
+the stand-in launches the worker, which reports the absent service and
+exits with status 38. With only the service, the stand-in reports the
+missing `Executor` and cannot spawn. The harness observes six launches
+across the cases, one supervisor, three stand-ins and two workers.
+
+Each holder can forward its capability references. The supervisor could
+delegate its general `Runtime`. The fixture gives the stand-in only the
+image-bound worker `Executor` for execution. The stand-in can forward that
+`Executor` or spawn its image repeatedly. The worker receives only the
+restricted service, and forwarding the service preserves the method policy
+at PID0. Package grant selection governs supervisor admission. The known-CID
+filesystem and general `Runtime.load` retain the scope described above.

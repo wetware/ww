@@ -418,3 +418,97 @@ async fn observed_checkpoint(mode: Checkpoint) {
     .expect("remote Executor checkpoint timed out")
     .expect("remote Executor checkpoint failed");
 }
+
+#[tokio::test]
+#[ignore = "requires make remote-executor-probes and a disposable Kubo API; see tests/fixtures/remote-executor/README.md"]
+async fn package_bound_supervisor() {
+    observed_supervisor("worker.wasm", None, 3).await;
+}
+
+#[tokio::test]
+#[ignore = "requires make remote-executor-probes and a disposable Kubo API; see tests/fixtures/remote-executor/README.md"]
+async fn package_supervisor_delegation() {
+    let worker = fs::read("target/remote-executor/callback-worker.wasm")
+        .expect("run make remote-executor-probes first");
+    let worker_cid = cell::routing_key::derive(&worker).to_string();
+    // One supervisor, three stand-ins and two workers.
+    observed_supervisor("callback-worker.wasm", Some(worker_cid), 6).await;
+}
+
+async fn observed_supervisor(worker: &str, delegation_worker_cid: Option<String>, expected: usize) {
+    let launches = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(CountLaunches(launches.clone()));
+    let _trace = tracing::subscriber::set_default(subscriber);
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        LocalSet::new().run_until(supervisor_checkpoint(worker, delegation_worker_cid)),
+    )
+    .await
+    .expect("supervisor checkpoint timed out")
+    .expect("supervisor checkpoint failed");
+
+    assert_eq!(launches.load(Ordering::Relaxed), expected);
+}
+
+async fn supervisor_checkpoint(worker: &str, delegation_worker_cid: Option<String>) -> Result<()> {
+    let backend = fixture_backend()?;
+    let main = fs::read("target/remote-executor/probe.wasm")
+        .context("run make remote-executor-probes first")?;
+    let bytecode_cid = cell::routing_key::derive(&main).to_string();
+    let mut packages = Vec::new();
+    for worker in [worker, "lifetime-worker.wasm"] {
+        let package = tempfile::tempdir()?;
+        fs::write(package.path().join("main.wasm"), &main)?;
+        fs::copy(
+            Path::new("target/remote-executor").join(worker),
+            package.path().join("worker.wasm"),
+        )?;
+        let root = backend.add_dir(package.path()).await?;
+        let entries = backend.ls(&format!("/ipfs/{root}")).await?;
+        let file_cid = |name| {
+            entries
+                .iter()
+                .find(|entry| entry.name == name && entry.entry_type == 2)
+                .map(|entry| entry.hash.clone())
+                .with_context(|| format!("package {root} lacks file {name}"))
+        };
+        let main_cid = file_cid("main.wasm")?;
+        let worker_cid = file_cid("worker.wasm")?;
+        packages.push((root, main_cid, worker_cid));
+    }
+
+    let [(root_a, main_a, worker_a), (root_b, main_b, worker_b)] = packages.as_slice() else {
+        unreachable!("fixture imports two packages");
+    };
+    assert_ne!(root_a, root_b);
+    assert_eq!(main_a, main_b);
+    assert_ne!(main_a, &bytecode_cid);
+    assert_ne!(worker_a, worker_b);
+
+    let launch =
+        |root| json!({"recipient": "fixture-recipient", "root": root, "entry": "main.wasm"});
+    let boot = image(
+        json!({
+            "role": "supervisor",
+            "provisioned": launch(root_a),
+            "substituted": launch(root_b),
+            "bytecode_cid": bytecode_cid,
+            "delegation_worker_cid": delegation_worker_cid,
+        }),
+        None,
+    )?;
+
+    let (_stop, terminate) = watch::channel(());
+    let outcome = run_host(
+        SigningKey::from_bytes(&[59; 32]),
+        boot.path(),
+        backend,
+        None,
+        terminate,
+        None,
+    )
+    .await?;
+    assert_eq!(outcome, kernel::Outcome::Exited(0));
+    println!("package roots {root_a} and {root_b} share file {main_a} (bytecode {bytecode_cid})");
+    Ok(())
+}
