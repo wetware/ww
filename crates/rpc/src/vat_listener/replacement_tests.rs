@@ -5,7 +5,7 @@ use capnp::traits::HasTypeId;
 use libp2p::swarm::SwarmEvent;
 use tokio::sync::watch;
 
-const SERVICE: &str = "epoch-replacement";
+const SERVICE: &str = "command";
 
 async fn publish(
     listener: system_capnp::vat_listener::Client,
@@ -236,6 +236,27 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
             };
             let (owner, ready) = bind(0).unwrap();
             assert!(bind(0).is_err());
+            let (command_key, command_signer) = crate::graft::terminal_test_signer(fixed.clone());
+            let commands = network
+                .vat_listener(
+                    server.clone(),
+                    EpochGuard {
+                        issued_seq: 0,
+                        receiver: rx.clone(),
+                    },
+                )
+                .with_command_gate(Some(ready.clone()));
+            publish(
+                capnp_rpc::new_client(commands),
+                authority::membrane_client(fixed.receiver.clone(), b"command"),
+                &command_key,
+            )
+            .await;
+            let early = connect(&mut dial, peer, &command_signer)
+                .await
+                .err()
+                .expect("unready command");
+            assert_eq!(early.kind, capnp::ErrorKind::Disconnected);
             assert_ne!(crate::vat_protocol("terminal").unwrap().as_ref(), PROTOCOL);
             assert_ne!(
                 crate::stream_protocol("terminal").unwrap().as_ref(),
@@ -248,6 +269,16 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
                 capnp::ErrorKind::Disconnected
             );
             ready.kernel_ready().unwrap();
+            let (mut denied, command) =
+                open_terminal(&mut dial, peer, crate::vat_protocol(SERVICE).unwrap()).await;
+            assert!(login(&command, &signer).await.unwrap().is_none());
+            let _ = denied.shutdown_and_join().await.unwrap();
+            let (mut command, session) = connect(&mut dial, peer, &command_signer).await.unwrap();
+            session.graft_request().send().promise.await.unwrap();
+            command.shutdown_and_join().await.unwrap().unwrap();
+            while network.vat_budget.active() != 0 {
+                tokio::task::yield_now().await;
+            }
             let (first, original) = open_terminal(&mut dial, peer, protocol.clone()).await;
             let session = login(&original, &signer)
                 .await
@@ -276,11 +307,18 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
             assert!(bind(0).is_err());
             let (successor, ready) = bind(1).unwrap();
             ready.kernel_ready().unwrap();
-            let (pending, _terminal) = open_terminal(&mut dial, peer, protocol).await;
+            let (pending, _terminal) = open_terminal(&mut dial, peer, protocol.clone()).await;
             while network.vat_budget.active() == 0 {
                 tokio::task::yield_now().await;
             }
+            // The final value stays authoritative after the sender closes,
+            // just as it does for EpochGuard::fixed.
+            drop(tx);
+            let (fixed_rpc, terminal) = open_terminal(&mut dial, peer, protocol).await;
+            assert!(login(&terminal, &signer).await.unwrap().is_some());
+            assert_eq!(network.vat_budget.active(), 2);
             successor.shutdown().await.unwrap();
+            let _ = fixed_rpc.await.unwrap();
             assert_eq!(network.vat_budget.active(), 0);
             let _ = pending.await.unwrap();
         }),

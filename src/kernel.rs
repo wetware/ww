@@ -390,13 +390,25 @@ impl Drop for RootRpcOwner {
 }
 
 impl UnboundRootRpc {
-    fn bind(mut self, driver: rpc::managed_rpc::ManagedRpc) -> RootRpcOwner {
+    fn bind(
+        mut self,
+        driver: rpc::managed_rpc::ManagedRpc,
+        terminal: Option<rpc::user_terminal::UserTerminal>,
+    ) -> RootRpcOwner {
         let publication = self.0.take().expect("root RPC completion binds once");
         let owner = RootRpcOwner(driver.shutdown_handle());
         tokio::task::spawn_local(rpc::local_tasks::track(async move {
             // Outer Ok proves terminalization even when the protocol failed.
             // Losing this actual join task drops the publisher to Lost.
-            if driver.await.is_ok() {
+            let joined = driver.await;
+            // Deployment waits for this proof even if the generation future
+            // was cancelled. A successor must be able to bind immediately.
+            if let Some(terminal) = terminal {
+                if terminal.shutdown().await.is_err() {
+                    return;
+                }
+            }
+            if joined.is_ok() {
                 publication.cleaned(0);
             }
         }));
@@ -643,7 +655,11 @@ impl Generation {
         // admits no streams until the same generation commits readiness.
         let (extras, user_terminal) = if prepared.auth_required() {
             let policy = std::rc::Rc::new(std::cell::OnceCell::new());
-            let extras = registration::root_export(readiness_gate.clone(), policy.clone())?;
+            let extras = registration::root_export(
+                readiness_gate.clone(),
+                policy.clone(),
+                effects.origin(),
+            )?;
             let listener = bootstrap.network_state.bind_user_terminal(
                 bootstrap.stream_control.clone(),
                 guard.clone(),
@@ -677,7 +693,7 @@ impl Generation {
         let mut cleanup = GenerationCleanup {
             effects,
             proc_abort: proc_task.abort_handle(),
-            rpc: rpc_publication.bind(rpc_system),
+            rpc: rpc_publication.bind(rpc_system, user_terminal),
             readiness_gate: readiness_gate.clone(),
             identity: Some(identity_guard),
         };
@@ -685,6 +701,7 @@ impl Generation {
             joined = &mut proc_task => map_join_outcome(joined),
             changed = terminate_rx.changed() => {
                 if changed.is_ok() {
+                    readiness_gate.clear();
                     cleanup.effects.close();
                     proc_task.abort();
                     let _ = (&mut proc_task).await;
@@ -700,9 +717,6 @@ impl Generation {
         readiness_gate.clear();
         drop(registration_scope);
         cleanup.rpc.shutdown();
-        if let Some(terminal) = user_terminal {
-            terminal.shutdown().await?;
-        }
         let (filesystem_result, rpc_result, effects_result) = tokio::join!(
             filesystem_completion.wait(),
             rpc_completion.wait(),
@@ -894,7 +908,7 @@ mod tests {
                 )),
                 None,
             ));
-            UnboundRootRpc(Some(publication)).bind(rpc)
+            UnboundRootRpc(Some(publication)).bind(rpc, None)
         };
         assert_eq!(bound.state(), rpc::CleanupState::Running);
         drop(local);
@@ -923,7 +937,21 @@ mod tests {
                 let identity = identity_state
                     .publish(test_identity(), 1, root, &terminate_rx)
                     .unwrap();
-                let ready = Arc::new(authority::KernelReadyGate::new(epoch_rx));
+                let ready = Arc::new(authority::KernelReadyGate::new(epoch_rx.clone()));
+                let mut control = libp2p_stream::Behaviour::new().new_control();
+                let protocol = libp2p::StreamProtocol::new(rpc::user_terminal::PROTOCOL);
+                let terminal = rpc::NetworkState::new()
+                    .bind_user_terminal(
+                        control.clone(),
+                        EpochGuard {
+                            issued_seq: 1,
+                            receiver: epoch_rx,
+                        },
+                        ready.clone(),
+                        Default::default(),
+                    )
+                    .unwrap();
+                assert!(control.accept(protocol.clone()).is_err());
                 ready.bind_generation(1);
                 ready.kernel_ready().unwrap();
                 let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
@@ -951,7 +979,8 @@ mod tests {
                         .register()
                         .unwrap(),
                     proc_abort: proc.abort_handle(),
-                    rpc: UnboundRootRpc(Some(rpc_publication)).bind(ManagedRpc::spawn(rpc)),
+                    rpc: UnboundRootRpc(Some(rpc_publication))
+                        .bind(ManagedRpc::spawn(rpc), Some(terminal)),
                     readiness_gate: ready.clone(),
                     identity: Some(identity),
                 };
@@ -967,6 +996,7 @@ mod tests {
                 );
                 assert!(retained.graft_request().send().promise.await.is_err());
                 assert_eq!(rpc_completion.wait().await, Ok(0));
+                assert!(control.accept(protocol).is_ok());
             })
             .await;
     }

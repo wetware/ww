@@ -160,7 +160,8 @@ The Host checks for `/boot/auth.wasm` in the same verified directory as
 `/boot/kernel.wasm` in the effective FHS. An absent entry leaves the user
 Terminal disabled. A directory, symlink or failed lookup fails preparation.
 With a policy file present, the Host supplies a private registrar only in
-PID0's root `Membrane` under `auth.register`. PID0 must complete
+PID0's root `Membrane` under `auth.register`. The registrar checks the
+Host-local invocation origin against PID0's root RPC. PID0 must complete
 [`Registrar.install`](../src/kernel/registration.capnp) before returning
 from `initialize`. The Host calls `PolicyService.ready` on the candidate
 `AuthPolicy` export without sending a credential. The Host checks the
@@ -169,8 +170,11 @@ graft cannot replace the registered policy. PID0 owns the policy Process
 and must exit if the Process fails. Deployment then retires the generation.
 
 The Host reserves `/ww/0.1.0/terminal` for this generation and admits logins
-only after readiness. Each stream receives a single-use Terminal. The
-command service keeps its own protocol and recipient grants.
+only after readiness. Each stream receives a single-use Terminal.
+PID0 can publish the command service during initialization. When the FHS
+selects a policy, the command listener also waits for readiness before
+admitting streams. Command access still requires a separate recipient
+grant. A user session does not confer command access.
 The [policy Cell fixture](../tests/fixtures/policy-cell/README.md) uses
 test PID0 to launch and supervise the policy. Stock PID0 cannot launch the
 policy yet, so selecting one with stock PID0 fails initialization.

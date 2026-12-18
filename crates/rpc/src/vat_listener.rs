@@ -8,7 +8,7 @@
 //! `serveRaw` is the explicit unauthenticated escape hatch. In both modes the
 //! protocol name is a locator only; it never authorizes a recipient.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use crate::managed_rpc::ManagedRpcSystem as RpcSystem;
 use auth::SigningDomain;
@@ -64,6 +64,7 @@ pub struct VatListenerImpl {
     guard: EpochGuard,
     budget: ConnectionBudget,
     login_timeout: Duration,
+    command_gate: Option<Arc<authority::KernelReadyGate>>,
 }
 
 impl crate::NetworkState {
@@ -91,7 +92,16 @@ impl VatListenerImpl {
             guard,
             budget,
             login_timeout: terminal_login_timeout(),
+            command_gate: None,
         }
+    }
+
+    pub(crate) fn with_command_gate(
+        mut self,
+        gate: Option<Arc<authority::KernelReadyGate>>,
+    ) -> Self {
+        self.command_gate = gate;
+        self
     }
 
     pub fn with_budget(mut self, budget: ConnectionBudget) -> Self {
@@ -122,6 +132,7 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
             .to_str()
             .map_err(|e| capnp::Error::failed(e.to_string())));
         let protocol_name = protocol.to_string();
+        let command_gate = self.command_gate.clone().filter(|_| protocol == "command");
         let stream_protocol = pry!(super::vat_protocol(&protocol_name));
 
         let mut control = self.stream_control.clone();
@@ -152,6 +163,11 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                             tracing::warn!(event_code = EventCode::RpcListenerStopped as u16, "vat accept loop ended unexpectedly");
                             break;
                         };
+                        // PID0 publishes during initialize. A selected policy must
+                        // be ready before a command recipient can connect.
+                        if command_gate.as_ref().is_some_and(|gate| !gate.is_ready()) {
+                            continue;
+                        }
                         let connection_id = crate::observability::next_connection_id();
                         let _accept_span = tracing::info_span!(
                             "vat.accept",
@@ -225,6 +241,7 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
             .to_str()
             .map_err(|e| capnp::Error::failed(e.to_string())));
         let protocol_name = protocol.to_string();
+        let command_gate = self.command_gate.clone().filter(|_| protocol == "command");
         let stream_protocol = pry!(super::vat_protocol(&protocol_name));
         let policy = pry!(params.get_policy());
         let authorization = pry!(KeyMethodAuthorization::from_policy(
@@ -264,6 +281,11 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                             tracing::warn!(event_code = EventCode::RpcListenerStopped as u16, "authenticated vat accept loop ended unexpectedly");
                             break;
                         };
+                        // PID0 publishes during initialize. A selected policy must
+                        // be ready before a command recipient can connect.
+                        if command_gate.as_ref().is_some_and(|gate| !gate.is_ready()) {
+                            continue;
+                        }
                         let connection_id = crate::observability::next_connection_id();
                         let _accept_span = tracing::info_span!(
                             "vat.authenticated.accept",

@@ -28,6 +28,7 @@ pub struct KernelReadyGate {
 
 #[derive(Default)]
 struct KernelReadyState {
+    retired_seq: Option<u64>,
     bound_seq: Option<u64>,
     committed_seq: Option<u64>,
     registration: Registration,
@@ -63,6 +64,12 @@ impl KernelReadyGate {
         }
     }
 
+    /// Only a generation selected from an FHS with a policy needs this gate
+    /// on the existing authenticated command listener.
+    pub fn requires_policy(&self) -> bool {
+        self.auth_required
+    }
+
     /// Bind readiness to the authoritative generation used for one local PID0 graft.
     pub fn bind_generation(&self, issued_seq: u64) {
         let mut state = self.state.lock().expect("kernel readiness gate poisoned");
@@ -70,6 +77,7 @@ impl KernelReadyGate {
         // borrow it recursively while a publisher may be waiting.
         if self.generation.is_some_and(|seq| seq != issued_seq)
             || state.bound_seq.is_some_and(|bound| issued_seq < bound)
+            || state.retired_seq.is_some_and(|seq| issued_seq <= seq)
         {
             return;
         }
@@ -87,8 +95,14 @@ impl KernelReadyGate {
     /// Close readiness when the trusted PID0 execution stops.
     pub fn clear(&self) {
         let mut state = self.state.lock().expect("kernel readiness gate poisoned");
+        // An in-flight graft can outlive cancellation until the root RPC
+        // stops. It must not reopen this generation, even before retirement
+        // reaches the epoch channel. Leave a newer binding untouched.
+        state.retired_seq = state.retired_seq.max(self.generation);
         if self.generation.is_none() || self.generation == state.bound_seq {
-            *state = KernelReadyState::default();
+            state.bound_seq = None;
+            state.committed_seq = None;
+            state.registration = Registration::Closed;
         }
     }
 

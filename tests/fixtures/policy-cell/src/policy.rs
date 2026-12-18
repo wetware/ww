@@ -79,7 +79,15 @@ impl auth_policy::Server for Policy {
         let (source, barrier) = self.ready.get().ok_or_else(|| failed("policy not ready"))?;
         let [alice, bob, first, second, third, replacement] = &self.users;
         let key = params.get()?.get_verifying_key()?;
-        // Let Alice retain a live grant while Bob's login stops the policy.
+        // Signal the harness through Alice's existing service, then keep
+        // her second authorization in flight until Bob stops the policy.
+        if self.mode == "exit" && key == second {
+            let response = source.service.open_request().send().promise.await?;
+            let mut write = response.get()?.get_leaf()?.write_request();
+            write.get().set_value(42);
+            write.send().promise.await?;
+            return std::future::pending().await;
+        }
         if self.mode == "exit" && key == third {
             std::process::exit(42);
         }

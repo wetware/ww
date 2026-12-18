@@ -81,8 +81,11 @@ define no production configuration format.
   PID0 receives no registrar and the Host leaves the user Terminal unbound.
   With the file present, missing or invalid registration must fail startup.
   After a valid registration, Alice signs in through the Host listener.
-  Bob's login stops the policy. PID0 exits, the Host clears readiness and
-  the test reacquires the protocol before it tears down the executor.
+  Alice's second login writes a marker to the shared Leaf and waits inside
+  the policy. Bob's login then stops the policy. Neither login receives a
+  session. The Host closes all three streams while both swarms are live.
+  The test checks the retained Stat and Leaf, verifies readiness is clear
+  and reacquires the protocol before executor teardown.
 - Two keys resolve to Alice. A separate boot with the replacement key
   preserves Alice's ID and denies the removed key. Unknown credentials
   and malformed IDs produce no session.

@@ -66,7 +66,8 @@ impl crate::NetworkState {
                 let stream = tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => break,
-                    _ = epochs.wait_for(|epoch| epoch.seq != guard.issued_seq) => break,
+                    // A fixed epoch has no sender. Closure alone does not revoke it.
+                    Ok(_) = epochs.wait_for(|epoch| epoch.seq != guard.issued_seq) => break,
                     Some(outcome) = connections.next(), if !connections.is_empty() => {
                         if outcome == AuthenticatedConnectionOutcome::LoginTimedOut {
                             tracing::warn!(event_code = EventCode::RpcLoginTimedOut as u16,

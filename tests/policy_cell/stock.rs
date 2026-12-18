@@ -26,8 +26,39 @@ fn swarm() -> Swarm<libp2p_stream::Behaviour> {
     )
 }
 
-// Drive two signed logins through the actual listener and the installed Cell.
-// Alice receives a session. Bob's key triggers policy exit in this fixture.
+type Terminal = auth_capnp::terminal::Client<membrane::Owned>;
+
+async fn connect(
+    control: &mut libp2p_stream::Control,
+    peer: libp2p::PeerId,
+) -> Result<(ManagedRpc, Terminal)> {
+    let stream = control
+        .open_stream(
+            peer,
+            libp2p::StreamProtocol::new(rpc::user_terminal::PROTOCOL),
+        )
+        .await?;
+    let (reader, writer) = stream.split();
+    let network = VatNetwork::new(reader, writer, Side::Client, Default::default());
+    let mut system = ManagedRpcSystem::new(Box::new(network), None);
+    let terminal = system.bootstrap(Side::Server);
+    Ok((ManagedRpc::spawn(system), terminal))
+}
+
+async fn expect_no_grant(terminal: Terminal, seed: u8) -> Result<()> {
+    let mut request = terminal.login_request();
+    request.get().set_signer(acceptance::signer(seed));
+    // The listener may close the stream before the denial reaches the peer.
+    if let Ok(response) = request.send().promise.await {
+        ensure!(!response.get()?.has_session());
+        ensure!(matches!(
+            response.get()?.get_status()?,
+            LoginStatus::BackendUnavailable | LoginStatus::StaleEpoch
+        ));
+    }
+    Ok(())
+}
+
 async fn exercise_logins(mut server: Swarm<libp2p_stream::Behaviour>) -> Result<()> {
     let peer = *server.local_peer_id();
     server.listen_on("/memory/0".parse()?)?;
@@ -47,36 +78,46 @@ async fn exercise_logins(mut server: Swarm<libp2p_stream::Behaviour>) -> Result<
     ) {}
     drivers.spawn_local(async move { while client.next().await.is_some() {} });
 
-    for seed in [3, 5] {
-        let stream = control
-            .open_stream(
-                peer,
-                libp2p::StreamProtocol::new(rpc::user_terminal::PROTOCOL),
-            )
-            .await?;
-        let (reader, writer) = stream.split();
-        let network = VatNetwork::new(reader, writer, Side::Client, Default::default());
-        let mut system = ManagedRpcSystem::new(Box::new(network), None);
-        let terminal = system.bootstrap(Side::Server);
-        let mut owner = ManagedRpc::spawn(system);
-        if seed == 3 {
-            let session = acceptance::login(&terminal, seed)
-                .await
-                .expect("Alice admitted");
-            let grant = session.graft_request().send().promise.await?;
-            ensure!(grant.get()?.has_stat());
-            let extras = grant.get()?.get_extras()?;
-            ensure!(extras.len() == 1 && extras.get(0).get_name()?.to_str()? == "service");
-        } else {
-            let mut request = terminal.login_request();
-            request.get().set_signer(acceptance::signer(seed));
-            // Shutdown can disconnect the stream before the denial arrives.
-            if let Ok(response) = request.send().promise.await {
-                ensure!(!response.get()?.has_session());
+    let (alice_rpc, alice) = connect(&mut control, peer).await?;
+    let session = acceptance::login(&alice, 3).await.expect("Alice admitted");
+    let grant = session.graft_request().send().promise.await?;
+    let stat = grant.get()?.get_stat()?;
+    stat.snapshot_request().send().promise.await?;
+    let extras = grant.get()?.get_extras()?;
+    ensure!(extras.len() == 1);
+    let service: fixture_capnp::service::Client = authority::get_extra(&extras, "service")?;
+    let leaf = service
+        .open_request()
+        .send()
+        .promise
+        .await?
+        .get()?
+        .get_leaf()?;
+    ensure!(leaf.read_request().send().promise.await?.get()?.get_value() == 7);
+
+    let (pending_rpc, second) = connect(&mut control, peer).await?;
+    let pending = expect_no_grant(second, 4);
+    tokio::pin!(pending);
+    tokio::select! {
+        result = &mut pending => anyhow::bail!("second login finished before exit: {result:?}"),
+        entered = async {
+            while leaf.read_request().send().promise.await?.get()?.get_value() != 42 {
+                tokio::task::yield_now().await;
             }
-        }
-        let _ = owner.shutdown_and_join().await?;
+            capnp::Result::Ok(())
+        } => entered?,
     }
+    let (bob_rpc, bob) = connect(&mut control, peer).await?;
+    expect_no_grant(bob, 5).await?;
+    pending.await?;
+
+    // Keep the swarms and the original session alive. The Host must close
+    // all three RPC connections without a client shutdown request.
+    let _ = alice_rpc.await?;
+    let _ = pending_rpc.await?;
+    let _ = bob_rpc.await?;
+    ensure!(stat.snapshot_request().send().promise.await.is_err());
+    ensure!(leaf.read_request().send().promise.await.is_err());
     drivers.shutdown().await;
     Ok(())
 }
