@@ -422,28 +422,41 @@ async fn observed_checkpoint(mode: Checkpoint) {
 #[tokio::test]
 #[ignore = "requires make remote-executor-probes and a disposable Kubo API; see tests/fixtures/remote-executor/README.md"]
 async fn package_bound_supervisor() {
+    observed_supervisor("worker.wasm", None, 3).await;
+}
+
+#[tokio::test]
+#[ignore = "requires make remote-executor-probes and a disposable Kubo API; see tests/fixtures/remote-executor/README.md"]
+async fn package_supervisor_delegation() {
+    let worker = fs::read("target/remote-executor/callback-worker.wasm")
+        .expect("run make remote-executor-probes first");
+    let worker_cid = cell::routing_key::derive(&worker).to_string();
+    // One supervisor, three stand-ins and two workers.
+    observed_supervisor("callback-worker.wasm", Some(worker_cid), 6).await;
+}
+
+async fn observed_supervisor(worker: &str, delegation_worker_cid: Option<String>, expected: usize) {
     let launches = Arc::new(AtomicUsize::new(0));
     let subscriber = tracing_subscriber::registry().with(CountLaunches(launches.clone()));
     let _trace = tracing::subscriber::set_default(subscriber);
     tokio::time::timeout(
         Duration::from_secs(120),
-        LocalSet::new().run_until(supervisor_checkpoint()),
+        LocalSet::new().run_until(supervisor_checkpoint(worker, delegation_worker_cid)),
     )
     .await
     .expect("supervisor checkpoint timed out")
     .expect("supervisor checkpoint failed");
 
-    // Two authorized supervisors and one worker. Substitution admits no Cell.
-    assert_eq!(launches.load(Ordering::Relaxed), 3);
+    assert_eq!(launches.load(Ordering::Relaxed), expected);
 }
 
-async fn supervisor_checkpoint() -> Result<()> {
+async fn supervisor_checkpoint(worker: &str, delegation_worker_cid: Option<String>) -> Result<()> {
     let backend = fixture_backend()?;
     let main = fs::read("target/remote-executor/probe.wasm")
         .context("run make remote-executor-probes first")?;
     let bytecode_cid = cell::routing_key::derive(&main).to_string();
     let mut packages = Vec::new();
-    for worker in ["worker.wasm", "lifetime-worker.wasm"] {
+    for worker in [worker, "lifetime-worker.wasm"] {
         let package = tempfile::tempdir()?;
         fs::write(package.path().join("main.wasm"), &main)?;
         fs::copy(
@@ -480,6 +493,7 @@ async fn supervisor_checkpoint() -> Result<()> {
             "provisioned": launch(root_a),
             "substituted": launch(root_b),
             "bytecode_cid": bytecode_cid,
+            "delegation_worker_cid": delegation_worker_cid,
         }),
         None,
     )?;

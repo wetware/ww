@@ -1,6 +1,6 @@
 //! Test-only PID0. Load the fixture images and grant each child its own Membrane.
 
-use std::{io::Write, path::Path, sync::Mutex};
+use std::{cell::Cell, io::Write, path::Path, sync::Mutex};
 
 use capnp::capability::Rc;
 use serde::Deserialize;
@@ -8,6 +8,11 @@ use system::auth_capnp::signer;
 use system::system_capnp::{executor, membrane, process, runtime, vat_client, vat_listener};
 
 use super::{failed, Membrane, Probe, LOGIN_SIGNER, WORKER};
+use crate::{
+    job_result::{JobResult, JOB_TOKEN},
+    result_capnp::result_sink,
+    RESULT_SINK,
+};
 
 mod kernel_runtime {
     wit_bindgen::generate!({
@@ -32,6 +37,7 @@ enum Config {
         provisioned: PackageLaunch,
         substituted: PackageLaunch,
         bytecode_cid: String,
+        delegation_worker_cid: Option<String>,
     },
     Login {
         peer: String,
@@ -51,6 +57,7 @@ struct PackageLaunch {
 struct SupervisorGrant {
     peer_id: Vec<u8>,
     runtime: Option<runtime::Client>,
+    sink: Option<result_sink::Client>,
 }
 
 impl membrane::Server for SupervisorGrant {
@@ -64,6 +71,13 @@ impl membrane::Server for SupervisorGrant {
         if let Some(runtime) = &self.runtime {
             grant.set_runtime(runtime.clone());
         }
+        if let Some(sink) = &self.sink {
+            let mut export = grant.init_extras(1).get(0);
+            export.set_name(RESULT_SINK);
+            export
+                .init_cap()
+                .set_as_capability(sink.client.clone().hook);
+        }
         Ok(())
     }
 }
@@ -74,6 +88,7 @@ async fn launch_supervisor(
     requested: &PackageLaunch,
     bytecode_cid: &str,
     grant_runtime: bool,
+    delegation: Option<(&str, result_sink::Client)>,
 ) -> capnp::Result<Option<process::Client>> {
     // Fixture config supplies the recipient assertion and canonical root.
     if provisioned != requested {
@@ -91,14 +106,24 @@ async fn launch_supervisor(
 
     let mut spawn = main.spawn_request();
     let mut params = spawn.get();
+    let (worker_cid, sink) = match delegation {
+        Some((cid, sink)) => (Some(cid), Some(sink)),
+        None => (None, None),
+    };
     params.set_membrane(capnp_rpc::new_client(SupervisorGrant {
         peer_id: graft.get_peer_id()?.to_vec(),
         runtime: grant_runtime.then_some(runtime),
+        sink,
     }));
-    let mut args = params.init_args(3);
+    let mut args = params.init_args(3 + u32::from(worker_cid.is_some()));
     args.set(0, provisioned.entry.as_str());
-    args.set(1, "supervise");
     args.set(2, provisioned.root.as_str());
+    if let Some(cid) = worker_cid {
+        args.set(1, "delegate");
+        args.set(3, cid);
+    } else {
+        args.set(1, "supervise");
+    }
     Ok(Some(spawn.send().promise.await?.get()?.get_process()?))
 }
 
@@ -120,7 +145,7 @@ impl membrane::Server for ChildGrant {
     ) -> capnp::Result<()> {
         let mut grant = results.get();
         grant.set_peer_id(&self.peer_id);
-        let mut network = grant.reborrow().init_network();
+        let network = grant.reborrow().init_network();
         let mut vat = network.get_vat();
         let (name, cap) = match &self.vat {
             VatGrant::Publish(listener, worker) => {
@@ -233,6 +258,22 @@ async fn read_report(child: &process::Client) -> capnp::Result<String> {
     Err(failed("probe report exceeds 4096 bytes"))
 }
 
+async fn check_supervisor(child: &process::Client, expected: &str) -> capnp::Result<()> {
+    let report = read_report(child).await?;
+    let status = child
+        .wait_request()
+        .send()
+        .promise
+        .await?
+        .get()?
+        .get_exit_code();
+    if report != expected || status != 0 {
+        return Err(failed(format!("supervisor exited {status}: {report:?}")));
+    }
+    print!("{report}");
+    Ok(())
+}
+
 async fn keep_publisher(child: Option<process::Client>) -> capnp::Result<()> {
     if let Some(child) = child {
         // PID0 retains the owning Process while A serves requests.
@@ -254,29 +295,56 @@ impl Guest for Probe {
             let root = Path::new(&root);
             let config = std::fs::read(root.join("etc/remote-executor.json"))?;
             let config: Config = serde_json::from_slice(&config).map_err(failed)?;
-            if let Config::Supervisor { provisioned, substituted, bytecode_cid } = &config {
-                if launch_supervisor(&membrane, provisioned, substituted, bytecode_cid, true)
+            if let Config::Supervisor {
+                provisioned,
+                substituted,
+                bytecode_cid,
+                delegation_worker_cid,
+            } = &config
+            {
+                if launch_supervisor(&membrane, provisioned, substituted, bytecode_cid, true, None)
                     .await?
                     .is_some()
                 {
                     return Err(failed("substituted package received a launch grant"));
                 }
 
-                for (grant_runtime, expected) in [
-                    (true, "worker stdout and exit 37 verified\n"),
-                    (false, "missing Runtime grant\n"),
-                ] {
+                if let Some(worker_cid) = delegation_worker_cid {
+                    let calls = Rc::new(Cell::new(0));
+                    let sink: result_sink::Client = capnp_rpc::new_client(JobResult {
+                        token: hex::decode(JOB_TOKEN).map_err(failed)?,
+                        calls: calls.clone(),
+                    });
+                    let policy = ::membrane::MethodProfile::new()
+                        .allow_method(result_sink::Client::submit_request)
+                        .map_err(failed)?
+                        .build();
+                    let sink = ::membrane::membrane(sink, Rc::new(policy));
                     let child = launch_supervisor(
-                        &membrane, provisioned, provisioned, bytecode_cid, grant_runtime,
+                        &membrane, provisioned, provisioned, bytecode_cid, true,
+                        Some((worker_cid, sink)),
                     )
                     .await?
                     .ok_or_else(|| failed("authorized package denied"))?;
-                    let report = read_report(&child).await?;
-                    let status = child.wait_request().send().promise.await?.get()?.get_exit_code();
-                    if report != expected || status != 0 {
-                        return Err(failed(format!("supervisor exited {status}: {report:?}")));
+                    check_supervisor(
+                        &child, "delegation verified: worker exits 37 and 38; missing Executor denied\n",
+                    )
+                    .await?;
+                    if calls.get() != 1 {
+                        return Err(failed(format!("expected one service call, got {}", calls.get())));
                     }
-                    print!("{report}");
+                } else {
+                    for (grant_runtime, expected) in [
+                        (true, "worker stdout and exit 37 verified\n"),
+                        (false, "missing Runtime grant\n"),
+                    ] {
+                        let child = launch_supervisor(
+                            &membrane, provisioned, provisioned, bytecode_cid, grant_runtime, None,
+                        )
+                        .await?
+                        .ok_or_else(|| failed("authorized package denied"))?;
+                        check_supervisor(&child, expected).await?;
+                    }
                 }
                 return Ok(keep_publisher(None));
             }

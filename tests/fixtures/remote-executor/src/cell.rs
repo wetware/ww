@@ -9,6 +9,8 @@ use super::{failed, Membrane, LOGIN_SIGNER, WORKER};
 
 #[path = "callback_client.rs"]
 mod callback_client;
+#[path = "delegation.rs"]
+mod delegation;
 #[path = "lifetime_client.rs"]
 mod lifetime_client;
 
@@ -18,6 +20,15 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let grant = membrane.graft_request().send().promise.await?;
     let grant = grant.get()?;
+    match args.as_slice() {
+        [role, root, worker_cid] if role == "delegate" => {
+            return delegation::supervise(&grant, root, worker_cid).await;
+        }
+        [role, worker_cid] if role == "anchor" => {
+            return delegation::anchor(&grant, worker_cid).await;
+        }
+        _ => {}
+    }
     if let [role, root] = args.as_slice() {
         if role == "supervise" {
             let bytes = std::fs::read(format!("/ipfs/{root}/worker.wasm")).map_err(failed)?;
@@ -255,6 +266,14 @@ fn expect_denied<T>(method: &str, result: capnp::Result<T>) -> capnp::Result<()>
 }
 
 async fn check_executor(worker: &executor::Client, expected_cid: &str) -> capnp::Result<()> {
+    check_bytecode(worker, expected_cid).await?;
+    expect_denied(
+        "Executor.withLimits",
+        worker.with_limits_request().send().promise.await,
+    )
+}
+
+async fn check_bytecode(worker: &executor::Client, expected_cid: &str) -> capnp::Result<()> {
     let response = worker
         .bytecode_cid_request()
         .send()
@@ -267,10 +286,7 @@ async fn check_executor(worker: &executor::Client, expected_cid: &str) -> capnp:
             "bytecodeCid {cid}, expected {expected_cid}"
         )));
     }
-    expect_denied(
-        "Executor.withLimits",
-        worker.with_limits_request().send().promise.await,
-    )
+    Ok(())
 }
 
 // The runtime-free worker uses stdio only. This bootstrap serves no methods.
