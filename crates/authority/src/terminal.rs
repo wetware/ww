@@ -10,6 +10,7 @@
 
 use crate::auth_capnp;
 use crate::epoch::Epoch;
+use crate::UserId;
 use auth::SigningDomain;
 use capnp::capability::Promise;
 use capnp::Error;
@@ -97,6 +98,7 @@ where
     Session: capnp::traits::Owned,
 {
     session: <Session as capnp::traits::Owned>::Reader<'static>,
+    user_id: Option<UserId>,
 }
 
 impl<Session> SessionGrant<Session>
@@ -104,7 +106,27 @@ where
     Session: capnp::traits::Owned,
 {
     pub fn new(session: <Session as capnp::traits::Owned>::Reader<'static>) -> Self {
-        Self { session }
+        Self {
+            session,
+            user_id: None,
+        }
+    }
+
+    /// The binding supplied by a trusted user policy, available to local
+    /// issuance code before commit. Generic capability policies have none.
+    /// Terminal never serializes this metadata in login results.
+    pub fn user_id(&self) -> Option<UserId> {
+        self.user_id
+    }
+
+    pub(crate) fn for_user(
+        user_id: UserId,
+        session: <Session as capnp::traits::Owned>::Reader<'static>,
+    ) -> Self {
+        Self {
+            session,
+            user_id: Some(user_id),
+        }
     }
 
     pub fn from_template(template: SessionTemplate<Session>) -> Self {
@@ -583,6 +605,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    mod user;
+
     use super::*;
     use crate::system_capnp;
     use crate::test_session_capnp::{leaf, structured_session};
