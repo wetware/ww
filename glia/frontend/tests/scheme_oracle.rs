@@ -65,6 +65,21 @@ enum Encoding {
     Continuation,
     ExplicitPurity,
     LateCapture,
+    WrappedCallbacks,
+}
+
+// Surround a checked handle with all three identities. The raw constructor
+// retains every intermediate union for differential comparison.
+fn wrap(tx: &mut Transaction<'_>, row: Row, empty: Row, simplify: bool) -> Result<Row, Error> {
+    if simplify {
+        let left = tx.join(empty, row, 40..41)?;
+        let right = tx.join(left, empty, 41..42)?;
+        Ok(tx.join(right, right, 42..43)?.row())
+    } else {
+        let left = tx.union(empty, row, 40..41)?;
+        let right = tx.union(left, empty, 41..42)?;
+        tx.union(right, right, 42..43)
+    }
 }
 
 // The nested function is unused. H is public there but private in the
@@ -74,10 +89,11 @@ fn declare(
     equations: Equations,
     encoding: Encoding,
     share_h: bool,
+    simplify: bool,
 ) -> Result<(BindingId, Row, [Row; 2]), Error> {
     let constants = [
         tx.concrete([], 0..1)?,
-        tx.concrete([("output", None)], 0..1)?,
+        tx.concrete([("output", None)], 1..2)?,
     ];
     let pure = constants[0];
     let exterior = if share_h { Some(tx.unknown()?) } else { None };
@@ -91,7 +107,8 @@ fn declare(
     // This independent restriction must disappear from physical replay
     // without changing which source equation supplies evidence.
     let private = tx.unknown()?;
-    tx.pure(private, 8..9)?;
+    let pin = wrap(tx, private, pure, simplify)?;
+    tx.pure(pin, 8..9)?;
     let unit = tx.alloc(Shape::Unit)?;
     let a = tx.unknown()?;
     let b = tx.unknown()?;
@@ -107,9 +124,10 @@ fn declare(
         let y = term(tx, right, vars, constants)?;
         match encoding {
             Encoding::ExplicitPurity if left == 0 && right != 0 => tx.pure(y, origin)?,
-            Encoding::Direct | Encoding::ExplicitPurity | Encoding::LateCapture => {
-                tx.equal(x, y, origin)?
-            }
+            Encoding::Direct
+            | Encoding::ExplicitPurity
+            | Encoding::LateCapture
+            | Encoding::WrappedCallbacks => tx.equal(x, y, origin)?,
             Encoding::Continuation => {
                 // k f and k g require both thunks to match one parameter.
                 let parameter = tx.alloc(Shape::Variable)?;
@@ -134,13 +152,18 @@ fn declare(
     // Only the final refinement of an older type makes C exterior.
     // Reach it through two type constructors and a repeated union operand.
     if let Some(weak) = weak {
-        let union = tx.union(c, c, 12..13)?;
+        let union = wrap(tx, c, pure, simplify)?;
         let function = arrow(tx, unit, union, unit)?;
         let option = tx.alloc(Shape::Option(function))?;
         tx.unify(option, weak, 13..14)?;
     }
     let mut ty = unit;
     for latent in [b, a] {
+        let latent = if matches!(encoding, Encoding::WrappedCallbacks) {
+            wrap(tx, latent, pure, simplify)?
+        } else {
+            latent
+        };
         let callback = arrow(tx, unit, latent, unit)?;
         ty = arrow(tx, callback, pure, ty)?;
     }
@@ -202,14 +225,20 @@ fn probe(
 // Keep only the mandatory root. Compare identities by occurrence since
 // transactions on different graphs never share birth stamps.
 fn observations(
-    mut graph: Graph,
+    factor: bool,
+    simplify: bool,
     equations: Equations,
     encoding: Encoding,
     reference: Option<&[Instance]>,
 ) -> Result<(Vec<Option<Conflict>>, Vec<Instance>), Error> {
+    let mut graph = if factor {
+        Graph::default()
+    } else {
+        Graph::reference()
+    };
     let mut work = 2_000_000;
     let mut tx = graph.begin(&mut work)?;
-    let (id, c, constants) = declare(&mut tx, equations, encoding, false)?;
+    let (id, c, constants) = declare(&mut tx, equations, encoding, false, simplify)?;
     let mut answers = vec![rejection(tx.commit())?];
     if answers[0].is_some() {
         return Ok((answers, vec![]));
@@ -230,8 +259,8 @@ fn observations(
         .iter()
         .filter(|e| e.origin.span == (8..9))
         .count();
-    assert_eq!(pins, if reference.is_some() { 1 } else { 3 });
-    if reference.is_none() {
+    assert_eq!(pins, if factor { 1 } else { 3 });
+    if !factor {
         assert_eq!(graph.constraints().len(), 3 * before);
     }
     for bits in 0..32 {
@@ -268,9 +297,14 @@ fn every_two_equation_relation() -> Result<(), Error> {
     ] {
         let mut counts = (0, 0);
         for (&table, &equations) in &relations {
-            let (reference, uses) = observations(Graph::reference(), equations, encoding, None)?;
-            let (answers, _) = observations(Graph::default(), equations, encoding, Some(&uses))?;
-            assert_eq!(answers, reference, "{encoding:?} {equations:?}");
+            let (answers, uses) = observations(false, false, equations, encoding, None)?;
+            for (factor, simplify) in [(true, false), (false, true), (true, true)] {
+                let (actual, _) = observations(factor, simplify, equations, encoding, Some(&uses))?;
+                assert_eq!(
+                    actual, answers,
+                    "{encoding:?} {equations:?} {factor} {simplify}"
+                );
+            }
             assert_eq!(answers[0].is_none(), table != 0);
             if table == 0 {
                 // A failed declaration rejects all 34 observations.
@@ -314,7 +348,7 @@ fn sharing_a_private_witness_loses_both_mixed_orders() -> Result<(), Error> {
     for (shared, share_h, count) in [(0, false, 9), (1, false, 5), (2, false, 3), (0, true, 7)] {
         let mut graph = Graph::default();
         let mut tx = graph.begin(&mut work)?;
-        let (id, _, constants) = declare(&mut tx, witness, Encoding::Direct, share_h)?;
+        let (id, _, constants) = declare(&mut tx, witness, Encoding::Direct, share_h, false)?;
         let first = tx.instantiate(id, 3..4)?;
         let second = tx.instantiate(id, 5..6)?;
         let [a, b] = callbacks(&mut tx, first.ty)?;
@@ -349,8 +383,13 @@ fn replacing_a_union_endpoint_with_an_unknown_admits_two_pure_callbacks() -> Res
         // both edges from the union endpoint to A and B.
         let mut graph = Graph::default();
         let mut tx = graph.begin(&mut work)?;
-        let (id, _, constants) =
-            declare(&mut tx, [(term, OUTPUT), (0, 0)], Encoding::Direct, false)?;
+        let (id, _, constants) = declare(
+            &mut tx,
+            [(term, OUTPUT), (0, 0)],
+            Encoding::Direct,
+            false,
+            false,
+        )?;
         let instance = tx.instantiate(id, 3..4)?;
         let rows = callbacks(&mut tx, instance.ty)?;
         tx.commit()?;
@@ -358,6 +397,61 @@ fn replacing_a_union_endpoint_with_an_unknown_admits_two_pure_callbacks() -> Res
             probe(&mut graph, &mut work, constants, &rows, 0)?.is_none(),
             expected
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn simultaneous_violations_identify_a_causal_use() -> Result<(), Error> {
+    // H = ∅ and A = C ∪ B. Either use alone can contradict this relation.
+    let equations = [(0, 8), (2, 1 | 4)];
+    for (factor, simplify) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (answers, uses) = observations(
+            factor,
+            simplify,
+            equations,
+            Encoding::WrappedCallbacks,
+            None,
+        )?;
+        for bits in 0..32 {
+            let c = bits & 1;
+            let violates = |offset: usize| {
+                let a = bits >> offset & 1;
+                let b = bits >> (offset + 1) & 1;
+                a != (c | b)
+            };
+            let bad = [violates(1), violates(3)];
+            let Some(proof) = &answers[3 + bits] else {
+                assert_eq!(bad, [false, false]);
+                continue;
+            };
+            assert!(bad[0] || bad[1]);
+            assert_eq!(proof.label.name(), "output");
+            assert_eq!(proof.required, (1..2).into());
+            assert!(proof.pin().is_none());
+            let replay = proof.absence[0].replay.as_ref().unwrap();
+            let i = uses.iter().position(|u| u.id == replay.instance).unwrap();
+            assert!(bad[i], "{bits:05b} {i}");
+            assert_eq!(replay.usage, uses[i].origin);
+            assert_eq!(replay.original, (11..12).into());
+            let a_site = 21 + 2 * i;
+            let b_site = a_site + 1;
+            let b = bits >> (2 + 2 * i) & 1;
+            // C = 1 can refute A = 0 without B. With C = 0 the
+            // contradiction requires B. Only B = 1 can force A = 1.
+            if proof.primary == (a_site..a_site + 1).into() {
+                assert_eq!(c, 1);
+            } else {
+                assert_eq!(proof.primary, (b_site..b_site + 1).into());
+                assert!(c == 0 || b == 1);
+            }
+            if bits == 0b01100 {
+                println!(
+                    "factor={factor} simplify={simplify} primary={:?} use={i}",
+                    proof.primary.span
+                );
+            }
+        }
     }
     Ok(())
 }

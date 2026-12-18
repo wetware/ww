@@ -428,3 +428,62 @@ private chain and additional classification cost on connected graphs.
 All five Lincoln chains still reach `RowLimit`. Union identities, exact
 small summaries and planning scalability remain separate checkpoints.
 Source inference and production qualification remain open.
+
+## Logical joins and physical rows (2c.4)
+
+[Choose the constructor](effects.md#exact-union-identities-2c4) when
+combining checked judgments. Keep the returned `JoinOperand` for the next
+join. Calling `row()` projects to the physical row. Converting that row back
+to an operand loses the direct link to its producer. Use `call_effect`
+for the latent row of an instance whose original type node is an arrow.
+It identifies that first arrow by instance ID, even after a later merge
+changes the representative. It does not resolve a variable to discover
+a new arrow or identify subsequent curried stages.
+
+Each recorded `Join` retains ordered operands, the result, origin and the
+selected identity if any. An operand identifies a physical row, a previous
+join or a call. A join index and transaction stamp distinguish equal spans
+and repeated results. `Graph::joins` borrows the direct construction log.
+`initializer_joins` selects the interval between a declaration mark and
+freeze, including nested declarations and weak initializers. An alias
+has no joins of its own. Follow `initializer` for the target.
+
+A generalized use references the original declaration through the existing
+binding chain. `Correspondence::joins` visits direct records in order,
+with the numbers of earlier nested uses and physical declaration equations.
+Use those positions with `nested` and `trace` to interleave calls, joins
+and obligations. Follow each child view separately. For example, two
+calls with the same input row retain distinct `JoinSource::Call` IDs even
+when `Identical` selects one physical result. Repeated paths use the
+enclosing instance IDs. The [doubling test](../../glia/frontend/tests/joins.rs)
+retains 48 joins for 48 levels of two calls each.
+
+A simplified join creates no frozen row slot and no omission entry. Use
+`row_slot` on its surviving result for the physical role. A discarded
+empty operand can appear only in the construction log and have no plan
+slot. An unreferenced construction does not introduce a fresh variable.
+The reference capture walk still reaches the surviving dependency.
+An empty constant contributes no variable and repeating a dependency
+cannot connect another component. The classifier still processes every
+retained union and equation. Local slots freshen once per use. Captures,
+weak identities and constants retain their sharing. Factored rows and
+equations retain the existing omitted roles. The ordered allocation bases,
+substitutions and replay intervals require no new reconstruction.
+
+Each join spends one work unit for validation and recording, plus the
+usual unit for a physical union if required. `call_effect` spends one unit.
+Each lookup checks a bounded number of handles. Construction uses fallible
+vector growth. A declaration records one range in constant time and a use
+copies no joins. A visit prepays one unit per direct record and allocates
+nothing. Callers must budget any additional traversal of borrowed slices or
+nested paths. Rollback truncates the log with the other scheme buffers.
+An abandoned occurrence fails validation even if its underlying row is
+still live.
+
+The log has the existing `MAX_NODES` bound and reports `SchemeLimit`.
+On wasm32 a `JoinOperand` takes 20 bytes and a `Join` takes 84 bytes.
+The log can retain 10.5 MiB, with up to 5.25 MiB of old capacity during
+the last resize. Each binding grew by eight bytes to 136 bytes, adding
+1 MiB at capacity even with raw construction. A mark takes 28 bytes.
+Each use remains 52 bytes. The [paired measurements](union-measurements.md)
+include these costs. No graph quota changed.

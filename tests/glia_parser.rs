@@ -89,7 +89,7 @@ async fn parser_cell() {
             Some(TerminalFuel::Exact(_) | TerminalFuel::NoLiveGrant) => settled,
             _ => panic!("missing fuel evidence for {case}"),
         };
-        let response = if matches!(mode, b'T' | b'E' | b'R' | b'D') {
+        let response = if matches!(mode, b'T' | b'A'..=b'E') {
             let (work, rest) = response.split_once(' ').unwrap();
             println!("{case} {work}");
             rest
@@ -119,6 +119,7 @@ async fn parser_cell() {
         "inspect",
         "scheme",
         "factoring",
+        "identities",
         "correspondence",
         "wide",
         "repeated",
@@ -130,21 +131,22 @@ async fn parser_cell() {
     ] {
         run(case, b'E', case, "ok").await;
     }
-    // Both replay policies run the same checker-supplied judgments.
-    for (case, reference, factored) in [
-        ("private12", "ok", "ok"),
-        ("private24", "RowLimit", "ok"),
-        ("residual", "RowLimit", "RowLimit"),
-        ("purity", "RowLimit", "RowLimit"),
-        ("neutral", "RowLimit", "RowLimit"),
-        ("input", "RowLimit", "RowLimit"),
-        ("pins", "RowLimit", "RowLimit"),
-        ("unary256", "ok", "ok"),
-        ("unary512", "ok", "ok"),
-        ("unary1024", "ok", "ok"),
+    // A and C replay in full. B and D factor. C and D apply join identities.
+    for (case, expected) in [
+        ("private12", ["ok"; 4]),
+        ("private24", ["RowLimit", "ok", "RowLimit", "ok"]),
+        ("residual", ["RowLimit"; 4]),
+        ("purity", ["RowLimit"; 4]),
+        ("neutral", ["RowLimit", "RowLimit", "ok", "ok"]),
+        ("input", ["RowLimit", "RowLimit", "ok", "ok"]),
+        ("pins", ["RowLimit"; 4]),
+        ("unary256", ["ok"; 4]),
+        ("unary512", ["ok"; 4]),
+        ("unary1024", ["ok"; 4]),
     ] {
-        run(case, b'R', case, reference).await;
-        run(case, b'D', case, factored).await;
+        for (mode, outcome) in (b'A'..=b'D').zip(expected) {
+            run(case, mode, case, outcome).await;
+        }
     }
     let (size, tokens) = run(
         "small",

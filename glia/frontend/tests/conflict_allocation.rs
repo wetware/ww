@@ -173,3 +173,39 @@ fn every_factoring_allocation_and_work_cutoff_rolls_back() -> Result<(), Error> 
     }
     Ok(())
 }
+
+#[test]
+fn failing_to_save_a_join_rewinds_its_binary_row() -> Result<(), Error> {
+    for fail in [false, true] {
+        let mut graph = Graph::default();
+        let mut work = 100;
+        let mut tx = graph.begin(&mut work)?;
+        let a = tx.unknown()?;
+        let b = tx.unknown()?;
+        tx.commit()?;
+        let mut budget = if fail { 2 } else { 1 };
+        let mut tx = graph.begin(&mut budget)?;
+        // The row buffer has capacity for a third row. Only the join
+        // buffer needs its first allocation.
+        if fail {
+            TRIAL.set(Some((0, 1)));
+        }
+        let result = tx.join(a, b, 0..1);
+        TRIAL.take();
+        let expected = if fail {
+            Error::Allocation
+        } else {
+            Error::WorkLimit
+        };
+        assert_eq!(result, Err(expected.clone()));
+        assert_eq!(tx.commit(), Err(expected));
+        assert!(graph.joins().is_empty());
+        let mut tx = graph.begin(&mut work)?;
+        assert_eq!(tx.row_count(), 2);
+        let fresh = tx.join(a, b, 1..2)?;
+        assert!(matches!(tx.inspect(fresh.row())?,RowExpr::Union(l,r,_) if l == a && r == b));
+        tx.commit()?;
+        assert_eq!(graph.joins().len(), 1);
+    }
+    Ok(())
+}
