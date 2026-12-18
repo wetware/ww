@@ -11,22 +11,12 @@ import json
 import re
 import stat
 import subprocess
+from pathlib import Path
 
-FHS_SOURCE = {"fhs/boot/kernel.wasm": "std/kernel/bin/main.wasm",
-              "fhs/bin/status.wasm": "std/status/bin/status.wasm",
-              "fhs/bin/welcome.wasm": "examples/welcome/bin/welcome.wasm"}
-FHS = set(FHS_SOURCE)
-SIDECARS = {"REVISION", "PROVENANCE.json", "SHA256SUMS"}
-MEMBERS = {"ww", *SIDECARS, *FHS}
 MAX_JSON = 2 * 1024 ** 2
 MAX_HOST = 64 * 1024 ** 2
 MAX_FHS = 4 * 1024 ** 2
 MAX_SIDECAR = 64 * 1024
-GENERATED_COMPONENTS = set(FHS_SOURCE.values())
-SOURCE_PATHS = ("src", "crates", "capnp", "std", "wit", ".cargo", "Cargo*",
-                "build.rs", "Cross.toml", "rust-toolchain*", "VERSION", ".gitmodules",
-                ".github/actions/setup-capnp", "scripts/install-capnp.sh", "examples/discovery/greeter.capnp",
-                "examples/welcome")
 
 
 def require(condition, message):
@@ -67,6 +57,34 @@ def read_json(path):
     return value
 
 
+def source_files():
+    manifest = read_json(Path(__file__).resolve().parents[1] / "fhs-sources.json")
+    require(manifest["version"] == 1, "unsupported FHS source manifest")
+    files = {}
+    for entry in manifest["files"]:
+        path, source = entry["path"], entry["source"]
+        for name in (path, source):
+            require(all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", part)
+                        for part in name.split("/")), "unsafe FHS source or destination")
+        require("fhs/" + path not in files, "duplicate FHS destination")
+        files["fhs/" + path] = source
+    require({"fhs/boot/kernel.wasm", "fhs/bin/status.wasm"} <= files.keys(), "missing runtime files")
+    return files
+
+
+FHS_SOURCE = source_files()
+FHS = set(FHS_SOURCE)
+SIDECARS = {"REVISION", "PROVENANCE.json", "SHA256SUMS"}
+MEMBERS = {"ww", *SIDECARS, *FHS}
+EXAMPLE_SOURCES = tuple(sorted({"/".join(path.split("/")[:2]) for path in FHS_SOURCE.values()
+                                if path.startswith("examples/")}))
+GENERATED_COMPONENTS = set(FHS_SOURCE.values())
+SOURCE_PATHS = ("src", "crates", "capnp", "std", "wit", ".cargo", "Cargo*",
+                "build.rs", "Cross.toml", "rust-toolchain*", "VERSION", ".gitmodules",
+                ".github/actions/setup-capnp", "scripts/install-capnp.sh", "examples/discovery/greeter.capnp",
+                "fhs-sources.json", *EXAMPLE_SOURCES)
+
+
 def git(checkout, *args):
     result = subprocess.run(["git", "--no-replace-objects", "-c", "safe.directory=" + str(checkout), "-C", str(checkout), *args],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=False)
@@ -81,7 +99,8 @@ def protected_source(name):
             or name in {"build.rs", "Cross.toml", "VERSION", ".gitmodules",
                         "examples/discovery/greeter.capnp", "scripts/install-capnp.sh"}
             or ("/" not in name and (fnmatch.fnmatch(name, "Cargo*") or fnmatch.fnmatch(name, "rust-toolchain*")))
-            or name.startswith(("examples/welcome/", ".github/actions/setup-capnp/")))
+            or name == "fhs-sources.json" or name.startswith(".github/actions/setup-capnp/")
+            or any(name.startswith(prefix + "/") for prefix in EXAMPLE_SOURCES))
 
 
 def build_section(raw):

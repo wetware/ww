@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Propose `0.2.1` for fresh installations. Release descriptor schema 2 signs
+  the FHS file inventory, including the bundled `welcome` command. The installer
+  requires an independently pinned schema 2 verifier.
+
 ### Security
 
 - Update the Cell engine to Wasmtime 48.0.11 LTS and its component, compiler,
@@ -80,6 +84,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   repeated headers.
 
 ### Changed
+
+- Pass the CLI stdout terminal hint to each `ww run` invocation. The welcome
+  Cell colors terminal output automatically, honors `NO_COLOR`, and prints
+  plain text when redirected. Both modes include project links.
+
+- Match `ww upgrade` terminal headings to `ww image upgrade`. A diamond (◇)
+  marks an available Host upgrade and a check mark (✓) marks a completed
+  upgrade. Redirected output stays plain and JSON output is unchanged.
 
 - Use `ww image upgrade` for signed FHS upgrades. The compatibility alias
   `ww image update` and the version 1 JSON format remain available.
@@ -186,6 +198,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+- Save the default Host multiaddr with its Peer ID in `~/.ww/command-host`
+  and the recipient key path in `~/.ww/command-identity`. `ww run` still
+  requires a Host grant. Each command environment variable overrides its file.
 - Run bundled commands by name with `ww run NAME`. For example, `ww run welcome`
   selects `/bin/welcome.wasm` in the selected Host’s effective FHS. The caller
   still needs a grant for that executable. Use `./welcome` for a local file.
@@ -196,6 +211,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add `Executor.withLimits` to restrict lifetime and per-epoch fuel independently
   for each Cell. Legacy `spawn` inherits the receiving Executor's ceilings.
   Add exact fuel metrics for the four limit combinations (#881).
+- Install a local Host with `make install-dev` on a managed installation.
+  Keep signed rollback history and use `ww upgrade` to return to a signed release.
 - Support authenticated native Host upgrades and rollback for explicitly
   bootstrapped, receipt-owned ARM64 macOS LaunchAgents. Recovery restores the
   original running or stopped disposition (#740).
@@ -259,6 +276,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Honor `FHS_DIR` in `make run-kernel` and group the CI checks and fixtures in the Makefile.
 - Make `ww image upgrade` verify and recover the complete signed FHS inventory,
   including the welcome Cell, without replacing or restarting the Host.
 

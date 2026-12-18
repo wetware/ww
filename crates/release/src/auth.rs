@@ -138,7 +138,10 @@ impl AuthenticatedManifest {
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                 "invalid SHA-256 digest"
             );
-            ensure!(valid_path(path), "invalid release artifact path");
+            ensure!(
+                path != "fhs" && valid_path(path),
+                "invalid release artifact path"
+            );
             let mut digest = [0; 32];
             hex::decode_to_slice(hash, &mut digest)?;
             ensure!(
@@ -151,6 +154,12 @@ impl AuthenticatedManifest {
             "release manifest has no checksum entries"
         );
         Ok(Self { sha256 })
+    }
+
+    pub fn fhs_paths(&self) -> impl Iterator<Item = &str> {
+        self.sha256
+            .keys()
+            .filter_map(|path| path.strip_prefix("fhs/"))
     }
 
     /// Require exact coverage of the signed FHS, independently of other release files.

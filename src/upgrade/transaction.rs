@@ -27,9 +27,38 @@ pub struct RepairOutcome {
     pub live_ready: bool,
 }
 
+// A local build describes the bytes on disk. It never supplies release authority.
+// Keep both signed generations so returning to the same release preserves rollback.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct LocalBuild {
+    artifact: ArtifactIdentity,
+    revision: String,
+}
+
+impl LocalBuild {
+    fn validate(&self) -> Result<()> {
+        self.artifact.validate()?;
+        ensure!(
+            self.artifact.algorithm == DigestAlgorithm::Blake3
+                && (1..=128).contains(&self.revision.len())
+                && self.revision.is_ascii(),
+            "invalid local Host provenance"
+        );
+        Ok(())
+    }
+}
+
+enum Replacement<'a> {
+    Signed(&'a AuthenticatedGeneration),
+    Local(LocalBuild),
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Retention {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_build: Option<LocalBuild>,
     version: u32,
     current: GenerationRecord,
     previous: Option<GenerationRecord>,
@@ -41,6 +70,9 @@ impl Retention {
             "unsupported native retention; explicitly repair the authenticated baseline"
         );
         self.current.validate()?;
+        if let Some(local) = &self.local_build {
+            local.validate()?;
+        }
         if let Some(previous) = &self.previous {
             previous.validate()?;
             ensure!(
@@ -51,6 +83,20 @@ impl Retention {
         }
         Ok(())
     }
+    fn transition(&self, after: &NativeTuple) -> Self {
+        let previous = if self.current.artifact == after.generation.artifact {
+            self.previous.clone()
+        } else {
+            Some(self.current.clone())
+        };
+        Self {
+            version: 3,
+            current: after.generation.clone(),
+            previous,
+            local_build: after.local_build.clone(),
+        }
+    }
+
     fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         Ok(serde_json::to_vec(self)?)
@@ -64,14 +110,29 @@ impl Retention {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct NativeTuple {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_build: Option<LocalBuild>,
     generation: GenerationRecord,
     receipt: Vec<u8>,
     locator: Vec<u8>,
 }
 impl NativeTuple {
+    fn artifact(&self) -> &ArtifactIdentity {
+        self.local_build
+            .as_ref()
+            .map_or(&self.generation.artifact, |local| &local.artifact)
+    }
+
     fn validate(&self) -> Result<()> {
         self.generation.validate()?;
         let receipt = Receipt::decode(&self.receipt)?;
+        if let Some(local) = &self.local_build {
+            local.validate()?;
+            ensure!(
+                local.artifact.digest == receipt.executable_digest(),
+                "local build differs from receipt"
+            );
+        }
         ensure!(
             receipt.complete && receipt.encode()? == self.receipt,
             "native tuple requires a canonical complete installation receipt"
@@ -174,7 +235,7 @@ impl NativeJournal {
         self.after.validate()?;
         ensure!(
             self.before.generation.target == self.after.generation.target
-                && self.before.generation.artifact != self.after.generation.artifact,
+                && self.before.artifact() != self.after.artifact(),
             "native transaction target is inconsistent"
         );
         let before = Receipt::decode(&self.before.receipt)?;
@@ -190,8 +251,10 @@ impl NativeJournal {
         let new = Retention::decode(&self.retained_after)?;
         ensure!(
             old.current == self.before.generation
-                && new.current == self.after.generation
-                && new.previous.as_ref() == Some(&self.before.generation),
+                && old.local_build == self.before.local_build
+                && new == old.transition(&self.after)
+                && (new.local_build.is_none()
+                    || (self.operation == Operation::Upgrade && new.current == old.current)),
             "native retention differs from transaction"
         );
         if self.operation == Operation::Rollback {
@@ -245,7 +308,9 @@ impl BaselineJournal {
         self.after.validate()?;
         let retained = Retention::decode(&self.retained_after)?;
         ensure!(
-            retained.current == self.after.generation
+            self.after.local_build.is_none()
+                && retained.local_build.is_none()
+                && retained.current == self.after.generation
                 && retained.previous.is_some() == self.historical_rollback_available,
             "baseline repair retention is inconsistent"
         );
@@ -324,7 +389,7 @@ fn verify_tuple(paths: &Paths, tuple: &NativeTuple) -> Result<()> {
         "installed native receipt/locator differs from transaction"
     );
     ensure!(
-        storage::verify(&paths.executable, &tuple.generation.artifact)?
+        storage::verify(&paths.executable, tuple.artifact())?
             == Receipt::decode(&tuple.receipt)?.executable_digest(),
         "installed bytes differ from receipt"
     );
@@ -360,18 +425,58 @@ fn validate_mixed(paths: &Paths, j: &NativeJournal) -> Result<()> {
 
 impl UpgradeCoordinator {
     pub fn current_generation(&self) -> Result<AuthenticatedGeneration> {
+        let (signed, local) = self.signed_baseline()?;
+        ensure!(!local, "installed Host is a local build");
+        Ok(signed)
+    }
+
+    /// Return the last signed generation and whether local bytes are installed.
+    pub fn signed_baseline(&self) -> Result<(AuthenticatedGeneration, bool)> {
         self._lock.reject_pending()?;
         let retained = self.retention()?;
-        let tuple = self.current_tuple(&retained.current)?;
+        let tuple = self.current_tuple(&retained)?;
         verify_tuple(&self.paths, &tuple)?;
-        proof_generation(&self.paths, &retained.current)
+        Ok((
+            proof_generation(&self.paths, &retained.current)?,
+            retained.local_build.is_some(),
+        ))
+    }
+
+    /// Explicit local install only. Signed upgrades still require NewUpgradeCandidate.
+    pub fn install_dev_until(
+        &mut self,
+        service: &mut impl ServiceControl,
+        end: Instant,
+        bytes: &[u8],
+        revision: &str,
+    ) -> Result<Outcome> {
+        let local = LocalBuild {
+            artifact: ArtifactIdentity {
+                algorithm: DigestAlgorithm::Blake3,
+                digest: blake3::hash(bytes).to_hex().to_string(),
+                size: bytes.len() as u64,
+            },
+            revision: revision.to_owned(),
+        };
+        local.validate()?;
+        let (installed, _) = self.signed_baseline()?;
+        let result = self.start_native(
+            service,
+            end,
+            installed,
+            Replacement::Local(local),
+            bytes,
+            Operation::Upgrade,
+        );
+        self.rollback_failed_upgrade(service, result)
     }
     fn retention(&self) -> Result<Retention> {
         Retention::decode(&storage::read_private_record(&self.paths.retained)?.context("native provenance is uninitialized; explicitly reconcile an authenticated baseline")?)
     }
-    fn current_tuple(&self, generation: &GenerationRecord) -> Result<NativeTuple> {
+    fn current_tuple(&self, retained: &Retention) -> Result<NativeTuple> {
         Ok(NativeTuple {
-            generation: generation.clone(),
+            generation: retained.current.clone(),
+            local_build: retained.local_build.clone(),
             receipt: storage::read_private_record(&self.paths.receipt)?
                 .context("installation receipt missing")?,
             locator: storage::read_private_record(&self.paths.locator)?
@@ -399,7 +504,7 @@ impl UpgradeCoordinator {
             service,
             end,
             request.installed,
-            request.candidate.into_generation(),
+            Replacement::Signed(request.candidate.generation()),
             request.bytes,
             Operation::Upgrade,
         );
@@ -414,7 +519,7 @@ impl UpgradeCoordinator {
         check_deadline(end)?;
         self._lock.reject_pending()?;
         let candidate = request.candidate.generation();
-        let current = self.current_generation()?;
+        let (current, local) = self.signed_baseline()?;
         ensure!(
             same_generation_identity(current.record(), request.installed.record()),
             "installed authentication differs from committed generation"
@@ -423,7 +528,7 @@ impl UpgradeCoordinator {
             current.record().target == candidate.record().target,
             "native target changed"
         );
-        if current.artifact() == candidate.artifact() {
+        if !local && current.artifact() == candidate.artifact() {
             return Ok(Outcome::AlreadyInstalled);
         }
         let before = service.snapshot(end)?;
@@ -462,7 +567,7 @@ impl UpgradeCoordinator {
             service,
             end,
             installed,
-            candidate,
+            Replacement::Signed(&candidate),
             bytes,
             Operation::Rollback,
         );
@@ -487,32 +592,42 @@ impl UpgradeCoordinator {
         service: &mut impl ServiceControl,
         end: Instant,
         installed: AuthenticatedGeneration,
-        candidate: AuthenticatedGeneration,
+        replacement: Replacement<'_>,
         bytes: R,
         operation: Operation,
     ) -> Result<Outcome> {
         check_deadline(end)?;
         self._lock.reject_pending()?;
-        let current = self.current_generation()?;
-        ensure!(
-            same_generation_identity(current.record(), installed.record()),
-            "installed authentication differs from committed generation"
-        );
-        ensure!(
-            current.record().target == candidate.record().target,
-            "native target changed"
-        );
-        if current.artifact() == candidate.artifact() {
-            return Ok(Outcome::AlreadyInstalled);
-        }
-        let before = self.current_tuple(current.record())?;
         let retained_before =
             storage::read_private_record(&self.paths.retained)?.context("retention missing")?;
-        if operation == Operation::Rollback {
-            ensure!(
-                Retention::decode(&retained_before)?.previous.as_ref() == Some(candidate.record()),
-                "rollback target differs from committed previous generation"
-            );
+        let retained = Retention::decode(&retained_before)?;
+        let before = self.current_tuple(&retained)?;
+        verify_tuple(&self.paths, &before)?;
+        ensure!(
+            same_generation_identity(&retained.current, installed.record()),
+            "installed authentication differs from committed generation"
+        );
+        let (generation, local_build) = match &replacement {
+            Replacement::Signed(candidate) => {
+                if operation == Operation::Rollback {
+                    ensure!(
+                        retained.previous.as_ref() == Some(candidate.record()),
+                        "rollback target differs from committed previous generation"
+                    );
+                }
+                (candidate.record(), None)
+            }
+            Replacement::Local(local) => (&retained.current, Some(local.clone())),
+        };
+        ensure!(
+            generation.target == retained.current.target,
+            "native target changed"
+        );
+        let artifact = local_build
+            .as_ref()
+            .map_or(&generation.artifact, |local| &local.artifact);
+        if before.artifact() == artifact {
+            return Ok(Outcome::AlreadyInstalled);
         }
         let snapshot = service.snapshot(end)?;
         self.preflight(service, &snapshot, end)?;
@@ -520,23 +635,21 @@ impl UpgradeCoordinator {
         let metadata = ExecutableMetadata::capture(&original)?;
         // Stream and verify the candidate; no candidate buffering or execution.
         let stage = self.paths.store.join("stage");
-        let digest = storage::stage_file(bytes, &stage, candidate.artifact(), Some(metadata))?;
+        let digest = storage::stage_file(bytes, &stage, artifact, Some(metadata))?;
         check_deadline(end)?;
-        storage::rename(&stage, &self.paths.artifact(candidate.artifact()))?;
-        retain_proof(&self.paths, &candidate)?;
+        storage::rename(&stage, &self.paths.artifact(artifact))?;
+        if let Replacement::Signed(candidate) = replacement {
+            retain_proof(&self.paths, candidate)?;
+        }
         let after = NativeTuple {
-            generation: candidate.record().clone(),
+            generation: generation.clone(),
+            local_build,
             receipt: Receipt::decode(&before.receipt)?
                 .with_executable_digest(digest)
                 .encode()?,
-            locator: locator(candidate.record())?,
+            locator: locator(generation)?,
         };
-        let retained_after = Retention {
-            version: 3,
-            current: after.generation.clone(),
-            previous: Some(before.generation.clone()),
-        }
-        .encode()?;
+        let retained_after = retained.transition(&after).encode()?;
         let mut j = NativeJournal {
             transaction_id: rand::random(),
             operation,
@@ -553,13 +666,8 @@ impl UpgradeCoordinator {
         };
         j.save(&self.paths)?;
         checkpoint("native.staging")?;
-        storage::stage_file(
-            original,
-            &stage,
-            &j.before.generation.artifact,
-            Some(metadata),
-        )?;
-        storage::rename(&stage, &self.paths.artifact(&j.before.generation.artifact))?;
+        storage::stage_file(original, &stage, j.before.artifact(), Some(metadata))?;
+        storage::rename(&stage, &self.paths.artifact(j.before.artifact()))?;
         j.phase(&self.paths, NativePhase::Ready)?;
         ensure!(
             service.snapshot(end)? == j.service,
@@ -568,9 +676,9 @@ impl UpgradeCoordinator {
         service.preflight(&j.service, end)?;
         let replacement = self.paths.store.join("replacement");
         storage::stage_file(
-            storage::open_read(&self.paths.artifact(&j.after.generation.artifact))?,
+            storage::open_read(&self.paths.artifact(j.after.artifact()))?,
             &replacement,
-            &j.after.generation.artifact,
+            j.after.artifact(),
             Some(metadata),
         )?;
         metadata.verify(&storage::open_read(&self.paths.executable)?)?;
@@ -716,7 +824,7 @@ impl UpgradeCoordinator {
             Ok(true)
         })();
         match rollback {
-            Ok(true) => Err(error).context("upgrade failed; authenticated previous generation restored"),
+            Ok(true) => Err(error).context("upgrade failed; previous generation restored"),
             Ok(false) => Err(error),
             Err(rollback) => Err(error).context(format!("upgrade failed; rollback incomplete ({rollback:#}); preserve journal and explicitly recover")),
         }
@@ -838,7 +946,7 @@ impl UpgradeCoordinator {
         };
         if j.stop_intent && j.phase != NativePhase::Committed {
             let metadata = j.original_metadata()?;
-            let cached = storage::open_read(&self.paths.artifact(&j.before.generation.artifact))?;
+            let cached = storage::open_read(&self.paths.artifact(j.before.artifact()))?;
             metadata.verify(&cached)?;
         }
         // Only an admitted native recovery can request a containment stop.
@@ -872,7 +980,7 @@ impl UpgradeCoordinator {
             self.verify_terminal(service, &j, end)?;
             self.finish_native()?;
             return Ok(Outcome::Recovered {
-                artifact: tuple.generation.artifact.clone(),
+                artifact: tuple.artifact().clone(),
                 action: if committed {
                     RecoveryAction::CompletedCommit
                 } else {
@@ -899,26 +1007,21 @@ impl UpgradeCoordinator {
             }
             self.finish_native()?;
             return Ok(Outcome::Recovered {
-                artifact: j.before.generation.artifact,
+                artifact: j.before.artifact().clone(),
                 action: RecoveryAction::AbortedBeforeReplacement,
                 live_ready: false,
             });
         }
         let metadata = j.original_metadata()?;
         self.validate_rollback_files(&j)?;
-        let rollback = storage::open_read(&self.paths.artifact(&j.before.generation.artifact))?;
+        let rollback = storage::open_read(&self.paths.artifact(j.before.artifact()))?;
         // The private transaction owns this scratch path across retries. Keep
         // "replacement" absent after B's rename, even if this process exits.
         let restore = self
             .paths
             .store
             .join(format!("restore-{}", hex::encode(j.transaction_id)));
-        storage::stage_file(
-            rollback,
-            &restore,
-            &j.before.generation.artifact,
-            Some(metadata),
-        )?;
+        storage::stage_file(rollback, &restore, j.before.artifact(), Some(metadata))?;
         check_deadline(end)?;
         self.stop_native(service, &mut j, end)?;
         j.phase(&self.paths, NativePhase::Restoring)?;
@@ -934,21 +1037,20 @@ impl UpgradeCoordinator {
         j.phase(&self.paths, NativePhase::Restored)?;
         self.finish_native()?;
         Ok(Outcome::Recovered {
-            artifact: j.before.generation.artifact,
+            artifact: j.before.artifact().clone(),
             action: RecoveryAction::RestoredPrevious,
             live_ready: matches!(live, RunningState::Running { .. }),
         })
     }
     fn validate_rollback_files(&self, j: &NativeJournal) -> Result<()> {
         let rollback_digest = storage::verify(
-            &self.paths.artifact(&j.before.generation.artifact),
-            &j.before.generation.artifact,
+            &self.paths.artifact(j.before.artifact()),
+            j.before.artifact(),
         )?;
-        let installed_a =
-            storage::verify(&self.paths.executable, &j.before.generation.artifact).is_ok();
+        let installed_a = storage::verify(&self.paths.executable, j.before.artifact()).is_ok();
         if j.phase != NativePhase::Replacing {
             if !installed_a {
-                storage::verify(&self.paths.executable, &j.after.generation.artifact)
+                storage::verify(&self.paths.executable, j.after.artifact())
                     .context("installed executable matches neither recorded generation")?;
             }
             return Ok(());
@@ -968,7 +1070,11 @@ impl UpgradeCoordinator {
         // Before the rename, B is complete at the source. Afterwards only the
         // destination names B. Both inodes were prepared with A's permissions.
         let replacement = self.paths.store.join("replacement");
-        let candidate = if installed_a {
+        // A signed release can contain the very same bytes as the dev build.
+        // In that case the source name distinguishes the two sides of rename.
+        let identical = Receipt::decode(&j.before.receipt)?.executable_digest()
+            == Receipt::decode(&j.after.receipt)?.executable_digest();
+        let candidate = if installed_a && (!identical || storage::exists(&replacement)?) {
             metadata.verify(&storage::open_read(&replacement)?)?;
             &replacement
         } else {
@@ -980,7 +1086,7 @@ impl UpgradeCoordinator {
         };
         proof_generation(&self.paths, &j.after.generation)?;
         ensure!(
-            storage::verify(candidate, &j.after.generation.artifact)?
+            storage::verify(candidate, j.after.artifact())?
                 == Receipt::decode(&j.after.receipt)?.executable_digest(),
             "candidate differs from the recorded candidate receipt"
         );
@@ -1127,11 +1233,13 @@ impl UpgradeCoordinator {
         }
         checkpoint("repair.evidence.archived")?;
         let after = NativeTuple {
+            local_build: None,
             generation: generation.record().clone(),
             receipt: receipt.with_executable_digest(digest).encode()?,
             locator: locator(generation.record())?,
         };
         let retained_after = Retention {
+            local_build: None,
             version: 3,
             current: generation.record().clone(),
             previous: previous.clone(),

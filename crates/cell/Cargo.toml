@@ -35,6 +35,7 @@ sha2 = "0.10"
 walkdir = "2"
 
 # Workspace crates
+fhs = { path = "../fhs" }
 authority = { package = "wetware-authority", path = "../authority" }
 cache = { package = "ww-cache", path = "../cache" }
 ipfs = { path = "../ipfs" }

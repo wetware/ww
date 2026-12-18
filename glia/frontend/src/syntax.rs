@@ -38,6 +38,11 @@ impl File {
         self.arena.expressions.len()
     }
 
+    /// Visit every occurrence in index order without a traversal stack.
+    pub(crate) fn expressions(&self) -> impl ExactSizeIterator<Item = Expr<'_>> {
+        (0..self.expression_count()).map(|i| self.arena.expr(ExprId(i)))
+    }
+
     pub(crate) fn owns(&self, expr: Expr<'_>) -> bool {
         std::ptr::eq(expr.arena, &self.arena)
     }

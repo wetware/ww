@@ -14,8 +14,9 @@ import subprocess
 import tempfile
 import unittest
 from release_auth_fixture import (bootstrap_arguments, cid_text, generate_key,
-                                  manifest_root, package_release,
-                                  pin_fixture_verifiers, R1_ROOT, ReleaseMetadataServer, sign_manifest)
+                                  manifest_root, package_file_cid, package_release,
+                                  pin_fixture_verifiers, pin_inventory_verifiers, R1_ROOT,
+                                  ReleaseMetadataServer, sign_manifest)
 
 REPO = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
@@ -29,25 +30,13 @@ PACKAGE_TOOL = args.package_tool.resolve(strict=True)
 HOST_PATH = 'bin/ww/{}/{}/ww'.format(
     'macos' if platform.system() == 'Darwin' else 'linux',
     'aarch64' if platform.machine() in ('arm64', 'aarch64') else 'x86_64')
-PAYLOADS = [HOST_PATH, 'fhs/boot/kernel.wasm', 'fhs/bin/status.wasm', 'fhs/bin/welcome.wasm']
+VERIFIER_ROOT = cid_text(b'independent verifier fixture')
+PAYLOADS = [HOST_PATH, *sorted('fhs/' + p.relative_to(FHS).as_posix()
+                              for p in FHS.rglob('*') if p.is_file())]
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def package_file_cid(spool, root, path):
-    # The fixture producer emits named DAG-PB links with fixed-width CIDv1
-    # SHA-256 hashes. Walk only our locally generated package directories.
-    cid = root
-    for name in path.split('/'):
-        block = (spool / 'blocks' / cid).read_bytes()
-        component = name.encode()
-        link = rb'\x0a\x24(.{36})' + re.escape(bytes([18, len(component)]) + component + b'\x18')
-        matches = re.findall(link, block, re.DOTALL)
-        assert len(matches) == 1, (path, name)
-        cid = 'b' + base64.b32encode(matches[0]).decode().lower().rstrip('=')
-    return cid
 
 
 class Installation(unittest.TestCase):
@@ -81,9 +70,10 @@ class Installation(unittest.TestCase):
         package = package_release(cls.package_tool, release, cls.seed / 'spool',
                                   private, trusted_keys, cls.targets,
                                   command_runner=cls.package_command)
+        verifiers = {HOST_PATH.removeprefix('bin/ww/').removesuffix('/ww'): BINARY}
         cls.installer = pin_fixture_verifiers(REPO / 'scripts/install.sh',
-                                             Path(cls.tools.name) / 'install.sh',
-                                             {HOST_PATH.removeprefix('bin/ww/').removesuffix('/ww'): BINARY})
+                                             Path(cls.tools.name) / 'install.sh', verifiers)
+        pin_inventory_verifiers(cls.installer, VERIFIER_ROOT, verifiers)
         cls.seed_cid = package['root']
         shutil.copyfile(cls.seed / 'spool/blocks' / cls.seed_cid, cls.seed / 'root.block')
 
@@ -154,7 +144,7 @@ esac
         self.env.update(HOME=str(self.home), TEST_RELEASE=str(self.release), TEST_RELEASE_CID=self.release_cid,
                         TEST_ROOT_BLOCK=str(self.root / 'root.block'),
                         TEST_DESCRIPTOR_JSON=str(self.root / 'descriptor.json'),
-                        TEST_VERIFIER_ROOT=R1_ROOT, TEST_HOST_PATH=HOST_PATH, TEST_VERIFIER=str(BINARY),
+                        TEST_VERIFIER_ROOT=VERIFIER_ROOT, TEST_HOST_PATH=HOST_PATH, TEST_VERIFIER=str(BINARY),
                         PATH=str(self.stubs) + os.pathsep + os.environ['PATH'],
                         NO_COLOR='1', WW_CWASM_DIR=str(self.root / 'cwasm'),
                         IPFS_API=self.metadata.endpoint, IPFS_ROUTING_API='http://127.0.0.1:1')
@@ -164,19 +154,31 @@ esac
             shutil.copyfile(self.seed / 'release' / name, self.release / name)
         shutil.copyfile(self.seed / 'root.block', self.root / 'root.block')
         self.release_cid = self.seed_cid
-        self.artifact_cids = {name: package_file_cid(self.seed / 'spool', self.release_cid, name)
-                              for name in PAYLOADS}
-        self.write_descriptor_json()
-        self.publish_metadata()
+        self.publish_package(self.seed / 'spool')
 
-    def write_descriptor_json(self):
+    def publish_package(self, spool):
+        names = [HOST_PATH, *sorted(p.relative_to(self.release).as_posix()
+                                    for p in (self.release / 'fhs').rglob('*') if p.is_file())]
+        self.artifact_cids = {name: package_file_cid(spool, self.release_cid, name)
+                              for name in names}
+        directories = {str(parent) for name in names[1:] for parent in Path(name).parents
+                       if parent != Path('.')}
+        self.directories = {name: package_file_cid(spool, self.release_cid, name)
+                            for name in directories}
+        self.spool = spool
         # The offline dag-get fixture describes the package at creation time.
         # Subsequent corruption of any payload must not change its signed size.
-        artifacts = [{'path': name, 'root': {'/': self.artifact_cids[name]},
-                      'size': (self.release / name).stat().st_size} for name in PAYLOADS]
-        fields = {'hosts': [{'artifact': artifacts[0]}],
-                  'deployment': {'kernel': artifacts[1], 'status': artifacts[2], 'welcome': artifacts[3]}}
+        artifacts = []
+        for name in names:
+            data = self.release / name
+            checksum = base64.b64encode(bytes.fromhex(digest(data))).decode().rstrip('=')
+            artifacts.append({'path': name, 'root': {'/': self.artifact_cids[name]},
+                              'sha256': {'/': {'bytes': checksum}}, 'size': data.stat().st_size})
+        fields = {'schema': 2, 'hosts': [{'artifact': artifacts[0]}],
+                  'deployment': {'root': {'/': self.directories['fhs']},
+                                 'compatibility': 'wetware-host-pid0-p3-v1', 'files': artifacts[1:]}}
         (self.root / 'descriptor.json').write_text(json.dumps([1, fields]))
+        self.publish_metadata()
 
     def checksums(self, valid_payload=True):
         if valid_payload:
@@ -184,12 +186,9 @@ esac
                                       self.private, self.trusted_keys, self.targets,
                                       command_runner=self.package_command)
             self.release_cid = package['root']
-            self.artifact_cids = {name: package_file_cid(self.root / 'spool', self.release_cid, name)
-                                  for name in PAYLOADS}
             (self.root / 'root.block').write_bytes(
                 (self.root / 'spool/blocks' / self.release_cid).read_bytes())
-            self.write_descriptor_json()
-            self.publish_metadata()
+            self.publish_package(self.root / 'spool')
         else:
             # Keep the original signed sizes while signing altered payload hashes.
             # Direct native tests below exercise FHS validation separately.
@@ -220,6 +219,8 @@ esac
             ('/api/v0/block/get', self.release_cid): (self.root / 'root.block').read_bytes()})
         for name, cid in self.artifact_cids.items():
             self.metadata.routes['/api/v0/cat', '/ipfs/' + cid] = self.release / name
+        for cid in self.directories.values():
+            self.metadata.routes['/api/v0/block/get', cid] = self.spool / 'blocks' / cid
         if hasattr(self, 'env'):
             self.env['TEST_RELEASE_CID'] = self.release_cid
 
@@ -235,8 +236,12 @@ esac
                         for name in ('CHECKSUMS.txt', 'CHECKSUMS.txt.sig', 'RELEASE-DESCRIPTOR')]
             expected += [('/api/v0/block/get', self.descriptor_cid),
                          ('/api/v0/block/get', self.release_cid)]
-            expected += [('/api/v0/cat', '/ipfs/' + self.artifact_cids[name]) for name in PAYLOADS]
-            self.assertEqual(self.metadata.requests[before_requests:], expected)
+            requests = self.metadata.requests[before_requests:]
+            self.assertEqual(requests[:len(expected)], expected)
+            self.assertCountEqual(requests[len(expected):len(expected) + len(self.directories)],
+                                  [('/api/v0/block/get', cid) for cid in self.directories.values()])
+            self.assertEqual(requests[len(expected) + len(self.directories):],
+                             [('/api/v0/cat', '/ipfs/' + cid) for cid in self.artifact_cids.values()])
             retention = json.loads((self.home / '.ww/host-upgrade-retained.json').read_text())
             self.assertEqual(retention['version'], 3)
             self.assertIsNone(retention['previous'])
@@ -252,9 +257,10 @@ esac
             installed = self.home / '.ww/bin/ww'
             self.assertFalse(installed.is_symlink())
             self.assertEqual(digest(installed), digest(BINARY))
-            for name in ('boot/kernel.wasm', 'bin/status.wasm', 'bin/welcome.wasm'):
-                self.assertEqual((self.home / '.ww/fhs' / name).read_bytes(),
-                                 (self.release / 'fhs' / name).read_bytes())
+            for name in self.artifact_cids:
+                if name.startswith('fhs/'):
+                    self.assertEqual((self.home / '.ww' / name).read_bytes(),
+                                     (self.release / name).read_bytes())
             subprocess.run([str(installed), '--version'], env=self.env,
                            capture_output=True, check=True, timeout=15)
             locator = json.loads((self.home / '.ww/installed-release.json').read_text())
@@ -300,6 +306,13 @@ esac
         self.assertEqual(services, [])
         self.assertFalse((self.home / '.ww/etc/ns/ww').exists())
 
+    def test_additional_inventory_file_reaches_installed_fhs(self):
+        path = self.release / 'fhs/share/tutorial/banner.txt'
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'additional signed payload')
+        self.checksums()
+        self.install()
+
     def test_missing_payloads_and_checksums_do_not_replace(self):
         for name in PAYLOADS + ['CHECKSUMS.txt', 'CHECKSUMS.txt.sig']:
             with self.subTest(name=name):
@@ -320,7 +333,7 @@ esac
         self.assertEqual(self.snapshot(), before)
 
     def test_corrupt_and_empty_payloads_refused(self):
-        for name in PAYLOADS[1:]:
+        for name in (path for path in PAYLOADS[1:] if path.endswith('.wasm')):
             for content in (b'', b'corrupt component'):
                 with self.subTest(name=name, content=content):
                     original = (self.release / name).read_bytes()
@@ -329,14 +342,14 @@ esac
                         self.checksums(valid_payload=False)
                         before = self.snapshot()
                         result = self.install(False)
-                        self.assertIn('Authenticated size mismatch: ' + name, result.stderr)
+                        self.assertIn('Checksum mismatch: ' + name, result.stderr)
                         self.assert_native_refusal_preserved(before)
                         bootstrap = bootstrap_arguments(self.root / 'corrupt-bootstrap', BINARY,
                                                         self.release / 'fhs')
                         result = subprocess.run([str(BINARY), 'install', *bootstrap], env=self.env,
                                                 text=True, capture_output=True, timeout=120)
                         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                        expected = ('payload is empty' if not content else
+                        expected = ('invalid FHS file size' if not content else
                                     'invalid packaged ' + name.removeprefix('fhs/'))
                         self.assertIn(expected, result.stderr)
                         self.assert_native_refusal_preserved(before)
@@ -348,7 +361,7 @@ esac
         original = (self.release / 'CHECKSUMS.txt').read_text()
         host_row = next(line for line in original.splitlines()
                         if line.endswith('  ' + HOST_PATH))
-        cases = [(original.replace(digest(self.release / PAYLOADS[1]), '0' * 64),
+        cases = [(original.replace(digest(self.release / 'fhs/boot/kernel.wasm'), '0' * 64),
                   'Checksum mismatch: fhs/boot/kernel.wasm'),
                  (''.join(line + '\n' for line in original.splitlines()
                           if not line.endswith('  fhs/bin/status.wasm')),
@@ -441,6 +454,7 @@ esac
         # The shell's manifest membership proof remains valid. Only native
         # descriptor verification can reject this missing descriptor link.
         self.bind_manifest(descriptor_link=False)
+        self.env['TEST_VERIFIER_ROOT'] = R1_ROOT
         before = self.snapshot()
         result = self.install(False)
         self.assertIn('transport root has no descriptor link', result.stderr)

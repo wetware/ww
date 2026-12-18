@@ -15,6 +15,13 @@ producer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(producer)
 
 
+def write_inventory(root):
+    tree = root / 'fhs'
+    entries = [{'path': name, 'size': (tree / name).stat().st_size, 'sha256': digest}
+               for name, digest in producer.inventory(tree).items()]
+    (root / 'fhs-inventory.json').write_text(json.dumps({'version': 1, 'files': entries}, indent=2))
+
+
 class WorkflowPackaging(unittest.TestCase):
     """Exercise the real package step across the cache/download boundary."""
 
@@ -49,7 +56,7 @@ class WorkflowPackaging(unittest.TestCase):
         root = Path(temporary.name)
         sources = {'boot/kernel.wasm': 'std/kernel/bin/main.wasm',
                    'bin/status.wasm': 'std/status/bin/status.wasm',
-                   'bin/welcome.wasm': 'examples/welcome/bin/welcome.wasm'}
+                   'bin/welcome.wasm': 'examples/welcome/bin/welcome.wasm', 'etc/config': 'config'}
         payloads = {'boot/kernel.wasm': b'kernel', 'bin/status.wasm': b'status',
                     'bin/welcome.wasm': b'welcome', 'etc/config': b'preserve the complete FHS'}
 
@@ -72,7 +79,10 @@ class WorkflowPackaging(unittest.TestCase):
                     write('target/fhs/' + name, data)
                     if name in sources:
                         write(sources[name], data)
-                (root / 'target/fhs/var/empty').mkdir(parents=True)
+                write_inventory(root / 'target')
+                write('fhs-sources.json', json.dumps({'version': 1, 'files': [
+                    {'path': key, 'source': val} for key, val in sorted(sources.items())
+                ]}).encode())
                 if invalid:
                     name, damage = invalid
                     path = root / 'target/fhs' / name
@@ -103,7 +113,7 @@ class WorkflowPackaging(unittest.TestCase):
                                    'fhs/bin/welcome.wasm': b'welcome',
                                    'fhs/etc/config': b'preserve the complete FHS'}.items():
                     self.assertEqual((package / name).read_bytes(), data)
-                self.assertTrue((package / 'fhs/var/empty').is_dir())
+                producer.validate_fhs(package)
                 self.assertEqual(json.loads((package / 'PROVENANCE.json').read_text()), {
                     'repository': 'https://github.com/wetware/ww', 'revision': 'a' * 40,
                     'builder': 'github-actions:123:2:x86_64-unknown-linux-musl'})
@@ -132,6 +142,7 @@ class ProducerArtifacts(unittest.TestCase):
             (root / 'fhs/boot/kernel.wasm').write_bytes(b'kernel')
             (root / 'fhs/bin/status.wasm').write_bytes(b'status')
             (root / 'fhs/bin/welcome.wasm').write_bytes(b'welcome')
+            write_inventory(root)
             producer.record(root, self.revision, '123', '2', target)
 
     def validate(self):
@@ -145,8 +156,21 @@ class ProducerArtifacts(unittest.TestCase):
             root = self.root / name
             (root / 'fhs/bin/welcome.wasm').unlink()
             producer.checksums(root)
-        with self.assertRaisesRegex(ValueError, 'missing Host/FHS inputs'):
+        with self.assertRaisesRegex(ValueError, 'FHS inventory mismatch'):
             self.validate()
+
+    def test_reject_unlisted_payloads_and_unsafe_paths(self):
+        root = self.root / 'ww-linux-x86_64'
+        for name in ('bin/extra', 'bin/A', 'bin/.private', 'SHA256SUMS'):
+            with self.subTest(name=name):
+                path = root / 'fhs' / name
+                path.write_bytes(b'unknown')
+                with self.assertRaises(ValueError):
+                    producer.validate_fhs(root)
+                path.unlink()
+        (root / 'fhs/empty').mkdir()
+        with self.assertRaises(ValueError):
+            producer.validate_fhs(root)
 
     def test_substitution_extra_file_missing_and_stale_receipts(self):
         root = self.root / 'ww-linux-x86_64'
@@ -185,8 +209,9 @@ class ProducerArtifacts(unittest.TestCase):
     def test_different_valid_fhs_rejected(self):
         root = self.root / 'ww-linux-x86_64'
         (root / 'fhs/bin/status.wasm').write_bytes(b'other-valid-payload')
+        write_inventory(root)
         producer.checksums(root)
-        with self.assertRaisesRegex(ValueError, 'FHS'):
+        with self.assertRaisesRegex(ValueError, 'FHS differs'):
             self.validate()
 
     def test_checksums_use_relative_posix_path_order(self):

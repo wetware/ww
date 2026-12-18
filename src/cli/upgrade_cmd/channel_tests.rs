@@ -294,8 +294,7 @@ async fn channel_unavailable_routing_preserves_installed_host() {
     );
 }
 
-#[tokio::test]
-async fn upgrade_check_discovers_channel_and_persists_floor_without_replacement() {
+async fn installed_channel(home: &Path) -> (Fixture, Server, UpgradeArgs, libp2p::PeerId) {
     let key = libp2p::identity::Keypair::generate_ed25519();
     let name = ww::ipns::canonical_name(key.public().to_peer_id());
     let fixture = Fixture::channel(
@@ -310,9 +309,8 @@ async fn upgrade_check_discovers_channel_and_persists_floor_without_replacement(
         channel_record(&key, fixture.root, 20, 3600),
     );
     let server = Server::start(routes).await;
-    let home = tempfile::tempdir().unwrap();
-    installed_fixture(home.path(), &fixture, b"authenticated Host");
-    let mut release = args(&fixture, &server, home.path());
+    installed_fixture(home, &fixture, b"authenticated Host");
+    let mut release = args(&fixture, &server, home);
     release.release = None;
     release.ipns_routing_url = Some(server.endpoint.clone());
     let options = UpgradeArgs {
@@ -326,6 +324,13 @@ async fn upgrade_check_discovers_channel_and_persists_floor_without_replacement(
         repair_baseline: false,
         acknowledge_missing_rollback: false,
     };
+    (fixture, server, options, key.public().to_peer_id())
+}
+
+#[tokio::test]
+async fn upgrade_check_discovers_channel_and_persists_floor_without_replacement() {
+    let home = tempfile::tempdir().unwrap();
+    let (fixture, server, options, peer) = installed_channel(home.path()).await;
     let report = execute_at(&options, home.path()).await.unwrap();
     assert!(matches!(
         report.outcome,
@@ -344,12 +349,105 @@ async fn upgrade_check_discovers_channel_and_persists_floor_without_replacement(
     )));
     let consumer = ww::release::descriptor::Consumer::open(
         &home.path().join(".ww/release-consumer"),
-        key.public().to_peer_id(),
+        peer,
         &keyring(&fixture.key),
     )
     .unwrap();
     assert_eq!(consumer.accepted_release_sequence(), Some(2));
     assert_eq!(consumer.accepted_ipns_sequence(), Some(20));
+}
+
+#[tokio::test]
+async fn ordinary_upgrade_reinstalls_the_same_signed_release_after_install_dev() -> Result<()> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use ww::installation_state::{MutationLock, Receipt};
+    use ww::upgrade::service::{EnabledState, RunningState, ServiceControl, ServiceSnapshot};
+
+    struct Stopped(PathBuf);
+    impl ServiceControl for Stopped {
+        fn snapshot(&mut self, _: Instant) -> Result<ServiceSnapshot> {
+            Ok(ServiceSnapshot {
+                registered: true,
+                enabled: EnabledState::Disabled,
+                running: RunningState::Stopped,
+                failed: false,
+                executable: Some(self.0.clone()),
+                configuration_identity: "test service".into(),
+            })
+        }
+        fn preflight(&mut self, _: &ServiceSnapshot, _: Instant) -> Result<()> {
+            Ok(())
+        }
+        fn quiesce(
+            &mut self,
+            _: &ServiceSnapshot,
+            _: &MutationLock,
+            end: Instant,
+        ) -> Result<ServiceSnapshot> {
+            self.snapshot(end)
+        }
+    }
+
+    let home = tempfile::tempdir()?;
+    let (fixture, _server, mut options, peer) = installed_channel(home.path()).await;
+    let root = home.path().join(".ww");
+    let exe = root.join("bin/ww");
+    let mut service = Stopped(exe.clone());
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
+    fs::write(
+        root.join("release-ipns"),
+        options.release_ipns.take().unwrap(),
+    )?;
+    let signed = select_update_release(&options.release, Scope::Fhs, home.path(), None).await?;
+    let mut receipt = Receipt::load(&root)?;
+    for (path, data) in &signed.fhs {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, data)?;
+    }
+    let digest = |path: &str| blake3::hash(&signed.fhs[path]).to_hex().to_string();
+    receipt.hashes[1] = digest("fhs/boot/kernel.wasm");
+    receipt.hashes[2] = digest("fhs/bin/status.wasm");
+    receipt.additional.insert("fhs/bin/welcome.wasm".into(),digest("fhs/bin/welcome.wasm"));
+    fs::write(root.join("installation.json"), receipt.encode()?)?;
+    let mut owner = UpgradeCoordinator::open(home.path())?;
+    owner.initialize_completed_installation(signed.native.generation())?;
+    let floors = || -> Result<_> {
+        let consumer = ww::release::descriptor::Consumer::open(
+            &root.join("release-consumer"),
+            peer,
+            &keyring(&fixture.key),
+        )?;
+        Ok((
+            consumer.accepted_release_sequence(),
+            consumer.accepted_ipns_sequence(),
+        ))
+    };
+    owner.install_dev_until(
+        &mut service,
+        Instant::now() + Duration::from_secs(60),
+        b"local bytes",
+        "local-revision",
+    )?;
+    drop(owner);
+    assert_eq!(floors()?, (Some(2), Some(20)));
+    let check = execute_with_service(&options, home.path(), &mut service).await?;
+    assert!(matches!(
+        check.outcome,
+        CommandOutcome::Native(Outcome::Checked)
+    ));
+    assert_eq!(fs::read(&exe)?, b"local bytes");
+
+    options.check = false;
+    let upgrade = execute_with_service(&options, home.path(), &mut service).await?;
+    assert!(matches!(
+        upgrade.outcome,
+        CommandOutcome::Native(Outcome::Installed { live_ready: false })
+    ));
+    assert_eq!(fs::read(&exe)?, b"authenticated Host");
+    assert_eq!(floors()?, (Some(2), Some(20)));
+    Ok(())
 }
 
 #[tokio::test]

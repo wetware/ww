@@ -1463,6 +1463,7 @@ dependencies = [
  "cid",
  "crossbeam-utils",
  "dirs",
+ "fhs",
  "futures",
  "ipfs",
  "ipld-dagpb",
@@ -2734,6 +2735,13 @@ checksum = "a1f686ab92a9fb0eaf188f6c6c87b89490baa6fdb0db4544ba4dc47f7942489f"
 dependencies = [
  "rand_core 0.10.1",
  "subtle",
+]
+
+[[package]]
+name = "fhs"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]
@@ -6016,6 +6024,7 @@ dependencies = [
  "chrono",
  "cid",
  "ed25519-dalek 2.2.0",
+ "fhs",
  "hex",
  "ipfs",
  "ipld-dagpb",
@@ -8854,7 +8863,7 @@ checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
 
 [[package]]
 name = "ww"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",

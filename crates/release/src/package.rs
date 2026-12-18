@@ -89,16 +89,23 @@ pub fn prepare(tree: &Path, spool: &Path, metadata: Metadata) -> Result<Descript
             == format!("{}\n", metadata.source.revision).as_bytes(),
         "REVISION differs from release source"
     );
-    let kernel = cell::packaging::read_payload(&tree.join("fhs/boot/kernel.wasm"))?;
-    let status = cell::packaging::read_payload(&tree.join("fhs/bin/status.wasm"))?;
-    let welcome = cell::packaging::read_payload(&tree.join("fhs/bin/welcome.wasm"))?;
-    cell::packaging::verify_fhs(&tree.join("fhs"), &kernel, &status, &welcome)?;
+    let inventory =
+        cell::packaging::verify_inventory(&tree.join("fhs-inventory.json"), &tree.join("fhs"))?;
     let mut builder = Builder::new(spool)?;
     ensure!(
         !spool.canonicalize()?.starts_with(tree.canonicalize()?),
         "spool must be outside release tree"
     );
     builder.scan(tree, "", 0, true)?;
+    ensure!(
+        builder
+            .files
+            .keys()
+            .filter(|p| p.starts_with("fhs/"))
+            .count()
+            == inventory.len(),
+        "unlisted FHS file"
+    );
     let mut hosts = Vec::new();
     for (target, provenance) in metadata.hosts {
         let path = crate::descriptor::platform_path(&target)?;
@@ -125,23 +132,20 @@ pub fn prepare(tree: &Path, spool: &Path, metadata: Metadata) -> Result<Descript
                 .get("fhs")
                 .context("missing FHS directory")?
                 .cid,
-            kernel: builder
-                .files
-                .get("fhs/boot/kernel.wasm")
-                .context("missing kernel")?
-                .artifact("fhs/boot/kernel.wasm"),
-            status: builder
-                .files
-                .get("fhs/bin/status.wasm")
-                .context("missing status")?
-                .artifact("fhs/bin/status.wasm"),
-            welcome: Some(
-                builder
-                    .files
-                    .get("fhs/bin/welcome.wasm")
-                    .context("missing welcome")?
-                    .artifact("fhs/bin/welcome.wasm"),
-            ),
+            schema: 2,
+            files: inventory
+                .iter()
+                .map(|(relative, bytes)| {
+                    let path = format!("fhs/{relative}");
+                    let file = builder
+                        .files
+                        .get(&path)
+                        .context("missing FHS file")?
+                        .artifact(&path);
+                    file.verify(bytes)?;
+                    Ok(file)
+                })
+                .collect::<Result<_>>()?,
             compatibility: COMPATIBILITY_PROFILE.into(),
         },
     };
@@ -415,6 +419,17 @@ impl Package {
             self.resolve("fhs")? == descriptor.deployment.root,
             "FHS root differs from descriptor"
         );
+        let mut pending = vec![("fhs/".to_owned(), descriptor.deployment.root)];
+        while let Some((prefix, cid)) = pending.pop() {
+            let block = self.read_block(&cid)?;
+            self.admission.decode(block.len() as u64)?;
+            self.admission.hash(block.len() as u64)?;
+            pending.extend(
+                descriptor
+                    .deployment
+                    .verify_directory(&prefix, cid, &block)?,
+            );
+        }
         let mut digests = BTreeMap::new();
         for artifact in descriptor.artifacts() {
             self.verify_artifact(artifact, &mut digests)?;
@@ -786,7 +801,10 @@ impl Builder {
                 valid_path(&name) && !name.contains('/'),
                 "invalid release path"
             );
-            ensure!(name != DESCRIPTOR_LINK_NAME, "reserved descriptor path");
+            ensure!(
+                !prefix.is_empty() || name != DESCRIPTOR_LINK_NAME,
+                "reserved descriptor path"
+            );
             if prefix.is_empty()
                 && (name == DESCRIPTOR_FILE
                     || (preparation

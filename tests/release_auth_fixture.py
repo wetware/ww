@@ -39,6 +39,21 @@ def pin_fixture_verifiers(source, destination, verifiers):
     return destination
 
 
+def pin_inventory_verifiers(installer, root, verifiers):
+    """Pin separately supplied test bytes in a private installer copy."""
+    content, count = re.subn(r'^INVENTORY_VERIFIER_CID=.*$', f'INVENTORY_VERIFIER_CID={root}',
+                             installer.read_text(), flags=re.MULTILINE)
+    assert count == 1
+    for platform_name, verifier in verifiers.items():
+        prefix = f'"$INVENTORY_VERIFIER_CID"/{platform_name}) '
+        pattern = re.escape(prefix) + r'verifier_size=\d+; verifier_hash=[0-9a-f]*'
+        digest = hashlib.sha256(verifier.read_bytes()).hexdigest()
+        pin = f'{prefix}verifier_size={verifier.stat().st_size}; verifier_hash={digest}'
+        content, count = re.subn(pattern, pin, content)
+        assert count == 1, platform_name
+    installer.write_text(content)
+
+
 def varint(value):
     encoded = bytearray()
     while value >= 128:
@@ -72,6 +87,28 @@ def manifest_root(manifest, descriptor=None):
     return links + pb_field(10, b'\x08\x01')
 
 
+def package_file_cid(spool, root, path):
+    # The fixture producer emits named DAG-PB links with fixed-width CIDv1
+    # SHA-256 hashes. Walk only our locally generated package directories.
+    cid = root
+    for name in path.split('/'):
+        block = (spool / 'blocks' / cid).read_bytes()
+        component = name.encode()
+        link = rb'\x0a\x24(.{36})' + re.escape(bytes([18]) + varint(len(component)) + component + b'\x18')
+        matches = re.findall(link, block, re.DOTALL)
+        assert len(matches) == 1, (path, name)
+        cid = 'b' + base64.b32encode(matches[0]).decode().lower().rstrip('=')
+    return cid
+
+
+def write_fixture_inventory(tree):
+    files = [{'path': path.relative_to(tree / 'fhs').as_posix(), 'size': path.stat().st_size,
+              'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+             for path in (tree / 'fhs').rglob('*') if path.is_file()]
+    files.sort(key=lambda f: f['path'])
+    (tree / 'fhs-inventory.json').write_text(json.dumps({'version': 1, 'files': files}))
+
+
 def package_release(tool, tree, spool, private, trusted_keys, targets, *, provenance=None,
                     command_runner=None):
     """Package exact fixture bytes; producer provenance must be supplied explicitly."""
@@ -88,6 +125,7 @@ def package_release(tool, tree, spool, private, trusted_keys, targets, *, proven
                 'hosts': {target: provenance for target in targets}}
     (tree / 'VERSION').write_text(metadata['version'] + '\n')
     (tree / 'REVISION').write_text(provenance['revision'] + '\n')
+    write_fixture_inventory(tree)
     metadata_path = tree.parent / 'metadata.json'
     metadata_path.write_text(json.dumps(metadata))
     (tree / 'CHECKSUMS.txt.sig').unlink(missing_ok=True)
@@ -167,7 +205,14 @@ def packaged_bootstrap(directory, binary, payload, tool, producer_provenance, *,
         metadata.routes.update({
             ('/api/v0/block/get', descriptor): (tree / 'RELEASE-DESCRIPTOR.cbor').read_bytes(),
             ('/api/v0/block/get', root): (spool / 'blocks' / root).read_bytes()})
-        yield {'binary': owned_binary, 'payload': tree / 'fhs', 'tree': tree,
+        directories = [tree / 'fhs', *(p for p in (tree / 'fhs').rglob('*') if p.is_dir())]
+        directory_requests = []
+        for directory in directories:
+            cid = package_file_cid(spool, root, directory.relative_to(tree).as_posix())
+            route = ('/api/v0/block/get', cid)
+            directory_requests.append(route)
+            metadata.routes[route] = (spool / 'blocks' / cid).read_bytes()
+        yield {'directory_requests': directory_requests, 'binary': owned_binary, 'payload': tree / 'fhs', 'tree': tree,
                'root': root, 'descriptor': descriptor, 'trusted_keys': trusted_keys,
                'provenance': provenance, 'metadata': metadata,
                'arguments': ['--payload', str(tree / 'fhs'),
@@ -303,13 +348,9 @@ def bootstrap_arguments(directory, binary, payload):
         private, keys = generate_key(directory / 'keys')
     target_os = 'macos' if platform.system() == 'Darwin' else 'linux'
     arch = 'aarch64' if platform.machine() in ('arm64', 'aarch64') else 'x86_64'
-    artifacts = [
-        (f'bin/ww/{target_os}/{arch}/ww', Path(binary)),
-        ('fhs/boot/kernel.wasm', Path(payload) / 'boot/kernel.wasm'),
-        ('fhs/bin/status.wasm', Path(payload) / 'bin/status.wasm'),
-    ]
-    if (Path(payload) / 'bin/welcome.wasm').is_file():
-        artifacts.append(('fhs/bin/welcome.wasm', Path(payload) / 'bin/welcome.wasm'))
+    artifacts = [(f'bin/ww/{target_os}/{arch}/ww', Path(binary))]
+    artifacts.extend(('fhs/' + path.relative_to(payload).as_posix(), path)
+                     for path in sorted(Path(payload).rglob('*')) if path.is_file())
     if target_os == 'linux' and arch == 'x86_64':
         # CI also tests the static musl Host on a GNU runner. The fixture signer
         # authorizes these exact local bytes at both supported x86_64 paths.

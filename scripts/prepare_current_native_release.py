@@ -43,7 +43,7 @@ def fhs_sources(revision):
     # The reviewed native-upgrade baseline predates the welcome Cell. Do not
     # infer its layout from the submitted archive or extend it to future pins.
     if revision == "87cdb530fccedf0b0190f2f4feb7ffe579f29a71":
-        return {k: v for k, v in FHS_SOURCE.items() if k != "fhs/bin/welcome.wasm"}
+        return {k: FHS_SOURCE[k] for k in ("fhs/boot/kernel.wasm", "fhs/bin/status.wasm")}
     return FHS_SOURCE
 
 
@@ -279,7 +279,7 @@ def build(checkout, output, revision, component_revision, profile, run_id=None, 
     (output / "fhs").mkdir(mode=0o755)
     for name in sources:
         destination = output / name
-        destination.parent.mkdir(mode=0o755, exist_ok=True)
+        destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         shutil.copyfile(checkout / "target" / name, destination)
         destination.chmod(0o644)
     builder = (f"local-native-diagnostic:{revision}:{TARGET}:{profile}" if local_diagnostic
@@ -406,7 +406,8 @@ def verify_build_files(directory, profile, owner=None):
             require(entry.file_size == len(raw) and archive.read(entry) == raw, "current archive member differs")
     for name, binding in receipt["fhs"].items():
         raw = inputs.read_file(directory / name, inputs.MAX_FHS)
-        require(raw[:8] == b"\x00asm\x0d\x00\x01\x00" and file_binding(directory / name, inputs.MAX_FHS) == binding,
+        require((not name.endswith(".wasm") or raw[:8] == b"\x00asm\x0d\x00\x01\x00")
+                and file_binding(directory / name, inputs.MAX_FHS) == binding,
                 "current FHS binding differs")
     host = inputs.read_file(directory / "ww", 1024 ** 3)
     require(len(host) >= 64 and host[:7] == b"\x7fELF\x02\x01\x01"
