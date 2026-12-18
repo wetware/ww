@@ -4,7 +4,7 @@ use crate::types::{
     BindingId, Conflict, Constructor, Error, Graph, InstanceId, JoinOperand, Judgment, Origin,
     Planning, Row, SchemeStats,
 };
-use crate::{parse_file, DiagnosticKind, Expr, File, Span};
+use crate::{parse_file, DiagnosticKind, Expr, Expression, File, Span};
 
 mod check;
 
@@ -90,9 +90,28 @@ pub struct Allocation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parameters {
+    start: usize,
+    len: usize,
+}
+
+impl Parameters {
+    fn range(self) -> std::ops::Range<usize> {
+        self.start..self.start + self.len
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParameterFact {
+    pub ty: crate::types::Ty,
+    /// Unit patterns have no binder. A discard has an ID but is invisible.
+    pub binding: Option<BindingId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingKind {
     Parameter,
-    Function { parameter: Option<BindingId> },
+    Function { parameters: Parameters },
     Value,
     Alias(BindingId),
 }
@@ -109,11 +128,16 @@ pub struct Binding {
     top_level: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// One invocation, including the prefix ending at this argument.
+#[derive(Debug)]
 pub struct Application {
+    pub span: Span,
     pub callee: Judgment,
     pub argument: Judgment,
     pub latent: Row,
+    /// Evaluation includes all earlier stages, this argument and this call.
+    pub result: Judgment,
+    pub effect: JoinOperand,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -122,10 +146,20 @@ pub struct Fact {
     pub judgment: Judgment,
     /// Resolve a name occurrence through Graph::instance.
     pub reference: Option<InstanceId>,
-    pub application: Option<Application>,
+    // Every argument occurrence belongs to exactly one application stage.
+    stage: Option<usize>,
+    parameters: Option<Parameters>,
     /// Binding introduced by this local let, even when discarded.
     pub binding: Option<BindingId>,
     effect: JoinOperand,
+}
+
+#[derive(Default)]
+struct Tables {
+    bindings: Vec<Binding>,
+    facts: Vec<Option<Fact>>,
+    parameters: Vec<ParameterFact>,
+    stages: Vec<Application>,
 }
 
 pub struct Analysis<'s> {
@@ -134,8 +168,7 @@ pub struct Analysis<'s> {
     file: File,
     graph: Graph,
     entry: BindingId,
-    bindings: Vec<Binding>,
-    facts: Vec<Option<Fact>>,
+    tables: Tables,
     stats: SchemeStats,
 }
 
@@ -159,18 +192,55 @@ impl<'s> Analysis<'s> {
         self.stats
     }
     pub fn bindings(&self) -> &[Binding] {
-        &self.bindings
+        &self.tables.bindings
     }
 
     /// Source-order definitions paired with their exact binding identities.
     pub fn definitions(&self) -> impl Iterator<Item = (crate::Definition<'_>, &Binding)> {
         self.file
             .definitions()
-            .zip(self.bindings.iter().filter(|b| b.top_level))
+            .zip(self.tables.bindings.iter().filter(|b| b.top_level))
     }
 
     pub fn binding(&self, id: BindingId) -> Option<&Binding> {
-        self.bindings.get(id.index as usize).filter(|b| b.id == id)
+        self.tables
+            .bindings
+            .get(id.index as usize)
+            .filter(|b| b.id == id)
+    }
+
+    /// Formal parameters in source order for an explicit definition or bound literal.
+    pub fn parameters(&self, id: BindingId) -> Option<&[ParameterFact]> {
+        let BindingKind::Function { parameters } = self.binding(id)?.kind else {
+            return None;
+        };
+        Some(&self.tables.parameters[parameters.range()])
+    }
+
+    pub fn literal_parameters(&self, expr: Expr<'_>) -> Option<&[ParameterFact]> {
+        let parameters = self.fact(expr)?.parameters?;
+        Some(&self.tables.parameters[parameters.range()])
+    }
+
+    /// Pair each argument occurrence with its stage. Nested calls can append
+    /// stages between two arguments of this expression.
+    pub fn stages<'a>(
+        &'a self,
+        expr: Expr<'a>,
+    ) -> Option<impl ExactSizeIterator<Item = (Expr<'a>, &'a Application)> + DoubleEndedIterator>
+    {
+        self.fact(expr)?;
+        let Expression::Apply(_, args) = expr.kind() else {
+            return None;
+        };
+        Some(args.iter().map(move |arg| {
+            let index = self.fact(arg).unwrap().stage.unwrap();
+            (arg, &self.tables.stages[index])
+        }))
+    }
+
+    pub fn stage_count(&self) -> usize {
+        self.tables.stages.len()
     }
 
     /// Reject expressions borrowed from another parse, even at identical spans.
@@ -178,7 +248,7 @@ impl<'s> Analysis<'s> {
         if !self.file.owns(expr) {
             return None;
         }
-        self.facts[expr.index()].as_ref()
+        self.tables.facts[expr.index()].as_ref()
     }
 }
 
@@ -224,7 +294,7 @@ fn run<'s>(
         tx.commit()?;
         Ok((result, stats))
     })();
-    let ((entry, bindings, facts), stats) = checked.map_err(|problem: Problem| {
+    let ((entry, tables), stats) = checked.map_err(|problem: Problem| {
         problem.at(Origin {
             source: revision,
             span,
@@ -236,8 +306,7 @@ fn run<'s>(
         file,
         graph,
         entry,
-        bindings,
-        facts,
+        tables,
         stats,
     })
 }

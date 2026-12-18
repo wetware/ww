@@ -8,11 +8,14 @@ use glia_frontend::{
 
 #[path = "../../../../glia/frontend/tests/fixtures/merged_call.rs"]
 mod merged_call;
+#[path = "../../../../glia/frontend/tests/fixtures/staged.rs"]
+mod staged;
 
 pub struct Sample {
     pub verdict: &'static str,
     pub work: u32,
     pub stats: Option<SchemeStats>,
+    pub stages: usize,
 }
 
 pub fn run(src: &str, mode: u8) -> Sample {
@@ -26,14 +29,16 @@ pub fn run(src: &str, mode: u8) -> Sample {
     // Report analysis work separately from the cost of checking the result.
     let spent = WORK - work;
     let mut stats = None;
+    let mut stages = 0;
     let verdict = match result {
         Ok(analysis) => {
             let verdict = check(&analysis, &mut work);
+            stages = analysis.stage_count();
             let planning = analysis.stats();
             assert_eq!(planning.guard_attempts > 0, mode == b'S');
             assert_eq!(
                 planning.guard_fallbacks > 0,
-                mode == b'S' && matches!(verdict, "capture" | "merged_call")
+                mode == b'S' && matches!(verdict, "capture" | "merged_call" | "apply")
             );
             stats = Some(planning);
             verdict
@@ -42,6 +47,7 @@ pub fn run(src: &str, mode: u8) -> Sample {
             Failure::Unresolved(_) => "unresolved",
             Failure::NotCallable(_) => "not_callable",
             Failure::Mismatch { .. } => "mismatch",
+            Failure::InfiniteType(_) => "infinite",
             Failure::Unsupported(_) => "unsupported",
             _ => panic!("unexpected source failure"),
         },
@@ -50,6 +56,7 @@ pub fn run(src: &str, mode: u8) -> Sample {
         verdict,
         work: spent,
         stats,
+        stages,
     }
 }
 
@@ -78,11 +85,33 @@ fn check(analysis: &Analysis<'_>, work: &mut u32) -> &'static str {
         merged_call::check(analysis, work);
         return "merged_call";
     }
+    if let Expression::Let(discard, _) = main.body.kind() {
+        if analysis.stages(discard.body).is_some_and(|s| s.len() == 2) {
+            staged::check(analysis, work);
+            return "apply";
+        }
+    }
     let graph = analysis.graph();
     let entry = graph.initializer(analysis.entry()).unwrap().0;
     let (param, result) = pure_arrow(graph, entry.ty, work);
     for ty in [param, result] {
         assert_eq!(graph.resolve(ty, work).unwrap().1, Shape::Unit);
+    }
+    if let Some(stages) = analysis.stages(main.body) {
+        if defs.len() == 0 {
+            assert_eq!(stages.len(), analysis.stage_count());
+            let mut last = None;
+            for (_, stage) in stages {
+                if let Some(prev) = last {
+                    assert_eq!(stage.callee, prev);
+                }
+                last = Some(stage.result);
+            }
+            assert_eq!(last, Some(analysis.fact(main.body).unwrap().judgment));
+            return "wide";
+        }
+        staged::nested(analysis, work);
+        return "nested";
     }
     let Expression::Let(local, body) = main.body.kind() else {
         return if defs.next().is_none() {
@@ -100,14 +129,14 @@ fn check(analysis: &Analysis<'_>, work: &mut u32) -> &'static str {
 
     // The exported scheme still shares one variable between the argument
     // and result. The two references have distinct instances of that scheme.
-    let id = defs.next().unwrap();
+    let id = defs.next_back().unwrap();
     let mut first = None;
     for (call, expected) in [(local.body, Shape::I32), (body, Shape::Unit)] {
         let Expression::Apply(callee, _) = call.kind() else {
             panic!("expected call")
         };
         let fact = analysis.fact(call).unwrap();
-        assert!(fact.application.is_some());
+        assert_eq!(analysis.stages(call).unwrap().len(), 1);
         assert_eq!(graph.resolve(fact.judgment.ty, work).unwrap().1, expected);
         let reference = analysis.fact(callee).unwrap().reference.unwrap();
         let instance = graph.instance(reference).unwrap();
@@ -127,5 +156,9 @@ fn check(analysis: &Analysis<'_>, work: &mut u32) -> &'static str {
             assert_eq!(var, graph.resolve(result, work).unwrap());
         }
     }
-    "identity"
+    if defs.next().is_some() {
+        "eta"
+    } else {
+        "identity"
+    }
 }

@@ -161,7 +161,10 @@ fn monomorphic_parameter_stays_shared_even_through_a_local_function() {
         for expr in [inner.body, call] {
             let fact = analysis.fact(expr).unwrap();
             assert_eq!(fact.judgment.evaluation, latent);
-            assert_eq!(fact.application.unwrap().latent, latent);
+            assert_eq!(
+                analysis.stages(expr).unwrap().next().unwrap().1.latent,
+                latent
+            );
         }
     }
 }
@@ -169,7 +172,7 @@ fn monomorphic_parameter_stays_shared_even_through_a_local_function() {
 #[test]
 fn command_entry_errors_are_distinct_from_unsupported_features() {
     for planner in PLANNERS {
-        for src in ["let id x = x", "let main x = ()"] {
+        for src in ["let id x = x", "let main x = ()", "let main x y = ()"] {
             assert!(matches!(rejected(src, planner), Failure::Entry(_)));
         }
         assert!(matches!(
@@ -179,8 +182,8 @@ fn command_entry_errors_are_distinct_from_unsupported_features() {
         for src in [
             "let main () = perform IO::read_byte ()",
             "let main () = let _ = 1 + 1 in ()",
-            "let main x y = ()",
-            "let f () = () let main () = f () ()",
+            "let f x y !pure = x let main () = ()",
+            "let f = func x -> perform IO::read_byte () let main () = ()",
         ] {
             assert!(matches!(rejected(src, planner), Failure::Unsupported(_)));
         }
@@ -209,7 +212,7 @@ fn variable_merged_into_an_arrow_uses_the_resolved_row() {
         let Expression::Let(_, call) = body.kind() else {
             panic!()
         };
-        let app = analysis.fact(call).unwrap().application.unwrap();
+        let (_, app) = analysis.stages(call).unwrap().next().unwrap();
         let (root, shape) = graph.resolve(app.callee.ty, &mut 32).unwrap();
         assert_ne!(root, app.callee.ty);
         let Shape::Arrow { latent, .. } = shape else {
