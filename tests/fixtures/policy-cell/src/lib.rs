@@ -1,5 +1,10 @@
 //! Test PID0, ordinary policy Cell and ordinary delegate.
 #[allow(dead_code)]
+mod registration_capnp {
+    include!(concat!(env!("OUT_DIR"), "/registration_capnp.rs"));
+}
+
+#[allow(dead_code)]
 mod fixture_capnp {
     include!(concat!(env!("OUT_DIR"), "/fixture_capnp.rs"));
 }

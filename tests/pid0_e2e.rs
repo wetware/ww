@@ -2191,6 +2191,31 @@ mod rust_lifecycle {
         }
     }
 
+    // Stock PID0 cannot launch a policy yet. Even a verified regular
+    // file selected by an overlay must require registration.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rust_pid0_requires_selected_policy_registration() {
+        let _guard = e2e_lock().await;
+        let (kubo_addr, client) = require_kubo().await;
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let http = unused_addr().await;
+        let mut options = NodeOptions::installed(Some(http));
+        let policy = Path::new(STATUS_WASM_PATH).canonicalize().unwrap();
+        options
+            .mounts
+            .push(format!("{}:/boot/auth.wasm", policy.display()));
+        let mut node = RunningNode::spawn(home.path(), admin, kubo_addr, &options);
+        let (exit, _) = wait_for_exit_without_readiness(&client, admin, &mut node).await;
+        let logs = node.logs();
+        assert_eq!(exit.code(), Some(1), "{logs}");
+        assert!(
+            logs.contains("PID0 #initialize did not register /boot/auth.wasm"),
+            "{logs}"
+        );
+        assert_route_unavailable(&client, http, "/status").await;
+    }
+
     async fn epoch_replacement_driver() {
         let _guard = e2e_lock().await;
         let status_wasm = required_artifact(STATUS_WASM_PATH);

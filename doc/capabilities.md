@@ -156,10 +156,28 @@ Another language can implement the service without adopting Rust's
 credential store or method profiles. A Glia binding would need to
 preserve the capability reference across the asynchronous reply.
 
-The [policy Cell fixture](../tests/fixtures/policy-cell/README.md) shows
-how a Rust Cell can omit capabilities and attenuate a shared service.
-The fixture registers its export privately. Stock PID0 does not activate
-this path. Executor attribution remains separate work.
+The Host checks for `/boot/auth.wasm` in the same verified directory as
+`/boot/kernel.wasm` in the effective FHS. An absent entry leaves the user
+Terminal disabled. A directory, symlink or failed lookup fails preparation.
+With a policy file present, the Host supplies a private registrar only in
+PID0's root `Membrane` under `auth.register`. The registrar checks the
+Host-local invocation origin against PID0's root RPC. PID0 must complete
+[`Registrar.install`](../src/kernel/registration.capnp) before returning
+from `initialize`. The Host calls `PolicyService.ready` on the candidate
+`AuthPolicy` export without sending a credential. The Host checks the
+generation before and after the call and again at readiness. A repeated
+graft cannot replace the registered policy. PID0 owns the policy Process
+and must exit if the Process fails. Deployment then retires the generation.
+
+The Host reserves `/ww/0.1.0/terminal` for this generation and admits logins
+only after readiness. Each stream receives a single-use Terminal.
+PID0 can publish the command service during initialization. When the FHS
+selects a policy, the command listener also waits for readiness before
+admitting streams. Command access still requires a separate recipient
+grant. A user session does not confer command access.
+The [policy Cell fixture](../tests/fixtures/policy-cell/README.md) uses
+test PID0 to launch and supervise the policy. Stock PID0 cannot launch the
+policy yet, so selecting one with stock PID0 fails initialization.
 
 Terminal checks the epoch before dispatching policy work and again while
 committing a successful result. A new epoch invalidates the registration,

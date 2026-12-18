@@ -131,7 +131,18 @@ async fn start_worker(deployment: &Deployment, pool: &ExecutorPool) -> Result<Ru
 }
 
 async fn exercise(stop: Stop) -> Result<()> {
-    let (client, _, _requests, shutdown, server) = recording_kubo().await;
+    // Keep replacement preparation pending until supervision is cancelled.
+    // A recording server expects a complete HTTP request, but cancellation
+    // can close the socket immediately after the TCP handshake.
+    let pending;
+    let (client, recorder) = if matches!(stop, Stop::CancelReplacement) {
+        pending = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", pending.local_addr()?);
+        (crate::ipfs::HttpClient::new(url), None)
+    } else {
+        let (client, _, requests, shutdown, server) = recording_kubo().await;
+        (client, Some((requests, shutdown, server)))
+    };
     let staging = tempfile::tempdir()?;
     let (source, source_rx) = mpsc::channel(1);
     let (_candidate, candidate_rx) = watch::channel(None);
@@ -323,8 +334,10 @@ async fn exercise(stop: Stop) -> Result<()> {
     }
     dial.abort();
     peer.await??;
-    shutdown.send(()).unwrap();
-    server.await?;
+    if let Some((_requests, shutdown, server)) = recorder {
+        shutdown.send(()).unwrap();
+        server.await?;
+    }
     Ok(())
 }
 

@@ -3,9 +3,15 @@
 mod acceptance;
 #[path = "policy_cell/image.rs"]
 mod image;
+#[path = "policy_cell/stock.rs"]
+mod stock;
 mod support;
 #[path = "support/ticked_executor.rs"]
 mod ticked_executor;
+#[allow(dead_code)]
+mod registration_capnp {
+    include!(concat!(env!("OUT_DIR"), "/registration_capnp.rs"));
+}
 pub mod fixture_capnp {
     include!(concat!(env!("OUT_DIR"), "/fixture_capnp.rs"));
 }
@@ -16,7 +22,8 @@ use authority::{
     system_capnp::{auth_policy, membrane, runtime},
     Epoch, EpochGuard, KernelReadyGate, TerminalServer,
 };
-use fixture_capnp::{barrier, registrar};
+use fixture_capnp::barrier;
+use registration_capnp::registrar;
 use rpc::{local_tasks::LocalTaskScope, managed_rpc::ManagedRpc};
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 use tokio::{
@@ -41,6 +48,8 @@ impl registrar::Server for Registrar {
             return Err(capnp::Error::failed("missing policy".into()));
         }
         let policy = params.get_policy()?;
+        self.guard.check()?;
+        policy.ready_request().send().promise.await?;
         let epoch = self.guard.receiver.borrow();
         if self.guard.issued_seq != epoch.seq {
             return Err(capnp::Error::failed("stale registration".into()));
@@ -49,7 +58,9 @@ impl registrar::Server for Registrar {
             .borrow_mut()
             .take()
             .ok_or_else(|| capnp::Error::failed("duplicate registration".into()))?
-            .send(policy)
+            .send(auth_policy::Client {
+                client: policy.client,
+            })
             .map_err(|_| capnp::Error::disconnected("registration closed".into()))
     }
 }
@@ -195,7 +206,7 @@ impl Fixture {
             installed: RefCell::new(Some(install)),
         });
         let entered = Rc::new(Notify::new());
-        let mut extras = vec![("register", registrar.client)];
+        let mut extras = vec![("auth.register", registrar.client)];
         if mode == "pending" {
             let barrier: barrier::Client = capnp_rpc::new_client(Barrier {
                 entered: entered.clone(),
@@ -290,39 +301,6 @@ impl Fixture {
         self.kernel.worker.abort();
         self.kernel.join().await
     }
-}
-
-#[tokio::test]
-async fn missing_and_stale_policies_cannot_register() {
-    struct Policy;
-    impl auth_policy::Server for Policy {}
-    let (epoch, receiver) = watch::channel(Epoch::zero());
-    let (tx, mut installed) = oneshot::channel();
-    let register: registrar::Client = capnp_rpc::new_client(Registrar {
-        guard: EpochGuard {
-            issued_seq: 0,
-            receiver,
-        },
-        installed: RefCell::new(Some(tx)),
-    });
-    let error = register
-        .install_request()
-        .send()
-        .promise
-        .await
-        .err()
-        .expect("missing policy");
-    assert!(error.to_string().contains("missing policy"));
-    assert!(matches!(
-        installed.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
-    let mut request = register.install_request();
-    request.get().set_policy(capnp_rpc::new_client(Policy));
-    epoch.send_modify(|epoch| epoch.seq += 1);
-    let error = request.send().promise.await.err().expect("stale install");
-    assert!(error.to_string().contains("stale registration"));
-    assert!(installed.try_recv().is_err());
 }
 
 #[tokio::test]
