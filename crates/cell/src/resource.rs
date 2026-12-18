@@ -6,16 +6,33 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use ipfs::BootClient;
+use cid::Cid;
+use ipfs::{cid_identity::parse_cid, BootClient};
 
-use crate::mount::{classify_resource, resolved_named_path, MountSource};
+use crate::mount::{classify_resource, resolved_named_path, MountSource, MAX_SOURCE_COMPONENTS};
 use crate::sched::MAX_COMPONENT_BYTES;
 
-/// Read an explicit file. The IPNS record can contain its own subpath. Freeze
-/// that path before fetching any bytes, so retries cannot select a new record.
-/// A bare directory never selects a default executable.
-pub async fn read_component(source: &str, client: &BootClient) -> Result<Vec<u8>> {
-    let (root, components) = match classify_resource(source)? {
+const DIRECTORY_ENTRY: &str = "main.wasm";
+
+#[derive(Debug)]
+pub struct ResolvedComponent {
+    pub bytes: Vec<u8>,
+    pub unixfs: Option<UnixFsExecutable>,
+    pub argv0: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnixFsExecutable {
+    pub root: Cid,
+    /// Relative to `root`. Empty when `root` is the executable file.
+    pub entry: String,
+    pub file: Cid,
+}
+
+/// Read a local or UnixFS executable. Freeze IPNS once before inspecting the
+/// immutable path. When that path is a directory, select its immediate entry.
+pub async fn resolve_component(source: &str, client: &BootClient) -> Result<ResolvedComponent> {
+    let (root, mut components) = match classify_resource(source)? {
         MountSource::Local => {
             let path = if source == "~" || source.starts_with("~/") {
                 dirs::home_dir()
@@ -24,7 +41,12 @@ pub async fn read_component(source: &str, client: &BootClient) -> Result<Vec<u8>
             } else {
                 PathBuf::from(source)
             };
-            return tokio::task::spawn_blocking(move || read_local(&path)).await?;
+            let bytes = tokio::task::spawn_blocking(move || read_local(&path)).await??;
+            return Ok(ResolvedComponent {
+                bytes,
+                unixfs: None,
+                argv0: source.to_owned(),
+            });
         }
         MountSource::Immutable { root, components } => (root, components),
         MountSource::Named { name, components } => {
@@ -36,16 +58,53 @@ pub async fn read_component(source: &str, client: &BootClient) -> Result<Vec<u8>
         }
     };
     let mut path = format!("/ipfs/{root}");
-    for component in components {
+    for component in &components {
         path.push('/');
-        path.push_str(&component);
+        path.push_str(component);
     }
-    client
+    let mut stat = client
+        .unixfs_stat(&path)
+        .await
+        .with_context(|| format!("inspect UnixFS source {path:?}"))?;
+    let mut argv0 = source.to_owned();
+    if stat.entry_type == "directory" {
+        ensure!(
+            components.len() < MAX_SOURCE_COMPONENTS,
+            "directory entry point exceeds source path depth limit"
+        );
+        path.push('/');
+        path.push_str(DIRECTORY_ENTRY);
+        components.push(DIRECTORY_ENTRY.to_owned());
+        argv0 = if source.starts_with("/ipfs/") || source.starts_with("/ipns/") {
+            format!("{source}/{DIRECTORY_ENTRY}")
+        } else {
+            format!("/ipfs/{source}/{DIRECTORY_ENTRY}")
+        };
+        classify_resource(&argv0).context("invalid directory entry point operand")?;
+        stat = client
+            .unixfs_stat(&path)
+            .await
+            .with_context(|| format!("inspect UnixFS directory entry point {path:?}"))?;
+    }
+    ensure!(
+        stat.entry_type == "file",
+        "UnixFS executable {path:?} must be a file, found {}",
+        stat.entry_type
+    );
+    let file = parse_cid(&stat.hash).context("invalid UnixFS executable CID")?;
+    let bytes = client
         .cat_bounded(&path, MAX_COMPONENT_BYTES)
         .await
-        .with_context(|| {
-            format!("reading command source {path:?}; select a file inside a directory")
-        })
+        .with_context(|| format!("read UnixFS executable {path:?}"))?;
+    Ok(ResolvedComponent {
+        bytes,
+        unixfs: Some(UnixFsExecutable {
+            root,
+            entry: components.join("/"),
+            file,
+        }),
+        argv0,
+    })
 }
 
 fn read_local(path: &Path) -> Result<Vec<u8>> {
@@ -85,8 +144,8 @@ mod tests {
         let dir = tempfile::tempdir_in(".").unwrap();
         let path = dir.path().join("code.wasm");
         let source = path.to_str().unwrap();
-        assert!(read_component(source, &client).await.is_err());
-        assert!(read_component(dir.path().to_str().unwrap(), &client)
+        assert!(resolve_component(source, &client).await.is_err());
+        assert!(resolve_component(dir.path().to_str().unwrap(), &client)
             .await
             .is_err());
         std::fs::write(&path, [0, 0xff, 0, 1]).unwrap();
@@ -96,18 +155,17 @@ mod tests {
             path.strip_prefix(&cwd).unwrap().to_owned(),
             Path::new(".").join(path.strip_prefix(&cwd).unwrap()),
         ] {
-            assert_eq!(
-                read_component(operand.to_str().unwrap(), &client)
-                    .await
-                    .unwrap(),
-                [0, 0xff, 0, 1]
-            );
+            let source = operand.to_str().unwrap();
+            let resolved = resolve_component(source, &client).await.unwrap();
+            assert_eq!(resolved.bytes, [0, 0xff, 0, 1]);
+            assert_eq!(resolved.argv0, source);
+            assert!(resolved.unixfs.is_none());
         }
         std::fs::File::create(&path)
             .unwrap()
             .set_len(MAX_COMPONENT_BYTES as u64 + 1)
             .unwrap();
-        assert!(read_component(source, &client)
+        assert!(resolve_component(source, &client)
             .await
             .unwrap_err()
             .to_string()

@@ -25,7 +25,10 @@ interface ApplicationLauncher {
 The CLI sends the immutable UnixFS package root CID, a relative executable
 path within that package and the application argument vector. Equivalent
 source spellings yield the same package and entry point and the same guest
-arguments. The session binds the request to the authenticated recipient and
+arguments. When `app` is a directory, `/ipfs/CID/app` and
+`/ipfs/CID/app/main.wasm` both retain `CID` as the root and `app/main.wasm` as
+the relative executable path.
+The session binds the request to the authenticated recipient and
 current epoch. The CLI supplies no recipient assertion or child `Membrane`.
 
 The provisioner selects an operator binding for the authenticated recipient,
