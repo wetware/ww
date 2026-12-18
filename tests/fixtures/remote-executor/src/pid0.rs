@@ -1,0 +1,229 @@
+//! Test-only PID0. Load the fixture images and grant each child its own Membrane.
+
+use std::{io::Write, path::Path, sync::Mutex};
+
+use capnp::capability::Rc;
+use serde::Deserialize;
+use system::auth_capnp::signer;
+use system::system_capnp::{executor, membrane, process, runtime, vat_client, vat_listener};
+
+use super::{failed, Membrane, Probe, LOGIN_SIGNER, WORKER};
+
+mod kernel_runtime {
+    wit_bindgen::generate!({
+        path: "../../../std/kernel/wit",
+        world: "pid0",
+        generate_all,
+    });
+}
+
+use kernel_runtime::exports::wetware::kernel_runtime::boot::{BootError, Guest};
+
+#[derive(Deserialize)]
+#[serde(tag = "role", rename_all = "lowercase")]
+enum Config {
+    Publish {
+        recipient: String,
+        spawn_recipient: Option<String>,
+        #[serde(default)]
+        lifetime_io: bool,
+    },
+    Login {
+        peer: String,
+        expected_cid: String,
+        expected_status: String,
+        job_prefix: Option<String>,
+    },
+}
+
+struct ChildGrant {
+    peer_id: Vec<u8>,
+    vat: VatGrant,
+}
+
+enum VatGrant {
+    Publish(vat_listener::Client, executor::Client),
+    Login(vat_client::Client, signer::Client),
+}
+
+impl membrane::Server for ChildGrant {
+    async fn graft(
+        self: Rc<Self>,
+        _: membrane::GraftParams,
+        mut results: membrane::GraftResults,
+    ) -> capnp::Result<()> {
+        let mut grant = results.get();
+        grant.set_peer_id(&self.peer_id);
+        let mut network = grant.reborrow().init_network();
+        let mut vat = network.get_vat();
+        let (name, cap) = match &self.vat {
+            VatGrant::Publish(listener, worker) => {
+                vat.set_listener(listener.clone());
+                (WORKER, worker.client.clone())
+            }
+            VatGrant::Login(dialer, signer) => {
+                vat.set_dialer(dialer.clone());
+                (LOGIN_SIGNER, signer.client.clone())
+            }
+        };
+        let mut extra = grant.init_extras(1).get(0);
+        extra.set_name(name);
+        extra.init_cap().set_as_capability(cap.hook);
+        Ok(())
+    }
+}
+
+async fn load(runtime: &runtime::Client, path: &Path) -> capnp::Result<executor::Client> {
+    let bytes =
+        std::fs::read(path).map_err(|error| failed(format!("{}: {error}", path.display())))?;
+    let mut load = runtime.load_request();
+    load.get().set_wasm(&bytes);
+    load.send().promise.await?.get()?.get_executor()
+}
+
+async fn spawn_probe(
+    membrane: Membrane,
+    root: &Path,
+    config: Config,
+) -> capnp::Result<(process::Client, bool)> {
+    let response = membrane.graft_request().send().promise.await?;
+    let grant = response.get()?;
+    let runtime = grant.get_runtime()?;
+    let probe = load(&runtime, &root.join("bin/probe.wasm")).await?;
+    let vat = grant.get_network()?.get_vat();
+    let (vat, args, publisher) = match config {
+        Config::Publish {
+            recipient,
+            spawn_recipient,
+            lifetime_io,
+        } => {
+            let mut args = vec!["publish".to_owned(), recipient];
+            args.extend(spawn_recipient);
+            if lifetime_io {
+                args.push("lifetime-io".into());
+            }
+            (
+                VatGrant::Publish(
+                    vat.get_listener()?,
+                    load(&runtime, &root.join("bin/worker.wasm")).await?,
+                ),
+                args,
+                true,
+            )
+        }
+        Config::Login {
+            peer,
+            expected_cid,
+            expected_status,
+            job_prefix,
+        } => {
+            let identity = grant.get_identity()?;
+            let mut request = identity.signer_request();
+            request
+                .get()
+                .set_domain(auth::SigningDomain::terminal_membrane().as_str());
+            let signer = request.send().promise.await?.get()?.get_signer()?;
+            let mut args = vec!["login".to_owned(), peer, expected_cid, expected_status];
+            args.extend(job_prefix);
+            (VatGrant::Login(vat.get_dialer()?, signer), args, false)
+        }
+    };
+    let child: Membrane = capnp_rpc::new_client(ChildGrant {
+        peer_id: grant.get_peer_id()?.to_vec(),
+        vat,
+    });
+    let mut spawn = probe.spawn_request();
+    spawn.get().set_membrane(child);
+    let mut argv = spawn.get().init_args(1 + args.len() as u32);
+    argv.set(0, "remote-executor-probe");
+    for (index, arg) in args.iter().enumerate() {
+        argv.set(1 + index as u32, arg.as_str());
+    }
+    let process = spawn.send().promise.await?.get()?.get_process()?;
+    Ok((process, publisher))
+}
+
+// Each probe emits one line. The publisher leaves stdout open after registration.
+async fn read_report(child: &process::Client) -> capnp::Result<String> {
+    let stream = child
+        .stdout_request()
+        .send()
+        .promise
+        .await?
+        .get()?
+        .get_stream()?;
+    let mut output = Vec::new();
+    while output.len() < 4096 {
+        let mut read = stream.read_request();
+        read.get().set_max_bytes(4096 - output.len() as u32);
+        let response = read.send().promise.await?;
+        let bytes = response.get()?.get_data()?;
+        output.extend_from_slice(bytes);
+        if bytes.is_empty() || output.ends_with(b"\n") {
+            return String::from_utf8(output).map_err(failed);
+        }
+    }
+    Err(failed("probe report exceeds 4096 bytes"))
+}
+
+static SESSION: Mutex<Option<system::PreparedSession>> = Mutex::new(None);
+
+impl Guest for Probe {
+    async fn initialize() -> Result<(), BootError> {
+        let session = system::prepare_session(|membrane| async move {
+            let root = std::env::var("WW_ROOT").map_err(failed)?;
+            let root = Path::new(&root);
+            let config = std::fs::read(root.join("etc/remote-executor.json"))?;
+            let config: Config = serde_json::from_slice(&config).map_err(failed)?;
+            let disconnect = matches!(&config, Config::Login { expected_status, .. } if expected_status == "disconnect");
+            let (child, publisher) = spawn_probe(membrane, root, config).await?;
+            let report = read_report(&child).await?;
+            if disconnect && report == "disconnect ready\n" {
+                // The native harness kills Host B after this signal. The
+                // client still owns the remote Process when PID0 reports it.
+                print!("{report}");
+                std::io::stdout().flush()?;
+            }
+            if publisher && report != "published\n" {
+                return Err(failed(format!("publisher failed: {report:?}")));
+            }
+            if !publisher {
+                let response = child.wait_request().send().promise.await?;
+                let exit_code = response.get()?.get_exit_code();
+                if exit_code != 0 {
+                    return Err(failed(format!("client exited {exit_code}: {report:?}")));
+                }
+            }
+            print!("{report}");
+            Ok(async move {
+                if publisher {
+                    // PID0 retains the owning Process while A serves requests.
+                    let response = child.wait_request().send().promise.await?;
+                    return Err(failed(format!(
+                        "publisher exited {}",
+                        response.get()?.get_exit_code()
+                    )));
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|error| BootError {
+            code: 1,
+            message: error.to_string(),
+        })?;
+        *SESSION.lock().unwrap() = Some(session);
+        Ok(())
+    }
+}
+
+pub(super) async fn run() -> capnp::Result<()> {
+    let session = SESSION
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| failed("missing PID0 session"))?;
+    session.run().await
+}
+
+kernel_runtime::export!(Probe with_types_in kernel_runtime);
