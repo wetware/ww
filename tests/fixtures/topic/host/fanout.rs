@@ -1,4 +1,5 @@
-//! Three independent P3 Cells, one in-memory Topic, no network.
+//! In-memory Topic tests with ordinary P3 Cells.
+mod confinement;
 use capnp::{capability::Client, traits::Owned};
 use std::{
     cell::{Cell, RefCell},
@@ -36,9 +37,19 @@ impl<T: Owned + 'static> subscriber::Server<T> for Slot<T> {
         }
         *slot = Some(callback);
         drop(slot);
+        let handle: subscription::Client = capnp_rpc::new_client(Cancel(RefCell::new(Some(self))));
+        // The parent grant can include publish and subscribe. The handle
+        // itself only needs cancel, even under a combined grant.
+        let policy = enforcement::MethodProfile::new()
+            .allow_method(subscription::Client::cancel_request)
+            .unwrap()
+            .build();
         results
             .get()
-            .set_subscription(capnp_rpc::new_client(Cancel(RefCell::new(Some(self)))));
+            .set_subscription(enforcement::membrane_with_guarded_handoff(
+                handle,
+                Rc::new(policy),
+            ));
         Ok(())
     }
 }
@@ -61,8 +72,24 @@ impl<T: Owned + 'static> subscription::Server for Cancel<T> {
 struct Topic {
     payload: Rc<Slot<payload::Owned>>,
     frame: Rc<Slot<frame::Owned>>,
+    registered: tokio::sync::Notify,
+    subscriptions: Cell<usize>,
+    names: Cell<usize>,
     // Record the actual target set before each dispatch.
     trace: RefCell<Vec<(Vec<u8>, bool, bool)>>,
+}
+
+impl Topic {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
+            payload: Slot::new(),
+            frame: Slot::new(),
+            registered: tokio::sync::Notify::new(),
+            subscriptions: Cell::new(0),
+            names: Cell::new(0),
+            trace: RefCell::default(),
+        })
+    }
 }
 
 impl publisher::Server for Topic {
@@ -150,16 +177,29 @@ async fn spawn(
     role: &'static str,
     cap: Client,
 ) -> capnp::Result<process::Client> {
+    spawn_cell(
+        executor,
+        role,
+        capnp_rpc::new_client(Grant {
+            role,
+            cap,
+            gates: gates.clone(),
+            calls: Cell::new(0),
+        }),
+    )
+    .await
+}
+
+async fn spawn_cell(
+    executor: &executor::Client,
+    role: &str,
+    grant: membrane::Client,
+) -> capnp::Result<process::Client> {
     let mut request = executor.spawn_request();
     let mut args = request.get().init_args(2);
     args.set(0, "topic-probe");
     args.set(1, role);
-    request.get().set_membrane(capnp_rpc::new_client(Grant {
-        role,
-        cap,
-        gates: gates.clone(),
-        calls: Cell::new(0),
-    }));
+    request.get().set_membrane(grant);
     request.send().promise.await?.get()?.get_process()
 }
 
@@ -169,7 +209,7 @@ async fn check_exit(role: &str, process: &process::Client) -> capnp::Result<()> 
     Ok(())
 }
 
-async fn run() -> capnp::Result<()> {
+async fn run(test: impl AsyncFnOnce(executor::Client) -> capnp::Result<()>) -> capnp::Result<()> {
     let artifact = std::env::var_os("TOPIC_WASM")
         .expect("run make -f Makefile -f tests/fixtures/topic/probe.mk topic-fanout");
     let wasm = std::fs::read(artifact)?;
@@ -192,16 +232,19 @@ async fn run() -> capnp::Result<()> {
     load.get().set_wasm(&wasm);
     let executor = load.send().promise.await?.get()?.get_executor()?;
 
+    let result = test(executor).await;
+    pool.shutdown_and_join().await;
+    owner.shutdown().await.unwrap();
+    result
+}
+
+async fn fanout(executor: executor::Client) -> capnp::Result<()> {
     let gates = Rc::new(Gates {
         ready: Barrier::new(3),
         payload_cancelled: Barrier::new(2),
         finished: Barrier::new(3),
     });
-    let topic = Rc::new(Topic {
-        payload: Slot::new(),
-        frame: Slot::new(),
-        trace: RefCell::default(),
-    });
+    let topic = Topic::new();
     let publisher: publisher::Client = capnp_rpc::new_client_from_rc(topic.clone());
     let payload: subscriber::Client<payload::Owned> =
         capnp_rpc::new_client_from_rc(topic.payload.clone());
@@ -228,16 +271,18 @@ async fn run() -> capnp::Result<()> {
     );
     assert!(topic.payload.consumer.borrow().is_none());
     assert!(topic.frame.consumer.borrow().is_none());
-    pool.shutdown_and_join().await;
-    owner.shutdown().await.unwrap();
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn ordinary_cells_fan_out_then_cancel_one_subscriber() {
+    check(fanout).await;
+}
+
+async fn check(test: impl AsyncFnOnce(executor::Client) -> capnp::Result<()>) {
     tokio::time::timeout(
         Duration::from_secs(120),
-        tokio::task::LocalSet::new().run_until(run()),
+        tokio::task::LocalSet::new().run_until(run(test)),
     )
     .await
     .expect("Topic fixture timed out")

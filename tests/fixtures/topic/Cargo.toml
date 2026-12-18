@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 capnp = "0.25.3"
 capnp-rpc = "0.25.0"
+membrane = { package = "wetware-membrane", path = "../../../crates/membrane" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures = "0.3"
@@ -19,7 +20,6 @@ system = { path = "../../../std/system" }
 
 [dev-dependencies]
 futures = "0.3"
-membrane = { package = "wetware-membrane", path = "../../../crates/membrane" }
 
 [build-dependencies]
 capnpc = "0.25.3"

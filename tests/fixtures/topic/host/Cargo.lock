@@ -6663,6 +6663,7 @@ dependencies = [
  "tokio",
  "topic-probe",
  "wetware-authority",
+ "wetware-membrane",
  "ww",
  "ww-cache",
 ]
@@ -6676,6 +6677,7 @@ dependencies = [
  "capnpc",
  "futures",
  "system",
+ "wetware-membrane",
 ]
 
 [[package]]

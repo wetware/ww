@@ -63,12 +63,60 @@ Every call returns the same grant. The timeout only detects a stalled test.
 This test covers controlled, non-overloaded delivery. It does not qualify
 loss, slow consumers, queue budgets, automatic teardown or epoch retirement.
 
-## Checkpoint 3 · Required isolation checks
+## Checkpoint 3 · Authority confinement
 
-`Subscriber(Payload).subscribe` and `Subscriber(Frame).subscribe` have the
-same interface ID and method ordinal. The same holds for the two generic
-instantiations of `Consumer.consume` and `Topic.name`. Checkpoint 3 must
-prove that capability references isolate independent grants, including
-same-name topics. Verify that casts, handoffs, returned references and
-pipelines cannot recover omitted rights or cross scopes. Revoking one
-grant must leave the other operational.
+The same `topic-fanout` target runs two [native confinement tests](host/confinement.rs)
+against the [P3 Cell roles](src/access.rs). Both tests use the original
+`topic.capnp`. The extra [Relay schema](relay.capnp) belongs only to the
+delegation test. Neither test starts a network service.
+
+### Observed behavior
+
+* A Cell granted only `Topic.name` read `same`. Looking up that text in
+  the graft returned no grant. Publish and subscribe attempts did not
+  reach the Topic server. The fixture supplies no Router.
+* The subscribe-only Cell registered, received `forwarder` and `delegate`
+  in order, and cancelled. It could neither publish nor read the name.
+* The native Relay returned an unrestricted Topic through a guarded
+  reference. Its publish-only result denied subscription through both
+  the promise pipeline and the resolved reference. The first Cell passed
+  the result back to the Relay. The Relay delegated that exact reference
+  to a second Cell without adding another policy. Both Cells published.
+  Revoking the original grant invalidated the delegated, returned and
+  pipelined references.
+* Two distinct `Topic(Payload)` servers returned `same`. Both combined
+  grants published and subscribed. Each callback received its own bytes.
+  After the first revocation, the second grant still published and
+  delivered. A separate publish-only grant on the first server worked
+  after each revocation. A repeated graft returned the same revoked
+  reference. The harness checks the exact dispatch trace and method counts.
+* The callback accepted `Consumer.consume`. Casts to publish, subscribe,
+  name and cancel failed. The returned handle accepted cancellation.
+  A pipelined subscription attempt and resolved Topic calls on the handle
+  failed, including under a combined grant.
+
+### Interpretation and limits
+
+**Bindings.** The generator supports the tested inheritance, result and
+pipeline shapes. `Subscriber(Payload).subscribe` and `Subscriber(Frame).subscribe`
+share the same interface ID and ordinal. The same holds for corresponding
+`Consumer.consume` and `Topic.name` instantiations. Casting a denied reference
+to either subscriber type produced the same permission denial. The tests
+use separate capability references and guards for scope. Method keys
+cannot enforce a type brand or validate message contents.
+
+**Transport.** The name-only Cell tries a generated streaming publish.
+Completion can indicate available send capacity. The native trace checks
+that no publication reached the server. For an explicit verdict the
+[shared probes](src/confinement.rs) also send the generated publish request
+through its ordinary RPC hook and await the response. Permission checks
+require the denial marker and method key. Revocation checks require
+`TargetRevoked`. Disconnects and unimplemented methods fail these checks.
+
+**Enforcement.** The existing `membrane_with_guarded_handoff` preserves
+restrictions on results and handoffs. The outbound policy does not narrow
+a caller-supplied callback. The Cell wraps its callback with a consume-only
+policy. The server separately wraps each returned handle with a cancel-only
+policy because a combined parent grant permits more methods. The tests
+cancel registrations before revoking combined grants. Active registration
+cleanup, resource bounds, backpressure and epoch retirement remain open.

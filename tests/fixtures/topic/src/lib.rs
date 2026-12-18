@@ -3,6 +3,12 @@ pub mod topic_capnp {
     include!(concat!(env!("OUT_DIR"), "/topic_capnp.rs"));
 }
 
+pub mod relay_capnp {
+    include!(concat!(env!("OUT_DIR"), "/relay_capnp.rs"));
+}
+
+pub mod confinement;
+
 use capnp::capability::{FromClientHook, FromTypelessPipeline};
 use capnp::traits::{Owned, Pipelined};
 use std::rc::Rc;
@@ -66,6 +72,8 @@ where
 }
 
 #[cfg(target_arch = "wasm32")]
+mod access;
+#[cfg(target_arch = "wasm32")]
 mod fanout;
 
 #[cfg(target_arch = "wasm32")]
@@ -79,7 +87,10 @@ mod cell {
             let done = completion.clone();
             system::run(|membrane: Membrane| async move {
                 if let Some(role) = std::env::args().nth(1) {
-                    fanout::run(membrane, &role).await?;
+                    match role.as_str() {
+                        "publisher" | "payload" | "frame" => fanout::run(membrane, &role).await?,
+                        _ => access::run(membrane, &role).await?,
+                    }
                     done.complete();
                     return Ok(());
                 }
