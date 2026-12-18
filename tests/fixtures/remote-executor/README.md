@@ -1,10 +1,10 @@
 # Authenticated remote Executor checkpoints
 
-The harness normally boots independent Wetware Hosts in one native test process. Each
-Host has its own identity, supervisor, swarm, Wasmtime engine, epoch and WASM
-PID0. The Hosts share a disposable offline Kubo daemon for fixture files. Host A
-serves one image-bound Executor per test. The harness boots Host B with a fresh
-identity for each login case against the same publication.
+The harness normally boots independent Wetware Hosts in one native test
+process. Each Host has its own identity, supervisor, swarm, Wasmtime engine,
+epoch and WASM PID0. The Hosts share a disposable offline Kubo daemon for
+fixture files. Host A serves one image-bound Executor per test. The harness
+boots Host B with the configured identity for each login case.
 
 These tests cover the first four checkpoints of
 [wetware/ww#1058](https://github.com/wetware/ww/issues/1058) under
@@ -32,7 +32,7 @@ with isolated_kubo() as kubo:
     subprocess.run(
         ["cargo", "test", "--locked", "--test", "remote_executor",
          "--", "--ignored", "--nocapture", "--test-threads=1"],
-        env=dict(os.environ, IPFS_API_URL=kubo["IPFS_API"]),
+        env=dict(os.environ, WW_TEST_REMOTE_EXECUTOR_KUBO_URL=kubo["IPFS_API"]),
         check=True,
     )
 PY
@@ -45,7 +45,8 @@ and exits with status 37. `authenticated_remote_callback` uses a separate Rust
 worker for the delegated sink and withheld-sink cases. The Host tests use
 Cargo's development test profile. `lifetimes::distributed_process_ownership`
 uses a worker controlled by stdin and a separate Host B subprocess for abrupt
-disconnection.
+disconnection. These tests run on demand. The command above provisions the
+disposable daemon and passes its API through the fixture-specific variable.
 
 ## Call trace
 
@@ -80,7 +81,10 @@ returned remote `Process`.
 
 ## Provisioned authority
 
-- **Test PID0 on each Host** receives that Host's root `Membrane`. Each PID0
+- **Test PID0 on each Host** receives that Host's root `Membrane`. The harness
+  mounts the test PID0 and writes `/etc/remote-executor.json` in each fixture
+  root. The file selects a role and supplies the public keys or client
+  parameters for that role. Each PID0
   uses `Runtime.load` and local `Executor.spawn` to start its Cell. Host A
   PID0 supplies the allowed public keys and retains the publisher's owning
   `Process`. Host B PID0 uses `Identity.signer` for the
@@ -94,9 +98,10 @@ returned remote `Process`.
   and protocol. The fixture selects Host A and the test protocol. The signing
   key stays native. Both ordinary probes check that their grafts omit
   `Runtime` and `Identity`.
-- **Worker Cell** receives a client-supplied bootstrap `Membrane` that
-  implements no methods. The worker uses WASI stdout and exit. It makes
-  no calls on the bootstrap and receives no Wetware capabilities through it.
+- **Spawn and lifetime workers** receive a client-supplied bootstrap
+  `Membrane` that implements no methods. These workers use WASI stdio and
+  receive no Wetware capabilities through the bootstrap. The callback worker
+  uses the separate grant described below.
 
 The Terminal applies one method allowlist recursively to the returned
 `Executor`, `Process` and stdout stream. The `inspect` profile allows
@@ -176,15 +181,18 @@ observation.
 
 The clients take the resolved capability out of each spawn response before
 running a case. Request and response temporaries drop before owner release.
-No spawn pipeline survives the handoff. In the shared case, the stream round
-trip follows the dispatched wait on the same connection. The successful wait
-after final release demonstrates that the pending observation did not retain
-ownership. EOF in the stream-only case establishes writer closure. Host A
-supplies the separate evidence of completed backend cleanup.
+No spawn pipeline survives the handoff. In the shared case, B sends
+`Process.wait` before a stream round trip on the same connection and drops
+the final owner after the round trip. The dispatched wait then returns 137.
+This tests that wait sequence only. Other outstanding requests, responses
+and pipelines can retain owning references. EOF in the stream-only case
+establishes writer closure. Host A supplies separate evidence of backend
+cleanup.
 
 The shared case tests two references to one import on one vat. The abrupt case
-tests peer process loss with a single remote owner. It does not measure failure
-detection during a silent partition or test multiple independent remote vats.
+tests peer process loss with a single remote owner. Silent partitions and
+ownership distributed across independent remote vats remain outside this
+two-Host evidence.
 An Anchor that must keep a Cell alive after its submitter disconnects needs
 to hold its own owning `Process` reference independently of the submitter's
 vat. A derived stream, an exit observation or instance metadata carries no

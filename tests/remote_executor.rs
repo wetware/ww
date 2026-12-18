@@ -23,6 +23,14 @@ use ww::{
     services::{CompilationService, ExecutorPool, Host, SwarmService, SwarmServiceParams},
 };
 
+const KUBO_API_ENV: &str = "WW_TEST_REMOTE_EXECUTOR_KUBO_URL";
+
+fn fixture_backend() -> Result<ipfs::HttpClient> {
+    let api = std::env::var(KUBO_API_ENV)
+        .with_context(|| format!("set {KUBO_API_ENV} to the disposable Kubo API"))?;
+    Ok(ipfs::HttpClient::new(api))
+}
+
 #[path = "remote_executor/lifetimes.rs"]
 mod lifetimes;
 
@@ -169,10 +177,13 @@ async fn run_host(
         root: None,
     });
     drop(scope_owner);
-    completion.wait().await?;
-    finalizer.await??;
+    let filesystem = completion.wait().await;
+    let finalization = finalizer.await;
     pool.shutdown_and_join().await;
-    host.shutdown_with_result().await?;
+    let shutdown = host.shutdown_with_result().await;
+    filesystem?;
+    finalization??;
+    shutdown?;
     outcome
 }
 
@@ -219,6 +230,24 @@ fn image(config: Value, worker: Option<&[u8]>) -> Result<tempfile::TempDir> {
     Ok(image)
 }
 
+fn client_image(
+    endpoint: &Endpoint,
+    cid: &str,
+    case: &str,
+    job_prefix: Option<[u8; 16]>,
+) -> Result<tempfile::TempDir> {
+    image(
+        json!({
+            "role": "login",
+            "peer": hex::encode(endpoint.peer.to_bytes()),
+            "expected_cid": cid,
+            "expected_status": case,
+            "job_prefix": job_prefix.map(hex::encode),
+        }),
+        None,
+    )
+}
+
 async fn start_publisher(
     publisher: tempfile::TempDir,
     backend: ipfs::HttpClient,
@@ -258,9 +287,7 @@ enum Checkpoint {
 }
 
 async fn checkpoint(mode: Checkpoint, launches: Option<&AtomicUsize>) -> Result<()> {
-    let api =
-        std::env::var("IPFS_API_URL").context("set IPFS_API_URL to the disposable Kubo API")?;
-    let backend = ipfs::HttpClient::new(api);
+    let backend = fixture_backend()?;
     let worker_path = match mode {
         Checkpoint::Access => "examples/echo/bin/echo.wasm",
         Checkpoint::Spawn => "target/remote-executor/worker.wasm",
@@ -297,16 +324,12 @@ async fn checkpoint(mode: Checkpoint, launches: Option<&AtomicUsize>) -> Result<
     // publication and policy stay fixed between connections.
     let mut client_results = Vec::new();
     for (key, status, expected_launches) in cases {
-        let mut config = json!({
-            "role": "login",
-            "peer": hex::encode(endpoint.peer.to_bytes()),
-            "expected_cid": expected_cid,
-            "expected_status": status,
-        });
-        if status == "callback" {
-            config["job_prefix"] = json!(hex::encode(rand::random::<[u8; 16]>()));
-        }
-        let client = image(config, None)?;
+        let client = client_image(
+            &endpoint,
+            &expected_cid,
+            status,
+            (status == "callback").then(rand::random),
+        )?;
         let (_stop_b, terminate_b) = watch::channel(());
         let before = launches.map(|count| count.load(Ordering::Relaxed));
         let outcome = run_host(

@@ -15,7 +15,7 @@ use tracing::{field, span, Event, Subscriber};
 use tracing_subscriber::{layer, layer::SubscriberExt, registry::LookupSpan, Layer};
 use ww::{ipfs, kernel};
 
-use super::{image, run_host, start_publisher, Endpoint};
+use super::{client_image, fixture_backend, image, run_host, start_publisher, Endpoint};
 use rpc::observability::EventCode;
 
 const CHILD_CONFIG: &str = "WW_TEST_REMOTE_EXECUTOR_DISCONNECT";
@@ -23,7 +23,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Boundary {
-    Spawned,
+    Spawned { vat: u64 },
     TerminationRequested,
     Cleanup(i32),
     CleanupFailure(u64),
@@ -51,7 +51,12 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Observe {
             && cause.extensions().get::<ServingVat>().is_some()
         {
             span.extensions_mut().insert(RemoteWorker);
-            let _ = self.0.send((id.into_u64(), Boundary::Spawned));
+            let _ = self.0.send((
+                id.into_u64(),
+                Boundary::Spawned {
+                    vat: cause.id().into_u64(),
+                },
+            ));
         }
     }
 
@@ -141,15 +146,7 @@ impl Client {
             peer: self.peer.parse()?,
             address: self.address.parse()?,
         };
-        let client = image(
-            json!({
-                "role": "login",
-                "peer": hex::encode(endpoint.peer.to_bytes()),
-                "expected_cid": self.cid,
-                "expected_status": case,
-            }),
-            None,
-        )?;
+        let client = client_image(&endpoint, &self.cid, case, None)?;
         let (_stop, terminate) = watch::channel(());
         run_host(
             recipient(),
@@ -197,15 +194,20 @@ async fn collect(
 }
 
 fn check_graceful(trace: &[(u64, Boundary)]) -> Result<()> {
-    let ids: Vec<_> = trace
-        .iter()
-        .filter_map(|(id, event)| (*event == Boundary::Spawned).then_some(*id))
-        .collect();
-    ensure!(ids.len() == 3, "expected three workers, got {trace:?}");
     let vat_closed = trace
         .iter()
         .position(|(_, event)| *event == Boundary::VatClosed)
         .unwrap();
+    let vat = trace[vat_closed].0;
+    let spawned = Boundary::Spawned { vat };
+    let ids: Vec<_> = trace
+        .iter()
+        .filter_map(|(id, event)| (*event == spawned).then_some(*id))
+        .collect();
+    ensure!(
+        ids.len() == 3,
+        "expected three workers on the closed vat, got {trace:?}"
+    );
     for (index, id) in ids.into_iter().enumerate() {
         let events: Vec<_> = trace
             .iter()
@@ -214,10 +216,10 @@ fn check_graceful(trace: &[(u64, Boundary)]) -> Result<()> {
             .collect();
         let actual: Vec<_> = events.iter().map(|(_, (_, event))| event).collect();
         let expected = if index == 0 {
-            vec![Boundary::Spawned, Boundary::Cleanup(0)]
+            vec![Boundary::Spawned { vat }, Boundary::Cleanup(0)]
         } else {
             vec![
-                Boundary::Spawned,
+                Boundary::Spawned { vat },
                 Boundary::TerminationRequested,
                 Boundary::Cleanup(137),
             ]
@@ -256,34 +258,55 @@ async fn disconnect(
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let mut output = BufReader::new(child.stdout.take().context("missing Host B stdout")?).lines();
-    timeout(DEADLINE, async {
-        while let Some(line) = output.next_line().await? {
-            if line == "disconnect ready" {
-                return Ok(());
+    let ready = async {
+        let mut output =
+            BufReader::new(child.stdout.take().context("missing Host B stdout")?).lines();
+        timeout(DEADLINE, async {
+            while let Some(line) = output.next_line().await? {
+                if line == "disconnect ready" {
+                    return Ok(());
+                }
+                println!("Host B subprocess: {line}");
             }
-            println!("Host B subprocess: {line}");
-        }
-        Err(anyhow!("Host B exited before retaining a running Process"))
-    })
-    .await
-    .context("waiting for Host B to confirm worker start")??;
-
-    let (id, started) = read_event(events).await?;
-    ensure!(
-        started == Boundary::Spawned,
-        "missing remote spawn: {started:?}"
-    );
-    ensure!(
-        events.try_recv().is_err(),
-        "worker or RPC stopped before Host B was killed"
-    );
-    child
-        .kill()
+            Err(anyhow!("Host B exited before retaining a running Process"))
+        })
         .await
-        .context("killing Host B with an owning Process")?;
+        .context("waiting for Host B to confirm worker start")??;
+        let (id, started) = read_event(events).await?;
+        let Boundary::Spawned { vat } = started else {
+            return Err(anyhow!("missing remote spawn: {started:?}"));
+        };
+        ensure!(
+            events.try_recv().is_err(),
+            "worker or RPC stopped before Host B was killed"
+        );
+        Ok((id, vat))
+    }
+    .await;
+
+    // Reap the subprocess even when its readiness signal or the A trace fails.
+    // Keep kill_on_drop for cancellation of the enclosing test.
+    let killed = child.start_kill();
+    let reaped = timeout(DEADLINE, child.wait()).await;
+    let (id, vat) = ready?;
+    killed.context("interrupting Host B with an owning Process")?;
+    let status = reaped.context("reaping Host B")??;
+    #[cfg(unix)]
+    ensure!(
+        std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL),
+        "Host B exited without SIGKILL: {status}"
+    );
+    #[cfg(not(unix))]
+    ensure!(
+        !status.success(),
+        "Host B exited without interruption: {status}"
+    );
     println!("disconnect: Host B killed with Process retained");
     let trace = collect(events, 1).await?;
+    ensure!(
+        trace.contains(&(vat, Boundary::VatClosed)),
+        "worker's vat did not close: {trace:?}"
+    );
     let worker: Vec<_> = trace
         .iter()
         .filter(|(cell, event)| *cell == id && *event != Boundary::VatClosed)
@@ -300,9 +323,7 @@ async fn disconnect(
 }
 
 async fn checkpoint() -> Result<()> {
-    let backend = ipfs::HttpClient::new(
-        std::env::var("IPFS_API_URL").context("set IPFS_API_URL to the disposable Kubo API")?,
-    );
+    let backend = fixture_backend()?;
     if let Some(config) = std::env::var_os(CHILD_CONFIG) {
         let client: Client =
             serde_json::from_str(config.to_str().context("invalid Host B config")?)?;
