@@ -1,0 +1,6 @@
+let apply f x = f x
+let id = func x -> x
+
+let main () =
+  let _ = apply id 42 in
+  apply id ()

@@ -48,7 +48,7 @@ pub fn check(analysis: &Analysis<'_>, work: &mut u32) {
     assert!(labels.next().is_none());
 
     let fact = analysis.fact(call).unwrap();
-    let app = fact.application.unwrap();
+    let (_, app) = analysis.stages(call).unwrap().next().unwrap();
     assert_eq!(app.callee.ty, invoked.ty);
     let mut joins = graph
         .joins()

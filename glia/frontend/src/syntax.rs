@@ -164,6 +164,10 @@ pub struct Arguments<'a> {
 }
 
 impl<'a> Arguments<'a> {
+    pub(crate) fn get(&self, index: usize) -> Option<Expr<'a>> {
+        self.args.get(index).map(|&id| self.arena.expr(id))
+    }
+
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Expr<'a>> + DoubleEndedIterator + 'a {
         let arena = self.arena;
         self.args.iter().map(move |&id| arena.expr(id))
