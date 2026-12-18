@@ -2,7 +2,13 @@
 
 A friend sends you a field recording. You have the beginning and the end. Two people have the missing middle. One goes offline halfway through. Can you finish the download? How will you know you got the right recording?
 
-We'll work up to those questions one small program at a time. If you've written a little code in another language, you know enough to start.
+We'll build up to a small downloader that you can break, repair and run again. Along the way you'll write a command that copies bytes, decide which peer to ask for a missing piece and recover from a corrupt reply.
+
+**Start here.** If you've written a little code in any language, turn to chapter 1. Already comfortable with ML? Try the experiment in chapter 8. Here for the network? Start with the four bytes in chapter 11.
+
+**Using this edition.** Each example starts fresh. Select **Run** to see a value, change the code and run it again. The notebook displays the last definition's value. A file with `main` runs as a command instead. Input and output bytes appear in hexadecimal. If you have the text edition, work through the predictions beside each example.
+
+**What runs here.** The interactive edition uses Glia's Rust parser for syntax. A small teaching evaluator runs the examples locally. It checks values as it encounters them and cannot certify types, effects or production support. Names beginning with `Lab::` belong to this book. They supply a tiny test environment with simulated stores, workers and peers. Nothing contacts a real peer.
 
 [Start with three copies →](/docs/tutorials/first-steps/)
 
@@ -16,9 +22,7 @@ We'll work up to those questions one small program at a time. If you've written 
 
 ## What you can try today
 
-This is the first edition of a course in progress. The [playground](/play/) simulates two short shell exercises. You can try both without installing anything. Where a lesson goes beyond those exercises, we'll work through the expected behavior together. The later chapters are design exercises for the file-sharing project.
-
-If you're already comfortable with ML, try [the command](/docs/tutorials/commands/) first. If you design protocols, jump to [the missing block](/docs/tutorials/files/) and follow it through the last three parts.
+The examples run in this reader. The [guided shell](/play/) has two separate simulations.
 
 ## Write your first function
 
