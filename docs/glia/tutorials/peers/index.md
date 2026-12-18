@@ -1,66 +1,157 @@
 # Ask a peer
 
-We have the beginning and the end. The middle is still missing. Let's decide how to find it.
-
-These are design exercises for a distributed program. The worker and permission exercises link to simulations. Writing and running the peer service itself will need Glia's service support.
+*Glia parses your edits. A local teaching evaluator runs them with simulated services. It doesn’t check types or effects statically.*
 
 ## 16. Who should we ask?
 
-Two peers, Mina and Jo, say they have block B. We have permission to ask Mina. No request is in flight.
+Mina holds blocks 8 and 32. Jo holds 16 and 32. We want block 16. A request may already be on its way. Should we send another one?
 
-Write down one proposed action. Now imagine the caller has sent that request and recorded it as pending. What should the next decision be?
+Let's decide without contacting anyone. Suppose we know how many copies we still need and how many requests are pending. The book supplies `Lab::positive`, which returns `Some 1` for a positive integer and `None` otherwise.
 
-A simple policy asks Mina once, then waits for a reply or deadline. Give the decision function the missing identifiers, possible sources, grants and pending requests as data. It returns an action for another part of the program to carry out.
+```glia example=32 mode=f scenario=normal input=
+let plan needed pending !pure =
+  let gap = needed - pending in
+  Option::fold 0 Byte::to_i32 (Lab::positive gap)
 
-**Try it.** Give the function the same starting state twice. You should get the same proposal twice, with no messages sent. What state must the caller update before asking for another decision?
+let ask = plan 1 0
+let wait = plan 1 1
+let done = plan 0 0
+let decisions = (ask, (wait, done))
+```
+
+*Expected value (1, (0, 0))*
+
+Here 1 means “issue one more request.” Zero means “don't issue one.” You can inspect the starting state to tell whether you're waiting or finished.
+
+**Try it.** Call `plan 3 1`. Two copies are unaccounted for. Why does the function propose just one action? Record that action as pending and call it again. Repeat until the gap closes.
+
+A decision is a value. Running the decision twice with identical inputs proposes the same action twice. The caller has to record a request before another decision sees the state. If you miss that update, two workers can both think they're first.
 
 ## 17. Start a worker
 
-In the [playground](/play/), choose **Start a worker**. This exercise supplies a worker and a grant to launch it.
+In the [guided shell](https://glia.wetware.run/play/), choose **Start a worker**. Run the following phrases one at a time. This fixture supplies a worker and a grant to launch it.
 
 ```
 let job = spawn worker
-```
-
-Run the line. The shell keeps a reference to the process it started. Now wait for that process.
-
-```
 wait job
 ```
 
-The exercise worker exits with status 7. Waiting observes the process you already started. Looking up the name doesn't start another one.
+The exercise worker exits with status 7. Waiting observes the process created by the binding. The notebook below models the same distinction with explicit operations and small numeric tickets. A ticket in this model is just a number. A real process reference carries authority.
 
-**Try it.** Mistype the name in the wait command, then correct it. Count the workers started. How would a refusal to launch differ from a worker that ran and returned 7?
+```glia example=33 mode=f scenario=normal input=
+let job = perform Lab::worker ()
+let first = perform Lab::wait job
+let second = perform Lab::wait job
+let observations = (first, second)
+```
+
+*Expected value (7, 7)*
+
+Read the event log. How many times does it say **Started**? Now delay the start by putting it inside a function.
+
+```glia example=34 mode=f scenario=normal input=
+let start () = perform Lab::worker ()
+let a = start ()
+let b = start ()
+let tickets = (a, b)
+```
+
+*Expected value (1, 2)*
+
+**Predict the edit.** Replace `let b = start ()` with `let b = a`. Does the second worker still exist? This is the same question we asked when we copied the first byte twice.
+
+An exit status describes a process that ran. A denial of permission to launch means no process started. Retrying without finding out which occurred can duplicate work.
 
 ## 18. Share a block
 
-Draw two Cells on one machine. One holds verified blocks. The other wants B. Give the downloader a reference that lets it ask the first Cell to read a block.
+For the next few exercises, the notebook supplies read operations for two pretend stores. Give either one an integer identifier. It sends back an optional byte. Here's how to make a request.
 
-Now move the serving Cell to another node. Keep the request and validation rule the same. Add a line to the drawing for the network between the two nodes.
+```glia example=35 mode=f scenario=normal input=
+let mina id = perform Lab::mina id
+let jo id = perform Lab::jo id
 
-**Trace a request.** Where could the connection fail before the provider reads anything? Where could it fail after the provider has produced the bytes? The caller might see silence in either case.
+let ask read id = read id
+let first = ask mina 16
+let second = ask jo 16
+let replies = (first, second)
+```
 
-For a closer look at the runtime, read about [communication between Cells](https://docs.wetware.run/docs/explanation/communication-between-cells/).
+*Expected value (None, Some 16)*
+
+The caller chooses which read function to pass. The body of `ask` doesn't need a hostname or a special case for Jo. Change both requests to 32. Which provider can you use now?
+
+Let's give the caller a better guarantee. Have it check whatever comes back.
+
+```glia example=36 mode=f scenario=normal input=
+let fetch read id =
+  let reply = read id in
+  let missing = Byte::of_i32 (-1) in
+  Option::fold missing (Lab::check id) reply
+
+let fromMina = fetch (func id -> perform Lab::mina id)
+let fromJo = fetch (func id -> perform Lab::jo id)
+let results = (fromMina 16, fromJo 16)
+```
+
+*Expected value (None, Some 16)*
+
+**Switch the scenario to “Corrupt reply.”** Jo returns hexadecimal 11, which is 17. The raw request above would accept those bytes. The second program refuses them. Look at its log and result together.
+
+In Wetware the serving Cell could live on this machine or another one. The operation has to be provided through a grant. The lab models the call boundary. It doesn't implement a Glia service, discovery or the wire protocol.
 
 ## 19. Which peer can I call?
 
-Suppose Mina has A and C. Jo has B. We hold only a read capability for Mina. Knowing Jo's address and the identifier of B still leaves us one thing short.
+You want to delegate a very specific job. Give a helper a way to ask for the middle block. Keep the choice of store and identifier outside it.
 
-In the [capability exercise](/#grants), treat peer B as Mina and peer A as Jo. Choose **Read B** and request the block. Switch to **Read A** and try again. Then try writing.
+```glia example=37 mode=f scenario=normal input=
+let readOne read id = func () -> read id
+let jo id = perform Lab::jo id
+let readMiddle = readOne jo 16
 
-An effect tells you that the lookup may make a remote call. A capability gives you authority to use particular operations on a particular service. Read access to Jo's store gives you a way to ask Jo for B. It doesn't give you a way to change the store.
+let worker get = get ()
+let result = worker readMiddle
+```
 
-**Your turn.** If the request fails, what evidence would distinguish a refusal from an authorized lookup that found nothing?
+*Expected value Some 16*
+
+The worker receives a function with a unit argument. It can ask for the same block again. Through that argument alone, it can't supply another identifier or write anything.
+
+**Change the grant.** Choose “No Jo grant.” Run it again. A refusal is different from the `None` Mina returned for a missing block. Now replace the last line with `let result = readMiddle`. Constructing the function makes no request at all.
+
+This illustrates how to design a narrow interface. The notebook doesn't isolate the worker. A worker that also had access to a general read operation could still use it. Enforcing the boundary requires a separately confined Cell whose actual grants match that interface.
+
+Try the [capability exercise](https://glia.wetware.run/#grants). Peer B plays Mina here, and peer A plays Jo. Try a read and a write through each reference. Which part depends on the store's contents? Which part depends on the operations you were granted?
 
 ## 20. The reply never came
 
-This time both peers can supply B, and you have a read grant for each. Draw two timelines.
+Lee offers a backup copy of 16. Let's try Jo first. There's a tempting way to write the fallback.
 
-1. Mina never receives the request.
-2. Mina receives it, reads B and sends a reply that gets delayed.
+```glia example=38 mode=f scenario=normal input=
+let keep b = Byte::of_i32 (Byte::to_i32 b)
+let first = perform Lab::jo 16
+let result = Option::fold (perform Lab::backup 16) keep first
+```
 
-At your deadline, both timelines look the same. You can try Jo. If Jo replies first, validate the bytes and keep them. A late reply from Mina mustn't add another B to the recording.
+*Expected value Some 16*
 
-**Your turn.** Why is retrying a block read easier to reason about than retrying a request to start a new worker? A timeout tells you how long you waited. It leaves open what the other side did.
+Read the log. Jo had the block. **Why did we ask Lee too?** Glia evaluates the arguments to a function before it calls the function. By the time the fold chooses a result, we've paid for both requests.
+
+Delay the backup by putting the operation inside a function. Now let both branches of the fold return functions. Call only the one that wins.
+
+```glia example=39 mode=f scenario=normal input=
+let orElse first backup =
+  let keep b = func () -> Byte::of_i32 (Byte::to_i32 b) in
+  let chosen = Option::fold backup keep first in
+  chosen ()
+
+let first = perform Lab::jo 16
+let result = orElse first (func () -> perform Lab::backup 16)
+```
+
+*Expected value Some 16*
+
+**Run three cases.** With normal replies, only Jo appears. With “Jo times out,” Lee should appear too. With “Corrupt reply,” the code accepts the wrong byte. Repair it by checking Jo's reply *before* choosing whether to try Lee.
+
+The lab records a timeout in the trace and gives the retry policy `None`. A real transport must keep the distinction between a timeout and a definite miss. The request might have arrived even though the reply didn't. Think about why it matters more when the request starts a worker.
 
 [Next · Finish the downloader →](/docs/tutorials/downloader/)
