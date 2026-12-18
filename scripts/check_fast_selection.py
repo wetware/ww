@@ -30,7 +30,7 @@ DEFERRED_TARGETS = {
             fuel_overhead gate2b_cell_sessions image_check installation_mutation
             ipfs_integration ipns_kubo_interop kad_integration kernel_preparation
             lifecycle_observed lifecycle_overhead lifecycle_service logging_contract
-            logging_output logging_volume metrics_http observability_incident pid0_e2e
+            logging_output logging_volume metrics_http observability_incident pid0_e2e remote_executor
             runtime_spike_test status_cell_e2e status_cell_http_listener_e2e
             stdin_shutdown_integration stream_dial_selection stream_listener_integration
             worker_liveness_service_overhead
@@ -38,7 +38,8 @@ DEFERRED_TARGETS = {
     },
 }
 
-# Standalone generated guests under tests/fixtures. Full builds every fixture.
+# Standalone generated guests under tests/fixtures. The two-Host checkpoint
+# uses a disposable Kubo daemon and runs on demand.
 NATIVE = "p3::tests::p3_"
 SESSION = "p3::session_tests::p3_guest_session_"
 FIXTURE_TIERS = {
@@ -49,6 +50,7 @@ FIXTURE_TIERS = {
     "gate2b-root": "full",
     "routing-key-probe": "full",
     "stream-lifecycle-probe": "full",
+    "remote-executor": "manual",
 }
 
 # These prefixes select every matching ignored case, including future additions.
@@ -97,7 +99,7 @@ def check_targets(metadata, fast_packages):
 
 
 def check_fixtures(paths):
-    check_members("fixture tiers", set(FIXTURE_TIERS.values()), P3_CASES.keys() | {"full"})
+    check_members("fixture tiers", set(FIXTURE_TIERS.values()), P3_CASES.keys() | {"full", "manual"})
     expected = {f"tests/fixtures/{fixture}/Cargo.toml" for fixture in FIXTURE_TIERS}
     check_members("standalone guest manifests", set(paths), expected)
 
