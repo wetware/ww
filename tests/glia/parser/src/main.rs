@@ -59,7 +59,7 @@ fn main() {
             measurement = Some(effects::measure(src, mode));
             Ok(())
         }
-        mode @ (b'R' | b'S') => {
+        mode @ (b'R' | b'S' | b'K' | b'L') => {
             source = Some(analysis::run(src, mode));
             Ok(())
         }

@@ -561,3 +561,6 @@ impl Server {
         }
     }
 }
+
+#[path = "glia/installation.rs"]
+mod glia_installation;

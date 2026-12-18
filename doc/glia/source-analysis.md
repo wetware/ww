@@ -1,4 +1,4 @@
-# Source judgments (2d.1 and 2d.2)
+# Source judgments (2d.1 through 2d.3)
 
 [`analysis::analyze`](../../glia/frontend/src/analysis.rs) checks one
 command file. Pass UTF-8 source, a caller-owned revision number and a
@@ -10,12 +10,12 @@ and replay policy with full capture discovery.
 
 The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32 literals, grouping, function literals,
-grouped parameters and staged calls. It checks every initializer, including
-unused ones.
+grouped parameters, staged calls and operations from a selected prelude.
+It checks every initializer, including unused ones.
 
 The command entry is `let main () = ...` with unit result. Multiple entry
 definitions are outside this slice. Unsupported constructs such as
-`perform`, qualified names, `!pure`, pairs and arithmetic return
+qualified ordinary names, `!pure`, pairs and arithmetic return
 `Failure::Unsupported`. The checker retains
 parser diagnostics and distinguishes unknown names, invalid entry points,
 non-callable values, type errors and exhausted resources. A limit gives
@@ -98,6 +98,98 @@ The body of `main` joins both constrained rows. Its type is
 `unit →{} unit` modulo those equalities. Inspecting the stored row
 expression alone need not yield a fixed empty row.
 
+## Selected operations and `perform` (2d.3)
+
+Pass a [`Prelude`](../../glia/frontend/src/analysis/operations.rs) with
+its own source and revision to `analyze_with_prelude`. Use
+`analyze_with_prelude_and_planning` to select the planner explicitly.
+Use distinct revision numbers to disambiguate diagnostics. The checker
+parses the command and prelude separately with `parse_file` and
+`parse_prelude`. Each input has its own parser limits. Both contribute
+to memory use while live. The caller selects declarations independently
+of runtime implementations, permissions and capabilities.
+
+The checker accepts `unit`, `i32`, `Byte` and one level of `Option` over
+those types. It rejects duplicate operation names at the second declaration
+with `Failure::DuplicateOperation`. An unsupported type reports
+`Failure::Unsupported` in the prelude, even for an unused declaration.
+All name comparisons use the optional module and the member separately.
+An ordinary function cannot satisfy an operation lookup. With a selected
+prelude, even an empty one, an unknown operation reports
+`Failure::Unresolved` at its name. Without a selected prelude the existing
+entry points continue to report `Failure::Unsupported` for `perform`.
+
+1. Resolve the name to an analysis-local `OperationId`. The ID uses the
+   transaction stamp and declaration index. Rechecking identical bytes
+   creates distinct IDs. `Analysis::operations` lists declarations in order.
+   `Analysis::operation` rejects foreign IDs. `Analysis::prelude` supplies
+   the source and revision for declaration spans.
+2. Schedule the argument once and consume its stored judgment. Unify the
+   argument with a fresh copy of the input type at the argument span.
+   Construct the declared result type. Each occurrence gets its own fixed
+   effect row with typed labels. Its origin is the requiring `perform`
+   expression. This keeps the use site in a conflict after rollback.
+3. Join the argument evaluation on the left with the operation row on
+   the right. `Analysis::performed(expr)` retains that ordered join,
+   both judgments, the declaration ID, the declared row and the use span.
+   Read the name and argument spans from `Expression::Perform` on the same
+   occurrence. The checker retains the join even after an empty operand
+   disappears from the physical row.
+
+The [source controls](../../glia/frontend/tests/fixtures/operation_cases.rs)
+use caller-supplied signatures. The following effects describe evaluation
+of the expression, including earlier stages of the same application.
+
+| Expression | Result | Immediate effects |
+|---|---|---|
+| `apply (func x -> x) 0` | `i32` | ε₁ = ∅ |
+| `ignore emit` | `unit` | ∅ |
+| `apply emit ()` | `unit` | ε₂ = {output} |
+| `emit (perform IO::read_digit ())` in the grouped fixture | `a →{output} unit` | {input} |
+| Each subsequent `write ()` | `unit` | {output} |
+| `make ()` in the returned-function fixture | `i32 →{output} unit` | ∅ |
+| `make () (perform IO::read_digit ())` | `unit` | {input, output} |
+| `perform Log::read (perform Sensor::read ())` | `unit` | {input, suspend, fail(ReadError), output, fail(WriteError)} |
+
+The two uses of `apply` have independent callback rows. The grouped
+fixture constrains the unused parameter to `unit` on the first call of
+the bound partial application. The body effect occurs on each completed
+call. The argument effect belongs to construction alone.
+
+### Recovering a writer after a merge
+
+In the [writer regression](../../glia/frontend/tests/fixtures/operations.rs),
+`left ()` and `right ()` each return a local function `k`. Both use the same
+operation declaration. One performs a write of 7 and the other writes 8.
+
+```glia
+let defer f = func () -> f ()
+let main () =
+  let g = left () in
+  let ret () = g in
+  ret () (let _ = defer g in ())
+```
+
+Checking `defer g` changes the representative of the first stage's
+result arrow. Constructing the deferred function has an empty effect.
+The direct control `g ()` keeps the original fixed row and
+`JoinSource::Call`. The computed control and the second stage retain
+`JoinSource::Row` with the winning arrow's latent variable.
+
+The test first follows the reference to `ret`, its captured use of `g`,
+the initializer's producer binding, and the producer's returned `k`.
+Nested instance correspondence and the joins for `k` identify the exact
+`OperationUse`. Swapping producers changes the selected occurrence.
+The test then checks the equality between the winning latent row and
+the selected writer's fixed row. Both candidates carry `output`.
+
+This establishes a static path for these straight-line calls. An indirect
+row alone supplies no call ID or general execution trace. The
+[operand-order fixture](../../tests/glia/conformance/m1/operand-order.glia)
+checks ordered joins across the callee, supplied arguments and returned
+functions. Observing `1234`, once-only argument evaluation and actual
+runtime authority requires execution of lowered programs.
+
 ## Identity example
 
 The [55-byte file](../../glia/frontend/tests/fixtures/identity.glia) yields
@@ -130,15 +222,23 @@ slot uses 92 bytes (previously 116), each binding 56, each parameter
 20 and each pending task 124. Each stage adds 84 bytes. These counts
 exclude spare vector capacity. Parameter type and arrow allocations
 charge work per parameter. Each stage has its own charged task.
-All checker vectors reserve fallibly. On failure the transaction drops and no tentative facts escape. The file API starts
+Each `OperationUse` adds 76 bytes. Each parsed declaration occupies 132
+bytes plus its owned strings and effect list. The checker charges each
+declaration, candidate and equal-length name comparison. Duplicate checking
+can visit a quadratic number of candidates. Lookup scans the selected
+prelude once per occurrence. Only used signatures allocate solver rows
+and intern labels. All checker vectors reserve fallibly. On failure the transaction
+drops and no tentative facts escape. The file API starts
 with a fresh graph. It does not implement session rollback.
 
 With the [P3 prerequisites](parser.md#replay), run from the repository root.
 
 ```sh
-cargo test --locked -p glia-frontend --test source --test source_controls --test staged --test conflict_allocation -- --nocapture
+cargo test --locked -p glia-frontend --test source --test source_controls --test staged --test operations --test conflict_allocation -- --nocapture
 make test-glia-parser
 ```
+
+### Staged application baseline at `567a094b`
 
 The [source probes](../../tests/glia/parser/src/analysis.rs) receive actual
 file bytes in ordinary P3 Cells. R selects full discovery and S calls
@@ -221,3 +321,47 @@ All other page counts matched. Fuel lower bounds changed by −1.14% to
 +0.08%. The shared test component grew from 346,358 to 365,182 bytes.
 The component includes the probe code. These cross-build measurements
 cannot isolate inference costs or establish production qualification.
+
+### Operation measurements (2d.3)
+
+Run `python3 tests/glia/measure.py` for the paired graph replay.
+The ordinary suite ran 216 cases, including 64 source cases. K selects
+full planning and L uses the default planner. The 28 new cases send
+the fixture identifier, prelude and command bytes in one request. Both
+planners produced the expected judgments or rejections on all 14 inputs.
+The [guest assertions](../../tests/glia/parser/src/analysis.rs) also check
+the requiring operation in a conflict between two callback types.
+
+Each pair below lists full then guarded planning. The two planners used
+the same pages and peak requested bytes for each row in the table.
+Fallback counts refer to guarded planning.
+
+| Source | Work | Planning visits | Fallbacks | Fuel lower bound | Pages | Peak bytes requested |
+|---|---:|---:|---:|---:|---:|---:|
+| Nested operations | 110 / 110 | 11 / 8 | 0 | 319,226 / 319,082 | 17 | 14,165 |
+| Typed failures | 131 / 132 | 11 / 8 | 0 | 328,212 / 328,106 | 17 | 14,714 |
+| Callbacks | 639 / 569 | 127 / 77 | 1 | 594,299 / 574,954 | 18 | 27,621 |
+| Grouped partial | 272 / 250 | 37 / 18 | 0 | 439,493 / 433,173 | 18 | 20,522 |
+| Returned function | 222 / 199 | 37 / 18 | 0 | 392,604 / 386,235 | 17 | 18,499 |
+| Operand order | 462 / 383 | 82 / 25 | 0 | 560,662 / 537,531 | 18 | 28,224 |
+| Second-stage right writer | 981 / 693 | 338 / 135 | 1 | 742,555 / 665,851 | 18 | 31,771 |
+
+On nested typed operations, the native fault sweep failed each of 32
+post-parse allocations per planner. It also checked 170 guarded and 203
+full work cutoffs. Every retry used the exact successful allowance and
+rejected stale binding and declaration IDs.
+
+Compared with `567a094b`, all 98 graph pairs preserved outcomes, failure
+locations, counters, work and requested memory. The five expansion graphs
+and both private depths completed under the default policy. Graph fuel
+lower bounds decreased by less than 0.34%. Only `unary512` in mode J
+changed pages, from 25 to 26.
+
+The 36 earlier source cases preserved outcomes, work, planning counters,
+stage counts and peak requested bytes. The merged-call control used 18
+pages instead of 17 under both planners. Other page counts matched.
+Source fuel lower bounds increased by 0.02% to 0.39%. The shared test
+component grew from 365,182 to 394,537 bytes, including new guest
+assertions. These measurements do not isolate the cost of the checker.
+Production qualification remains open for integrated source inference,
+diagnostic rendering and end-to-end P3 execution.
