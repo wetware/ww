@@ -2,6 +2,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 thread_local! {
+    // Signed byte delta for trials that start and end with no live buffers.
+    pub(super) static DELTA: Cell<isize> = const { Cell::new(0) };
     pub(super) static TRIAL: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
@@ -24,11 +26,18 @@ unsafe impl GlobalAlloc for Faults {
         if refuse {
             std::ptr::null_mut()
         } else {
-            System.alloc(layout)
+            let ptr = System.alloc(layout);
+            if !ptr.is_null() && TRIAL.get().is_some() {
+                DELTA.set(DELTA.get().wrapping_add(layout.size() as isize));
+            }
+            ptr
         }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if TRIAL.get().is_some() {
+            DELTA.set(DELTA.get().wrapping_sub(layout.size() as isize));
+        }
         System.dealloc(ptr, layout);
     }
 }

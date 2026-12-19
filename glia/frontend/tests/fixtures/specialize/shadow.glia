@@ -1,0 +1,7 @@
+let id x = x
+let original = id
+let id x = x
+let main () =
+  let _ = id 1 in
+  let _ = original 2 in
+  ()

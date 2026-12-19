@@ -1,0 +1,2 @@
+let outer x = let keep () = x in keep ()
+let main () = let _ = outer 42 in ()
