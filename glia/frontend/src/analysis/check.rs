@@ -4,8 +4,8 @@ use super::{
     ParameterFact, Parameters, Problem, Retention, Tables,
 };
 use crate::types::{
-    push, BindingId, Declaration, Error, Initializer, JoinOperand, Judgment, Origin, Row, Shape,
-    Transaction, Ty,
+    push, BindingId, Declaration, Error, Initializer, JoinOperand, JoinSource, Judgment, Origin,
+    Row, Shape, Transaction, Ty,
 };
 use crate::{Definition, Expr, Expression, File, Parameter, Span};
 
@@ -37,6 +37,14 @@ enum Task<'f> {
     Eval(Expr<'f>, Scope, Position),
     Group(Expr<'f>, Expr<'f>),
     Apply(Expr<'f>, usize),
+    Arithmetic(Expr<'f>),
+    Infix {
+        expr: Expr<'f>,
+        index: usize,
+        start: usize,
+        ty: Ty,
+        effect: JoinOperand,
+    },
     Perform(Expr<'f>, Expr<'f>, OperationId),
     Func(Expr<'f>, Scope, Parameters, Position),
     Let(Expr<'f>, Expr<'f>, BindingId, JoinOperand),
@@ -466,6 +474,21 @@ impl<'f> Checker<'_, 'f, '_> {
                         push(&mut self.tasks, Task::Eval(arg, scope, Position::Ordinary))?;
                         return Ok(());
                     }
+                    Expression::Negate(_, child) => {
+                        // Negation adds no effect. Pass the pinned position through
+                        // just as for grouping, without replacing an effectful child.
+                        push(&mut self.tasks, Task::Arithmetic(expr))?;
+                        push(&mut self.tasks, Task::Eval(child, scope, position))?;
+                        return Ok(());
+                    }
+                    Expression::Infix(first, _) => {
+                        push(&mut self.tasks, Task::Arithmetic(expr))?;
+                        push(
+                            &mut self.tasks,
+                            Task::Eval(first, scope, Position::Ordinary),
+                        )?;
+                        return Ok(());
+                    }
                     Expression::Apply(callee, args) => {
                         push(&mut self.tasks, Task::Apply(expr, 0))?;
                         push(
@@ -517,6 +540,84 @@ impl<'f> Checker<'_, 'f, '_> {
                 (expr, self.leaf(expr, fact, position)?)
             }
             Task::Perform(expr, arg, declaration) => (expr, self.perform(expr, arg, declaration)?),
+            Task::Arithmetic(expr) => {
+                let ty = self.tx.alloc(Shape::I32)?;
+                match expr.kind() {
+                    Expression::Negate(signs, child) => {
+                        self.tx.charge(signs.len())?;
+                        let x = self.integer_operand(child, ty)?;
+                        (expr, Fact::new(x.scope, ty, x.effect))
+                    }
+                    Expression::Infix(first, terms) => {
+                        // Check the left operand before visiting even the first RHS.
+                        let x = self.integer_operand(first, ty)?;
+                        let count = terms.iter().len();
+                        self.tx.charge(count)?;
+                        // Child expressions can append their own joins. Reserve the
+                        // complete index interval before descending into an RHS.
+                        let indices = &mut self.tables.infix;
+                        let start = indices.len();
+                        indices.try_reserve(count).map_err(|_| Error::Allocation)?;
+                        indices.resize(start + count, 0);
+                        push(
+                            &mut self.tasks,
+                            Task::Infix {
+                                expr,
+                                index: 0,
+                                start,
+                                ty,
+                                effect: x.effect,
+                            },
+                        )?;
+                        let (_, right) = terms.get(0).expect("nonempty infix");
+                        push(
+                            &mut self.tasks,
+                            Task::Eval(right, x.scope, Position::Ordinary),
+                        )?;
+                        return Ok(());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Task::Infix {
+                expr,
+                index,
+                start,
+                ty,
+                effect,
+            } => {
+                let Expression::Infix(_, terms) = expr.kind() else {
+                    unreachable!()
+                };
+                let (_, right) = terms.get(index).unwrap();
+                let x = self.integer_operand(right, ty)?;
+                *self.span = expr.span().start..right.span().end;
+                let effect = self.join(effect, x.effect, self.origin(self.span.clone()))?;
+                let JoinSource::Join { index: join, .. } = effect.source() else {
+                    unreachable!()
+                };
+                self.tables.infix[start + index] = join;
+                if let Some((_, next)) = terms.get(index + 1) {
+                    push(
+                        &mut self.tasks,
+                        Task::Infix {
+                            expr,
+                            index: index + 1,
+                            start,
+                            ty,
+                            effect,
+                        },
+                    )?;
+                    push(
+                        &mut self.tasks,
+                        Task::Eval(next, x.scope, Position::Ordinary),
+                    )?;
+                    return Ok(());
+                }
+                let mut fact = Fact::new(x.scope, ty, effect);
+                fact.detail = Detail::Infix(start);
+                (expr, fact)
+            }
             Task::Apply(expr, index) => {
                 let Expression::Apply(callee, args) = expr.kind() else {
                     unreachable!()
@@ -545,6 +646,14 @@ impl<'f> Checker<'_, 'f, '_> {
         };
         self.tables.facts[expr.index()] = Some(fact);
         Ok(())
+    }
+
+    fn integer_operand(&mut self, expr: Expr<'_>, ty: Ty) -> Result<Fact> {
+        let fact = self.fact(expr);
+        *self.span = expr.span();
+        self.tx
+            .unify(ty, fact.judgment.ty, self.origin(expr.span()))?;
+        Ok(fact)
     }
 
     fn leaf(&mut self, expr: Expr<'_>, mut fact: Fact, position: Position) -> Result<Fact> {

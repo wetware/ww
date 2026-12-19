@@ -110,6 +110,31 @@ fn purity_matches_full_binary_replay() {
 }
 
 #[test]
+fn arithmetic_matches_binary_replay() {
+    let source = "let id x = x let wrap x = id x
+        let mark n = let _ = perform Trace::emit n in n
+        let apply f x !pure = -(f x * 2 - x)
+        let main () = let _ = apply wrap 3 in let _ = apply";
+    assert!(compare_policies(&format!("{source} id 4 in ()")).is_none());
+    let bad = format!("{source} mark 4 in ()");
+    let conflict = compare_policies(&bad).unwrap();
+    assert_eq!(
+        &bad[conflict.required.span.clone()],
+        "perform Trace::emit n"
+    );
+    assert_eq!(&bad[conflict.primary.span.clone()], "mark");
+    let replay = conflict.pin().unwrap().replay.as_ref().unwrap();
+    assert_eq!(replay.usage.span.start, bad.rfind("apply").unwrap());
+
+    let src = "let p x !pure = -x let q x !pure = x + 1
+        let writer x = let _ = perform Trace::emit x in x
+        let both k = let _ = k p in let _ = k q in k writer let main () = ()";
+    let c = compare_policies(src).unwrap();
+    let replay = c.pin().unwrap().replay.as_ref().unwrap();
+    assert_eq!(&src[replay.usage.span.clone()], "q");
+}
+
+#[test]
 fn annotated_functions_are_outside_unary_ir() {
     use crate::ir::{Failure as IrFailure, Program};
     for planner in [Planning::Full, Planning::Guarded] {

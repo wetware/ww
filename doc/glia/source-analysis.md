@@ -1,4 +1,4 @@
-# Source judgments (2d.1 through 2d.4a)
+# Source judgments (2d.1 through 2d.5)
 
 [`analysis::analyze`](../../glia/frontend/src/analysis.rs) checks one
 command file. Pass UTF-8 source, a caller-owned revision number and a
@@ -9,15 +9,15 @@ Use `analyze_with_planning` and `Planning::Full` for the same source
 and replay policy with full capture discovery.
 
 The checker accepts sequential definitions, local bindings, discards,
-unqualified names, unit, signed i32 literals, grouping, function literals,
+unqualified names, unit, signed i32 literals, wrapping arithmetic, grouping,
+function literals,
 grouped parameters, explicit `!pure` requirements, staged calls and
 operations from a selected prelude.
 It checks every initializer, including unused ones.
 
 The command entry is `let main () = ...` with unit result. Multiple entry
 definitions are outside this slice. Unsupported constructs such as
-qualified ordinary names, pairs and arithmetic return
-`Failure::Unsupported`. The checker retains
+qualified ordinary names and pairs return `Failure::Unsupported`. The checker retains
 parser diagnostics and distinguishes unknown names, invalid entry points,
 non-callable values, type errors and exhausted resources. A limit gives
 no language verdict.
@@ -260,7 +260,65 @@ The read-only API is unchanged. Use the existing `Definition::pure` span for the
 annotation, body fact for the endpoint and correspondence for replay.
 The unary checked IR returns `Unsupported` at the definition for both
 local and top-level annotated forms. The pair-dependent M1 map case
-still needs pair construction, projections and arithmetic.
+still needs pair construction and projections.
+
+## Wrapping signed i32 arithmetic (2d.5)
+
+The [existing grammar](../../glia/frontend/src/grammar.lalrpop) binds
+application before unary minus, then multiplication, then addition and
+subtraction. The [parser](../../glia/frontend/src/parser.rs) can absorb
+the innermost minus into an integer token's value. Thus `-2147483648`
+is one signed literal. In `--2147483648` one negation remains. Arithmetic
+wraps modulo 2³². It adds no failure alternative or authority. The checker
+does not compute a numeric value. Division and checked operations are
+outside this subset.
+
+The checker evaluates the operand syntax once in source order. It unifies
+each operand with one i32 type handle for the current precedence level
+before checking the next operand. This also constrains flexible parameters.
+In `() + missing` the first error is a type mismatch at the unit operand.
+A possible escaping failure still requires static checking of the next
+operand. At runtime the failure would skip that operand.
+
+[Analysis::arithmetic](../../glia/frontend/src/analysis/arithmetic.rs)
+returns an iterator for one flat infix list or run of prefix signs. It
+rejects other syntax and expressions from another arena. Each step exposes
+the operator and its byte span, cumulative span, operands, result judgment
+and exact effect occurrence. The first operand is the original expression.
+Each later step consumes the preceding result by zero-based step index.
+Each binary RHS retains its original expression. Nested lists have their
+own observations. Use `get` for constant-time access by absolute index
+even after advancing the iterator. Traversal allocates nothing and reports
+the exact remaining length. `Fact.judgment` and `Analysis::stages` retain
+their existing meanings.
+
+For `mark 1 - mark 2 * mark 3 - mark 4`, the first subtraction's RHS is
+the product. The second subtraction consumes the first result and the last
+call. The four calls have distinct instance IDs. Each binary step passes
+the accumulator and RHS to the existing ordered join construction. Even
+two physically empty operands retain a logical join. Every prefix sign
+acts inside out and forwards the child's exact occurrence, including a
+call or operation. Negation forwards the pinned body position to its
+child. Infix operands use ordinary positions and the final binary result
+receives any body constraint. The closed first-order eligibility rule
+does not admit new arithmetic forms.
+
+Each arithmetic result at one level shares its checked i32 handle. The
+checker reserves a contiguous interval of four-byte join indices before
+visiting the first RHS. Nested expressions append their own intervals.
+The iterator reads each result from the corresponding committed join,
+using its original occurrence even when the physical row was simplified.
+Negation needs no per-sign result storage. Both paths charge per operator.
+The existing task stack bounds native recursion. Failed transactions
+discard all provisional indices and facts.
+
+The [source controls](../../glia/frontend/tests/fixtures/arithmetic.tsv)
+and [observation checks](../../glia/frontend/src/analysis/arithmetic_tests.rs)
+exercise both planners. The [IR boundary](../../glia/frontend/src/ir/tests.rs)
+returns `Unsupported` for checked negation and infix syntax. An absorbed
+sign remains an existing integer literal. The `partial` and `wrap` fixtures
+check successfully. Actual values, once-only execution, stdout and runtime
+failure order still require lowering and execution.
 
 ## Identity example
 
@@ -732,3 +790,49 @@ and end-to-end execution qualification remain open.
 See [retention strategy and library measurements](retention-measurements.md)
 for the automatic selection experiment, the 512-pair planner fallback
 breakdown and the decision criteria for R3 qualification.
+
+## Arithmetic measurements (2d.5)
+
+With the [P3 prerequisites](parser.md#replay), run
+`cargo test --locked -p glia-frontend --test arithmetic -- --nocapture`
+and `python3 tests/glia/measure.py`. The latter runs the ordinary Cell
+probe. To see the individual source rows directly, use
+`make test-glia-parser` and inspect `source-arith-` rows. K selects full
+planning and L selects the default. The native test checks both retention
+policies. Run `python3 tests/glia/measure_retention.py` for the separate
+retention controls.
+
+[The 41 inputs](../../glia/frontend/tests/fixtures/arithmetic_cases.rs)
+combine 33 arithmetic cases, five existing command fixtures and three
+flat sums. All 82 conservative native and ordinary P3 Cell pairs matched
+on outcome and charged work. The table shows default planning. Native
+peak includes parsing and analysis, excluding the source buffer. Cell
+peak includes the input. Fuel lower bounds include the probe assertions.
+The sum starts at zero and appends N additions of one.
+
+| Input | Work | Native peak bytes | Cell peak bytes | Pages | Cell fuel |
+|---|---:|---:|---:|---:|---:|
+| Four ordered calls | 313 | 17,665 | 21,165 | 18 | 436,693 |
+| Input, typed failure and suspension | 231 | 11,553 | 16,595 | 18 | 364,198 |
+| Rejected pinned callback | 642 | 22,027 | 24,307 | 18 | 507,787 |
+| Partial application | 439 | 27,110 | 27,783 | 18 | 547,217 |
+| Wrapping boundaries | 297 | 18,482 | 21,089 | 18 | 437,580 |
+| Sum 64 | 836 | 53,305 | 51,889 | 18 | 852,194 |
+| Sum 512 | 6,212 | 391,993 | 335,026 | 23 | 4,827,065 |
+| Sum 4,096 | 49,220 | 3,101,497 | 2,600,115 | 63 | 36,523,824 |
+
+The [fault sweep](../../glia/frontend/src/analysis/retention_faults.rs)
+exercised 1,182 post-parse allocation positions and 16,612 work cutoffs
+under two planners and five replay policies. All 17,794 exact-budget
+retries matched. Ninety truncated conflicts retained the mandatory
+evidence. The deep control combined 2,048 signs and 2,048 nested binary
+operations on a 256 KiB native stack.
+
+Compared with the integrated 2d.4a build at `c29e24b8`, the 98 graph pairs,
+56 retention pairs, 134 historical source cases and 70 selective purity
+cases preserved outcomes, counters, charged work and requested bytes.
+Two graph, five retention, 16 source and ten selective purity cases grew
+by one page each. Fuel lower bounds rose by 0.13% to 0.51% across those
+sets. The shared probe grew from 431,101 to 448,352 bytes, including new
+test code. The comparison does not isolate production code size or qualify
+end-to-end compiler resources. Parser hard OOM remains open.
