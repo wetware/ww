@@ -212,6 +212,8 @@ Another language can implement the service without adopting Rust's
 credential store or method profiles. A Glia binding would need to
 preserve the capability reference across the asynchronous reply.
 
+### Stock policy Cell
+
 The Host checks for `/boot/auth.wasm` in the same verified directory as
 `/boot/kernel.wasm` in the effective FHS. An absent entry leaves the user
 Terminal disabled. A directory, symlink or failed lookup fails preparation.
@@ -231,9 +233,59 @@ PID0 can publish the command service during initialization. When the FHS
 selects a policy, the command listener also waits for readiness before
 admitting streams. Command access still requires a separate recipient
 grant. A user session does not confer command access.
-The [policy Cell fixture](../tests/fixtures/policy-cell/README.md) uses
-test PID0 to launch and supervise the policy. Stock PID0 cannot launch the
-policy yet, so selecting one with stock PID0 fails initialization.
+
+Stock PID0 uses the registrar's presence as the Host's selection result.
+PID0 reads `$WW_ROOT/boot/auth.wasm`, calls `Runtime.load` and spawns an
+ordinary Cell with argument zero `auth`. PID0 passes only
+`WW_ROOT=/ipfs/<effective-root-cid>` in the environment. The policy can
+read files such as `$WW_ROOT/etc/users` through the existing verified WASI
+file path. A separate mount can supply these files. The policy defines
+their names and format. Keep private keys out of the FHS.
+
+The policy exports `PolicyService` with `system::serve`. The Host can call
+`ready` before the Cell finishes setup. A policy must delay success until
+it can authorize requests. The [Rust fixture](../tests/fixtures/policy-cell/README.md)
+uses a promised capability that resolves after configuration and graft.
+PID0 drains and discards stdout. Only the RPC handshake signals readiness.
+The existing PID0 initialization deadline bounds setup. PID0 retains the
+owning `Process` and observes `Process.wait` during registration and normal
+operation. Any exit, including status zero, or a failed wait stops PID0.
+Deployment retires the generation without automatically restarting the policy.
+
+#### Stock delegation
+
+The policy is trusted code. Stock PID0 creates a separate `Membrane` and
+forwards these references without further attenuation. The Host's existing
+epoch checks and operator limits still apply. Custom kernels can choose a
+different grant.
+
+| Root graft field | Stock policy Cell |
+| --- | --- |
+| `peerId`, `stat` | Copied peer metadata and the live `Stat` capability |
+| `network.stream` | `StreamListener` and `StreamDialer` |
+| `network.vat` | `VatListener` and `VatClient`, including raw service publication |
+| `network.http` | `HttpListener` and `HttpClient` independently when present. The dialer retains the configured destination limits. |
+| `routing` | `Finder` and `Announcer` |
+| `authority` | `Authority.guard` can construct a Terminal for a supplied capability. |
+| `identity` | Withheld. Stock PID0 keeps node signing private and copies only the public `peerId` metadata. |
+| `runtime` | Withheld. PID0 alone uses the root Runtime to load the policy. |
+| `extras` | Withheld, including `auth.register`. |
+
+PID0 retains its root `Membrane` and the policy `Process`. The policy receives
+no Executor. Only the configured command recipient can obtain the command
+Executor through its separate service. Stream and HTTP listeners require a
+separately supplied Executor. User-bound execution grants depend on
+[#926](https://github.com/wetware/ww/issues/926). A policy must explicitly
+choose which capabilities to expose in each session.
+
+A holder of `Identity` can call `Identity.signer` for any nonempty domain,
+including Terminal challenges. A policy holding that capability could
+authenticate as the node to a remote service that trusts the node key.
+For example, a remote command grant for that key could supply an Executor.
+Stock PID0 therefore withholds the entire `Identity` capability. The Host
+still verifies each user's signed response and supplies the verified public key
+to the policy. Custom kernels can explicitly delegate `Identity` from
+their root graft.
 
 Terminal checks the epoch before dispatching policy work and again while
 committing a successful result. A new epoch invalidates the registration,

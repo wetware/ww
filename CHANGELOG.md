@@ -15,8 +15,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Require PID0 to register a policy before the Host reports readiness when
   the effective FHS contains `/boot/auth.wasm`. The Host then gates the
   user Terminal and command listener on readiness. Each retains its own
-  authorization policy. Stock PID0 cannot launch the policy yet, so leave
-  the file absent to retain existing boot behavior.
+  authorization policy.
+
+- Stock PID0 now launches and supervises the policy Cell selected by
+  `/boot/auth.wasm`. The Cell can read configuration from the effective
+  FHS through `WW_ROOT`. Stock PID0 supplies public `peerId` metadata and
+  keeps node signing private. Failed initialization blocks readiness. Any policy
+  exit retires the generation. With no policy file, boot behavior stays
+  unchanged ([#925](https://github.com/wetware/ww/issues/925)).
 
 - Revoke epoch-scoped grants when PID0 exits or the Host cancels supervision.
   Pending logins cannot commit after retirement. Late cleanup leaves the next
@@ -222,6 +228,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+
+- Test administrative attribution across Cap’n Proto RPC delegation. A service
+  uses its own and a delegated `Executor` on one connection. Transferring a
+  `Process` preserves the recorded owner through cleanup
+  ([#926](https://github.com/wetware/ww/issues/926)).
 
 - Preserve the administrative `UserId` of privately issued execution grants
   through `Runtime.load`, `Executor.withLimits` and spawn. Grants can share

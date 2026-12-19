@@ -7,7 +7,7 @@ use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork, RpcSystem};
 use std::cell::Cell;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-fn connect<C: FromClientHook>(bootstrap: capnp::capability::Client) -> C {
+pub(super) fn connect<C: FromClientHook>(bootstrap: capnp::capability::Client) -> C {
     let (server, client) = tokio::io::duplex(4096);
     let network = |stream, side| {
         let (read, write) = tokio::io::split(stream);

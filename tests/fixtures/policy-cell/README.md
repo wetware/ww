@@ -25,7 +25,39 @@ The integration command includes the Host registration test. The policy-exit cas
 intentionally stops the policy with status 42. A passing test confirms
 that login failed and PID0 stopped.
 
-## Capability graph
+## Stock PID0
+
+The [stock boot tests](../../pid0_e2e/auth.rs) use a disposable Kubo daemon.
+Set `WW_TEST_KUBO_ADDR` to its API address in `host:port` form.
+
+```sh
+make std policy-cell-probes
+cargo test --locked -p ww --test pid0_e2e -- rust_pid0_policy rust_pid0_requires_selected_policy_registration --include-ignored --test-threads=1
+```
+
+These tests boot the packaged kernel with the policy mounted at
+`/boot/auth.wasm` and a separate directory mounted at the root. The
+ordinary policy Cell reads `etc/users` and `etc/mode` under `WW_ROOT`.
+The [client fixture](../../policy_cell/client.rs) supplies two public IDs
+and four public keys. These files belong to this example only.
+
+The Cell checks the [stock grant](../../../doc/capabilities.md#stock-delegation)
+and refuses readiness if the bootstrap contains `Identity` or lacks a
+nonempty `peerId`. The client checks that each session reports the peer
+ID of the connected Host. The Cell creates its own shared Service and
+resolves the promised export after validating the grant. The normal case
+enables the HTTP listener and checks `/status`. PID0 drains more than one
+pipe buffer of policy output during setup.
+Alice receives Stat and a writable Leaf. Bob can read Alice's value, but
+`Leaf.write` returns `PermissionDenied`. Neither user gets execution authority.
+An unknown key receives no session.
+
+Invalid Wasm, missing configuration, failed policy setup and the wrong
+bootstrap interface all fail before readiness. Other cases trigger policy exit with status 42 or 0
+while Alice holds a live session. PID0 exits with failure in both cases.
+Interactive EOF ends a healthy generation normally.
+
+## Test PID0 capability graph
 
 Each arrow shows the capabilities supplied to the recipient.
 
@@ -103,5 +135,5 @@ define no production configuration format.
   Native adapter tests cover missing fields, a disconnected service and
   a policy deadline.
 
-This proof does not activate a stock policy, exercise the native CLI or
-bind administrative ownership to Executors. A UserId alone grants no rights.
+These tests omit native CLI identity management and administrative
+assignment of Executors. A UserId alone grants no rights.

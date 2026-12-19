@@ -1,13 +1,13 @@
 //! Test PID0 owns the policy Process and registers its bootstrap before readiness.
 
-use std::{cell::Cell, fs, path::PathBuf, sync::Mutex};
+use std::{fs, path::PathBuf, sync::Mutex};
 
 use capnp::capability::Rc;
 use system::system_capnp::{membrane, process, stat};
 
 use crate::{
     failed,
-    fixture_capnp::{barrier, leaf, service},
+    fixture_capnp::{barrier, service},
     registration_capnp::{policy_service, registrar},
     Probe,
 };
@@ -21,41 +21,6 @@ mod kernel_runtime {
 }
 
 use kernel_runtime::exports::wetware::kernel_runtime::boot::{BootError, Guest};
-
-struct Leaf(Cell<u32>);
-
-impl leaf::Server for Leaf {
-    async fn read(
-        self: Rc<Self>,
-        _: leaf::ReadParams,
-        mut results: leaf::ReadResults,
-    ) -> capnp::Result<()> {
-        results.get().set_value(self.0.get());
-        Ok(())
-    }
-
-    async fn write(
-        self: Rc<Self>,
-        params: leaf::WriteParams,
-        _: leaf::WriteResults,
-    ) -> capnp::Result<()> {
-        self.0.set(params.get()?.get_value());
-        Ok(())
-    }
-}
-
-struct Service(leaf::Client);
-
-impl service::Server for Service {
-    async fn open(
-        self: Rc<Self>,
-        _: service::OpenParams,
-        mut results: service::OpenResults,
-    ) -> capnp::Result<()> {
-        results.get().set_leaf(self.0.clone());
-        Ok(())
-    }
-}
 
 struct PolicyGrant {
     peer_id: Vec<u8>,
@@ -153,11 +118,10 @@ async fn install(root: membrane::Client) -> capnp::Result<Option<process::Client
     load.get().set_wasm(&fs::read(path.join("boot/auth.wasm"))?);
     let executor = load.send().promise.await?.get()?.get_executor()?;
     let mut spawn = executor.spawn_request();
-    let leaf = capnp_rpc::new_client(Leaf(Cell::new(7)));
     spawn.get().set_membrane(capnp_rpc::new_client(PolicyGrant {
         peer_id: grant.get_peer_id()?.to_vec(),
         stat: grant.get_stat()?,
-        service: capnp_rpc::new_client(Service(leaf)),
+        service: crate::shared::service(),
         barrier,
     }));
     let mut args = spawn.get().init_args(3);
