@@ -81,7 +81,8 @@ client.
 ## Topic capability contract
 
 [`topic.capnp`](../capnp/topic.capnp) defines the shared RPC contract.
-The bindings provide no concrete Topic server or bootstrap grant. A trusted
+[`rpc::topic::InMemoryTopic`](../crates/rpc/src/topic.rs) implements
+`Topic(Payload)` on a Tokio `LocalSet`. No bootstrap grant exists. A trusted
 provisioner must delegate a preconfigured capability to a Cell. The reference
 determines authority. `Topic.name()` returns an immutable description. Two
 topics can share a name and a receive type while remaining independently
@@ -129,6 +130,28 @@ the last reference disappear. Cancellation, revocation and epoch retirement
 must remove affected registrations, discard queued messages, wake idle or
 blocked workers and release pending delivery work. A callback already in
 progress may finish. Its completion cannot restart delivery.
+
+### In-memory limits and ownership
+
+The owner supplies `TopicLimits`. Each instance counts accepted publications
+in fixed one-second windows starting at construction. All publisher grants
+share the counter. Oversized messages consume no quota. A publication with
+zero subscribers consumes one admission.
+
+The server copies each message once for the queues and charges its full
+length to each receiving FIFO. It evicts the oldest queued messages until
+both limits permit insertion. Empty messages still occupy a slot. The
+outstanding callback has a separate allowance of one maximum-size payload.
+These limits cover application work. They do not measure allocator usage,
+RPC buffers or memory retained by a consumer.
+
+`publisher()`, `subscriber()` and `combined()` each return a client and a
+separate `Revoker`. Calling `revoke()` stops all subscriptions on that grant.
+Callback failure ends only the affected registration. Explicit cancellation
+removes the registration from fan-out before replying. Its worker still
+counts toward the registration limit until the callback wait and worker
+exit. Dropping the owner requests shutdown. Await `shutdown()` to join all
+workers while the `LocalSet` is running.
 
 The [experimental fixture](../tests/fixtures/topic/README.md) retains its
 streaming publisher and separate wire IDs. Its callback measurements do
