@@ -45,6 +45,8 @@ pub(crate) enum Node {
 #[derive(Debug, Default)]
 pub(crate) struct Arena {
     definitions: Vec<Def>,
+    // Include local declarations, even those checked after an earlier RHS.
+    pub(crate) has_pure: bool,
     pub(super) expressions: Vec<Spanned<Node>>,
     names: Vec<Name>,
 }
@@ -55,6 +57,7 @@ impl Arena {
             .try_reserve(1)
             .map_err(|_| Failure::Allocation(def.span.start))?;
         let id = DefId(self.definitions.len());
+        self.has_pure |= def.pure.is_some();
         self.definitions.push(def);
         Ok(id)
     }

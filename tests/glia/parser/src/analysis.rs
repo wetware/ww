@@ -13,6 +13,8 @@ use glia_frontend::{
 mod merged_call;
 #[path = "../../../../glia/frontend/tests/fixtures/operations.rs"]
 mod operations;
+#[path = "../../../../glia/frontend/tests/fixtures/purity_checks.rs"]
+mod purity_checks;
 #[path = "../../../../glia/frontend/tests/fixtures/staged.rs"]
 mod staged;
 
@@ -53,6 +55,10 @@ pub fn run(src: &str, mode: u8) -> Sample {
     let verdict = match result {
         Ok(analysis) => {
             let verdict = match case {
+                Some(name) if name.starts_with("pure-") => {
+                    purity_checks::success(&name[5..], &analysis, &mut work);
+                    "ok"
+                }
                 Some(name) => operations::check(&analysis, name, &mut work),
                 None => check(&analysis, &mut work),
             };
@@ -68,6 +74,11 @@ pub fn run(src: &str, mode: u8) -> Sample {
             stats = Some(planning);
             verdict
         }
+        Err(failure) if case.is_some_and(|s| s.starts_with("pure-")) => purity_checks::rejection(
+            &case.unwrap()[5..],
+            src.rsplit_once('\0').unwrap().1,
+            failure,
+        ),
         Err(failure) => match failure {
             Failure::Conflict(proof) if case == Some("conflict") => {
                 let cmd = src.rsplit_once('\0').unwrap().1;

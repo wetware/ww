@@ -132,7 +132,7 @@ fn invalid_operands_poison_even_when_the_selected_row_is_live() -> Result<(), Er
 // Preserve the actual binary endpoint so the selected replay remains causal.
 #[test]
 fn a_pinned_endpoint_needs_the_constraint_constructor() -> Result<(), Error> {
-    for mode in ["reference", "guarded", "unguarded"] {
+    for mode in ["reference", "guarded", "unguarded", "shared"] {
         let mut graph = Graph::default();
         let mut work = 4096;
         let mut tx = graph.begin(&mut work)?;
@@ -140,6 +140,7 @@ fn a_pinned_endpoint_needs_the_constraint_constructor() -> Result<(), Error> {
         let empty = tx.concrete([], 0..1)?;
         let mark = tx.declaration()?;
         let latent = match mode {
+            "shared" => empty,
             "reference" => tx.union(empty, empty, 1..2)?,
             "guarded" => tx.join_constraint(empty, empty, 1..2)?.row(),
             _ => tx.join(empty, empty, 1..2)?.row(),
@@ -158,7 +159,9 @@ fn a_pinned_endpoint_needs_the_constraint_constructor() -> Result<(), Error> {
         let alias = tx.alias(binding, 4..5)?;
         let instance = tx.instantiate(alias, 5..6)?;
         let actual = tx.call_effect(instance.id)?.row();
+        let rows = tx.row_count();
         tx.commit()?;
+        println!("leaf {mode} rows={rows} work={}", 4096 - work);
         let mut tx = graph.begin(&mut work)?;
         let required = tx.concrete([("input", None)], 6..7)?;
         tx.equal(actual, required, 7..8)?;
@@ -168,7 +171,7 @@ fn a_pinned_endpoint_needs_the_constraint_constructor() -> Result<(), Error> {
         assert_eq!(proof.required.span, 6..7);
         assert_eq!(proof.primary.span, 7..8);
         assert_eq!(proof.label.name(), "input");
-        if mode == "unguarded" {
+        if matches!(mode, "unguarded" | "shared") {
             assert!(proof.pin().is_none());
         } else {
             let pin = proof.pin().unwrap();

@@ -1,6 +1,8 @@
 //! Opt-in parser qualification. Each row runs in a fresh ordinary Cell.
 #[path = "../glia/frontend/tests/fixtures/operation_cases.rs"]
 mod operation_cases;
+#[path = "../glia/frontend/tests/fixtures/purity_cases.rs"]
+mod purity_cases;
 mod support;
 #[path = "support/ticked_executor.rs"]
 mod ticked_executor;
@@ -264,6 +266,12 @@ async fn parser_cell() {
         let input = format!("{name}\0{}\0{command}", operation_cases::PRELUDE);
         for mode in *b"KL" {
             run(&format!("source-op-{name}"), mode, &input, expected).await;
+        }
+    }
+    for (name, command, expected) in purity_cases::cases() {
+        let input = format!("pure-{name}\0{}\0{command}", purity_cases::PRELUDE);
+        for mode in *b"KL" {
+            run(&format!("source-pure-{name}"), mode, &input, expected).await;
         }
     }
     for count in [64, 256] {

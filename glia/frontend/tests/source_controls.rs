@@ -182,7 +182,6 @@ fn command_entry_errors_are_distinct_from_unsupported_features() {
         for src in [
             "let main () = perform IO::read_byte ()",
             "let main () = let _ = 1 + 1 in ()",
-            "let f x y !pure = x let main () = ()",
             "let f = func x -> perform IO::read_byte () let main () = ()",
         ] {
             assert!(matches!(rejected(src, planner), Failure::Unsupported(_)));

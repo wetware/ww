@@ -12,6 +12,12 @@ use crate::{Definition, Expr, Expression, File, Parameter, Span};
 type Scope = Option<BindingId>;
 type Result<T> = std::result::Result<T, Problem>;
 
+#[derive(Clone, Copy)]
+enum Position {
+    Ordinary,
+    PinnedBody,
+}
+
 enum Rhs<'f> {
     Function(Declaration, Parameters),
     Literal(Declaration),
@@ -22,11 +28,11 @@ enum Rhs<'f> {
 // Each continuation owns its lexical boundary. Finishing a nested declaration
 // cannot change the scope saved for a sibling or enclosing expression.
 enum Task<'f> {
-    Eval(Expr<'f>, Scope),
+    Eval(Expr<'f>, Scope, Position),
     Group(Expr<'f>, Expr<'f>),
     Apply(Expr<'f>, usize),
     Perform(Expr<'f>, Expr<'f>, OperationId),
-    Func(Expr<'f>, Scope, Parameters),
+    Func(Expr<'f>, Scope, Parameters, Position),
     Let(Expr<'f>, Expr<'f>, BindingId, JoinOperand),
     Bind {
         def: Definition<'f>,
@@ -43,6 +49,7 @@ struct Checker<'a, 'f, 'g> {
     revision: u32,
     span: &'a mut Span,
     empty: Row,
+    retain_binary: bool,
     tasks: Vec<Task<'f>>,
     tables: Tables,
     top: Scope,
@@ -81,6 +88,9 @@ pub(super) fn command(
         revision,
         span,
         empty,
+        // A later pin can depend on an earlier unannotated binding through
+        // aliases and captures. There is no proof of isolation before freeze.
+        retain_binary: file.arena.has_pure,
         tasks: Vec::new(),
         tables: Tables {
             facts,
@@ -257,9 +267,6 @@ impl<'f> Checker<'_, 'f, '_> {
     ) -> Result<()> {
         *self.span = def.binder.span.clone();
         let start = self.allocated();
-        if def.pure.is_some() {
-            return Err(Problem::Unsupported);
-        }
         if local.is_none() && def.binder.value.as_deref() == Some("main") {
             if self.entry.is_some() {
                 return Err(Problem::Unsupported);
@@ -286,6 +293,11 @@ impl<'f> Checker<'_, 'f, '_> {
             }
         };
         let body = def.body;
+        let position = if def.pure.is_some() {
+            Position::PinnedBody
+        } else {
+            Position::Ordinary
+        };
         push(
             &mut self.tasks,
             Task::Bind {
@@ -296,7 +308,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 local,
             },
         )?;
-        push(&mut self.tasks, Task::Eval(body, inner))?;
+        push(&mut self.tasks, Task::Eval(body, inner, position))?;
         Ok(())
     }
 
@@ -322,6 +334,12 @@ impl<'f> Checker<'_, 'f, '_> {
                     let unit = self.tables.parameters[parameters.start].ty;
                     self.tx
                         .unify(unit, body.judgment.ty, self.origin(def.body.span()))?;
+                }
+                if let Some(span) = def.pure {
+                    // Freeze the equation with the body. The earlier arrows
+                    // construct functions and the returned value keeps its own type.
+                    self.tx
+                        .pure(body.judgment.evaluation, self.origin(span.clone()))?;
                 }
                 let function = self.function(parameters, body.judgment)?;
                 let id = self
@@ -366,7 +384,7 @@ impl<'f> Checker<'_, 'f, '_> {
         };
         if let Some((expr, tail)) = local {
             push(&mut self.tasks, Task::Let(expr, tail, id, effect))?;
-            push(&mut self.tasks, Task::Eval(tail, next))?;
+            push(&mut self.tasks, Task::Eval(tail, next, Position::Ordinary))?;
         } else {
             self.top = next;
             if entry {
@@ -387,7 +405,7 @@ impl<'f> Checker<'_, 'f, '_> {
             } => {
                 return self.bind(def, scope, start, rhs, local);
             }
-            Task::Eval(expr, scope) => {
+            Task::Eval(expr, scope, position) => {
                 *self.span = expr.span();
                 let fact = match expr.kind() {
                     Expression::Unit => Fact::new(scope, self.tx.alloc(Shape::Unit)?, self.empty),
@@ -403,14 +421,17 @@ impl<'f> Checker<'_, 'f, '_> {
                     }
                     Expression::Group(child) => {
                         push(&mut self.tasks, Task::Group(expr, child))?;
-                        push(&mut self.tasks, Task::Eval(child, scope))?;
+                        push(&mut self.tasks, Task::Eval(child, scope, position))?;
                         return Ok(());
                     }
                     Expression::Func(params, body) => {
                         let mut inner = scope;
                         let parameters = self.parameters(params, &mut inner)?;
-                        push(&mut self.tasks, Task::Func(expr, scope, parameters))?;
-                        push(&mut self.tasks, Task::Eval(body, inner))?;
+                        push(
+                            &mut self.tasks,
+                            Task::Func(expr, scope, parameters, position),
+                        )?;
+                        push(&mut self.tasks, Task::Eval(body, inner, Position::Ordinary))?;
                         return Ok(());
                     }
                     Expression::Perform(name, arg) => {
@@ -421,13 +442,19 @@ impl<'f> Checker<'_, 'f, '_> {
                             .ok_or(Problem::Unsupported)?
                             .lookup(self.tx, name, self.span)?;
                         push(&mut self.tasks, Task::Perform(expr, arg, id))?;
-                        push(&mut self.tasks, Task::Eval(arg, scope))?;
+                        push(&mut self.tasks, Task::Eval(arg, scope, Position::Ordinary))?;
                         return Ok(());
                     }
                     Expression::Apply(callee, args) => {
                         push(&mut self.tasks, Task::Apply(expr, 0))?;
-                        push(&mut self.tasks, Task::Eval(args.get(0).unwrap(), scope))?;
-                        push(&mut self.tasks, Task::Eval(callee, scope))?;
+                        push(
+                            &mut self.tasks,
+                            Task::Eval(args.get(0).unwrap(), scope, Position::Ordinary),
+                        )?;
+                        push(
+                            &mut self.tasks,
+                            Task::Eval(callee, scope, Position::Ordinary),
+                        )?;
                         return Ok(());
                     }
                     Expression::Let(def, tail) => {
@@ -435,7 +462,7 @@ impl<'f> Checker<'_, 'f, '_> {
                     }
                     _ => return Err(Problem::Unsupported),
                 };
-                (expr, fact)
+                (expr, self.leaf(expr, fact, position)?)
             }
             Task::Group(expr, child) => {
                 let child = self.fact(child);
@@ -450,9 +477,7 @@ impl<'f> Checker<'_, 'f, '_> {
             Task::Let(expr, tail, id, initializer) => {
                 let tail = self.fact(tail);
                 *self.span = expr.span();
-                let effect = self
-                    .tx
-                    .join(initializer, tail.effect, self.origin(expr.span()))?;
+                let effect = self.join(initializer, tail.effect, self.origin(expr.span()))?;
                 let mut fact = Fact::new(
                     self.tables.bindings[id.index as usize].parent,
                     tail.judgment.ty,
@@ -461,14 +486,14 @@ impl<'f> Checker<'_, 'f, '_> {
                 fact.binding = Some(id);
                 (expr, fact)
             }
-            Task::Func(expr, scope, parameters) => {
+            Task::Func(expr, scope, parameters, position) => {
                 let Expression::Func(_, body) = expr.kind() else {
                     unreachable!()
                 };
                 let function = self.function(parameters, self.fact(body).judgment)?;
                 let mut fact = Fact::new(scope, function.ty, function.evaluation);
                 fact.detail = Detail::Literal(parameters);
-                (expr, fact)
+                (expr, self.leaf(expr, fact, position)?)
             }
             Task::Perform(expr, arg, declaration) => (expr, self.perform(expr, arg, declaration)?),
             Task::Apply(expr, index) => {
@@ -488,7 +513,10 @@ impl<'f> Checker<'_, 'f, '_> {
                 let result = self.apply(f, prefix, arg)?;
                 if let Some(next) = args.get(index + 1) {
                     push(&mut self.tasks, Task::Apply(expr, index + 1))?;
-                    push(&mut self.tasks, Task::Eval(next, f.scope))?;
+                    push(
+                        &mut self.tasks,
+                        Task::Eval(next, f.scope, Position::Ordinary),
+                    )?;
                     return Ok(());
                 }
                 (expr, result)
@@ -498,11 +526,33 @@ impl<'f> Checker<'_, 'f, '_> {
         Ok(())
     }
 
+    fn leaf(&mut self, expr: Expr<'_>, mut fact: Fact, position: Position) -> Result<Fact> {
+        if matches!(position, Position::PinnedBody) {
+            // A shared fixed empty row can seed absence before the explicit
+            // pin, hiding its instance on a subsequent arrow match. This is
+            // a physical endpoint only. No operation or call occurred here.
+            let row = self
+                .tx
+                .union(self.empty, self.empty, self.origin(expr.span()))?;
+            fact.judgment.evaluation = row;
+            fact.effect = row.into();
+        }
+        Ok(fact)
+    }
+
+    fn join(&mut self, left: JoinOperand, right: JoinOperand, site: Origin) -> Result<JoinOperand> {
+        Ok(if self.retain_binary {
+            self.tx.join_constraint(left, right, site)?
+        } else {
+            self.tx.join(left, right, site)?
+        })
+    }
+
     fn perform(&mut self, expr: Expr<'_>, arg: Expr<'_>, declaration: OperationId) -> Result<Fact> {
         let argument = self.fact(arg);
         let input_site = self.origin(arg.span());
         let site = self.origin(expr.span());
-        let ops = self.tables.operations.as_mut().expect("selected prelude");
+        let ops = self.tables.operations.as_ref().expect("selected prelude");
         let op = ops.get(declaration);
         *self.span = arg.span();
         let input = signature_type(self.tx, &op.input)?;
@@ -512,7 +562,8 @@ impl<'f> Checker<'_, 'f, '_> {
         // the transaction rolls back and discards all source facts.
         *self.span = expr.span();
         let declared = self.tx.declared_at(op, site.clone())?;
-        let effect = self.tx.join(argument.effect, declared, site)?;
+        let effect = self.join(argument.effect, declared.into(), site)?;
+        let ops = self.tables.operations.as_mut().unwrap();
         let mut fact = Fact::new(argument.scope, output, effect);
         fact.detail = Detail::Perform(ops.uses.len());
         push(
@@ -560,12 +611,12 @@ impl<'f> Checker<'_, 'f, '_> {
         };
         *self.span = span.clone();
         let site = self.origin(span.clone());
-        let evaluated = self.tx.join(f.effect, x.effect, site.clone())?;
+        let evaluated = self.join(f.effect, x.effect, site.clone())?;
         let call = match f.reference {
             Some(id) => self.tx.call_operand(id, Some(latent))?,
             None => latent.into(),
         };
-        let effect = self.tx.join(evaluated, call, site)?;
+        let effect = self.join(evaluated, call, site)?;
         let fact = Fact::new(f.scope, result, effect);
         let stage = self.tables.stages.len();
         push(
