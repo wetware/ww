@@ -21,7 +21,7 @@ DEFERRED_TARGETS = {
     "cell": {"lib:cell", "test:composer_kubo"},
     # Native chess tests link the Host. Full also checks the proof transcript.
     "chess": {"cdylib,rlib:chess", "test:authority_proof"},
-    # Fast P3 runs glia_stage explicitly with the driver, assembler and transport fixture.
+    # Fast Glia runs glia_stage and the signed installation case in cli_image_update.
     # All of these link the Host. Full supplies fixtures, Kubo and the FHS;
     # libtest leaves the explicitly ignored measurement probes opt-in.
     "ww": {
