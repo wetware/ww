@@ -1,5 +1,6 @@
 //! Checkpoint 4. Only the harness sees telemetry. Each worker waits solely
 //! for its own callback's generated send future.
+mod lifecycle;
 use super::*;
 use std::{collections::VecDeque, time::Instant};
 use tokio::sync::{mpsc, Notify};
@@ -373,10 +374,11 @@ impl membrane::Server for Assignments {
 
 async fn participant(
     executor: &executor::Client,
+    role: &str,
 ) -> capnp::Result<(process::Client, mpsc::Sender<Extras>)> {
     let (tx, rx) = mpsc::channel(1);
     let grant = capnp_rpc::new_client(Assignments(tokio::sync::Mutex::new(rx)));
-    Ok((spawn_cell(executor, "pressure", grant).await?, tx))
+    Ok((spawn_cell(executor, role, grant).await?, tx))
 }
 
 fn receiver(lane: &Rc<Lane>, mode: Mode, held: bool) -> Extras {
@@ -617,9 +619,9 @@ fn admission_boundaries() {
 #[tokio::test(flavor = "current_thread")]
 async fn bounded_fanout() {
     check(async |executor| {
-        let (source, tx) = participant(&executor).await?;
-        let (left, a) = participant(&executor).await?;
-        let (right, b) = participant(&executor).await?;
+        let (source, tx) = participant(&executor, "pressure").await?;
+        let (left, a) = participant(&executor, "pressure").await?;
+        let (right, b) = participant(&executor, "pressure").await?;
         let participants = [tx, a, b];
         let run = async move {
             println!("\npressure mode scenario drop size lane accepted dispatched consumed completed ack dropped peak_slots queue_bytes pending pending_bytes retained_bytes p50_us p95_us healthy_us elapsed_us held_sent held_completed peak_futures consumed_per_s");

@@ -132,3 +132,12 @@ cleanup, resource bounds, backpressure and epoch retirement remain open.
 The same `topic-fanout` target runs `pressure::admission_boundaries` and
 `pressure::bounded_fanout`. See [the comparison](pressure.md) for reproduction
 commands, measurement definitions and the proposed delivery semantics.
+
+## Checkpoint 5 · Lifecycle and teardown
+
+The [lifecycle test](host/pressure/lifecycle.rs) uses ordinary
+`consume(T) -> ()` with one outstanding callback per registration. It reuses
+the checkpoint 4 queue, dispatch code and Cell assignment mechanism.
+See [teardown semantics and results](lifecycle.md). The streaming comparison
+remains available as evidence. The [checkpoint 4 measurements](checkpoint4.csv)
+contain all 312 subscriber rows from the original six runs.
