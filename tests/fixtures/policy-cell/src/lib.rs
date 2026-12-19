@@ -15,6 +15,8 @@ mod delegate;
 mod pid0;
 #[cfg(not(any(feature = "pid0", feature = "delegate")))]
 mod policy;
+#[cfg(not(feature = "delegate"))]
+mod shared;
 
 struct Probe;
 
