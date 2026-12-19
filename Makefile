@@ -384,6 +384,6 @@ POLICY_PROBE := $(P3_BUILD) --artifact policy_cell_probe \
 
 .PHONY: policy-cell-probes
 policy-cell-probes:
-	$(POLICY_PROBE) --name policy-cell --output target/policy-cell/policy.wasm $(P3_SYSTEM_CLOCK)
+	$(POLICY_PROBE) --name policy-cell --output target/policy-cell/policy.wasm $(P3_FILESYSTEM)
 	$(POLICY_PROBE) --name policy-cell-pid0 --features pid0 --output target/policy-cell/kernel.wasm $(P3_FILESYSTEM)
 	$(POLICY_PROBE) --name policy-cell-delegate --features delegate --output target/policy-cell/delegate.wasm $(P3_SYSTEM_CLOCK)

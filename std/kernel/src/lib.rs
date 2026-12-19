@@ -1,8 +1,8 @@
 //! Rust PID0 for the shipped Wetware production composition.
 //!
 //! One PID0 instance grafts the capabilities it needs, installs the status
-//! component at `/status`, and returns its initialization result. The host owns deployment
-//! replacement and PID0 generation lifetime.
+//! component at `/status`, and supervises the selected policy Cell. The Host
+//! owns deployment replacement and PID0 generation lifetime.
 
 use std::sync::Mutex;
 
@@ -10,6 +10,16 @@ use system::{system_capnp, Guest};
 use wit_bindgen::StreamResult;
 
 mod command;
+mod policy;
+
+#[allow(
+    dead_code,
+    clippy::extra_unused_type_parameters,
+    clippy::match_single_binding
+)]
+mod registration_capnp {
+    include!(concat!(env!("OUT_DIR"), "/registration_capnp.rs"));
+}
 
 mod kernel_runtime {
     wit_bindgen::generate!({
@@ -114,8 +124,8 @@ async fn install_status_route(
 
 async fn install_services(
     membrane: &Membrane,
-    policy: Option<&command::BootPolicy>,
-) -> Result<(), capnp::Error> {
+    command: Option<&command::BootPolicy>,
+) -> capnp::Result<Option<policy::Supervisor>> {
     let graft_response = membrane.graft_request().send().promise.await?;
     let graft = graft_response.get()?;
     if !graft.has_peer_id() {
@@ -136,7 +146,7 @@ async fn install_services(
         let runtime = graft.get_runtime()?;
         install_status_route(peer_id.clone(), stat, listener, &runtime).await?;
     }
-    if let Some(policy) = policy {
+    if let Some(policy) = command {
         command::install(
             policy,
             &peer_id,
@@ -145,10 +155,16 @@ async fn install_services(
         )
         .await?;
     }
-    Ok(())
+    // Reserve the kernel's own services before delegating listeners.
+    policy::activate(graft).await.map_err(|error| {
+        capnp::Error::failed(format!("failed to activate /boot/auth.wasm: {error}"))
+    })
 }
 
 async fn wait_for_tty_exit() {
+    if std::env::var("WW_TTY").is_err() {
+        return std::future::pending().await;
+    }
     let (mut stdin, _completion) = kernel_runtime::wasi::cli::stdin::read_via_stream();
     loop {
         let (status, bytes) = stdin.read(Vec::with_capacity(4096)).await;
@@ -169,19 +185,26 @@ struct Kernel;
 impl kernel_runtime::exports::wetware::kernel_runtime::boot::Guest for Kernel {
     async fn initialize() -> Result<(), BootError> {
         init_logging();
-        let policy = command::BootPolicy::from_env().map_err(|error| BootError {
+        let command = command::BootPolicy::from_env().map_err(|error| BootError {
             code: 1,
             message: error.to_string(),
         })?;
         let session = system::prepare_session(move |membrane: Membrane| async move {
-            install_services(&membrane, policy.as_ref()).await?;
-            Ok(async {
-                if std::env::var("WW_TTY").is_ok() {
-                    wait_for_tty_exit().await;
-                    Ok(())
+            let policy = install_services(&membrane, command.as_ref()).await?;
+            Ok(async move {
+                use futures::FutureExt;
+                if let Some(supervisor) = policy {
+                    futures::select_biased! {
+                        error = supervisor.fuse() => {
+                            log::error!("{error}");
+                            return Err(error);
+                        }
+                        () = wait_for_tty_exit().fuse() => (),
+                    }
                 } else {
-                    std::future::pending().await
+                    wait_for_tty_exit().await;
                 }
+                Ok(())
             })
         })
         .await
