@@ -5062,6 +5062,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
+name = "owner-policy"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "capnp-rpc",
+ "capnpc",
+ "ed25519-dalek 2.2.0",
+ "futures",
+ "libp2p-identity",
+ "system",
+ "wetware-user-id",
+]
+
+[[package]]
 name = "parity-scale-codec"
 version = "3.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8063,6 +8077,7 @@ dependencies = [
  "tokio",
  "tracing",
  "wetware-membrane",
+ "wetware-user-id",
 ]
 
 [[package]]
@@ -8076,6 +8091,16 @@ dependencies = [
  "futures",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "wetware-user-id"
+version = "0.1.0"
+dependencies = [
+ "cid",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "libp2p-identity",
 ]
 
 [[package]]

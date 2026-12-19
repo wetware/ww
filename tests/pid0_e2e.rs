@@ -293,6 +293,8 @@ impl RunningNode {
             )
             .env_remove("WW_CWASM_CACHE_MAX_BYTES")
             .env_remove("WW_IDENTITY")
+            .env_remove("WW_COMMAND_RECIPIENT")
+            .env_remove("WW_COMMAND_IMAGE")
             .env_remove("WW_HTTP_ADMIN")
             .env_remove("IPFS_API")
             .stdin(Stdio::piped())

@@ -11,6 +11,7 @@ name = "authority"
 capnpc = { workspace = true }
 
 [dependencies]
+user-id = { package = "wetware-user-id", path = "../user-id" }
 capnp = { workspace = true }
 capnp-rpc = { workspace = true }
 cid = { workspace = true }

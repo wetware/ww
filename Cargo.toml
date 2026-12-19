@@ -8,6 +8,8 @@ members = [
     "crates/ipfs",
     "crates/release",
     "crates/authority",
+    "crates/user-id",
+    "std/owner-policy",
     "crates/membrane",
     "crates/rpc",
     "vendor/libp2p-stream",
