@@ -4,10 +4,13 @@ use super::{
 };
 use glia_frontend::{
     analysis::analyze_with_planning,
-    command::{core_wat, Limits, SpecializationLimits, STAGE_LIMIT},
+    command::{core_wat, STAGE_LIMIT},
     types::Planning::{Full, Guarded},
 };
+mod cell;
 mod oracle;
+#[path = "../../../glia/frontend-cell/src/profile.rs"]
+mod profile;
 use oracle::{Event::*, *};
 #[path = "../../../glia/frontend/tests/fixtures/doubling.rs"]
 mod family;
@@ -26,26 +29,9 @@ fn compile(source: &str) -> String {
     let mut first = None;
     for planner in [Full, Guarded] {
         for revision in [1, 1, 7] {
-            let a = analyze_with_planning(source, revision, &mut 10_000_000, planner).unwrap();
-            let wat = core_wat(
-                &a,
-                &mut 10_000_000,
-                SpecializationLimits {
-                    bodies: 4096,
-                    pending: 16384,
-                    operations: 65536,
-                    calls: 32768,
-                    bytes: 8 << 20,
-                },
-                Limits {
-                    functions: 4097,
-                    locals: 8192,
-                    operations: 65536,
-                    scratch_bytes: 1 << 20,
-                    output_bytes: STAGE_LIMIT,
-                },
-            )
-            .unwrap();
+            let mut work = profile::WORK;
+            let a = analyze_with_planning(source, revision, &mut work, planner).unwrap();
+            let wat = core_wat(&a, &mut work, profile::PLAN, profile::EMIT).unwrap();
             assert!(wat.ends_with(")\n"));
             assert_eq!(first.get_or_insert_with(|| wat.clone()), &wat);
         }
@@ -53,7 +39,10 @@ fn compile(source: &str) -> String {
     first.unwrap()
 }
 
+mod qualification;
+
 struct Pipeline<'a> {
+    frontend: cell::Frontend,
     pool: &'a TickedExecutor,
     runtime: &'a runtime::Client,
     engine: wasmtime::Engine,
@@ -62,37 +51,25 @@ struct Pipeline<'a> {
 }
 
 impl Pipeline<'_> {
-    async fn execute(&self, text: &str, expected: Outcome) {
-        let component = build(self.driver, self.assembler, "core", text)
-            .await
-            .unwrap();
+    async fn verify(&self, text: &str, component: &[u8]) -> (Vec<u8>, usize) {
         let wrapped = build(self.driver, self.assembler, "wrap", text)
             .await
             .unwrap();
         assert_eq!(wat::parse_bytes(&wrapped).unwrap(), component);
         let core = wat::parse_str(text).unwrap();
-        check_embedded(&component, &core);
-        check_interface(&component, &[]);
+        check_embedded(component, &core);
+        check_interface(component, &[]);
+        (core, wrapped.len())
+    }
+
+    async fn execute(&self, text: &str, expected: Outcome) {
+        let component = build(self.driver, self.assembler, "core", text)
+            .await
+            .unwrap();
+        let (core, _) = self.verify(text, &component).await;
         oracle::metered(&self.engine, &core, expected == Outcome::Unit);
         if expected == Outcome::Unit {
-            let mut request = self.runtime.load_request();
-            request.get().set_wasm(&component);
-            let command = request
-                .send()
-                .promise
-                .await
-                .unwrap()
-                .get()
-                .unwrap()
-                .get_executor()
-                .unwrap();
-            let (status, out, err) =
-                timeout(Duration::from_secs(30), invoke(&command, None, &[], false))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(status, 0);
-            assert!(out.is_empty() && err.is_empty());
+            self.run_command(&component).await;
             return;
         }
         // Only a direct Cell replay distinguishes the intended unreachable
@@ -107,6 +84,30 @@ impl Pipeline<'_> {
         assert!(observed.bytes.is_empty());
     }
 
+    async fn run_command(&self, component: &[u8]) -> (u128, u128) {
+        let start = std::time::Instant::now();
+        let mut request = self.runtime.load_request();
+        request.get().set_wasm(component);
+        let command = request
+            .send()
+            .promise
+            .await
+            .unwrap()
+            .get()
+            .unwrap()
+            .get_executor()
+            .unwrap();
+        let loaded = std::time::Instant::now();
+        let (status, out, err) =
+            timeout(Duration::from_secs(30), invoke(&command, None, &[], false))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(status, 0);
+        assert!(out.is_empty() && err.is_empty());
+        ((loaded - start).as_micros(), loaded.elapsed().as_micros())
+    }
+
     async fn case(
         &self,
         source: &str,
@@ -114,13 +115,19 @@ impl Pipeline<'_> {
         calls: &[u32],
         events: &[Event],
     ) -> String {
-        let text = compile(source);
+        // The guest supplies the actual artifact. Native compilation is only
+        // a byte-for-byte reference. Keep every probe out of the original.
+        let text = self.frontend.run(source.as_bytes()).await.output.unwrap();
+        assert_eq!(text, compile(source));
         assert_eq!(inspect(&text, sig), calls);
         let bytes = wat::parse_str(&text).unwrap();
         self.execute(&text, Outcome::Unit).await;
         let copy = instrument(&text, sig, events);
         self.execute(&copy, Outcome::Unit).await;
-        assert_eq!(text, compile(source));
+        assert_eq!(
+            text,
+            self.frontend.run(source.as_bytes()).await.output.unwrap()
+        );
         assert_eq!(bytes, wat::parse_str(&text).unwrap());
         eprintln!(
             "emission bodies={} calls={} events={} wat={} wasm={}",
@@ -152,9 +159,11 @@ fn identity(events: &mut Vec<Event>, body: usize, value: i32) {
 async fn initialization(pipe: &Pipeline<'_>) {
     let sig = &[ID, UNIT];
     let mut original: Option<Vec<Event>> = None;
+    let edited = fixture!("specialize/initialize").replace("id 33", "id 37");
+    assert_eq!(edited, fixture!("emission/initialize-37"));
     for (source, roots, saved) in [
         (fixture!("specialize/initialize"), [11, 22, 44], 33),
-        (fixture!("emission/initialize-37"), [11, 22, 44], 37),
+        (edited.as_str(), [11, 22, 44], 37),
         (fixture!("emission/initialize-swapped"), [22, 11, 44], 33),
     ] {
         let mut events = Vec::new();
@@ -169,6 +178,7 @@ async fn initialization(pipe: &Pipeline<'_>) {
         let text = pipe
             .case(source, sig, &[0, 0, 0, 0, 0, 0, 1], &events)
             .await;
+        eprintln!("checked roots={roots:?} saved={saved} events={events:?}");
         let main = text
             .split_once("  (func (local i32)\n")
             .unwrap()
@@ -186,7 +196,12 @@ async fn initialization(pipe: &Pipeline<'_>) {
             original = Some(events);
         }
     }
-    let text = compile(fixture!("specialize/initialize"));
+    let text = pipe
+        .frontend
+        .run(fixture!("specialize/initialize").as_bytes())
+        .await
+        .output
+        .unwrap();
     let events = original.unwrap();
     let (_, tail) = text
         .split_once("(export \"glia_main_v2\") (result i32) (local i32)\n")
@@ -270,14 +285,17 @@ pub async fn test(
     assembler: &executor::Client,
 ) {
     let p = Pipeline {
+        frontend: cell::Frontend::new(pool, "frontend"),
         pool,
         runtime,
         engine: wasmtime::Engine::new(wasmtime::Config::new().consume_fuel(true)).unwrap(),
         driver,
         assembler,
     };
-    assert_eq!(STAGE_LIMIT, cell::sched::MAX_COMPONENT_BYTES);
+    assert_eq!(STAGE_LIMIT, ::cell::sched::MAX_COMPONENT_BYTES);
     stage_limits(driver, assembler).await;
+    qualification::test(&p).await;
+    p.frontend.faults().await;
     initialization(&p).await;
     let start = Enter(0, None);
     let end = Leave(0, None);

@@ -49,21 +49,82 @@ pub async fn write(bytes: Vec<u8>, stderr: bool) -> capnp::Result<()> {
 }
 
 pub async fn read_input() -> capnp::Result<Vec<u8>> {
+    read_bounded(STAGE_LIMIT).await.map_err(|e| {
+        failed(match e {
+            InputError::Limit => "oversize input",
+            InputError::Allocation => "input allocation",
+            InputError::Cancelled => "stdin cancelled",
+            InputError::Completion => "stdin completion",
+        })
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InputError {
+    Limit,
+    Allocation,
+    Cancelled,
+    Completion,
+}
+
+fn append(bytes: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), InputError> {
+    let len = bytes
+        .len()
+        .checked_add(chunk.len())
+        .ok_or(InputError::Limit)?;
+    if len > limit {
+        return Err(InputError::Limit);
+    }
+    if len > bytes.capacity() {
+        let target = bytes.capacity().saturating_mul(2).max(len).min(limit);
+        bytes
+            .try_reserve_exact(target - bytes.len())
+            .map_err(|_| InputError::Allocation)?;
+    }
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// Bound the retained input independently of the stage's output allowance.
+/// A complete-looking prefix is unusable until the producer confirms EOF.
+pub async fn read_bounded(limit: usize) -> Result<Vec<u8>, InputError> {
     let (mut input, done) = stdio::wasi::cli::stdin::read_via_stream();
     let mut bytes = Vec::new();
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(16 * 1024)
+        .map_err(|_| InputError::Allocation)?;
     loop {
-        let (status, chunk) = input.read(Vec::with_capacity(16 * 1024)).await;
-        if bytes.len() + chunk.len() > STAGE_LIMIT {
-            return Err(failed("oversize input"));
-        }
-        bytes.extend(chunk);
+        let (status, mut chunk) = input.read(buffer).await;
+        append(&mut bytes, &chunk, limit)?;
         match status {
-            StreamResult::Complete(_) => {}
+            StreamResult::Complete(_) => {
+                chunk.clear();
+                buffer = chunk;
+            }
             StreamResult::Dropped => break,
-            StreamResult::Cancelled => return Err(failed("stdin cancelled")),
+            StreamResult::Cancelled => return Err(InputError::Cancelled),
         }
     }
     drop(input);
-    done.await.map_err(|_| failed("stdin completion"))?;
+    done.await.map_err(|_| InputError::Completion)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+#[path = "../../frontend/tests/fixtures/faults.rs"]
+mod faults;
+
+#[test]
+fn bounded_input_growth_is_fallible_and_preserves_the_prefix() {
+    let mut buffer = Vec::new();
+    append(&mut buffer, b"ab", 4).unwrap();
+    faults::TRIAL.set(Some((0, 1)));
+    let result = append(&mut buffer, b"cd", 4);
+    faults::TRIAL.set(None);
+    assert_eq!(result, Err(InputError::Allocation));
+    assert_eq!(buffer, b"ab");
+    append(&mut buffer, b"cd", 4).unwrap();
+    assert_eq!(append(&mut buffer, b"e", 4), Err(InputError::Limit));
+    assert_eq!(buffer, b"abcd");
 }
