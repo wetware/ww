@@ -1,0 +1,5 @@
+let id x = x
+let twice x = id (id x)
+let main () =
+  let _ = twice 7 in
+  twice ()

@@ -5,6 +5,10 @@ use crate::Span;
 
 mod build;
 #[cfg(test)]
+#[path = "../tests/fixtures/faults.rs"]
+mod faults;
+pub(crate) mod specialize;
+#[cfg(test)]
 mod tests;
 
 pub(crate) struct Program<'a> {

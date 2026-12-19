@@ -1,0 +1,3 @@
+let id x = x
+let dormant () = id 91
+let main () = ()

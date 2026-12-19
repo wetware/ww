@@ -1,0 +1,7 @@
+let leaf x = x
+let left x = leaf x
+let right x = x
+let main () =
+  let _ = left 3 in
+  let _ = right 4 in
+  ()
