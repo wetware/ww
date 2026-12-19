@@ -19,7 +19,8 @@ or I/O adapter. The application can define its own memory in that case.
 The builder rejects other imports, mixed ABI versions and core start sections.
 A start function could perform work before command invocation.
 Other exports stay private to the component. The entry name identifies the
-version even for a pure command. For an incompatible interface, diagnose the
+version even for a pure command. The [core emitter](core-emission.md) currently
+targets the import-free scalar subset. For an incompatible interface, diagnose the
 ABI version, offending item and expected signature where applicable.
 
 ## Memory and suspension

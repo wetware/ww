@@ -3,6 +3,7 @@ use std::cell::Cell;
 
 thread_local! {
     // Signed byte delta for trials that start and end with no live buffers.
+    pub(super) static PEAK: Cell<isize> = const { Cell::new(0) };
     pub(super) static DELTA: Cell<isize> = const { Cell::new(0) };
     pub(super) static TRIAL: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
@@ -29,6 +30,7 @@ unsafe impl GlobalAlloc for Faults {
             let ptr = System.alloc(layout);
             if !ptr.is_null() && TRIAL.get().is_some() {
                 DELTA.set(DELTA.get().wrapping_add(layout.size() as isize));
+                PEAK.set(PEAK.get().max(DELTA.get()));
             }
             ptr
         }

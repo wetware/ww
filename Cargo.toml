@@ -124,6 +124,7 @@ name = "ww"
 path = "src/cli/main.rs"
 
 [dev-dependencies]
+glia-frontend = { path = "glia/frontend" }
 release = { path = "crates/release", features = ["package"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

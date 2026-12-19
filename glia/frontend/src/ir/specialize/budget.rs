@@ -2,7 +2,7 @@ use super::{Failure, Result};
 
 /// Per-attempt allowances. The caller also supplies the remaining shared work.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Limits {
+pub struct Limits {
     pub bodies: usize,
     pub pending: usize,
     pub operations: usize,
