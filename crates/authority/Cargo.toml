@@ -26,4 +26,5 @@ tokio = { workspace = true, features = ["sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+system = { path = "../../std/system" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

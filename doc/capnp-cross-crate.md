@@ -7,30 +7,29 @@ compiler. Two crates that compile the same schema get distinct Rust types.
 Identical schema IDs make the wire protocols compatible, but they do not make
 the generated Rust traits interchangeable.
 
-Host-side crates therefore use one owner for shared generated types.
-`crates/authority` compiles the repository schemas and exposes modules such as
-`authority::system_capnp`, `authority::auth_capnp`, and
-`authority::routing_capnp`. Host crates such as `crates/rpc` import those
-modules instead of compiling another host-side copy.
+Host crates import generated types from `crates/authority`. For example,
+`crates/rpc` uses shared bindings instead of compiling another Host copy.
+The native Topic bindings live in `authority::topic_capnp`.
 
-RPC guests import the shared generated modules from `std/system`:
-`system::system_capnp`, `system::auth_capnp`, `system::routing_capnp`, and
-`system::http_capnp`. They do not generate another copy of the platform schemas.
+RPC guests import `system::system_capnp`, `system::auth_capnp`,
+`system::routing_capnp`, `system::http_capnp` and `system::topic_capnp`
+from `std/system`. Guests do not generate another copy of these schemas.
 Guests without an application schema need no `build.rs` or `capnpc` build
 dependency. Non-RPC guests do not need to depend on `system`.
 
 Host and guest components are separate link units. The stable Cap'n Proto
 schema IDs provide wire compatibility across their RPC boundary. Native tests
-can include both providers, but each server and its in-process callers must
-use the same provider's Rust types. For example, native chess authority tests
-use `authority::auth_capnp`, while the chess guest uses `system` bindings.
+can include both providers. Direct Rust calls must use the same provider's
+types. The [Topic binding tests](../crates/authority/tests/topic.rs) instead
+pass client hooks between providers and exercise RPC dispatch in both
+directions.
 
 ## Ownership
 
 | Consumer | Generated locally | Shared platform provider |
 | --- | --- | --- |
 | Host crates | Application/test schemas where needed | `crates/authority` |
-| `std/system` | Four platform schemas | `std/system` |
+| `std/system` | Five platform schemas | `std/system` |
 | Kernel, status, authority probe | None | `std/system` |
 | Chess | `chess.capnp` | `std/system` |
 | Oracle | `oracle.capnp` | `std/system` |
@@ -57,9 +56,12 @@ Generated `system_capnp.rs` refers to companion types through paths such as
 `crate::auth_capnp::authority::Client`, `crate::routing_capnp::finder::Client`,
 and `crate::http_capnp::http_client::Client`. Those modules must exist in the
 provider crate unless generation redirects the imported paths to another
-provider. Both platform providers generate all four files with a stable source
-prefix. Importing `system::system_capnp` preserves its references to companion
-modules inside `system`.
+provider. Importing `system::system_capnp` preserves its references to
+companion modules inside `system`.
+
+Both providers also generate the independent [Topic schema](../capnp/topic.capnp).
+`system.capnp` does not import it. Native callers can use the
+`ww::topic_capnp` re-export. Both providers use a stable source prefix.
 
 ```rust
 let schemas = [
@@ -67,6 +69,7 @@ let schemas = [
     "routing.capnp",
     "auth.capnp",
     "http.capnp",
+    "topic.capnp",
 ];
 
 let mut compiler = capnpc::CompilerCommand::new();

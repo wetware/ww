@@ -76,6 +76,8 @@ pub use authority::http_capnp;
 pub use authority::routing_capnp;
 #[cfg(not(target_arch = "wasm32"))]
 pub use authority::system_capnp;
+#[cfg(not(target_arch = "wasm32"))]
+pub use authority::topic_capnp;
 
 // Example schemas compiled by build.rs for integration tests.
 #[cfg(not(target_arch = "wasm32"))]

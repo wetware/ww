@@ -29,6 +29,15 @@ pub mod http_capnp {
     include!(concat!(env!("OUT_DIR"), "/capnp/http_capnp.rs"));
 }
 
+#[allow(
+    unused_parens,
+    clippy::extra_unused_type_parameters,
+    clippy::match_single_binding
+)]
+pub mod topic_capnp {
+    include!(concat!(env!("OUT_DIR"), "/capnp/topic_capnp.rs"));
+}
+
 /// Implement Cap'n Proto promise-pipeline conversion for a generated capability client.
 ///
 /// `capnpc` 0.25 declares capability interfaces as pipelined but does not emit the
