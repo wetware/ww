@@ -4,6 +4,7 @@
 use ed25519_dalek::VerifyingKey;
 use libp2p_identity::{ed25519, PeerId, PublicKey};
 use system::system_capnp::{auth_policy, membrane};
+use system::{auth_capnp, http_capnp, routing_capnp, system_capnp as sys};
 use user_id::UserId;
 
 #[allow(dead_code)]
@@ -56,9 +57,71 @@ impl auth_policy::Server for Policy {
     }
 }
 
-// Keep the bootstrap private. Copy only the approved fields, even if PID0
-// later supplies additional capabilities to the policy.
-struct OwnerSession(capnp::capability::Response<membrane::graft_results::Owned>);
+// Read the bootstrap once. Retain only the individual capabilities selected
+// for the owner, independently of any future additions to PID0's grant.
+struct OwnerSession {
+    peer_id: Vec<u8>,
+    stat: sys::stat::Client,
+    stream_listener: Option<sys::stream_listener::Client>,
+    stream_dialer: Option<sys::stream_dialer::Client>,
+    vat_listener: Option<sys::vat_listener::Client>,
+    vat_dialer: Option<sys::vat_client::Client>,
+    http_listener: Option<sys::http_listener::Client>,
+    http_dialer: Option<http_capnp::http_client::Client>,
+    finder: Option<routing_capnp::finder::Client>,
+    announcer: Option<routing_capnp::announcer::Client>,
+    authority: Option<auth_capnp::authority::Client>,
+}
+
+impl Policy {
+    fn from_graft(grant: membrane::graft_results::Reader<'_>) -> capnp::Result<Self> {
+        let host = PeerId::from_bytes(grant.get_peer_id()?)
+            .map_err(|_| capnp::Error::failed("invalid Host peer ID".into()))?;
+        if !grant.has_stat() {
+            return Err(capnp::Error::failed("owner policy requires Stat".into()));
+        }
+        let network = grant.get_network()?;
+        let stream = network.get_stream();
+        let vat = network.get_vat();
+        let http = network.get_http();
+        let routing = grant.get_routing()?;
+        let session = OwnerSession {
+            peer_id: host.to_bytes(),
+            stat: grant.get_stat()?,
+            stream_listener: stream
+                .has_listener()
+                .then(|| stream.get_listener())
+                .transpose()?,
+            stream_dialer: stream
+                .has_dialer()
+                .then(|| stream.get_dialer())
+                .transpose()?,
+            vat_listener: vat.has_listener().then(|| vat.get_listener()).transpose()?,
+            vat_dialer: vat.has_dialer().then(|| vat.get_dialer()).transpose()?,
+            http_listener: http
+                .has_listener()
+                .then(|| http.get_listener())
+                .transpose()?,
+            http_dialer: http.has_dialer().then(|| http.get_dialer()).transpose()?,
+            finder: routing
+                .has_finder()
+                .then(|| routing.get_finder())
+                .transpose()?,
+            announcer: routing
+                .has_announcer()
+                .then(|| routing.get_announcer())
+                .transpose()?,
+            authority: grant
+                .has_authority()
+                .then(|| grant.get_authority())
+                .transpose()?,
+        };
+        Ok(Self {
+            host,
+            session: capnp_rpc::new_client(session),
+        })
+    }
+}
 
 impl membrane::Server for OwnerSession {
     async fn graft(
@@ -66,18 +129,40 @@ impl membrane::Server for OwnerSession {
         _: membrane::GraftParams,
         mut results: membrane::GraftResults,
     ) -> capnp::Result<()> {
-        let source = self.0.get()?;
         let mut grant = results.get();
-        grant.set_peer_id(source.get_peer_id()?);
-        grant.set_stat(source.get_stat()?);
-        if source.has_network() {
-            grant.set_network(source.get_network()?)?;
+        grant.set_peer_id(&self.peer_id);
+        grant.set_stat(self.stat.clone());
+        let mut network = grant.reborrow().init_network();
+        let mut stream = network.reborrow().init_stream();
+        if let Some(listener) = &self.stream_listener {
+            stream.set_listener(listener.clone());
         }
-        if source.has_routing() {
-            grant.set_routing(source.get_routing()?)?;
+        if let Some(dialer) = &self.stream_dialer {
+            stream.set_dialer(dialer.clone());
         }
-        if source.has_authority() {
-            grant.set_authority(source.get_authority()?);
+        let mut vat = network.reborrow().init_vat();
+        if let Some(listener) = &self.vat_listener {
+            vat.set_listener(listener.clone());
+        }
+        if let Some(dialer) = &self.vat_dialer {
+            vat.set_dialer(dialer.clone());
+        }
+        let mut http = network.init_http();
+        if let Some(listener) = &self.http_listener {
+            http.set_listener(listener.clone());
+        }
+        if let Some(dialer) = &self.http_dialer {
+            http.set_dialer(dialer.clone());
+        }
+        let mut routing = grant.reborrow().init_routing();
+        if let Some(finder) = &self.finder {
+            routing.set_finder(finder.clone());
+        }
+        if let Some(announcer) = &self.announcer {
+            routing.set_announcer(announcer.clone());
+        }
+        if let Some(authority) = &self.authority {
+            grant.set_authority(authority.clone());
         }
         Ok(())
     }
@@ -92,18 +177,12 @@ async fn serve() -> capnp::Result<()> {
         Ok(capnp_rpc::new_client(policy))
     });
     system::serve(export.client, |bootstrap: membrane::Client| async move {
-        let response = bootstrap.graft_request().send().promise.await?;
-        let grant = response.get()?;
-        let host = PeerId::from_bytes(grant.get_peer_id()?)
-            .map_err(|_| capnp::Error::failed("invalid Host peer ID".into()))?;
-        if !grant.has_stat() {
-            return Err(capnp::Error::failed("owner policy requires Stat".into()));
-        }
-        send.send(Policy {
-            host,
-            session: capnp_rpc::new_client(OwnerSession(response)),
-        })
-        .map_err(|_| capnp::Error::failed("owner policy export dropped".into()))?;
+        let policy = {
+            let response = bootstrap.graft_request().send().promise.await?;
+            Policy::from_graft(response.get()?)?
+        };
+        send.send(policy)
+            .map_err(|_| capnp::Error::failed("owner policy export dropped".into()))?;
         std::future::pending().await
     })
     .await
@@ -121,6 +200,53 @@ system::export!(OwnerPolicy);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Stub;
+    impl sys::stat::Server for Stub {}
+    impl sys::runtime::Server for Stub {}
+    impl auth_capnp::identity::Server for Stub {}
+    impl registration_capnp::registrar::Server for Stub {}
+
+    #[test]
+    fn owner_keeps_only_selected_handles_across_grafts() -> capnp::Result<()> {
+        use capnp::traits::{Imbue, ImbueMut};
+
+        // Model a bootstrap with more authority than stock PID0 supplies.
+        let mut message = capnp::message::Builder::new_default();
+        let mut caps = Vec::new();
+        let mut source = message.init_root::<membrane::graft_results::Builder<'_>>();
+        source.imbue_mut(&mut caps);
+        assert!(Policy::from_graft(source.reborrow_as_reader()).is_err());
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+        let host = PublicKey::from(ed25519::PublicKey::try_from_bytes(key.as_bytes()).unwrap())
+            .to_peer_id();
+        source.set_peer_id(&host.to_bytes());
+        assert!(Policy::from_graft(source.reborrow_as_reader()).is_err());
+        source.set_stat(capnp_rpc::new_client(Stub));
+        source.set_identity(capnp_rpc::new_client(Stub));
+        source.set_runtime(capnp_rpc::new_client(Stub));
+        let registrar: registration_capnp::registrar::Client = capnp_rpc::new_client(Stub);
+        let mut entry = source.init_extras(1).get(0);
+        entry.set_name("auth.register");
+        entry.init_cap().set_as_capability(registrar.client.hook);
+        let mut graft = message.get_root_as_reader::<membrane::graft_results::Reader<'_>>()?;
+        graft.imbue(&caps);
+        let policy = Policy::from_graft(graft)?;
+        drop(message);
+        drop(caps);
+        for _ in 0..2 {
+            let response =
+                futures::executor::block_on(policy.session.graft_request().send().promise)?;
+            let grant = response.get()?;
+            assert_eq!(grant.get_peer_id()?, host.to_bytes());
+            assert!(grant.has_stat());
+            assert!(!grant.has_identity() && !grant.has_runtime() && !grant.has_authority());
+            assert!(grant.get_extras()?.is_empty());
+            assert!(!grant.get_network()?.get_stream().has_dialer());
+            assert!(!grant.get_routing()?.has_finder());
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_the_matching_credential_resolves_to_its_canonical_user_id() {
