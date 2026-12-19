@@ -3,6 +3,8 @@
 mod operation_cases;
 #[path = "../glia/frontend/tests/fixtures/purity_cases.rs"]
 mod purity_cases;
+#[path = "glia/retention_cases.rs"]
+mod retention_cases;
 mod support;
 #[path = "support/ticked_executor.rs"]
 mod ticked_executor;
@@ -93,7 +95,8 @@ async fn parser_cell() {
             Some(TerminalFuel::Exact(_) | TerminalFuel::NoLiveGrant) => settled,
             _ => panic!("missing fuel evidence for {case}"),
         };
-        let response = if matches!(mode, b'R' | b'S' | b'T' | b'G' | b'A'..=b'E' | b'H'..=b'L') {
+        let response = if matches!(mode, b'R' | b'S' | b'T' | b'G' | b'A'..=b'E' | b'H'..=b'N' | b'V'..=b'Y')
+        {
             let (work, rest) = response.split_once(' ').unwrap();
             println!("{case} {work}");
             rest
@@ -114,6 +117,22 @@ async fn parser_cell() {
         assert_eq!(verdict, expected, "{case}");
         limits
     };
+
+    if std::env::var_os("GLIA_MEASURE_RETENTION").is_some() {
+        // Reuse the same source judgments and causal assertions as K/L.
+        for (name, command, expected) in purity_cases::cases() {
+            let input = format!("pure-{name}\0{}\0{command}", purity_cases::PRELUDE);
+            for mode in *b"XY" {
+                run(&format!("closed-pure-{name}"), mode, &input, expected).await;
+            }
+        }
+        for (name, src, modes, expected) in retention_cases::cases() {
+            for (mode, outcome) in modes.into_iter().zip(expected) {
+                run(&name, mode, &src, outcome).await;
+            }
+        }
+        return;
+    }
 
     for case in ["stages", "aliases", "deep", "shared", "cycle", "exhaust"] {
         run(case, b'T', case, "ok").await;

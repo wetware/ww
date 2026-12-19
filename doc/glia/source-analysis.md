@@ -1,4 +1,4 @@
-# Source judgments (2d.1 through 2d.4)
+# Source judgments (2d.1 through 2d.4a)
 
 [`analysis::analyze`](../../glia/frontend/src/analysis.rs) checks one
 command file. Pass UTF-8 source, a caller-owned revision number and a
@@ -227,7 +227,7 @@ conflict. Only an explicit equation on the selected proof contributes a pin.
 ### Preserving the selected proof
 
 The parser records whether any definition, including a local one, has an
-annotation. In such files the checker uses `join_constraint` for operations,
+annotation. In such files the default checker uses `join_constraint` for operations,
 applications and lets. Each join records its actual ordered operands once.
 An earlier unannotated binding can contribute to a later constraint through
 an alias or capture. The [negative control](../../glia/frontend/src/analysis/purity_tests.rs)
@@ -235,8 +235,8 @@ matches an alias of a pure function and a writer against the same callback
 parameter. Allowing identity folding changes the first mandatory absence
 step from `AbsentResult` to `Equality`. Files without annotations continue
 to use ordinary accumulation. Retaining all binary joins in a mixed file
-can increase replay, planning and solver costs. Narrowing this rule needs
-evidence that the omitted path cannot affect a later proof.
+can increase replay, planning and solver costs. The [opt-in construction
+policy](#closed-first-order-groups-2d4a) requires a proof of isolation.
 
 A unit, integer, reference or function literal has no evaluation join.
 At the annotated body boundary, including through parentheses, the checker
@@ -529,3 +529,202 @@ This chain differs from the independent unary graph control. Reducing the
 cost requires proving where binary paths can be omitted without changing
 the selected evidence. Limiting retention to the immediate annotated body
 alone fails the earlier-writer control.
+
+## Closed first-order groups (2d.4a)
+
+Use `analysis::analyze_with_retention` with the source, revision, optional
+prelude, work allowance, planner and `Retention::ClosedFirstOrder`.
+`Retention::Conservative` selects the preceding file-wide rule. All older
+entry points keep that rule. Both choices skip discovery in unannotated
+files and use ordinary accumulation there. `Analysis::retention_work()`
+reports the charge for classifying a checked command, including declines.
+
+### Eligibility and proof
+
+The [classifier](../../glia/frontend/src/analysis/retention.rs) runs
+before the first definition in a complete command. The source checker
+starts a fresh graph. After commit, consumers have read-only access.
+An open environment, implicit value imports or future constraints from
+another phrase would invalidate this closed-world assumption. Keep
+conservative construction at those boundaries.
+
+1. Partition top-level definitions by possible uses. Scan every arena
+   occurrence, even inside a rejected body or an unused definition.
+   Require disjoint top-level spans and complete containment of the
+   occurrence stream. Uncertain coverage disables folding for the file.
+2. Connect each name to every possible top-level provider. The temporary
+   sorted table uses the first eight identifier bytes with zero padding.
+   Merge equal keys and remember whether any provider has an annotation.
+   Equal spellings always have equal keys. Collisions, duplicates, local
+   names and shadowing can add edges. They cannot hide a real dependence.
+   An edge in either direction connects both definitions for this proof.
+   Only `Checker::lookup` resolves a reference to a binding. A possible
+   earlier provider cannot make a forward or missing reference valid.
+3. Require a single explicit parameter in each definition in the final
+   component. Its body can use unit, an integer, its own named parameter,
+   parentheses or an application of an unqualified bare name to one
+   admitted expression. The callee must differ from the parameter and
+   have a possible earlier provider. A call through a parameter, a
+   first-class use, alias, local definition, function literal, operation,
+   grouped application or other unsupported shape blocks the component.
+   A reference to a possibly annotated provider also blocks it. An
+   annotated caller can therefore only terminate a group. Keep its entire
+   body binary, including nested applications and the existing leaf rule.
+4. In eligible **unannotated** definitions, call `Transaction::join` only
+   when both operands have the shared empty handle. Pass both original
+   operands, including call identities, and the original site. All other
+   joins in an annotated file use `join_constraint`.
+
+**Later unification.** Induct over the sequential definitions and their
+admitted expressions. The only data entering a body are scalar literals
+and the current parameter. Each provider is immediately applied to one
+such expression. Its argument and result can contain unit, i32 or data
+variables. Each successful match specializes data or identifies variables.
+No match supplies a function to a parameter or equates two arrows.
+Even a polymorphic identity has no higher-order use in a certified
+component. A later alias, capture or callback connects its enclosing
+definition to the provider and blocks folding before checking starts.
+This matters because identifying two latent handles could otherwise
+remove an equality and its declaration-to-use correspondence.
+
+**Joint solutions and diagnostics.** For any label, empty union empty
+has exactly one value. Extend a folded solution by assigning empty to
+every omitted union, including replayed descendants. Project in the
+other direction by deleting those rows. No annotated provider is replayed
+in the component. Each terminal pin still has its own binary endpoint,
+fixed anchor and equation. Ordered logical joins, instances, bindings and
+obligation ordinals survive. Physical row slots and identity flags can
+change.
+
+The only shared effect handle with the rest of the graph is the fixed
+empty row. The [solver](../../glia/frontend/src/types/effects.rs) seeds
+fixed absence before processing watchers. First-reason selection means
+that a private event cannot re-enqueue that seed or replace its reason.
+Removing private events preserves the relative seed order, newest-first
+watcher order and LIFO processing of all remaining events. There is no
+positive operation inside an eligible component. The selected operation,
+equality, prior and current evidence, pin and multiplicity outside the
+component therefore remain the same.
+
+**Replay bounds.** Unannotated eligible plans have no equalities, so
+the [planner](../../glia/frontend/src/types/schemes.rs) skips reductions.
+In a terminal annotated plan all local unions lead to the exposed arrow.
+Factoring cannot remove them. Projection declines the pin. The fixed
+anchor excludes covering, and the single equation excludes endpoint
+reduction. Neither construction consumes omission or summary capacity
+for the group. Other plans can shift in storage without changing their
+relative slots or eligibility. Exhausting a resource still gives no
+semantic verdict.
+
+### Charging and validation
+
+For D definitions the classifier prepays one entry charge plus D times
+seven units and one logarithmic sort charge per definition. The seven
+cover three scratch slots and four linear passes. The sort charge per
+definition is one plus floor(log2(max(1, D))). Sorting uses fixed-width
+keys and indices. Each lookup pays for the prefix bytes and a logarithmic
+search. The grammar walk charges visited expressions and identifier bytes
+for parameter comparisons. The arena scan charges every occurrence.
+Each partition root walk charges each visited entry. Union by size bounds
+the depth. With R names and S syntax nodes plus inspected identifier bytes,
+work is O(S + (D + R) log(D + 1)). No decline refunds work.
+
+Three fallible reservations cover at most D providers, D group records
+and D decisions. Their wasm32 element sizes are 16, 12 and 1 bytes.
+Only the decision vector survives classification, until the command
+finishes. No global index or persistent proof table is required. Allocation
+and work failures abort the transaction. The post-parse sweeps exclude
+the existing [parser hard OOM limitation](parser.md).
+
+The [differential tests](../../glia/frontend/src/analysis/retention_tests.rs)
+compare 91 source cases under two planners and five replay policies.
+For paired conflicts they translate transaction-local handles through
+the same expression and binder occurrences and compare the entire record.
+Successful comparisons include ordered join sources, resolved type sharing,
+effect leaves, nested instances, substitutions and equality correspondence.
+The earlier-writer control still changes the first reason if ordinary
+folding is forced. The staggered competing proof still selects `h`.
+Separate tests exercise unresolved names, prefix collisions, mismatches,
+and the unary IR's `Unsupported` result for annotated definitions.
+
+The [fault suite](../../glia/frontend/src/analysis/retention_faults.rs)
+uses the same graph for a failed attempt and its exact-budget retry.
+It covers an eligible chain, a late alias and a separate conflicting
+writer. The sweep exercised 1,407 post-parse allocation positions and
+17,045 lower allowances. Sixty truncated conflicts retained mandatory
+evidence. All 18,452 retries matched the expected outcome.
+
+### Measurements and recommendation (2d.4a)
+
+With the [P3 prerequisites](parser.md#replay), run both commands from the
+repository root.
+
+```sh
+python3 tests/glia/measure.py
+python3 tests/glia/measure_retention.py
+```
+
+The [retention replay](../../tests/glia/measure_retention.py) compares
+56 native records with fresh ordinary Cells. V and W use guarded planning.
+M and N repeat the disconnected 256-wrapper case with full planning.
+V and M select conservative construction. W and N select closed first-order
+groups. Each pair uses identical [source bytes](../../tests/glia/retention_cases.rs).
+Work includes eligibility and excludes parsing. Requested peaks include
+parsing and checking. The guest also holds its request. Fuel is a lower
+bound including guest I/O. Failed analyses report total work up to failure
+and leave graph counters blank.
+
+The entry in this table is the disconnected annotated unit definition.
+V uses N(N + 1) + 3 rows including the shared empty constant. W uses
+three rows at every depth and retains 2N ordered joins.
+
+| N | V work or limit | W work | W eligibility | W native peak bytes | W Cell peak bytes | W pages | W fuel |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 1,156 | 1,117 | 433 | 30,722 | 30,933 | 18 | 584,400 |
+| 64 | 33,522 | 8,829 | 4,171 | 235,063 | 183,415 | 20 | 3,391,765 |
+| 128 | 124,302 | 18,189 | 8,959 | 468,656 | 357,801 | 23 | 6,601,059 |
+| 255 | 474,314 | 37,627 | 19,253 | 886,661 | 675,982 | 29 | 13,000,794 |
+| 256 | RowLimit | 37,776 | 19,330 | 935,984 | 706,857 | 30 | 13,051,085 |
+| 512 | RowLimit | 77,971 | 41,093 | 1,870,640 | 1,404,969 | 42 | 25,970,665 |
+
+At 128, V reached 16,515 rows, 2,893,190 native peak bytes, 1,804,495
+guest peak bytes, 48 pages and 38,421,226 fuel. W reduced planning visits
+from 18,709 to 2,197 and replay work from 49,534 to 766. At 256 with
+full planning, M exhausted 2,097,152 work units. N completed at 627,087.
+
+At 512 without an annotation both policies used 27,587 work, zero
+eligibility work, one row and 42 pages. W used 20,419,604 fuel, four
+more than V. Connecting the annotated entry to the last wrapper instead
+kept both terminal joins binary. W used four rows, 78,051 work, 44 pages
+and 25,991,596 fuel. V exhausted rows.
+
+An alias, shared capture or higher-order call blocked the chain. At 128
+the extra work equaled the eligibility charge of 9,026, 9,030 or 9,049
+respectively. Both choices hit the row limit at 512 in all three families.
+In a library of 256 independent identity functions and 256 annotated
+callers, the 256 explicit equations still forced 256 planner fallbacks.
+No joins folded. Work rose from 987,438 to 1,018,402. Fuel rose from
+256,298,248 to 258,503,891 with 37 pages for each. Both policies hit the
+work limit at 512 pairs.
+
+The retention run also checks the 35 existing purity cases under both
+planners in modes X and Y. Both reuse the K and L source assertions.
+All 70 outcomes and stage counts matched. In this build, 64 cases used
+more work, by up to 30.82%. Fuel rose by up to 4.32%. Page counts
+matched. The guarded ignore-callback case rose from 795 to 959 work.
+
+Relative to the integrated 2d.4 probe, the standard replay preserved
+all 98 graph outcomes, failure locations, logical and physical counts,
+work, requested memory and pages. Graph fuel changed by less than 0.15%.
+All 134 source records preserved outcomes, stages, work, planning counters
+and peak requested memory. Source fuel changed by less than 0.21%.
+The operation conflict used 18 pages in place of 17 under both planners.
+The shared probe grew from 418,402 to 430,784 bytes, including new test
+modes. These measurements do not isolate production code size.
+
+**Keep the policy opt-in.** It removes a quadratic dependency in closed
+wrapper chains. The scan costs work even when no join can fold. Reconsider
+the default if representative annotated programs show enough such chains
+to justify the extra work on short commands and independent declarations.
+The shared-capture and higher-order limits, quadratic planning fallback
+and end-to-end execution qualification remain open.
