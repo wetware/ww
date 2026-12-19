@@ -50,6 +50,15 @@ class FastSelectionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no Fast P3 selector"):
                 selection.fixture_selector(["tests/fixtures/native-p3/Cargo.toml"])
 
+    def test_topic_has_a_separate_native_and_guest_suite(self):
+        topic = {name for name, tier in selection.FIXTURE_TIERS.items() if tier == selection.TOPIC}
+        self.assertEqual(topic, {"topic", "topic/host"})
+        paths = {f"tests/fixtures/{name}/Cargo.toml" for name in selection.FIXTURE_TIERS}
+        selection.check_fixtures(paths)
+        for name in topic:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "missing.*topic"):
+                selection.check_fixtures(paths - {f"tests/fixtures/{name}/Cargo.toml"})
+
     def test_new_fixture(self):
         paths = [f"tests/fixtures/{name}/Cargo.toml" for name in selection.FIXTURE_TIERS]
         with self.assertRaisesRegex(ValueError, "unclassified.*new_guest"):

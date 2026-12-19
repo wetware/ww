@@ -1,0 +1,128 @@
+# Experimental Topic bindings
+
+Run these commands from the repository root with the
+[P3 toolchain](../../../scripts/build_wasip3_component.sh) configured.
+
+```sh
+cargo test --locked --manifest-path tests/fixtures/topic/Cargo.toml
+make -f Makefile -f tests/fixtures/topic/probe.mk topic-fanout
+```
+
+The first command runs the native binding tests. The second builds and
+validates the ordinary P3 component, then runs the [native harness](host/fanout.rs)
+against that artifact. Use the `topic-probe` make target to build the
+component alone. The fixture has its own schema generator. The separate
+host manifest pins the repository's Cap’n Proto and Wasmtime patches and
+keeps Host dependencies out of the guest build.
+
+## Checkpoint 1 · Binding compatibility
+
+The native endpoint sends one fixed sample during subscription. Without
+a role argument, the component expects two explicitly delegated extras
+named `payload` and `frame`. Both topics report the descriptive name
+`example`.
+
+The original streaming contract compiled with `subscribe` returning `()`.
+The experimental variant here adds a `Subscription` result. The client
+sends one pipelined cancellation and repeats it on the resolved handle.
+The native test counts two calls and one transition to inactive.
+
+* Generated clients use `cast_to` for inherited methods. The membrane checks
+  the declaring interface and method ordinal. Both message types share the
+  same method keys, so a type parameter cannot distinguish grants.
+* Sending the generic requests requires `T: Unpin`. Accessing the pipelined
+  handle also requires `T: Pipelined` and `T::Pipeline: FromTypelessPipeline`.
+  Both generated structs satisfy these Rust bounds.
+* Only `Consumer.consume` specifies the callback's streaming mode.
+  A later experiment can compare an ordinary `-> ()` callback with the same
+  inputs. Local streaming completion does not establish remote backpressure.
+
+## Checkpoint 2 · In-memory delivery
+
+The harness loads one component through `Runtime.load` and calls
+`Executor.spawn` three times. Each [Cell](src/fanout.rs) receives one
+extra named `topic`. The publisher receives `Publisher`. The other Cells
+receive separate `Subscriber(Payload)` and `Subscriber(Frame)` references
+to the same in-memory topic. The publisher supplies only bytes. Each
+subscriber passes its own `Consumer` when registering. Neither receive
+type contains a unicast reply capability.
+
+The test Membrane synchronizes the Cells through repeated `graft()` calls.
+Every call returns the same grant. The timeout only detects a stalled test.
+
+1. The publisher starts first. Its initial graft waits until both
+   subscribers have received their subscription handles.
+2. Both Cells check `first` and the bytes `00 ff`, in that order. The
+   Payload Cell awaits `cancel()` and joins the second barrier. The
+   publisher waits at this barrier before sending `third` and `last`.
+3. The Frame Cell checks all four messages and sequence numbers 0–3.
+   It awaits cancellation before joining the final barrier. The Payload
+   Cell stays alive through this barrier. The harness checks the dispatch
+   targets for every publication, one cancellation per slot, both empty
+   slots and all three exit codes.
+
+This test covers controlled, non-overloaded delivery. It does not qualify
+loss, slow consumers, queue budgets, automatic teardown or epoch retirement.
+
+## Checkpoint 3 · Authority confinement
+
+The same `topic-fanout` target runs two [native confinement tests](host/confinement.rs)
+against the [P3 Cell roles](src/access.rs). Both tests use the original
+`topic.capnp`. The extra [Relay schema](relay.capnp) belongs only to the
+delegation test. Neither test starts a network service.
+
+### Observed behavior
+
+* A Cell granted only `Topic.name` read `same`. Looking up that text in
+  the graft returned no grant. Publish and subscribe attempts did not
+  reach the Topic server. The fixture supplies no Router.
+* The subscribe-only Cell registered, received `forwarder` and `delegate`
+  in order, and cancelled. It could neither publish nor read the name.
+* The native Relay returned an unrestricted Topic through a guarded
+  reference. Its publish-only result denied subscription through both
+  the promise pipeline and the resolved reference. The first Cell passed
+  the result back to the Relay. The Relay delegated that exact reference
+  to a second Cell without adding another policy. Both Cells published.
+  Revoking the original grant invalidated the delegated, returned and
+  pipelined references.
+* Two distinct `Topic(Payload)` servers returned `same`. Both combined
+  grants published and subscribed. Each callback received its own bytes.
+  The Cells check for extra messages until each callback is released.
+  After the first revocation, the second grant still published and
+  delivered. A separate publish-only grant on the first server worked
+  after each revocation. A repeated graft returned the same revoked
+  reference. The harness checks the exact dispatch trace and method counts.
+* The callback accepted `Consumer.consume`. Casts to publish, subscribe,
+  name and cancel failed. The returned handle accepted cancellation.
+  A pipelined subscription attempt and resolved Topic calls on the handle
+  failed, including under a combined grant.
+
+### Interpretation and limits
+
+**Bindings.** The generator supports the tested inheritance, result and
+pipeline shapes. `Subscriber(Payload).subscribe` and `Subscriber(Frame).subscribe`
+share the same interface ID and ordinal. The same holds for corresponding
+`Consumer.consume` and `Topic.name` instantiations. Casting a denied reference
+to either subscriber type produced the same permission denial. The tests
+use separate capability references and guards for scope. Method keys
+cannot enforce a type brand or validate message contents.
+
+**Transport.** The name-only Cell tries a generated streaming publish.
+Completion can indicate available send capacity. The native trace checks
+that no publication reached the server. The policy observer counts exactly
+two denied publish attempts, including the streaming call. For an explicit
+verdict the
+[shared probes](src/confinement.rs) also send the generated publish request
+through its ordinary RPC hook and await the response. Permission checks
+require the denial marker and method key. Revocation checks require
+`TargetRevoked`. Disconnects and unimplemented methods fail these checks.
+
+**Enforcement.** The existing `membrane_with_guarded_handoff` preserves
+restrictions on results and handoffs. The outbound policy does not narrow
+a caller-supplied callback. The Cell wraps its callback with a consume-only
+policy. The server separately wraps each returned handle with a cancel-only
+policy because a combined parent grant permits more methods. The tests
+count cancellation calls before the server checks whether the handle is
+still active. A revoked call must never reach that check. The Cells
+cancel registrations before revoking combined grants. Active registration
+cleanup, resource bounds, backpressure and epoch retirement remain open.
