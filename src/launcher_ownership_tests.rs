@@ -14,6 +14,7 @@ pub(super) struct Launch {
     owner: Option<UserId>,
     compiled: Option<std::ops::Range<*const u8>>,
     cleanup: rpc::CleanupObserver,
+    at_cleanup: oneshot::Receiver<Option<UserId>>,
 }
 
 thread_local! {
@@ -21,17 +22,20 @@ thread_local! {
 }
 
 pub(super) fn observe(
-    lifecycle: &OwnedChildLifecycle,
+    lifecycle: &mut OwnedChildLifecycle,
     image: &ExecutorImage,
     cleanup: rpc::CleanupObserver,
 ) -> Option<(oneshot::Sender<Launch>, Launch)> {
     let tx = NEXT.take()?;
+    let (report, at_cleanup) = oneshot::channel();
+    lifecycle.owner_at_cleanup = Some(report);
     Some((
         tx,
         Launch {
             owner: lifecycle.administrative_owner,
             compiled: image.component.as_ref().map(|c| c.image_range()),
             cleanup,
+            at_cleanup,
         },
     ))
 }
@@ -193,4 +197,191 @@ async fn legacy_execution_has_no_owner_and_observation_does_not_keep_it_alive() 
             );
         })
         .await;
+}
+
+// The provisioner, Alice, the service and the retaining stand-in use independent
+// two-party RPC connections on one LocalSet. No Runtime crosses the boundary.
+mod delegation {
+    use super::*;
+    use crate::launcher::{compat_tests::connect, tests::RemoteProcessOwner};
+    use capnp::traits::HasTypeId;
+    use membrane::{denied_method_key, membrane_with_guarded_handoff, Allowlist};
+    use std::rc::Rc;
+
+    async fn attenuate(runtime: system_capnp::runtime::Client, bytes: &[u8]) -> executor::Client {
+        let executor = load(&runtime, bytes).await;
+        let methods = Allowlist::new()
+            .allow(executor::Client::TYPE_ID, 0) // spawn
+            .allow(executor::Client::TYPE_ID, 2) // withLimits
+            .allow(process::Client::TYPE_ID, 1) // stdout
+            .allow(process::Client::TYPE_ID, 3); // wait
+        let guarded = membrane_with_guarded_handoff(executor, Rc::new(methods));
+        let remote = connect(guarded.client);
+        derive(&remote, None, Some(10_000)).await.unwrap()
+    }
+
+    struct ServiceGrants {
+        delegated: executor::Client,
+        own: executor::Client,
+    }
+
+    impl authority::GraftBuilder for ServiceGrants {
+        fn build(
+            &self,
+            _: &EpochGuard,
+            mut result: system_capnp::membrane::graft_results::Builder<'_>,
+        ) -> capnp::Result<()> {
+            result.set_peer_id(b"test-host");
+            let mut extras = result.init_extras(2);
+            for (index, name, grant) in [(0, "delegated", &self.delegated), (1, "own", &self.own)] {
+                let mut entry = extras.reborrow().get(index);
+                entry.set_name(name);
+                entry
+                    .init_cap()
+                    .set_as_capability(grant.clone().client.hook);
+            }
+            Ok(())
+        }
+    }
+
+    impl ServiceGrants {
+        async fn handoff(self, guard: &EpochGuard) -> Self {
+            let bootstrap: system_capnp::membrane::Client =
+                capnp_rpc::new_client(authority::MembraneServer::new(guard.receiver.clone(), self));
+            let remote: system_capnp::membrane::Client = connect(bootstrap.client);
+            let response = remote.graft_request().send().promise.await.unwrap();
+            let graft = response.get().unwrap();
+            assert!(!graft.has_runtime());
+            let extras = graft.get_extras().unwrap();
+            Self {
+                delegated: authority::get_extra(&extras, "delegated").unwrap(),
+                own: authority::get_extra(&extras, "own").unwrap(),
+            }
+        }
+    }
+
+    async fn service_spawn(
+        grant: &executor::Client,
+        child: &system_capnp::membrane::Client,
+        pipelined: bool,
+    ) -> (process::Client, Launch) {
+        // A larger request cannot undo the grant's per-epoch ceiling.
+        let mut observed = observe_next();
+        let process = if pipelined {
+            let mut request = grant.with_limits_request();
+            request.get().init_per_epoch().set_restrict_to(u64::MAX);
+            let pending = request.send();
+            let promised = pending.pipeline.get_executor();
+            let process = spawn(&promised, child, Policy::Omitted, false)
+                .await
+                .unwrap();
+            pending.promise.await.unwrap();
+            process
+        } else {
+            let resolved = derive(grant, None, Some(u64::MAX)).await.unwrap();
+            spawn(&resolved, child, Policy::Omitted, false)
+                .await
+                .unwrap()
+        };
+        (process, observed.try_recv().unwrap())
+    }
+
+    async fn exercise(pipeline_alice: bool) {
+        let (engine, mut publisher) = runtime_engine().unwrap();
+        let guard = EpochGuard::fixed(Epoch::zero());
+        let fuel = FuelObserver::default();
+        let bytes = wat::parse_str(COMMAND).unwrap();
+        let alice = user(1);
+        let service = user(2);
+        let issue = |owner| {
+            create_runtime_client_with_options(
+                false,
+                guard.clone(),
+                engine.clone(),
+                None,
+                CachePolicy::Shared,
+                crate::services::test_filesystem_resources(),
+                RuntimeClientOptions {
+                    grant: ExecutionGrant {
+                        owner: Some(owner),
+                        limits: FuelLimits::default(),
+                    },
+                    fuel_observer: Some(fuel.clone()),
+                    ..Default::default()
+                },
+            )
+        };
+        // Both restricted Executors cross the same service connection as named
+        // capabilities. Each was returned by withLimits on a separate RPC vat.
+        let grants = ServiceGrants {
+            delegated: attenuate(issue(alice), &bytes).await,
+            own: attenuate(issue(service), &bytes).await,
+        }
+        .handoff(&guard)
+        .await;
+
+        let child = authority::membrane_client(guard.receiver.clone(), service.to_bytes());
+        let (process, first) = service_spawn(&grants.delegated, &child, pipeline_alice).await;
+        assert_eq!(first.owner, Some(alice));
+        fuel.wait_for_suspension(1).await;
+        let (own, own_launch) = service_spawn(&grants.own, &child, !pipeline_alice).await;
+        assert_eq!(own_launch.owner, Some(service));
+        fuel.wait_for_suspension(2).await;
+        let (sibling, second) = service_spawn(&grants.delegated, &child, !pipeline_alice).await;
+        assert_eq!(second.owner, Some(alice));
+        fuel.wait_for_suspension(3).await;
+        drop(grants);
+
+        let anchor = RemoteProcessOwner::new();
+        let retained = anchor.acquire(process.clone()).await;
+        drop(process);
+        let stream = retained
+            .stdout_request()
+            .send()
+            .promise
+            .await
+            .unwrap()
+            .get()
+            .unwrap()
+            .get_stream()
+            .unwrap();
+        let denied = retained
+            .kill_request()
+            .send()
+            .promise
+            .await
+            .err()
+            .expect("kill stays withheld after handoff");
+        assert_eq!(
+            denied_method_key(&denied),
+            Some((process::Client::TYPE_ID, 5))
+        );
+        assert_eq!(first.cleanup.state(), rpc::CleanupState::Running);
+        assert_eq!(second.cleanup.state(), rpc::CleanupState::Running);
+
+        // Only the stand-in still owns Alice's child. A stream cannot keep it alive.
+        drop(retained);
+        assert_eq!(first.cleanup.wait().await, Ok(137));
+        assert_eq!(first.at_cleanup.await.unwrap(), Some(alice));
+        drop(stream);
+        assert_eq!(second.cleanup.state(), rpc::CleanupState::Running);
+        assert_eq!(own_launch.cleanup.state(), rpc::CleanupState::Running);
+        publisher.tick();
+        assert_eq!(tokio::join!(exit_code(sibling), exit_code(own)), (0, 0));
+        assert_eq!(second.at_cleanup.await.unwrap(), Some(alice));
+        assert_eq!(own_launch.at_cleanup.await.unwrap(), Some(service));
+    }
+
+    #[tokio::test]
+    async fn rpc_handoff_preserves_owners_and_independent_lifetimes() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for pipeline_alice in [false, true] {
+                    tokio::time::timeout(Duration::from_secs(15), exercise(pipeline_alice))
+                        .await
+                        .expect("delegated children must reach cleanup");
+                }
+            })
+            .await;
+    }
 }
