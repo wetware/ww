@@ -44,11 +44,21 @@ fn method_keys_identify_declaring_interfaces_across_instantiations() {
         ]
     );
     assert_eq!(native::payload::Reader::TYPE_ID, 0x9111_32c7_6a27_cfcd);
+    assert_eq!(
+        guest::payload::Reader::TYPE_ID,
+        native::payload::Reader::TYPE_ID
+    );
 }
 
 #[derive(Default)]
-struct Handle {
+struct Cancellations {
     calls: Cell<usize>,
+    releases: Cell<usize>,
+}
+
+struct Handle {
+    counts: Rc<Cancellations>,
+    active: Cell<bool>,
 }
 
 impl subscription::Server for Handle {
@@ -57,7 +67,10 @@ impl subscription::Server for Handle {
         _: subscription::CancelParams,
         _: subscription::CancelResults,
     ) -> capnp::Result<()> {
-        self.calls.update(|n| n + 1);
+        self.counts.calls.update(|n| n + 1);
+        if self.active.replace(false) {
+            self.counts.releases.update(|n| n + 1);
+        }
         Ok(())
     }
 }
@@ -68,7 +81,8 @@ struct Probe<T: Owned> {
     sample: fn(T::Builder<'_>),
     publications: Cell<usize>,
     rejection: Cell<Option<capnp::Error>>,
-    handle: Rc<Handle>,
+    subscriptions: Cell<usize>,
+    cancellations: Rc<Cancellations>,
 }
 
 impl<T: Owned> Probe<T> {
@@ -77,7 +91,8 @@ impl<T: Owned> Probe<T> {
             sample,
             publications: Cell::new(0),
             rejection: Cell::new(None),
-            handle: Rc::default(),
+            subscriptions: Cell::new(0),
+            cancellations: Rc::default(),
         })
     }
 }
@@ -103,12 +118,21 @@ impl<T: Owned + Unpin + 'static> subscriber::Server<T> for Probe<T> {
         params: subscriber::SubscribeParams<T>,
         mut results: subscriber::SubscribeResults<T>,
     ) -> capnp::Result<()> {
+        self.subscriptions.update(|n| n + 1);
         let mut call = params.get()?.get_consumer()?.consume_request();
         (self.sample)(call.get().init_msg());
         call.send().promise.await?;
+        let handle: subscription::Client = capnp_rpc::new_client(Handle {
+            counts: self.cancellations.clone(),
+            active: Cell::new(true),
+        });
+        let policy = MethodProfile::new()
+            .allow_method(subscription::Client::cancel_request)
+            .unwrap()
+            .build();
         results
             .get()
-            .set_subscription(capnp_rpc::new_client_from_rc(self.handle.clone()));
+            .set_subscription(membrane_with_guarded_handoff(handle, Rc::new(policy)));
         Ok(())
     }
 }
@@ -179,24 +203,91 @@ where
     let callback: guest::consumer::Client<G> = capnp_rpc::new_client_from_rc(observer.clone());
     let policy = Allowlist::new().allow(consume.interface_id, consume.method_id);
     let subscriber: guest::subscriber::Client<G> = client.cast_to();
-    let mut call = subscriber.subscribe_request();
-    call.get()
-        .set_consumer(membrane_with_guarded_handoff(callback, Rc::new(policy)));
-    let pending = call.send();
+    let callback = membrane_with_guarded_handoff(callback, Rc::new(policy));
+    let subscribe = || {
+        let mut call = subscriber.subscribe_request();
+        call.get().set_consumer(callback.clone());
+        call.send()
+    };
+    let sibling = subscribe().promise.await?.get()?.get_subscription()?;
+    let pending = subscribe();
     let first = pending.pipeline.get_subscription().cancel_request().send();
     let response = pending.promise.await?;
     first.promise.await?;
-    assert_eq!(observer.calls.get(), 1);
-    assert_eq!(probe.handle.calls.get(), 1);
-    response
-        .get()?
-        .get_subscription()?
-        .cancel_request()
-        .send()
-        .promise
-        .await?;
-    assert_eq!(probe.handle.calls.get(), 2);
+    assert_eq!(observer.calls.get(), 2);
+    assert_eq!(probe.cancellations.releases.get(), 1);
+    let handle = response.get()?.get_subscription()?;
+    handle.cancel_request().send().promise.await?;
+    assert_eq!(probe.cancellations.calls.get(), 2);
+    assert_eq!(probe.cancellations.releases.get(), 1);
+    let denied = publish(handle.cast_to()).await.unwrap_err();
+    assert_eq!(
+        call_failure_code(&denied),
+        Some(CallFailureCode::PermissionDenied)
+    );
+    assert_eq!(probe.publications.get(), 1);
+    sibling.cancel_request().send().promise.await?;
+    assert_eq!(probe.cancellations.releases.get(), 2);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn recasting_a_revoked_subscriber_cannot_reach_a_sibling_grant() -> capnp::Result<()> {
+    type GuestStat = system::system_capnp::node_stat::Owned;
+    let a = Probe::<native::payload::Owned>::new(|_| unreachable!());
+    let b = Probe::<authority::system_capnp::node_stat::Owned>::new(|mut msg| {
+        msg.set_connected_peer_count(7);
+    });
+    let first: subscriber::Client<native::payload::Owned> =
+        capnp_rpc::new_client_from_rc(a.clone());
+    let second: subscriber::Client<authority::system_capnp::node_stat::Owned> =
+        capnp_rpc::new_client_from_rc(b.clone());
+    // Both references allow the same method keys. Only the first guard retires.
+    let [_, subscribe, _, cancel, consume] = methods::<native::payload::Owned>();
+    let grant = |guard| {
+        let policy = Allowlist::new()
+            .allow(subscribe.interface_id, subscribe.method_id)
+            .allow(cancel.interface_id, cancel.method_id);
+        Rc::new(GuardedPolicy::new(Box::new(policy)).with_guard(guard))
+    };
+    let guard = RevocationGuard::new();
+    let first = membrane_with_guarded_handoff(first, grant(guard.clone()));
+    let second = membrane_with_guarded_handoff(second, grant(RevocationGuard::new()));
+    let observer = Rc::new(Observer::<GuestStat> {
+        check: |msg| {
+            assert_eq!(msg.get_connected_peer_count(), 7);
+            Ok(())
+        },
+        calls: Cell::new(0),
+    });
+    let callback: guest::consumer::Client<GuestStat> =
+        capnp_rpc::new_client_from_rc(observer.clone());
+    let policy = Allowlist::new().allow(consume.interface_id, consume.method_id);
+    let callback = membrane_with_guarded_handoff(callback, Rc::new(policy));
+    let subscribe = |client: guest::subscriber::Client<GuestStat>| {
+        let mut call = client.subscribe_request();
+        call.get().set_consumer(callback.clone());
+        call.send().promise
+    };
+    guard.revoke();
+    let error = subscribe(first.cast_to())
+        .await
+        .err()
+        .expect("revoked grant");
+    assert_eq!(
+        call_failure_code(&error),
+        Some(CallFailureCode::TargetRevoked)
+    );
+    assert_eq!((a.subscriptions.get(), b.subscriptions.get()), (0, 0));
+    let sibling = subscribe(second.cast_to())
+        .await?
+        .get()?
+        .get_subscription()?;
+    assert_eq!((a.subscriptions.get(), b.subscriptions.get()), (0, 1));
+    assert_eq!(observer.calls.get(), 1);
+    sibling.cancel_request().send().promise.await?;
+    assert_eq!(b.cancellations.releases.get(), 1);
     Ok(())
 }
 

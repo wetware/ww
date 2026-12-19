@@ -223,11 +223,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Add shared native and guest bindings for `Topic(T)`. Publishers can
-  observe admission or rejection. Consumers acknowledge deliveries
-  independently. The schema adds no bootstrap grant
-  ([#1075](https://github.com/wetware/ww/issues/1075)).
-
 - Preserve the administrative `UserId` of privately issued execution grants
   through `Runtime.load`, `Executor.withLimits` and spawn. Grants can share
   compiled code while retaining separate fuel limits. Existing public
@@ -240,6 +235,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Compare streaming and acknowledged Topic callbacks under overload.
   Test bounded queues, cancellation races and subscription cleanup on
   Cell exit, disconnection, revocation and epoch retirement in the P3 fixture
+  ([#1075](https://github.com/wetware/ww/issues/1075)).
+
+- Add shared native and guest bindings for `Topic(T)`. Publishers can
+  observe admission or rejection. Consumers acknowledge deliveries
+  independently. The schema adds no bootstrap grant
   ([#1075](https://github.com/wetware/ww/issues/1075)).
 
 - Add `AuthPolicy.authorize` and a typed `UserId` to the Cap’n Proto schema.

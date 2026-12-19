@@ -83,16 +83,20 @@ client.
 [`topic.capnp`](../capnp/topic.capnp) defines the shared RPC contract.
 The bindings provide no concrete Topic server or bootstrap grant. A trusted
 provisioner must delegate a preconfigured capability to a Cell. The reference
-determines authority. `Topic.name()` returns an immutable description. Two topics can
-share a name and a receive type while remaining independently revocable.
+determines authority. `Topic.name()` returns an immutable description. Two
+topics can share a name and a receive type while remaining independently
+revocable.
 
 `Topic(T)` inherits `Publisher` and `Subscriber(T)`. A provisioner can grant
 `publish` and `subscribe` independently. Capture each method on its declaring
-interface. All instantiations of a generic interface share method keys. Enforce separate
-grants on separate references, even when the receive types differ.
+interface. All instantiations of a generic interface share method keys.
+Enforce separate grants on separate references, even when the receive types
+differ. Casting a client changes the Rust type and preserves the grant.
+
 Allow `Subscription.cancel` through the recursive policy on a subscribe grant
-so both pipelined and resolved handles work. The handle controls only its
-registration. The subscriber separately supplies a callback restricted to
+so both pipelined and resolved handles work. Restrict each returned handle
+to `cancel` on its own registration, even when the parent grant permits
+publication. The subscriber separately supplies a callback restricted to
 `Consumer.consume`.
 
 ### Publication
