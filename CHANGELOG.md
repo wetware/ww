@@ -248,6 +248,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Cell exit, disconnection, revocation and epoch retirement in the P3 fixture
   ([#1075](https://github.com/wetware/ww/issues/1075)).
 
+- Add shared native and guest bindings for `Topic(T)`. Publishers can
+  observe admission or rejection. Consumers acknowledge deliveries
+  independently. The schema adds no bootstrap grant
+  ([#1075](https://github.com/wetware/ww/issues/1075)).
+
 - Add `AuthPolicy.authorize` and a typed `UserId` to the Cap’n Proto schema.
   A test PID0 launches a Rust policy Cell that issues live sessions. The
   fixture checks method restrictions through delegation and retires

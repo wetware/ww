@@ -8060,6 +8060,7 @@ dependencies = [
  "libp2p-core",
  "libp2p-identity",
  "rand 0.8.6",
+ "system",
  "tokio",
  "tracing",
  "wetware-membrane",

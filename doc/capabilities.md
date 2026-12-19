@@ -78,6 +78,62 @@ client.
   ordinal mistakes; it is not a security boundary against malicious deployer
   code.
 
+## Topic capability contract
+
+[`topic.capnp`](../capnp/topic.capnp) defines the shared RPC contract.
+The bindings provide no concrete Topic server or bootstrap grant. A trusted
+provisioner must delegate a preconfigured capability to a Cell. The reference
+determines authority. `Topic.name()` returns an immutable description. Two
+topics can share a name and a receive type while remaining independently
+revocable.
+
+`Topic(T)` inherits `Publisher` and `Subscriber(T)`. A provisioner can grant
+`publish` and `subscribe` independently. Capture each method on its declaring
+interface. All instantiations of a generic interface share method keys.
+Enforce separate grants on separate references, even when the receive types
+differ. Casting a client changes the Rust type and preserves the grant.
+
+Allow `Subscription.cancel` through the recursive policy on a subscribe grant
+so both pipelined and resolved handles work. Restrict each returned handle
+to `cancel` on its own registration, even when the parent grant permits
+publication. The subscriber separately supplies a callback restricted to
+`Consumer.consume`.
+
+### Publication
+
+`Publisher.publish(msg :Data) -> ()` acknowledges admission only. A Topic
+can accept a publication with zero subscribers. The call must never wait
+for a subscriber to consume a message. Success promises no delivery,
+consumption, persistence, retransmission or delivery tracking.
+
+Permission denial, revocation, excessive payload size and rate limits must
+reject the RPC. Await the response to observe rejection. A transport failure
+can leave admission unknown. Do not retry automatically.
+
+### Delivery and cancellation
+
+`T` describes the received message. Use `Topic(Payload)` for unchanged
+bytes. Each subscription has an independent FIFO bounded by message count
+and payload bytes. Bound registration count, publication size and admission
+rate separately. Delivery is best effort. Retained messages stay in order.
+For periodic announcements, prefer evicting the oldest queued message on
+overflow. Numerical limits remain provisional.
+
+Each subscription permits one outstanding `Consumer.consume(msg :T) -> ()`.
+Its acknowledgement lets that worker dispatch the next message. Other
+subscriptions progress independently. Do not retry failed callbacks.
+
+Keep the returned `Subscription` alive. `cancel()` is idempotent while the
+handle remains valid. Final release closes the registration when RPC observes
+the last reference disappear. Cancellation, revocation and epoch retirement
+must remove affected registrations, discard queued messages, wake idle or
+blocked workers and release pending delivery work. A callback already in
+progress may finish. Its completion cannot restart delivery.
+
+The [experimental fixture](../tests/fixtures/topic/README.md) retains its
+streaming publisher and separate wire IDs. Its callback measurements do
+not measure acknowledged publication.
+
 ## Portable user identity
 
 `authority::UserId` identifies an Ed25519 identity public key across Hosts.
@@ -411,6 +467,7 @@ Schema definitions live in `capnp/`:
 - **`auth.capnp`** — Terminal, Signer, Identity, Authority policy constructor
 - **`routing.capnp`** — independent Kademlia provider `Finder` and `Announcer`
 - **`http.capnp`** — HttpClient
+- **`topic.capnp`** — Topic, Publisher, Subscriber, Consumer, Subscription, Payload
 
 Epoch lifecycle state is host-owned in `authority::Epoch`
 (`crates/authority/src/epoch.rs`).
