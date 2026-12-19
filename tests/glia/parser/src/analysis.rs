@@ -3,7 +3,7 @@
 use glia_frontend::{
     analysis::{
         analyze, analyze_with_planning, analyze_with_prelude, analyze_with_prelude_and_planning,
-        Analysis, Failure, Prelude,
+        analyze_with_retention, Analysis, Failure, Prelude, Retention,
     },
     types::{Graph, Planning, RowExpr, SchemeStats, Shape, Ty},
     Expression,
@@ -28,9 +28,9 @@ pub struct Sample {
 pub fn run(src: &str, mode: u8) -> Sample {
     const WORK: u32 = 1 << 21;
     let mut work = WORK;
-    let full = matches!(mode, b'R' | b'K');
+    let full = matches!(mode, b'R' | b'K' | b'X');
     let mut case = None;
-    let result = if matches!(mode, b'K' | b'L') {
+    let result = if matches!(mode, b'K' | b'L' | b'X' | b'Y') {
         let (name, inputs) = src.split_once('\0').unwrap();
         let (source, command) = inputs.split_once('\0').unwrap();
         case = Some(name);
@@ -38,7 +38,21 @@ pub fn run(src: &str, mode: u8) -> Sample {
             source,
             revision: 9,
         };
-        if full {
+        if matches!(mode, b'X' | b'Y') {
+            let planner = if full {
+                Planning::Full
+            } else {
+                Planning::Guarded
+            };
+            analyze_with_retention(
+                command,
+                1,
+                Some(prelude),
+                &mut work,
+                planner,
+                Retention::ClosedFirstOrder,
+            )
+        } else if full {
             analyze_with_prelude_and_planning(command, 1, prelude, &mut work, Planning::Full)
         } else {
             analyze_with_prelude(command, 1, prelude, &mut work)

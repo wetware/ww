@@ -2,6 +2,9 @@
 //! half-open UTF-8 byte ranges in the corresponding source string.
 
 pub mod analysis;
+#[cfg(test)]
+#[path = "../tests/fixtures/faults.rs"]
+mod faults;
 pub use ir::command;
 #[cfg_attr(not(test), allow(dead_code))]
 mod ir;

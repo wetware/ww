@@ -9,8 +9,7 @@ pub mod command;
 #[path = "../tests/fixtures/doubling.rs"]
 mod family;
 #[cfg(test)]
-#[path = "../tests/fixtures/faults.rs"]
-mod faults;
+use crate::faults;
 pub(crate) mod specialize;
 #[cfg(test)]
 mod tests;

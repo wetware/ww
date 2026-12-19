@@ -8,6 +8,7 @@ use crate::{parse_file, DiagnosticKind, Expr, Expression, File, Span};
 
 mod check;
 mod operations;
+mod retention;
 pub use operations::{OperationId, OperationUse, Prelude};
 
 /// Retain the parser diagnostic and the solver's owned conflict record.
@@ -168,8 +169,19 @@ enum Detail {
     Perform(usize),
 }
 
+/// Join construction is independent of capture planning and scheme replay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Retention {
+    /// Keep every binary join when the file contains a purity annotation.
+    #[default]
+    Conservative,
+    /// Also fold shared empty operands in certified closed first-order groups.
+    ClosedFirstOrder,
+}
+
 #[derive(Default)]
 struct Tables {
+    retention_work: u32,
     operations: Option<operations::Operations>,
     bindings: Vec<Binding>,
     facts: Vec<Option<Fact>>,
@@ -206,6 +218,10 @@ impl<'s> Analysis<'s> {
     }
     pub fn stats(&self) -> SchemeStats {
         self.stats
+    }
+    /// Work spent classifying definitions, including groups that declined.
+    pub fn retention_work(&self) -> u32 {
+        self.tables.retention_work
     }
     pub fn bindings(&self) -> &[Binding] {
         &self.tables.bindings
@@ -277,7 +293,7 @@ pub fn analyze<'s>(
     revision: u32,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
-    run(source, revision, work, None, None)
+    run(source, revision, work, None, None, Retention::Conservative)
 }
 
 /// Use the same source checker with an explicitly selected capture planner.
@@ -287,7 +303,14 @@ pub fn analyze_with_planning<'s>(
     work: &mut u32,
     planning: Planning,
 ) -> Result<Analysis<'s>, Failure> {
-    run(source, revision, work, Some(planning), None)
+    run(
+        source,
+        revision,
+        work,
+        Some(planning),
+        None,
+        Retention::Conservative,
+    )
 }
 
 /// Check against caller-selected operation signatures using the default planner.
@@ -297,7 +320,14 @@ pub fn analyze_with_prelude<'s>(
     prelude: Prelude<'s>,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
-    run(source, revision, work, None, Some(prelude))
+    run(
+        source,
+        revision,
+        work,
+        None,
+        Some(prelude),
+        Retention::Conservative,
+    )
 }
 
 /// Use the same prelude and checker with an explicit planner.
@@ -308,7 +338,27 @@ pub fn analyze_with_prelude_and_planning<'s>(
     work: &mut u32,
     planning: Planning,
 ) -> Result<Analysis<'s>, Failure> {
-    run(source, revision, work, Some(planning), Some(prelude))
+    run(
+        source,
+        revision,
+        work,
+        Some(planning),
+        Some(prelude),
+        Retention::Conservative,
+    )
+}
+
+/// Check one complete command with explicit join construction and capture planning.
+/// The optional prelude supplies operation signatures only.
+pub fn analyze_with_retention<'s>(
+    source: &'s str,
+    revision: u32,
+    prelude: Option<Prelude<'s>>,
+    work: &mut u32,
+    planning: Planning,
+    retention: Retention,
+) -> Result<Analysis<'s>, Failure> {
+    run(source, revision, work, Some(planning), prelude, retention)
 }
 
 fn run<'s>(
@@ -317,6 +367,7 @@ fn run<'s>(
     work: &mut u32,
     planning: Option<Planning>,
     prelude: Option<Prelude<'s>>,
+    retention: Retention,
 ) -> Result<Analysis<'s>, Failure> {
     let file = parse_file(source).map_err(|diagnostic| Failure::Parse {
         revision,
@@ -339,7 +390,15 @@ fn run<'s>(
             Some(policy) => graph.begin_with_planning(work, policy)?,
             None => graph.begin(work)?,
         };
-        let result = check::command(&mut tx, &file, source, revision, &mut span, declarations)?;
+        let result = check::command(
+            &mut tx,
+            &file,
+            source,
+            revision,
+            &mut span,
+            declarations,
+            retention,
+        )?;
         let stats = tx.scheme_stats();
         tx.commit()?;
         Ok((result, stats))
@@ -364,3 +423,5 @@ fn run<'s>(
 
 #[cfg(test)]
 mod purity_tests;
+#[cfg(test)]
+mod retention_faults;

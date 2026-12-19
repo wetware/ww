@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 mod analysis;
 mod effects;
+mod retention;
 mod types;
 
 #[global_allocator]
@@ -54,13 +55,18 @@ fn main() {
     let mut work = 0;
     let mut measurement = None;
     let mut source = None;
+    let mut retention = None;
     let result = match header[0] {
         mode @ (b'A'..=b'E' | b'H'..=b'J') => {
             measurement = Some(effects::measure(src, mode));
             Ok(())
         }
-        mode @ (b'R' | b'S' | b'K' | b'L') => {
+        mode @ (b'R' | b'S' | b'K' | b'L' | b'X' | b'Y') => {
             source = Some(analysis::run(src, mode));
+            Ok(())
+        }
+        mode @ (b'M' | b'N' | b'V' | b'W') => {
+            retention = Some(retention::run(src, mode));
             Ok(())
         }
         b'G' => {
@@ -93,6 +99,13 @@ fn main() {
         let verdict = sample.outcome();
         println!(
             "{sample},retained={retained} {SOURCE_BYTES} {TOKEN_BUDGET} {pages} {peak} {verdict}"
+        );
+        return;
+    }
+    if let Some(sample) = retention {
+        println!(
+            "{sample} {SOURCE_BYTES} {TOKEN_BUDGET} {pages} {peak} {}",
+            sample.verdict
         );
         return;
     }

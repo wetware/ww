@@ -1,7 +1,7 @@
 use super::{
     operations::{signature_type, Operations},
     Allocation, Application, Binding, BindingKind, Detail, Fact, OperationId, OperationUse,
-    ParameterFact, Parameters, Problem, Tables,
+    ParameterFact, Parameters, Problem, Retention, Tables,
 };
 use crate::types::{
     push, BindingId, Declaration, Error, Initializer, JoinOperand, Judgment, Origin, Row, Shape,
@@ -16,6 +16,12 @@ type Result<T> = std::result::Result<T, Problem>;
 enum Position {
     Ordinary,
     PinnedBody,
+}
+
+enum Joins {
+    Ordinary,
+    Binary,
+    SharedEmpty,
 }
 
 enum Rhs<'f> {
@@ -49,7 +55,7 @@ struct Checker<'a, 'f, 'g> {
     revision: u32,
     span: &'a mut Span,
     empty: Row,
-    retain_binary: bool,
+    joins: Joins,
     tasks: Vec<Task<'f>>,
     tables: Tables,
     top: Scope,
@@ -63,11 +69,19 @@ pub(super) fn command(
     revision: u32,
     span: &mut Span,
     declarations: Option<(u32, Vec<crate::Operation>)>,
+    retention: Retention,
 ) -> Result<(BindingId, Tables)> {
     let operations = match declarations {
         Some((source, ops)) => Some(Operations::select(tx, source, ops)?),
         None => None,
     };
+    let before = tx.remaining();
+    let closed = if file.arena.has_pure && retention == Retention::ClosedFirstOrder {
+        super::retention::classify(tx, file)?
+    } else {
+        Vec::new()
+    };
+    let retention_work = before - tx.remaining();
     let count = file.expression_count();
     tx.charge(count)?;
     let mut facts = Vec::new();
@@ -88,19 +102,26 @@ pub(super) fn command(
         revision,
         span,
         empty,
-        // A later pin can depend on an earlier unannotated binding through
-        // aliases and captures. There is no proof of isolation before freeze.
-        retain_binary: file.arena.has_pure,
+        joins: Joins::Binary,
         tasks: Vec::new(),
         tables: Tables {
             facts,
+            retention_work,
             operations,
             ..Tables::default()
         },
         top: None,
         entry: None,
     };
-    for def in file.definitions() {
+    for (index, def) in file.definitions().enumerate() {
+        // Drain the entire RHS, including nested tasks, under one decision.
+        checker.joins = if !file.arena.has_pure {
+            Joins::Ordinary
+        } else if def.pure.is_none() && closed.get(index) == Some(&true) {
+            Joins::SharedEmpty
+        } else {
+            Joins::Binary
+        };
         checker.define(def, checker.top, None)?;
         while let Some(task) = checker.tasks.pop() {
             checker.tx.charge(1)?;
@@ -541,10 +562,15 @@ impl<'f> Checker<'_, 'f, '_> {
     }
 
     fn join(&mut self, left: JoinOperand, right: JoinOperand, site: Origin) -> Result<JoinOperand> {
-        Ok(if self.retain_binary {
-            self.tx.join_constraint(left, right, site)?
-        } else {
+        let simplify = match self.joins {
+            Joins::Ordinary => true,
+            Joins::Binary => false,
+            Joins::SharedEmpty => left.row() == self.empty && right.row() == self.empty,
+        };
+        Ok(if simplify {
             self.tx.join(left, right, site)?
+        } else {
+            self.tx.join_constraint(left, right, site)?
         })
     }
 
