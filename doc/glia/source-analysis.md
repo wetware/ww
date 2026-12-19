@@ -728,3 +728,7 @@ the default if representative annotated programs show enough such chains
 to justify the extra work on short commands and independent declarations.
 The shared-capture and higher-order limits, quadratic planning fallback
 and end-to-end execution qualification remain open.
+
+See [retention strategy and library measurements](retention-measurements.md)
+for the automatic selection experiment, the 512-pair planner fallback
+breakdown and the decision criteria for R3 qualification.
