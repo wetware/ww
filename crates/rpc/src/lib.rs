@@ -2,6 +2,7 @@
 //! duplex streams.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod cell_instance_id;
 pub mod connection_budget;
 pub mod dispatch;
 pub mod graft;
@@ -27,6 +28,7 @@ mod tracing_tests;
 #[cfg(test)]
 mod vat_client_reproduction;
 
+pub use cell_instance_id::{CellInstanceId, InvalidCellInstanceId};
 pub use connection_budget::{
     inbound_connection_budget, parse_inbound_connection_limit, parse_terminal_login_timeout,
     terminal_login_timeout, ConnectionBudget, ConnectionLimitReached, ConnectionPermit,

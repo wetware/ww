@@ -126,6 +126,11 @@ struct FuelLimit {
   }
 }
 
+struct CellInstanceId @0xcb57eaaca83bfe86 {
+  bytes @0 :Data;
+  # Exactly 32 opaque bytes. Copying an ID conveys no authority or ownership.
+}
+
 interface Executor {
   spawn @0 (
     args :List(Text),
@@ -133,7 +138,8 @@ interface Executor {
     membrane :Membrane,
     fuelPolicy :FuelPolicy,
     pipeStderr :Bool = false
-  ) -> (process :Process);
+  ) -> (process :Process, instanceId :CellInstanceId);
+  # Older Executors omit instanceId. A successful current spawn always sets it.
   # Spawn one child with the supplied Membrane as its bootstrap capability.
   # Retain the returned owning Process capability for continued execution.
   # Set pipeStderr to route untrusted guest bytes to Process.stderr instead of
