@@ -11,8 +11,9 @@ use crate::registration_capnp::{policy_service, registrar};
 // Any completion, including exit status zero, is a policy failure.
 pub(super) type Supervisor = LocalBoxFuture<'static, capnp::Error>;
 
-// Copy distributable references explicitly. The root Membrane, its extras
-// (including auth.register), and the unattributed Runtime stay with PID0.
+// Copy distributable references explicitly. PID0 keeps the root Membrane,
+// its extras (including auth.register), and the unattributed Runtime.
+// peerId identifies the node. Identity would let the policy sign as it.
 struct PolicyGrant {
     peer_id: Vec<u8>,
     stat: sys::stat::Client,
@@ -25,7 +26,6 @@ struct PolicyGrant {
     finder: routing_capnp::finder::Client,
     announcer: routing_capnp::announcer::Client,
     authority: auth_capnp::authority::Client,
-    identity: Option<auth_capnp::identity::Client>,
 }
 
 impl PolicyGrant {
@@ -48,10 +48,6 @@ impl PolicyGrant {
             finder: routing.get_finder()?,
             announcer: routing.get_announcer()?,
             authority: root.get_authority()?,
-            identity: root
-                .has_identity()
-                .then(|| root.get_identity())
-                .transpose()?,
         })
     }
 }
@@ -83,9 +79,6 @@ impl membrane::Server for PolicyGrant {
         routing.set_finder(self.finder.clone());
         routing.set_announcer(self.announcer.clone());
         grant.set_authority(self.authority.clone());
-        if let Some(identity) = &self.identity {
-            grant.set_identity(identity.clone());
-        }
         Ok(())
     }
 }

@@ -86,6 +86,15 @@ async fn exercise(address: Multiaddr, exit: bool) -> Result<()> {
             Some(CallFailureCode::PermissionDenied)
         );
         ensure!(read(&writer).await? == 41);
+        // The second credential for Alice resolves to the same writable grant.
+        let alternate = terminal(&mut control, peer).await?;
+        let session = login(&alternate.bootstrap, 4)
+            .await
+            .expect("Alice's second key");
+        let second_writer = open(&session, true, &peer.to_bytes()).await?;
+        write(&second_writer, 43).await?;
+        ensure!(read(&reader).await? == 43);
+
         let unknown = terminal(&mut control, peer).await?;
         assert_eq!(
             login(&unknown.bootstrap, 9).await.err(),

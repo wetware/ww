@@ -132,9 +132,12 @@ fn stock_service(
     let stream = network.get_stream();
     let vat = network.get_vat();
     let routing = grant.get_routing()?;
+    // Check the bootstrap itself before resolving the promised export.
+    if grant.has_identity() || grant.get_peer_id()?.is_empty() {
+        return Err(failed("expected peerId without node signing authority"));
+    }
     // The normal case enables /status. The exit cases omit the HTTP listener.
-    if !grant.has_identity()
-        || !grant.has_authority()
+    if !grant.has_authority()
         || !stream.has_listener()
         || !stream.has_dialer()
         || !vat.has_listener()

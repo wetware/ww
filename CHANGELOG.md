@@ -19,7 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Stock PID0 now launches and supervises the policy Cell selected by
   `/boot/auth.wasm`. The Cell can read configuration from the effective
-  FHS through `WW_ROOT`. Failed initialization blocks readiness. Any policy
+  FHS through `WW_ROOT`. Stock PID0 supplies public `peerId` metadata and
+  keeps node signing private. Failed initialization blocks readiness. Any policy
   exit retires the generation. With no policy file, boot behavior stays
   unchanged ([#925](https://github.com/wetware/ww/issues/925)).
 

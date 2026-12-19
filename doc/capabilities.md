@@ -211,7 +211,7 @@ different grant.
 | `network.http` | `HttpListener` and `HttpClient` independently when present. The dialer retains the configured destination limits. |
 | `routing` | `Finder` and `Announcer` |
 | `authority` | `Authority.guard` can construct a Terminal for a supplied capability. |
-| `identity` | When present, `Identity` permits verification and node signing in any nonempty domain, including Terminal challenges. The key stays on the Host. |
+| `identity` | Withheld. Stock PID0 keeps node signing private and copies only the public `peerId` metadata. |
 | `runtime` | Withheld. PID0 alone uses the root Runtime to load the policy. |
 | `extras` | Withheld, including `auth.register`. |
 
@@ -220,8 +220,16 @@ no Executor. Only the configured command recipient can obtain the command
 Executor through its separate service. Stream and HTTP listeners require a
 separately supplied Executor. User-bound execution grants depend on
 [#926](https://github.com/wetware/ww/issues/926). A policy must explicitly
-choose which capabilities to expose in each session. In particular, passing
-`Identity` would let a user sign as the node.
+choose which capabilities to expose in each session.
+
+A holder of `Identity` can call `Identity.signer` for any nonempty domain,
+including Terminal challenges. A policy holding that capability could
+authenticate as the node to a remote service that trusts the node key.
+For example, a remote command grant for that key could supply an Executor.
+Stock PID0 therefore withholds the entire `Identity` capability. The Host
+still verifies each user's signed response and supplies the verified public key
+to the policy. Custom kernels can explicitly delegate `Identity` from
+their root graft.
 
 Terminal checks the epoch before dispatching policy work and again while
 committing a successful result. A new epoch invalidates the registration,

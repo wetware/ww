@@ -219,9 +219,9 @@ kernels fail without falling back to installed, embedded, or previous bytes.
 Stock PID0 activates a [trusted policy Cell](capabilities.md#stock-policy-cell)
 when the effective FHS contains `/boot/auth.wasm`. The policy can read its
 own configuration from other layers. Review the [delegated capabilities](capabilities.md#stock-delegation)
-before mounting a policy, including the ability to sign as the node.
-An absent policy leaves the user Terminal disabled. A failed policy blocks
-startup or retires the running generation.
+before mounting a policy. Stock PID0 shares the public `peerId` and keeps node
+signing private. An absent policy leaves the user Terminal disabled.
+A failed policy blocks startup or retires the running generation.
 
 Targets must be absolute and canonical: no trailing slash, repeated slash, `.`,
 `..`, or control characters. Root mounts require directories. Files require an

@@ -42,9 +42,12 @@ The [client fixture](../../policy_cell/client.rs) supplies two public IDs
 and four public keys. These files belong to this example only.
 
 The Cell checks the [stock grant](../../../doc/capabilities.md#stock-delegation)
-and creates its own shared Service. The promised export delays the handshake
-until the grant is available. The normal case enables the HTTP listener, checks `/status`, and writes
-more than one pipe buffer to stdout before exporting. PID0 drains the output during setup.
+and refuses readiness if the bootstrap contains `Identity` or lacks a
+nonempty `peerId`. The client checks that each session reports the peer
+ID of the connected Host. The Cell creates its own shared Service and
+resolves the promised export after validating the grant. The normal case
+enables the HTTP listener and checks `/status`. PID0 drains more than one
+pipe buffer of policy output during setup.
 Alice receives Stat and a writable Leaf. Bob can read Alice's value, but
 `Leaf.write` returns `PermissionDenied`. Neither user gets execution authority.
 An unknown key receives no session.
