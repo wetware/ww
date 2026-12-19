@@ -15,6 +15,30 @@ component alone. The fixture has its own schema generator. The separate
 host manifest pins the repository's Cap’n Proto and Wasmtime patches and
 keeps Host dependencies out of the guest build.
 
+## Ratified delivery and subscription semantics
+
+A preconfigured Topic grants authority by reference. The descriptive name
+confers no rights. Publish and subscribe remain independently delegable.
+
+* Deliver best effort in FIFO order per subscriber. Each registration has
+  an independent queue bounded by message count and payload bytes. Bound
+  publication size, admission rate and registration count separately.
+* Await one ordinary `consume(T) -> ()` per subscriber. Acknowledgment
+  releases that worker to take another message. Do not retry failed
+  callbacks. The publisher gets no per-subscriber acknowledgment.
+* Prefer drop-oldest for periodic discovery announcements. Eviction applies
+  only to queued messages. The configuration chooses the overflow policy.
+  All numerical budgets in these tests remain provisional.
+* Return an explicit subscription handle. Cancellation is idempotent while
+  the handle remains valid. Close removes the registration, discards the
+  queue and wakes its worker. An earlier callback may finish after close.
+  Its result cannot restart delivery. Final release also closes the
+  registration once RPC observes the loss of the last reference.
+
+These are design decisions for [#1075](https://github.com/wetware/ww/issues/1075).
+Only the fixture implements the experiments. The original streaming schema
+remains available to reproduce the comparison.
+
 ## Checkpoint 1 · Binding compatibility
 
 The native endpoint sends one fixed sample during subscription. Without
@@ -124,5 +148,20 @@ policy. The server separately wraps each returned handle with a cancel-only
 policy because a combined parent grant permits more methods. The tests
 count cancellation calls before the server checks whether the handle is
 still active. A revoked call must never reach that check. The Cells
-cancel registrations before revoking combined grants. Active registration
-cleanup, resource bounds, backpressure and epoch retirement remain open.
+cancel registrations before revoking combined grants. Checkpoints 4 and 5 exercise
+pressure and teardown separately.
+
+## Checkpoint 4 · Bounded fan-out
+
+The same `topic-fanout` target runs `pressure::admission_boundaries` and
+`pressure::bounded_fanout`. See [the comparison](pressure.md) for reproduction
+commands, measurement definitions and results.
+
+## Checkpoint 5 · Lifecycle and teardown
+
+The [lifecycle test](host/pressure/lifecycle.rs) uses ordinary
+`consume(T) -> ()` with one outstanding callback per registration. It reuses
+the checkpoint 4 queue, dispatch code and Cell assignment mechanism.
+See [teardown semantics and results](lifecycle.md). The streaming comparison
+remains available as evidence. The [checkpoint 4 measurements](checkpoint4.csv)
+contain all 312 subscriber rows from the original six runs.
