@@ -373,7 +373,10 @@ jobs:
           tests::method_capture_uses_declaring_interface \
           ordinary_cells_fan_out_then_cancel_one_subscriber \
           confinement::restricted_grants_survive_pipeline_return_and_delegation \
-          confinement::same_name_topics_and_sibling_grants_revoke_independently
+          confinement::same_name_topics_and_sibling_grants_revoke_independently \
+          pressure::admission_boundaries \
+          pressure::bounded_fanout \
+          pressure::lifecycle::lifecycle
         do
           grep -Fxq "test $case_name ... ok" "$log"
         done

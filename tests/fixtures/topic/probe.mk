@@ -13,4 +13,9 @@ topic-probe:
 .PHONY: topic-fanout
 topic-fanout: topic-probe
 	TOPIC_WASM="$(abspath $(P3_TARGET_DIR))/wasm32-wasip3/release/topic_probe.wasm" \
-		cargo test --locked --manifest-path tests/fixtures/topic/host/Cargo.toml --test fanout -- --format pretty --color never
+		cargo test --locked --manifest-path tests/fixtures/topic/host/Cargo.toml --test fanout -- --format pretty --color never --test-threads=1
+
+.PHONY: topic-pressure
+topic-pressure: topic-probe
+	TOPIC_WASM="$(abspath $(P3_TARGET_DIR))/wasm32-wasip3/release/topic_probe.wasm" \
+		cargo test --locked --manifest-path tests/fixtures/topic/host/Cargo.toml --test fanout pressure:: -- --nocapture --test-threads=1
