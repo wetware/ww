@@ -7,6 +7,12 @@ pub mod relay_capnp {
     include!(concat!(env!("OUT_DIR"), "/relay_capnp.rs"));
 }
 
+// Generic metadata helpers emitted by capnpc, as in topic_capnp.
+#[allow(clippy::extra_unused_type_parameters)]
+pub mod pressure_capnp {
+    include!(concat!(env!("OUT_DIR"), "/pressure_capnp.rs"));
+}
+
 pub mod confinement;
 
 use capnp::capability::{FromClientHook, FromTypelessPipeline};
@@ -75,6 +81,8 @@ where
 mod access;
 #[cfg(target_arch = "wasm32")]
 mod fanout;
+#[cfg(target_arch = "wasm32")]
+mod pressure;
 
 #[cfg(target_arch = "wasm32")]
 mod cell {
@@ -89,6 +97,7 @@ mod cell {
                 if let Some(role) = std::env::args().nth(1) {
                     match role.as_str() {
                         "publisher" | "payload" | "frame" => fanout::run(membrane, &role).await?,
+                        "pressure" => pressure::run(membrane).await?,
                         _ => access::run(membrane, &role).await?,
                     }
                     done.complete();

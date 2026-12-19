@@ -126,3 +126,9 @@ count cancellation calls before the server checks whether the handle is
 still active. A revoked call must never reach that check. The Cells
 cancel registrations before revoking combined grants. Active registration
 cleanup, resource bounds, backpressure and epoch retirement remain open.
+
+## Checkpoint 4 · Bounded fan-out
+
+The same `topic-fanout` target runs `pressure::admission_boundaries` and
+`pressure::bounded_fanout`. See [the comparison](pressure.md) for reproduction
+commands, measurement definitions and the proposed delivery semantics.
