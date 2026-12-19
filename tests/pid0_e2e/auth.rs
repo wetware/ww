@@ -153,9 +153,14 @@ async fn run(mode: &str) -> Result<()> {
     assert_eq!(status.code(), Some(i32::from(exit)), "{}", node.logs());
     if let Some(code) = expected_exit {
         let diagnostic = format!("policy exited unexpectedly with status {code}");
-        if !node.logs().contains(&diagnostic) {
-            bail!("missing PID0 exit diagnostic\n{}", node.logs());
+        let logs = node.logs();
+        if !logs.contains(&diagnostic) {
+            bail!("missing PID0 exit diagnostic\n{logs}");
         }
+        ensure!(
+            count_event_code(&logs, 1) == 0,
+            "Host misclassified a policy exit after readiness\n{logs}"
+        );
     }
     Ok(())
 }
@@ -202,7 +207,8 @@ async fn rust_pid0_policy_startup_failure_never_ready() -> Result<()> {
         assert_eq!(exit.code(), Some(1), "{case}: {logs}");
         assert!(
             logs.contains("PID0 #initialize returned err (code 2)")
-                && logs.contains("failed to activate /boot/auth.wasm"),
+                && logs.contains("failed to activate /boot/auth.wasm")
+                && count_event_code(&logs, 1) == 1,
             "{case}: {logs}"
         );
     }

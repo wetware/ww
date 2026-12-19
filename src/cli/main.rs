@@ -2004,6 +2004,7 @@ system::export!({iface_name}Guest);
                         Ok(ww::kernel::Outcome::Exited(0)) => break 'generations 0,
                         Ok(ww::kernel::Outcome::Exited(code)) => {
                             tracing::error!(code, epoch, "Kernel generation exited with failure");
+                            break 'generations 1;
                         }
                         Ok(ww::kernel::Outcome::StartupFailed(failure)) => {
                             eprintln!("PID0 startup failed: {failure}");
