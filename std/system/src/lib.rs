@@ -56,6 +56,15 @@ pub mod http_capnp {
     include!(concat!(env!("OUT_DIR"), "/http_capnp.rs"));
 }
 
+#[allow(
+    dead_code,
+    clippy::extra_unused_type_parameters,
+    clippy::match_single_binding
+)]
+pub mod topic_capnp {
+    include!(concat!(env!("OUT_DIR"), "/topic_capnp.rs"));
+}
+
 /// Application-defined named capabilities returned in `Membrane.extras`.
 pub type Extras<'a> = capnp::struct_list::Reader<'a, system_capnp::export::Owned>;
 
