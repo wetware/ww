@@ -4,6 +4,10 @@ use crate::types::{BindingId, Graph, Instance, JoinOperand, Judgment, Origin, Ro
 use crate::Span;
 
 mod build;
+pub mod command;
+#[cfg(test)]
+#[path = "../tests/fixtures/doubling.rs"]
+mod family;
 #[cfg(test)]
 use crate::faults;
 pub(crate) mod specialize;
@@ -92,7 +96,7 @@ pub(crate) enum Op<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Failure {
+pub enum Failure {
     Unsupported(Origin),
     InconsistentAnalysis(Origin),
     WorkLimit,

@@ -1,5 +1,7 @@
 #[path = "bulk/mod.rs"]
 mod bulk;
+#[path = "emission/mod.rs"]
+mod emission;
 #[path = "stdin/mod.rs"]
 mod stdin;
 
@@ -63,6 +65,7 @@ pub async fn test(
     driver: &executor::Client,
     assembler: &executor::Client,
 ) {
+    emission::test(pool, runtime, driver, assembler).await;
     stdin::test(pool.runtime_engine(), runtime, driver, assembler).await;
     // Replay the Banjul edit against the same ABI v2 source.
     let multiply = include_str!("abi/multiply.wat");
@@ -116,16 +119,7 @@ pub async fn test(
         // Module 0 is the application. Measure the encoded core separately
         // from the component framing, adapter and wiring.
         let core = wat::parse_str(source).unwrap();
-        let embedded = wasmparser::Parser::new(0)
-            .parse_all(&component)
-            .find_map(|payload| match payload.unwrap() {
-                wasmparser::Payload::ModuleSection {
-                    unchecked_range, ..
-                } => Some(unchecked_range),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(&component[embedded], core, "{name}");
+        check_embedded(&component, &core);
         fs::write(format!("{path}.core.wasm"), &core).unwrap();
         eprintln!(
             "{name}: {} core + {} overhead = {} bytes",
@@ -485,6 +479,19 @@ async fn check(
         ),
     }
     observed
+}
+
+fn check_embedded(component: &[u8], core: &[u8]) {
+    let embedded = wasmparser::Parser::new(0)
+        .parse_all(component)
+        .find_map(|payload| match payload.unwrap() {
+            wasmparser::Payload::ModuleSection {
+                unchecked_range, ..
+            } => Some(unchecked_range),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(&component[embedded], core);
 }
 
 fn check_interface(component: &[u8], expected: &[&str]) {

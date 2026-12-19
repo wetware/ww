@@ -1,0 +1,3 @@
+let signal () = ()
+let pass x = x
+let main () = let u = signal () in pass u

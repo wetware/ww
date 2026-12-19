@@ -1,4 +1,4 @@
-//! Synthetic installation qualification only. No tool grants or CLI dispatch.
+//! Synthetic installation and private admission qualification. No tool execution.
 use super::*;
 use anyhow::{Context, Result};
 use release::{auth::TrustedKeys, package};
@@ -9,10 +9,16 @@ use std::time::Duration;
 mod isolated_kubo;
 use isolated_kubo::Kubo;
 
-const TOOLS: [(&str, &str); 3] = [
-    ("bin/glia/driver.wasm", "driver"),
-    ("bin/glia/frontend.wasm", "tool"),
-    ("bin/glia/assembler.wasm", "assembler"),
+#[path = "admission.rs"]
+mod admission;
+#[path = "admission_tests.rs"]
+mod admission_tests;
+
+use admission::Role;
+const TOOLS: [(Role, &str); 3] = [
+    (Role::Driver, "driver"),
+    (Role::Frontend, "tool"),
+    (Role::Assembler, "assembler"),
 ];
 
 // Extend a disposable copy of the producer manifest. The existing transport
@@ -25,7 +31,8 @@ fn package(legacy: &Fixture, generation: u8) -> Result<Fixture> {
     let sources = dir.path().join("sources.json");
     let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read("fhs-sources.json")?)?;
     let files = manifest["files"].as_array_mut().unwrap();
-    for (path, name) in TOOLS {
+    for (role, name) in TOOLS {
+        let path = role.path();
         let source = dir.path().join(name);
         let mut bytes = fs::read(format!("target/glia/{name}.wasm"))?;
         bytes.extend([0, 3, 1, b'g', generation]);
@@ -163,7 +170,8 @@ impl Host {
 // Fixture oracle only. Pin one effective root and check every role against
 // the same signed release. A path or local ownership receipt cannot authorize it.
 async fn select(client: &ipfs::HttpClient, root: cid::Cid, release: &Fixture) -> Result<()> {
-    for (path, _) in TOOLS {
+    for (role, _) in TOOLS {
+        let path = role.path();
         let image = release
             .descriptor
             .deployment
@@ -192,6 +200,7 @@ fn installed(root: &Path, release: &Fixture) -> Result<()> {
 #[tokio::test]
 #[ignore = "requires make test-glia-installation"]
 async fn signed_tools_follow_the_running_host_root() -> Result<()> {
+    admission_tests::controls().await?;
     let kubo = Kubo::start().expect("requires WW_TEST_REQUIRE_KUBO=1");
     let client = ipfs::HttpClient::new(kubo.url.clone());
     // Managed boot rejects symlink traversal, including macOS /var.
@@ -274,31 +283,45 @@ async fn signed_tools_follow_the_running_host_root() -> Result<()> {
         assert!(!root.join("image-update.json").exists());
         installed(&root, &first)?;
     }
-    let server = Server::start(next.routes.clone()).await;
-    assert_eq!(
-        update(home, &server, &next, false).await["activation"],
-        false
-    );
-    installed(&root, &next)?;
+    let install_next = async {
+        let server = Server::start(next.routes.clone()).await;
+        assert_eq!(
+            update(home, &server, &next, false).await["activation"],
+            false
+        );
+        installed(&root, &next)?;
 
-    // Reconstruct a crash with a pending journal and mixed files, then
-    // require local recovery without consulting the requested older release.
-    fs::copy(
-        root.join("image-update-retained.json"),
-        root.join("image-update.json"),
-    )?;
-    fs::write(root.join("installation.json"), before)?;
-    fs::write(root.join(driver), previous)?;
-    let count = server.requests.lock().unwrap().len();
-    let recovery = update(home, &server, &first, false).await;
-    assert_eq!(recovery["release"], next.root.to_string());
-    assert_eq!(server.requests.lock().unwrap().len(), count);
-    assert!(!root.join("image-update.json").exists());
-    installed(&root, &next)?;
-    host.verify(&fs::read(root.join("bin/ww"))?)?;
-    assert_eq!(running.root().await?, active);
-    select(&client, active, &first).await?;
-    assert!(select(&client, active, &next).await.is_err());
+        // Reconstruct a crash with a pending journal and mixed files, then
+        // require local recovery without consulting the requested older release.
+        fs::copy(
+            root.join("image-update-retained.json"),
+            root.join("image-update.json"),
+        )?;
+        fs::write(root.join("installation.json"), before)?;
+        fs::write(root.join(driver), previous)?;
+        let count = server.requests.lock().unwrap().len();
+        let recovery = update(home, &server, &first, false).await;
+        assert_eq!(recovery["release"], next.root.to_string());
+        assert_eq!(server.requests.lock().unwrap().len(), count);
+        assert!(!root.join("image-update.json").exists());
+        installed(&root, &next)?;
+        host.verify(&fs::read(root.join("bin/ww"))?)?;
+        assert_eq!(running.root().await?, active);
+        select(&client, active, &first).await?;
+        assert!(select(&client, active, &next).await.is_err());
+        Ok(())
+    };
+    let keys = TrustedKeys::from_bytes(&keyring(&legacy.key))?;
+    tokio::task::LocalSet::new()
+        .run_until(admission_tests::running_generation(
+            &client,
+            active,
+            &keys,
+            &first,
+            &next,
+            install_next,
+        ))
+        .await?;
     running.child.kill().await?;
 
     let mut running = Host::boot(home, &kubo, None).await?;
@@ -320,6 +343,11 @@ async fn signed_tools_follow_the_running_host_root() -> Result<()> {
             format!("release artifact SHA-256 mismatch: {path}")
         );
     }
+    tokio::task::LocalSet::new()
+        .run_until(admission_tests::mixed_overlay(
+            &client, mixed, &keys, &first, &next,
+        ))
+        .await?;
     running.child.kill().await?;
     Ok(())
 }

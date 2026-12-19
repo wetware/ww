@@ -5,7 +5,7 @@ pub mod analysis;
 #[cfg(test)]
 #[path = "../tests/fixtures/faults.rs"]
 mod faults;
-// The first pipeline caller will be the command emitter.
+pub use ir::command;
 #[cfg_attr(not(test), allow(dead_code))]
 mod ir;
 mod lexer;

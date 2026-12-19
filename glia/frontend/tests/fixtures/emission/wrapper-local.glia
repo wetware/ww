@@ -1,0 +1,4 @@
+let id x = x
+let saved = id 9
+let _ = id saved
+let main () = ()

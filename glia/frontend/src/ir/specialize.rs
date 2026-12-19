@@ -7,7 +7,8 @@ use std::ops::Range;
 
 mod budget;
 use budget::Budget;
-pub(crate) use budget::{Limits, Usage};
+pub use budget::Limits;
+use budget::Usage;
 
 #[cfg(test)]
 mod controls;
@@ -69,7 +70,7 @@ pub(crate) enum Action<'p> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Failure {
+pub enum Failure {
     Unsupported(Origin),
     WorkLimit,
     StorageLimit,
