@@ -1,0 +1,6 @@
+let id x = x
+let main () =
+  let n = id 8 in
+  let n = id n in
+  let _ = id n in
+  ()

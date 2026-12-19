@@ -1,0 +1,76 @@
+# Import-free Glia command emission
+
+The [frontend](../../glia/frontend/src/ir/command.rs) exposes
+`glia_frontend::command::core_wat`. Give it a committed command
+`&Analysis`, the remaining `&mut u32` work allowance, `SpecializationLimits`
+and emission `Limits`. Success returns one owned `String` containing
+[ABI v2](core-abi.md) core WAT. The text can outlive the source and analysis.
+The checked IR and specialization plan borrow command data and stay private.
+
+## What executes
+
+The emitter walks the [plan](../../glia/frontend/src/ir/specialize.rs)
+without revisiting syntax or inferring types. It emits one private function
+per reachable specialization in first-discovery order. A call uses its
+planned numeric target. Two calls to the same identity function execute
+twice, even if both arguments are 10.
+
+The sole export, `glia_main_v2`, evaluates the ordered initializer prefix
+on each invocation. It includes unused bindings, discards and definitions
+after `main`. It calls the selected entry once and returns zero. The module
+has no imports, start section, memory or output operations.
+
+An i32 argument occupies local zero. Each named i32 binding has its own
+local. A discard consumes an i32 with `drop`. Unit has a logical value
+and no machine payload. Erasing unit preserves the call that produced it.
+Static aliases and function declarations require no runtime storage.
+
+## Bounds and failures
+
+The three lowering phases debit one work counter. The emitter charges the
+definition scan, binding table initialization, each function, both passes
+over actions, formatted output bytes and possible buffer copies. The first
+pass declares locals. The second installs bindings at their stores. An
+owner index distinguishes activations in a single scratch table.
+
+Emission limits count functions including the wrapper, machine slots per
+function including arguments, planned actions, scratch bytes and text bytes.
+Text is capped at 8 MiB. Growth can temporarily require both the old and
+new buffers. The scratch allowance excludes those buffers, the retained
+analysis, checked IR and plan. The builder bounds wrapped text separately.
+The assembler independently bounds encoded component bytes.
+
+`Failure` identifies the phase. Source checking precedes this API.
+Unsupported checked forms retain their lowering error. Exhausted work,
+capacity limits, allocation failure and invalid internal plans have
+distinct errors. Failure drops private buffers and returns no text.
+A caller can retry from the same analysis with a fresh allowance.
+
+## Comparison for [#1096](https://github.com/wetware/ww/issues/1096)
+
+For San Antonio's command comparison, reuse `core_wat` before the
+[builder](../../glia/driver/src/builder.rs). Encode the returned text and
+invoke the core export in a fresh instance with no imports. This boundary
+needs a WAT encoder, but no WASI command wrapper, driver or Executor.
+The installed command path can instead wrap and assemble the same text.
+Measure encoding, instantiation and execution separately. A doubling family
+has linear static call counts and exponential dynamic calls. Compiler limits
+cannot replace execution limits.
+
+For a persistent phrase such as a later use of an earlier binding, a
+checked IR evaluator could retain a value without replaying initialization.
+Reinvoking this command repeats the entire initializer prefix.
+The completion tag carries no phrase value. Compare retention and
+exactly-once effects before choosing a phrase boundary. Persistent ownership,
+captures, dynamic callbacks, operation imports and browser hosting remain
+outside this command API.
+
+## Verification
+
+`cargo test --locked -p glia-frontend --lib ir::command` checks limits,
+failure injection, retries and scaling. `make test-glia-stage` runs the
+[fixture matrix](../../tests/glia/emission/mod.rs) through the existing
+builder, assembler and Cells. The [oracle](../../tests/glia/emission/oracle.rs)
+checks actual arguments, results and event order in a separate test copy.
+The production artifact contains no probes. These tests run the emitter
+natively. They do not measure an integrated WASI P3 frontend.
