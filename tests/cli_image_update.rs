@@ -69,6 +69,27 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn manifest(descriptor: &Descriptor) -> (Vec<u8>, Vec<u8>) {
+        let binding = descriptor.binding().unwrap();
+        let mut manifest = format!(
+            "# sha256\n{}  RELEASE-DESCRIPTOR\n",
+            hex::encode(Sha256::digest(&binding))
+        );
+        for artifact in descriptor
+            .hosts
+            .iter()
+            .map(|h| &h.artifact)
+            .chain(descriptor.deployment.artifacts())
+        {
+            manifest.push_str(&format!(
+                "{}  {}\n",
+                hex::encode(artifact.sha256),
+                artifact.path
+            ));
+        }
+        (binding, manifest.into_bytes())
+    }
+
     fn new(
         host: &Artifact,
         kernel_bytes: &[u8],
@@ -108,19 +129,7 @@ impl Fixture {
                 compatibility: COMPATIBILITY_PROFILE.into(),
             },
         };
-        let binding = descriptor.binding().unwrap();
-        let mut manifest = format!(
-            "# sha256\n{}  RELEASE-DESCRIPTOR\n",
-            hex::encode(Sha256::digest(&binding))
-        );
-        for artifact in [host, &kernel, &status].into_iter().chain(welcome.iter()) {
-            manifest.push_str(&format!(
-                "{}  {}\n",
-                hex::encode(artifact.sha256),
-                artifact.path
-            ));
-        }
-        let manifest = manifest.into_bytes();
+        let (binding, manifest) = Self::manifest(&descriptor);
         let descriptor_cid = descriptor.cid().unwrap();
         // One plain UnixFS directory link. This is protocol fixture data;
         // production root parsing uses verify_transport_root.
@@ -564,3 +573,4 @@ impl Server {
 
 #[path = "glia/installation.rs"]
 mod glia_installation;
+mod support;
