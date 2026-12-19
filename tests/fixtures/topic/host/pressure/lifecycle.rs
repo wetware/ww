@@ -30,18 +30,21 @@ struct Log {
     failure: RefCell<Option<capnp::Error>>,
     sent: RefCell<Vec<usize>>,
     acknowledged: Cell<usize>,
-    in_flight: Cell<usize>,
+    in_flight: Rc<Cell<usize>>,
+    idle: Notify,
     progress: Notify,
     // Optional independent observer for the late response and disconnect tests.
     observe: Cell<bool>,
     response: RefCell<Option<Observation>>,
 }
 
-struct Flight(Rc<Log>);
+// Own the byte charge inside the call future. A test observer can keep
+// that future alive after the worker stops waiting for its response.
+struct Flight(Rc<Cell<usize>>);
 
 impl Drop for Flight {
     fn drop(&mut self) {
-        assert_eq!(self.0.in_flight.replace(0), 1024);
+        assert_eq!(self.0.replace(0), 1024);
     }
 }
 
@@ -78,6 +81,7 @@ impl Registration {
         loop {
             let msg = self.queue.borrow_mut().pop();
             let Some(msg) = msg else {
+                self.log.idle.notify_one();
                 self.work.notified().await;
                 continue;
             };
@@ -90,16 +94,18 @@ impl Registration {
             drop(grant);
             self.log.sent.borrow_mut().push(msg.sequence);
             assert_eq!(self.log.in_flight.replace(msg.data.len()), 0);
-            let _flight = Flight(self.log.clone());
+            let flight = Flight(self.log.in_flight.clone());
+            let callback = self.callback.clone();
+            let dispatch = async move {
+                let _flight = flight;
+                callback.dispatch(msg).await
+            };
             let result = if self.log.observe.replace(false) {
-                let callback = self.callback.clone();
-                let call = async move { callback.dispatch(msg).await }
-                    .boxed_local()
-                    .shared();
+                let call = dispatch.boxed_local().shared();
                 self.log.response.replace(Some(call.clone()));
                 call.await
             } else {
-                self.callback.dispatch(msg).await
+                dispatch.await
             };
             if let Err(error) = result {
                 self.log.failure.replace(Some(error));
@@ -164,7 +170,9 @@ impl ack_subscriber::Server<frame::Owned> for Grant {
         mut results: ack_subscriber::SubscribeResults<frame::Owned>,
     ) -> capnp::Result<()> {
         assert!(self.valid());
-        if self.active.borrow().is_some() || self.worker.borrow().is_some() {
+        // The harness can retain a completed JoinHandle. Admission depends
+        // on actual registration and call ownership, not observation of exit.
+        if self.log.registration.borrow().upgrade().is_some() || self.log.in_flight.get() != 0 {
             return Err(capnp::Error::overloaded("registration busy".into()));
         }
         let registration = Rc::new(Registration {
@@ -180,7 +188,12 @@ impl ack_subscriber::Server<frame::Owned> for Grant {
         self.log.registration.replace(weak.clone());
         self.active.replace(Some(registration.clone()));
         let worker = tokio::task::spawn_local(registration.run(self.epoch.clone()));
-        assert!(self.worker.replace(Some(worker)).is_none());
+        if let Some(previous) = self.worker.replace(Some(worker)) {
+            previous
+                .now_or_never()
+                .expect("prior worker still running")
+                .unwrap();
+        }
         let handle: subscription::Client = capnp_rpc::new_client(Handle(weak, self.log.clone()));
         let policy = MethodProfile::new()
             .allow_method(subscription::Client::cancel_request)
@@ -238,13 +251,14 @@ impl Grant {
         }
     }
 
-    async fn baseline(&self) {
+    async fn join_worker(&self) {
         let worker = self.worker.take().unwrap();
         worker.await.unwrap();
         assert!(self.active.borrow().is_none());
         assert!(self.log.registration.borrow().upgrade().is_none());
-        assert_eq!(self.log.in_flight.get(), 0);
-        assert_eq!(self.log.closes.get(), 1);
+        if self.log.response.borrow().is_none() {
+            assert_eq!(self.log.in_flight.get(), 0);
+        }
     }
 }
 
@@ -340,6 +354,9 @@ impl Session {
             .await
             .unwrap();
         control.waiting.notified().await;
+        // The current-thread worker signals and then polls its empty queue
+        // wait before this task resumes. Revocation must wake that wait.
+        grant.log.idle.notified().await;
         assert!(grant.active.borrow().is_some());
         Self {
             grant,
@@ -356,27 +373,29 @@ impl Session {
 
     async fn released(&self) {
         let log = &self.grant.log;
-        while log.releases.get() == 0 {
+        while log.releases.get() < log.closes.get().max(1) {
             log.progress.notified().await;
         }
-        assert_eq!(log.releases.get(), 1);
+        assert_eq!(log.releases.get(), log.closes.get());
     }
 
     async fn finish(&self) {
         self.command(Command::CheckReleased).await;
         self.commands.send(Command::Finish).await.unwrap();
         self.released().await;
-        assert_eq!(self.grant.log.closes.get(), 1);
     }
 
     // One publication offers the same sequence and bytes to both grants.
     // Only the independent healthy subscriber paces the test publisher.
     async fn publish(&self, subject: &Grant, sequence: usize) {
+        subject.offer(sequence);
+        self.deliver(sequence).await;
+    }
+
+    async fn deliver(&self, sequence: usize) {
         let log = &self.grant.log;
         let before = log.acknowledged.get();
-        for target in [subject, self.grant.as_ref()] {
-            target.offer(sequence);
-        }
+        self.grant.offer(sequence);
         while log.acknowledged.get() == before {
             log.progress.notified().await;
         }
@@ -386,6 +405,12 @@ impl Session {
         );
         assert_eq!(log.acknowledged.get(), before + 1);
         assert_eq!(log.in_flight.get(), 0);
+        let active = self.grant.active.borrow();
+        let queue = active.as_ref().unwrap().queue.borrow();
+        assert_eq!(
+            (queue.messages.len(), queue.bytes, queue.dropped),
+            (0, 0, 0)
+        );
     }
 }
 
@@ -395,6 +420,7 @@ enum Stop {
     LastReference,
     IdleRevocation,
     Revocation,
+    RevocationRace,
     Epoch,
     CallbackFailure,
     LateResponse,
@@ -419,9 +445,12 @@ async fn exercise(
         subject.command(Command::DropOne).await;
         assert_eq!(log.releases.get(), 0);
     }
+    let observe = matches!(
+        stop,
+        Stop::LateResponse | Stop::RevocationRace | Stop::Disconnect
+    );
     if blocked {
-        log.observe
-            .set(matches!(stop, Stop::LateResponse | Stop::Disconnect));
+        log.observe.set(observe);
         healthy.publish(grant, 0).await;
         subject.control.started.notified().await;
         for seq in 1..=12 {
@@ -443,6 +472,12 @@ async fn exercise(
             subject.released().await;
         }
         Stop::IdleRevocation | Stop::Revocation => {
+            grant.revoke();
+        }
+        Stop::RevocationRace => {
+            // Make the callback runnable and revoke before yielding. The
+            // observer must see success without the worker draining frame 5.
+            subject.control.release.notify_one();
             grant.revoke();
         }
         Stop::Epoch => {
@@ -473,12 +508,15 @@ async fn exercise(
         }
     }
     // Cleanup must not rely on a subsequent call through the invalid grant.
-    grant.baseline().await;
+    grant.join_worker().await;
     match stop {
-        Stop::IdleRevocation | Stop::Revocation => subject.command(Command::CheckRevoked).await,
+        Stop::IdleRevocation | Stop::Revocation | Stop::RevocationRace => {
+            subject.command(Command::CheckRevoked).await
+        }
         Stop::Epoch => subject.command(Command::CheckStale).await,
         _ => {}
     }
+    assert_eq!(log.closes.get(), 1);
     let sent = log.sent.borrow().clone();
     assert_eq!(sent.len(), log.dispatched_at_close.get());
     if blocked {
@@ -511,11 +549,14 @@ async fn exercise(
         }
     );
     healthy.publish(grant, 13).await;
-    if matches!(stop, Stop::LateResponse | Stop::Disconnect) {
+    if observe {
         let result = log.response.take().expect("missing callback observer");
-        if stop == Stop::LateResponse {
-            assert!(subject.control.pending.get());
-            subject.control.release.notify_one();
+        if stop != Stop::Disconnect {
+            assert_eq!(log.in_flight.get(), 1024);
+            if stop == Stop::LateResponse {
+                assert!(subject.control.pending.get());
+                subject.control.release.notify_one();
+            }
             result.await?;
             assert_eq!(log.acknowledged.get(), 0);
         } else {
@@ -563,6 +604,7 @@ async fn lifecycle() {
             Stop::LastReference,
             Stop::IdleRevocation,
             Stop::Revocation,
+            Stop::RevocationRace,
             Stop::Epoch,
             Stop::CallbackFailure,
             Stop::LateResponse,
@@ -574,9 +616,25 @@ async fn lifecycle() {
         }
         let (process, tx) = participant(&executor, "lifecycle").await?;
         exercise(&healthy, &tx, &process, Stop::Disconnect).await?;
-        assert_eq!(healthy.grant.log.acknowledged.get(), 10 * 15 + 2);
+        assert_eq!(healthy.grant.log.acknowledged.get(), 11 * 15 + 2);
         healthy.command(Command::Cancel).await;
-        healthy.grant.baseline().await;
+        healthy.command(Command::CheckReleased).await;
+        // The old worker has exited but the harness has not joined it.
+        assert!(healthy
+            .grant
+            .worker
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .is_finished());
+        healthy.command(Command::Replace).await;
+        healthy.released().await;
+        assert_eq!(healthy.grant.log.closes.get(), 1);
+        healthy.deliver(15).await;
+        healthy.command(Command::Cancel).await;
+        healthy.grant.join_worker().await;
+        assert_eq!(healthy.grant.log.closes.get(), 2);
+        assert_eq!(healthy.grant.log.cancels.get(), 3);
         healthy.finish().await;
         drop(peer_tx);
         check_exit("healthy", &peer).await?;

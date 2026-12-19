@@ -2,7 +2,7 @@
 use crate::{
     lifecycle_capnp::{control, Command},
     pressure_capnp::{ack_consumer, ack_subscriber},
-    topic_capnp::frame,
+    topic_capnp::{frame, subscription},
 };
 use futures::channel::oneshot;
 use membrane::{call_failure_code, membrane_with_guarded_handoff, CallFailureCode, MethodProfile};
@@ -31,6 +31,28 @@ impl ack_consumer::Server<frame::Owned> for Sink {
     }
 }
 
+async fn subscribe(
+    topic: &ack_subscriber::Client<frame::Owned>,
+    control: &control::Client,
+) -> capnp::Result<(subscription::Client, oneshot::Receiver<()>)> {
+    let (lifetime, released) = oneshot::channel();
+    let callback: ack_consumer::Client<frame::Owned> = capnp_rpc::new_client(Sink {
+        control: control.clone(),
+        _lifetime: lifetime,
+    });
+    let policy = MethodProfile::new()
+        .allow_method(ack_consumer::Client::<frame::Owned>::consume_request)
+        .unwrap()
+        .build();
+    let mut request = topic.subscribe_request();
+    request
+        .get()
+        .set_consumer(membrane_with_guarded_handoff(callback, Rc::new(policy)));
+    // No response or pipeline may retain the returned handle.
+    let handle = request.send().promise.await?.get()?.get_subscription()?;
+    Ok((handle, released))
+}
+
 pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
     loop {
         let response = membrane.graft_request().send().promise.await?;
@@ -40,21 +62,8 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
         }
         let topic: ack_subscriber::Client<frame::Owned> = system::get_extra(&extras, "topic")?;
         let control: control::Client = system::get_extra(&extras, "control")?;
-        let (lifetime, mut released) = oneshot::channel();
-        let callback: ack_consumer::Client<frame::Owned> = capnp_rpc::new_client(Sink {
-            control: control.clone(),
-            _lifetime: lifetime,
-        });
-        let policy = MethodProfile::new()
-            .allow_method(ack_consumer::Client::<frame::Owned>::consume_request)
-            .unwrap()
-            .build();
-        let mut request = topic.subscribe_request();
-        request
-            .get()
-            .set_consumer(membrane_with_guarded_handoff(callback, Rc::new(policy)));
-        // No response or pipeline may retain the returned handle.
-        let mut handle = Some(request.send().promise.await?.get()?.get_subscription()?);
+        let (first, mut released) = subscribe(&topic, &control).await?;
+        let mut handle = Some(first);
         let mut alias = handle.clone();
         loop {
             let response = control.next_request().send().promise.await?;
@@ -97,6 +106,15 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
                     assert_eq!(call_failure_code(&err), Some(expected), "{err}");
                 }
                 Command::CheckReleased => assert!((&mut released).await.is_err()),
+                Command::Replace => {
+                    let (next, lifetime) = subscribe(&topic, &control).await?;
+                    // Exercise both cancel and final release of the old
+                    // handle while its replacement is active.
+                    let old = handle.replace(next).unwrap();
+                    old.cancel_request().send().promise.await?;
+                    drop(alias.take());
+                    released = lifetime;
+                }
                 Command::Finish => break,
                 Command::Exit => return Ok(()),
             }

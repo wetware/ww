@@ -1,6 +1,6 @@
 # Checkpoint 4 · Callback pressure across ordinary P3 Cells
 
-**Recommendation for review.** Use best-effort delivery, independent FIFO
+**Ratified delivery semantics.** Use best-effort delivery, independent FIFO
 queues and ordinary `consume(T) -> ()` with one outstanding call per subscriber.
 Return success after the Cell handles the message. Do not retry automatically.
 A successful response frees the worker to dispatch again. A publisher cannot
@@ -24,10 +24,12 @@ TOPIC_ACK_FIRST=1 make -f Makefile -f tests/fixtures/topic/probe.mk topic-pressu
 ```
 
 Each command runs 26 trials. Lines beginning with `pressure ` contain a
-header and one row per subscriber per trial. The tests assert counts,
+header and one row per subscriber per trial. The lifecycle test also runs under this filter and emits no measurement rows.
+The tests assert counts,
 contents and order independently of elapsed time. The existing harness
 timeout detects hangs. There are no sleeps or throughput thresholds.
 
+The [recorded rows](checkpoint4.csv) come from checkpoint 4 at `99871a0e`.
 The measurements below use three repetitions of the command pair on one
 Apple M5 Max, macOS arm64, Rust 1.99.1, the unoptimized host test profile
 and the release P3 component. The six runs alternate which mode runs first.
@@ -148,5 +150,5 @@ budget across P3. The 256-byte run ended before exhausting that credit.
 Reconsider streaming if a credit mechanism can enforce the same outstanding
 operation and byte limits across P3 while retaining the throughput advantage.
 This experiment assumes cooperating Cells. A Cell can acknowledge early.
-Active cancellation with work pending, Cell exit, epoch retirement and
-cleanup after transport failure remain for checkpoint 5.
+See [checkpoint 5](lifecycle.md) for cancellation, Cell exit, epoch
+retirement and cleanup after transport failure.

@@ -230,8 +230,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Test experimental in-memory Topic capabilities with ordinary Rust Cells.
   The fixture checks ordered delivery, cancellation, delegation and independent
-  revocation for same-name topics. It compares streaming and acknowledged
-  callbacks under overload with bounded per-subscriber queues
+  revocation for same-name topics ([#1075](https://github.com/wetware/ww/issues/1075)).
+
+- Compare streaming and acknowledged Topic callbacks under overload.
+  Test bounded queues, cancellation races and subscription cleanup on
+  Cell exit, disconnection, revocation and epoch retirement in the P3 fixture
   ([#1075](https://github.com/wetware/ww/issues/1075)).
 
 - Add `AuthPolicy.authorize` and a typed `UserId` to the Cap’n Proto schema.

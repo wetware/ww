@@ -10,6 +10,7 @@ enum Command {
   checkReleased @5;
   finish @6;
   exit @7;
+  replace @8;
 }
 
 interface Control {
