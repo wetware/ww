@@ -43,7 +43,7 @@ impl EpochGuard {
     ///
     /// Embedders and tests can use this guard when no live epoch sender exists.
     /// Production `ww` hosts always use the ordinary watch channel seeded at
-    /// epoch zero; without Stem, that channel does not advance.
+    /// epoch zero. PID0 retirement advances it even without a Stem.
     pub fn fixed(epoch: Epoch) -> Self {
         let issued_seq = epoch.seq;
         let (_sender, receiver) = watch::channel(epoch);

@@ -12,6 +12,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Require PID0 to register a policy before the Host reports readiness when
+  the effective FHS contains `/boot/auth.wasm`. The Host then gates the
+  user Terminal and command listener on readiness. Each retains its own
+  authorization policy. Stock PID0 cannot launch the policy yet, so leave
+  the file absent to retain existing boot behavior.
+
+- Revoke epoch-scoped grants when PID0 exits or the Host cancels supervision.
+  Pending logins cannot commit after retirement. Late cleanup leaves the next
+  generation's grants intact.
+
 - Update the Cell engine to Wasmtime 48.0.11 LTS and its component, compiler,
   filesystem and fuel-accounting fixes. Recompile cached guest code on upgrade.
 

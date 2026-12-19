@@ -42,6 +42,15 @@ fn main() {
         println!("cargo:rerun-if-changed={}", greeter_schema.display());
     }
 
+    println!("cargo:rerun-if-changed=src/kernel/registration.capnp");
+    capnpc::CompilerCommand::new()
+        .src_prefix("src/kernel")
+        .import_path("capnp")
+        .crate_provides("authority", [0xbf5147b78c0e6a2f])
+        .file("src/kernel/registration.capnp")
+        .run()
+        .expect("compile private PID0 registration schema");
+
     let policy_fixture = manifest_path.join("tests/fixtures/policy-cell");
     let schema = policy_fixture.join("fixture.capnp");
     if schema.exists() {

@@ -91,9 +91,14 @@ impl Image {
         let policy = blocks.file(&wasm);
         let users = blocks.file(&config);
         let setting = blocks.file(mode.as_bytes());
-        let bin = blocks.node(&[("policy.wasm", policy)], &[8, 1]);
+        let kernel = blocks.file(&std::fs::read("target/policy-cell/kernel.wasm")?);
+        let boot = if mode == "absent" {
+            blocks.node(&[("kernel.wasm", kernel)], &[8, 1])
+        } else {
+            blocks.node(&[("auth.wasm", policy), ("kernel.wasm", kernel)], &[8, 1])
+        };
         let etc = blocks.node(&[("mode", setting), ("users", users)], &[8, 1]);
-        let (root, _) = blocks.node(&[("bin", bin), ("etc", etc)], &[8, 1]);
+        let (root, _) = blocks.node(&[("boot", boot), ("etc", etc)], &[8, 1]);
         let sizes = [
             (policy.0.to_string(), wasm.len()),
             (users.0.to_string(), config.len()),
