@@ -223,6 +223,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Preserve the administrative `UserId` of privately issued execution grants
+  through `Runtime.load`, `Executor.withLimits` and spawn. Grants can share
+  compiled code while retaining separate fuel limits. Existing public
+  constructors still issue unattributed grants ([#926](https://github.com/wetware/ww/issues/926)).
+
 - Test experimental in-memory Topic capabilities with ordinary Rust Cells.
   The fixture checks ordered delivery, cancellation, delegation and independent
   revocation for same-name topics. It compares streaming and acknowledged
