@@ -13,6 +13,7 @@ use system_capnp::{executor, process};
 pub(super) struct Launch {
     owner: Option<UserId>,
     compiled: Option<std::ops::Range<*const u8>>,
+    termination: tokio::sync::watch::Receiver<bool>,
     cleanup: rpc::CleanupObserver,
     at_cleanup: oneshot::Receiver<Option<UserId>>,
 }
@@ -34,6 +35,7 @@ pub(super) fn observe(
         Launch {
             owner: lifecycle.administrative_owner,
             compiled: image.component.as_ref().map(|c| c.image_range()),
+            termination: lifecycle.kill_rx.clone(),
             cleanup,
             at_cleanup,
         },
@@ -260,6 +262,26 @@ mod delegation {
         }
     }
 
+    async fn spawn_from_view(
+        view: &executor::Client,
+        child: &system_capnp::membrane::Client,
+    ) -> process::Client {
+        // Dispatch both calls before awaiting either result. For a promised
+        // Executor both calls therefore target the unresolved pipeline.
+        let denied = view.bytecode_cid_request().send();
+        let process = spawn(view, child, Policy::Omitted, false).await.unwrap();
+        let error = denied
+            .promise
+            .await
+            .err()
+            .expect("bytecodeCid stays withheld");
+        assert_eq!(
+            denied_method_key(&error),
+            Some((executor::Client::TYPE_ID, 1))
+        );
+        process
+    }
+
     async fn service_spawn(
         grant: &executor::Client,
         child: &system_capnp::membrane::Client,
@@ -267,23 +289,36 @@ mod delegation {
     ) -> (process::Client, Launch) {
         // A larger request cannot undo the grant's per-epoch ceiling.
         let mut observed = observe_next();
+        let mut request = grant.with_limits_request();
+        request.get().init_per_epoch().set_restrict_to(u64::MAX);
+        let pending = request.send();
         let process = if pipelined {
-            let mut request = grant.with_limits_request();
-            request.get().init_per_epoch().set_restrict_to(u64::MAX);
-            let pending = request.send();
-            let promised = pending.pipeline.get_executor();
-            let process = spawn(&promised, child, Policy::Omitted, false)
-                .await
-                .unwrap();
+            let process = spawn_from_view(&pending.pipeline.get_executor(), child).await;
             pending.promise.await.unwrap();
             process
         } else {
-            let resolved = derive(grant, None, Some(u64::MAX)).await.unwrap();
-            spawn(&resolved, child, Policy::Omitted, false)
-                .await
-                .unwrap()
+            let response = pending.promise.await.unwrap();
+            spawn_from_view(&response.get().unwrap().get_executor().unwrap(), child).await
         };
+        drop(check_process_access(&process).await);
         (process, observed.try_recv().unwrap())
+    }
+
+    async fn check_process_access(process: &process::Client) -> system_capnp::byte_stream::Client {
+        let response = process.stdout_request().send().promise.await.unwrap();
+        let stream = response.get().unwrap().get_stream().unwrap();
+        let denied = process
+            .kill_request()
+            .send()
+            .promise
+            .await
+            .err()
+            .expect("kill stays withheld");
+        assert_eq!(
+            denied_method_key(&denied),
+            Some((process::Client::TYPE_ID, 5))
+        );
+        stream
     }
 
     async fn exercise(pipeline_alice: bool) {
@@ -321,7 +356,7 @@ mod delegation {
         .await;
 
         let child = authority::membrane_client(guard.receiver.clone(), service.to_bytes());
-        let (process, first) = service_spawn(&grants.delegated, &child, pipeline_alice).await;
+        let (process, mut first) = service_spawn(&grants.delegated, &child, pipeline_alice).await;
         assert_eq!(first.owner, Some(alice));
         fuel.wait_for_suspension(1).await;
         let (own, own_launch) = service_spawn(&grants.own, &child, !pipeline_alice).await;
@@ -335,35 +370,24 @@ mod delegation {
         let anchor = RemoteProcessOwner::new();
         let retained = anchor.acquire(process.clone()).await;
         drop(process);
-        let stream = retained
-            .stdout_request()
-            .send()
-            .promise
-            .await
-            .unwrap()
-            .get()
-            .unwrap()
-            .get_stream()
-            .unwrap();
-        let denied = retained
-            .kill_request()
-            .send()
-            .promise
-            .await
-            .err()
-            .expect("kill stays withheld after handoff");
-        assert_eq!(
-            denied_method_key(&denied),
-            Some((process::Client::TYPE_ID, 5))
-        );
+        let stream = check_process_access(&retained).await;
+        assert!(!*first.termination.borrow());
         assert_eq!(first.cleanup.state(), rpc::CleanupState::Running);
         assert_eq!(second.cleanup.state(), rpc::CleanupState::Running);
 
         // Only the stand-in still owns Alice's child. A stream cannot keep it alive.
         drop(retained);
+        // Final Release requests termination. Only the lifecycle can certify cleanup.
+        first
+            .termination
+            .wait_for(|requested| *requested)
+            .await
+            .unwrap();
         assert_eq!(first.cleanup.wait().await, Ok(137));
         assert_eq!(first.at_cleanup.await.unwrap(), Some(alice));
         drop(stream);
+        assert!(!*second.termination.borrow());
+        assert!(!*own_launch.termination.borrow());
         assert_eq!(second.cleanup.state(), rpc::CleanupState::Running);
         assert_eq!(own_launch.cleanup.state(), rpc::CleanupState::Running);
         publisher.tick();
