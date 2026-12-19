@@ -419,6 +419,8 @@ struct OwnedChildLifecycle {
         expect(dead_code, reason = "no production attribution reader yet")
     )]
     administrative_owner: Option<UserId>,
+    #[cfg(test)]
+    owner_at_cleanup: Option<oneshot::Sender<Option<UserId>>>,
     proc: Option<Proc>,
     initialized: Option<oneshot::Sender<()>>,
     effects: CellEffects,
@@ -532,6 +534,10 @@ impl OwnedChildLifecycle {
         if filesystem_completed && auxiliary_terminalization_completed && effects_result.is_ok() {
             if let Some(cleanup) = self.cleanup.take() {
                 cleanup.cleaned(exit_code);
+                #[cfg(test)]
+                if let Some(tx) = self.owner_at_cleanup.take() {
+                    let _ = tx.send(self.administrative_owner);
+                }
             }
         }
         // A worker lost before its terminal return cannot certify
@@ -802,6 +808,8 @@ impl system_capnp::executor::Server for ExecutorImpl {
             };
             let lifecycle = OwnedChildLifecycle {
                 administrative_owner,
+                #[cfg(test)]
+                owner_at_cleanup: None,
                 proc: Some(proc),
                 initialized,
                 effects,
@@ -814,7 +822,9 @@ impl system_capnp::executor::Server for ExecutorImpl {
                 cleanup: Some(cleanup),
             };
             #[cfg(test)]
-            let observation = ownership_tests::observe(&lifecycle, &image, observed_cleanup);
+            let mut lifecycle = lifecycle;
+            #[cfg(test)]
+            let observation = ownership_tests::observe(&mut lifecycle, &image, observed_cleanup);
             let lifecycle_task = tokio::task::spawn_local(lifecycle.run().instrument(child_span));
             let handoff = SpawnHandoffGuard::new(lifecycle_task.abort_handle(), terminate);
 
@@ -1418,6 +1428,7 @@ mod tests {
         (
             OwnedChildLifecycle {
                 administrative_owner: None,
+                owner_at_cleanup: None,
                 // Tests that exercise guest ownership supply their prepared Proc.
                 proc: None,
                 initialized: None,
@@ -1463,6 +1474,7 @@ mod tests {
 
         drop(OwnedChildLifecycle {
             administrative_owner: None,
+            owner_at_cleanup: None,
             proc: None,
             initialized: None,
             effects: OutboundRegistry::default().register().unwrap(),
@@ -1872,7 +1884,7 @@ mod tests {
         }
     }
 
-    struct RemoteProcessOwner {
+    pub(super) struct RemoteProcessOwner {
         server: ManagedRpc,
         _client: ManagedRpc,
         exports: Rc<RefCell<Option<system_capnp::process::Client>>>,
@@ -1881,7 +1893,7 @@ mod tests {
     }
 
     impl RemoteProcessOwner {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork};
             use rpc::managed_rpc::ManagedRpcSystem as RpcSystem;
             use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -1926,7 +1938,7 @@ mod tests {
             }
         }
 
-        async fn acquire(
+        pub(super) async fn acquire(
             &self,
             process: system_capnp::process::Client,
         ) -> system_capnp::process::Client {
@@ -2010,6 +2022,7 @@ mod tests {
                 let owner = tokio::task::spawn_local(
                     OwnedChildLifecycle {
                         administrative_owner: None,
+                        owner_at_cleanup: None,
                         proc: Some(proc),
                         initialized: None,
                         effects: OutboundRegistry::default().register().unwrap(),
