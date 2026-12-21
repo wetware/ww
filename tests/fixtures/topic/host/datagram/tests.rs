@@ -283,6 +283,47 @@ async fn bounded_fanout_and_independent_revocation() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn sink_grant_selects_the_generation_independently_of_reception() {
+    check(async |executor| {
+        let recorder = recorder();
+        let epoch = EpochGuard::fixed(Epoch::zero());
+        let ingress = Host::new(epoch.clone(), recorder.clone())?;
+        let destination = Host::new(epoch, recorder.clone())?;
+        // Deliberately cross the grants on overlapping links. The operator
+        // selects the nomination scope when delegating the sink.
+        let listener = Listener::start(&executor, &ingress, Some(destination.sink().0)).await?;
+        ingress.send(1).await?;
+        listener.receive(1, SOURCE).await;
+        listener.report(true).await;
+        {
+            let records = recorder.records.borrow();
+            assert_eq!(records.len(), 1);
+            assert!(Rc::ptr_eq(
+                &records[0].interface,
+                &destination.scope.interface
+            ));
+            assert!(!Rc::ptr_eq(&records[0].interface, &ingress.scope.interface));
+        }
+
+        // Retire only the sink's generation during the next callback.
+        // The live Topic cannot supply a fallback destination.
+        ingress.send(2).await?;
+        listener.receive(2, SOURCE).await;
+        destination.retire().await;
+        listener.report(false).await;
+        ingress.send(3).await?;
+        listener.receive(3, SOURCE).await;
+        listener.report(false).await;
+        assert_eq!(recorder.attempts.get(), (0, 1));
+        assert_eq!(recorder.records.borrow().len(), 1);
+        listener.probe.exit().await?;
+        ingress.retire().await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn same_name_generation_reuse_and_epoch_retirement() {
     check(async |executor| {
         let recorder = recorder();
@@ -387,7 +428,19 @@ async fn address_eligibility_and_aggregate_limits() {
                 ..packet()
             },
             Packet {
+                destination: Some(SocketAddrV4::new(*GROUP.ip(), GROUP.port() + 1)),
+                ..packet()
+            },
+            Packet {
+                destination: Some(SocketAddrV4::new(Ipv4Addr::new(239, 1, 2, 4), GROUP.port())),
+                ..packet()
+            },
+            Packet {
                 source: None,
+                ..packet()
+            },
+            Packet {
+                source: Some(SocketAddrV4::new(*SOURCE.ip(), 0)),
                 ..packet()
             },
             Packet {

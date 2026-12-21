@@ -33,6 +33,12 @@ the same subnet, local address, index and Topic name. Operators must
 trust holders of this grant to select appropriate hints. Revoking the
 Topic alone leaves nomination authority intact.
 
+The provisioner pairs both grants with the same generation for stock
+discovery. The fixture also deliberately gives a Cell a Topic on link A
+and a sink on link B. A nomination from that Cell uses B. Retiring B
+rejects further nominations while A keeps delivering datagrams. The Host
+cannot infer the sink scope from the source IP or the Topic reference.
+
 ## Host model and lifetime
 
 The [Host fixture](host/datagram.rs) accepts controlled receive events.
@@ -80,7 +86,7 @@ and Wasm memory.
 ## Qualification
 
 Run the [fixture commands](README.md) with the pinned P3 toolchain.
-The `topic-fanout` target includes five [Datagram tests](host/datagram/tests.rs).
+The `topic-fanout` target includes six [Datagram tests](host/datagram/tests.rs).
 For a focused rerun after `topic-probe` with the default target directory, use
 
 ```sh
@@ -94,17 +100,32 @@ overload and revocation. The native harness also calls retained grants
 directly to check policy failures and exact retirement errors. RPC barriers
 control callback progress. The harness advances the submission clock.
 
-## Proposed amendments to [#1043](https://github.com/wetware/ww/issues/1043)
-
-- Identify the supervised discovery Cell as an operator-selected system
-  application trusted to interpret traffic and nominate peers.
-- Replace the source-bound proof requirement with ordinary UDP source
-  metadata and a separately delegated, generation-scoped candidate sink.
-  Require the Host to reject stale grants and ineligible destinations.
-- Assign source-IP selection from advertisements to the default Cell.
-  Preserve the ban on address-range probing. The Host must independently
-  bound nominations and retain scheduling, authentication, protocol
-  compatibility, PeerStore admission and expiry.
-
 The fixture uses no sockets. Physical multicast, actual dialing, Survey,
 PeerStore changes, activation and disconnected-LAN qualification remain open.
+
+## Ratified decisions for later [#1043](https://github.com/wetware/ww/issues/1043) checkpoints
+
+These decisions describe future stock behavior. The fixture uses its own
+controlled group and does not read startup configuration.
+
+- Run the operator-selected discovery Cell from `/boot/discovery.wasm`.
+  If the executable is absent, stock discovery stays disabled.
+- Resolve the multicast endpoint in descending precedence. An explicit
+  `--discover` value overrides `WW_DISCOVER`. The default is
+  `228.8.8.8:8822`. PID0 passes the effective value to the Cell as
+  `WW_DISCOVER` in its environment. The environment value describes the
+  endpoint. Only the delegated Topic authorizes communication.
+- Set the outgoing UDP multicast TTL to 1. Bind reception and egress to
+  the selected interface generation.
+- The stock Cell derives the candidate IP from the datagram source and
+  proposes the advertised TCP port. It must not probe address ranges.
+  The Host retains scheduling, authentication, protocol compatibility
+  checks, bounded PeerStore admission and expiry.
+
+**Intentional RFC 5771 deviation.** The default honors
+[Go Circuit's discovery endpoint](https://github.com/gocircuit/circuit/blob/master/cmd/circuit/main.go#L82).
+[IANA reserves 225.0.0.0 through 231.255.255.255](https://www.iana.org/assignments/multicast-addresses/multicast-addresses.xhtml).
+[RFC 5771 §13](https://www.rfc-editor.org/rfc/rfc5771.html#section-13)
+prohibits applications from using those addresses. TTL 1 limits forwarding
+but does not change the reservation or prevent conflicts on the LAN.
+Operators can override the default with a site-selected multicast endpoint.
