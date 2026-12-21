@@ -1,6 +1,6 @@
 # Put a file back together
 
-*Glia parses your edits. A local teaching evaluator runs them with simulated services. It doesn’t check types or effects statically.*
+*In editable exercises, Glia parses your edits. A local teaching evaluator runs them with simulated services. It doesn’t check types or effects statically.*
 
 ## 11. The missing middle
 
@@ -31,7 +31,420 @@ Before we fix that, let's give the order a single home.
 
 ## 12. Follow the list
 
-If we write the order once, we can walk it to play the recording, count pieces or plan a download. Here's a fixed four-position manifest expressed as a function. It accepts a step to perform and a starting value.
+**R3 preview.** The library names and signatures are provisional. The examples show intended behavior and haven’t been verified with an installed release. The notebook’s Run buttons use a smaller teaching language. The following shell session is a walkthrough.
+
+Start with `ww glia shell`. Enter one definition or expression at a time and keep the session open. We’ll use string labels for the blocks so you can tell a block’s name from its contents.
+
+Our recording has four pieces. Let’s write down the order in which they play.
+
+```
+let recording = ["A", "B", "A", "C"]
+```
+
+How many pieces are there?
+
+```
+recording | List::length
+```
+
+Expected result
+
+```
+4
+```
+
+What order would we hear the notes in if we played it backwards?
+
+```
+let backwards = recording | List::reverse
+backwards
+```
+
+Expected result
+
+```
+["C", "A", "B", "A"]
+```
+
+And what happened to the original?
+
+```
+recording
+```
+
+Expected result
+
+```
+["A", "B", "A", "C"]
+```
+
+It’s still there.
+
+Glia’s lists are *immutable*. Reversing a list gives you a new list. You’re free to keep using either one.
+
+**Try it.** Reverse `backwards`. Is the result equal to `recording`?
+
+```
+let restored = backwards | List::reverse
+restored == recording
+```
+
+The two lists have the same elements in the same order, so the answer is `true`.
+
+Let’s give the recording a short introduction. Put one more C at the front.
+
+```
+let extended = ["C", ..recording]
+extended
+```
+
+Expected result
+
+```
+["C", "A", "B", "A", "C"]
+```
+
+The two dots bring in the rest of the list. We’ll stick with the original recording for now.
+
+### Which pieces are missing?
+
+A, B and C are labels. Each stands for one byte in our tiny recording. A holds 8, B holds 16 and C holds 32.
+
+We’ve already downloaded A and C. Let’s keep them in a *map* so we can look up a byte by its label.
+
+```
+let cached = {"A": 8, "C": 32}
+cached | Map::get "A"
+```
+
+Expected result
+
+```
+Some 8
+```
+
+What happens if we ask for B?
+
+```
+cached | Map::get "B"
+```
+
+Expected result
+
+```
+None
+```
+
+We know B is missing from this copy. We haven’t asked a single peer.
+
+Let’s check the entire recording. First give the question a name.
+
+```
+let missing cache id =
+  match Map::get id cache {
+    case None -> true
+    case Some _ -> false
+  }
+```
+
+The underscore means we don’t need the byte itself. We only care whether we have it.
+
+```
+recording | List::filter (missing cached)
+```
+
+Expected result
+
+```
+["B"]
+```
+
+Read the bar as “then.” Start with the recording, then keep the pieces missing from the cache. Giving `missing` just the cache leaves a function waiting for a label. The filter supplies those labels one at a time.
+
+**Try it.** Which labels would you get with only C in the cache?
+
+```
+recording | List::filter (missing {"C": 32})
+```
+
+You get `["A", "B", "A"]`. The two A’s are two places in the song. Downloading A once would fill both.
+
+### Keep both versions
+
+A peer named Jo sends us B. For now, assume we’ve checked the byte.
+
+```
+let complete = cached | Map::insert "B" 16
+complete | Map::get "B"
+```
+
+Expected result
+
+```
+Some 16
+```
+
+Ask the same question about the original cache.
+
+```
+cached | Map::get "B"
+```
+
+Expected result
+
+```
+None
+```
+
+Now suppose we decide to throw away our copy of A and fetch it again. Go back to the original cache and make a different change.
+
+```
+let retry = cached | Map::remove "A"
+
+let needed cache =
+  recording | List::filter (missing cache)
+```
+
+Try these at the same prompt, one line at a time.
+
+| Expression | Pieces still needed |
+|---|---|
+| `needed cached` | `["B"]` |
+| `needed complete` | `[]` |
+| `needed retry` | `["A", "B", "A"]` |
+
+You can keep working from any of the three versions. [How do they share data?](/docs/explanation/#why-keep-the-old-version) That’s what *persistent* means here. Versions can share unchanged parts in memory. Keeping a second version doesn’t save anything to disk.
+
+**Try it.** Make `retry` from `complete` instead. Which label drops out of the list of missing pieces?
+
+### Put the pieces in order
+
+Let’s look up every label in playback order.
+
+```
+let assemble cache =
+  recording | List::map (func id -> Map::get id cache)
+
+assemble cached
+```
+
+Expected result
+
+```
+[Some 8, None, Some 8, Some 32]
+```
+
+There’s the gap. It’s exactly where the second note should be.
+
+```
+assemble complete
+```
+
+Expected result
+
+```
+[Some 8, Some 16, Some 8, Some 32]
+```
+
+A filter can drop a position. A successful map produces one answer for every position. That’s why we used a filter to plan the download and a map to assemble the song.
+
+Playback order comes from the list. You can build the cache in a different order and get the same recording.
+
+```
+let fromLee = {"C": 32, "B": 16, "A": 8}
+fromLee == complete
+```
+
+Expected result
+
+```
+true
+```
+
+### Count the repeats
+
+A plays twice. We’d like to know how often each block plays, even in a recording with thousands of pieces.
+
+Start with a single count. If we’ve never seen the block, give it a count of one. Otherwise, add one.
+
+```
+let increment previous =
+  match previous {
+    case None -> Some 1
+    case Some n -> Some (n + 1)
+  }
+```
+
+Try `increment None` and `increment (Some 1)`. You should see `Some 1` and `Some 2`.
+
+Now give that function to [Map::update](/docs/reference/api/#mapupdate).
+
+```
+let count counts id =
+  counts | Map::update id increment
+
+let once = count {} "A"
+let twice = count once "A"
+twice | Map::get "A"
+```
+
+Expected result
+
+```
+Some 2
+```
+
+We keep passing the new table into the next call. A *fold* does that for us.
+
+```
+let frequencies items =
+  items | List::fold {} count
+
+let plays = frequencies recording
+```
+
+Here’s what the first three calls to `count` do. Read down the rows.
+
+| Next label | Count of A | Count of B |
+|---|---:|---:|
+| A | 1 | — |
+| B | 1 | 1 |
+| A | 2 | 1 |
+
+The table carried from one call to the next is the *accumulator*. It’s the first argument to `count`. The next label is the second.
+
+**Try it.** How many times does C play in the longer version?
+
+```
+frequencies extended | Map::get "C"
+```
+
+You should get `Some 2`. Try the same expression with `recording`. You still have both versions.
+
+### Stop at the first gap
+
+Suppose the player wants to start as soon as possible. Which missing piece should it ask for first?
+
+```
+let firstMissing cache items =
+  let check soFar id =
+    if missing cache id then Stop (Some id)
+    else Continue soFar
+  in
+  items | List::fold_until None check
+```
+
+```
+firstMissing cached recording
+```
+
+Expected result
+
+```
+Some "B"
+```
+
+A is present, so the search continues. B is missing, so the search stops. The second A and the final C never reach `check`.
+
+**Predict it.** What will `firstMissing complete recording` return? What about `firstMissing cached []`?
+
+Both return `None`. Neither search found a gap.
+
+### When a lookup fails
+
+The map in memory can tell you that B is absent. What if the machine you’re asking goes offline?
+
+Imagine a reader called `lookup` that’s been given permission to ask a peer for a block. It returns an optional byte. It can also report a typed failure if the request times out. This reader is part of the exercise scenario.
+
+Suppose A is available, B times out and C is available. You can give up on the batch at the first failure.
+
+```
+attempt (List::map lookup recording)
+```
+
+The result is an error. The second A and the final C are never requested.
+
+Or keep an outcome for each position.
+
+```
+recording | List::map (func id -> attempt (lookup id))
+```
+
+| Position | Outcome |
+|---|---|
+| A | Received 8 |
+| B | Request timed out |
+| A | Received 8 again |
+| C | Received 32 |
+
+The difference is where you put `attempt`. Around the whole traversal, it catches the failure after the traversal stops. Inside the callback, it turns each typed failure into a value the list can hold.
+
+A peer that answers “I don’t have B” gives you a successful lookup with no value, `Ok None`. A timeout leaves the question open.
+
+**Try thinking like the downloader.** Which version lets you retry just the failed requests?
+
+### Take it with you
+
+*R3 preview · Installed workflow, pending verification.*
+
+The body of `frequencies` knows nothing about music. Try it on a list of peers who sent us blocks.
+
+```
+let senders = ["jo", "mina", "jo"]
+frequencies senders | Map::get "jo"
+```
+
+Expected result
+
+```
+Some 2
+```
+
+Let’s keep that computation. Save the following as **hello.glia**. The first three definitions are the ones you used at the prompt. The file includes them so it can start in a fresh process.
+
+```
+let increment previous =
+  match previous {
+    case None -> Some 1
+    case Some n -> Some (n + 1)
+  }
+
+let count counts id =
+  counts | Map::update id increment
+
+let frequencies items =
+  items | List::fold {} count
+
+let main () =
+  let senders = ["jo", "mina", "jo"] in
+  let totals = frequencies senders in
+  match Map::get "jo" totals {
+    case Some n -> IO::println stdout f"Blocks from Jo: {n}"
+    case None -> IO::println stdout "No blocks from Jo."
+  }
+```
+
+Back in your terminal, run the file.
+
+```sh
+ww run hello.glia
+```
+
+Expected result
+
+```
+Blocks from Jo: 2
+```
+
+Remove both occurrences of `"jo"`, save and run the same command again. You should see `No blocks from Jo.`
+
+The file uses the installed Wetware toolchain. You need permission to compile it and separate permission to run the result. The command writes to the output it receives. You only need an explicit build when you want a component to keep or share.
+
+Use the same counting function to [count words from a pipe](/docs/how-to/#count-words-from-a-pipe).
+
+### Try a fold in the notebook
+
+Back in the teaching language, you can see each of the four calls written out. Here we use the expected bytes themselves as the identifiers again. The notebook starts fresh.
 
 ```glia example=28 mode=f scenario=normal input=
 let walk step seed =
@@ -49,11 +462,7 @@ let results = (walk count 0, walk sum 0)
 
 Follow the count by hand. The first step receives 0 and 8. It returns 1. The next step receives 1 and 16. Nothing in `walk` knows whether we're counting positions or adding numbers. The value carried from step to step is an **accumulator**.
 
-This pattern is a **fold**. You met its relative `Option::fold` when you needed to handle zero or one value. Here there are exactly four. With a recursive list we'd stop at the empty list and otherwise process the first element before walking the rest. The first-command grammar doesn't give us general pattern matching yet, so we'll keep the four steps explicit.
-
 **Try it.** Change the starting count to 10. Now change the repeated 8 to 16. Which result changes? The sum is a useful check on your arithmetic, but swapping two values won't change it. It cannot verify the recording.
-
-Here's another useful trick. Read the value on the right of each local binding before reading its name. The names record our progress through the manifest, not the contents of the blocks.
 
 ## 13. Can we trust this piece?
 

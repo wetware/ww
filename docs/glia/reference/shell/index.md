@@ -1,6 +1,6 @@
 # Shell
 
-The planned installed shell starts with `ww shell`. A session keeps bindings between phrases. In the [browser exercise](/play/), only the guided examples work. In the reference and course, each Run starts fresh.
+The planned installed shell starts with `ww glia shell` (or `glia shell` through the installed shim). A session keeps bindings between phrases. In the [browser exercise](/play/), only the guided examples work. In the reference and course, each notebook Run starts fresh. See [the collections walkthrough](/docs/tutorials/files/#12-follow-the-list) for a session that keeps earlier versions of a map.
 
 ## Phrases
 
