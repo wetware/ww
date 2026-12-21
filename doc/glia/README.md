@@ -81,11 +81,15 @@ Execution and network operations require explicitly granted object capabilities.
 
 ## Maps and lifetime
 
+See [persistent collections](language-design.md#persistent-collections) for equality and traversal and the [R3 library](language-design.md#r3-library) for callback semantics.
+
 A resident immutable `Map` supports pure lookup. A lookup in a `SharedMap` may resolve shared blocks using explicit authority. A missing key and an unavailable block are distinct outcomes. Materialization can fail while obtaining data. Successful materialization produces a resident value whose subsequent lookups require no resolver reads.
 
 A CID identifies content. Retention during handoff, remote availability, and release of references require explicit protocols or agreements. A local heap layout, an external calling convention, and a canonical encoding of stored blocks serve different consumers. The language does not identify them. The one-machine shared-map experiment provides no cross-host retention guarantee.
 
 ## Interactive phrases
+
+The [submission rules](frontend-contract.md#interactive-submission) distinguish editing from evaluation.
 
 A shell session keeps the environment from each successful phrase. An effectful binding executes once. With a granted worker, `let p = spawn worker` followed by `wait p` observes the process created by that binding. A failed or unauthorized phrase reports a diagnostic and preserves earlier successful bindings. This makes no promise to undo external work that occurred before failure. Each session owns its bindings and handles. Closing the session releases its owned resources through the ordinary capability lifecycle. Interpretation, compilation, and caching must preserve these observations.
 

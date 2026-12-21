@@ -16,6 +16,8 @@ observable expectations and check support separately for each execution path.
 |---|---|
 | Ratified semantics | Preserve this behavior as the feature enters a profile. |
 | Ratified surface | Use these conventions for new examples in the extended language. |
+| R3 library | Provide these facilities in R3. Example names remain subject to the library inventory. |
+| Implementation direction | Prefer this approach for qualification. Keep representation details private. |
 | Proposed clarification | Review the concrete choice and counterexample before relying on it. |
 | Research | Evidence or a separate design decision is still needed. |
 
@@ -60,12 +62,29 @@ requires empty residual effects and permits divergence.
 | An application wants to inspect the outcome | `attempt (lookup k)` produces a result value. |
 | A trap, resource limit or host cancellation interrupts execution | A separate runtime outcome. The typed failure handler cannot turn it into success. |
 
-Failure alternatives compose and stay visible until handled. `attempt` scopes
-evaluation, including failure received after suspension. It removes the
-handled failure alternatives only. Resolution, RPC, suspension, output and
-state effects remain. A signature allowing only resolution still requires
-handling any possible failure. Completed writes persist. Recovery and retries
-are application choices.
+Typed failures propagate automatically and remain visible until handled.
+`attempt (e)` converts success or a typed failure during evaluation of `e`
+to a result. Preserve failure identity and payload. The scope includes
+resumption after suspension but excludes a later invocation of a returned
+function. For selective recovery, match exhaustively and explicitly
+propagate unhandled alternatives. Keep resolution, RPC, suspension, output
+and state effects. A resolution-only signature still requires handling
+possible failures. Completed writes persist. Never retry uncertain effects
+automatically.
+
+Initially support recovery over a closed set of alternatives with a
+provable residual row. Preserve ordinary forwarding of unknown effects.
+General subtraction from open rows remains unqualified.
+
+Infer exact effects per arrow. Preserve the exact scheme on import from
+each pinned library generation. A public declaration can specify a separate
+effect ceiling. Check the bound without narrowing the inferred scheme.
+The implementation must accept every promised callback input and stay
+within the bound for every possible outcome. Initially check ceilings on producer
+stages with closed effect rows. Keep exact row equality and explicit purity requirements. Recheck
+clients on upgrade. Adding a failure within an existing ceiling can
+invalidate an exhaustive match. A ceiling does not replace the exact scheme
+visible to clients or weaken the [row equations](effects.md).
 
 For a sequential traversal, compare these illustrative calls.
 
@@ -95,14 +114,21 @@ answer. These are service semantics under [#873](https://github.com/wetware/ww/i
 
 ### Data and sessions
 
+- Keep integer literal magnitudes exact through contextual range checking.
+  Only the directly applied innermost minus can admit the signed minimum.
+  Default unconstrained integer literals and ordinary integer arithmetic to
+  i32 before generalization or publication. Require explicit conversions
+  between typed values. Type each operation before folding it. Preserve
+  evaluation order and failure sites. At i32, `(2147483647 + 1) / 2` yields
+  `-1073741824`. Reject `2147483648 - 1` at the first literal in that type.
+  Preserve bootstrap conversion behavior. For example, `Byte::of_i32`
+  returns an option.
 - Typed signed i32 addition, subtraction, multiplication and negation wrap.
   Division truncates toward zero. The minimum integer divided by −1 wraps
   to itself. Zero divisors cause typed failure. Checked operations surface
   overflow explicitly.
 - Check structural equality eligibility statically. Reject unsupported
   comparisons, including functions and capabilities nested in products.
-  Immutable resident maps share structure and have pure lookup. Materializing
-  shared data can fail. The resulting resident data needs no resolver.
 - Text is valid UTF-8. Bytes cover all octets. Normalize identifiers to NFC
   for lookup and duplicate checking, retaining original byte spans. Leave
   string contents and binary data unchanged.
@@ -115,9 +141,72 @@ answer. These are service semantics under [#873](https://github.com/wetware/ww/i
   capabilities and closures. Rejecting a phrase discards tentative type and
   effect refinements. Inspection and completion must not evaluate user code.
   Keep prompt input separate from program input. Preserve committed external
-  effects across runtime failure. Hard cancellation of the owner may end the
+  effects across runtime failure. Hard cancellation of the owner ends the
   session. The [session contract](frontend-contract.md) distinguishes check
   rejection from evaluation failure.
+
+### Persistent collections
+
+A resident map supports pure lookup. Use explicit authority for fallible
+`SharedMap` resolution. Preserve the [lifetime and materialization
+boundary](README.md#maps-and-lifetime). Traversing the resident structure
+requires no resolver. A callback can have its own effects.
+
+For a given key domain and compatibility profile, identical key sets yield
+the same traversal sequence on every supported host. Insertion, deletion,
+reinsertion, replacement, associated values and physical layout cannot
+affect that sequence. Changing observable order is a compatibility decision.
+Request a particular sort explicitly. Canonical durable encoding is independent
+of both traversal and memory layout.
+
+String keys compare for equality by their original UTF-8 bytes. For example,
+U+00E9 and U+0065 followed by U+0301 are distinct keys. For equality-eligible
+values, maps are equal exactly when their domains match and corresponding
+values are equal. Check nested eligibility statically and respect opaque
+boundaries. Hash collisions cannot establish equality. Different roots can
+represent equal contents.
+
+### Discard diagnostics
+
+For the [lint policy](https://github.com/wetware/ww/issues/1080), warn by
+default when a discarded application provably supplies too few
+arguments to reach its grouped body. Allow suppression. Keep broader
+discarded-function warnings opt-in. Preserve argument effects. Never
+automatically invoke the function, delete the expression or change spacing.
+
+## R3 library
+
+Provide immutable persistent lists and resident maps. The
+[inventory](https://github.com/wetware/ww/issues/1101) owns public names,
+key domains and profile availability. Share unchanged structure and keep
+earlier versions usable across edits. A stored closure
+or handle retains its identity. Copying a collection grants no additional
+authority. Defer sets and persistent vectors until a workload requires them.
+
+Use strict data-last operations. Each traversal starts afresh. Visit lists
+from the head and maps in [profile order](#persistent-collections). Invoke
+the callback once per visited item. Preserve the order and effects of each
+curried stage. A live stream can defer callbacks until demand and share
+cursor state across aliases.
+
+- Map and filter lists in input order. The proposed iteration helper
+  expects a unit result. Partial application of a traversal does not run
+  its callback. Constructing that callback can itself have effects.
+- A fold takes the step, seed and collection. Pass the accumulator first,
+  then the element or the key and value. Empty input returns the seed.
+  A stopping fold continues with `Continue next` or succeeds immediately
+  with `Stop final`. A returned result value alone does not stop a fold.
+  Escaping typed failure skips the suffix and produces no partial collection.
+  Do not speculate past a stop or fuse passes that change observable effects.
+- `Map::get key entries` returns an option. `Map::update key change entries`
+  invokes `change` exactly once when the update runs, including on absence.
+  Pass `None` on absence and `Some value` on presence. A returned `None`
+  removes the key if present. A returned `Some value` inserts or replaces
+  the associated value.
+  For optional values, `Some None` stores an empty option and remains
+  distinguishable from a missing key. Preserve the previous version and
+  callback effects across suspension. Failure publishes no updated map.
+  Never replay the callback on resumption.
 
 ## Ratified surface
 
@@ -141,7 +230,9 @@ let classify result =
 Use a single forward bar, following UNIX pipelines. Short pipelines stay
 inline. Multiline stages start with the bar. `x | f a | g` evaluates `x`
 once, constructs `f a`, invokes it with the saved value, then evaluates
-and invokes `g`. Preserve the [precedence and effect rules](README.md#forward-application).
+and invokes `g`. In `a || b | f`, apply `f` to the short-circuit result.
+Parenthesize a pipeline result before comparing it.
+Preserve the [precedence and effect rules](README.md#forward-application).
 
 Every match encloses its cases in braces. Indent each `case`. Use `->` for
 arms and `func` bodies. Keep `let ... in`, `if ... then ... else` and
@@ -152,12 +243,13 @@ and short-circuit `&&` and `||`. Keep `::` for module qualification and
 
 ```glia
 map : ('a -> 'b !e) -> list<'a> -> list<'b> !e
+let map visit items = List::map visit items
 ```
 
 Infer by default. Allow separate curried signatures and local annotations
 such as `let increment (x: i32) = x + 1`.
 Use apostrophes for type variables and angle brackets for generic arguments.
-The separate signature for `map` is schematic. It shares the callback's effects with the final invocation.
+The signature for `map` shares the callback's effects with the final invocation.
 Use parentheses to delimit an arrow used as an argument or returned value.
 
 ```glia
@@ -176,7 +268,9 @@ pub type color {
   Blue
 }
 
-pub type opaque port { Port i32 }
+pub type opaque port {
+  Port i32
+}
 alias count = i32
 ```
 
@@ -205,65 +299,94 @@ alias count = i32
   matches only with proof that scope, coverage, evaluation order, diagnostics
   and effects survive. Preserve comments. Leave uncertain cases alone.
 
-## Proposed clarifications
+### Declarations and arrow effects
 
-These choices are ready for review. Each has a small distinguishing test.
-They leave first-command source and the current solver untouched.
+Use the [Rust and LALRPOP parser architecture](parser.md). Select the source
+profile before parsing. The extended rules below leave the bootstrap
+[grammar and tokens](frontend-contract.md#first-command-grammar-866) intact.
+
+- After a complete declaration, `let`, `type`, `record`, `alias` or `pub` can
+  start the next one. Local `let` requires `in`. Only `let rec` introduces a
+  group with `and`. A newline before a pipe, argument or operator allows
+  continuation. Indentation does not determine scope.
+- A bare signature starts at the first significant token of a top-level
+  line. Allow a leading `pub`. Keep the name and single colon on the same
+  line. Distinguish `::` and parenthesized parameter annotations. Require
+  the matching definition immediately afterward, ignoring comments.
+  Check the association after parsing. A trailing signature awaits its
+  definition in the same submission. Reconsider the preceding declaration
+  when editing a boundary. After `let a = f`, a new line starting with `g`
+  can supply an argument until a same-line colon starts a signature.
+- Separate fields and variants implicitly after a complete declaration
+  item. Print one per line. A variant takes at most one payload type.
+  Use a product for multiple components. In `type event { Open Net::peer Closed }`,
+  `Net::peer` is the payload of `Open`. Commas still separate literal entries.
+- Arrows associate to the right. In `a -> b -> c !e` only the second
+  invocation carries the annotation. In `a -> (b -> c !later) !now`,
+  creation has `!now` and invocation has `!later`. Reject `a -> b !e -> c`
+  and suggest grouping the returned arrow. Infer omitted effects. Pin a
+  grouped body after its final parameter. Reject a pin on a parameterless
+  value. In the extended grammar tokenize the bang and name separately.
+  Print them together. In expression position `!pure` negates a value
+  named `pure`.
 
 ### Parsing and formatting
 
-| Source | Proposed reading |
+Keep the original UTF-8 spans, gaps and comments. Parse independently of
+types and resolution. A diagnostic may use inferred facts to explain the
+grouping or suggest an explicit edit. Never reinterpret the source.
+
+| Source | Reading |
 |---|---|
-| `f[0]` and `f [0]` | Index versus application to a list. A postfix bracket must touch its receiver. |
-| `f x[0]` and `(f x)[0]` | Pass an indexed value versus index the result of a call. |
-| `Peer{name: x}` and `Some {"k": x}` | Adjacent capitalized constructor opens a record. A separated map is an argument. |
-| `match None { case None -> 0 case Some x -> x }` | The brace followed by a first `case` opens arms, even after a constructor. Parsing and exhaustiveness are separate checks. |
+| `f[0]` and `f [0]` | Index versus application to a list. A comment also breaks contact. |
+| `f x[0]` and `(f x)[0]` | Index the argument versus the call result. Postfix access binds first. |
+| `f (x)[i]` and `f (x) [i]` | Pass one indexed argument versus two arguments. |
 | `f"x"` and `f "x"` | Interpolation versus ordinary application. |
-| `!pure` | In annotation position, the purity pin. In expression position, negate a value named `pure`. Preserve the bootstrap token in its profile. |
-| `a \|\| b \| f` | Apply `f` to the short-circuit result. Require parentheses to compare the result of a pipeline. |
 
-Reserve `case`. Classify the opening brace by its next significant token,
-skipping comments. A match needs at least one arm. Reject a local collision
-between a generated record constructor and another constructor. Diagnose
-`Peer {name: x}` at the gap when `Peer` names a record constructor. Never
-retry a different parse based on inferred types. Keep original byte offsets
-across trivia, Unicode normalization and multiline editing.
+Apply the contact rule to slices and chained indexes too. Reject `x.[i]`.
+Highlight index and list delimiters distinctly. Mark the interpolation
+prefix and hole boundaries. A gap can change behavior even when
+both forms type-check. For a two-parameter function, `let _ = f bytes[0] in ()`
+discards a partial application. Writing `f bytes [0]` supplies both arguments
+and can run the body.
 
-Allow implicit field and constructor separators at complete declaration
-boundaries. A newline before a pipe continues the expression. Indentation
-does not determine scope. Preserve the parse when formatting, including
-adjacency. Reparse and check idempotence. For structural simplification,
-check binding identity and coverage separately from whitespace changes.
+In interpolated text double braces for literal braces. Require a nonempty
+expression inside a single brace pair. Reject a lone closing brace. Track
+nested expressions, comments, strings and interpolations when finding the
+matching close. Preserve the gap in `f"{ {} }"` so the opening braces
+cannot become a literal brace.
 
-A reduced LALR(1) experiment used application by juxtaposition, postfix
-indexing and slices, singleton and empty lists, map and record literals,
-nested matches, Boolean operators, comparison, arithmetic and forward pipes.
-With an adjacent record opener already distinguished, ordinary `[` and `{`
-produced two bracket conflicts and one brace conflict. Splitting only the
-postfix bracket left the brace conflict. Splitting only the case opener left
-both bracket conflicts. Splitting both removed all three in that fragment.
-For the full grammar, repeat these pairs in command and phrase contexts,
-including comments, incomplete input, multiline continuations and malformed
-arms. The fragment did not exercise declaration separators, the full lexer,
-or the production parser. The [bootstrap parser](../../glia/frontend/src/grammar.lalrpop)
-remains the reference for first-command input.
+For expression braces outside string text, apply these rules in order.
+
+1. If the next significant token is `case`, open nonempty match arms,
+   including after a capitalized subject.
+2. An unqualified `with` at this brace's own depth introduces an update.
+   In `Ok { config with host: x }` the update is an argument.
+3. After a capitalized final name, parse a named record with at least one
+   field or pun. `Peer{name: x}` and `Peer {name: x}` mean the same thing,
+   including when qualified as `Net::Peer`. Print the brace attached.
+   Keep a space before a passed update and preserve map grouping.
+4. Otherwise allow a map. Write `Some ({"key": value})` or
+   `Some ({key x: value})` to pass one directly to a capitalized constructor.
+   An ordinary function accepts `f {key x: value}`. If `Some {k: v}` names
+   a variant, diagnose the record use and suggest grouping the map.
+
+Reserve `if then else match case rec and pub type opaque record alias with`
+in addition to bootstrap keywords. Allow the added words as members after
+`::` and `.`, as in `Audit::record`. Keep bare `case` for arms in case blocks.
+Preserve required grouping, meaningful gaps and comments. Derive any record
+spacing lint from the formatter. Reparse and check byte idempotence.
+See [interactive submission](frontend-contract.md#interactive-submission)
+for incomplete input and recovery.
+
+## Proposed clarifications
+
+Review the escaped identifier spelling (for example `r#record`), remaining
+string escapes and local constructor name collisions separately. The
+following typing and initialization choices also remain proposals.
 
 ### Typing and initialization
 
-- Keep exact numeric constants until a concrete type is required. At an
-  ordinary arithmetic operator, use the expected or constrained operand
-  type, defaulting unconstrained integer arithmetic to i32. Check literal
-  representability including the signed minimum. Thus `2147483647 + 1` at
-  i32 wraps to `-2147483648`, while `2147483648` alone fails at i32.
-  Folding must agree with runtime evaluation. Reserve wider exact arithmetic
-  for explicitly specified constant contexts. This limits the Go-inspired
-  convenience to places where it preserves existing programs.
-- Read a trailing effect on a curried result as belonging to its final
-  arrow. Parenthesize returned arrows to distinguish construction from
-  invocation. Infer omitted effects and expose the inferred rows in the
-  checked interface. Keep `!pure` explicit when absence is contractual.
-  Require a tested policy for public effect bounds before adding any
-  weakening rule to exact row equality.
 - Apply the irrefutability rule to parameters too. A single visible
   constructor with irrefutable fields qualifies. A hidden constructor
   cannot establish a pattern outside the defining module.
@@ -284,8 +407,8 @@ remains the reference for first-command input.
 
 | Owner | Evidence still needed |
 |---|---|
-| [#870](https://github.com/wetware/ww/issues/870) | Preserve specific heterogeneous failures through composition and recovery. Decide selective recovery syntax, public bounds and the exact constant contexts with negative cases. Test direct self tail calls at depth with effects, resource accounting and cleanup before guaranteeing constant stack. |
-| [#869](https://github.com/wetware/ww/issues/869) and [#1101](https://github.com/wetware/ww/issues/1101) | Measure persistent map candidates including CHAMP, escaping captures and immutable collection costs. Keep source algorithms independent of layout. |
+| [#870](https://github.com/wetware/ww/issues/870) | Qualify heterogeneous typed recovery, separate public bound checks and typed folding. Leave selective recovery syntax, general open-row subtraction and exact compound constants open. Test direct self tail calls at depth with effects, resource accounting and cleanup before guaranteeing constant stack. |
+| [#869](https://github.com/wetware/ww/issues/869) and [#1101](https://github.com/wetware/ww/issues/1101) | Follow the [map qualification plan](decisions.md#resident-map-representation). Keep additional key domains, duplicate literal policy, private bulk construction and escaping captures subject to qualification. |
 | [#1012](https://github.com/wetware/ww/issues/1012), [#1136](https://github.com/wetware/ww/issues/1136) and [#1137](https://github.com/wetware/ww/issues/1137) | Qualify bytes, builder ownership, suspended traversal, bounds failures, indexing units, text boundaries and buffering before publishing APIs. |
 | [#871](https://github.com/wetware/ww/issues/871) and [#1096](https://github.com/wetware/ww/issues/1096) | Compare retained IR values and resident compiled environments with effectful initialization, rejection, interruption and cleanup. Decide post-check failure policy. |
 | [#1135](https://github.com/wetware/ww/issues/1135) | Replay input, stage construction, invocation and failure in distinct traces. Include grammar and formatter boundaries above as the forms become available. |
