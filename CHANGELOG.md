@@ -296,6 +296,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Rust Cells over P3. Test recursive attenuation, bounded fan-out and
   registration cleanup ([#1075](https://github.com/wetware/ww/issues/1075)).
 
+- Add interface-bound IPv4 TCP dialing to the Host. Retiring a generation
+  cancels pending attempts through connection admission. Ordinary dials
+  to the same peer can use independent routes. Discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Add `AuthPolicy.authorize` and a typed `UserId` to the Cap’n Proto schema.
   A test PID0 launches a Rust policy Cell that issues live sessions. The
   fixture checks method restrictions through delegation and retires
