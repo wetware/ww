@@ -12,7 +12,7 @@ use futures::StreamExt;
 use libp2p::kad;
 use libp2p::kad::store::RecordStore;
 use libp2p::swarm::dial_opts::DialOpts;
-use libp2p::swarm::SwarmEvent;
+use libp2p::swarm::{ConnectionId, SwarmEvent};
 use libp2p::{Multiaddr, PeerId, SwarmBuilder};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -466,6 +466,7 @@ mod listener_tests;
 
 mod peer_store;
 mod relays;
+mod scoped_tcp;
 mod streams;
 
 async fn reconcile_listener_event<B: libp2p::swarm::NetworkBehaviour>(
@@ -570,6 +571,10 @@ pub use streams::Streams;
 #[derive(libp2p::swarm::NetworkBehaviour)]
 pub struct Behaviour {
     pub identify: libp2p::identify::Behaviour,
+    /// The derive checks admission in field order. Check limits before
+    /// Streams takes queued requests for the peer. Dropping a rejected
+    /// stream handler would otherwise drain an independent ordinary open.
+    pub connection_limits: libp2p::connection_limits::Behaviour,
     pub stream: Streams,
     /// WAN Kademlia DHT client (Amino protocol `/ipfs/kad/1.0.0`).
     /// Runs in client mode initially.  Promoted to server when AutoNAT confirms
@@ -584,9 +589,6 @@ pub struct Behaviour {
     pub relay_client: libp2p::relay::client::Behaviour,
     /// DCUtR -- upgrades relayed connections to direct via hole-punching.
     pub dcutr: libp2p::dcutr::Behaviour,
-    /// Caps concurrent dials/connections to relieve QUIC TLS handshake load
-    /// on the single-threaded swarm task (Ed25519 verification is the hotspot).
-    pub connection_limits: libp2p::connection_limits::Behaviour,
 }
 
 /// Host-side P2P networking subsystem.
@@ -715,14 +717,14 @@ impl Net {
             libp2p::identify::Config::new("wetware/0.1.0".to_string(), keypair.public());
         let local_peer_id = peer_id;
 
+        let tcp = scoped_tcp::transport(
+            stream_behaviour.dispatch.clone(),
+            libp2p::noise::Config::new(&keypair)?,
+        );
         let mut swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
-            .with_tcp(
-                Default::default(),
-                libp2p::noise::Config::new,
-                libp2p::yamux::Config::default,
-            )?
             .with_quic()
+            .with_other_transport(|_| tcp)?
             .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)?
             .with_behaviour(|_keypair, relay_client| {
                 let conn_limits = libp2p::connection_limits::ConnectionLimits::default()
@@ -732,13 +734,13 @@ impl Net {
                     .with_max_established_outgoing(Some(64));
                 Ok(Behaviour {
                     identify: libp2p::identify::Behaviour::new(identify_config),
+                    connection_limits: libp2p::connection_limits::Behaviour::new(conn_limits),
                     stream: stream_behaviour,
                     kad: kad_wan,
                     kad_lan,
                     autonat_v2: libp2p::autonat::v2::client::Behaviour::default(),
                     relay_client,
                     dcutr: libp2p::dcutr::Behaviour::new(local_peer_id),
-                    connection_limits: libp2p::connection_limits::Behaviour::new(conn_limits),
                 })
             })?
             .with_swarm_config(|c: libp2p::swarm::Config| {
@@ -781,7 +783,7 @@ impl Net {
         mut cmd_rx: mpsc::Receiver<SwarmCommand>,
     ) -> Result<()> {
         let mut connected_peers: HashSet<PeerId> = HashSet::new();
-        let mut pending_connects: HashMap<PeerId, Vec<oneshot::Sender<Result<(), String>>>> =
+        let mut pending_connects: HashMap<ConnectionId, oneshot::Sender<Result<(), String>>> =
             HashMap::new();
 
         // --- Dual DHT pending query maps (compound-keyed) ---
@@ -912,16 +914,14 @@ impl Net {
                                 event,
                             ).await;
                         }
-                        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                        SwarmEvent::ConnectionEstablished { peer_id, connection_id, .. } => {
                             connected_peers.insert(peer_id);
                             network_state
                                 .set_connected_peer_count(connected_peers.len())
                                 .await;
 
-                            if let Some(senders) = pending_connects.remove(&peer_id) {
-                                for sender in senders {
-                                    let _ = sender.send(Ok(()));
-                                }
+                            if let Some(sender) = pending_connects.remove(&connection_id) {
+                                let _ = sender.send(Ok(()));
                             }
                         }
                         SwarmEvent::ConnectionClosed {
@@ -937,14 +937,12 @@ impl Net {
                                 .await;
                         }
                         SwarmEvent::OutgoingConnectionError {
-                            peer_id: Some(peer_id),
-                            error,
-                            ..
+                            connection_id, error, ..
                         } => {
-                            if let Some(senders) = pending_connects.remove(&peer_id) {
-                                for sender in senders {
-                                    let _ = sender.send(Err(error.to_string()));
-                                }
+                            // Continue polling even after a late upgrade was denied.
+                            // The pool processes its dropped muxer on a subsequent poll.
+                            if let Some(sender) = pending_connects.remove(&connection_id) {
+                                let _ = sender.send(Err(error.to_string()));
                             }
                         }
                         SwarmEvent::Behaviour(BehaviourEvent::Identify(
@@ -1109,10 +1107,14 @@ impl Net {
                                 let _ = reply.send(Ok(()));
                                 continue;
                             }
-                            let dial = DialOpts::peer_id(peer_id).addresses(addrs).build();
+                            let dial = DialOpts::peer_id(peer_id)
+                                .condition(self.swarm.behaviour().stream.ordinary_condition(peer_id))
+                                .addresses(addrs)
+                                .build();
+                            let id = dial.connection_id();
                             match self.swarm.dial(dial) {
                                 Ok(()) => {
-                                    pending_connects.entry(peer_id).or_default().push(reply);
+                                    pending_connects.insert(id, reply);
                                 }
                                 Err(e) => {
                                     let _ = reply.send(Err(e.to_string()));

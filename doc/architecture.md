@@ -187,8 +187,9 @@ deadline includes swarm-command admission.
 
 Finder returns a snapshot of eligible routes from the Host's bounded peer
 store. Identify snapshots, exact LAN and WAN peer-routing results, and
-authenticated outbound connections supply independent evidence. A lookup
-does not extend an evidence deadline. Failed routes enter temporary backoff.
+authenticated ordinary outbound connections supply independent evidence.
+A lookup does not extend an evidence deadline. Failed routes enter
+temporary backoff.
 
 When an application stream needs a new connection, the Host selects routes
 again for the requested PeerID. An explicit address list excludes additional
@@ -199,6 +200,29 @@ transport. A second attempt lets a healthy alternative negotiate while the
 first stalls. Existing connections and Kademlia's own dials retain their
 usual behavior.
 Peer authentication grants no application capability.
+
+On Linux and macOS, `Net::dial_scoped_tcp` binds one new IPv4 socket
+to the selected interface index and source address. The Host supplies
+one destination and the expected PeerID. Binding failure ends the attempt.
+The caller must cancel the generation on interface or address replacement.
+Cancellation covers TCP, Noise, Yamux and the final admission check.
+It does not close an admitted connection. The Swarm must keep polling
+after denial to release the rejected connection.
+
+The Host tracks scoped attempts by `ConnectionId` until success or failure.
+The provisional limit is four of the Host's 16 pending outbound connections.
+The Host excludes scoped dial results from ordinary route feedback.
+Identify and Kademlia still process their own evidence independently.
+A pending scoped dial permits one independent ordinary dial for the same peer.
+A scoped failure cannot complete that dial or drain its queued streams.
+The Host does not initiate LAN discovery.
+
+Multi-interface qualification on macOS remains open. Use two isolated
+IPv4 links with different peers at the same address and port. Retire one
+link during TCP connect and Noise authentication. Move its source address
+to the surviving link and check for redirected traffic on that link.
+Repeat after interface recreation, including index reuse where possible.
+Loopback and socket binding tests cannot establish this behavior.
 
 Each Announcer has an owner lease. Duplicate provision by one lease is
 idempotent. Multiple leases can own the same CID. The final owner release
