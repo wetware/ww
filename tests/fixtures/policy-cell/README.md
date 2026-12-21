@@ -56,6 +56,10 @@ The owner receives a live snapshot. The fixture Host runs once with Bob's
 credential and once with an unenrolled credential. Bob can authenticate
 but lacks `Stat`. The policy denies the unenrolled credential at login.
 
+Run `python3 tests/test_owner_policy.py --cold-release` under the CPU limit
+being qualified. This runs the same four cases with a release Host and an
+empty compilation cache for each boot, independently of Fast CI's shared cache.
+
 The fixture tests boot the packaged kernel with the policy mounted at
 `/boot/auth.wasm` and a separate directory mounted at the root. The
 ordinary policy Cell reads `etc/users` and `etc/mode` under `WW_ROOT`.
