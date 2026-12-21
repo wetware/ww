@@ -420,7 +420,9 @@ only on a later Host invocation. Private identity and IPNS state remain outside
 the captured FHS. The persistent Host PeerId remains unchanged across kernel
 replacements.
 
-## Team reinstall for 0.2.1
+<a id="team-reinstall-for-021"></a>
+
+## Team reinstall after cutover
 
 Use a fresh install after [cutover](release-publication.md#fresh-install-cutover).
 The v0.2.0 Host cannot read descriptor schema 2. Do not use it to upgrade
@@ -454,15 +456,17 @@ in place.
      install -m 600 "$backup/previous/identity" "$HOME/.ww/identity"
    ```
 
-   To retain the caller identity, restore its verified private key and
-   `command-identity` setting before installation. Check the absolute key
-   path. Keep both files private and outside the FHS.
+   Preserve alternate credentials, operator policy and trusted Host settings
+   in the private backup. Review their migration explicitly. Do not copy
+   a legacy welcome grant into the new installation or promote its recipient
+   to owner. If the intended owner or policy is unclear, stop before activation.
 
 5. Run the public installer. Verify the release CID, version, readiness and
    intended Peer ID. Review private configuration and keys individually.
    Do not copy old binaries, image, receipts or journals into the new home.
-   Follow the [command setup](tutorials/run-command.md) and register services
-   again only after verification.
+   Before enabling services, verify the intended policy and Host pin.
+   Check authorized access and denial for an unrelated principal.
+   Register services again only after verification.
 6. On failure, stop the new Host and remove any new service registration.
    Move the failed installation aside and restore the old directory intact.
    Never run both installations with the same identity.
