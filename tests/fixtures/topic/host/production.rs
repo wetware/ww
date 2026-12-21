@@ -50,7 +50,7 @@ impl GraftBuilder for Extras {
     }
 }
 
-async fn launch(
+pub(super) async fn launch(
     executor: &executor::Client,
     epoch: &EpochGuard,
     role: &str,
@@ -61,10 +61,10 @@ async fn launch(
     spawn_cell(executor, role, graft).await
 }
 
-struct Probe {
-    process: process::Client,
-    control: Rc<Control>,
-    commands: mpsc::Sender<Command>,
+pub(super) struct Probe {
+    pub(super) process: process::Client,
+    pub(super) control: Rc<Control>,
+    pub(super) commands: mpsc::Sender<Command>,
 }
 
 impl Probe {
@@ -96,7 +96,7 @@ impl Probe {
         Ok(probe)
     }
 
-    async fn ready(&self) {
+    pub(super) async fn ready(&self) {
         tokio::select! {
             _ = self.control.waiting.notified() => {},
             exit = self.process.wait_request().send().promise => {
@@ -106,12 +106,12 @@ impl Probe {
         }
     }
 
-    async fn command(&self, command: Command) {
+    pub(super) async fn command(&self, command: Command) {
         self.commands.send(command).await.unwrap();
         self.ready().await;
     }
 
-    async fn exit(&self) -> capnp::Result<()> {
+    pub(super) async fn exit(&self) -> capnp::Result<()> {
         self.commands.send(Command::Exit).await.unwrap();
         check_exit("subscriber", &self.process).await
     }
