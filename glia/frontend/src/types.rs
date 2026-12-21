@@ -44,7 +44,8 @@ pub enum Shape {
     I32,
     Byte,
     Option(Ty),
-    Pair(Ty),
+    /// Ordered components. Reusing the same handle expresses sharing.
+    Pair(Ty, Ty),
     Arrow {
         argument: Ty,
         latent: Row,
@@ -70,7 +71,7 @@ impl Shape {
             Self::I32 => Constructor::I32,
             Self::Byte => Constructor::Byte,
             Self::Option(_) => Constructor::Option,
-            Self::Pair(_) => Constructor::Pair,
+            Self::Pair(..) => Constructor::Pair,
             Self::Arrow { .. } => Constructor::Function,
         }
     }
@@ -383,8 +384,12 @@ impl Transaction<'_> {
         self.attempt(|tx| {
             tx.step()?;
             match shape {
-                Shape::Option(t) | Shape::Pair(t) => {
+                Shape::Option(t) => {
                     tx.node(t)?;
+                }
+                Shape::Pair(left, right) => {
+                    tx.node(left)?;
+                    tx.node(right)?;
                 }
                 Shape::Arrow {
                     argument,
@@ -449,7 +454,12 @@ impl Transaction<'_> {
             }
             match (left.shape, right.shape) {
                 (Variable, _) | (_, Variable) | (Unit, Unit) | (I32, I32) | (Byte, Byte) => {}
-                (Option(x), Option(y)) | (Pair(x), Pair(y)) => push(&mut self.equations, (x, y))?,
+                (Option(x), Option(y)) => push(&mut self.equations, (x, y))?,
+                (Pair(x, y), Pair(u, v)) => {
+                    // LIFO: match corresponding left fields first.
+                    push(&mut self.equations, (y, v))?;
+                    push(&mut self.equations, (x, u))?;
+                }
                 (
                     Arrow {
                         argument: x,
@@ -533,12 +543,15 @@ impl Transaction<'_> {
             self.graph.nodes[id.index as usize].visit = active;
             push(&mut self.visits, (id, true))?;
             match node.shape {
-                Shape::Pair(t) | Shape::Option(t) => push(&mut self.visits, (t, false))?,
-                Shape::Arrow {
-                    argument, result, ..
+                Shape::Option(t) => push(&mut self.visits, (t, false))?,
+                Shape::Pair(left, right)
+                | Shape::Arrow {
+                    argument: left,
+                    result: right,
+                    ..
                 } => {
-                    push(&mut self.visits, (result, false))?;
-                    push(&mut self.visits, (argument, false))?;
+                    push(&mut self.visits, (right, false))?;
+                    push(&mut self.visits, (left, false))?;
                 }
                 _ => {}
             }

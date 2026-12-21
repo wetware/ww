@@ -386,10 +386,13 @@ impl<'g> Correspondence<'g, '_> {
                     fresh = Some(target);
                 }
                 referenced |= match frozen {
-                    Shape::Option(t) | Shape::Pair(t) => t == ty,
-                    Shape::Arrow {
-                        argument, result, ..
-                    } => argument == ty || result == ty,
+                    Shape::Option(t) => t == ty,
+                    Shape::Pair(left, right)
+                    | Shape::Arrow {
+                        argument: left,
+                        result: right,
+                        ..
+                    } => left == ty || right == ty,
                     _ => false,
                 };
             }

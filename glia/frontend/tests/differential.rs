@@ -41,7 +41,9 @@ fn solvable(mut equations: Vec<(Term, Term)>) -> bool {
                     r.substitute(x, &t);
                 }
             }
-            (App(f, xs), App(g, ys)) if f == g => equations.extend(xs.into_iter().zip(ys)),
+            (App(f, xs), App(g, ys)) if f == g && xs.len() == ys.len() => {
+                equations.extend(xs.into_iter().zip(ys))
+            }
             _ => return false,
         }
     }
@@ -59,10 +61,15 @@ fn terms(tx: &mut Transaction<'_>) -> Vec<(Ty, Term)> {
     ];
     let mut all = leaves.to_vec();
     for (a, x) in &leaves {
-        for (shape, name) in [(Shape::Option(*a), "Option"), (Shape::Pair(*a), "Pair")] {
-            all.push((tx.alloc(shape).unwrap(), App(name, vec![x.clone()])));
-        }
+        all.push((
+            tx.alloc(Shape::Option(*a)).unwrap(),
+            App("Option", vec![x.clone()]),
+        ));
         for (b, y) in &leaves {
+            all.push((
+                tx.alloc(Shape::Pair(*a, *b)).unwrap(),
+                App("Pair", vec![x.clone(), y.clone()]),
+            ));
             let arrow = Shape::Arrow {
                 argument: *a,
                 latent,
@@ -88,6 +95,7 @@ fn accepts(tx: &mut Transaction<'_>, a: Ty, b: Ty) -> bool {
 #[test]
 fn equations_and_subsequent_refinements_match_substitution() {
     let count = terms(&mut Graph::default().begin(&mut 100).unwrap()).len();
+    assert_eq!(count, 60);
     for i in 0..count {
         for j in 0..count {
             let mut graph = Graph::default();
@@ -101,6 +109,25 @@ fn equations_and_subsequent_refinements_match_substitution() {
                 continue;
             }
             tx.commit().unwrap();
+
+            // Separate probes cannot detect lost sharing when x and y
+            // each admit every primitive but must agree with one another.
+            for (a, left) in &all[2..5] {
+                for (b, right) in &all[2..5] {
+                    let mut work = 1000;
+                    let mut probe = graph.begin(&mut work).unwrap();
+                    let ok = accepts(&mut probe, all[0].0, *a) && accepts(&mut probe, all[1].0, *b);
+                    assert_eq!(
+                        ok,
+                        solvable(vec![
+                            (Var(0), left.clone()),
+                            (Var(1), right.clone()),
+                            first.clone()
+                        ]),
+                        "{first:?}, then x = {left:?}, y = {right:?}",
+                    );
+                }
+            }
 
             // Probe each variable independently. Drop each tentative refinement.
             for (var, x) in &all[..2] {

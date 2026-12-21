@@ -90,7 +90,7 @@ fn late_exterior_root_captures_composite_and_union_operands_before_copy() -> Res
     tx.pure(older, 0..1)?;
     let start = tx.declaration()?;
     let leaf = tx.alloc(Variable)?;
-    let pair = tx.alloc(Pair(leaf))?;
+    let pair = tx.alloc(Pair(leaf, leaf))?;
     let a = tx.unknown()?;
     let b = tx.unknown()?;
     let union = tx.union(a, b, 1..2)?;
