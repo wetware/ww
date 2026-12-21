@@ -185,6 +185,12 @@ pub struct Terms<'a> {
 }
 
 impl<'a> Terms<'a> {
+    pub(crate) fn get(&self, index: usize) -> Option<(&'a Spanned<Operator>, Expr<'a>)> {
+        self.rest
+            .get(index)
+            .map(|(op, id)| (op, self.arena.expr(*id)))
+    }
+
     pub fn iter(
         &self,
     ) -> impl ExactSizeIterator<Item = (&'a Spanned<Operator>, Expr<'a>)> + DoubleEndedIterator + 'a
@@ -194,7 +200,7 @@ impl<'a> Terms<'a> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operator {
     Add,
     Subtract,

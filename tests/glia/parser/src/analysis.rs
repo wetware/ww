@@ -9,6 +9,8 @@ use glia_frontend::{
     Expression,
 };
 
+#[path = "../../../../glia/frontend/tests/fixtures/arithmetic_checks.rs"]
+mod arithmetic_checks;
 #[path = "../../../../glia/frontend/tests/fixtures/merged_call.rs"]
 mod merged_call;
 #[path = "../../../../glia/frontend/tests/fixtures/operations.rs"]
@@ -69,6 +71,10 @@ pub fn run(src: &str, mode: u8) -> Sample {
     let verdict = match result {
         Ok(analysis) => {
             let verdict = match case {
+                Some(name) if name.starts_with("arith-") => {
+                    arithmetic_checks::success(&name[6..], &analysis, &mut work);
+                    "checked"
+                }
                 Some(name) if name.starts_with("pure-") => {
                     purity_checks::success(&name[5..], &analysis, &mut work);
                     "ok"
@@ -87,6 +93,13 @@ pub fn run(src: &str, mode: u8) -> Sample {
             }
             stats = Some(planning);
             verdict
+        }
+        Err(failure) if case.is_some_and(|s| s.starts_with("arith-")) => {
+            arithmetic_checks::rejection(
+                &case.unwrap()[6..],
+                src.rsplit_once('\0').unwrap().1,
+                failure,
+            )
         }
         Err(failure) if case.is_some_and(|s| s.starts_with("pure-")) => purity_checks::rejection(
             &case.unwrap()[5..],

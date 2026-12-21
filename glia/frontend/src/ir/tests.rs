@@ -377,6 +377,8 @@ fn computed_callee_does_not_inherit_the_inner_reference() {
 fn checked_forms_beyond_unary_ir_are_unsupported_even_when_unused() {
     for (source, unsupported) in [
         ("let f x y = x let main () = ()", "let f x y = x"),
+        ("let main () = let _ = 1 + 1 in ()", "1 + 1"),
+        ("let neg x = -x let main () = ()", "-x"),
         (
             "let id = func x -> x let main () = ()",
             "let id = func x -> x",
@@ -433,15 +435,15 @@ fn every_work_cutoff_and_failed_reservation_leave_the_analysis_reusable() {
 }
 
 #[test]
-fn invalid_or_unsupported_unused_initializers_stop_before_ir() {
+fn invalid_unused_initializers_stop_before_ir() {
     for planner in PLANNERS {
         assert!(matches!(
             analyze_with_planning("let unused = 42 () let main () = ()", 7, &mut 4096, planner),
             Err(CheckFailure::NotCallable(_))
         ));
         assert!(matches!(
-            analyze_with_planning("let main () = let _ = 1 + 1 in ()", 7, &mut 4096, planner),
-            Err(CheckFailure::Unsupported(_))
+            analyze_with_planning("let main () = let _ = 1 + () in ()", 7, &mut 4096, planner),
+            Err(CheckFailure::Mismatch { .. })
         ));
     }
 }

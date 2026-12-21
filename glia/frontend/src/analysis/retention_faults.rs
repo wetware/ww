@@ -6,9 +6,6 @@ const CHAIN: &str = "let id x = x let wrap x = id x ";
 
 #[test]
 fn post_parse_faults_and_exact_retry() {
-    let mut allocations = 0;
-    let mut cutoffs = 0;
-    let mut truncated = 0;
     let cases = [
         ("let main () !pure = wrap ()", true, false),
         ("let a = wrap let main () !pure = a ()", false, false),
@@ -19,7 +16,34 @@ fn post_parse_faults_and_exact_retry() {
             true,
         ),
     ];
-    for (tail, folds, conflict) in cases {
+    sweep("retention", &cases);
+}
+
+#[test]
+fn arithmetic_faults_and_exact_retry() {
+    let cases = [
+        (
+            "let calc x !pure = - -(x + 2 * x - (x - 3))
+             let main () = let _ = calc 7 in ()",
+            true,
+            false,
+        ),
+        (
+            "let writer x = let _ = perform emit 7 in x
+             let calc f !pure = 1 + -(f 7 * 2)
+             let main () = let _ = calc writer in ()",
+            true,
+            true,
+        ),
+    ];
+    sweep("arithmetic", &cases);
+}
+
+fn sweep(label: &str, cases: &[(&str, bool, bool)]) {
+    let mut allocations = 0;
+    let mut cutoffs = 0;
+    let mut truncated = 0;
+    for &(tail, folds, conflict) in cases {
         let source = format!("{CHAIN}{tail}");
         let file = parse_file(&source).unwrap();
         for planner in [Planning::Guarded, Planning::Full] {
@@ -63,6 +87,10 @@ fn post_parse_faults_and_exact_retry() {
                 };
                 let (expected, _, requests, cost) = run(&mut policy(), 0, 1 << 21);
                 assert_eq!(expected.is_ok(), !conflict);
+                if let Err(Error::Conflict(c)) = &expected {
+                    assert_eq!(&source[c.required.span.clone()], "perform emit 7");
+                    assert_eq!(&source[c.pin().unwrap().origin.span.clone()], "!pure");
+                }
                 allocations += requests;
                 cutoffs += cost;
                 for (fail, budget) in (1..=requests)
@@ -99,5 +127,5 @@ fn post_parse_faults_and_exact_retry() {
         }
     }
     assert!(truncated > 0);
-    println!("retention allocations={allocations} cutoffs={cutoffs} truncated={truncated}");
+    println!("{label} allocations={allocations} cutoffs={cutoffs} truncated={truncated}");
 }

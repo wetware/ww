@@ -179,9 +179,9 @@ fn command_entry_errors_are_distinct_from_unsupported_features() {
             rejected("let main () = 1", planner),
             Failure::Mismatch { .. }
         ));
+        analyze_with_planning("let main () = let _ = 1 + 1 in ()", 7, &mut 4096, planner).unwrap();
         for src in [
             "let main () = perform IO::read_byte ()",
-            "let main () = let _ = 1 + 1 in ()",
             "let f = func x -> perform IO::read_byte () let main () = ()",
         ] {
             assert!(matches!(rejected(src, planner), Failure::Unsupported(_)));

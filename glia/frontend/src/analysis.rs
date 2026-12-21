@@ -6,9 +6,11 @@ use crate::types::{
 };
 use crate::{parse_file, DiagnosticKind, Expr, Expression, File, Span};
 
+mod arithmetic;
 mod check;
 mod operations;
 mod retention;
+pub use arithmetic::{ArithmeticOperand, ArithmeticOperator, ArithmeticStep, ArithmeticSteps};
 pub use operations::{OperationId, OperationUse, Prelude};
 
 /// Retain the parser diagnostic and the solver's owned conflict record.
@@ -167,6 +169,7 @@ enum Detail {
     Ordinary,
     Literal(Parameters),
     Perform(usize),
+    Infix(usize),
 }
 
 /// Join construction is independent of capture planning and scheme replay.
@@ -187,6 +190,8 @@ struct Tables {
     facts: Vec<Option<Fact>>,
     parameters: Vec<ParameterFact>,
     stages: Vec<Application>,
+    // One index into Graph::joins per binary operator, grouped by expression.
+    infix: Vec<u32>,
 }
 
 pub struct Analysis<'s> {
@@ -421,6 +426,8 @@ fn run<'s>(
     })
 }
 
+#[cfg(test)]
+mod arithmetic_tests;
 #[cfg(test)]
 mod purity_tests;
 #[cfg(test)]
