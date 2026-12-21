@@ -168,15 +168,18 @@ represent equal contents.
 
 ### Discard diagnostics
 
-For the [lint policy](https://github.com/wetware/ww/issues/1080), warn by
-default when a discarded application provably supplies too few
-arguments to reach its grouped body. Allow suppression. Keep broader
-discarded-function warnings opt-in. Preserve argument effects. Never
+The [general warning for discarded pure expressions](https://github.com/wetware/ww/issues/1080)
+excludes function values. For a discarded function value, warn by default
+only when an application provably supplies too few arguments to reach its
+grouped body. Allow suppression. Keep broader discarded-function warnings
+opt-in, even when the expression is pure. Preserve argument effects. Never
 automatically invoke the function, delete the expression or change spacing.
 
 ## R3 library
 
-Provide immutable persistent lists and resident maps. The
+Provide immutable persistent lists and resident maps. The R3 resident
+`Map` supports string keys. Additional key domains, including `i32`,
+require qualification. The
 [inventory](https://github.com/wetware/ww/issues/1101) owns public names,
 key domains and profile availability. Share unchanged structure and keep
 earlier versions usable across edits. A stored closure
