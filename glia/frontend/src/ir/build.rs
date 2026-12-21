@@ -13,9 +13,9 @@ fn reserve<T>(count: usize) -> Result<Vec<T>, Failure> {
 
 impl<'a> Program<'a> {
     pub fn build(analysis: &'a Analysis<'_>, work: &mut u32) -> Result<Self, Failure> {
-        // The current checker selects no external bindings. Supply its
-        // checked declaration lookup here once selection is supported.
-        Self::build_with(analysis, work, |_| None)
+        Self::build_with(analysis, work, |id| {
+            analysis.projection(id).map(|p| (p.id, p.origin))
+        })
     }
 
     #[cfg(test)]
