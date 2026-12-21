@@ -712,8 +712,12 @@ conservative construction at those boundaries.
    Equal spellings always have equal keys. Collisions, duplicates, local
    names and shadowing can add edges. They cannot hide a real dependence.
    An edge in either direction connects both definitions for this proof.
-   Only `Checker::lookup` resolves a reference to a binding. A possible
-   earlier provider cannot make a forward or missing reference valid.
+   The classifier never resolves a reference. `Checker::lookup` resolves
+   unqualified names in lexical scope. `Tables::qualified` resolves
+   qualified ordinary names against the selected external declarations.
+   A qualified name blocks first-order eligibility even if its member
+   matches a local provider. A possible earlier provider cannot make a
+   forward or missing reference valid.
 3. Require a single explicit parameter in each definition in the final
    component. Its body can use unit, an integer, its own named parameter,
    parentheses or an application of an unqualified bare name to one
