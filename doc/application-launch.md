@@ -19,10 +19,12 @@ See [`ww run`](cli.md#ww-run) for argument forwarding.
 
 ## Planned provisioned launch request and admission
 
-The CLI authenticates the Host against its configured identity and uses the
-existing Terminal challenge and recipient key proof. The session exposes an application-level
-`ApplicationLauncher` capability in its exports. The trusted provisioner
-implements the capability. PID0 is the initial provisioner.
+For R3, the CLI verifies the pinned Host and authenticates to its user
+Terminal. The active policy decides whether the principal receives an
+application-level `ApplicationLauncher` capability. PID0 is the initial
+trusted provisioner. It binds that capability to the authenticated session
+and deployment generation. The launcher checks package and entry point
+constraints on each request. See [unified admission](https://github.com/wetware/ww/issues/1152).
 
 ```capnp
 interface ApplicationLauncher {
@@ -37,10 +39,10 @@ interface ApplicationLauncher {
 The CLI sends the immutable UnixFS package root CID, a relative executable
 path within that package and the application argument vector. Equivalent
 source spellings yield the same package and entry point and the same guest
-arguments. The session binds the request to the authenticated recipient and
+arguments. The session binds the request to the policy-resolved UserId and
 current epoch. The CLI supplies no recipient assertion or child `Membrane`.
 
-The provisioner selects an operator binding for the authenticated recipient,
+The provisioner selects an operator binding for that UserId,
 canonical package root CID and entry point before spawning. It verifies the UnixFS path and reads the
 selected executable from that root. The root CID identifies the package tree.
 The UnixFS file CID identifies the executable file object within that tree.
@@ -101,10 +103,12 @@ by name and refuses launch. The application can diagnose missing capabilities
 in its graft for requirements it checks itself. A declaration of a requirement
 never creates the corresponding capability.
 
-Stock `ww run` checks the existing [`command.executor` grant](cli.md#ww-run)
-for named commands, explicit file operands, and directory operands. In the
-planned provisioned launch flow, a denial ends the invocation. The trusted
-provisioner selects operator-granted authority and constructs the child
+The earlier [command service](cli.md#ww-run) documents the preview implementation.
+In R3, rejected admission or launch ends the invocation. Never retry through
+the legacy recipient grant. Explicitly delegated capabilities retain their
+existing scope without another login. Administrative attribution follows
+trusted Executor issuance, independently of who holds the Process.
+The trusted provisioner selects operator-granted authority and constructs the child
 `Membrane`. Stock provisioned launch integration and the packaged
 demonstration belong to [#1069](https://github.com/wetware/ww/issues/1069)
 under [#1057](https://github.com/wetware/ww/issues/1057).
