@@ -3,6 +3,8 @@
 mod arithmetic_cases;
 #[path = "../glia/frontend/tests/fixtures/operation_cases.rs"]
 mod operation_cases;
+#[path = "../glia/frontend/tests/fixtures/ordinary_cases.rs"]
+mod ordinary_cases;
 #[path = "../glia/frontend/tests/fixtures/pair_cases.rs"]
 mod pair_cases;
 #[path = "../glia/frontend/tests/fixtures/projection_cases.rs"]
@@ -299,6 +301,22 @@ async fn parser_cell() {
         let input = format!("pure-{name}\0{}\0{command}", purity_cases::PRELUDE);
         for mode in *b"KL" {
             run(&format!("source-pure-{name}"), mode, &input, expected).await;
+        }
+    }
+    for c in ordinary_cases::matrix()
+        .chain(ordinary_cases::controls())
+        .chain(ordinary_cases::m1())
+    {
+        // Equal envelope sizes for all unused declaration profiles.
+        let input = format!("ordinary-{:12}\0{}\0{}", c.profile, c.prelude, c.source);
+        for mode in *b"KLXY" {
+            run(
+                &format!("source-ordinary-{}-{}", c.id, c.profile),
+                mode,
+                &input,
+                c.expected,
+            )
+            .await;
         }
     }
     for (name, command, expected) in projection_cases::cases().chain(projection_cases::controls()) {

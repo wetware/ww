@@ -1,0 +1,9 @@
+operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}
+operation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}
+operation Fixture::ints : unit -> Option i32 !{}
+operation Fixture::units : unit -> Option unit !{}
+operation Fixture::fallback : unit -> i32 !{fallback}
+operation Fixture::build : unit -> unit !{build}
+operation Fixture::value : unit -> Option i32 !{value}
+operation Fixture::call : i32 -> i32 !{call}
+operation Fixture::byte : unit -> Byte !{}

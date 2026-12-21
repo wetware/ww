@@ -22,9 +22,13 @@ fn translate(c: &mut Conflict, from: &Tables, to: &Tables) {
                 d.instance = instance(d.instance);
             }
             for id in [&mut r.binding, &mut r.declaration] {
-                let i = (id.index as usize)
-                    .checked_sub(from.projections.len())
-                    .unwrap();
+                let slot = id.index as usize;
+                if let Some(entry) = from.ordinary.get(slot) {
+                    assert_eq!(*id, entry.id);
+                    *id = to.ordinary[slot].id;
+                    continue;
+                }
+                let i = slot.checked_sub(from.ordinary.len()).unwrap();
                 assert_eq!(*id, from.binding(*id).unwrap().id);
                 *id = to.bindings[i].id;
             }
@@ -305,7 +309,7 @@ fn classification_never_authorizes_a_name_or_an_argument() {
 fn pair_construction_matches_full_replay() {
     use super::super::pair_tests::cases as products;
     for (name, src, _) in products::matrix() {
-        compare_product(name, &src, products::PRELUDE, &[]);
+        compare_source(name, &src, products::PRELUDE, Selection::Empty);
     }
 }
 
@@ -322,15 +326,15 @@ fn projection_matrix_matches_full_replay() {
                 "unused-second" => &selected[1..],
                 _ => &selected[..],
             };
-            compare_product(name, src, cases::PRELUDE, inventory);
+            compare_source(name, src, cases::PRELUDE, Selection::Projections(inventory));
         }
         selected.reverse();
     }
 }
 
-fn compare_product(name: &str, src: &str, prelude: &str, projections: &[ProjectionDeclaration]) {
+fn compare_source(name: &str, src: &str, prelude: &str, selection: Selection<'_>) {
     let file = parse_file(src).unwrap();
-    let run = |g, p, r| trial_with(g, p, src, &file, r, prelude, projections);
+    let run = |g, p, r| trial_with(g, p, src, &file, r, prelude, selection);
     let baseline = run(Graph::reference(), Planning::Full, Retention::Conservative);
     for policy in [
         Graph::reference,
@@ -354,5 +358,18 @@ fn compare_product(name: &str, src: &str, prelude: &str, projections: &[Projecti
                 }
             }
         }
+    }
+}
+
+#[test]
+fn ordinary_matrix_matches_full_replay() {
+    use super::super::ordinary_tests::{cases, checks};
+    for c in cases::matrix().chain(cases::controls()).chain(cases::m1()) {
+        if c.expected == "Parse" {
+            assert!(parse_file(c.source).is_err());
+            continue;
+        }
+        let (items, n) = checks::inventory(c.profile);
+        compare_source(c.id, c.source, c.prelude, Selection::Ordinary(&items[..n]));
     }
 }

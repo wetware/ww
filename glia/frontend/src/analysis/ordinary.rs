@@ -1,0 +1,287 @@
+//! Caller-selected bootstrap schemes, independent of operation signatures.
+//! The caller supplies and authenticates declaration sites. A kind determines
+//! the spelling and type, never the binding identity or runtime authority.
+use super::{Analysis, Binding, Problem, Tables};
+use crate::types::{BindingId, Error, Initializer, Judgment, Origin, Row, Shape, Transaction, Ty};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionField {
+    First,
+    Second,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrdinaryKind {
+    Projection(ProjectionField),
+    ByteOfI32,
+    ByteToI32,
+    OptionFold,
+}
+
+impl OrdinaryKind {
+    fn name(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Projection(ProjectionField::First) => ("Pair", "first"),
+            Self::Projection(ProjectionField::Second) => ("Pair", "second"),
+            Self::ByteOfI32 => ("Byte", "of_i32"),
+            Self::ByteToI32 => ("Byte", "to_i32"),
+            Self::OptionFold => ("Option", "fold"),
+        }
+    }
+
+    fn signature(self, tx: &mut Transaction<'_>, empty: Row) -> Result<Ty, Error> {
+        let (argument, result) = match self {
+            Self::Projection(field) => {
+                let left = tx.alloc(Shape::Variable)?;
+                let right = tx.alloc(Shape::Variable)?;
+                let pair = tx.alloc(Shape::Pair(left, right))?;
+                (
+                    pair,
+                    match field {
+                        ProjectionField::First => left,
+                        ProjectionField::Second => right,
+                    },
+                )
+            }
+            Self::ByteOfI32 => {
+                let byte = tx.alloc(Shape::Byte)?;
+                (tx.alloc(Shape::I32)?, tx.alloc(Shape::Option(byte))?)
+            }
+            Self::ByteToI32 => (tx.alloc(Shape::Byte)?, tx.alloc(Shape::I32)?),
+            Self::OptionFold => {
+                // b -> (a ->{e} b) -> Option a ->{e} b. Ordinary application
+                // accumulates all argument evaluations. Only the last arrow
+                // exposes the callback body, even if the option may be absent.
+                let a = tx.alloc(Shape::Variable)?;
+                let b = tx.alloc(Shape::Variable)?;
+                let effects = tx.unknown()?;
+                let option = tx.alloc(Shape::Option(a))?;
+                let callback = tx.alloc(Shape::Arrow {
+                    argument: a,
+                    latent: effects,
+                    result: b,
+                })?;
+                let last = tx.alloc(Shape::Arrow {
+                    argument: option,
+                    latent: effects,
+                    result: b,
+                })?;
+                (
+                    b,
+                    tx.alloc(Shape::Arrow {
+                        argument: callback,
+                        latent: empty,
+                        result: last,
+                    })?,
+                )
+            }
+        };
+        tx.alloc(Shape::Arrow {
+            argument,
+            latent: empty,
+            result,
+        })
+    }
+}
+
+/// A declaration site supplied by the caller, independent of the command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionDeclaration {
+    pub field: ProjectionField,
+    pub origin: Origin,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrdinaryDeclaration {
+    pub kind: OrdinaryKind,
+    pub origin: Origin,
+}
+
+impl From<&ProjectionDeclaration> for OrdinaryDeclaration {
+    fn from(d: &ProjectionDeclaration) -> Self {
+        Self {
+            kind: OrdinaryKind::Projection(d.field),
+            origin: d.origin.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Projection<'a> {
+    pub id: BindingId,
+    pub field: ProjectionField,
+    pub origin: &'a Origin,
+}
+
+/// Positive evidence for a registered declaration in this analysis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ordinary<'a> {
+    pub id: BindingId,
+    pub kind: OrdinaryKind,
+    pub origin: &'a Origin,
+}
+
+impl<'a> Ordinary<'a> {
+    fn projection(self) -> Option<Projection<'a>> {
+        let OrdinaryKind::Projection(field) = self.kind else {
+            return None;
+        };
+        Some(Projection {
+            id: self.id,
+            field,
+            origin: self.origin,
+        })
+    }
+}
+
+pub(super) struct Registered {
+    pub(super) id: BindingId,
+    declaration: OrdinaryDeclaration,
+}
+
+impl Registered {
+    fn view(&self) -> Ordinary<'_> {
+        Ordinary {
+            id: self.id,
+            kind: self.declaration.kind,
+            origin: &self.declaration.origin,
+        }
+    }
+}
+
+impl Analysis<'_> {
+    /// Source aliases have their own source facts. Follow the instance's
+    /// declaration ID to inspect the registered target.
+    pub fn ordinary(&self, id: BindingId) -> Option<Ordinary<'_>> {
+        let registered = self.tables.ordinary.get(id.index as usize)?;
+        (registered.id == id).then(|| registered.view())
+    }
+
+    /// Includes unused declarations, in selection order.
+    pub fn ordinaries(&self) -> impl ExactSizeIterator<Item = Ordinary<'_>> {
+        self.tables.ordinary.iter().map(Registered::view)
+    }
+
+    pub fn projection(&self, id: BindingId) -> Option<Projection<'_>> {
+        self.ordinary(id)?.projection()
+    }
+
+    /// Filter the bounded prefix without allocating or changing relative order.
+    pub fn projections(&self) -> impl ExactSizeIterator<Item = Projection<'_>> {
+        let mut items = self.ordinaries().filter_map(Ordinary::projection);
+        let count = self.ordinaries().filter_map(Ordinary::projection).count();
+        (0..count).map(move |_| items.next().unwrap())
+    }
+}
+
+impl Tables {
+    // All selected declarations occupy graph slots, including unused ones.
+    // Always check the full handle, including its birth.
+    pub(super) fn binding(&self, id: BindingId) -> Option<&Binding> {
+        let index = (id.index as usize).checked_sub(self.ordinary.len())?;
+        self.bindings.get(index).filter(|b| b.id == id)
+    }
+
+    pub(super) fn qualified(
+        &self,
+        tx: &mut Transaction<'_>,
+        module: &str,
+        member: &str,
+    ) -> Result<BindingId, Problem> {
+        // Compare each module name once, including on misses. The Pair path
+        // keeps the original module check followed by one check per member.
+        for namespace in ["Pair", "Byte", "Option"] {
+            tx.charge(1)?;
+            if namespace.len() != module.len() {
+                continue;
+            }
+            tx.charge(module.len())?;
+            if namespace != module {
+                continue;
+            }
+            for registered in &self.ordinary {
+                tx.charge(1)?;
+                let (owner, candidate) = registered.declaration.kind.name();
+                if owner == namespace && candidate.len() == member.len() {
+                    tx.charge(member.len())?;
+                    if candidate == member {
+                        return Ok(registered.id);
+                    }
+                }
+            }
+            break;
+        }
+        Err(Problem::Unsupported)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum Selection<'a> {
+    #[default]
+    Empty,
+    Projections(&'a [ProjectionDeclaration]),
+    Ordinary(&'a [OrdinaryDeclaration]),
+}
+
+impl Selection<'_> {
+    pub(super) fn install(
+        self,
+        tx: &mut Transaction<'_>,
+        empty: Row,
+    ) -> Result<Vec<Registered>, Error> {
+        let len = match self {
+            Self::Empty => return Ok(Vec::new()),
+            Self::Projections(p) => p.len(),
+            Self::Ordinary(d) => d.len(),
+        };
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        tx.charge(1)?;
+        if len > 5 || (matches!(self, Self::Projections(_)) && len > 2) {
+            return Err(Error::InvalidHandle);
+        }
+        // Prepay validation, every pair comparison and all registry slots
+        // before any allocation or installation, including invalid profiles.
+        tx.charge(2 * len + len * (len - 1) / 2)?;
+        let get = |i: usize| match self {
+            Self::Projections(p) => OrdinaryDeclaration::from(&p[i]),
+            Self::Ordinary(d) => d[i].clone(),
+            Self::Empty => unreachable!(),
+        };
+        for i in 0..len {
+            let d = get(i);
+            if d.origin.span.start > d.origin.span.end
+                || (0..i).any(|j| {
+                    let prior = get(j);
+                    prior.kind == d.kind || prior.origin == d.origin
+                })
+            {
+                return Err(Error::InvalidHandle);
+            }
+        }
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(len)
+            .map_err(|_| Error::Allocation)?;
+        for i in 0..len {
+            let declaration = get(i);
+            let mark = tx.declaration()?;
+            let ty = declaration.kind.signature(tx, empty)?;
+            let id = tx.freeze(
+                mark,
+                Initializer::Function,
+                Judgment {
+                    ty,
+                    evaluation: empty,
+                },
+                declaration.origin.clone(),
+            )?;
+            if id.index as usize != entries.len() {
+                return Err(Error::InvalidHandle);
+            }
+            entries.push(Registered { id, declaration });
+        }
+        Ok(entries)
+    }
+}

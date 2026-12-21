@@ -1,0 +1,73 @@
+id	ordinary	expected	source	observation
+B01	Of	checked	let main () !pure = let _ = Byte::of_i32 (-2147483648) in ()	i32 minimum accepted. Option Byte. Runtime None.
+B02	Of	checked	let main () !pure = let _ = Byte::of_i32 (-1) in ()	Option Byte. Runtime None.
+B03	Of	checked	let main () !pure = let _ = Byte::of_i32 0 in ()	Option Byte. Runtime Some 0.
+B04	Of	checked	let main () !pure = let _ = Byte::of_i32 255 in ()	Option Byte. Runtime Some 255.
+B05	Of	checked	let main () !pure = let _ = Byte::of_i32 256 in ()	Option Byte. Runtime None. No truncation or failure.
+B06	Of	checked	let main () !pure = let _ = Byte::of_i32 2147483647 in ()	Option Byte. Runtime None.
+B07	Of	Parse	let main () = let _ = Byte::of_i32 2147483648 in ()	Out-of-range i32 literal fails before conversion.
+B08	Of	Mismatch	let main () = let _ = Byte::of_i32 () in ()	Argument must be i32.
+B09	To	Mismatch	let main () = let _ = Byte::to_i32 255 in ()	No implicit Byte from an in-range i32.
+B10	Of+To	Mismatch	let main () = let _ = Byte::to_i32 (Byte::of_i32 0) in ()	Option Byte is not Byte.
+B11	To	checked	let convert b !pure = Byte::to_i32 b + 1 let main () = ()	Input Byte, result i32, empty latent row. Unused declaration still checked.
+B12	Of+To+Fold	checked	let round n !pure = Option::fold (-1) Byte::to_i32 (Byte::of_i32 n) let main () = let _ = round 255 in ()	i32 to i32 with no effects. Exercise all three ordinary declarations.
+B13	Of	Conflict	let main () !pure = let _ = Byte::of_i32 (perform Fixture::fallback ()) in ()	Pure conversion preserves argument effects and exact pin.
+B14	Of+To	checked	let from = Byte::of_i32 let to = (Byte::to_i32) let main () = let _ = from 1 in ()	Two independent immediate alias edges. Unused to remains registered.
+B15	Of+To+Fold	checked	let main () !pure = let _ = Option::fold 42 Byte::to_i32 (Byte::of_i32 (-1)) in let _ = Option::fold 42 Byte::to_i32 (Byte::of_i32 255) in ()	Identical static Option Byte and i32 judgments across both ranges. Neither conversion introduces a pin or failure alternative.
+B16	Of	Mismatch	let main () = let _ = Byte::of_i32 256 + 1 in ()	Out-of-byte-range input is a valid i32. Arithmetic rejects the option-valued result.
+F01	Fold	checked	let main () !pure = let _ = Option::fold 0 (func n -> n + 1) (perform Fixture::ints ()) in ()	Input and result i32. Empty auxiliary signature.
+F02	Fold	checked	let main () !pure = Option::fold () (func n -> ()) (perform Fixture::ints ())	Input i32 and result unit.
+F03	Fold	checked	let main () !pure = let _ = Option::fold 1 (func () -> 2) (perform Fixture::units ()) in ()	Input unit and result i32.
+F04	Fold	checked	let main () = let _ = Option::fold (1, ()) (func x -> (x, ())) (perform Fixture::ints ()) in ()	Heterogeneous result without restricting the input to Byte.
+F05	Fold	checked	let main () = let _ = Option::fold (perform Fixture::units ()) (func x -> perform Fixture::units ()) (perform Fixture::ints ()) in ()	Result Option unit, input i32.
+F06	Fold	Mismatch	let main () = Option::fold () (func n -> 1) (perform Fixture::ints ())	Callback result contradicts fallback at stage two.
+F07	Fold	Mismatch	let main () = Option::fold () (func () -> ()) (perform Fixture::ints ())	Callback domain contradicts option element at stage three.
+F08	Fold	Mismatch	let main () = Option::fold () (func x -> ()) 1	Final argument must be an option.
+F09	Fold	Mismatch	let main () = Option::fold () 1 (perform Fixture::ints ())	Callback must be a function.
+F10	Fold	checked	let use f = f () (func x -> ()) (perform Fixture::ints ()) let main () = use Option::fold	Supplying the declaration and invoking a parameter have distinct identities.
+F11	Fold	checked	let f = (Option::fold) let g = f let main () = let _ = g 0 (func () -> 2) (perform Fixture::units ()) in g () (func n -> ()) (perform Fixture::ints ())	Two direct alias edges, same declaration, fresh input and result types at each use.
+F12	Fold	checked	let f d k o = Option::fold d k o let main () = let _ = f 1 (func n -> perform Fixture::call n) (perform Fixture::ints ()) in f () (func () -> ()) (perform Fixture::units ())	Generalized helper. Separate types and latent rows. First call contributes call, second stays pure.
+F13	Fold	checked	let main () = let _ = Option::fold 0 (func n -> perform Fixture::call n) (perform Fixture::ints ()) in Option::fold () (func () -> ()) (perform Fixture::units ())	Direct uses of one declaration. Distinct input, result and row substitutions. First includes call, second remains pure.
+F14	Fold	checked	let main () = let _ = Option::fold 0 (func n -> n) (perform Fixture::ints ()) in let _ = Option::fold 0 (func n -> perform Fixture::call n) (perform Fixture::ints ()) in ()	Equal argument and result types must not collapse fresh rows. Reverse the callback order as a second trial.
+F15	All	checked	let p = (Option::fold, Option::fold) let main () = let _ = Pair::first p 0 (func n -> n) (perform Fixture::ints ()) in Pair::second p () (func () -> ()) (perform Fixture::units ())	Separate stored instances and product uses. Preserve declaration correspondence through the product. Later stages have no invented direct call ID.
+V01	Fold	Mismatch	let f = Option::fold () let main () = let _ = f (func n -> ()) (perform Fixture::ints ()) in f (func x -> ()) (perform Fixture::units ())	One weak input after partial application.
+V02	Fold	Mismatch	let f = Option::fold () let g = f let main () = let _ = f (func n -> ()) (perform Fixture::ints ()) in g (func x -> ()) (perform Fixture::units ())	Alias of partial keeps the same weak input.
+V03	Fold	Conflict	let f = Option::fold 0 let main () = let _ = f (func x -> x) (perform Fixture::ints ()) in let _ = f (func n -> perform Fixture::call n) (perform Fixture::ints ()) in ()	Earlier empty callback row constrains later use. No invented explicit pin.
+V04	Fold	checked	let f k x = Option::fold () k x let main () = let _ = f (func n -> ()) (perform Fixture::ints ()) in f (func u -> ()) (perform Fixture::units ())	Eta expansion permits fresh input variables.
+V05	Fold	Mismatch	let f = Option::fold () let wrap x = f (func n -> ()) x let main () = let _ = wrap (perform Fixture::ints ()) in wrap (perform Fixture::units ())	Generalized helper retains captured weak input.
+V06	Fold	Conflict	let fold d k o !pure = Option::fold d k o let main () = let _ = fold 0 (func n -> perform Fixture::call n) (perform Fixture::ints ()) in ()	Persistent pin on flexible callback row before freeze. Recover declaration, replay use and writer.
+V07	Fold	checked	let fold d k o !pure = Option::fold d k o let main () = let _ = fold 0 (func x -> x) (perform Fixture::value ()) in ()	Effect of supplied option belongs to caller. Callback pure.
+V08	Fold	Mismatch	let f = Option::fold (func x -> x) let main () = let _ = f (func n -> func x -> x) (perform Fixture::ints ()) 1 in f (func n -> func x -> x) (perform Fixture::ints ()) ()	The partial retains a weak function result. The second returned function cannot accept unit after the first was called at i32.
+V09	Fold	Conflict	let f = Option::fold 0 let wrap k o = f k o let main () = let _ = wrap (func n -> n) (perform Fixture::ints ()) in let _ = wrap (func n -> perform Fixture::call n) (perform Fixture::ints ()) in ()	Closure captures the weak callback row. Prior implicit emptiness survives wrapper instantiation. No explicit pin.
+E01	Fold	checked	let main () = let _ = Option::fold (perform Fixture::fallback ()) (let _ = perform Fixture::build () in func n -> perform Fixture::call n) (perform Fixture::value ()) in ()	Cumulative rows fallback, then fallback+build, then fallback+build+value+call. Verify ordered occurrence edges.
+E02	Fold	Conflict	let main () !pure = let _ = Option::fold (perform Fixture::fallback ()) in ()	Stage one evaluates fallback even when no option is supplied.
+E03	Fold	Conflict	let main () !pure = let _ = Option::fold 0 (let _ = perform Fixture::build () in func n -> perform Fixture::call n) in ()	Only build violates this pin. The callback has not run.
+E04	Fold	checked	let main () !pure = let _ = Option::fold 0 (func n -> perform Fixture::call n) in ()	Stage two preserves callback effect latently. No immediate call.
+E05	Fold	Conflict	let main () !pure = let _ = Option::fold 0 (func n -> perform Fixture::call n) (perform Fixture::ints ()) in ()	Final invocation exposes call at the original operation.
+E06	Fold	checked	let f = Option::fold (perform Fixture::fallback ()) (func n -> perform Fixture::call n) let main () = let _ = f (perform Fixture::ints ()) in let _ = f (perform Fixture::ints ()) in ()	One fallback occurrence in initializer, two distinct invocation occurrences. No replay of initializer evaluation.
+E07	Fold	checked	let main () !pure = let _ = Option::fold (func n -> perform Fixture::call n) (func x -> func n -> perform Fixture::call n) (perform Fixture::ints ()) in ()	Returned function retains call latently. Fold callback returns a function without invoking it.
+E08	Fold	Conflict	let main () !pure = let _ = Option::fold (func n -> perform Fixture::call n) (func x -> func n -> perform Fixture::call n) (perform Fixture::ints ()) 1 in ()	Only stage four invokes the returned function. Compare selected writer with reference.
+E09	Fold	checked	let main () = let _ = Option::fold (perform Fixture::call 0) (func n -> perform Fixture::call n) (perform Fixture::ints ()) in ()	Same label, distinct operation occurrences and origins.
+E10	Fold	Conflict	let main () !pure = let _ = Option::fold (perform Fixture::call 0) (func n -> perform Fixture::call n) (perform Fixture::ints ()) in ()	Competing writers. Preserve reference derivation and pin multiplicity.
+E11	Of+Fold	Conflict	let main () !pure = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 256)	No value-dependent effect erasure when input would be None.
+E12	Of+Fold	Conflict	let main () !pure = Option::fold (perform IO::write_byte (perform Fixture::byte ())) (func b -> ()) (Byte::of_i32 0)	Strict fallback contributes output even when input would be Some. Compare all typed labels.
+E13	Fold	checked	@echo-byte	Use original bytes. Unit result. Input, output, suspend and distinct ReadError and WriteError alternatives.
+E14	Fold	Conflict	let main () !pure = Option::fold () (func b -> perform IO::write_byte b) (perform IO::read_byte ())	Compare the selected requiring operation, typed label, pin and equality with full replay.
+E15	Fold	checked	let emit b = perform IO::write_byte b let supply () = perform IO::read_byte () let main () = Option::fold () emit (supply ())	Named callback and option supplier, byte signatures only. Verify two distinct suspension sites and operation IDs.
+E16	Fold	checked	let main () = let _ = Option::fold (perform Fixture::fallback ()) (let _ = perform Fixture::build () in func n -> perform Fixture::call n) in ()	Exactly the first two stages of E01. Both strict argument effects are immediate and call remains latent.
+E17	Fold	Conflict	let main () !pure = let _ = Option::fold 0 (func n -> n) (perform Fixture::value ()) in ()	Only the final argument supplies an effect. The required origin is value and the callback is pure.
+E18	Fold	Conflict	let make () = let _ = perform Fixture::build () in func n -> perform Fixture::call n let main () !pure = let _ = Option::fold 0 (make ()) in ()	Factory invocation supplies build. Conflict selects build despite a second writer in the returned function.
+E19	Fold	checked	let make () = let _ = perform Fixture::build () in func n -> perform Fixture::call n let main () = let _ = Option::fold 0 (make ()) (perform Fixture::value ()) in ()	Factory and final invocation remain distinct. Cumulative rows are empty, build, then build plus value plus call.
+R01	-	Unsupported	let main () = let _ = Byte::of_i32 0 in ()	Unselected qualified declaration.
+R02	Of+To	Unsupported	let main () = let _ = Option::fold () in ()	No implicit addition of fold.
+R03	Fold	Unresolved	let main () = perform Option::fold ()	No grant or operation lookup through ordinary registry.
+R04	Fold	checked	let fold x = x let Option = 1 let main () = let _ = fold Option in Option::fold () (func x -> ()) (perform Fixture::ints ())	Lexical shadowing cannot redirect a qualified declaration.
+R05	All	checked	let main () = let _ = Pair::first (Option::fold 0 Byte::to_i32 (Byte::of_i32 7), ()) in ()	Four used external declarations and an unused second projection. Check all five IDs.
+R06	All	checked	let main () = ()	Five unused declarations. Measure lookup, planner and emitter deltas against empty selection.
+R07	All	checked	let f = Option::fold let g = (f) let main () = ()	Unused alias chain, no product syntax. Guard must stop at the registered edge.
+R08	All	Unsupported	let main () = let _ = Other::fold () in ()	Wrong module despite matching member.
+R09	All	checked	let f = Byte::of_i32 let g = (f) let main () = ()	Both aliases remain source-only. Follow immediate edges to Of. Checked IR must reject the direct external edge even without a call.
+R10	All	checked	let main () = let unused = (Byte::to_i32) in ()	Registered To is not a projection. An unused local alias triggers the guard at the grouped RHS.
+R11	All	checked	let use x = Option::fold x let main () = ()	Dormant body still has a registered Fold use and one partial stage. Verify the guard at the name.
+R12	Fold	checked	let main () = let _ = perform Option::fold () in let _ = Option::fold 0 (func x -> x) (perform Fixture::ints ()) in ()	Select the additional same-spelling operation only for this case. Operation ID and ordinary declaration ID have separate origins.
+R13	All	checked	let id x = x let alias = id let _ = alias 42 let main () = alias ()	Reference only source bindings after the full unused prefix. Check all source indices, alias identity and WAT parity at zero, two and five entries.
