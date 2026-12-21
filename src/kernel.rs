@@ -640,16 +640,6 @@ impl Generation {
             return Ok(Outcome::Terminated);
         };
 
-        let runtime_client = crate::launcher::create_runtime_client_with_outbound_registry(
-            runtime_inputs.wasm_debug,
-            guard.clone(),
-            runtime_inputs.runtime_engine,
-            Some(runtime_inputs.compile_tx),
-            runtime_inputs.cache_policy,
-            Some(runtime_inputs.pinset_cache),
-            runtime_inputs.filesystem_resources,
-            outbound_registry.clone(),
-        );
         let registration_scope = RegistrationScope::new();
         // Reserve the Host protocol before PID0 can initialize. The listener
         // admits no streams until the same generation commits readiness.
@@ -659,6 +649,9 @@ impl Generation {
                 readiness_gate.clone(),
                 policy.clone(),
                 effects.origin(),
+                guard.clone(),
+                runtime_inputs.clone(),
+                outbound_registry.clone(),
             )?;
             let listener = bootstrap.network_state.bind_user_terminal(
                 bootstrap.stream_control.clone(),
@@ -670,6 +663,16 @@ impl Generation {
         } else {
             (rpc::NamedCapabilities::default(), None)
         };
+        let runtime_client = crate::launcher::create_runtime_client_with_outbound_registry(
+            runtime_inputs.wasm_debug,
+            guard.clone(),
+            runtime_inputs.runtime_engine,
+            Some(runtime_inputs.compile_tx),
+            runtime_inputs.cache_policy,
+            Some(runtime_inputs.pinset_cache),
+            runtime_inputs.filesystem_resources,
+            outbound_registry.clone(),
+        );
         let rpc_system = rpc::graft::build_kernel_membrane_rpc_owned(
             reader,
             writer,
@@ -1028,20 +1031,8 @@ mod tests {
         admit_tx: tokio::sync::oneshot::Sender<()>,
     }
 
-    async fn test_generation(staging_dir: PathBuf) -> TestGeneration {
-        let root_cid = test_support::ROOT.parse().unwrap();
-        let (epoch_tx, epoch_rx) = watch::channel(test_epoch(1, Some(root_cid)));
-        let identity_state = IdentityState::pending(epoch_rx.clone());
-        let readiness_gate = Arc::new(authority::KernelReadyGate::new(epoch_rx.clone()));
-        let client = crate::ipfs::HttpClient::new("http://127.0.0.1:1".into());
+    pub(super) async fn test_runtime_inputs(client: crate::ipfs::HttpClient) -> RuntimeInputs {
         let resources = crate::services::test_filesystem_resources();
-        let tree = Arc::new(cell::vfs::CidTree::new(
-            root_cid,
-            client.clone(),
-            staging_dir,
-            resources.clone(),
-            crate::services::test_filesystem_scope(),
-        ));
         let pinset_cache = Arc::new(
             cache::PinsetCache::new(
                 Arc::new(crate::deployment::RetainedPinner::new(client)),
@@ -1051,8 +1042,31 @@ mod tests {
             .await
             .unwrap(),
         );
-        let runtime_engine = test_support::runtime();
         let (compile_tx, _compile_rx) = mpsc::channel(1);
+        RuntimeInputs::new(
+            false,
+            test_support::runtime(),
+            compile_tx,
+            rpc::CachePolicy::Shared,
+            pinset_cache,
+            resources,
+        )
+    }
+
+    async fn test_generation(staging_dir: PathBuf) -> TestGeneration {
+        let root_cid = test_support::ROOT.parse().unwrap();
+        let (epoch_tx, epoch_rx) = watch::channel(test_epoch(1, Some(root_cid)));
+        let identity_state = IdentityState::pending(epoch_rx.clone());
+        let readiness_gate = Arc::new(authority::KernelReadyGate::new(epoch_rx.clone()));
+        let client = crate::ipfs::HttpClient::new("http://127.0.0.1:1".into());
+        let runtime_inputs = test_runtime_inputs(client.clone()).await;
+        let tree = Arc::new(cell::vfs::CidTree::new(
+            root_cid,
+            client,
+            staging_dir,
+            runtime_inputs.filesystem_resources.clone(),
+            crate::services::test_filesystem_scope(),
+        ));
         let (swarm_cmd_tx, _swarm_cmd_rx) = mpsc::channel(1);
         let (terminate_tx, terminate_rx) = watch::channel(());
         let (constructed_tx, constructed_rx) = tokio::sync::oneshot::channel();
@@ -1073,14 +1087,7 @@ mod tests {
                 libp2p_stream::Behaviour::new().new_control(),
                 Vec::new(),
             ),
-            RuntimeInputs::new(
-                false,
-                runtime_engine,
-                compile_tx,
-                rpc::CachePolicy::Shared,
-                pinset_cache,
-                resources,
-            ),
+            runtime_inputs,
             Stdio::Closed,
             terminate_rx,
             LaunchAdmission {

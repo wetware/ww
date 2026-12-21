@@ -78,10 +78,6 @@ pub struct ExecutionCommitment {
 impl ExecutionCommitment {
     /// Terminal supplies its existing watch borrow. Never reborrow the
     /// channel while a publisher could be waiting to advance the epoch.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(dead_code, reason = "reserved for Terminal integration")
-    )]
     pub(crate) fn commit_in_epoch(
         self,
         user: UserId,

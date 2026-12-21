@@ -44,7 +44,7 @@ DEFERRED_TARGETS = {
 NATIVE = "p3::tests::p3_"
 SESSION = "p3::session_tests::p3_guest_session_"
 TOPIC = "topic-fanout"  # Standalone native and P3 tests, outside the cell library.
-POLICY = "stock-policy"  # Fast CI builds the policy alone for tests/test_owner_policy.py.
+POLICY = "stock-policy"  # Fast CI runs the policy probes via tests/test_owner_policy.py.
 FIXTURE_TIERS = {
     "native-p3": NATIVE,
     "guest-session-cancel/parent": SESSION,

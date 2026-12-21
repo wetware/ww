@@ -82,7 +82,18 @@ async fn wait_ready(child: &process::Client) -> capnp::Result<()> {
 async fn install(root: membrane::Client) -> capnp::Result<Option<process::Client>> {
     let path = PathBuf::from(std::env::var("WW_ROOT").map_err(failed)?);
     let users = fs::read_to_string(path.join("etc/users"))?;
-    let mode = fs::read_to_string(path.join("etc/mode"))?;
+    let setting = fs::read_to_string(path.join("etc/mode"))?;
+    let mut fields = setting.split_whitespace();
+    let mode = fields.next().ok_or_else(|| failed("missing mode"))?;
+    let image = if mode == "images" {
+        let cid = fields.next().ok_or_else(|| failed("missing command CID"))?;
+        let bytes = fields
+            .next()
+            .ok_or_else(|| failed("missing command bytes"))?;
+        Some((cid, bytes))
+    } else {
+        None
+    };
     let response = root.graft_request().send().promise.await?;
     let grant = response.get()?;
     let extras = grant.get_extras()?;
@@ -124,16 +135,24 @@ async fn install(root: membrane::Client) -> capnp::Result<Option<process::Client
         service: crate::shared::service(),
         barrier,
     }));
-    let mut args = spawn.get().init_args(3);
+    let mut args = spawn.get().init_args(3 + u32::from(image.is_some()));
     args.set(0, "policy");
     args.set(1, users.as_str());
-    args.set(2, mode.as_str());
+    args.set(2, mode);
+    if let Some((_, bytes)) = image {
+        args.set(3, bytes);
+    }
     let child = spawn.send().promise.await?.get()?.get_process()?;
     wait_ready(&child).await?;
     let bootstrap = child.bootstrap_request().send().promise.await?;
     let policy: policy_service::Client = bootstrap.get()?.get_cap().get_as_capability()?;
     let mut install = registrar.install_request();
     install.get().set_policy(policy.clone());
+    if mode == "general" {
+        install.get().init_execution().set_general(());
+    } else if let Some((cid, _)) = image {
+        install.get().init_execution().init_images(1).set(0, cid);
+    }
     install.send().promise.await?;
 
     let mut duplicate = registrar.install_request();

@@ -1,5 +1,6 @@
 //! Exercise the Host generation with test PID0 and a verified effective FHS.
 use super::*;
+use authority::system_capnp::executor;
 use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork};
 use futures::{AsyncReadExt, StreamExt};
 use libp2p::{swarm::SwarmEvent, Swarm, Transport};
@@ -54,7 +55,87 @@ async fn expect_no_grant(terminal: Terminal, peer: libp2p::PeerId, seed: u8) -> 
     Ok(())
 }
 
-async fn exercise_logins(mut server: Swarm<libp2p_stream::Behaviour>) -> Result<()> {
+async fn exercise_execution(
+    control: &mut libp2p_stream::Control,
+    peer: libp2p::PeerId,
+    mode: &str,
+    epoch: &watch::Sender<Epoch>,
+) -> Result<()> {
+    let (mut denied_rpc, unknown) = connect(control, peer).await?;
+    assert_eq!(
+        policy_client::login(&unknown, peer, 9).await.err(),
+        Some(LoginStatus::Denied)
+    );
+    let _ = denied_rpc.shutdown_and_join().await?;
+
+    // This policy withholds execution from Bob even when PID0 enables it.
+    let (bob_rpc, bob) = connect(control, peer).await?;
+    let reader = policy_client::login(&bob, peer, 5)
+        .await
+        .expect("Bob admitted");
+    policy_client::open(&reader, false, &peer.to_bytes()).await?;
+
+    let (alice_rpc, alice) = connect(control, peer).await?;
+    let session = policy_client::login(&alice, peer, 3)
+        .await
+        .expect("Alice admitted");
+    let response = session.graft_request().send().promise.await?;
+    let grant = response.get()?;
+    ensure!(grant.get_peer_id()? == peer.to_bytes());
+    ensure!(grant.has_stat() && !grant.has_identity() && !grant.has_authority());
+    ensure!(!grant.has_network() && !grant.has_routing());
+    let extras = grant.get_extras()?;
+    let _: fixture_capnp::service::Client = authority::get_extra(&extras, "service")?;
+    let wasm = image::command()?;
+    let executor: executor::Client = if mode == "general" {
+        ensure!(extras.len() == 1 && grant.has_runtime());
+        let mut load = grant.get_runtime()?.load_request();
+        load.get().set_wasm(&wasm);
+        load.send().promise.await?.get()?.get_executor()?
+    } else {
+        ensure!(extras.len() == 2 && !grant.has_runtime());
+        authority::get_extra(&extras, "command")?
+    };
+    let cid = executor.bytecode_cid_request().send().promise.await?;
+    ensure!(cid.get()?.get_cid()?.to_str()? == cell::routing_key::derive(&wasm).to_string());
+    let mut spawn = executor.spawn_request();
+    spawn.get().set_membrane(authority::membrane_client(
+        epoch.subscribe(),
+        peer.to_bytes(),
+    ));
+    let child = spawn.send().promise.await?;
+    ensure!(child.get()?.get_instance_id()?.get_bytes()?.len() == 32);
+    let process = child.get()?.get_process()?;
+    ensure!(
+        process
+            .wait_request()
+            .send()
+            .promise
+            .await?
+            .get()?
+            .get_exit_code()
+            == 0
+    );
+
+    // Keep both swarms and the granted capabilities alive across retirement.
+    epoch.send_modify(|current| current.seq += 1);
+    ensure!(executor
+        .bytecode_cid_request()
+        .send()
+        .promise
+        .await
+        .is_err());
+    ensure!(session.graft_request().send().promise.await.is_err());
+    let _ = alice_rpc.await?;
+    let _ = bob_rpc.await?;
+    Ok(())
+}
+
+async fn exercise_logins(
+    mut server: Swarm<libp2p_stream::Behaviour>,
+    mode: &str,
+    epoch: &watch::Sender<Epoch>,
+) -> Result<()> {
     let peer = *server.local_peer_id();
     server.listen_on("/memory/0".parse()?)?;
     let address = loop {
@@ -77,11 +158,18 @@ async fn exercise_logins(mut server: Swarm<libp2p_stream::Behaviour>) -> Result<
     ) {}
     drivers.spawn_local(async move { while client.next().await.is_some() {} });
 
+    if matches!(mode, "general" | "images") {
+        exercise_execution(&mut control, peer, mode, epoch).await?;
+        drivers.shutdown().await;
+        return Ok(());
+    }
+
     let (alice_rpc, alice) = connect(&mut control, peer).await?;
     let session = policy_client::login(&alice, peer, 3)
         .await
         .expect("Alice admitted");
     let grant = session.graft_request().send().promise.await?;
+    ensure!(!grant.get()?.has_runtime());
     let stat = grant.get()?.get_stat()?;
     stat.snapshot_request().send().promise.await?;
     let extras = grant.get()?.get_extras()?;
@@ -151,7 +239,7 @@ async fn exercise(
         resources.clone(),
     )
     .await?;
-    let (_epoch, receiver) = watch::channel(Epoch {
+    let (epoch, receiver) = watch::channel(Epoch {
         seq: 1,
         head: vec![],
         root: Some(image.root),
@@ -205,13 +293,14 @@ async fn exercise(
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         } => {
-            ensure!(matches!(mode, "absent" | "exit"), "unexpected PID0 readiness");
+            ensure!(matches!(mode, "absent" | "exit" | "general" | "images"), "unexpected PID0 readiness");
             // Only a Host with a registered policy can own this protocol.
-            ensure!(control.accept(protocol.clone()).is_err() == (mode == "exit"),
+            ensure!(control.accept(protocol.clone()).is_err() == (mode != "absent"),
                 "unexpected user Terminal binding");
-            if mode == "exit" {
-                exercise_logins(server).await?;
-            } else {
+            if mode != "absent" {
+                exercise_logins(server, mode, &epoch).await?;
+            }
+            if mode != "exit" {
                 terminate.send(())?;
             }
             worker.await??
@@ -225,7 +314,7 @@ async fn exercise(
     tasks.shutdown();
     tasks.wait().await;
     match mode {
-        "absent" => ensure!(outcome == Outcome::Terminated, "{outcome:?}"),
+        "absent" | "general" | "images" => ensure!(outcome == Outcome::Terminated, "{outcome:?}"),
         "exit" => ensure!(outcome == Outcome::Exited(1), "{outcome:?}"),
         _ => {
             let Outcome::StartupFailed(error) = outcome else {
@@ -245,6 +334,16 @@ async fn exercise(
 #[tokio::test]
 #[ignore = "requires make policy-cell-probes"]
 async fn stock_registration_and_readiness() -> Result<()> {
+    exercise_modes(&["absent", "missing", "invalid", "exit"]).await
+}
+
+#[tokio::test]
+#[ignore = "requires make policy-cell-probes"]
+async fn login_commits_only_policy_selected_execution() -> Result<()> {
+    exercise_modes(&["general", "images"]).await
+}
+
+async fn exercise_modes(modes: &[&'static str]) -> Result<()> {
     timeout(
         Duration::from_secs(120),
         LocalSet::new().run_until(async {
@@ -254,7 +353,7 @@ async fn stock_registration_and_readiness() -> Result<()> {
             let compiler = tokio::task::spawn_blocking(move || {
                 CompilationService { request_rx }.run(shutdown_rx)
             });
-            for mode in ["absent", "missing", "invalid", "exit"] {
+            for &mode in modes {
                 exercise(mode, &ticked, compile_tx.clone())
                     .await
                     .context(mode)?;
