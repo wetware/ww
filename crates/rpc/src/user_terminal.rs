@@ -8,7 +8,7 @@ use authority::{
     EpochGuard, KernelReadyGate, TerminalServer,
 };
 use futures::{stream::FuturesUnordered, StreamExt};
-use libp2p::StreamProtocol;
+use libp2p::{PeerId, StreamProtocol};
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -18,7 +18,18 @@ use crate::{
 };
 
 /// Outside both service namespaces so a Cell cannot publish this endpoint.
-pub const PROTOCOL: &str = "/ww/0.1.0/terminal";
+pub use authority::USER_TERMINAL_PROTOCOL as PROTOCOL;
+
+/// Negotiate only the reserved user service on the pinned Host. A failed
+/// negotiation must stop login before the client presents a signer.
+pub async fn open(
+    control: &mut libp2p_stream::Control,
+    peer: PeerId,
+) -> Result<libp2p::Stream, libp2p_stream::OpenStreamError> {
+    control
+        .open_stream(peer, StreamProtocol::new(PROTOCOL))
+        .await
+}
 
 /// Dropping this owner stops admission and requests disconnect of all sessions.
 #[must_use]
@@ -52,6 +63,10 @@ impl crate::NetworkState {
         policy: Rc<OnceCell<auth_policy::Client>>,
     ) -> capnp::Result<UserTerminal> {
         guard.check()?;
+        // Never derive the verifier from the remote stream peer, the policy
+        // or a credential. Fail before publishing an unusable listener.
+        let host = PeerId::from_bytes(self.local_peer_id())
+            .map_err(|_| capnp::Error::failed("invalid local user Terminal PeerID".into()))?;
         let mut incoming = control
             .accept(StreamProtocol::new(PROTOCOL))
             .map_err(|e| capnp::Error::failed(format!("failed to bind user Terminal: {e}")))?;
@@ -91,7 +106,7 @@ impl crate::NetworkState {
                 };
                 let (granted, login) = tokio::sync::oneshot::channel();
                 let terminal: terminal::Client<membrane::Owned> = capnp_rpc::new_client(
-                    TerminalServer::with_policy_cell(guard.clone(), policy.clone())
+                    TerminalServer::with_policy_cell(host, guard.clone(), policy.clone())
                         .single_use()
                         .with_grant_notifier(granted),
                 );

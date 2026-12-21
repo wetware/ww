@@ -33,44 +33,17 @@ pub(super) fn config() -> Vec<u8> {
     .into_bytes()
 }
 
-struct FixtureSigner(libp2p::identity::Keypair);
-
-impl auth_capnp::signer::Server for FixtureSigner {
-    async fn sign(
-        self: capnp::capability::Rc<Self>,
-        params: auth_capnp::signer::SignParams,
-        mut results: auth_capnp::signer::SignResults,
-    ) -> capnp::Result<()> {
-        let params = params.get()?;
-        let payload = [
-            params.get_nonce().to_be_bytes(),
-            params.get_epoch_seq().to_be_bytes(),
-        ]
-        .concat();
-        let domain = auth::SigningDomain::terminal_membrane();
-        let envelope = libp2p::core::SignedEnvelope::new(
-            &self.0,
-            domain.as_str().into(),
-            domain.payload_type().to_vec(),
-            payload,
-        )
-        .map_err(|e| capnp::Error::failed(e.to_string()))?;
-        results.get().set_sig(&envelope.into_protobuf_encoding());
-        Ok(())
-    }
+pub(super) fn signer(host: libp2p::PeerId, seed: u8) -> auth_capnp::signer::Client {
+    authority::user_terminal_signer(&host, ww::keys::to_libp2p(&key(seed)).unwrap())
 }
 
-pub(super) fn signer(seed: u8) -> auth_capnp::signer::Client {
-    signer_for(&key(seed))
-}
-
-pub(super) fn signer_for(key: &SigningKey) -> auth_capnp::signer::Client {
-    capnp_rpc::new_client(FixtureSigner(ww::keys::to_libp2p(key).unwrap()))
-}
-
-pub(super) async fn login(terminal: &Terminal, seed: u8) -> Result<membrane::Client, LoginStatus> {
+pub(super) async fn login(
+    terminal: &Terminal,
+    host: libp2p::PeerId,
+    seed: u8,
+) -> Result<membrane::Client, LoginStatus> {
     let mut request = terminal.login_request();
-    request.get().set_signer(signer(seed));
+    request.get().set_signer(signer(host, seed));
     let response = request.send().promise.await.unwrap();
     let result = response.get().unwrap();
     let status = result.get_status().unwrap();

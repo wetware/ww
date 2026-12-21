@@ -12,6 +12,14 @@ fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
+fn credential(seed: u8) -> libp2p_identity::Keypair {
+    libp2p_identity::Keypair::ed25519_from_bytes([seed; 32]).unwrap()
+}
+
+pub(super) fn host() -> libp2p_identity::PeerId {
+    credential(77).public().to_peer_id()
+}
+
 fn user(seed: u8) -> UserId {
     UserId::from_public_key(&key(seed).verifying_key()).unwrap()
 }
@@ -58,11 +66,13 @@ fn guard(receiver: &watch::Receiver<Epoch>) -> EpochGuard {
 }
 
 fn terminal(
+    peer: libp2p_identity::PeerId,
     receiver: &watch::Receiver<Epoch>,
     users: InMemoryUsers,
     grants: Vec<(UserId, &'static str)>,
 ) -> Terminal {
     capnp_rpc::new_client(TerminalServer::with_user_policy(
+        peer,
         guard(receiver),
         membrane_client(receiver.clone(), b"unused-template"),
         move |identity, _| {
@@ -83,10 +93,19 @@ fn terminal(
 }
 
 async fn login(terminal: &Terminal, seed: u8) -> Result<membrane::Client, auth_capnp::LoginStatus> {
+    login_with(
+        terminal,
+        crate::user_terminal_signer(&host(), credential(seed)),
+    )
+    .await
+}
+
+async fn login_with(
+    terminal: &Terminal,
+    signer: auth_capnp::signer::Client,
+) -> Result<membrane::Client, auth_capnp::LoginStatus> {
     let mut request = terminal.login_request();
-    request
-        .get()
-        .set_signer(capnp_rpc::new_client(TestSigner::from_ed25519(&key(seed))));
+    request.get().set_signer(signer);
     let response = request.send().promise.await.unwrap();
     let result = response.get().unwrap();
     let status = result.get_status().unwrap();
@@ -95,6 +114,101 @@ async fn login(terminal: &Terminal, seed: u8) -> Result<membrane::Client, auth_c
     } else {
         assert!(!result.has_session());
         Err(status)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InvalidProof {
+    Host,
+    Service,
+    Application,
+    DomainOnly,
+    PayloadTypeOnly,
+    Nonce,
+    Epoch,
+    TrailingByte,
+    Malformed,
+}
+
+impl auth_capnp::signer::Server for InvalidProof {
+    async fn sign(
+        self: CapRc<Self>,
+        params: auth_capnp::signer::SignParams,
+        mut results: auth_capnp::signer::SignResults,
+    ) -> capnp::Result<()> {
+        let challenge = params.get()?;
+        let expected = crate::user_terminal_domain(&host());
+        let application = SigningDomain::terminal_membrane();
+        let domain = match *self {
+            Self::Host => crate::user_terminal_domain(&credential(78).public().to_peer_id()),
+            Self::Service => SigningDomain::new(format!(
+                "ww-user-login/ww/0.2.0/other/peer/{}",
+                hex::encode(host().to_bytes())
+            )),
+            Self::Application | Self::DomainOnly => application.clone(),
+            Self::Malformed => {
+                results.get().set_sig(b"invalid");
+                return Ok(());
+            }
+            _ => expected.clone(),
+        };
+        let payload_type = match *self {
+            Self::DomainOnly => expected.payload_type(),
+            Self::PayloadTypeOnly => application.payload_type(),
+            _ => domain.payload_type(),
+        };
+        let mut payload = [
+            challenge.get_nonce().to_be_bytes(),
+            challenge.get_epoch_seq().to_be_bytes(),
+        ]
+        .concat();
+        match *self {
+            Self::Nonce => payload[0] ^= 1,
+            Self::Epoch => payload[8] ^= 1,
+            Self::TrailingByte => payload.push(0),
+            _ => {}
+        }
+        let proof = SignedEnvelope::new(
+            &credential(3),
+            domain.as_str().into(),
+            payload_type.to_vec(),
+            payload,
+        )
+        .unwrap();
+        results.get().set_sig(&proof.into_protobuf_encoding());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn invalid_user_proofs_never_reach_policy() {
+    use InvalidProof::*;
+
+    let (_tx, rx) = watch::channel(test_epoch(42));
+    let terminal: Terminal = capnp_rpc::new_client(TerminalServer::with_user_policy(
+        host(),
+        guard(&rx),
+        membrane_client(rx.clone(), b"unused"),
+        |_, _| async { panic!("invalid proof reached policy") },
+    ));
+    for case in [
+        Host,
+        Service,
+        Application,
+        DomainOnly,
+        PayloadTypeOnly,
+        Nonce,
+        Epoch,
+        TrailingByte,
+        Malformed,
+    ] {
+        assert_eq!(
+            login_with(&terminal, capnp_rpc::new_client(case))
+                .await
+                .err(),
+            Some(auth_capnp::LoginStatus::InvalidProof),
+            "{case:?}"
+        );
     }
 }
 
@@ -126,6 +240,7 @@ async fn rotation_preserves_user_and_retires_old_sessions() {
             let (alice, bob) = (user(1), user(2));
             let grants = vec![(alice, "alice"), (bob, "bob")];
             let first = terminal(
+                host(),
                 &rx,
                 snapshot(&[(3, alice), (4, alice), (5, bob)]).unwrap(),
                 grants.clone(),
@@ -152,6 +267,7 @@ async fn rotation_preserves_user_and_retires_old_sessions() {
             );
 
             let next = terminal(
+                host(),
                 &rx,
                 snapshot(&[(6, alice), (4, alice), (5, bob)]).unwrap(),
                 grants,
@@ -171,11 +287,19 @@ async fn hosts_choose_grants_independently_for_the_same_user() {
             let users = || snapshot(&[(1, alice)]).unwrap();
             let (_tx, rx) = watch::channel(test_epoch(1));
             let (_other_tx, other) = watch::channel(test_epoch(1));
-            let first = terminal(&rx, users(), vec![(alice, "local")]);
-            let second = terminal(&other, users(), vec![]);
+            let remote = credential(78).public().to_peer_id();
+            let first = terminal(host(), &rx, users(), vec![(alice, "local")]);
+            let second = terminal(remote, &other, users(), vec![]);
             service(&login(&first, 1).await.unwrap(), "local").await;
+            // Same principal and epoch. Only the correctly addressed proof
+            // reaches the second Host's grant decision.
             assert_eq!(
                 login(&second, 1).await.err(),
+                Some(auth_capnp::LoginStatus::InvalidProof)
+            );
+            let signer = crate::user_terminal_signer(&remote, credential(1));
+            assert_eq!(
+                login_with(&second, signer).await.err(),
                 Some(auth_capnp::LoginStatus::Denied)
             );
         })
@@ -189,6 +313,7 @@ async fn epoch_change_during_user_lookup_blocks_commit() {
             let (tx, rx) = watch::channel(test_epoch(1));
             let users = snapshot(&[(3, user(1))]).unwrap();
             let terminal = capnp_rpc::new_client(TerminalServer::with_user_policy(
+                host(),
                 guard(&rx),
                 membrane_client(rx.clone(), b"first"),
                 move |identity, template| {
@@ -215,10 +340,14 @@ async fn trusted_grant_keeps_user_until_commit_without_changing_fixed_sessions()
     let users = snapshot(&[(3, alice), (4, alice), (5, bob)]).unwrap();
     let (_tx, rx) = watch::channel(test_epoch(1));
     let session = membrane_client(rx.clone(), b"host");
-    let server =
-        TerminalServer::with_user_policy(guard(&rx), session.clone(), move |identity, template| {
+    let server = TerminalServer::with_user_policy(
+        host(),
+        guard(&rx),
+        session.clone(),
+        move |identity, template| {
             std::future::ready(users.authorize(&identity, |_| Ok(template.into_session())))
-        });
+        },
+    );
     for (seed, expected) in [(3, alice), (4, alice), (5, bob)] {
         let identity = AuthenticatedIdentity {
             verifying_key: key(seed).verifying_key(),
@@ -276,6 +405,7 @@ async fn asynchronous_policy_can_supply_a_live_session_without_a_profile() {
             let (_tx, rx) = watch::channel(test_epoch(1));
             let online = Cell::new(true);
             let terminal = capnp_rpc::new_client(TerminalServer::with_user_policy(
+                host(),
                 guard(&rx),
                 membrane_client(rx.clone(), b"unused-template"),
                 move |identity, _| {
@@ -372,7 +502,7 @@ mod policy_cell {
     }
 
     fn server(rx: &watch::Receiver<Epoch>, reply: Reply) -> TerminalServer<membrane::Owned> {
-        TerminalServer::with_policy_cell(guard(rx), capnp_rpc::new_client(reply))
+        TerminalServer::with_policy_cell(host(), guard(rx), capnp_rpc::new_client(reply))
     }
 
     #[tokio::test(start_paused = true)]

@@ -2,9 +2,9 @@
 
 use std::{collections::HashMap, future::Future, rc::Rc};
 
-use auth::SigningDomain;
 use call_guard::{membrane_with_guarded_handoff, Policy};
 use ed25519_dalek::VerifyingKey;
+use libp2p_identity::PeerId;
 use user_id::valid_key;
 
 use crate::{
@@ -151,12 +151,14 @@ where
 }
 
 impl TerminalServer<membrane::Owned> {
+    /// Use the local Host identity for proof verification.
     /// Select a trusted policy Cell for this generation. Only trusted code
     /// may hold the policy capability. Its holder can request grants for
     /// arbitrary keys without a Terminal challenge. Retain the owning Process
     /// while serving and retire the epoch when the generation stops.
-    pub fn with_policy_cell(guard: EpochGuard, policy: auth_policy::Client) -> Self {
+    pub fn with_policy_cell(host: PeerId, guard: EpochGuard, policy: auth_policy::Client) -> Self {
         Self::with_user_policy(
+            host,
             guard,
             capnp_rpc::new_client(EmptyTemplate),
             move |identity, _| authorize_with_cell(policy.clone(), identity),
@@ -167,6 +169,7 @@ impl TerminalServer<membrane::Owned> {
     /// same generation. Terminal owns proof verification, timeout and commit.
     /// The callback may construct a session locally or await a policy service.
     pub fn with_user_policy<F, Fut>(
+        host: PeerId,
         guard: EpochGuard,
         template: membrane::Client,
         authorize: F,
@@ -180,7 +183,7 @@ impl TerminalServer<membrane::Owned> {
         Self::with_policy(
             Box::new(UserPolicy { guard, authorize }),
             template,
-            SigningDomain::terminal_membrane(),
+            crate::user_terminal_domain(&host),
             receiver,
         )
         .bound_to_epoch(seq)
