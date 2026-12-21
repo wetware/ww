@@ -1,5 +1,6 @@
 //! Qualification-only ownership of a spawn from reservation to private wait.
 //! No backend promise is ever polled by a driver or tool RPC requester.
+use super::super::capacity::Ticket;
 use super::{Binding, Owner, Role, Trace};
 use authority::Epoch;
 use capnp::capability::Request;
@@ -35,12 +36,39 @@ pub(super) enum Cause {
 pub(super) struct Build {
     pub(super) cause: Cell<Option<Cause>>,
     stopped: CancellationToken,
+    unused: RefCell<Vec<Ticket>>,
+    closed: Cell<bool>,
 }
 
 impl Build {
+    pub(super) fn new(tickets: Vec<Ticket>) -> Self {
+        Self {
+            unused: RefCell::new(tickets),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn claim(&self, role: Role) -> capnp::Result<Ticket> {
+        self.check()?;
+        let mut unused = self.unused.borrow_mut();
+        let index = unused
+            .iter()
+            .position(|ticket| ticket.role() == role)
+            .ok_or_else(|| capnp::Error::overloaded("compiler role limit reached".into()))?;
+        let mut ticket = unused.swap_remove(index);
+        ticket.prepare();
+        Ok(ticket)
+    }
+
+    pub(super) fn close(&self) {
+        self.closed.set(true);
+        self.unused.borrow_mut().clear();
+    }
+
     pub(super) fn stop(&self, cause: Cause) {
         if self.cause.get().is_none() {
             self.cause.set(Some(cause));
+            self.close();
             self.stopped.cancel();
         }
     }
@@ -50,7 +78,7 @@ impl Build {
     }
 
     fn check(&self) -> capnp::Result<()> {
-        if self.stopped.is_cancelled() {
+        if self.closed.get() {
             return Err(capnp::Error::failed("build stopped".into()));
         }
         Ok(())
@@ -86,23 +114,43 @@ pub(super) struct Observation {
     pub(super) control: RefCell<Weak<Owner>>,
     pub(super) handed_off: Cell<bool>,
     pub(super) termination_requested: Cell<bool>,
+    pub(super) settled: Rc<tokio::sync::Notify>,
     completion: OnceCell<Shared<LocalBoxFuture<'static, Cleanup>>>,
 }
 
 impl Observation {
-    fn new(build: Rc<Build>) -> Self {
+    pub(super) fn new(build: Rc<Build>) -> Self {
         Self {
             build,
             control: RefCell::default(),
             handed_off: Cell::new(false),
             termination_requested: Cell::new(false),
+            settled: Rc::default(),
             completion: OnceCell::new(),
         }
     }
 
-    fn track(&self, task: tokio::task::JoinHandle<Cleanup>) {
+    pub(super) fn track(&self, task: tokio::task::JoinHandle<(Ticket, Cleanup)>) {
+        // A dropped requester may never poll cleanup(). Reconcile capacity
+        // independently after joining the worker, even with no free slots.
         let build = self.build.clone();
-        let completion = task.map(move |result| {
+        let settled = self.settled.clone();
+        let monitor = tokio::task::spawn_local(async move {
+            let outcome = match task.await {
+                Ok((ticket, outcome)) => {
+                    ticket.finish(matches!(outcome, Cleanup::Confirmed(_)));
+                    outcome
+                }
+                Err(_) => {
+                    build.stop(Cause::SupervisorLost);
+                    Cleanup::Unconfirmed
+                }
+            };
+            settled.notify_one();
+            outcome
+        });
+        let build = self.build.clone();
+        let completion = monitor.map(move |result| {
             result.unwrap_or_else(|_| {
                 build.stop(Cause::SupervisorLost);
                 Cleanup::Unconfirmed
@@ -144,7 +192,7 @@ impl Observation {
     // drops the reply future. Only the private wait can establish an exit.
     async fn reconcile(
         &self,
-        role: Role,
+        ticket: &mut Ticket,
         mut epoch: watch::Receiver<Epoch>,
         reply: impl Future<Output = capnp::Result<process::Client>>,
         ready: oneshot::Sender<capnp::Result<Weak<Owner>>>,
@@ -167,6 +215,7 @@ impl Observation {
                 return Cleanup::Unconfirmed;
             }
         };
+        ticket.returned();
         let owner = Rc::new(Owner(process));
         let wait = owner.0.wait_request().send().promise;
         self.control.replace(Rc::downgrade(&owner));
@@ -198,7 +247,7 @@ impl Observation {
         };
         match result.and_then(|r| Ok(r.get()?.get_exit_code())) {
             Ok(code) => {
-                if role == Role::Driver && code != 0 {
+                if ticket.role() == Role::Driver && code != 0 {
                     self.build.stop(Cause::DriverFailed);
                 }
                 Cleanup::Confirmed(code)
@@ -243,11 +292,12 @@ impl Trace {
     pub(super) async fn dispatch<T>(
         &self,
         binding: &Binding,
-        role: Role,
+        mut ticket: Ticket,
         cid: Cid,
         request: Spawn,
         handoff: impl FnOnce(process::Client) -> T,
     ) -> capnp::Result<T> {
+        let role = ticket.role();
         let caller = self.build.requester();
         pause(&self.barrier, role, Boundary::BeforeDispatch).await;
         let (ready, receive) = oneshot::channel();
@@ -261,6 +311,7 @@ impl Trace {
             // Reserve before send. Install the join handle before any suspension.
             self.observations.borrow_mut().push(observation.clone());
             self.record(binding, role, cid);
+            ticket.dispatch();
             let pending = request.send().promise;
             let barrier = self.barrier.clone();
             let reply = async move {
@@ -274,7 +325,8 @@ impl Trace {
             let epoch = binding.guard.receiver.clone();
             let entry = observation.clone();
             let task = tokio::task::spawn_local(async move {
-                entry.reconcile(role, epoch, reply, ready, ack).await
+                let outcome = entry.reconcile(&mut ticket, epoch, reply, ready, ack).await;
+                (ticket, outcome)
             });
             observation.track(task);
         }

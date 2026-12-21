@@ -16,7 +16,7 @@ mod admission_tests;
 #[path = "pipes.rs"]
 mod pipes;
 
-use admission::Role;
+use admission::{Pool, Role};
 const TOOLS: [(Role, &str); 3] = [
     (Role::Driver, "driver"),
     (Role::Frontend, "tool"),
@@ -202,8 +202,9 @@ fn installed(root: &Path, release: &Fixture) -> Result<()> {
 #[tokio::test]
 #[ignore = "requires make test-glia-installation"]
 async fn signed_tools_follow_the_running_host_root() -> Result<()> {
-    admission_tests::controls().await?;
-    admission_tests::controlled_launches().await?;
+    let pool = Pool::new(5);
+    admission_tests::controls(&pool).await?;
+    admission_tests::controlled_launches(&pool).await?;
     let kubo = Kubo::start().expect("requires WW_TEST_REQUIRE_KUBO=1");
     let client = ipfs::HttpClient::new(kubo.url.clone());
     // Managed boot rejects symlink traversal, including macOS /var.
@@ -317,6 +318,7 @@ async fn signed_tools_follow_the_running_host_root() -> Result<()> {
     let keys = TrustedKeys::from_bytes(&keyring(&legacy.key))?;
     tokio::task::LocalSet::new()
         .run_until(admission_tests::running_generation(
+            &pool,
             &client,
             active,
             &keys,
@@ -348,7 +350,7 @@ async fn signed_tools_follow_the_running_host_root() -> Result<()> {
     }
     tokio::task::LocalSet::new()
         .run_until(admission_tests::mixed_overlay(
-            &client, mixed, &keys, &first, &next,
+            &pool, &client, mixed, &keys, &first, &next,
         ))
         .await?;
     running.child.kill().await?;

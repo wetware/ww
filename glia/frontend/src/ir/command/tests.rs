@@ -1,5 +1,5 @@
 use super::*;
-use crate::analysis::{analyze_with_planning, Failure as Check};
+use crate::analysis::{analyze_with_planning, Binding, Failure as Check};
 use crate::ir::family;
 use crate::ir::faults::{DELTA, PEAK, TRIAL};
 use crate::types::Planning::{Full, Guarded};
@@ -123,6 +123,96 @@ fn cumulative_work_reports_the_exhausted_phase() {
     }
 }
 
+// Production tables use raw graph slots. A source-only slice need not
+// start at slot zero when the checker reserves external declarations.
+fn scratch_bytes(bindings: &[Binding]) -> usize {
+    let last = bindings.iter().map(|b| b.id.index).max().unwrap();
+    (last as usize + 1) * size_of::<Option<Local>>()
+}
+
+#[test]
+fn unused_prefix_costs_scratch_and_work_without_changing_code() {
+    for source in [
+        UNIT,
+        "let id x = x let alias = id let _ = alias 42 let main () = alias ()",
+    ] {
+        let mut baseline = None;
+        for planner in [Guarded, Full] {
+            for prefix in [0, 2, 512] {
+                // Model an unused graph prefix with real committed IDs.
+                // Strip just the dummy roots before planning. Neither fixture
+                // has local definitions whose indices would need shifting.
+                let padded = "let _ = () ".repeat(prefix) + source;
+                let mut work = u32::MAX;
+                let a = analyze_with_planning(&padded, 3, &mut work, planner).unwrap();
+                let mut ir = Program::build(&a, &mut work).unwrap();
+                assert_eq!(ir.definitions.len(), ir.top_level);
+                ir.definitions.drain(..prefix);
+                ir.top_level -= prefix;
+
+                let mut work = u32::MAX;
+                let plan = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
+                let planned = u32::MAX - work;
+                let requested = plan.usage.requested;
+                let exact = Limits {
+                    scratch_bytes: scratch_bytes(&a.bindings()[prefix..]),
+                    ..LIMITS
+                };
+                let before = work;
+                let text = emit(&plan, &mut work, exact).unwrap();
+                let emitted = before - work;
+
+                let (code, plan_work, emit_work, scratch) = baseline
+                    .get_or_insert_with(|| (text.clone(), planned, emitted, exact.scratch_bytes));
+                assert_eq!(&text, code);
+                // Bound the overhead without requiring future plans to pay it.
+                assert!(planned <= *plan_work + prefix as u32);
+                assert!(emitted <= *emit_work + prefix as u32);
+                assert!(exact.scratch_bytes <= *scratch + prefix * size_of::<Option<Local>>());
+                println!(
+                    "{planner:?} roots={} prefix={prefix} plan_requested={requested} \
+                     plan_work={planned} emit_scratch={} emit_work={emitted}",
+                    ir.top_level, exact.scratch_bytes
+                );
+                let limits = SpecializationLimits::default();
+                let plan_at = |mut budget, bytes| {
+                    let result =
+                        Plan::build(&ir, &mut budget, SpecializationLimits { bytes, ..limits });
+                    (result, budget)
+                };
+                assert_eq!(
+                    plan_at(planned, requested - 1).0.err(),
+                    Some(SpecializationFailure::StorageLimit)
+                );
+                assert_eq!(
+                    plan_at(planned - 1, requested).0.err(),
+                    Some(SpecializationFailure::WorkLimit)
+                );
+                let (retry, left) = plan_at(planned, requested);
+                assert_eq!(left, 0);
+                let retry = retry.unwrap();
+                let emit_at = |mut budget, scratch_bytes| {
+                    let result = emit(
+                        &retry,
+                        &mut budget,
+                        Limits {
+                            scratch_bytes,
+                            ..exact
+                        },
+                    );
+                    (result, budget)
+                };
+                assert_eq!(
+                    emit_at(emitted, exact.scratch_bytes - 1).0,
+                    Err(ScratchLimit)
+                );
+                assert_eq!(emit_at(emitted - 1, exact.scratch_bytes).0, Err(WorkLimit));
+                assert_eq!(emit_at(emitted, exact.scratch_bytes), (Ok(text), 0));
+            }
+        }
+    }
+}
+
 #[test]
 fn exact_limits_and_malformed_plans() {
     let mut work = 1_000_000;
@@ -134,7 +224,7 @@ fn exact_limits_and_malformed_plans() {
         functions: 3,
         operations: p.ops.len(),
         locals: 1,
-        scratch_bytes: a.bindings().len() * size_of::<Option<Local>>(),
+        scratch_bytes: scratch_bytes(a.bindings()),
         output_bytes: text.len(),
     };
     for (limits, error) in [
