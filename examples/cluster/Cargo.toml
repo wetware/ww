@@ -1,0 +1,9 @@
+[package]
+name = "ww-cluster-membership"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+arc-swap = "1.9.1"
+rpds = "1.2.1"
