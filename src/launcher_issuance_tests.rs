@@ -271,3 +271,71 @@ async fn retirement_during_compilation_rejects_load_and_image_spawn() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn pipelined_calls_fail_while_pending_and_resolved_grants_work_after_commit() {
+    use super::super::{
+        compat_tests::connect,
+        fuel_tests::{exit_code, load},
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let guard = EpochGuard::fixed(Epoch::zero());
+            let child = authority::membrane_client(guard.receiver.clone(), b"child");
+            let attempt = factory(
+                guard,
+                ExecutionCeiling::general(FuelLimits::default()),
+                None,
+            )
+            .begin()
+            .unwrap();
+            let offer: execution_offer::Client = connect(attempt.offer.client.clone());
+            let bytes = wat::parse_str(COMMAND).unwrap();
+
+            // Send both chains over two-party RPC before awaiting either offer reply.
+            let mut req = offer.executor_request();
+            req.get().set_wasm(&bytes);
+            let scoped = req.send();
+            let mut direct = scoped.pipeline.get_executor().spawn_request();
+            direct.get().set_membrane(child.clone());
+            let direct = direct.send();
+
+            let general = offer.runtime_request().send();
+            let mut req = general.pipeline.get_runtime().load_request();
+            req.get().set_wasm(&bytes);
+            let loaded = req.send();
+            let mut dependent = loaded.pipeline.get_executor().spawn_request();
+            dependent.get().set_membrane(child.clone());
+            let dependent = dependent.send();
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                assert!(direct.promise.await.is_err());
+                assert!(loaded.promise.await.is_err());
+                assert!(dependent.promise.await.is_err());
+            })
+            .await
+            .expect("pending calls must fail without awaiting commitment");
+            let scoped = scoped
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_executor()
+                .unwrap();
+            let general = general
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_runtime()
+                .unwrap();
+            attempt.seal().commit_for_test(owner(), || Ok(())).unwrap();
+            for grant in [scoped, load(&general, &bytes).await] {
+                let process = spawn(&grant, &child, Policy::Omitted, false).await.unwrap();
+                assert_eq!(exit_code(process).await, 0);
+            }
+        })
+        .await;
+}

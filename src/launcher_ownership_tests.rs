@@ -963,3 +963,58 @@ mod delegation {
             .await;
     }
 }
+
+#[tokio::test]
+async fn retirement_after_admission_rejects_the_pending_process_handoff() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (engine, mut scheduler) = runtime_engine().unwrap();
+            let (epoch, receiver) = tokio::sync::watch::channel(Epoch::zero());
+            let child = authority::membrane_client(receiver.clone(), b"child");
+            let fuel = FuelObserver::default();
+            let registry = OutboundRegistry::default();
+            let runtime = create_runtime_client_with_options(
+                false,
+                EpochGuard {
+                    issued_seq: 0,
+                    receiver,
+                },
+                engine,
+                None,
+                CachePolicy::Shared,
+                crate::services::test_filesystem_resources(),
+                RuntimeClientOptions {
+                    fuel_observer: Some(fuel.clone()),
+                    outbound_registry: registry.clone(),
+                    ..Default::default()
+                },
+            );
+            let root = load(&runtime, &wat::parse_str(COMMAND).unwrap()).await;
+            let parked = derive(&root, None, Some(10_000)).await.unwrap();
+            let observed = observe_next();
+            let pending = spawn(&parked, &child, Policy::Omitted, true);
+            tokio::pin!(pending);
+            tokio::select! {
+                _ = fuel.wait_for_suspension(1) => {}
+                _ = &mut pending => panic!("spawn did not park in component initialization"),
+            }
+            assert_eq!(registry.live_snapshots().len(), 1);
+            // Retire the Host grant before allowing guest initialization to finish.
+            epoch.send_modify(|current| current.seq += 1);
+            scheduler.tick();
+            let error = pending.await.err().expect("stale handoff");
+            assert_eq!(
+                authority::call_failure_code(&error),
+                Some(authority::CallFailureCode::StaleEpoch)
+            );
+            assert!(observed.await.is_err());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !registry.live_snapshots().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("stale handoff retained the child");
+        })
+        .await;
+}

@@ -263,10 +263,14 @@ when absent.
 1. Decode `Registrar.install.execution` with `ExecutionCeiling::decode`.
    Intersect the result with the Host ceiling. Omission, `disabled` and an
    empty image set withhold execution. Reject malformed ceilings. Bind the
-   factory to the registration's epoch, compiler, engine, cache settings,
-   filesystem resources and outbound registry.
+   `launcher::issuance::ExecutionFactory` to the registration's epoch,
+   compiler, engine, cache settings, filesystem resources and outbound
+   registry. Publish the registered policy and optional
+   `Rc<dyn ExecutionIssuer>` together through `KernelReadyGate`. Skip factory
+   creation when `ExecutionCeiling::is_disabled()` returns true.
 2. After proof verification, call `ExecutionIssuer::begin()` once per attempt.
    Only the registered policy receives `AuthPolicy.authorize.execution`.
+   In `authorize_with_cell`, send `attempt.offer.clone()` via `set_execution`.
    Keep the unique `ExecutionAttempt` in the authorization future. An absent
    issuer leaves the offer null. Do not recover from issuance errors by
    granting PID0's Runtime.
@@ -278,16 +282,21 @@ when absent.
    intersect independently per Cell. The provisional retention limits
    are 16 grants and 16 MiB of component bytes per attempt, with at most
    8 MiB per component. Releasing a reference does not refund the attempt.
-4. Seal the attempt on receipt of the decision. Keep the resulting
-   `ExecutionCommitment` with that decision's validated `UserId` and guarded
-   session. Pending calls fail at dispatch. The Host never queues them for
-   activation. Dropping either handle discards the pending constructors.
-5. Inside the single-use login commit section, pass the trusted ID, epoch
-   receiver, existing watch borrow and fallible session installation closure
-   to `ExecutionCommitment::commit_in_epoch`. The caller must also serialize
-   commitment with generation retirement and connection expiry. Only
-   successful installation activates the grants. Notify the connection
-   supervisor afterward. No policy RPC or await belongs in this section.
+4. Policy must await the requested grants before returning its decision.
+   Call `attempt.seal()` immediately on reply. All aliases then lose issuance
+   authority. Move the resulting `ExecutionCommitment` into `SessionGrant`
+   with the same decision's validated `UserId` and guarded session. Calls
+   dispatched to pending grants fail immediately, including pipelined calls.
+   Dropping either handle discards the pending constructors. A denial, timeout,
+   cancellation, malformed reply or losing login must drop the handle.
+5. In `TerminalServer::login`, serialize commitment with generation retirement,
+   the connection deadline, disconnect and the single-use decision. Keep the
+   existing epoch borrow through session installation and activation. Use
+   `commitment.commit_in_epoch(user_id, &self.epoch_rx, &current, || builder.set_session(session))`.
+   Only successful installation activates the grants. Preserve rollback of
+   the single-use flag on error. Notify the supervisor only after success.
+   No policy RPC, second watch borrow or await belongs in this section.
+   The `commit_for_test` adapter is for native tests only.
 
 The execution grant fixes the owner for every derived Executor. A delegate
 can supply a child Membrane but cannot change that owner. The native server
