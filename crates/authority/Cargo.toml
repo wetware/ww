@@ -7,6 +7,9 @@ description = "Epoch-scoped capability primitives over Cap'n Proto RPC"
 [lib]
 name = "authority"
 
+[features]
+test-support = []
+
 [build-dependencies]
 capnpc = { workspace = true }
 

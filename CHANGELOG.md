@@ -12,6 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Add native execution offers for a single authorization attempt. The Host
+  binds staged Runtime and Executor grants to one user at commitment.
+  Stock Terminal and PID0 do not enable issuance yet
+  ([#926](https://github.com/wetware/ww/issues/926)).
+
 - Add a personal owner policy for explicit development mounts. Stock PID0
   can admit the Host principal through the user Terminal using the existing
   identity. The session omits node signing, registration and execution.

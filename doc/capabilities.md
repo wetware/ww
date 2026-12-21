@@ -251,6 +251,50 @@ Another language can implement the service without adopting Rust's
 credential store or method profiles. A Glia binding would need to
 preserve the capability reference across the asynchronous reply.
 
+### Native execution issuance contract
+
+The [native factory](../src/launcher_issuance.rs) and
+[commitment handle](../crates/authority/src/execution.rs) support staged
+execution grants. Stock PID0 and Terminal do not yet supply these grants.
+The optional pointers in [registration.capnp](../src/kernel/registration.capnp)
+and [system.capnp](../capnp/system.capnp) preserve the existing behavior
+when absent.
+
+1. Decode `Registrar.install.execution` with `ExecutionCeiling::decode`.
+   Intersect the result with the Host ceiling. Omission, `disabled` and an
+   empty image set withhold execution. Reject malformed ceilings. Bind the
+   factory to the registration's epoch, compiler, engine, cache settings,
+   filesystem resources and outbound registry.
+2. After proof verification, call `ExecutionIssuer::begin()` once per attempt.
+   Only the registered policy receives `AuthPolicy.authorize.execution`.
+   Keep the unique `ExecutionAttempt` in the authorization future. An absent
+   issuer leaves the offer null. Do not recover from issuance errors by
+   granting PID0's Runtime.
+3. Policy can select multiple live capabilities, wrap them and return a
+   session. `ExecutionOffer.runtime` requires `general`. For `images`,
+   `ExecutionOffer.executor` checks the canonical CIDv1/raw/BLAKE3-256
+   of the supplied bytes against the allowed set. The CID identifies
+   bytecode only. The Host defers compilation until use. Fuel limits
+   intersect independently per Cell. The provisional retention limits
+   are 16 grants and 16 MiB of component bytes per attempt, with at most
+   8 MiB per component. Releasing a reference does not refund the attempt.
+4. Seal the attempt on receipt of the decision. Keep the resulting
+   `ExecutionCommitment` with that decision's validated `UserId` and guarded
+   session. Pending calls fail at dispatch. The Host never queues them for
+   activation. Dropping either handle discards the pending constructors.
+5. Inside the single-use login commit section, pass the trusted ID, epoch
+   receiver, existing watch borrow and fallible session installation closure
+   to `ExecutionCommitment::commit_in_epoch`. The caller must also serialize
+   commitment with generation retirement and connection expiry. Only
+   successful installation activates the grants. Notify the connection
+   supervisor afterward. No policy RPC or await belongs in this section.
+
+The execution grant fixes the owner for every derived Executor. A delegate
+can supply a child Membrane but cannot change that owner. The native server
+forwards the original spawn parameters to preserve invocation provenance.
+Epoch retirement blocks new admission and stale handoffs. Existing owning
+Process references retain their normal lifetime semantics.
+
 ### Stock policy Cell
 
 The Host checks for `/boot/auth.wasm` in the same verified directory as
