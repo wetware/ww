@@ -246,6 +246,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add an opt-in Composer profile for whiteout manifests. Composer applies
+  deletions before merging the layer payload and produces a compact UnixFS
+  root ([#1178](https://github.com/wetware/ww/issues/1178)).
+
 - Add `ww auth check` and `ww stat` for the local user Terminal. Each command
   pins the Host from `~/.ww/identity` and authenticates once. `ww stat`
   requires the policy to grant `Stat`
