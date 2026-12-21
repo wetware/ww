@@ -1,5 +1,5 @@
 //! Exercise the binding against the running root and use controlled watches
-//! for races. No test hands a Process or Runtime to a compiler.
+//! for races. Only the private provisioner holds Runtime and the driver Executor.
 use super::{
     admission::{Generation, Grant, Mode, Role},
     *,
@@ -132,12 +132,8 @@ pub(super) async fn running_generation(
         let set = source
             .admit(recipient(), Mode::Source, &release, read)
             .await?;
-        assert_eq!(set.grant.mode, Mode::Source);
-        for (role, tool) in [
-            (Role::Driver, &set.driver),
-            (Role::Frontend, set.frontend.as_ref().unwrap()),
-            (Role::Assembler, &set.assembler),
-        ] {
+        let mut images = Vec::new();
+        for role in [Role::Driver, Role::Frontend, Role::Assembler] {
             let artifact = release
                 .descriptor()
                 .deployment
@@ -146,19 +142,22 @@ pub(super) async fn running_generation(
                 .unwrap();
             let expected =
                 cell::routing_key::derive(&first.routes[&format!("cat:/ipfs/{}", artifact.root)]);
-            generation.verify_executor(tool, expected).await?;
+            images.push((role, expected));
+            set.verify(role, expected).await?;
             if role == Role::Assembler {
                 rejected(
-                    generation.verify_executor(&set.driver, expected).await,
+                    set.verify(Role::Driver, expected).await,
                     "wrong Executor bytecode",
                 );
             }
         }
+        set.qualify(Mode::Source, &images).await?;
         drop(set);
         for mode in [Mode::CoreWat, Mode::ComponentWat] {
             let wat = grant(generation, mode);
             let set = wat.admit(recipient(), mode, &release, read).await?;
-            assert!(set.frontend.is_none());
+            assert!(!set.has_frontend());
+            set.qualify(mode, &images).await?;
         }
         Ok(())
     })
@@ -199,7 +198,7 @@ pub(super) async fn mixed_overlay(
         ];
         wat.overlay = Some(&approved);
         let set = wat.admit(recipient(), wat.mode, &baseline, read).await?;
-        assert!(set.frontend.is_none());
+        assert!(!set.has_frontend());
         Ok(())
     })
     .await
@@ -224,7 +223,7 @@ fn component(tag: u8) -> Vec<u8> {
     bytes
 }
 
-fn signed() -> Result<AuthenticatedRelease> {
+fn signed(images: &[Vec<u8>; 3]) -> Result<AuthenticatedRelease> {
     let host = file(platform_path(platform())?, b"host");
     let Fixture {
         key,
@@ -234,10 +233,9 @@ fn signed() -> Result<AuthenticatedRelease> {
     let deployment = &mut descriptor.deployment;
     deployment.schema = 2;
     for (index, (role, _)) in TOOLS.iter().enumerate() {
-        deployment.files.push(file(
-            &format!("fhs/{}", role.path()),
-            &component(index as u8),
-        ));
+        deployment
+            .files
+            .push(file(&format!("fhs/{}", role.path()), &images[index]));
     }
     deployment.files.sort_by(|a, b| a.path.cmp(&b.path));
     let (binding, manifest) = Fixture::manifest(&descriptor);
@@ -279,14 +277,15 @@ async fn admission_controls() -> Result<()> {
 }
 
 pub(super) async fn controls() -> Result<()> {
-    let release = signed()?;
+    let release = signed(&[component(0), component(1), component(2)])?;
     let (engine, _clock) = cell::engine::runtime_engine()?;
     tokio::task::LocalSet::new()
         .run_until(async {
             authorize_before_lookup(&release, &engine).await?;
             mixed_images_need_independent_overlay_approval(&release, &engine).await?;
             read_cannot_cross_retirement_even_if_root_returns(&release, &engine).await?;
-            late_final_load_cannot_publish_a_partial_set(&release, &engine).await
+            late_final_load_cannot_publish_a_partial_set(&release, &engine).await?;
+            retire_before_dispatch(&release, &engine).await
         })
         .await
 }
@@ -333,6 +332,14 @@ async fn authorize_before_lookup(
         wat.admit(recipient(), Mode::Source, release, no_read).await,
         "tool grant denied",
     );
+    let surplus = Grant {
+        roles: source.roles,
+        ..wat
+    };
+    rejected(
+        surplus.admit(recipient(), wat.mode, release, no_read).await,
+        "tool grant denied",
+    );
     let duplicate = Grant {
         roles: &[Role::Driver, Role::Assembler, Role::Assembler],
         ..source
@@ -342,6 +349,20 @@ async fn authorize_before_lookup(
             .admit(recipient(), Mode::Source, release, no_read)
             .await,
         "tool grant denied",
+    );
+    let swapped = async |root, path: &'static str| {
+        let path = if path == Role::Frontend.path() {
+            Role::Assembler.path()
+        } else {
+            path
+        };
+        read(root, path).await
+    };
+    rejected(
+        source
+            .admit(recipient(), source.mode, release, swapped)
+            .await,
+        "SHA-256 mismatch: fhs/bin/glia/frontend.wasm",
     );
     let files = &release.descriptor().deployment.files;
     let assembler = files
@@ -447,7 +468,7 @@ async fn mixed_images_need_independent_overlay_approval(
         }
     };
     let set = rendezvous(wat.admit(recipient(), wat.mode, release, overlay), load).await;
-    assert!(set?.frontend.is_none());
+    assert!(!set?.has_frontend());
     assert_eq!(
         *calls.borrow(),
         [Role::Driver.path(), Role::Assembler.path()]
@@ -522,6 +543,111 @@ async fn late_final_load_cannot_publish_a_partial_set(
         };
         let result = rendezvous(source.admit(recipient(), source.mode, release, read), reply).await;
         rejected(result, if close { "closed" } else { "stale" });
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires make glia-stage-fixtures"]
+async fn delegation_controls() -> Result<()> {
+    controlled_launches().await
+}
+
+// Repeatable publications on controlled watches. Use the same signed fixtures,
+// Runtime, compiler and launcher as live qualification, without starting Kubo.
+pub(super) async fn controlled_launches() -> Result<()> {
+    let images = TOOLS.map(|(_, name)| fs::read(format!("target/glia/{name}.wasm")).unwrap());
+    let release = signed(&images)?;
+    let expected: Vec<_> = TOOLS
+        .iter()
+        .zip(&images)
+        .map(|((role, _), image)| (*role, cell::routing_key::derive(image)))
+        .collect();
+    let read = async |root, path: &'static str| {
+        assert_eq!(Some(root), epoch().root);
+        let index = TOOLS
+            .iter()
+            .position(|(role, _)| role.path() == path)
+            .unwrap();
+        Ok(images[index].clone())
+    };
+    let (engine, _clock) = cell::engine::runtime_engine()?;
+    let (compile, request_rx) = mpsc::channel(1);
+    let (shutdown, stop) = watch::channel(());
+    let service = tokio::task::spawn_blocking(move || CompilationService { request_rx }.run(stop));
+    let exercise = async {
+        let bind = |rx| {
+            Generation::bind(
+                rx,
+                release.descriptor_cid(),
+                engine.clone(),
+                compile.clone(),
+            )
+        };
+        let (tx, rx) = watch::channel(epoch());
+        let generation = bind(rx)?;
+        let source = grant(&generation, Mode::Source);
+        let set = source
+            .admit(recipient(), source.mode, &release, read)
+            .await?;
+        set.qualify(Mode::Source, &expected).await?;
+        set.stage_failures().await?;
+        set.retained_grants(&tx).await?;
+        // A new channel with the same sequence and root cannot revive A.
+        let (next, rx) = watch::channel(epoch());
+        let fresh = bind(rx)?;
+        let wat = grant(&fresh, Mode::ComponentWat);
+        let current = wat.admit(recipient(), wat.mode, &release, read).await?;
+        set.denied_before_dispatch(None).await?;
+        current.qualify(wat.mode, &expected).await?;
+        current.retire_at_graft(&next).await?;
+
+        let (tx, rx) = watch::channel(epoch());
+        let generation = bind(rx)?;
+        let wat = grant(&generation, Mode::CoreWat);
+        let set = wat.admit(recipient(), wat.mode, &release, read).await?;
+        set.qualify(wat.mode, &expected).await?;
+        set.retire_at_tool(&tx).await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let result = tokio::task::LocalSet::new()
+        .run_until(tokio::time::timeout(Duration::from_secs(180), exercise))
+        .await;
+    drop(shutdown);
+    service.await??;
+    result?
+}
+
+// Tiny components suffice here. The driver must never be dispatched.
+async fn retire_before_dispatch(
+    release: &AuthenticatedRelease,
+    engine: &cell::engine::RuntimeEngine,
+) -> Result<()> {
+    for case in ["closed", "changed root", "same root successor"] {
+        let (compile, mut queue) = mpsc::channel(1);
+        let (tx, rx) = watch::channel(epoch());
+        let generation = Generation::bind(rx, release.descriptor_cid(), engine.clone(), compile)?;
+        let wat = grant(&generation, Mode::CoreWat);
+        let reply = async {
+            for tag in [0, 2] {
+                complete(queue.recv().await.unwrap(), tag);
+            }
+        };
+        let set = rendezvous(wat.admit(recipient(), wat.mode, release, read), reply).await?;
+        let keep_open = (case != "closed").then(|| tx.clone());
+        set.denied_before_dispatch(Some(Box::new(move || match case {
+            "closed" => drop(tx),
+            "changed root" => tx.send_modify(|e| e.root = Some(cid(0x70, b"other"))),
+            _ => {
+                tx.send_modify(|e| {
+                    e.seq += 1;
+                    e.root = None;
+                });
+                tx.send_modify(|e| e.root = epoch().root);
+            }
+        })))
+        .await?;
+        drop(keep_open);
     }
     Ok(())
 }

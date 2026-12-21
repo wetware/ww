@@ -1,4 +1,4 @@
-//! Synthetic installation and private admission qualification. No tool execution.
+//! Synthetic installation and scoped compiler delegation. No generated program execution.
 use super::*;
 use anyhow::{Context, Result};
 use release::{auth::TrustedKeys, package};
@@ -13,6 +13,8 @@ use isolated_kubo::Kubo;
 mod admission;
 #[path = "admission_tests.rs"]
 mod admission_tests;
+#[path = "pipes.rs"]
+mod pipes;
 
 use admission::Role;
 const TOOLS: [(Role, &str); 3] = [
@@ -201,6 +203,7 @@ fn installed(root: &Path, release: &Fixture) -> Result<()> {
 #[ignore = "requires make test-glia-installation"]
 async fn signed_tools_follow_the_running_host_root() -> Result<()> {
     admission_tests::controls().await?;
+    admission_tests::controlled_launches().await?;
     let kubo = Kubo::start().expect("requires WW_TEST_REQUIRE_KUBO=1");
     let client = ipfs::HttpClient::new(kubo.url.clone());
     // Managed boot rejects symlink traversal, including macOS /var.

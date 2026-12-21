@@ -7,12 +7,16 @@ use cell::{engine::RuntimeEngine, sched::MAX_COMPONENT_BYTES};
 use cid::Cid;
 use ed25519_dalek::VerifyingKey;
 use release::descriptor::{Artifact, AuthenticatedRelease};
-use std::future::Future;
+use std::{future::Future, rc::Rc};
+
 use tokio::sync::{mpsc, watch};
 use ww::{
     services::CompileRequest,
     system_capnp::{executor, runtime},
 };
+
+#[path = "delegation.rs"]
+mod delegation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -41,10 +45,15 @@ impl Role {
 /// Issued by trusted fixture setup for one live deployment. The expected
 /// descriptor comes from provisioning, never from a caller's release locator.
 pub(super) struct Generation {
+    binding: Rc<Binding>,
+    runtime: runtime::Client,
+}
+
+// Propagate the original observation, never Runtime or a resampled epoch.
+struct Binding {
     guard: EpochGuard,
     root: Cid,
     descriptor: Cid,
-    runtime: runtime::Client,
 }
 
 impl Generation {
@@ -76,15 +85,19 @@ impl Generation {
             crate::support::filesystem_resources(),
         );
         let generation = Self {
-            guard,
-            root,
-            descriptor,
+            binding: Rc::new(Binding {
+                guard,
+                root,
+                descriptor,
+            }),
             runtime,
         };
-        generation.live()?;
+        generation.binding.live()?;
         Ok(generation)
     }
+}
 
+impl Binding {
     fn live(&self) -> Result<watch::Ref<'_, Epoch>> {
         let epoch = self.guard.receiver.borrow();
         // A watch can coalesce retirement and reactivation between reads.
@@ -99,16 +112,18 @@ impl Generation {
         );
         Ok(epoch)
     }
+}
 
+impl Generation {
     // Check failures as well as successes. A late reply cannot transfer
     // authority or obscure the loss of the original deployment.
     async fn checked<T, E: Into<anyhow::Error>, F: Future<Output = Result<T, E>>>(
         &self,
         work: impl FnOnce() -> F,
     ) -> Result<T> {
-        self.live()?;
+        self.binding.live()?;
         let result = work().await;
-        self.live()?;
+        self.binding.live()?;
         result.map_err(Into::into)
     }
 
@@ -125,11 +140,7 @@ impl Generation {
         Ok(tool)
     }
 
-    pub(super) async fn verify_executor(
-        &self,
-        tool: &executor::Client,
-        expected: Cid,
-    ) -> Result<()> {
+    async fn verify_executor(&self, tool: &executor::Client, expected: Cid) -> Result<()> {
         let reply = self
             .checked(|| tool.bytecode_cid_request().send().promise)
             .await?;
@@ -160,10 +171,25 @@ pub(super) struct Grant<'a> {
 /// The provisioner retains the driver. Only the sibling Executors can be
 /// delegated as `glia.frontend` and `glia.assembler` in the driver membrane.
 pub(super) struct Admitted<'a> {
-    pub grant: &'a Grant<'a>,
-    pub driver: executor::Client,
-    pub frontend: Option<executor::Client>,
-    pub assembler: executor::Client,
+    grant: &'a Grant<'a>,
+    driver: executor::Client,
+    frontend: Option<executor::Client>,
+    assembler: executor::Client,
+}
+
+impl Admitted<'_> {
+    pub(super) fn has_frontend(&self) -> bool {
+        self.frontend.is_some()
+    }
+
+    pub(super) async fn verify(&self, role: Role, expected: Cid) -> Result<()> {
+        let tool = match role {
+            Role::Driver => &self.driver,
+            Role::Frontend => self.frontend.as_ref().context("missing frontend")?,
+            Role::Assembler => &self.assembler,
+        };
+        self.grant.generation.verify_executor(tool, expected).await
+    }
 }
 
 impl Grant<'_> {
@@ -191,9 +217,9 @@ impl Grant<'_> {
             "tool grant denied"
         );
         let generation = self.generation;
-        generation.live()?;
+        generation.binding.live()?;
         ensure!(
-            release.descriptor_cid() == generation.descriptor,
+            release.descriptor_cid() == generation.binding.descriptor,
             "unapproved release"
         );
         let baseline = &release.descriptor().deployment.files;
@@ -219,7 +245,9 @@ impl Grant<'_> {
         let frontend = source.then(|| image(Frontend)).transpose()?;
         let assembler = image(Assembler)?;
         let verify = async |(path, artifact): (&'static str, &Artifact)| -> Result<_> {
-            let bytes = generation.checked(|| read(generation.root, path)).await?;
+            let bytes = generation
+                .checked(|| read(generation.binding.root, path))
+                .await?;
             artifact.verify(&bytes)?;
             Ok(bytes)
         };
@@ -235,7 +263,7 @@ impl Grant<'_> {
             None => None,
         };
         let assembler = generation.load(assembler).await?;
-        let _live = generation.live()?;
+        let _live = generation.binding.live()?;
         Ok(Admitted {
             grant: self,
             driver,

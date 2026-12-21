@@ -2,6 +2,8 @@
 //! launcher and 64 KiB child pipes. Only the harness can load images.
 #[path = "glia/core.rs"]
 mod core_commands;
+#[path = "glia/pipes.rs"]
+mod pipes;
 mod support;
 #[path = "support/ticked_executor.rs"]
 mod ticked_executor;
@@ -11,7 +13,7 @@ use std::fs;
 use std::time::Duration;
 use tokio::time::timeout;
 use ww::services::{CompilationService, Service};
-use ww::system_capnp::{byte_stream, executor, membrane, runtime};
+use ww::system_capnp::{executor, membrane, runtime};
 
 struct Tool(executor::Client);
 
@@ -40,20 +42,6 @@ async fn load(runtime: &runtime::Client, name: &str) -> capnp::Result<executor::
     load.send().promise.await?.get()?.get_executor()
 }
 
-async fn collect(stream: byte_stream::Client) -> capnp::Result<Vec<u8>> {
-    let mut output = Vec::new();
-    loop {
-        let mut read = stream.read_request();
-        read.get().set_max_bytes(64 * 1024);
-        let reply = read.send().promise.await?;
-        let data = reply.get()?.get_data()?;
-        if data.is_empty() {
-            return Ok(output);
-        }
-        output.extend_from_slice(data);
-    }
-}
-
 async fn invoke(
     image: &executor::Client,
     tool: Option<(&executor::Client, &str)>,
@@ -79,26 +67,7 @@ async fn invoke(
             .set_membrane(authority::membrane_client(epoch, b"command"));
     }
     let process = spawn.send().promise.await?.get()?.get_process()?;
-    let stdin = process.stdin_request().send().pipeline.get_stream();
-    let stdout = process.stdout_request().send().pipeline.get_stream();
-    if close_stdout {
-        stdout.close_request().send().promise.await?;
-    }
-    let send = async {
-        for chunk in input.chunks(16 * 1024) {
-            let mut write = stdin.write_request();
-            write.get().set_data(chunk);
-            write.send().promise.await?;
-        }
-        stdin.close_request().send().promise.await
-    };
-    let (_, out, err, waited) = tokio::try_join!(
-        send,
-        collect(stdout),
-        collect(process.stderr_request().send().pipeline.get_stream()),
-        process.wait_request().send().promise
-    )?;
-    Ok((waited.get()?.get_exit_code(), out, err))
+    pipes::transfer(process, input, close_stdout).await
 }
 
 #[tokio::test]
