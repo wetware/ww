@@ -8,6 +8,11 @@ use tokio::sync::watch;
 const COMPONENT: &[u8] = include_bytes!("../fixtures/counted-start-component.wat");
 const CORE: &[u8] = include_bytes!("abi/alembic.wat");
 
+async fn identity(tool: &executor::Client) -> capnp::Result<Cid> {
+    let reply = tool.bytecode_cid_request().send().promise.await?;
+    parse_identity(reply.get()?.get_cid()?)
+}
+
 async fn tool(graft: &grants::Client, name: &str) -> capnp::Result<executor::Client> {
     let reply = graft.graft_request().send().promise.await?;
     let extras = reply.get()?.get_extras()?;
@@ -172,8 +177,8 @@ impl Admitted<'_> {
         assert!(graft.graft_request().send().promise.await.is_err());
         assert_eq!(pool.available(), 2); // Only the unused driver returned.
         assert_eq!(pool.count(Role::Assembler, Phase::Preparing), 1);
-        release.send(()).unwrap();
         let error = pending.await.err().expect("retired stage dispatched");
+        assert!(release.is_closed());
         assert_eq!(
             membrane::call_failure_code(&error),
             Some(membrane::CallFailureCode::StaleEpoch)

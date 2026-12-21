@@ -109,16 +109,14 @@ impl Admitted<'_> {
             anyhow::bail!("unconfirmed driver cleanup");
         };
         assert_ne!(status, 0);
-        if observation.handed_off.get() {
-            let (exit, out, _) = result?;
-            assert_eq!(exit, status);
-            assert!(out.is_empty());
-        } else {
+        assert_eq!(trace.build.cause.get(), Some(Cause::Retired));
+        assert!(result.is_err());
+        if !observation.handed_off.get() {
             denied(
                 result.map_err(|e| e.downcast::<capnp::Error>().unwrap()),
                 StaleEpoch,
             );
-            assert!(observation.termination_requested.get());
+            assert!(observation.requested());
         }
         assert!(trace.before_graft.take().is_none());
         assert_eq!(trace.grafts.get(), 0);
@@ -137,9 +135,12 @@ impl Admitted<'_> {
         trace
             .before_tool
             .set(Some(Box::new(move || tx.send_modify(|e| e.root = None))));
-        let (status, out, _) = build.invoke(CORE, false).await?;
+        assert!(build.invoke(CORE, false).await.is_err());
+        assert_eq!(trace.build.cause.get(), Some(Cause::Retired));
+        let [status] = trace.exits().await?[..] else {
+            panic!("unexpected stage dispatch")
+        };
         assert_ne!(status, 0);
-        assert!(out.is_empty());
         assert!(trace.before_tool.take().is_none());
         assert_eq!(trace.grafts.get(), 1);
         assert_eq!(trace.launches.borrow().len(), 1);
@@ -165,7 +166,11 @@ impl Admitted<'_> {
         ] {
             let build = self.begin()?;
             let trace = build.trace();
+            // Exercise the ordering in which public diagnostics finish first.
+            // Private failure may otherwise interrupt even the final drain.
+            let release = trace.build.defer_failure.get_or_init(Default::default);
             let (status, out, err) = build.invoke(input, close).await?;
+            release.cancel();
             assert_ne!(status, 0);
             assert!(out.is_empty());
             let message = String::from_utf8_lossy(&err);
@@ -183,6 +188,7 @@ impl Admitted<'_> {
     pub(in crate::glia_installation) async fn retained_grants(
         &self,
         tx: &watch::Sender<Epoch>,
+        handback_failure: bool,
     ) -> Result<()> {
         let build = self.begin()?;
         let trace = build.trace();
@@ -244,15 +250,22 @@ impl Admitted<'_> {
         read.get().set_max_bytes(4);
         assert_eq!(read.send().promise.await?.get()?.get_data()?, b"live");
 
-        // The frontend reservation is spent. The assembler still has a
-        // reservation, so only membrane policy can deny this handback.
-        let assembler: executor::Client =
-            authority::get_extra(&again.get()?.get_extras()?, "glia.assembler")?;
-        let mut handback = assembler.spawn_request();
-        handback.get().set_membrane(grants::Client {
-            client: child.client.clone(),
-        });
-        denied(handback.send().promise.await, PermissionDenied);
+        if handback_failure {
+            // The frontend reservation is spent. The assembler still has a
+            // reservation, so only membrane policy can deny this handback.
+            let assembler: executor::Client =
+                authority::get_extra(&again.get()?.get_extras()?, "glia.assembler")?;
+            let mut handback = assembler.spawn_request();
+            handback.get().set_membrane(grants::Client {
+                client: child.client.clone(),
+            });
+            denied(handback.send().promise.await, PermissionDenied);
+            assert_eq!(trace.build.cause.get(), Some(Cause::OperationFailed));
+            let running = trace.latest(Role::Frontend);
+            assert!(running.requested());
+            assert_eq!(running.cleanup().await, Cleanup::Confirmed(137));
+            return Ok(());
+        }
 
         let original = tx.borrow().root;
         tx.send_modify(|e| {
@@ -278,7 +291,9 @@ impl Admitted<'_> {
         // The guest still owns a blocked child. Only the private side can
         // request cancellation and observe cleanup after retirement.
         let observation = trace.observations.borrow().last().unwrap().clone();
-        observation.request_termination().unwrap().await?;
+        trace.build.stopped().await;
+        assert_eq!(trace.build.cause.get(), Some(Cause::Retired));
+        assert!(observation.requested());
         assert_eq!(observation.cleanup().await, Cleanup::Confirmed(137));
         drop(child);
         Ok(())

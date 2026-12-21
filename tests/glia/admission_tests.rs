@@ -644,8 +644,17 @@ pub(super) async fn controlled_launches(pool: &Pool) -> Result<()> {
             .await?;
         before.retire_preparation(&prior_tx, &peer).await?;
         set.capacity_controls(&peer).await?;
+        set.blocked_operations(&peer).await?;
+        for close in [false, true] {
+            let (old_tx, old_rx) = watch::channel(epoch());
+            let old = bind(old_rx)?;
+            let plan = grant(&old, Mode::ComponentWat);
+            let admitted = plan.admit(recipient(), plan.mode, &release, read).await?;
+            admitted.retire_blocked(old_tx, close, &peer).await?;
+        }
         set.spawn_races().await?;
-        set.retained_grants(&tx).await?;
+        set.retained_grants(&tx, true).await?;
+        set.retained_grants(&tx, false).await?;
         // A new channel with the same sequence and root cannot revive A.
         let (next, rx) = watch::channel(epoch());
         let fresh = bind(rx)?;
