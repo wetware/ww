@@ -783,8 +783,11 @@ impl Net {
         mut cmd_rx: mpsc::Receiver<SwarmCommand>,
     ) -> Result<()> {
         let mut connected_peers: HashSet<PeerId> = HashSet::new();
-        let mut pending_connects: HashMap<ConnectionId, oneshot::Sender<Result<(), String>>> =
-            HashMap::new();
+        struct PendingConnect {
+            peer: PeerId,
+            reply: oneshot::Sender<Result<(), String>>,
+        }
+        let mut pending_connects = HashMap::<ConnectionId, PendingConnect>::new();
 
         // --- Dual DHT pending query maps (compound-keyed) ---
 
@@ -914,14 +917,18 @@ impl Net {
                                 event,
                             ).await;
                         }
-                        SwarmEvent::ConnectionEstablished { peer_id, connection_id, .. } => {
+                        SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                             connected_peers.insert(peer_id);
                             network_state
                                 .set_connected_peer_count(connected_peers.len())
                                 .await;
 
-                            if let Some(sender) = pending_connects.remove(&connection_id) {
-                                let _ = sender.send(Ok(()));
+                            // A peer can still connect back while our dial is pending.
+                            // Outbound attempts, including scoped ones, have their own IDs.
+                            for (_, request) in pending_connects.extract_if(|id, request| {
+                                *id == connection_id || (endpoint.is_listener() && request.peer == peer_id)
+                            }) {
+                                let _ = request.reply.send(Ok(()));
                             }
                         }
                         SwarmEvent::ConnectionClosed {
@@ -941,8 +948,8 @@ impl Net {
                         } => {
                             // Continue polling even after a late upgrade was denied.
                             // The pool processes its dropped muxer on a subsequent poll.
-                            if let Some(sender) = pending_connects.remove(&connection_id) {
-                                let _ = sender.send(Err(error.to_string()));
+                            if let Some(request) = pending_connects.remove(&connection_id) {
+                                let _ = request.reply.send(Err(error.to_string()));
                             }
                         }
                         SwarmEvent::Behaviour(BehaviourEvent::Identify(
@@ -1114,7 +1121,7 @@ impl Net {
                             let id = dial.connection_id();
                             match self.swarm.dial(dial) {
                                 Ok(()) => {
-                                    pending_connects.insert(id, reply);
+                                    pending_connects.insert(id, PendingConnect { peer: peer_id, reply });
                                 }
                                 Err(e) => {
                                     let _ = reply.send(Err(e.to_string()));

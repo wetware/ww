@@ -217,12 +217,8 @@ A pending scoped dial permits one independent ordinary dial for the same peer.
 A scoped failure cannot complete that dial or drain its queued streams.
 The Host does not initiate LAN discovery.
 
-Multi-interface qualification on macOS remains open. Use two isolated
-IPv4 links with different peers at the same address and port. Retire one
-link during TCP connect and Noise authentication. Move its source address
-to the surviving link and check for redirected traffic on that link.
-Repeat after interface recreation, including index reuse where possible.
-Loopback and socket binding tests cannot establish this behavior.
+The [scoped TCP qualification](scoped-tcp.md) covers overlapping Linux
+interfaces. Multi-interface qualification on macOS remains open.
 
 Each Announcer has an owner lease. Duplicate provision by one lease is
 idempotent. Multiple leases can own the same CID. The final owner release

@@ -51,6 +51,11 @@ impl Streams {
         self.inner.new_control()
     }
 
+    #[cfg(test)]
+    pub(super) fn pending_dials(&self) -> (usize, usize) {
+        (self.scoped.len(), self.ordinary.len())
+    }
+
     pub(super) fn begin_scoped(
         &mut self,
         id: ConnectionId,

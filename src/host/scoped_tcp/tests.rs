@@ -1,5 +1,7 @@
-//! Exercise the real Host transport. Only the loopback peers and the Noise
-//! reply barrier belong to the fixture.
+//! Exercise the real Host transport with local peers and a Noise reply barrier.
+#[cfg(target_os = "linux")]
+mod overlap;
+
 use super::*;
 use crate::host::{BehaviourEvent, DhtSource, SwarmCommand};
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
@@ -36,7 +38,11 @@ fn addr(target: SocketAddrV4) -> Multiaddr {
 }
 
 async fn listen<B: NetworkBehaviour>(swarm: &mut Swarm<B>) -> SocketAddrV4 {
-    let id = swarm.listen_on(addr(SocketAddrV4::new(LOCAL, 0))).unwrap();
+    listen_at(swarm, SocketAddrV4::new(LOCAL, 0)).await
+}
+
+async fn listen_at<B: NetworkBehaviour>(swarm: &mut Swarm<B>, bind: SocketAddrV4) -> SocketAddrV4 {
+    let id = swarm.listen_on(addr(bind)).unwrap();
     loop {
         if let SwarmEvent::NewListenAddr {
             listener_id,
@@ -48,7 +54,7 @@ async fn listen<B: NetworkBehaviour>(swarm: &mut Swarm<B>) -> SocketAddrV4 {
                 let Some(Protocol::Tcp(port)) = address.iter().nth(1) else {
                     unreachable!()
                 };
-                return SocketAddrV4::new(LOCAL, port);
+                return SocketAddrV4::new(*bind.ip(), port);
             }
         }
     }
@@ -58,6 +64,19 @@ async fn drive<B: NetworkBehaviour>(mut swarm: Swarm<B>) {
     loop {
         swarm.select_next_some().await;
     }
+}
+
+fn assert_drained(n: &Net) {
+    let stream = &n.swarm.behaviour().stream;
+    assert!(stream.dispatch.slot.lock().unwrap().is_none());
+    assert_eq!(stream.pending_dials(), (0, 0));
+    assert_eq!(
+        n.swarm
+            .network_info()
+            .connection_counters()
+            .num_pending_outgoing(),
+        0
+    );
 }
 
 async fn outcome(n: &mut Net, id: ConnectionId) -> Result<PeerId, DialError> {
@@ -94,6 +113,10 @@ struct Held {
 }
 
 async fn hold(server: SocketAddrV4) -> Held {
+    hold_at(server, 0).await
+}
+
+async fn hold_at(server: SocketAddrV4, port: u16) -> Held {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     async fn relay_header(from: &mut TcpStream, to: &mut TcpStream) {
         for expected in [b"/multistream/1.0.0\n".as_slice(), b"/noise\n"] {
@@ -106,8 +129,8 @@ async fn hold(server: SocketAddrV4) -> Held {
             to.write_all(&bytes).await.unwrap();
         }
     }
-    let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
-    let target = SocketAddrV4::new(LOCAL, listener.local_addr().unwrap().port());
+    let listener = TcpListener::bind((*server.ip(), port)).await.unwrap();
+    let target = SocketAddrV4::new(*server.ip(), listener.local_addr().unwrap().port());
     let (notify, ready) = oneshot::channel();
     let (release, go) = oneshot::channel();
     let task = tokio::spawn(async move {
@@ -229,6 +252,7 @@ async fn check_ordinary_stream(deny_at_admission: bool) {
         assert!(futures::poll!(&mut open).is_pending());
         ordinary.release.send(()).unwrap();
         assert_eq!(outcome(&mut n, ordinary_id).await.unwrap(), peer);
+        assert_drained(&n);
         let mut out = open.await.unwrap();
         out.write_all(b"ok").await.unwrap();
         out.flush().await.unwrap();
@@ -297,6 +321,53 @@ async fn explicit_connect_keeps_its_reply_and_suppresses_duplicate_ordinary_dial
 }
 
 #[tokio::test]
+async fn authenticated_inbound_connection_can_still_complete_an_ordinary_connect() {
+    timeout(Duration::from_secs(10), async {
+        let mut server = host();
+        let peer = server.local_peer_id();
+        let target = listen(&mut server.swarm).await;
+        let ordinary = hold(target).await;
+        let mut n = host();
+        let local = n.local_peer_id();
+        let address = listen(&mut n.swarm).await;
+        let state = rpc::NetworkState::from_peer_id(local.to_bytes());
+        let (tx, rx) = mpsc::channel(1);
+        let (reply, result) = oneshot::channel();
+        tx.try_send(SwarmCommand::Connect {
+            peer_id: peer,
+            addrs: vec![addr(ordinary.target)],
+            reply,
+        })
+        .unwrap();
+        let client = tokio::spawn(n.run(state, rx));
+        // Hold the outbound Noise reply until the peer connects back.
+        let mut ready = ordinary.ready;
+        loop {
+            tokio::select! {
+                result = &mut ready => break result.unwrap(),
+                _ = server.swarm.select_next_some() => {}
+            }
+        }
+        server
+            .swarm
+            .dial(
+                DialOpts::peer_id(local)
+                    .addresses(vec![addr(address)])
+                    .build(),
+            )
+            .unwrap();
+        let server = tokio::spawn(drive(server.swarm));
+        result.await.unwrap().unwrap();
+        drop(tx);
+        client.await.unwrap().unwrap();
+        ordinary.task.await.unwrap();
+        server.abort();
+    })
+    .await
+    .expect("inbound connection did not resolve Connect");
+}
+
+#[tokio::test]
 async fn late_authenticated_result_is_denied_and_the_swarm_closes_its_muxer() {
     timeout(Duration::from_secs(10), async {
         let mut server = host();
@@ -332,6 +403,7 @@ async fn late_authenticated_result_is_denied_and_the_swarm_closes_its_muxer() {
                 .num_connections(),
             0
         );
+        assert_drained(&n);
         assert!(n.swarm.behaviour().stream.candidates(&peer).is_empty());
         // Zero counters do not imply a closed socket. The pool must still
         // poll the dropped muxer. Check the proxy exits before stopping Net.
@@ -442,13 +514,22 @@ async fn retired_generation_releases_each_pending_attempt_and_accepts_replacemen
             .dial_scoped_tcp(peer, target, index(), LOCAL, &next)
             .is_err());
 
-        // The scoped budget leaves the ordinary transport available.
+        // The scoped TCP budget leaves ordinary QUIC capacity available.
         let mut other = host();
         let other_peer = other.local_peer_id();
-        let other_target = listen(&mut other.swarm).await;
+        other
+            .swarm
+            .listen_on("/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap())
+            .unwrap();
+        let other_target = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = other.swarm.select_next_some().await
+            {
+                break address;
+            }
+        };
         let other = tokio::spawn(drive(other.swarm));
         let dial = DialOpts::peer_id(other_peer)
-            .addresses(vec![addr(other_target)])
+            .addresses(vec![other_target])
             .build();
         let ordinary = dial.connection_id();
         n.swarm.dial(dial).unwrap();
@@ -474,13 +555,7 @@ async fn retired_generation_releases_each_pending_attempt_and_accepts_replacemen
         for (task, _release) in proxies {
             task.await.unwrap();
         }
-        assert_eq!(
-            n.swarm
-                .network_info()
-                .connection_counters()
-                .num_pending_outgoing(),
-            0
-        );
+        assert_drained(&n);
         assert!(n
             .dial_scoped_tcp(peer, target, index(), LOCAL, &stop)
             .is_err());
@@ -488,6 +563,7 @@ async fn retired_generation_releases_each_pending_attempt_and_accepts_replacemen
             .dial_scoped_tcp(peer, target, index(), LOCAL, &next)
             .unwrap();
         assert_eq!(outcome(&mut n, id).await.unwrap(), peer);
+        assert_drained(&n);
         assert!(n.swarm.behaviour().stream.candidates(&peer).is_empty());
         next.cancel();
         assert!(n.swarm.is_connected(&peer));
@@ -536,6 +612,7 @@ async fn scoped_dial_never_falls_back_to_an_ordinary_route_or_another_identity()
         let ordinary = dial.connection_id();
         n.swarm.dial(dial).unwrap();
         assert_eq!(outcome(&mut n, ordinary).await.unwrap(), peer);
+        assert_drained(&n);
         server.abort();
     })
     .await
