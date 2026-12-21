@@ -180,6 +180,15 @@ impl system_capnp::auth_policy::Server for Policy {
         mut results: system_capnp::auth_policy::AuthorizeResults,
     ) -> capnp::Result<()> {
         assert_eq!(params.get()?.get_verifying_key()?, self.key);
+        if params.get()?.has_execution() {
+            params
+                .get()?
+                .get_execution()?
+                .runtime_request()
+                .send()
+                .promise
+                .await?;
+        }
         let key = ed25519_dalek::VerifyingKey::from_bytes(&self.key).unwrap();
         let id = authority::UserId::from_public_key(&key).unwrap();
         let mut grant = results.get().init_decision().init_granted();
@@ -262,13 +271,16 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
                 ready
                     .register_policy(
                         &policy,
-                        capnp_rpc::new_client(Policy {
-                            key,
-                            session: authority::membrane_client(
-                                fixed.receiver.clone(),
-                                b"application",
-                            ),
-                        }),
+                        authority::RegisteredPolicy {
+                            issuer: None,
+                            policy: capnp_rpc::new_client(Policy {
+                                key,
+                                session: authority::membrane_client(
+                                    fixed.receiver.clone(),
+                                    b"application",
+                                ),
+                            }),
+                        },
                     )
                     .unwrap();
                 Ok((owner, ready))
@@ -379,4 +391,98 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
     )
     .await
     .expect("user Terminal replacement completes");
+}
+
+#[tokio::test]
+async fn closing_the_login_stream_discards_pending_issuance() {
+    use authority::{ExecutionAttempt, ExecutionIssuer, PendingExecution, RegisteredPolicy};
+    use std::{cell::OnceCell, rc::Rc};
+    use system_capnp::execution_offer;
+    use tokio::sync::{mpsc, oneshot};
+
+    struct Issuer(
+        EpochGuard,
+        mpsc::UnboundedSender<oneshot::Receiver<authority::UserId>>,
+    );
+    struct Offer(
+        PendingExecution,
+        mpsc::UnboundedSender<oneshot::Receiver<authority::UserId>>,
+    );
+    impl ExecutionIssuer for Issuer {
+        fn begin(&self) -> capnp::Result<ExecutionAttempt> {
+            Ok(ExecutionAttempt::new(self.0.clone(), |pending| {
+                capnp_rpc::new_client(Offer(pending, self.1.clone()))
+            }))
+        }
+    }
+    impl execution_offer::Server for Offer {
+        async fn runtime(
+            self: Rc<Self>,
+            _: execution_offer::RuntimeParams,
+            _: execution_offer::RuntimeResults,
+        ) -> capnp::Result<()> {
+            let (activate, activated) = oneshot::channel();
+            self.0.stage(move |user| {
+                let _ = activate.send(user);
+            })?;
+            self.1.send(activated).unwrap();
+            std::future::pending().await
+        }
+    }
+
+    // The policy timeout is five seconds. Require cancellation before then.
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::LocalSet::new().run_until(async {
+            let (server, mut dial, peer) = connected_controls().await;
+            let guard = EpochGuard::fixed(Epoch::zero());
+            let gate = Arc::new(
+                authority::KernelReadyGate::new(guard.receiver.clone()).for_generation(0, true),
+            );
+            let network = NetworkState::from_peer_id(peer.to_bytes());
+            let slot = Rc::new(OnceCell::new());
+            let owner = network
+                .bind_user_terminal(server, guard.clone(), gate.clone(), slot.clone())
+                .unwrap();
+            let credential = libp2p::identity::Keypair::generate_ed25519();
+            let (entered, mut attempts) = mpsc::unbounded_channel();
+            gate.bind_generation(0);
+            gate.begin_registration().unwrap();
+            gate.register_policy(
+                &slot,
+                RegisteredPolicy {
+                    policy: capnp_rpc::new_client(Policy {
+                        key: credential.public().try_into_ed25519().unwrap().to_bytes(),
+                        session: authority::membrane_client(guard.receiver.clone(), b"test"),
+                    }),
+                    issuer: Some(Rc::new(Issuer(guard, entered))),
+                },
+            )
+            .unwrap();
+            gate.kernel_ready().unwrap();
+            let protocol = libp2p::StreamProtocol::new(crate::user_terminal::PROTOCOL);
+            let (mut driver, terminal) = open_terminal(&mut dial, peer, protocol).await;
+            for disconnect in [false, true] {
+                let mut request = terminal.login_request();
+                request
+                    .get()
+                    .set_signer(authority::user_terminal_signer(&peer, credential.clone()));
+                let response = request.send().promise;
+                let activated = attempts.recv().await.unwrap();
+                if disconnect {
+                    // Keep the response alive until the peer has disconnected.
+                    let _ = driver.shutdown_and_join().await.unwrap();
+                    assert!(response.await.is_err());
+                } else {
+                    // Cancel only the RPC. The next login reuses this connection.
+                    drop(response);
+                }
+                assert!(activated.await.is_err());
+            }
+            owner.shutdown().await.unwrap();
+            assert_eq!(network.vat_budget.active(), 0);
+        }),
+    )
+    .await
+    .unwrap();
 }

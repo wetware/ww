@@ -300,15 +300,18 @@ and signing domains.
 
 `Terminal.login` accepts a `Signer`. Terminal verifies the challenge
 and passes `AuthenticatedIdentity` to the installed policy. Trusted native
-code selects the callback in `TerminalServer::with_user_policy`.
-Only that path binds a `UserId` to a local `SessionGrant`. Callers of
+code selects a callback with `TerminalServer::with_user_policy` or the
+registered policy Cell with `TerminalServer::with_registered_policy`.
+Only trusted user policies bind a `UserId` to a local `SessionGrant`. Callers of
 `Authority.guard` and `VatListener.serveAuthenticated` can select methods
 on capabilities they supply. Their profile names and recipient keys never
 supply an administrative identity.
 
-`TerminalServer::with_policy_cell` adapts a trusted `AuthPolicy` capability
-to this callback. Terminal sends only the verified 32-byte Ed25519 public
-key. The policy returns denial or a `UserId` and a session `Membrane`.
+Terminal sends the verified 32-byte Ed25519 public key to `AuthPolicy.authorize`.
+When PID0 registers an effective execution ceiling, Terminal also supplies
+a fresh [execution offer](#native-execution-issuance-contract).
+`TerminalServer::with_policy_cell` omits issuance. The policy returns
+denial or a `UserId` and a session `Membrane`.
 The adapter rejects missing or invalid IDs and missing session capabilities.
 A disconnected policy fails closed. Terminal applies its own deadline.
 The local `SessionGrant` holds the binding until commit. The login result
@@ -320,8 +323,7 @@ trusted installer and Terminal. The policy must construct each session
 from the capabilities it intends to distribute. The epoch guard limits
 their lifetime but cannot decide which capabilities belong in a session.
 
-The wire contract uses a byte string, a union and a live capability.
-The default union arm denies access. A grant requires both fields.
+The default decision union arm denies access. A grant requires both fields.
 Another language can implement the service without adopting Rust's
 credential store or method profiles. A Glia binding would need to
 preserve the capability reference across the asynchronous reply.
@@ -330,10 +332,18 @@ preserve the capability reference across the asynchronous reply.
 
 The [native factory](../src/launcher_issuance.rs) and
 [commitment handle](../crates/authority/src/execution.rs) support staged
-execution grants. Stock PID0 and Terminal do not yet supply these grants.
-The optional pointers in [registration.capnp](../src/kernel/registration.capnp)
-and [system.capnp](../capnp/system.capnp) preserve the existing behavior
-when absent.
+execution grants. The [registrar](../src/kernel/registration.rs) accepts
+the optional ceiling in [registration.capnp](../src/kernel/registration.capnp).
+The Host currently permits the same images and default fuel limits as
+PID0's root Runtime. Stock PID0 omits the ceiling. The [test PID0 and Rust
+policy](../tests/fixtures/policy-cell/README.md#test-pid0-capability-graph)
+exercise both enabled modes through the reserved user Terminal.
+
+Only the trusted policy receives the offer in [system.capnp](../capnp/system.capnp).
+Keep the offer private. A policy can retain or wrap issued capabilities.
+The Host activates all staged grants for the winning decision and cannot
+inspect which capabilities the policy placed inside its session. Sealing
+makes every retained offer reference unusable.
 
 1. Decode `Registrar.install.execution` with `ExecutionCeiling::decode`.
    Intersect the result with the Host ceiling. Omission, `disabled` and an
@@ -366,7 +376,11 @@ when absent.
    cancellation, malformed reply or losing login must drop the handle.
 5. In `TerminalServer::login`, serialize commitment with generation retirement,
    the connection deadline, disconnect and the single-use decision. Keep the
-   existing epoch borrow through session installation and activation. Use
+   existing epoch borrow and the generation's readiness lock through
+   session installation and activation. The listener and Terminal share
+   one absolute deadline. RPC connection shutdown closes admission before
+   the driver finishes flushing. Commitment means local session installation.
+   It does not require the remote caller to acknowledge receipt. Use
    `commitment.commit_in_epoch(user_id, &self.epoch_rx, &current, || builder.set_session(session))`.
    Only successful installation activates the grants. Preserve rollback of
    the single-use flag on error. Notify the supervisor only after success.
@@ -458,9 +472,9 @@ different grant.
 PID0 retains its root `Membrane` and the policy `Process`. The policy receives
 no Executor. Only the configured command recipient can obtain the command
 Executor through its separate service. Stream and HTTP listeners require a
-separately supplied Executor. User-bound execution grants depend on
-[#926](https://github.com/wetware/ww/issues/926). A policy must explicitly
-choose which capabilities to expose in each session.
+separately supplied Executor. A custom PID0 can enable
+[user-bound execution grants](#native-execution-issuance-contract).
+The policy chooses which capabilities to expose in each session.
 
 A holder of `Identity` can call `Identity.signer` for any nonempty domain,
 including Terminal challenges. A policy holding that capability could

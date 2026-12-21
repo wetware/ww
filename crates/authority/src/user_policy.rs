@@ -9,8 +9,9 @@ use user_id::valid_key;
 
 use crate::{
     system_capnp::{auth_policy, membrane},
-    AuthPolicy, AuthenticatedIdentity, AuthorizationError, EpochGuard, LocalPolicyFuture,
-    SessionGrant, SessionTemplate, TerminalServer, UserId,
+    AuthPolicy, AuthenticatedIdentity, AuthorizationError, EpochGuard, ExecutionAttempt,
+    ExecutionCommitment, LocalPolicyFuture, RegisteredPolicy, SessionGrant, SessionTemplate,
+    TerminalServer, UserId,
 };
 
 /// An immutable credential snapshot for in-process policies. A policy Cell
@@ -64,25 +65,39 @@ pub struct UserGrant {
     pub session: membrane::Client,
 }
 
+type Decision = (UserGrant, Option<ExecutionCommitment>);
+
 // Keep the raw response private. UserPolicy adds the epoch guard before
 // Terminal can commit the grant.
 async fn authorize_with_cell(
-    policy: auth_policy::Client,
+    registration: RegisteredPolicy,
     identity: AuthenticatedIdentity,
-) -> Result<UserGrant, AuthorizationError> {
+) -> Result<Decision, AuthorizationError> {
     if !valid_key(identity.verifying_key()) {
         return Err(AuthorizationError::Denied(
             "invalid login credential".into(),
         ));
     }
-    let mut request = policy.authorize_request();
+    let attempt = registration
+        .issuer
+        .as_ref()
+        .map(|issuer| issuer.begin())
+        .transpose()
+        .map_err(|_| {
+            AuthorizationError::BackendUnavailable("execution issuance unavailable".into())
+        })?;
+    let mut request = registration.policy.authorize_request();
+    if let Some(attempt) = &attempt {
+        request.get().set_execution(attempt.offer.clone());
+    }
     request
         .get()
         .set_verifying_key(&identity.verifying_key_bytes());
-    let response =
-        request.send().promise.await.map_err(|_| {
-            AuthorizationError::BackendUnavailable("policy Cell unavailable".into())
-        })?;
+    let reply = request.send().promise.await;
+    // End issuance before interpreting even the first field of the reply.
+    let execution = attempt.map(ExecutionAttempt::seal);
+    let response = reply
+        .map_err(|_| AuthorizationError::BackendUnavailable("policy Cell unavailable".into()))?;
 
     // Keep backend diagnostics out of the public login result.
     let malformed = || AuthorizationError::BackendUnavailable("invalid policy response".into());
@@ -106,7 +121,7 @@ async fn authorize_with_cell(
         return Err(malformed());
     }
     let session = grant.get_session().map_err(|_| malformed())?;
-    Ok(UserGrant { user_id, session })
+    Ok((UserGrant { user_id, session }, execution))
 }
 
 // The policy Cell supplies the entire grant. The template has no methods
@@ -132,7 +147,7 @@ impl Policy for SessionEpoch {
 impl<F, Fut> AuthPolicy<membrane::Owned> for UserPolicy<F>
 where
     F: Fn(AuthenticatedIdentity, SessionTemplate<membrane::Owned>) -> Fut + 'static,
-    Fut: Future<Output = Result<UserGrant, AuthorizationError>> + 'static,
+    Fut: Future<Output = Result<Decision, AuthorizationError>> + 'static,
 {
     fn authorize<'a>(
         &'a self,
@@ -140,12 +155,12 @@ where
         template: SessionTemplate<membrane::Owned>,
     ) -> LocalPolicyFuture<'a, Result<SessionGrant<membrane::Owned>, AuthorizationError>> {
         Box::pin(async move {
-            let grant = (self.authorize)(identity, template).await?;
+            let (grant, execution) = (self.authorize)(identity, template).await?;
             let session = membrane_with_guarded_handoff(
                 grant.session,
                 Rc::new(SessionEpoch(self.guard.clone())),
             );
-            Ok(SessionGrant::for_user(grant.user_id, session))
+            Ok(SessionGrant::for_user(grant.user_id, session, execution))
         })
     }
 }
@@ -157,11 +172,27 @@ impl TerminalServer<membrane::Owned> {
     /// arbitrary keys without a Terminal challenge. Retain the owning Process
     /// while serving and retire the epoch when the generation stops.
     pub fn with_policy_cell(host: PeerId, guard: EpochGuard, policy: auth_policy::Client) -> Self {
-        Self::with_user_policy(
+        Self::with_registered_policy(
+            host,
+            guard,
+            RegisteredPolicy {
+                policy,
+                issuer: None,
+            },
+        )
+    }
+
+    /// The policy and its optional issuer come from one PID0 registration.
+    pub fn with_registered_policy(
+        host: PeerId,
+        guard: EpochGuard,
+        registration: RegisteredPolicy,
+    ) -> Self {
+        Self::with_user_decision(
             host,
             guard,
             capnp_rpc::new_client(EmptyTemplate),
-            move |identity, _| authorize_with_cell(policy.clone(), identity),
+            move |identity, _| authorize_with_cell(registration.clone(), identity),
         )
     }
 
@@ -177,6 +208,22 @@ impl TerminalServer<membrane::Owned> {
     where
         F: Fn(AuthenticatedIdentity, SessionTemplate<membrane::Owned>) -> Fut + 'static,
         Fut: Future<Output = Result<UserGrant, AuthorizationError>> + 'static,
+    {
+        Self::with_user_decision(host, guard, template, move |identity, template| {
+            let decision = authorize(identity, template);
+            async move { Ok((decision.await?, None)) }
+        })
+    }
+
+    fn with_user_decision<F, Fut>(
+        host: PeerId,
+        guard: EpochGuard,
+        template: membrane::Client,
+        authorize: F,
+    ) -> Self
+    where
+        F: Fn(AuthenticatedIdentity, SessionTemplate<membrane::Owned>) -> Fut + 'static,
+        Fut: Future<Output = Result<Decision, AuthorizationError>> + 'static,
     {
         let seq = guard.issued_seq;
         let receiver = guard.receiver.clone();
