@@ -384,7 +384,7 @@ jobs:
     - uses: ./.github/actions/setup-kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
 
-    - name: Test personal owner admission through stock PID0
+    - name: Test owner admission and native CLI grants through stock PID0
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
       run: python3 tests/test_owner_policy.py
 

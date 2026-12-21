@@ -9,6 +9,8 @@ use tokio::sync::watch;
 
 use libp2p::Multiaddr;
 
+mod auth_cmd;
+mod client_transport;
 mod daemon_cmd;
 mod doctor_cmd;
 mod image_cmd;
@@ -238,6 +240,15 @@ enum Commands {
     ///   ww boot ./kernel.wasm:/boot/kernel.wasm
     ///   ww boot /ipfs/<directory-cid>
     Boot(BootArgs),
+
+    /// Authenticate to the local Host through its user Terminal.
+    Auth {
+        #[command(subcommand)]
+        action: auth_cmd::AuthAction,
+    },
+
+    /// Show the local Host's listen addresses and connected peer count.
+    Stat(auth_cmd::LocalHost),
 
     /// Run a command Cell using a provisioned Executor on a running Host.
     Run(run_cmd::RunArgs),
@@ -710,6 +721,10 @@ impl Commands {
             Commands::Image { action } => action.run().await,
             Commands::Init { name } => Self::init(name).await,
             Commands::Build { path } => Self::build(path).await,
+            Commands::Auth {
+                action: auth_cmd::AuthAction::Check(host),
+            } => host.invoke(auth_cmd::Operation::Check).await,
+            Commands::Stat(host) => host.invoke(auth_cmd::Operation::Stat).await,
             Commands::Run(_) => unreachable!("run uses the command client entrypoint"),
             Commands::Boot(BootArgs {
                 mounts: mount_args,

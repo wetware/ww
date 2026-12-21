@@ -238,6 +238,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add `ww auth check` and `ww stat` for the local user Terminal. Each command
+  pins the Host from `~/.ww/identity` and authenticates once. `ww stat`
+  requires the policy to grant `Stat`
+  ([#925](https://github.com/wetware/ww/issues/925)).
+
 - Record the immediate local spawning Cell's `CellInstanceId` through child
   cleanup. Parentage remains unknown without a live local invocation origin
   ([#926](https://github.com/wetware/ww/issues/926)).
