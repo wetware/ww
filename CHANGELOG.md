@@ -257,6 +257,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   independently. The schema adds no bootstrap grant
   ([#1075](https://github.com/wetware/ww/issues/1075)).
 
+- Add a bounded in-memory `Topic(Payload)` server to `rpc`. Publishers
+  await admission only. Each subscriber has an independent queue and one
+  outstanding callback. Cancellation, revocation and epoch retirement
+  stop delivery ([#1075](https://github.com/wetware/ww/issues/1075)).
+
 - Add `AuthPolicy.authorize` and a typed `UserId` to the Cap’n Proto schema.
   A test PID0 launches a Rust policy Cell that issues live sessions. The
   fixture checks method restrictions through delegation and retires
