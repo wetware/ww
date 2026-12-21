@@ -412,6 +412,7 @@ impl<'p> Builder<'p, '_> {
                 self.emit(Action::Value(node, scalar))
             }
             Op::Group(child) => self.schedule(Task::Eval(child)),
+            Op::Pair { .. } => Err(self.unsupported(&node.span)),
             Op::Arithmetic { first, start, end } => {
                 let steps = self
                     .program

@@ -146,7 +146,13 @@ in either field block generalization through all enclosing products.
 This conservative bootstrap rule uses one capture proof for shared variables.
 It defers more permissive nonexpansive lets and variance-based generalization.
 
-The checked IR still rejects product construction as `Unsupported`.
+The [checked IR](../../glia/frontend/src/ir/build.rs) records each product
+as two ordered child indices and a borrow of the exact committed join.
+The child nodes retain their original judgments, including shared type
+handles and latent arrow effects. Construction charges two additional
+edges per product and requires no separate product table.
+The scalar command path rejects the first product in arena order as
+`IR Unsupported` before specialization, including in an unused body.
 Static occurrences establish checker order. Product lowering must separately
 demonstrate once-only evaluation, observable order and suppression of the
 right field after an escaping failure.

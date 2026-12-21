@@ -61,6 +61,9 @@ pub fn core_wat(
     limits: Limits,
 ) -> std::result::Result<String, Failure> {
     let ir = Program::build(analysis, work).map_err(Failure::Ir)?;
+    if let Some(site) = ir.first_pair {
+        return Err(Failure::Ir(IrFailure::Unsupported(site.clone())));
+    }
     let plan = Plan::build(&ir, work, specialization).map_err(Failure::Specialization)?;
     emit(&plan, work, limits).map_err(Failure::Emission)
 }

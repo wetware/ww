@@ -85,12 +85,74 @@ fn pair_views_are_ordered_local_and_allocation_free() {
             assert_eq!(TRIAL.take().unwrap().0, 0);
             assert!(
                 matches!(
-                    ir::Program::build(&a, &mut (1 << 21)),
-                    Err(ir::Failure::Unsupported(_))
+                    ir::command::core_wat(
+                        &a,
+                        &mut (1 << 21),
+                        ir::command::SpecializationLimits::default(),
+                        ir::command::Limits {
+                            functions: 0,
+                            locals: 0,
+                            operations: 0,
+                            scratch_bytes: 0,
+                            output_bytes: 0,
+                        },
+                    ),
+                    Err(ir::command::Failure::Ir(ir::Failure::Unsupported(_)))
                 ),
                 "{name}"
             );
         }
+    }
+}
+
+#[test]
+fn ir_rejects_missing_or_mismatched_pair_occurrences() {
+    let src = "let id x = x let main () = let _ = (id 1, id 2) in ()";
+    for planner in [Planning::Full, Planning::Guarded] {
+        let mut a = checked(src, planner);
+        let pair = a.file().expressions().find_map(|e| a.pair(e)).unwrap();
+        let (left, parent) = (pair.left.expr.index(), pair.expr.index());
+        let site = Origin {
+            source: a.revision(),
+            span: pair.span,
+        };
+        let other = checked(src, planner);
+        let foreign = other
+            .file()
+            .expressions()
+            .find_map(|e| other.pair(e))
+            .unwrap();
+        assert_eq!(join_index(pair.effect), join_index(foreign.effect));
+        assert_eq!(pair.left.effect.row(), pair.right.effect.row());
+        assert_ne!(pair.left.effect, pair.right.effect);
+        for (index, replacement) in [
+            (parent, Some(foreign.effect)),
+            (parent, Some(pair.effect.row().into())),
+            (left, Some(pair.right.effect)),
+            (parent, None),
+        ] {
+            let saved = a.tables.facts[index];
+            a.tables.facts[index] = replacement.map(|effect| Fact {
+                effect,
+                ..saved.unwrap()
+            });
+            assert_eq!(
+                ir::Program::build(&a, &mut 4096).err(),
+                Some(ir::Failure::InconsistentAnalysis(site.clone()))
+            );
+            a.tables.facts[index] = saved;
+        }
+        // A pair without references isolates the join's revision check.
+        let mut a = checked("let main () = let _ = (1, ()) in ()", planner);
+        let span = a.file().expressions().find_map(|e| a.pair(e)).unwrap().span;
+        a.revision += 1;
+        assert_eq!(
+            ir::Program::build(&a, &mut 4096).err(),
+            Some(ir::Failure::InconsistentAnalysis(Origin {
+                source: a.revision,
+                span
+            }))
+        );
     }
 }
 
