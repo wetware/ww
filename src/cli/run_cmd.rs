@@ -4,13 +4,12 @@ mod transport;
 #[cfg(unix)]
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
-use std::time::Duration;
 
+use crate::client_transport::SETUP_TIMEOUT;
 use anyhow::{ensure, Context, Result};
 use ww::system_capnp::{byte_stream, executor, membrane, process};
 
 const CHUNK: usize = 16 * 1024;
-const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(clap::Args)]
 #[command(override_usage = "ww run <SOURCE> [ARG]...")]

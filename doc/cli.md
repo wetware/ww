@@ -54,6 +54,57 @@ export WASM_TOOLS=/path/to/wasm-tools
 `rustup target add wasm32-wasip3`. The build compiles the Tier 3 standard
 library from `rust-src`.
 
+## ww auth check
+
+Authenticate to the local [user Terminal](capabilities.md#user-terminal-login).
+The command calls `Membrane.graft` and checks that the returned `peerId`
+matches the pinned Host. Success prints the authenticated Host PeerID.
+
+```sh
+ww auth check
+ww auth check --port 3025
+```
+
+Both `ww auth check` and `ww stat` connect to `127.0.0.1` on TCP port
+`2025` by default. Use `--port` for another local libp2p TCP listener.
+Changing the port leaves the expected Host PeerID unchanged.
+The CLI derives the Host pin from `~/.ww/identity` and uses the same
+principal for login. Each invocation creates a fresh transport identity,
+verifies the Host before presenting a signer and closes the session on exit.
+Ctrl-C cancels a pending RPC and closes the session without retrying.
+The commands ignore command grants and require no HTTP admin endpoint.
+
+The effective FHS must select a policy at `/boot/auth.wasm`. The installer
+does not enable the [personal owner policy](capabilities.md#personal-owner-policy).
+For a development Host with an existing identity and installed FHS, build
+and mount the policy from the repository root.
+
+```sh
+make owner-policy
+ww boot ./target/owner-policy.wasm:/boot/auth.wasm --listen /ip4/127.0.0.1/tcp/2025
+```
+
+Run the client commands in a second terminal. Keep `~/.ww/identity` outside
+all mounts. If the Host identity differs, check the selected port and
+the identity used at boot. If the Host denies login, check the active
+policy's credential mapping. A stale epoch requires a new invocation.
+
+## ww stat
+
+```sh
+ww stat
+ww stat --port 3025
+```
+
+After the same login and graft checks, `ww stat` calls `Stat.snapshot` once.
+It prints the verified Host PeerID, connected peer count and listening
+multiaddrs. The count can include the current CLI connection.
+
+A policy can admit a user without granting `Stat`. In that case
+`ww auth check` succeeds and `ww stat` exits with an error. Ask the Host
+operator to grant `Stat` with permission to call `snapshot`. Neither command
+grants execution authority.
+
 ## ww run
 
 ```sh

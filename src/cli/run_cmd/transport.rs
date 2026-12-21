@@ -5,8 +5,7 @@ use authority::auth_capnp;
 use futures::StreamExt;
 use libp2p::identity::Keypair;
 use libp2p::multiaddr::Protocol;
-use libp2p::swarm::{dial_opts::DialOpts, SwarmEvent};
-use libp2p::{Multiaddr, PeerId, SwarmBuilder};
+use libp2p::{Multiaddr, PeerId};
 use rpc::vat_dial::VatDial;
 use std::cell::Cell;
 use std::env::VarError;
@@ -85,40 +84,14 @@ impl Host {
             value => value.context("WW_COMMAND_IDENTITY must be UTF-8")?,
         };
         let key = ww::keys::to_libp2p(&ww::keys::load(&identity)?)?;
-        let mut swarm = SwarmBuilder::with_new_identity()
-            .with_tokio()
-            .with_tcp(
-                Default::default(),
-                libp2p::noise::Config::new,
-                libp2p::yamux::Config::default,
-            )?
-            .with_quic()
-            .with_behaviour(|_| libp2p_stream::Behaviour::new())?
-            .build();
-        let mut control = swarm.behaviour().new_control();
-        swarm
-            .dial(
-                DialOpts::peer_id(self.peer)
-                    .addresses(vec![self.address])
-                    .build(),
-            )
-            .context("authenticate command Host")?;
-        tokio::time::timeout(SETUP_TIMEOUT, async {
-            loop {
-                match swarm.select_next_some().await {
-                    SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                        ensure!(peer_id == self.peer, "unexpected command Host peer ID");
-                        return Ok(());
-                    }
-                    SwarmEvent::OutgoingConnectionError { error, .. } => {
-                        return Err(anyhow::Error::from(error).context("authenticate command Host"));
-                    }
-                    _ => {}
-                }
-            }
-        })
+        let mut swarm = tokio::time::timeout(
+            SETUP_TIMEOUT,
+            crate::client_transport::dial(self.address, self.peer),
+        )
         .await
-        .context("timed out authenticating command Host")??;
+        .context("timed out authenticating command Host")?
+        .context("authenticate command Host")?;
+        let mut control = swarm.behaviour().new_control();
 
         let invoke = async {
             let (vat, grant) =
