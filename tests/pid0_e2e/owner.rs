@@ -185,6 +185,13 @@ async fn exercise_owner(home: &Path, port: u16, case: Case) -> Result<()> {
         return Ok(());
     }
     if case == Case::Absent {
+        cli(
+            home,
+            port,
+            &["auth", "check"],
+            Some("user Terminal unavailable"),
+        )
+        .await?;
         let err = probe(address, pin, &owner, Probe::Current, &mut presentations)
             .await
             .unwrap_err();
@@ -199,7 +206,25 @@ async fn exercise_owner(home: &Path, port: u16, case: Case) -> Result<()> {
         return Ok(());
     }
 
+    check_cli(home, port, pin).await?;
+    let stdout = cli(home, port, &["stat"], None).await?;
+    ensure!(
+        stdout.contains(&pin.to_string())
+            && stdout.contains("Connected peers")
+            && stdout.contains(&address.to_string()),
+        "unexpected Stat output: {stdout:?}"
+    );
+
     let unrelated = ww::keys::generate()?;
+    let other_home = tempfile::tempdir()?;
+    ww::keys::save(&unrelated, &other_home.path().join(".ww/identity"))?;
+    cli(
+        other_home.path(),
+        port,
+        &["auth", "check"],
+        Some("Host identity mismatch"),
+    )
+    .await?;
     let wrong = ww::keys::to_libp2p(&unrelated)?.public().to_peer_id();
     let err = probe(
         address.clone(),

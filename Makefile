@@ -396,8 +396,10 @@ POLICY_PROBE := $(P3_BUILD) --artifact policy_cell_probe \
 	$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) \
 	$(P3_INSECURE_SEED) $(P3_TRANSPORT)
 
-.PHONY: policy-cell-probes
-policy-cell-probes:
+.PHONY: policy-cell-only policy-cell-probes
+policy-cell-only:
 	$(POLICY_PROBE) --name policy-cell --output target/policy-cell/policy.wasm $(P3_FILESYSTEM)
+
+policy-cell-probes: policy-cell-only
 	$(POLICY_PROBE) --name policy-cell-pid0 --features pid0 --output target/policy-cell/kernel.wasm $(P3_FILESYSTEM)
 	$(POLICY_PROBE) --name policy-cell-delegate --features delegate --output target/policy-cell/delegate.wasm $(P3_SYSTEM_CLOCK)

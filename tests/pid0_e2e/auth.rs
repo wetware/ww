@@ -12,6 +12,49 @@ use rpc::vat_dial::{connect, VatDial};
 #[path = "owner.rs"]
 mod owner;
 
+// Exercise the native client in a fresh process for every invocation.
+// Invalid command settings must not influence ordinary user admission.
+async fn cli(home: &Path, port: u16, args: &[&str], error: Option<&str>) -> Result<String> {
+    let output = tokio::time::timeout(
+        EXIT_TIMEOUT,
+        tokio::process::Command::new(ww_bin())
+            .args(args)
+            .arg("--port")
+            .arg(port.to_string())
+            .env("HOME", home.canonicalize()?)
+            .env("WW_COMMAND_HOST", "invalid")
+            .env("WW_COMMAND_IDENTITY", "nonexistent")
+            .env("WW_EXECUTOR_FD", "invalid")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .with_context(|| format!("ww {args:?} timed out"))??;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    if let Some(message) = error {
+        ensure!(
+            !output.status.success() && stdout.is_empty() && stderr.contains(message),
+            "expected ww {args:?} to fail with {message:?}, got {} {stdout:?} {stderr:?}",
+            output.status
+        );
+    } else {
+        ensure!(output.status.success(), "ww {args:?} failed: {stderr}");
+    }
+    Ok(stdout)
+}
+
+async fn check_cli(home: &Path, port: u16, pin: PeerId) -> Result<()> {
+    let stdout = cli(home, port, &["auth", "check"], None).await?;
+    ensure!(
+        stdout.contains("Authenticated") && stdout.contains(&pin.to_string()),
+        "unexpected authentication output: {stdout:?}"
+    );
+    Ok(())
+}
+
 fn policy_options() -> Result<NodeOptions> {
     let policy = Path::new("target/policy-cell/policy.wasm")
         .canonicalize()
@@ -181,6 +224,47 @@ async fn run(mode: &str) -> Result<()> {
 #[ignore = "requires make std policy-cell-probes and Kubo"]
 async fn rust_pid0_policy_grants_from_config_layer() -> Result<()> {
     run("normal").await
+}
+
+#[tokio::test]
+#[ignore = "requires make std policy-cell-only and Kubo"]
+async fn rust_pid0_policy_cli_distinguishes_denial_from_missing_stat() -> Result<()> {
+    let _guard = e2e_lock().await;
+    let (kubo, client) = require_kubo().await;
+    // The local client always uses the Host principal. Boot once as Bob
+    // (a read-only session) and once as an unenrolled principal.
+    for seed in [5, 9] {
+        let home = tempfile::tempdir()?;
+        let host = SigningKey::from_bytes(&[seed; 32]);
+        ww::keys::save(&host, &home.path().join(".ww/identity"))?;
+        let admin = unused_addr().await;
+        let listen = unused_addr().await;
+        let port = listen.port();
+        let mut options = policy_options()?;
+        options.insecure_ephemeral = false;
+        options.listen_addr = Some(listen);
+        options.http_addr = Some(unused_addr().await);
+        let _config_layer = mount_config(&mut options, "normal")?;
+        let mut node = RunningNode::spawn(home.path(), admin, kubo, &options);
+        wait_for_ready(&client, &format!("http://{admin}/readyz"), &mut node).await;
+        if seed == 5 {
+            let pin = ww::keys::to_libp2p(&host)?.public().to_peer_id();
+            check_cli(home.path(), port, pin).await?;
+            cli(home.path(), port, &["stat"], Some("session lacks Stat")).await?;
+        } else {
+            cli(
+                home.path(),
+                port,
+                &["auth", "check"],
+                Some("authentication denied"),
+            )
+            .await?;
+            cli(home.path(), port, &["stat"], Some("authentication denied")).await?;
+        }
+        node.close_stdin();
+        ensure!(node.wait(EXIT_TIMEOUT).await.success(), "{}", node.logs());
+    }
+    Ok(())
 }
 
 #[tokio::test]

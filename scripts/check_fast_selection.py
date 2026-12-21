@@ -43,6 +43,7 @@ DEFERRED_TARGETS = {
 NATIVE = "p3::tests::p3_"
 SESSION = "p3::session_tests::p3_guest_session_"
 TOPIC = "topic-fanout"  # Standalone native and P3 tests, outside the cell library.
+POLICY = "stock-policy"  # Fast CI builds the policy alone for tests/test_owner_policy.py.
 FIXTURE_TIERS = {
     "native-p3": NATIVE,
     "guest-session-cancel/parent": SESSION,
@@ -52,7 +53,7 @@ FIXTURE_TIERS = {
     "routing-key-probe": "full",
     "stream-lifecycle-probe": "full",
     "remote-executor": "manual",
-    "policy-cell": "manual",
+    "policy-cell": POLICY,
     "topic": TOPIC,
     "topic/host": TOPIC,
 }
@@ -103,7 +104,7 @@ def check_targets(metadata, fast_packages):
 
 
 def check_fixtures(paths):
-    check_members("fixture tiers", set(FIXTURE_TIERS.values()), P3_CASES.keys() | {"full", "manual", TOPIC})
+    check_members("fixture tiers", set(FIXTURE_TIERS.values()), P3_CASES.keys() | {"full", "manual", TOPIC, POLICY})
     expected = {f"tests/fixtures/{fixture}/Cargo.toml" for fixture in FIXTURE_TIERS}
     check_members("standalone fixture manifests", set(paths), expected)
 

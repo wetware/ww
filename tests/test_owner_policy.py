@@ -1,4 +1,4 @@
-"""Exercise the owner policy on stock PID0 with disposable offline Kubo."""
+"""Exercise stock PID0 user admission and CLI grants with disposable offline Kubo."""
 
 import os
 from pathlib import Path
@@ -9,11 +9,12 @@ from kubo_fixture import isolated_kubo
 
 def main():
     root = Path(__file__).resolve().parents[1]
-    subprocess.run(['make', 'std', 'owner-policy'], cwd=root, check=True)
+    subprocess.run(['make', 'std', 'owner-policy', 'policy-cell-only'], cwd=root, check=True)
     cases = [
         'stock_auth::owner::rust_pid0_policy_owner_same_key',
         'stock_auth::owner::rust_pid0_policy_requires_bound_proof',
         'stock_auth::owner::rust_pid0_policy_absent_disables_terminal',
+        'stock_auth::rust_pid0_policy_cli_distinguishes_denial_from_missing_stat',
     ]
     with isolated_kubo() as kubo:
         env = dict(os.environ, WW_TEST_KUBO_ADDR=kubo['IPFS_API'].removeprefix('http://'))
