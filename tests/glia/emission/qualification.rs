@@ -29,6 +29,20 @@ async fn boundaries(front: &Frontend) {
     for (source, reason) in [
         ("let main () =", "parse Syntax"),
         ("let x = 1", "check Entry"),
+        (
+            "let main () = let _ = 2147483648 in ()",
+            "parse LiteralOutOfRange",
+        ),
+        (
+            "let main () = let _ = -2147483649 in ()",
+            "parse LiteralOutOfRange",
+        ),
+        ("let unused x = x + () let main () = ()", "check Mismatch"),
+        ("let main () = let _ = (1 + 2, ()) in ()", "IR Unsupported"),
+        (
+            "let inc x = x + 1 let p = (inc, ()) let main () = ()",
+            "IR Unsupported",
+        ),
         ("let main () = missing", "check Unresolved"),
         ("let main () = perform IO::write_i32 7", "check Unsupported"),
         (fixture!("specialize/bad-source"), "check NotCallable"),
@@ -150,7 +164,7 @@ async fn measure(p: &Pipeline<'_>, meter: &Frontend, case: &str, src: &str, repe
         let end = Instant::now();
         assert_eq!(native.get_or_insert_with(|| reference(src, case)), &text);
         let (core, wrapped) = p.verify(&text, &component).await;
-        if iteration == 0 && matches!(case, "initialize" | "roots6000") {
+        if iteration == 0 && matches!(case, "initialize" | "roots6000" | "arithmetic") {
             p.production
                 .measure(
                     p.pool,
@@ -160,7 +174,18 @@ async fn measure(p: &Pipeline<'_>, meter: &Frontend, case: &str, src: &str, repe
                 )
                 .await;
         }
-        let (load, execute) = if repeat {
+        let large_arithmetic = matches!(case, "sum4096" | "neg4096" | "rhs2048");
+        if large_arithmetic {
+            assert_eq!(
+                p.production.build("source", src.as_bytes()).await,
+                component
+            );
+            assert_eq!(p.production.build("core", text.as_bytes()).await, component);
+            assert_eq!(p.production.build("component", &wrapped).await, component);
+            let fuel = super::oracle::metered(&p.engine, &core, true);
+            eprintln!("arithmetic stress {case} core_fuel={fuel}");
+        }
+        let (load, execute) = if repeat || large_arithmetic {
             p.run_command(&component).await
         } else {
             // In particular, never run the deep doubling family.
@@ -209,12 +234,32 @@ pub(super) async fn test(p: &Pipeline<'_>) {
         ("unit", UNIT),
         ("identity", fixture!("identity")),
         ("initialize", fixture!("specialize/initialize")),
+        ("arithmetic", super::arithmetic::NESTED),
         ("roots6000", &roots),
         ("double8", &family::doubling(8)),
     ] {
         measure(p, &meter, case, src, true).await;
     }
     boundaries(&p.frontend).await;
+    for (name, expr) in [
+        ("sum4096", "0".to_owned() + &" + 1".repeat(4096)),
+        ("neg4096", "-".repeat(4096) + "(1)"),
+        ("rhs2048", "1 + (".repeat(2048) + "1" + &")".repeat(2048)),
+    ] {
+        let src = format!("let main () = let _ = {expr} in ()");
+        measure(p, &meter, name, &src, false).await;
+    }
+    let excess = format!("let main () = let _ = 1{} in ()", " + 1".repeat(21845));
+    p.production
+        .reject("source", excess.as_bytes(), "specialization OperationLimit")
+        .await;
+    p.production
+        .reject(
+            "source",
+            b"let main () = let _ = (1 + 2, ()) in ()",
+            "IR Unsupported",
+        )
+        .await;
     let nested = format!("let main () = {}()", "let _ = () in ".repeat(6000));
     measure(p, &meter, "lets6000", &nested, false).await;
     let calls = format!(

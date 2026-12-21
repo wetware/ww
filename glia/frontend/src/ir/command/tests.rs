@@ -32,7 +32,7 @@ fn trial(plan: &Plan<'_>, expected: &str, allowance: u32, fail: usize) -> (Resul
 
 #[test]
 fn every_work_cutoff_and_allocation_failure_permits_exact_retry() {
-    for source in [UNIT, POLY, INIT] {
+    for source in [UNIT, POLY, INIT, NESTED] {
         for planner in [Guarded, Full] {
             let mut work = u32::MAX;
             let a = analyze_with_planning(source, 3, &mut work, planner).unwrap();
@@ -433,22 +433,268 @@ fn emission_stays_iterative_and_keeps_function_boundaries() {
         .unwrap();
 }
 
+const NESTED: &str = include_str!("../../../tests/fixtures/emission/arithmetic.glia");
+
 #[test]
-fn arithmetic_stops_before_emission_even_in_dormant_bodies() {
+fn arithmetic_depth_and_exact_limits() {
+    for planner in [Full, Guarded] {
+        let a = analyze_with_planning(NESTED, 1, &mut 4096, planner).unwrap();
+        let ir = Program::build(&a, &mut 4096).unwrap();
+        let p = Plan::build(&ir, &mut 4096, SpecializationLimits::default()).unwrap();
+        let need = requirements(&p, &mut 4096).unwrap();
+        assert_eq!((need.suspended, need.logical, need.machine), (2, 3, 4));
+        let text = emit(&p, &mut 4096, LIMITS).unwrap();
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("    ")).count(),
+            need.instructions
+        );
+        assert!(text.contains("    i32.const -1\n    i32.mul\n    i32.mul\n    i32.sub\n"));
+        let exact = Limits {
+            operations: p.ops.len(),
+            scratch_bytes: scratch_bytes(a.bindings()) + 2 * size_of::<&Step>(),
+            output_bytes: text.len(),
+            ..LIMITS
+        };
+        let mut work = u32::MAX;
+        assert_eq!(
+            core_wat(&a, &mut work, SpecializationLimits::default(), exact).unwrap(),
+            text
+        );
+        let cost = u32::MAX - work;
+        for (limit, allowance, why) in [
+            (
+                Limits {
+                    operations: exact.operations - 1,
+                    ..exact
+                },
+                cost,
+                OperationLimit,
+            ),
+            (
+                Limits {
+                    scratch_bytes: exact.scratch_bytes - 1,
+                    ..exact
+                },
+                cost,
+                ScratchLimit,
+            ),
+            (
+                Limits {
+                    output_bytes: exact.output_bytes - 1,
+                    ..exact
+                },
+                cost,
+                OutputLimit,
+            ),
+            (exact, cost - 1, WorkLimit),
+        ] {
+            assert_eq!(
+                core_wat(
+                    &a,
+                    &mut { allowance },
+                    SpecializationLimits::default(),
+                    limit
+                ),
+                Err(Failure::Emission(why))
+            );
+            let mut work = cost;
+            assert_eq!(
+                core_wat(&a, &mut work, SpecializationLimits::default(), exact).unwrap(),
+                text
+            );
+            assert_eq!(work, 0);
+        }
+    }
+}
+
+#[test]
+fn arithmetic_rejects_malformed_suspensions_and_unit_operands() {
+    let a = analyze_with_planning(NESTED, 1, &mut 4096, Guarded).unwrap();
+    let ir = Program::build(&a, &mut 4096).unwrap();
+    let mut p = Plan::build(&ir, &mut 4096, SpecializationLimits::default()).unwrap();
+    let first = p
+        .ops
+        .iter()
+        .position(|op| matches!(op, Action::BeginRhs(_)))
+        .unwrap();
+    let last = p
+        .ops
+        .iter()
+        .rposition(|op| matches!(op, Action::Arithmetic(_)))
+        .unwrap();
+    let unit = *p
+        .ops
+        .iter()
+        .find(|op| matches!(op, Action::Value(_, Unit)))
+        .unwrap();
+    let Action::BeginRhs(outer) = p.ops[first] else {
+        panic!()
+    };
+    let Action::Arithmetic(neg) = p.ops[last - 2] else {
+        panic!()
+    };
+    let original = p.ops.clone();
+    for (index, bad, action) in [
+        (first, Action::BeginRhs(neg), first),
+        (last - 1, Action::Arithmetic(outer), last - 1),
+        (last - 3, unit, last - 3),
+        (first - 2, unit, first - 1),
+        (first, Action::Arithmetic(outer), first),
+        (last - 2, Action::Arithmetic(outer), last),
+    ] {
+        p.ops[index] = bad;
+        assert_eq!(
+            emit(&p, &mut 4096, LIMITS),
+            Err(InvalidPlan { action }),
+            "index {index}"
+        );
+        p.ops[index] = original[index];
+    }
+    // Replace the last RHS and its marker call with a logical unit and
+    // the unit-consuming tick call. Negation must not pop a suspended i32.
+    p.ops[last - 4] = unit;
+    p.ops[last - 3] = original.iter().copied().find(|action|
+        matches!(action,Action::Call {target,..} if p.bodies[*target].key.result == Unit)
+    ).unwrap();
+    assert_eq!(
+        emit(&p, &mut 4096, LIMITS),
+        Err(InvalidPlan { action: last - 2 })
+    );
+    p.ops.clone_from(&original);
+    // Move the entire tail into another activation. Even with the correct
+    // logical return value, a body cannot return with a saved operand.
+    let boundary = p
+        .ops
+        .iter()
+        .position(|a| matches!(a, Action::Value(_, Unit)))
+        .unwrap()
+        + 1;
+    p.bodies[0].ops.end = boundary;
+    p.bodies[1].ops.start = boundary;
+    assert_eq!(
+        emit(&p, &mut 4096, LIMITS),
+        Err(InvalidPlan { action: boundary })
+    );
+}
+
+#[test]
+fn arithmetic_operators_do_not_admit_products() {
     for planner in [Full, Guarded] {
         for (src, rejected) in [
-            ("let main () = let _ = 1 + 1 in ()", "1 + 1"),
-            ("let neg x = -x let main () = ()", "-x"),
-            ("let main () = let _ = 1 + 2 - 3 in ()", "1 + 2 - 3"),
+            (
+                "let p = (1 + 2 + 3, ()) let main () = ()",
+                "(1 + 2 + 3, ())",
+            ),
+            (
+                "let p = ((), 2147483647 + 1) let main () = ()",
+                "((), 2147483647 + 1)",
+            ),
+            (
+                "let mark x = x let p = (- -mark 7, ()) let main () = ()",
+                "(- -mark 7, ())",
+            ),
+            (
+                "let mark x = x let p = (mark 1 - mark 2 * mark 3 - mark 4, ()) let main () = ()",
+                "(mark 1 - mark 2 * mark 3 - mark 4, ())",
+            ),
+            (
+                "let p = ((1 + 2, ()), 3 * 4) let main () = ()",
+                "(1 + 2, ())",
+            ),
+            (
+                "let inc x = x + 1 let p = (inc, ()) let main () = ()",
+                "(inc, ())",
+            ),
+            (
+                "let neg x = -x let alias = neg let p = (3 - 1, alias) let main () = ()",
+                "(3 - 1, alias)",
+            ),
+            (
+                "let inc x = x + 1 let n () = 1 - 4 let p = (inc, n) let main () = ()",
+                "(inc, n)",
+            ),
+            (
+                "let p = ((func x -> x + 1), ()) let main () = ()",
+                "func x -> x + 1",
+            ),
+            ("let main () = let _ = ((), 4 - 1) in ()", "((), 4 - 1)"),
+            ("let unused x = ((), x * 2) let main () = ()", "((), x * 2)"),
         ] {
             let a = analyze_with_planning(src, 19, &mut 4096, planner).unwrap();
             let Err(Failure::Ir(IrFailure::Unsupported(site))) =
                 core_wat(&a, &mut 4096, SpecializationLimits::default(), LIMITS)
             else {
-                panic!("expected arithmetic rejection")
+                panic!("expected unsupported product in {src}")
             };
             assert_eq!(site.source, 19);
             assert_eq!(&src[site.span], rejected);
+        }
+    }
+}
+
+#[test]
+fn arithmetic_emission_scales_with_actions_and_rhs_depth() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(measure_arithmetic)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn measure_arithmetic() {
+    let expr = |x: String| format!("let main () = let _ = {x} in ()");
+    for (name, src, saved, machine) in [
+        ("nested", NESTED.to_owned(), 2, 4),
+        ("sum64", expr("0".to_owned() + &" + 1".repeat(64)), 1, 2),
+        ("sum512", expr("0".to_owned() + &" + 1".repeat(512)), 1, 2),
+        ("sum4096", expr("0".to_owned() + &" + 1".repeat(4096)), 1, 2),
+        ("neg4096", expr("-".repeat(4096) + "(1)"), 0, 2),
+        (
+            "nested2048",
+            expr("1 + (".repeat(2048) + "1" + &")".repeat(2048)),
+            2048,
+            2049,
+        ),
+    ] {
+        let mut expected = None;
+        for planner in [Full, Guarded] {
+            let mut work = u32::MAX;
+            let a = analyze_with_planning(&src, 1, &mut work, planner).unwrap();
+            let ir = Program::build(&a, &mut work).unwrap();
+            let p = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
+            let need = requirements(&p, &mut 100_000).unwrap();
+            assert_eq!((need.suspended, need.machine), (saved, machine));
+            let scratch = scratch_bytes(a.bindings()) + saved * size_of::<&Step>();
+            let exact = Limits {
+                scratch_bytes: scratch,
+                ..LIMITS
+            };
+            let before = work;
+            DELTA.set(0);
+            PEAK.set(0);
+            TRIAL.set(Some((0, 0)));
+            let text = emit(&p, &mut work, exact).unwrap();
+            let peak = PEAK.get();
+            let requests = TRIAL.take().unwrap().0;
+            assert_eq!(DELTA.get() as usize, text.capacity());
+            assert_eq!(
+                text.lines().filter(|l| l.starts_with("    ")).count(),
+                need.instructions
+            );
+            assert_eq!(expected.get_or_insert_with(|| text.clone()), &text);
+            assert_eq!(
+                emit(
+                    &p,
+                    &mut { before },
+                    Limits {
+                        scratch_bytes: scratch - 1,
+                        ..exact
+                    }
+                ),
+                Err(ScratchLimit)
+            );
+            println!("{name} {planner:?} ops={} {need:?} scratch={scratch} wat={} work={} peak={peak} requests={requests}",p.ops.len(),text.len(),before-work);
         }
     }
 }
