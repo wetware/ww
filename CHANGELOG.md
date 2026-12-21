@@ -14,8 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Let PID0 register an execution ceiling for the trusted policy Cell.
   The user Terminal binds staged Runtime and image-bound Executor grants
-  to the policy's validated `UserId` only when login commits. Stock PID0
-  omits the ceiling and keeps issuance disabled
+  to the policy's validated `UserId` only when login commits. Cancellation,
+  disconnect, deadlines and generation retirement discard pending grants.
+  Stock PID0 omits the ceiling and keeps issuance disabled
   ([#925](https://github.com/wetware/ww/issues/925),
   [#926](https://github.com/wetware/ww/issues/926)).
 

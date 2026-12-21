@@ -394,20 +394,19 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
 }
 
 #[tokio::test]
-async fn closing_the_login_stream_discards_pending_issuance() {
+async fn cancellation_and_disconnect_discard_pending_issuance() {
     use authority::{ExecutionAttempt, ExecutionIssuer, PendingExecution, RegisteredPolicy};
-    use std::{cell::OnceCell, rc::Rc};
+    use std::{
+        cell::{Cell, OnceCell},
+        rc::Rc,
+        task::Poll,
+    };
     use system_capnp::execution_offer;
     use tokio::sync::{mpsc, oneshot};
 
-    struct Issuer(
-        EpochGuard,
-        mpsc::UnboundedSender<oneshot::Receiver<authority::UserId>>,
-    );
-    struct Offer(
-        PendingExecution,
-        mpsc::UnboundedSender<oneshot::Receiver<authority::UserId>>,
-    );
+    type Staged = (oneshot::Receiver<authority::UserId>, Rc<Cell<bool>>);
+    struct Issuer(EpochGuard, mpsc::UnboundedSender<Staged>);
+    struct Offer(PendingExecution, mpsc::UnboundedSender<Staged>);
     impl ExecutionIssuer for Issuer {
         fn begin(&self) -> capnp::Result<ExecutionAttempt> {
             Ok(ExecutionAttempt::new(self.0.clone(), |pending| {
@@ -425,8 +424,16 @@ async fn closing_the_login_stream_discards_pending_issuance() {
             self.0.stage(move |user| {
                 let _ = activate.send(user);
             })?;
-            self.1.send(activated).unwrap();
-            std::future::pending().await
+            let ready = Rc::new(Cell::new(false));
+            self.1.send((activated, ready.clone())).unwrap();
+            std::future::poll_fn(|_| {
+                if ready.get() {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
         }
     }
 
@@ -462,13 +469,16 @@ async fn closing_the_login_stream_discards_pending_issuance() {
             gate.kernel_ready().unwrap();
             let protocol = libp2p::StreamProtocol::new(crate::user_terminal::PROTOCOL);
             let (mut driver, terminal) = open_terminal(&mut dial, peer, protocol).await;
-            for disconnect in [false, true] {
+            for (disconnect, ready_on_cancel) in [(false, false), (false, true), (true, false)] {
                 let mut request = terminal.login_request();
                 request
                     .get()
                     .set_signer(authority::user_terminal_signer(&peer, credential.clone()));
                 let response = request.send().promise;
-                let activated = attempts.recv().await.unwrap();
+                let (activated, ready) = attempts.recv().await.unwrap();
+                // Do not wake the policy. The incoming Finish schedules the
+                // next poll, which may find a ready policy and cancellation.
+                ready.set(ready_on_cancel);
                 if disconnect {
                     // Keep the response alive until the peer has disconnected.
                     let _ = driver.shutdown_and_join().await.unwrap();
@@ -477,7 +487,10 @@ async fn closing_the_login_stream_discards_pending_issuance() {
                     // Cancel only the RPC. The next login reuses this connection.
                     drop(response);
                 }
-                assert!(activated.await.is_err());
+                assert!(
+                    activated.await.is_err(),
+                    "activated on cancellation (ready = {ready_on_cancel})"
+                );
             }
             owner.shutdown().await.unwrap();
             assert_eq!(network.vat_budget.active(), 0);

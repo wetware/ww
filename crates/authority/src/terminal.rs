@@ -705,6 +705,13 @@ where
                 }
             };
 
+            // The user listener retains the incoming login message until this
+            // point. Its Params hook rejects a Finish received while policy
+            // work was pending. No await belongs between this check and commit.
+            if self.admission.is_some() {
+                params.get()?;
+            }
+
             // Hold the watch borrow through commit so retirement cannot race the grant.
             let current = self.epoch_rx.borrow();
             if current.seq != epoch_seq {

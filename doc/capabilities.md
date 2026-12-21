@@ -379,7 +379,10 @@ makes every retained offer reference unusable.
    existing epoch borrow and the generation's readiness lock through
    session installation and activation. The listener and Terminal share
    one absolute deadline. RPC connection shutdown closes admission before
-   the driver finishes flushing. Commitment means local session installation.
+   the driver finishes flushing. The listener tracks each login question
+   until commitment. A received `Finish` makes its retained parameters
+   unreadable before a policy reply can activate staged grants. Commitment
+   means local session installation.
    It does not require the remote caller to acknowledge receipt. Use
    `commitment.commit_in_epoch(user_id, &self.epoch_rx, &current, || builder.set_session(session))`.
    Only successful installation activates the grants. Preserve rollback of
