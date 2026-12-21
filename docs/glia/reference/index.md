@@ -14,6 +14,10 @@ Look up a name, check what a call can do, or find out why a program was rejected
 
 These five names make up the [first-command API](/docs/reference/api/). The profile supplies them before it checks your code. This initial set of names is called the **prelude**.
 
+## Collections preview
+
+[Lists](/docs/reference/api/#list) preserve playback order. [Maps](/docs/reference/api/#map) keep an inventory of available blocks. These proposed APIs are outside the first-command profile.
+
 ## Expressions
 
 - [Syntax and operators](/docs/reference/syntax/) covers identifiers, parentheses, pairs, precedence and integer limits.
