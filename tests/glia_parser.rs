@@ -136,7 +136,9 @@ async fn parser_cell() {
         return;
     }
 
-    for case in ["stages", "aliases", "deep", "shared", "cycle", "exhaust"] {
+    for case in [
+        "stages", "aliases", "deep", "shared", "products", "cycle", "exhaust",
+    ] {
         run(case, b'T', case, "ok").await;
     }
     for case in [

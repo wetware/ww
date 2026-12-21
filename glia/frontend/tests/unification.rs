@@ -21,15 +21,16 @@ fn fresh_shared_and_structural() -> Result<(), Error> {
     let other = t.alloc(Byte)?;
     t.unify(b, other, 0..1)?;
     let input = t.alloc(Option(x))?;
-    let output = t.alloc(Pair(x))?;
+    let output = t.alloc(Pair(x, x))?;
     let r0 = t.unknown()?;
     let a = t.alloc(arrow(input, r0, output))?;
     let bytes = t.alloc(Option(b))?;
     let c = t.alloc(arrow(bytes, r0, output))?;
     t.unify(a, c, 0..1)?;
-    let (_, Pair(element)) = t.resolve(output)? else {
+    let (_, Pair(element, other_field)) = t.resolve(output)? else {
         panic!()
     };
+    assert_eq!(element, other_field);
     assert_eq!(t.resolve(element)?.1, Byte);
     assert_eq!(t.resolve(y)?, (y, Variable));
     assert!(t.constraints().is_empty());
@@ -43,7 +44,7 @@ fn incompatible_constructors_and_function_results() -> Result<(), Error> {
     let mut t = graph.begin(&mut budget)?;
     let n = t.alloc(I32)?;
     let u = t.alloc(Unit)?;
-    let p = t.alloc(Pair(n))?;
+    let p = t.alloc(Pair(n, n))?;
     let o = t.alloc(Option(n))?;
     let r1 = t.unknown()?;
     let a = t.alloc(arrow(n, r1, n))?;
@@ -71,7 +72,7 @@ fn cycles_through_aliases_and_sibling_equations() -> Result<(), Error> {
     let mut t = graph.begin(&mut budget)?;
     let x = t.alloc(Variable)?;
     let y = t.alloc(Variable)?;
-    let p = t.alloc(Pair(x))?;
+    let p = t.alloc(Pair(x, x))?;
     let o = t.alloc(Option(y))?;
     let r1 = t.unknown()?;
     let a = t.alloc(arrow(x, r1, y))?;
@@ -114,18 +115,18 @@ fn committed_monomorphic_refinements_survive_a_failed_batch() -> Result<(), Erro
 
     let mut budget = 100;
     let mut t = graph.begin(&mut budget)?;
-    let pair = t.alloc(Pair(n))?;
+    let pair = t.alloc(Pair(n, n))?;
     assert_eq!(t.resolve(x)?.1, Variable);
     assert_eq!(t.resolve(z)?.1, I32);
     t.unify(x, pair, 3..4)?;
-    assert_eq!(t.resolve(y)?.1, Pair(n));
+    assert_eq!(t.resolve(y)?.1, Pair(n, n));
     t.commit()?;
     assert_eq!(
         graph.begin(&mut 10)?.resolve(discarded),
         Err(Error::InvalidHandle)
     );
     assert_eq!(
-        Graph::default().begin(&mut 10)?.alloc(Pair(x)),
+        Graph::default().begin(&mut 10)?.alloc(Pair(x, x)),
         Err(Error::InvalidHandle)
     );
     Ok(())

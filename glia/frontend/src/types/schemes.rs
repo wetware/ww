@@ -509,7 +509,9 @@ impl Transaction<'_> {
             self.stats.planning += 1;
             if exit {
                 let shape = match node.shape {
-                    Shape::Pair(t) => Shape::Pair(self.find(t)?.0),
+                    Shape::Pair(left, right) => {
+                        Shape::Pair(self.find(left)?.0, self.find(right)?.0)
+                    }
                     Shape::Option(t) => Shape::Option(self.find(t)?.0),
                     Shape::Arrow {
                         argument,
@@ -536,7 +538,11 @@ impl Transaction<'_> {
                 push(&mut self.visits, (id, true))?;
             }
             match node.shape {
-                Shape::Option(t) | Shape::Pair(t) => push(&mut self.visits, (t, false))?,
+                Shape::Option(t) => push(&mut self.visits, (t, false))?,
+                Shape::Pair(left, right) => {
+                    push(&mut self.visits, (right, false))?;
+                    push(&mut self.visits, (left, false))?;
+                }
                 Shape::Arrow {
                     argument,
                     latent,
@@ -699,7 +705,7 @@ impl Transaction<'_> {
             let (id, shape) = self.graph.schemes.types[index];
             let ty = |t: Ty| mapped(&types, plan.local_types.start, t.index, t);
             let fresh = self.alloc(match shape {
-                Shape::Pair(t) => Shape::Pair(ty(t)),
+                Shape::Pair(left, right) => Shape::Pair(ty(left), ty(right)),
                 Shape::Option(t) => Shape::Option(ty(t)),
                 Shape::Arrow {
                     argument,

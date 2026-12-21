@@ -8,7 +8,7 @@ The [frontend contract](frontend-contract.md) specifies those obligations.
 
 ## Representation and alternatives
 
-A flat arena stores variables, unit, i32, Byte, Option, homogeneous Pair
+A flat arena stores variables, unit, i32, Byte, Option, binary products
 and one arrow per application stage. A `Ty` points into one graph. Compare
 resolved roots for shared identity. A successful union can change the root.
 Use the original handles for bindings and resolve again after refinement.
@@ -66,6 +66,76 @@ variables on escape and undoing those writes. Rank serves only union-find.
    infinite type without printing the graph. `NodeLimit`, `WorkLimit`,
    `Allocation` and `IdentityLimit` indicate implementation limits.
    `InvalidHandle` indicates caller misuse.
+
+## Binary product graphs (2d.6a.1)
+
+`Shape::Pair(left, right)` stores two ordered type handles. For example,
+`Pair(i32, unit)` and `Pair(unit, i32)` are distinct. Use `Pair(x, x)` for a
+deliberately shared variable. A caller migrating from the old unary
+constructor must supply both handles. No implicit equation connects them.
+
+Allocation validates both handles. Unification pushes the right equation
+first so the left field is checked first. A mismatch in the right field
+rolls back earlier refinements and row equations when the transaction ends.
+The occurs check follows both edges. A second edge to a completed class
+is sharing. An edge to an active class is a cycle. The two-child stack
+bounds already required by arrows still apply. Each pending equation
+and traversal uses the existing work budget and fallible buffers.
+
+Both [planners](schemes.md) visit the left child before the right child.
+Capture discovery follows both fields, including latent rows under arrows.
+Freezing stores both resolved child handles in postorder. Each instance
+maps both through one substitution. Equal local roots therefore share
+one fresh handle, distinct local roots get different handles and captures
+retain their original identity. The same rule applies to latent rows.
+Correspondence uses the frozen handles even after later unifications.
+
+The [substitution oracle](../../glia/frontend/tests/differential.rs)
+checks 3,600 ordered equations over 60 terms, including 25 products.
+Joint refinements detect lost sharing that independent probes can miss.
+The [product tests](../../glia/frontend/tests/products.rs) exercise
+both planners under all five replay policies. The ordinary Cell probe
+freezes, instantiates and unifies a shared graph with 4,096 levels
+above a mixed product. Expanding its paths into a tree would duplicate
+the leaf 2^4096 times.
+
+The probe charged 77,869 work units. Peak requested memory reached
+2,138,984 bytes, with 58 pages and a fuel lower bound of 25,229,263.
+The native fault sweep retried 248 allocation failures and 1,391 work
+cutoffs at the successful transaction's exact budget. The planner
+comparison checked 960 frozen plans including nested replay.
+
+Run `python3 tests/glia/measure.py` and
+`python3 tests/glia/measure_retention.py` with the [probe prerequisites](parser.md).
+Against the [2d.5 probe](https://github.com/wetware/ww/commit/f7bfb634202cd78a8c60a39591dcff38ce3154cd),
+all 494 existing Cell cases kept their outcomes and peak requested bytes.
+All 98 graph and 56 retention comparisons kept their work and counters.
+Fuel lower bounds changed by 0 to +0.84%. The identity and arithmetic
+precedence controls each grew from 17 to 18 pages under both planners.
+The shared probe grew from 448,352 to 451,241 bytes, including the new
+test. These comparisons do not measure execution of source products.
+
+### Downstream contract for later checkpoints
+
+This checkpoint changes the graph API only. Source construction and
+nonexpansive product generalization belong to 2d.6a.2. The agreed
+`Analysis::pair` observation will retain both original field expressions,
+their judgments, ordered `JoinOperand` occurrences even for equal rows,
+and the enclosing judgment and span.
+
+For 2d.6b, preserve the referenced `BindingId`, use `InstanceId`,
+original projection declaration identity and revision, selected field,
+alias correspondence and use span. Keep `Analysis::stages` authoritative
+for application effects. Selecting a function preserves its latent row
+without invoking the function.
+
+Source binding lookup must reject external identities. Resolve projection
+identity through a validated external lookup. An index alone cannot
+establish ownership. Before 2d.6b integrates, Belmopan owns the
+[checked IR guard](../../glia/frontend/src/ir/specialize.rs) for external
+references and alias targets. Unsupported projections must reach
+`Unsupported` before any source-local indexing, including an unused
+`let pick = Pair::first` in a program with no pair expressions.
 
 ## Checkpoint 2a qualification limits
 
