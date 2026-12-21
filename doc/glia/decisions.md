@@ -90,6 +90,20 @@ first-command and installed compiler checkpoints unchanged.
 | Shell | [#871](https://github.com/wetware/ww/issues/871) separates prompt input and program input and qualifies persistent consumption. |
 | Library | [#1101](https://github.com/wetware/ww/issues/1101) selects the R3 core. [#1099](https://github.com/wetware/ww/issues/1099) shares copy, substring filter, word count and hex probes across profiles. These probes confer no release commitment on individual APIs. |
 
+## Language design consolidation, December 21, 2026
+
+Use the [language design record](language-design.md) for the extended surface,
+including single-bar pipelines, braced matches with `case`, heterogeneous
+products, explicit exports and whole-type opacity. The bar replaces the earlier
+`|>` spelling while preserving input-first evaluation. Pattern matching takes
+its own clause introducer so the two uses cannot compete for the same token.
+
+Preserve the November decisions on irrefutable bindings, typed recovery,
+request-local handlers across suspension and the distinction between absent
+keys and unavailable data. [Proposed clarifications](language-design.md#proposed-clarifications)
+remain reviewable separately. The [delivery boundaries](language-design.md#research-and-delivery)
+leave the first-command grammar, ABI and acceptance criteria unchanged.
+
 ## Later decisions
 
 #871 owns the policy for evaluation failure after successful checking. The [session contract](frontend-contract.md) records the recommendation for review. #866/#870 own the public names of checked arithmetic operations and their failure alternatives. #873 owns handler and cancellation details beyond the specified cases, including duplicate-resume diagnostics.

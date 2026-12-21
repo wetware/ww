@@ -81,9 +81,38 @@ of at most 1 KiB on stderr when available. Discard all bytes on a failed
 transfer, cancellation, unsuccessful exit or unconfirmed cleanup. A failed
 final flush can leave a complete module in the receiver's buffer.
 
-The frontend needs no tool grants. The [qualification harness](../../tests/glia/emission/qualification.rs)
-passes successful output to the existing driver fixture and assembler.
-The harness alone loads the generated command.
+The frontend needs no tool grants. The [reference harness](../../tests/glia/emission/qualification.rs)
+can still pass its output to the driver fixture and assembler for comparison.
+
+## Driver Cell
+
+The [driver](../../glia/driver-cell/src/lib.rs) reads one mode argument
+and one bounded stdin stream. The provisioner selects the mode and supplies
+the exact named Executors in the bootstrap graft.
+
+| Argument | Input | Grants | Stages |
+|---|---|---|---|
+| `source` | Glia, at most 1 MiB | `glia.frontend`, `glia.assembler` | Frontend → `build_command` → assembler |
+| `core` | ABI v2 core WAT, at most 8 MiB | `glia.assembler` | `build_command` → assembler |
+| `component` | Component WAT, at most 8 MiB | `glia.assembler` | Assembler |
+
+The driver resolves all roles before dispatch and supplies a fresh empty
+membrane to each child. The [stage runner](../../glia/driver/src/lib.rs)
+pumps input and drains both output pipes concurrently with the process wait.
+Each stage must finish all transfers, exit successfully and produce nonempty
+output before the next stage starts. Core WAT, wrapped WAT and the binary
+each have an 8 MiB limit. The driver relays up to 16 KiB of stderr per
+stage with a truncation marker. More than 8 MiB of diagnostics fails a stage.
+
+The [assembler](../../glia/assembler/src/lib.rs) validates the encoded
+component, import profile and command export on every route. The driver
+forwards those exact bytes on stdout and marks completion only after a
+successful transfer. Treat the bytes as a candidate. The provisioner owns
+tool identity, outstanding launches, cancellation, private waits, cleanup
+and the final live-generation check at acceptance. Retirement can invalidate
+a candidate even after driver success. Execution requires independent
+authorization. The driver receives neither a loader nor an Executor for
+the generated command.
 
 ## Verification
 
@@ -93,7 +122,9 @@ failure injection, retries and scaling. `make test-glia-stage` runs the
 builder, assembler and Cells. The [oracle](../../tests/glia/emission/oracle.rs)
 checks actual arguments, results and event order in a separate test copy.
 The production artifact contains no probes. Native compilation supplies
-the byte comparison. The frontend Cell supplies the WAT for execution.
+the byte comparison. The [test provisioner](../../tests/glia/command_driver.rs)
+uses fixed-epoch, method-restricted grants. The harness compares the three
+routes byte for byte and separately loads the source-mode result for execution.
 
 After building the fixtures, run
 `cargo test --locked -p ww --test glia_stage -- --include-ignored --nocapture`
@@ -102,3 +133,13 @@ fuel totals from lower bounds. A separate `measure` build reports linear
 memory pages, peak simultaneously requested heap bytes and compiler work
 on stderr. The harness compares its WAT with the same native reference
 and excludes this replay from production timings.
+
+The `driver` rows record the case, mode, iteration, elapsed microseconds,
+settled fuel across the finite-lifetime Cells and child stream calls.
+The `replay` rows come from separate measurement images. The `stage` rows
+give the child name, input bytes, output bytes and elapsed microseconds
+through wait. The `heap` rows give the Cell name, pages, peak and cumulative
+requested heap bytes, then stdin and stdout microseconds. The frontend
+includes the same counters in its `meter` row. Pipe timings include waiting
+and completion. Do not add them to stage latency or sum separate heap peaks
+as a simultaneous measurement.

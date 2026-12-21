@@ -9,7 +9,7 @@ crate-type = ["cdylib"]
 
 [features]
 # Qualification only. Production builds never emit telemetry.
-measure = []
+measure = ["glia-stdio/measure"]
 
 [dependencies]
 glia-frontend = { path = "../frontend" }

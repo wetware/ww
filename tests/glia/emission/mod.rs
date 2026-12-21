@@ -42,6 +42,8 @@ fn compile(source: &str) -> String {
 mod qualification;
 
 struct Pipeline<'a> {
+    production: crate::command_driver::Driver,
+    driver_meter: crate::command_driver::Driver,
     frontend: cell::Frontend,
     pool: &'a TickedExecutor,
     runtime: &'a runtime::Client,
@@ -51,7 +53,7 @@ struct Pipeline<'a> {
 }
 
 impl Pipeline<'_> {
-    async fn verify(&self, text: &str, component: &[u8]) -> (Vec<u8>, usize) {
+    async fn verify(&self, text: &str, component: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let wrapped = build(self.driver, self.assembler, "wrap", text)
             .await
             .unwrap();
@@ -59,7 +61,7 @@ impl Pipeline<'_> {
         let core = wat::parse_str(text).unwrap();
         check_embedded(component, &core);
         check_interface(component, &[]);
-        (core, wrapped.len())
+        (core, wrapped)
     }
 
     async fn execute(&self, text: &str, expected: Outcome) {
@@ -121,7 +123,18 @@ impl Pipeline<'_> {
         assert_eq!(text, compile(source));
         assert_eq!(inspect(&text, sig), calls);
         let bytes = wat::parse_str(&text).unwrap();
-        self.execute(&text, Outcome::Unit).await;
+        let component = self.production.build("source", source.as_bytes()).await;
+        let (embedded, wrapped) = self.verify(&text, &component).await;
+        assert_eq!(
+            self.production.build("core", text.as_bytes()).await,
+            component
+        );
+        assert_eq!(
+            self.production.build("component", &wrapped).await,
+            component
+        );
+        oracle::metered(&self.engine, &embedded, true);
+        self.run_command(&component).await;
         let copy = instrument(&text, sig, events);
         self.execute(&copy, Outcome::Unit).await;
         assert_eq!(
@@ -256,10 +269,14 @@ fn reject_missing_body_even_when_the_wrapper_validates() {
     inspect(&stub, &[UNIT]);
 }
 
-async fn stage_limits(driver: &executor::Client, assembler: &executor::Client) {
+async fn stage_limits(p: &Pipeline<'_>) {
+    let (driver, assembler) = (p.driver, p.assembler);
     // Core text fits exactly. Adding the command wrapper must fail.
     let mut text = compile(fixture!("identity"));
     text.push_str(&" ".repeat(STAGE_LIMIT - text.len()));
+    p.production
+        .reject("core", text.as_bytes(), "component WAT exceeds")
+        .await;
     let reason = build(driver, assembler, "wrap", &text).await.unwrap_err();
     assert!(reason.contains("component WAT exceeds"), "{reason}");
 
@@ -272,6 +289,9 @@ async fn stage_limits(driver: &executor::Client, assembler: &executor::Client) {
     text.push_str(&"x".repeat(STAGE_LIMIT - text.len() - 3));
     text.push_str("\"))");
     assert!(wat::parse_str(&text).unwrap().len() > STAGE_LIMIT);
+    p.production
+        .reject("component", text.as_bytes(), "encoded component exceeds")
+        .await;
     let reason = build(driver, assembler, "assemble", &text)
         .await
         .unwrap_err();
@@ -285,6 +305,8 @@ pub async fn test(
     assembler: &executor::Client,
 ) {
     let p = Pipeline {
+        production: crate::command_driver::Driver::new(runtime, assembler).await,
+        driver_meter: crate::command_driver::Driver::meter(runtime).await,
         frontend: cell::Frontend::new(pool, "frontend"),
         pool,
         runtime,
@@ -293,7 +315,8 @@ pub async fn test(
         assembler,
     };
     assert_eq!(STAGE_LIMIT, ::cell::sched::MAX_COMPONENT_BYTES);
-    stage_limits(driver, assembler).await;
+    p.production.controls(runtime).await;
+    stage_limits(&p).await;
     qualification::test(&p).await;
     p.frontend.faults().await;
     initialization(&p).await;

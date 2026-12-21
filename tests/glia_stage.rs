@@ -1,5 +1,7 @@
 //! Run with `make test-glia-stage`. The P3 components use the production
 //! launcher and 64 KiB child pipes. Only the harness can load images.
+#[path = "glia/command_driver.rs"]
+mod command_driver;
 #[path = "glia/core.rs"]
 mod core_commands;
 #[path = "glia/pipes.rs"]
