@@ -19,8 +19,9 @@ DEFERRED_TARGETS = {
     "cell": {"lib:cell", "test:composer_kubo"},
     # Native chess tests link the Host. Full also checks the proof transcript.
     "chess": {"cdylib,rlib:chess", "test:authority_proof"},
-    # All of these link the Host. Full supplies fixtures, Kubo and the FHS;
-    # libtest leaves the explicitly ignored measurement probes opt-in.
+    # All of these link the Host. Fast P3 also runs the scoped TCP loopback
+    # tests from lib:ww. Full supplies fixtures, Kubo and the FHS. Measurement
+    # probes and the Linux veth qualification require explicit invocation.
     "ww": {
         "lib:ww", "bin:ww",
         *("test:" + name for name in """
