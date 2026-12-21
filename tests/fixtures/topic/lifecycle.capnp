@@ -11,6 +11,7 @@ enum Command {
   finish @6;
   exit @7;
   replace @8;
+  checkFailed @9;
 }
 
 interface Control {

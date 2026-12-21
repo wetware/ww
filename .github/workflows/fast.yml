@@ -358,7 +358,7 @@ jobs:
           --exact "$case_name" --format pretty --color never | tee "$log"
         grep -Fxq "test $case_name ... ok" "$log"
 
-    - name: Test experimental Topic bindings and ordinary Cells
+    - name: Test production and experimental Topic bindings and ordinary Cells
       if: github.event_name != 'workflow_dispatch'
       shell: bash
       env:
@@ -376,7 +376,10 @@ jobs:
           confinement::same_name_topics_and_sibling_grants_revoke_independently \
           pressure::admission_boundaries \
           pressure::bounded_fanout \
-          pressure::lifecycle::lifecycle
+          pressure::lifecycle::lifecycle \
+          production::fanout_and_overload \
+          production::grants_and_recursive_attenuation \
+          production::lifecycle_and_capacity_recovery
         do
           grep -Fxq "test $case_name ... ok" "$log"
         done

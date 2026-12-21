@@ -22,6 +22,12 @@ interface Subscription @0x8ac8e17b195f7ada {
   cancel @0 () -> ();
   # Idempotently stop this subscription. Releasing the last reference also
   # ends it. An in-flight callback may finish but cannot start another.
+
+  wait @1 () -> ();
+  # Observe termination without retaining the subscription. Concurrent and
+  # repeated waits are allowed. Cancellation and final release succeed.
+  # Callback failure, revocation, retirement and shutdown fail the RPC.
+  # Waiting does not drain callbacks or confirm delivery.
 }
 
 interface Subscriber @0x809872245ce11247 (T) {

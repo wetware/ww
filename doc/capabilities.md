@@ -82,7 +82,7 @@ client.
 
 [`topic.capnp`](../capnp/topic.capnp) defines the shared RPC contract.
 [`rpc::topic::InMemoryTopic`](../crates/rpc/src/topic.rs) implements
-`Topic(Payload)` on a Tokio `LocalSet`. No bootstrap grant exists. A trusted
+`Topic(Payload)` on a Tokio `LocalSet`. Stock PID0 grants no Topic. A trusted
 provisioner must delegate a preconfigured capability to a Cell. The reference
 determines authority. `Topic.name()` returns an immutable description. Two
 topics can share a name and a receive type while remaining independently
@@ -94,11 +94,11 @@ interface. All instantiations of a generic interface share method keys.
 Enforce separate grants on separate references, even when the receive types
 differ. Casting a client changes the Rust type and preserves the grant.
 
-Allow `Subscription.cancel` through the recursive policy on a subscribe grant
-so both pipelined and resolved handles work. Restrict each returned handle
-to `cancel` on its own registration, even when the parent grant permits
-publication. The subscriber separately supplies a callback restricted to
-`Consumer.consume`.
+Allow `Subscription.cancel` and `Subscription.wait` through the recursive
+policy on a subscribe grant so both pipelined and resolved handles work.
+Each handle exposes only these operations on its own registration, even
+when the parent grant permits publication. The subscriber separately
+supplies a callback restricted to `Consumer.consume`.
 
 ### Publication
 
@@ -131,6 +131,32 @@ must remove affected registrations, discard queued messages, wake idle or
 blocked workers and release pending delivery work. A callback already in
 progress may finish. Its completion cannot restart delivery.
 
+### Observing termination
+
+`Subscription.wait() -> ()` observes closure of one registration. A pending
+wait retains only a receiver for the result. Keep a separate handle to stay
+subscribed. Dropping a wait does not cancel the subscription. Concurrent
+waiters receive the same outcome. Later calls through a valid handle read
+that outcome again, even after another `cancel()`.
+
+| Event | Result for a pending wait |
+| --- | --- |
+| Cancellation or final reference release | Success |
+| Consumer disconnect reported by RPC | `Disconnected` |
+| Other callback error | `Failed` |
+| Grant revocation or shutdown | `TargetRevoked` |
+| Epoch retirement | `StaleEpoch` |
+
+The first closure records the result after removing the registration and
+discarding queued messages. The server retains a fixed-size outcome and
+omits consumer diagnostics. New calls still pass through the membrane.
+A revoked or stale handle cannot recover an earlier result.
+
+A wait can complete before the worker exits or an outstanding callback
+finishes. It gives no delivery receipt. A caller that loses its own
+connection might receive a transport error without learning the outcome.
+There is no automatic resubscription.
+
 ### In-memory limits and ownership
 
 The owner supplies `TopicLimits` for one instance. All grants on that
@@ -152,7 +178,12 @@ including workers still exiting after cancellation or revocation.
 | Queued messages, including empty messages | `N × queue_messages` |
 | Queued payload bytes | `N × queue_bytes` |
 | Outstanding callback waits | `N` |
+| Pending `Subscription.wait` observers on active registrations | `16 × N` |
 | Payload bytes in outstanding callbacks | `N × payload_bytes` |
+
+The provisional limit is 16 pending waits per registration across aliases.
+Additional waits return `Overloaded`. A slot becomes available when the
+server drops a pending wait. Completed registrations need no waiter slots.
 
 The server shares one payload copy among receiving FIFOs. Each FIFO charges
 the full length and evicts its oldest queued messages until both limits
@@ -169,9 +200,17 @@ requests shutdown. Await `shutdown()` to join all workers while the
 `LocalSet` is running. Retained grants hold weak references to the Topic
 state. Old handles cannot cancel a replacement registration.
 
-The [experimental fixture](../tests/fixtures/topic/README.md) retains its
-streaming publisher and separate wire IDs. Its callback measurements do
-not measure acknowledged publication.
+The [P3 integration tests](../tests/fixtures/topic/README.md#production-integration)
+show how a trusted provisioner passes a grant to an ordinary Cell.
+Keep the owner and revoker with the provisioner. Select `publisher()`,
+`subscriber()` or `combined()` and put only the selected client in
+`NamedCapabilities`. Use `encode_exports` in the Cell's `GraftBuilder`
+to populate `Membrane.extras`. The Cell retrieves the reference with
+`system::get_extra`. The export key is local to the graft. Provisioning
+requires no `Network`, `Routing` or `Runtime` grant.
+
+The experimental cases retain their streaming publisher and separate wire
+IDs. Their callback measurements do not measure acknowledged publication.
 
 ## Portable user identity
 

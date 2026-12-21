@@ -285,6 +285,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   outstanding callback. Cancellation, revocation and epoch retirement
   stop delivery ([#1075](https://github.com/wetware/ww/issues/1075)).
 
+- Add `Subscription.wait()` to observe Topic subscription termination.
+  Concurrent waits permit final reference release. Valid handles retain
+  the termination result ([#1075](https://github.com/wetware/ww/issues/1075)).
+
+- Qualify production Topic grants through `Membrane.extras` with ordinary
+  Rust Cells over P3. Test recursive attenuation, bounded fan-out and
+  registration cleanup ([#1075](https://github.com/wetware/ww/issues/1075)).
+
 - Add `AuthPolicy.authorize` and a typed `UserId` to the Cap’n Proto schema.
   A test PID0 launches a Rust policy Cell that issues live sessions. The
   fixture checks method restrictions through delegation and retires
