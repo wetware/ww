@@ -1,6 +1,8 @@
 //! In-memory Topic tests with ordinary P3 Cells.
 mod confinement;
+mod controls;
 mod pressure;
+mod production;
 use capnp::{capability::Client, traits::Owned};
 use futures::FutureExt;
 use std::{

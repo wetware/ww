@@ -1,4 +1,4 @@
-# Experimental Topic bindings
+# Topic integration and experimental evidence
 
 Run these commands from the repository root with the
 [P3 toolchain](../../../scripts/build_wasip3_component.sh) configured.
@@ -11,15 +11,75 @@ make -f Makefile -f tests/fixtures/topic/probe.mk topic-fanout
 The first command runs the native binding tests. The second builds and
 validates the ordinary P3 component, then runs the [native harness](host/fanout.rs)
 against that artifact. Use the `topic-probe` make target to build the
-component alone. The fixture has its own schema generator. The separate
+component alone. The fixture generates its own test interfaces. The separate
 host manifest pins the repository's Cap’n Proto and Wasmtime patches and
 keeps Host dependencies out of the guest build.
+
+## Production integration
+
+The [Host harness](host/production.rs) creates the production
+[`InMemoryTopic`](../../../crates/rpc/src/topic.rs). A trusted
+`GraftBuilder` exports selected references through `Membrane.extras`.
+The [ordinary Rust Cells](src/production.rs) use the shared guest bindings.
+The Host and Cells use the same [production schema](../../../capnp/topic.capnp).
+The fixture's separate `Control` capability supplies test barriers and
+observations. No published message carries a reply capability.
+
+Fast P3 requires two native fixture tests and nine P3 cases, including
+the following three production cases for [#1075](https://github.com/wetware/ww/issues/1075).
+
+| Case in `production` | Evidence |
+| --- | --- |
+| `fanout_and_overload` | Two subscribers register before publication. A third receives `Overloaded`. The server rejects a five-byte message from a publish-only Cell, then admits seven four-byte messages. The healthy Cell sees 0 through 6. The stalled Cell holds 0 in flight and retains 5 and 6 within eight queued bytes. The healthy Cell receives 7 after the stalled Cell cancels twice. Releasing the last handle destroys the healthy callback. |
+| `grants_and_recursive_attenuation` | Name-only access permits neither publication nor subscription. No Router or platform capabilities are present. A relay returns a combined reference under a narrower policy. Only publication succeeds through the pipeline, resolved reference and forwarded grant in a second Cell. Revoking the grant preserves sibling grants. A same-name combined grant in another scope survives epoch retirement. |
+| `lifecycle_and_capacity_recovery` | One Cell retains its slot while the other slot cycles through idle revocation, blocked cancellation, blocked revocation, Cell exit, forced termination and callback failure. Replacement subscriptions succeed before further publication. Epoch retirement releases both callbacks and rejects stale calls. |
+
+The production Cells start two waits before signalling readiness. One
+uses a promise pipeline. The other uses the resolved handle. Both settle
+on cancellation, final release, callback failure, revocation, epoch
+retirement and owner shutdown. The Cells repeat waits on retained handles
+and check the [RPC outcomes](../../../doc/capabilities.md#observing-termination).
+A publish-only delegate cannot gain wait authority by casting its grant.
+
+The lifecycle checks observe guest callback destruction while the Cell
+is live, settlement of nested RPCs, reuse of registration capacity and
+worker shutdown. The [native server tests](../../../crates/rpc/src/topic/tests.rs)
+check application queues, rate windows, worker counts and cancellation races.
+These checks do not measure transport buffers, allocator retention or Wasm memory.
+
+### Subscription lifetime
+
+The [historical Go server](https://github.com/wetware/pkg/blob/v0.1.0/cap/pubsub/topic.go)
+kept the subscribe RPC pending during delivery. The client release function
+cancelled its context. The RPC accepted a caller-supplied buffer size. A successful
+RPC return could not signal readiness while delivery continued.
+
+The production server returns a `Subscription` after registration. The
+provisioner sets the limits. The Cell can wait for readiness, retain the
+handle independently of the response, and await cancellation without
+closing its connection. It must keep a reference while subscribed. This
+comparison concerns lifetime semantics. [Checkpoint 4](pressure.md)
+measured callback modes only.
+
+### Scope of the evidence
+
+The earlier checkpoints retain their experimental wire IDs and streaming
+publisher. Checkpoints 1 and 2 cover generic dispatch and distinct `Payload`
+and `Frame` deliveries over P3. The [production binding tests](../../../crates/authority/tests/topic.rs)
+exercise two generated receive types locally. The production in-memory
+server delivers `Payload` only. Cells interpret the bytes. A future
+interface-bound datagram source needs its own receive type and transport
+provenance under [#1043](https://github.com/wetware/ww/issues/1043).
+Topic access grants no membership or execution rights.
 
 ## Ratified delivery and subscription semantics
 
 A preconfigured Topic grants authority by reference. The descriptive name
 confers no rights. Publish and subscribe remain independently delegable.
 
+* Await ordinary publication for admission only. Success permits zero
+  deliveries. Transport failure can leave admission unknown. Never retry
+  automatically.
 * Deliver best effort in FIFO order per subscriber. Each registration has
   an independent queue bounded by message count and payload bytes. Bound
   publication size, admission rate and registration count separately.
@@ -27,7 +87,7 @@ confers no rights. Publish and subscribe remain independently delegable.
   releases that worker to take another message. Do not retry failed
   callbacks. The publisher gets no per-subscriber acknowledgment.
 * Prefer drop-oldest for periodic discovery announcements. Eviction applies
-  only to queued messages. The configuration chooses the overflow policy.
+  only to queued messages. Only the experiment switches overflow policies.
   All numerical budgets in these tests remain provisional.
 * Return an explicit subscription handle. Cancellation is idempotent while
   the handle remains valid. Close removes the registration, discards the
@@ -36,8 +96,7 @@ confers no rights. Publish and subscribe remain independently delegable.
   registration once RPC observes the loss of the last reference.
 
 These are design decisions for [#1075](https://github.com/wetware/ww/issues/1075).
-Only the fixture implements the experiments. The original streaming schema
-remains available to reproduce the comparison.
+The original streaming schema remains available to reproduce the comparison.
 
 ## Checkpoint 1 · Binding compatibility
 
@@ -58,8 +117,8 @@ The native test counts two calls and one transition to inactive.
   handle also requires `T: Pipelined` and `T::Pipeline: FromTypelessPipeline`.
   Both generated structs satisfy these Rust bounds.
 * Only `Consumer.consume` specifies the callback's streaming mode.
-  A later experiment can compare an ordinary `-> ()` callback with the same
-  inputs. Local streaming completion does not establish remote backpressure.
+  Checkpoint 4 compares an ordinary `-> ()` callback with the same inputs.
+  Local streaming completion does not establish remote backpressure.
 
 ## Checkpoint 2 · In-memory delivery
 
@@ -144,7 +203,7 @@ require the denial marker and method key. Revocation checks require
 **Enforcement.** The existing `membrane_with_guarded_handoff` preserves
 restrictions on results and handoffs. The outbound policy does not narrow
 a caller-supplied callback. The Cell wraps its callback with a consume-only
-policy. The server separately wraps each returned handle with a cancel-only
+policy. The experimental server wraps each returned handle with a cancel-only
 policy because a combined parent grant permits more methods. The tests
 count cancellation calls before the server checks whether the handle is
 still active. A revoked call must never reach that check. The Cells
