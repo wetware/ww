@@ -43,7 +43,7 @@ fn identical_frozen_plans_including_nested_replay() -> Result<(), Error> {
         Graph::covering,
         Graph::endpoints,
     ] {
-        for mask in 0..32 {
+        for mask in 0..96 {
             let mut graph = make();
             let mut work = 100_000;
             let mut tx = graph.begin(&mut work)?;
@@ -89,6 +89,13 @@ fn identical_frozen_plans_including_nested_replay() -> Result<(), Error> {
                 })?
             } else {
                 variable
+            };
+            // Keep the original plans and expose an older representative
+            // through a local handle in each product position.
+            let ty = match mask >> 5 {
+                0 => ty,
+                1 => tx.alloc(Shape::Pair(ty, resolved))?,
+                _ => tx.alloc(Shape::Pair(resolved, ty))?,
             };
             let id = compare(
                 &mut tx,

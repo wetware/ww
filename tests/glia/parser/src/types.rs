@@ -27,6 +27,41 @@ pub fn run(case: &str) -> u32 {
             assert_eq!(tx.resolve(x).unwrap().1, arrow(option, r2, unit));
             assert_eq!(tx.constraints().len(), 1);
         }
+        "products" => {
+            use glia_frontend::types::{Initializer, Judgment};
+
+            let evaluation = tx.concrete([], 0..1).unwrap();
+            let start = tx.declaration().unwrap();
+            let local = tx.alloc(Variable).unwrap();
+            let mut ty = tx.alloc(Pair(local, unit)).unwrap();
+            for _ in 0..4096 {
+                ty = tx.alloc(Pair(ty, ty)).unwrap();
+            }
+            let scheme = tx
+                .freeze(
+                    start,
+                    Initializer::Function,
+                    Judgment { ty, evaluation },
+                    1..2,
+                )
+                .unwrap();
+            let instance = tx.instantiate(scheme, 2..3).unwrap();
+            let i = tx.alloc(I32).unwrap();
+            let mut target = tx.alloc(Pair(i, unit)).unwrap();
+            for _ in 0..4096 {
+                target = tx.alloc(Pair(target, target)).unwrap();
+            }
+            tx.unify(instance.ty, target, 3..4).unwrap();
+            assert_eq!(tx.resolve(local).unwrap().1, Variable);
+            tx.commit().unwrap();
+            let mut view = graph.correspondence(instance.id, &mut work).unwrap();
+            let Some(glia_frontend::types::Slot::Fresh(fresh)) = view.type_slot(local).unwrap()
+            else {
+                panic!("missing product variable")
+            };
+            assert_eq!(graph.resolve(fresh, &mut work).unwrap().1, I32);
+            return WORK - work;
+        }
         "aliases" => {
             let mut last = x;
             for _ in 2..MAX_NODES {
