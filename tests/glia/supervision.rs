@@ -18,6 +18,9 @@ use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use ww::system_capnp::{executor, process};
 
+#[path = "launch.rs"]
+mod launch;
+
 type Spawn = Request<executor::spawn_params::Owned, executor::spawn_results::Owned>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,32 +291,48 @@ async fn pause(barrier: &Cell<Option<Barrier>>, role: Role, at: Boundary) {
     }
 }
 
-impl Trace {
-    pub(super) async fn dispatch<T>(
-        &self,
-        binding: &Binding,
-        mut ticket: Ticket,
+// A retained stage shares the original watch and budget, never the driver.
+struct Reservation {
+    binding: Rc<Binding>,
+    trace: Trace,
+}
+
+struct Pending<'a> {
+    reservation: &'a Reservation,
+    ticket: Ticket,
+    request: Spawn,
+}
+
+impl Pending<'_> {
+    async fn dispatch<T>(
+        self,
         cid: Cid,
-        request: Spawn,
         handoff: impl FnOnce(process::Client) -> T,
     ) -> capnp::Result<T> {
+        let Self {
+            reservation,
+            mut ticket,
+            request,
+        } = self;
+        let binding = &reservation.binding;
+        let trace = &reservation.trace;
         let role = ticket.role();
-        let caller = self.build.requester();
-        pause(&self.barrier, role, Boundary::BeforeDispatch).await;
+        let caller = trace.build.requester();
+        pause(&trace.barrier, role, Boundary::BeforeDispatch).await;
         let (ready, receive) = oneshot::channel();
         let (accepted, ack) = oneshot::channel();
-        let observation = Rc::new(Observation::new(self.build.clone()));
+        let observation = Rc::new(Observation::new(trace.build.clone()));
         {
             let _live = binding
                 .current()
-                .inspect_err(|_| self.build.stop(Cause::Retired))?;
-            self.build.check()?;
+                .inspect_err(|_| trace.build.stop(Cause::Retired))?;
+            trace.build.check()?;
             // Reserve before send. Install the join handle before any suspension.
-            self.observations.borrow_mut().push(observation.clone());
-            self.record(binding, role, cid);
+            trace.observations.borrow_mut().push(observation.clone());
+            trace.record(binding, role, cid);
             ticket.dispatch();
             let pending = request.send().promise;
-            let barrier = self.barrier.clone();
+            let barrier = trace.barrier.clone();
             let reply = async move {
                 pause(&barrier, role, Boundary::AfterDispatch).await;
                 // Hold the real result on the backend side of the
@@ -333,19 +352,19 @@ impl Trace {
         let offer = tokio::select! {
             biased;
             result = receive => result.map_err(|_| {
-                self.build.stop(Cause::SupervisorLost);
+                trace.build.stop(Cause::SupervisorLost);
                 capnp::Error::failed("lost spawn supervisor".into())
             })??,
-            _ = self.build.stopped() => {
+            _ = trace.build.stopped() => {
                 drop(binding.current()?);
                 return Err(capnp::Error::failed("build stopped".into()));
             }
         };
-        pause(&self.barrier, role, Boundary::Handoff).await;
+        pause(&trace.barrier, role, Boundary::Handoff).await;
         let _live = binding
             .current()
-            .inspect_err(|_| self.build.stop(Cause::Retired))?;
-        self.build.check()?;
+            .inspect_err(|_| trace.build.stop(Cause::Retired))?;
+        trace.build.check()?;
         let owner = offer
             .upgrade()
             .ok_or_else(|| capnp::Error::failed("lost spawn owner".into()))?;

@@ -604,6 +604,45 @@ pub(super) async fn controlled_launches(pool: &Pool) -> Result<()> {
         set.stage_failures().await?;
         let wat = grant(&generation, Mode::ComponentWat);
         let peer = wat.admit(recipient(), wat.mode, &release, read).await?;
+        // A second admission of the same grant, an equal-budget mode, and
+        // an independently authorized recipient with distinct overlay images.
+        let repeat = wat.admit(recipient(), wat.mode, &release, read).await?;
+        peer.independent_wat(&repeat).await?;
+        let core = grant(&generation, Mode::CoreWat);
+        let other = core.admit(recipient(), core.mode, &release, read).await?;
+        peer.independent_wat(&other).await?;
+        let mut overlay = grant(&generation, Mode::ComponentWat);
+        overlay.recipient = SigningKey::from_bytes(&[20; 32]).verifying_key();
+        let tagged = async |root, path| {
+            let mut image = read(root, path).await?;
+            image.extend([0, 3, 1, b'g', 21]);
+            Ok::<_, anyhow::Error>(image)
+        };
+        let mut approved = Vec::new();
+        for role in overlay.roles {
+            let path = role.path();
+            let bytes = tagged(epoch().root.unwrap(), path).await?;
+            approved.push(file(&format!("fhs/{path}"), &bytes));
+        }
+        overlay.overlay = Some(&approved);
+        let other = overlay
+            .admit(overlay.recipient, overlay.mode, &release, tagged)
+            .await?;
+        peer.independent_wat(&other).await?;
+        peer.retained_reservation(&peer).await?;
+        let mut second = grant(&generation, Mode::Source);
+        second.recipient = overlay.recipient;
+        let next = second
+            .admit(second.recipient, second.mode, &release, read)
+            .await?;
+        set.retained_reservation(&next).await?;
+        let (prior_tx, prior_rx) = watch::channel(epoch());
+        let prior = bind(prior_rx)?;
+        let prior_grant = grant(&prior, Mode::ComponentWat);
+        let before = prior_grant
+            .admit(recipient(), prior_grant.mode, &release, read)
+            .await?;
+        before.retire_preparation(&prior_tx, &peer).await?;
         set.capacity_controls(&peer).await?;
         set.spawn_races().await?;
         set.retained_grants(&tx).await?;
