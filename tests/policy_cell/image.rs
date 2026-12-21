@@ -78,6 +78,12 @@ impl Drop for Image {
     }
 }
 
+pub(super) fn command() -> Result<Vec<u8>> {
+    Ok(wat::parse_str(include_str!(
+        "../fixtures/counted-start-component.wat"
+    ))?)
+}
+
 #[derive(serde::Deserialize)]
 struct Request {
     arg: String,
@@ -90,6 +96,17 @@ impl Image {
         let mut blocks = Blocks::default();
         let policy = blocks.file(&wasm);
         let users = blocks.file(&config);
+        // Test PID0 registers the CID. Only the policy needs the actual bytes.
+        let mode = if mode == "images" {
+            let bytes = command()?;
+            format!(
+                "images {} {}",
+                cell::routing_key::derive(&bytes),
+                hex::encode(bytes)
+            )
+        } else {
+            mode.to_owned()
+        };
         let setting = blocks.file(mode.as_bytes());
         let kernel = blocks.file(&std::fs::read("target/policy-cell/kernel.wasm")?);
         let boot = if mode == "absent" {

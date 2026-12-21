@@ -1,11 +1,12 @@
 //! Host-owned user Terminal for one PID0 generation.
 
+mod connection;
+
 use std::{cell::OnceCell, rc::Rc, sync::Arc};
 
 use authority::{
-    auth_capnp::terminal,
-    system_capnp::{auth_policy, membrane},
-    EpochGuard, KernelReadyGate, TerminalServer,
+    auth_capnp::terminal, system_capnp::membrane, EpochGuard, KernelReadyGate, RegisteredPolicy,
+    TerminalServer,
 };
 use futures::{stream::FuturesUnordered, StreamExt};
 use libp2p::{PeerId, StreamProtocol};
@@ -60,7 +61,7 @@ impl crate::NetworkState {
         mut control: libp2p_stream::Control,
         guard: EpochGuard,
         ready: Arc<KernelReadyGate>,
-        policy: Rc<OnceCell<auth_policy::Client>>,
+        policy: Rc<OnceCell<RegisteredPolicy>>,
     ) -> capnp::Result<UserTerminal> {
         guard.check()?;
         // Never derive the verifier from the remote stream peer, the policy
@@ -105,19 +106,27 @@ impl crate::NetworkState {
                     continue;
                 };
                 let (granted, login) = tokio::sync::oneshot::channel();
+                let deadline = tokio::time::sleep(login_timeout);
+                let closed = shutdown.child_token();
+                let stop_connection = closed.clone().cancelled_owned();
+                let network = connection::LoginNetwork::wrap(stream, closed.clone());
                 let terminal: terminal::Client<membrane::Owned> = capnp_rpc::new_client(
-                    TerminalServer::with_policy_cell(host, guard.clone(), policy.clone())
-                        .single_use()
-                        .with_grant_notifier(granted),
+                    TerminalServer::with_registered_policy(host, guard.clone(), policy.clone())
+                        .with_user_admission(
+                            ready.clone(),
+                            deadline.deadline(),
+                            move || closed.is_cancelled(),
+                            granted,
+                        ),
                 );
                 connections.push(handle_authenticated_vat_connection(
                     terminal.client,
-                    stream,
+                    network,
                     PROTOCOL,
                     login,
-                    login_timeout,
+                    deadline,
                     permit,
-                    shutdown.clone().cancelled_owned(),
+                    stop_connection,
                 ));
             }
             drop(incoming);

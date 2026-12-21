@@ -6,12 +6,53 @@ use crate::{
 };
 use ::membrane::{membrane_with_guarded_handoff, MethodProfile};
 use std::{fs, io::Write, path::PathBuf, rc::Rc};
-use system::system_capnp::{auth_policy, membrane, stat};
+use system::system_capnp::{auth_policy, execution_offer, executor, membrane, runtime, stat};
+
+enum Execution {
+    Runtime(runtime::Client),
+    Executor(executor::Client),
+}
+
+fn expect_rejection<T>(result: capnp::Result<T>, reason: &str) -> capnp::Result<()> {
+    match result {
+        Err(error) if error.to_string().contains(reason) => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(failed(format!("expected {reason}"))),
+    }
+}
+
+// Keep the offer entirely inside the policy. Require the precise pending
+// error so a disconnected or broken capability cannot satisfy the probe.
+async fn stage(offer: execution_offer::Client, image: Option<&[u8]>) -> capnp::Result<Execution> {
+    let response = offer.runtime_request().send().promise.await;
+    if let Some(bytes) = image {
+        expect_rejection(response, "general execution withheld")?;
+        let mut other = offer.executor_request();
+        other.get().set_wasm(b"other");
+        expect_rejection(other.send().promise.await, "image withheld")?;
+        let mut request = offer.executor_request();
+        request.get().set_wasm(bytes);
+        let executor = request.send().promise.await?.get()?.get_executor()?;
+        expect_rejection(
+            executor.bytecode_cid_request().send().promise.await,
+            "inactive execution grant",
+        )?;
+        Ok(Execution::Executor(executor))
+    } else {
+        let runtime = response?.get()?.get_runtime()?;
+        expect_rejection(
+            runtime.load_request().send().promise.await,
+            "inactive execution grant",
+        )?;
+        Ok(Execution::Runtime(runtime))
+    }
+}
 
 struct Grants {
     peer: Vec<u8>,
     stat: Option<stat::Client>,
     service: service::Client,
+    execution: Option<Execution>,
 }
 
 impl membrane::Server for Grants {
@@ -25,7 +66,19 @@ impl membrane::Server for Grants {
         if let Some(stat) = &self.stat {
             grant.set_stat(stat.clone());
         }
-        let mut extra = grant.init_extras(1).get(0);
+        if let Some(Execution::Runtime(runtime)) = &self.execution {
+            grant.set_runtime(runtime.clone());
+        }
+        let executor = matches!(self.execution, Some(Execution::Executor(_)));
+        let mut extras = grant.init_extras(1 + u32::from(executor));
+        if let Some(Execution::Executor(executor)) = &self.execution {
+            let mut export = extras.reborrow().get(1);
+            export.set_name("command");
+            export
+                .init_cap()
+                .set_as_capability(executor.client.clone().hook);
+        }
+        let mut extra = extras.get(0);
         extra.set_name("service");
         extra
             .init_cap()
@@ -54,6 +107,7 @@ struct Policy {
     // Fixture data consists of two canonical IDs and four public login keys.
     users: [Vec<u8>; 6],
     mode: String,
+    image: Option<Vec<u8>>,
     source: Grants,
     barrier: Option<barrier::Client>,
 }
@@ -77,7 +131,11 @@ impl auth_policy::Server for Policy {
     ) -> capnp::Result<()> {
         let source = &self.source;
         let [alice, bob, first, second, third, replacement] = &self.users;
-        let key = params.get()?.get_verifying_key()?;
+        let params = params.get()?;
+        let key = params.get_verifying_key()?;
+        if params.has_execution() != matches!(self.mode.as_str(), "general" | "images") {
+            return Err(failed("unexpected execution offer presence"));
+        }
         // Signal the harness through Alice's existing service, then keep
         // her second authorization in flight until Bob stops the policy.
         if self.mode == "exit" && key == second {
@@ -110,6 +168,11 @@ impl auth_policy::Server for Policy {
         if let Some(barrier) = &self.barrier {
             barrier.entered_request().send().promise.await?;
         }
+        let execution = if params.has_execution() && id == alice {
+            Some(stage(params.get_execution()?, self.image.as_deref()).await?)
+        } else {
+            None
+        };
         let mut grant = results.get().init_decision().init_granted();
         grant
             .reborrow()
@@ -119,6 +182,7 @@ impl auth_policy::Server for Policy {
             peer: source.peer.clone(),
             stat,
             service,
+            execution,
         }));
         Ok(())
     }
@@ -178,6 +242,7 @@ pub(super) async fn run() -> capnp::Result<()> {
         .map_err(failed)?
         .try_into()
         .map_err(|_| failed("expected two IDs and four keys"))?;
+    let image = args.next().map(hex::decode).transpose().map_err(failed)?;
 
     // Exceed the Process stdout pipe before exporting. A kernel that waits
     // for registration before draining output would time out here.
@@ -220,6 +285,7 @@ pub(super) async fn run() -> capnp::Result<()> {
             peer: grant.get_peer_id()?.to_vec(),
             stat: Some(grant.get_stat()?),
             service,
+            execution: None,
         };
         let barrier = pending
             .then(|| system::get_extra(&extras, "barrier"))
@@ -230,6 +296,7 @@ pub(super) async fn run() -> capnp::Result<()> {
         send.send(Policy {
             users,
             mode,
+            image,
             source,
             barrier,
         })

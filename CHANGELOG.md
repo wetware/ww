@@ -12,10 +12,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
-- Add native execution offers for a single authorization attempt. The Host
-  binds staged Runtime and Executor grants to one user at commitment.
-  Stock Terminal and PID0 do not enable issuance yet
-  ([#926](https://github.com/wetware/ww/issues/926)).
+- Let PID0 register an execution ceiling for the trusted policy Cell.
+  The user Terminal binds staged Runtime and image-bound Executor grants
+  to the policy's validated `UserId` only when login commits. Cancellation,
+  disconnect, deadlines and generation retirement discard pending grants.
+  Stock PID0 omits the ceiling and keeps issuance disabled
+  ([#925](https://github.com/wetware/ww/issues/925),
+  [#926](https://github.com/wetware/ww/issues/926)).
 
 - Bind user login proofs to the pinned Host PeerID and the reserved
   `/ww/0.2.0/terminal` service. Upgrade user Terminal clients and Hosts

@@ -165,7 +165,7 @@ pub use call_guard::{call_failure_code, stale_epoch_error, CallFailureCode};
 pub use epoch::{Epoch, EpochGuard};
 pub use execution::{ExecutionAttempt, ExecutionCommitment, ExecutionIssuer, PendingExecution};
 pub use issuer::{AuthorityServer, KeyMethodAuthorization, PolicyCompileError};
-pub use kernel_ready::{KernelReadyError, KernelReadyGate};
+pub use kernel_ready::{KernelReadyError, KernelReadyGate, RegisteredPolicy};
 pub use membrane::{get_extra, membrane_client, GraftBuilder, MembraneServer, NoExtension};
 pub use terminal::{
     AllowAllPolicy, AuthPolicy, AuthenticatedIdentity, AuthorizationError, FixedSessionPolicy,

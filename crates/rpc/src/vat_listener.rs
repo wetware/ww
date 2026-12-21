@@ -321,10 +321,10 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                         tokio::task::spawn_local(async move {
                             match handle_authenticated_vat_connection(
                                 terminal.client,
-                                stream,
+                                server_network(stream),
                                 &protocol,
                                 granted_rx,
-                                login_timeout,
+                                tokio::time::sleep(login_timeout),
                                 permit,
                                 std::future::pending(),
                             )
@@ -366,21 +366,30 @@ pub enum AuthenticatedConnectionOutcome {
     LoginTimedOut,
 }
 
+pub(crate) fn server_network(
+    stream: impl AsyncRead + AsyncWrite + 'static,
+) -> Box<dyn capnp_rpc::VatNetwork<Side>> {
+    let (reader, writer) = Box::pin(stream).split();
+    Box::new(VatNetwork::new(
+        reader,
+        writer,
+        Side::Server,
+        Default::default(),
+    ))
+}
+
 pub(crate) async fn handle_authenticated_vat_connection(
     bootstrap_cap: capnp::capability::Client,
-    stream: impl AsyncRead + AsyncWrite + 'static,
+    network: Box<dyn capnp_rpc::VatNetwork<Side>>,
     protocol: &str,
     mut granted_rx: tokio::sync::oneshot::Receiver<()>,
-    login_timeout: Duration,
+    deadline: tokio::time::Sleep,
     permit: crate::ConnectionPermit,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> AuthenticatedConnectionOutcome {
-    let (reader, writer) = Box::pin(stream).split();
-    let network = VatNetwork::new(reader, writer, Side::Server, Default::default());
-    let rpc_system = RpcSystem::new(Box::new(network), Some(bootstrap_cap));
+    let rpc_system = RpcSystem::new(network, Some(bootstrap_cap));
     let mut rpc_system =
         crate::managed_rpc::ManagedRpc::spawn_with_permit(rpc_system, Some(permit));
-    let deadline = tokio::time::sleep(login_timeout);
     tokio::pin!(deadline, shutdown);
 
     let mut granted = false;
@@ -404,6 +413,7 @@ pub(crate) async fn handle_authenticated_vat_connection(
             }
         }
     };
+    granted_rx.close();
     let _ = rpc_system.shutdown_and_join().await;
     outcome
 }
@@ -511,10 +521,10 @@ mod tests {
 
                 let outcome = handle_authenticated_vat_connection(
                     bootstrap.client,
-                    server_stream.compat(),
+                    server_network(server_stream.compat()),
                     "deadline-tie",
                     granted_rx,
-                    Duration::ZERO,
+                    tokio::time::sleep(Duration::ZERO),
                     ConnectionBudget::new(1).unwrap().try_acquire().unwrap(),
                     std::future::pending(),
                 )

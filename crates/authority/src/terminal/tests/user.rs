@@ -441,11 +441,14 @@ async fn asynchronous_policy_can_supply_a_live_session_without_a_profile() {
         .await;
 }
 
+mod issuance;
+
 mod policy_cell {
     use super::*;
     use crate::system_capnp::auth_policy;
 
-    enum Reply {
+    pub(super) enum Reply {
+        PauseFirst(Rc<tokio::sync::Notify>, Rc<tokio::sync::Notify>, Cell<bool>),
         Denied,
         DefaultDecision,
         MissingDecision,
@@ -469,6 +472,11 @@ mod policy_cell {
                 key(3).verifying_key().as_bytes()
             );
             match &*self {
+                Self::PauseFirst(entered, resume, first) if first.replace(false) => {
+                    assert!(params.get()?.has_execution());
+                    entered.notify_one();
+                    resume.notified().await;
+                }
                 Self::Denied => {
                     results.get().init_decision().set_denied(());
                     return Ok(());
