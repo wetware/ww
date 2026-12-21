@@ -17,9 +17,14 @@ capnp = "0.25.3"
 capnp-rpc = "0.25.0"
 enforcement = { package = "wetware-membrane", path = "../../../../crates/membrane" }
 futures = "0.3"
+libp2p-identity = { version = "0.3", features = ["peerid"] }
 tokio = { version = "1.48.0", features = ["full"] }
 topic-probe = { path = ".." }
 ww = { path = "../../../.." }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+nix = { version = "0.30.1", features = ["socket", "net", "uio"] }
+socket2 = { version = "0.6.3", features = ["all"] }
 
 [profile.test]
 debug = 0

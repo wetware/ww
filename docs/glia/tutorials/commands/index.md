@@ -210,9 +210,13 @@ let main () =
 
 **Change the input to a single byte.** The first program still writes twice. The second program reaches the end of the stream on its second call.
 
-Save either program as `copy.glia`. The installed workflow targets a running Wetware Host and an authenticated session with access to the compiler through `ww compile`. Starting the resulting component in a Cell requires a separate execution grant. A Cell is the process running the command.
+**R3 preview.** Save the second program as `copy.glia`. With the installed toolchain, run it from your terminal.
 
-The installed acceptance test is to compile once and launch the same component twice, supplying different bytes after each launch. Inspect the output and exit status separately. The examples here exercise the source behavior in memory. They don't perform an installed build or launch.
+```sh
+printf AB | ww run copy.glia
+```
+
+Expect `AB`. Try it again with just `A`. The program reads standard input, so you can change the bytes without editing the file. The notebook above models the byte operations only. See [running a local source file](/docs/reference/commands/#run-a-local-source-file).
 
 **Checkpoint.** Write a command that skips one byte and copies the next. With input `41 42 43`, it should write only `42`. With input `41`, it should write nothing.
 
