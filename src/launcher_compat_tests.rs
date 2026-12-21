@@ -65,6 +65,18 @@ async fn legacy_server_rejects_derivation_and_dependent_spawn() {
 fn accepted_fuel_schema_ids() {
     use system_capnp::{executor, fuel_limit};
     assert_eq!(executor::Client::TYPE_ID, legacy::Client::TYPE_ID);
+    assert_eq!(
+        executor::spawn_params::Reader::TYPE_ID,
+        legacy::spawn_params::Reader::TYPE_ID
+    );
+    assert_eq!(
+        executor::spawn_results::Reader::TYPE_ID,
+        legacy::spawn_results::Reader::TYPE_ID
+    );
+    assert_eq!(
+        system_capnp::cell_instance_id::Reader::TYPE_ID,
+        0xcb57_eaac_a83b_fe86
+    );
     assert_eq!(fuel_limit::Reader::TYPE_ID, 0x899e61d4c401bc62);
     assert_eq!(
         executor::with_limits_params::Reader::TYPE_ID,
@@ -104,6 +116,66 @@ async fn native_executor() -> capnp::Result<(
     load.get().set_wasm(&wasm);
     let native = load.send().promise.await?.get()?.get_executor()?;
     Ok((native, membrane, publisher, registry))
+}
+
+// Use the frozen result builder so the reply really has just one pointer.
+struct ProcessOnly(system_capnp::executor::Client);
+
+impl legacy::Server for ProcessOnly {
+    async fn spawn(
+        self: Rc<Self>,
+        params: legacy::SpawnParams,
+        mut results: legacy::SpawnResults,
+    ) -> capnp::Result<()> {
+        let mut request = self.0.spawn_request();
+        request
+            .get()
+            .set_membrane(params.get()?.get_membrane().get_as_capability()?);
+        let process = request.send().promise.await?.get()?.get_process()?;
+        results
+            .get()
+            .get_process()
+            .set_as_capability(process.into_client_hook());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn current_caller_accepts_legacy_process_without_instance_id() -> capnp::Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (native, membrane, _publisher, _registry) = native_executor().await?;
+            let old: legacy::Client = capnp_rpc::new_client(ProcessOnly(native));
+            let current: system_capnp::executor::Client = connect(old.client);
+            let mut request = current.spawn_request();
+            request.get().set_membrane(membrane);
+            let response = request.send().promise.await?;
+            let reply = response.get()?;
+            assert_eq!(CellInstanceId::from_spawn_result(reply)?, None);
+            assert_eq!(fuel_tests::exit_code(reply.get_process()?).await, 0);
+            Ok(())
+        })
+        .await
+}
+
+#[test]
+fn present_instance_id_requires_exactly_32_bytes() -> capnp::Result<()> {
+    use system_capnp::executor::spawn_results;
+    for len in [0, 1, 31, 32, 33, 64] {
+        let mut message = capnp::message::Builder::new_default();
+        let mut result = message.init_root::<spawn_results::Builder>();
+        let mut id = result.reborrow().init_instance_id();
+        if len != 0 {
+            id.set_bytes(&vec![0x42; len]);
+        }
+        let decoded = CellInstanceId::from_spawn_result(result.into_reader());
+        if len == 32 {
+            assert_eq!(decoded?.unwrap().as_bytes(), &[0x42; 32]);
+        } else {
+            assert!(decoded.is_err(), "accepted {len} bytes");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

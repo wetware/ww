@@ -233,6 +233,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Return a fresh `CellInstanceId` alongside the owning `Process` from
+  `Executor.spawn`. Copying the ID grants no authority and does not keep
+  the Cell alive ([#926](https://github.com/wetware/ww/issues/926)).
+
 - Test administrative attribution across Cap’n Proto RPC delegation. A service
   uses its own and a delegated `Executor` on one connection. Transferring a
   `Process` preserves the recorded owner through cleanup

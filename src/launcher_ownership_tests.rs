@@ -11,11 +11,12 @@ use system_capnp::{executor, process};
 // Each test uses one LocalSet and observes one successful handoff at a time.
 // The observer can outlive the last Process reference without retaining it.
 pub(super) struct Launch {
+    instance_id: CellInstanceId,
     owner: Option<UserId>,
     compiled: Option<std::ops::Range<*const u8>>,
     termination: tokio::sync::watch::Receiver<bool>,
     cleanup: rpc::CleanupObserver,
-    at_cleanup: oneshot::Receiver<Option<UserId>>,
+    at_cleanup: oneshot::Receiver<(CellInstanceId, Option<UserId>)>,
 }
 
 thread_local! {
@@ -29,10 +30,11 @@ pub(super) fn observe(
 ) -> Option<(oneshot::Sender<Launch>, Launch)> {
     let tx = NEXT.take()?;
     let (report, at_cleanup) = oneshot::channel();
-    lifecycle.owner_at_cleanup = Some(report);
+    lifecycle.identity_at_cleanup = Some(report);
     Some((
         tx,
         Launch {
+            instance_id: lifecycle.instance_id,
             owner: lifecycle.administrative_owner,
             compiled: image.component.as_ref().map(|c| c.image_range()),
             termination: lifecycle.kill_rx.clone(),
@@ -53,6 +55,13 @@ fn user(seed: u8) -> UserId {
     UserId::from_public_key(&key.verifying_key()).unwrap()
 }
 
+fn read_handoff(reply: executor::spawn_results::Reader<'_>) -> (process::Client, CellInstanceId) {
+    let wire_id = reply.get_instance_id().unwrap();
+    assert_eq!(wire_id.total_size().unwrap().cap_count, 0);
+    let id = CellInstanceId::from_spawn_result(reply).unwrap().unwrap();
+    (reply.get_process().unwrap(), id)
+}
+
 async fn launch(
     executor: &executor::Client,
     guard: &EpochGuard,
@@ -70,10 +79,10 @@ async fn launch(
         .await
         .unwrap()
         .unwrap();
-    (
-        result.get().unwrap().get_process().unwrap(),
-        observed.try_recv().unwrap(),
-    )
+    let launch = observed.try_recv().unwrap();
+    let (process, id) = read_handoff(result.get().unwrap());
+    assert_eq!(launch.instance_id, id);
+    (process, launch)
 }
 
 #[tokio::test]
@@ -186,6 +195,11 @@ async fn legacy_execution_has_no_owner_and_observation_does_not_keep_it_alive() 
             let parked = derive(&root, None, Some(10_000)).await.unwrap();
             let (process, observation) = launch(&parked, &guard, user(1)).await;
             assert_eq!(observation.owner, None);
+            let copied_id = observation
+                .instance_id
+                .to_string()
+                .parse::<CellInstanceId>()
+                .unwrap();
             tokio::time::timeout(Duration::from_secs(5), fuel.wait_for_suspension(1))
                 .await
                 .unwrap();
@@ -197,6 +211,137 @@ async fn legacy_execution_has_no_owner_and_observation_does_not_keep_it_alive() 
                     .unwrap(),
                 Ok(137)
             );
+            assert_eq!(observation.at_cleanup.await.unwrap(), (copied_id, None));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn failed_and_cancelled_spawns_publish_no_handoff() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (engine, _publisher) = runtime_engine().unwrap();
+            let guard = EpochGuard::fixed(Epoch::zero());
+            let fuel = FuelObserver::default();
+            let registry = OutboundRegistry::default();
+            let runtime = create_runtime_client_with_options(
+                false,
+                guard.clone(),
+                engine,
+                None,
+                CachePolicy::Shared,
+                crate::services::test_filesystem_resources(),
+                RuntimeClientOptions {
+                    fuel_observer: Some(fuel.clone()),
+                    outbound_registry: registry.clone(),
+                    ..Default::default()
+                },
+            );
+            let root = load(&runtime, &wat::parse_str(COMMAND).unwrap()).await;
+            let child = authority::membrane_client(guard.receiver.clone(), b"test");
+            let denied = derive(&root, Some(0), None).await.unwrap();
+            let mut failed = observe_next();
+            let error = spawn(&denied, &child, Policy::Omitted, true)
+                .await
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("failed to initialize"));
+            assert!(matches!(
+                failed.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+            assert!(registry.live_snapshots().is_empty());
+
+            // Piped stderr delays handoff until the component's start function
+            // finishes. Suspend it in that function, then cancel the actual RPC.
+            let parked = derive(&root, None, Some(10_000)).await.unwrap();
+            let cancelled = observe_next();
+            let mut pending = Box::pin(spawn(&parked, &child, Policy::Omitted, true));
+            tokio::select! {
+                _ = fuel.wait_for_suspension(1) => {}
+                _ = &mut pending => panic!("spawn completed before initialization"),
+            }
+            assert_eq!(registry.live_snapshots().len(), 1);
+            drop(pending);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                assert!(cancelled.await.is_err());
+                while !registry.live_snapshots().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancelled handoff retained a child");
+            let (process, launch) = launch(&root, &guard, user(1)).await;
+            assert_eq!(exit_code(process).await, 0);
+            assert_eq!(launch.at_cleanup.await.unwrap(), (launch.instance_id, None));
+        })
+        .await;
+}
+
+// Start two independent Host launcher processes. Each starts at epoch zero
+// and replaces its Runtime and Executor after the first child exits.
+#[test]
+fn replacement_generations_and_restarted_launchers_get_distinct_instance_ids() {
+    let mut ids = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launcher::ownership_tests::generation_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for word in stdout
+            .split_whitespace()
+            .filter(|s| s.starts_with("ww:cell:"))
+        {
+            assert!(
+                ids.insert(word.parse::<CellInstanceId>().unwrap()),
+                "reused {word}"
+            );
+        }
+    }
+    assert_eq!(ids.len(), 4);
+}
+
+#[tokio::test]
+#[ignore = "subprocess fixture for the launcher restart test"]
+async fn generation_probe() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (engine, _publisher) = runtime_engine().unwrap();
+            let (epoch, receiver) = tokio::sync::watch::channel(Epoch::zero());
+            let bytes = wat::parse_str(COMMAND).unwrap();
+            for issued_seq in 0..2 {
+                let guard = EpochGuard {
+                    issued_seq,
+                    receiver: receiver.clone(),
+                };
+                let runtime = create_runtime_client(
+                    false,
+                    guard.clone(),
+                    engine.clone(),
+                    None,
+                    CachePolicy::Shared,
+                    crate::services::test_filesystem_resources(),
+                );
+                let executor = load(&runtime, &bytes).await;
+                let (process, launch) = launch(&executor, &guard, user(1)).await;
+                assert_eq!(exit_code(process).await, 0);
+                assert_eq!(launch.at_cleanup.await.unwrap(), (launch.instance_id, None));
+                println!("{}", launch.instance_id);
+                epoch.send_modify(|e| e.seq += 1);
+                assert!(executor
+                    .bytecode_cid_request()
+                    .send()
+                    .promise
+                    .await
+                    .is_err());
+            }
         })
         .await;
 }
@@ -265,11 +410,17 @@ mod delegation {
     async fn spawn_from_view(
         view: &executor::Client,
         child: &system_capnp::membrane::Client,
-    ) -> process::Client {
+    ) -> (process::Client, CellInstanceId) {
         // Dispatch both calls before awaiting either result. For a promised
         // Executor both calls therefore target the unresolved pipeline.
         let denied = view.bytecode_cid_request().send();
-        let process = spawn(view, child, Policy::Omitted, false).await.unwrap();
+        let mut request = view.spawn_request();
+        request.get().set_membrane(child.clone());
+        let response = tokio::time::timeout(Duration::from_secs(10), request.send().promise)
+            .await
+            .expect("spawn did not complete its Process handoff")
+            .unwrap();
+        let handoff = read_handoff(response.get().unwrap());
         let error = denied
             .promise
             .await
@@ -279,7 +430,7 @@ mod delegation {
             denied_method_key(&error),
             Some((executor::Client::TYPE_ID, 1))
         );
-        process
+        handoff
     }
 
     async fn service_spawn(
@@ -292,16 +443,18 @@ mod delegation {
         let mut request = grant.with_limits_request();
         request.get().init_per_epoch().set_restrict_to(u64::MAX);
         let pending = request.send();
-        let process = if pipelined {
-            let process = spawn_from_view(&pending.pipeline.get_executor(), child).await;
+        let (process, instance_id) = if pipelined {
+            let handoff = spawn_from_view(&pending.pipeline.get_executor(), child).await;
             pending.promise.await.unwrap();
-            process
+            handoff
         } else {
             let response = pending.promise.await.unwrap();
             spawn_from_view(&response.get().unwrap().get_executor().unwrap(), child).await
         };
         drop(check_process_access(&process).await);
-        (process, observed.try_recv().unwrap())
+        let launch = observed.try_recv().unwrap();
+        assert_eq!(instance_id, launch.instance_id);
+        (process, launch)
     }
 
     async fn check_process_access(process: &process::Client) -> system_capnp::byte_stream::Client {
@@ -365,6 +518,9 @@ mod delegation {
         let (sibling, second) = service_spawn(&grants.delegated, &child, !pipeline_alice).await;
         assert_eq!(second.owner, Some(alice));
         fuel.wait_for_suspension(3).await;
+        assert_ne!(first.instance_id, second.instance_id);
+        assert_ne!(first.instance_id, own_launch.instance_id);
+        assert_ne!(second.instance_id, own_launch.instance_id);
         drop(grants);
 
         let anchor = RemoteProcessOwner::new();
@@ -384,7 +540,10 @@ mod delegation {
             .await
             .unwrap();
         assert_eq!(first.cleanup.wait().await, Ok(137));
-        assert_eq!(first.at_cleanup.await.unwrap(), Some(alice));
+        assert_eq!(
+            first.at_cleanup.await.unwrap(),
+            (first.instance_id, Some(alice))
+        );
         drop(stream);
         assert!(!*second.termination.borrow());
         assert!(!*own_launch.termination.borrow());
@@ -392,8 +551,14 @@ mod delegation {
         assert_eq!(own_launch.cleanup.state(), rpc::CleanupState::Running);
         publisher.tick();
         assert_eq!(tokio::join!(exit_code(sibling), exit_code(own)), (0, 0));
-        assert_eq!(second.at_cleanup.await.unwrap(), Some(alice));
-        assert_eq!(own_launch.at_cleanup.await.unwrap(), Some(service));
+        assert_eq!(
+            second.at_cleanup.await.unwrap(),
+            (second.instance_id, Some(alice))
+        );
+        assert_eq!(
+            own_launch.at_cleanup.await.unwrap(),
+            (own_launch.instance_id, Some(service))
+        );
     }
 
     #[tokio::test]
