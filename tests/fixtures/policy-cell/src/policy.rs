@@ -133,7 +133,7 @@ impl auth_policy::Server for Policy {
         let [alice, bob, first, second, third, replacement] = &self.users;
         let params = params.get()?;
         let key = params.get_verifying_key()?;
-        if params.has_execution() != matches!(self.mode.as_str(), "general" | "images") {
+        if params.has_execution() != matches!(self.mode.as_str(), "general" | "images" | "shared") {
             return Err(failed("unexpected execution offer presence"));
         }
         // Signal the harness through Alice's existing service, then keep
@@ -168,7 +168,7 @@ impl auth_policy::Server for Policy {
         if let Some(barrier) = &self.barrier {
             barrier.entered_request().send().promise.await?;
         }
-        let execution = if params.has_execution() && id == alice {
+        let execution = if params.has_execution() && (id == alice || self.mode == "shared") {
             Some(stage(params.get_execution()?, self.image.as_deref()).await?)
         } else {
             None
