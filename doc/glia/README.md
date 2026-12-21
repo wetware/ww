@@ -2,7 +2,7 @@
 
 Glia programs use ML-family source syntax to express typed computations that run in Wetware Cells. This specification defines observable language behavior for the Rust seed and its Glia-written successor. The first command profile covers a subset. The full language also admits programs that require closures, recursive data, scoped handlers, or service bindings.
 
-**Status.** The maintainer ratified the first-command contracts on December 3, 2026 and the revised stdin and stdout ABI on December 16. A requirement here describes what a conforming implementation must do. The repository does not yet ship the ML frontend. The [decision log](decisions.md) records the evidence, unresolved decisions and owners. The [conformance corpus](../../tests/glia/conformance/README.md) records the checks. The [Banjul evidence](evidence/README.md) records what actually ran.
+**Status.** The maintainer ratified the first-command contracts on December 3, 2026 and the revised stdin and stdout ABI on December 16. A requirement here describes what a conforming implementation must do. See the [language design record](language-design.md) for target syntax, proposed clarifications and research boundaries. The [roadmap](https://github.com/wetware/ww/issues/864) tracks partial implementation and qualification. The [decision log](decisions.md) records the evidence, unresolved decisions and owners. The [conformance corpus](../../tests/glia/conformance/README.md) records the checks. The [Banjul evidence](evidence/README.md) records what actually ran.
 
 The [first command contract](command-contract.md), [core ABI v2](core-abi.md) and [frontend contract](frontend-contract.md) specify the common implementation target for #865 and #866.
 
@@ -21,7 +21,7 @@ let main () =
   write ()
 ```
 
-The ML examples use the corpus notation. Operation names in examples denote declared fixture operations. The frontend contract defines the first-profile grammar. Later examples use illustrative syntax for features outside that grammar.
+The ML examples use the corpus notation. Operation names in examples denote declared fixture operations. The frontend contract defines the first-profile grammar. Later fixtures preserve historical spellings for features outside that grammar. Follow the [target surface](language-design.md#ratified-surface) for new examples.
 
 | Expression | Evaluation rule |
 |---|---|
@@ -33,7 +33,7 @@ The ML examples use the corpus notation. Operation names in examples denote decl
 
 In particular, a function body can return another function. Evaluating that body and invoking the returned function are separate events. Bounded specialization may eliminate an allocation or inline a call only if these evaluation rules still hold.
 
-The intended language admits recursive algebraic data types (ADTs), constructor patterns and ordinary recursion. For example, matching `Cons (x, xs)` can bind `x` and `xs` and recurse on `xs`. A function may return a closure over a runtime argument. Modules have value members and use `Module::name` qualification. First-class modules are deferred.
+The intended language admits recursive algebraic data types (ADTs), constructor patterns and ordinary recursion. Require exhaustive matches and irrefutable `let` patterns. For example, `let (x, y) = p` can bind both components of a pair. `let Some x = lookup k` would leave absence unhandled. Matching `Cons (x, xs)` can bind `x` and `xs` and recurse on `xs`. A function may return a closure over a runtime argument. Modules have value members and use `Module::name` qualification. First-class modules are deferred.
 
 ## Types and effects
 
@@ -45,10 +45,10 @@ Write `Γ ⊢ e : T ! ε` for an expression of type `T` whose evaluation can per
 - If `f : A →{ε} B ! φ` and `a : A ! α`, then `f a : B ! (φ ∪ α ∪ ε)`. Here the call invokes that arrow's body. Staged applications account for the effects of each stage separately.
 - If `Γ ⊢ e : A ! α` and `Γ, x:scheme(A) ⊢ b : B ! β`, then `let x = e in b : B ! (α ∪ β)`. The value restriction determines the scheme.
 
-A higher-order helper inherits the effects of each callback it invokes. Passing a function as a value does not itself invoke the callback. For example, a user-defined `map` that applies a callback to both elements of a homogeneous pair has the following schematic signature (curried form):
+A higher-order helper inherits the effects of each callback it invokes. Passing a function as a value does not itself invoke the callback. For example, a user-defined `map` that applies the same callback to both elements constrains those elements to one input type. In general a pair has two independent component types. In curried form the example has this schematic signature.
 
 ```text
-∀ a b ε. (a →{ε} b) →{∅} (Pair a →{ε} Pair b)
+∀ a b ε. (a →{ε} b) →{∅} ((a × a) →{ε} (b × b))
 ```
 
 Mapping a pure increment has an empty effect row. Mapping a callback that writes to stdout adds output to the caller's row. The call to `map` and the callback calls both use ordinary application. Renaming `map` preserves the judgment. `perform` invokes a declared primitive or library operation and contributes the operation's declared effects. A call to an ordinary function that uses `perform` needs no marker.
@@ -59,7 +59,7 @@ A pinned `!pure` signature requires an empty residual effect row, including effe
 
 Failure alternatives are typed and visible through composition. If a computation of type `A` can fail with `F`, `attempt` returns a `Result` with a success value of type `A` or an error value of type `F`. It removes the handled failure from the row. Output, private state, RPC, suspension and other unrelated effects propagate. A private state write completed before a caught failure persists. Catching the failure does not roll back that write. Recovery code can inspect the error and choose a fallback. This rule also applies when failure arrives after suspension.
 
-A scoped handler interprets a declared operation within the handled computation. A resumption continues the suspended computation at the operation site and may run at most once. A wholly local handler can discharge the handled effect. Operations the handler performs externally still contribute to the surrounding effect row. For example, a mock clock that returns a fixed value may permit `!pure`. A handler that writes the sample to stdout contributes output. The language does not require a particular stack layout or static encoding for resumption ownership.
+The nearest active scoped handler interprets a declared operation within the handled computation. A suspended request keeps its handler context even when another request enters the same object. A resumption continues the suspended computation at the operation site and may run at most once. A wholly local handler can discharge the handled effect. Operations the handler performs externally still contribute to the surrounding effect row. For example, a mock clock that returns a fixed value may permit `!pure`. A handler that writes the sample to stdout contributes output. The language does not require a particular stack layout or static encoding for resumption ownership.
 
 | Signed i32 operation | Observable result |
 |---|---|
@@ -100,15 +100,15 @@ profile and grants. These decisions make no claim of installed support.
 
 ### Forward application
 
-`input |> transform` evaluates `input` once, then `transform` once, then
+`input | transform` evaluates `input` once, then `transform` once, then
 invokes the resulting function on the input value. An escaping failure
 skips all remaining steps. Ordinary application still evaluates its callee
 first. Rewriting the pipe as `transform input` would reverse the two
 operand evaluations.
 
-The pipe associates to the left. Application, arithmetic and comparisons
+The single bar associates to the left. A double bar denotes short-circuit Boolean disjunction. Application, arithmetic and comparisons
 bind more tightly where supported. The pipe belongs inside a binding's
-right-hand side. Thus `x |> f a |> g` first evaluates `x`, then evaluates
+right-hand side. Thus `x | f a | g` first evaluates `x`, then evaluates
 `f a` by ordinary staged application, applies that result to the value of
 `x`, then evaluates and applies `g`. A partial application supplied as a
 stage follows the existing value restriction. No intermediate value gains
@@ -174,7 +174,7 @@ truncated final sequence explicitly. Preserve a transport failure as such.
 Chunk boundaries alone must not change decoded values or record boundaries.
 
 The stream representation, encoding of latent effects and cursor state,
-byte construction, indexing and bounds failures, read-ahead ownership details,
+byte construction, indexing units and bounds failures, read-ahead ownership details,
 buffer sizes, flush policy, record limits, line endings and word boundaries
 remain subject to experiments. Library names and illustrative programs
 remain provisional. The [decision log](decisions.md#pipelines-and-streams)
@@ -185,7 +185,7 @@ records the qualification work.
 | Profile | Required boundary |
 |---|---|
 | First command, #865/#866 | Editable ML source, immutable bindings, functions, ordinary application, i32 arithmetic, explicit command I/O, HM and transitive effect inference, a user-defined higher-order helper, partial application and pinned purity. Compile once, run the same bytes on two distinct post-spawn inputs, and reject invalid source with a useful diagnostic. Include checked operations and their edge cases as each operation enters the subset. |
-| Subsequent M1 work, #869–#871 | Qualify heap and frame representations. Support escaping closures, recursive ADTs, pattern matching, recursion and parser libraries. Exercise typed failure composition. Deliver persistent shell phrases after the command path. |
+| Subsequent language and shell work, #869–#871 | Qualify heap and frame representations. Support escaping closures, recursive ADTs, pattern matching, recursion and parser libraries. Exercise typed failure composition. Deliver persistent shell phrases after the command path. |
 | Services and data | #872/#873 cover real bindings, pipelined calls, scoped handlers, state and one-shot asynchronous execution. #698 tracks shared collection and retention research. The first command needs neither. |
 | Verification and downstream users | #874 reuses the source corpus for self-hosting. #875–#877 exercise independent programs and distributed protocols. Executable tests are required. Optional proof tooling under #878 can address additional obligations for a small reasoning core. |
 

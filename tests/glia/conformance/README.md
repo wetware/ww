@@ -2,7 +2,7 @@
 
 [cases.json](cases.json) pairs editable ML source with observable results. The
 [language specification](../../../doc/glia/README.md) governs these expectations.
-All ML cases are new and await an ML frontend. Banjul executed a separate
+Record parsing, checking and execution separately for each supported profile. Banjul executed a separate
 S-expression frontend, WAT and Rust bindings. Its source, transcripts, tests and
 replay results have [separate provenance](../../../doc/glia/evidence/README.md).
 
@@ -19,8 +19,11 @@ replay results have [separate provenance](../../../doc/glia/evidence/README.md).
   a language error in a supported feature.
 
 The outcomes express requirements. M1 sources use the ratified first-profile
-grammar. Later features such as handlers and patterns still use proposed
-notation. The frontend contract defines grouped parameters, `!pure` after the
+grammar. Later fixtures retain historical notation. For example, the bars in
+`later/seat.glia` introduce constructors or match arms. Never convert them
+mechanically to pipelines. Use the [target surface](../../../doc/glia/language-design.md#ratified-surface)
+when migrating a feature, preserving the observable outcomes and updating
+source spans with the parser tests. Handler spelling is still provisional. The frontend contract defines grouped parameters, `!pure` after the
 final parameter, staged left-to-right evaluation and atomic phrase checking.
 [Frontend contract](../../../doc/glia/frontend-contract.md)
 
