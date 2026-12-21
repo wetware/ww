@@ -6,6 +6,8 @@ use crate::ir::{Failure as IrFailure, Initializer, Op, Program};
 use crate::types::{JoinSource, Planning};
 use Scalar::{Unit as U, I32 as I};
 
+mod arithmetic;
+
 const PLANNERS: [Planning; 2] = [Planning::Guarded, Planning::Full];
 const UNIT: &str = include_str!("../../../../../tests/glia/conformance/m1/unit-main.glia");
 const POLY: &str = include_str!("../../../tests/fixtures/identity.glia");
@@ -30,6 +32,14 @@ enum Event {
     Bind(usize, Scalar),
     Value(usize, Scalar),
     Call(crate::Span, usize, usize),
+    BeginRhs(crate::Span),
+    Arithmetic(ArithmeticOperator, crate::Span, crate::Span),
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Observation {
+    Call(usize, Value),
+    Result(i32),
 }
 
 // These positive fixtures have no nested function declarations. Each
@@ -72,6 +82,10 @@ fn events(plan: &Plan<'_>) -> Vec<Event> {
             Action::Declare(def) => Event::Declare(def.span.start),
             Action::Bind(def, repr) => Event::Bind(def.span.start, repr),
             Action::Value(node, repr) => Event::Value(node.span.start, repr),
+            Action::BeginRhs(step) => Event::BeginRhs(step.operator_span.clone()),
+            Action::Arithmetic(step) => {
+                Event::Arithmetic(step.operator, step.operator_span.clone(), step.span.clone())
+            }
             Action::Call {
                 site,
                 instance,
@@ -124,14 +138,15 @@ fn events(plan: &Plan<'_>) -> Vec<Event> {
 fn execute(
     plan: &Plan<'_>,
     frame: Option<Invocation>,
-    trace: &mut Vec<Invocation>,
+    trace: &mut Vec<Observation>,
     depth: usize,
 ) -> Option<Value> {
     assert!(depth <= plan.bodies.len(), "cycle in the call plan");
     let mut values = Vec::new();
-    let mut stack = Vec::new();
+    let mut stack: Vec<Value> = Vec::new();
+    let mut suspended = Vec::new();
     let range = if let Some((number, input)) = frame {
-        trace.push((number, input));
+        trace.push(Observation::Call(number, input));
         let body = &plan.bodies[number];
         assert_eq!(body.key.argument, repr(input));
         if let Initializer::Function {
@@ -148,6 +163,27 @@ fn execute(
     for &op in &plan.ops[range] {
         match op {
             Action::Declare(_) => {}
+            Action::BeginRhs(step) => {
+                let left = stack.pop().unwrap().unwrap();
+                suspended.push((step, left));
+            }
+            Action::Arithmetic(step) => {
+                let value = stack.pop().unwrap().unwrap();
+                let result = match step.operator {
+                    ArithmeticOperator::Negate => value.wrapping_neg(),
+                    ArithmeticOperator::Infix(op) => {
+                        let (begin, left) = suspended.pop().unwrap();
+                        assert!(std::ptr::eq(begin, step));
+                        match op {
+                            crate::Operator::Add => left.wrapping_add(value),
+                            crate::Operator::Subtract => left.wrapping_sub(value),
+                            crate::Operator::Multiply => left.wrapping_mul(value),
+                        }
+                    }
+                };
+                trace.push(Observation::Result(result));
+                stack.push(Some(result));
+            }
             Action::Value(node, scalar) => {
                 let v = match node.op {
                     Op::Unit => None,
@@ -177,6 +213,7 @@ fn execute(
         v
     });
     assert!(stack.is_empty());
+    assert!(suspended.is_empty());
     result
 }
 
@@ -189,6 +226,16 @@ fn repr(value: Value) -> Scalar {
 }
 
 fn accept(source: &str, expected: &[Signature]) -> Vec<Invocation> {
+    observe(source, expected)
+        .into_iter()
+        .map(|event| match event {
+            Observation::Call(target, input) => (target, input),
+            Observation::Result(_) => panic!("unexpected arithmetic"),
+        })
+        .collect()
+}
+
+fn observe(source: &str, expected: &[Signature]) -> Vec<Observation> {
     let mut baseline = None;
     let mut trace = Vec::new();
     for planner in PLANNERS {
@@ -214,18 +261,24 @@ fn accept(source: &str, expected: &[Signature]) -> Vec<Invocation> {
                     check_sites(&plan, body.def, &plan.ops[body.ops.clone()]);
                 }
                 let ranges: Vec<_> = plan.bodies.iter().map(|b| b.ops.clone()).collect();
-                let normalized = (plan.entry, plan.init.clone(), ranges, events(&plan));
-                if let Some(first) = &baseline {
-                    assert_eq!(first, &normalized);
-                } else {
-                    baseline = Some(normalized);
-                }
                 trace.clear();
                 assert_eq!(execute(&plan, None, &mut trace, 0), None);
                 assert_eq!(
                     execute(&plan, Some((plan.entry, None)), &mut trace, 1),
                     Some(None)
                 );
+                let normalized = (
+                    plan.entry,
+                    plan.init.clone(),
+                    ranges,
+                    events(&plan),
+                    trace.clone(),
+                );
+                if let Some(first) = &baseline {
+                    assert_eq!(first, &normalized);
+                } else {
+                    baseline = Some(normalized);
+                }
             }
         }
     }

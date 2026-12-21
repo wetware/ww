@@ -8,6 +8,8 @@ const UNIT: &str = include_str!("../../../../../tests/glia/conformance/m1/unit-m
 const POLY: &str = include_str!("../../../tests/fixtures/identity.glia");
 const INIT: &str = include_str!("../../../tests/fixtures/specialize/initialize.glia");
 const ORDER: &str = include_str!("../../../tests/fixtures/specialize/order.glia");
+const ARITHMETIC: &str =
+    "let mark x = x let main () = let _ = - -mark 1 - mark 2 * mark 3 - mark 4 in ()";
 
 // Compare the original occurrences, including the exact borrowed call node.
 // Use no heap storage inside the allocation trial.
@@ -27,6 +29,7 @@ fn same_plan(a: &Plan<'_>, b: &Plan<'_>) {
             (Declare(d), Declare(e)) => eq(d, e),
             (Bind(d, s), Bind(e, t)) => eq(d, e) && s == t,
             (Value(n, s), Value(m, t)) => eq(n, m) && s == t,
+            (BeginRhs(s), BeginRhs(t)) | (Arithmetic(s), Arithmetic(t)) => eq(s, t),
             (
                 Call {
                     site,
@@ -64,7 +67,7 @@ fn trial(expected: &Plan<'_>, allowance: u32, fail: usize) -> (Result<usize>, us
 
 #[test]
 fn every_cutoff_and_failed_allocation_permits_exact_retry() {
-    for source in [UNIT, POLY, INIT, ORDER, &tests::doubling(12)] {
+    for source in [UNIT, POLY, INIT, ORDER, ARITHMETIC, &tests::doubling(12)] {
         for planner in PLANNERS {
             let mut work = u32::MAX;
             let analysis = analyze_with_planning(source, 1, &mut work, planner).unwrap();
@@ -109,6 +112,7 @@ fn independently_exhaust_each_storage_and_expansion_bound() {
     );
     for (source, bodies, calls, pending) in [
         (ORDER, 4, 3, 5),
+        (ARITHMETIC, 2, 4, 8),
         (&tests::doubling(12), 14, 25, 4),
         (&stacked, 2, 1024, 1025),
     ] {
@@ -198,4 +202,126 @@ fn depth_and_runtime_expansion_do_not_expand_the_native_stack_or_inline_calls() 
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn arithmetic_inconsistent_operands_and_ranges_are_not_unsupported() {
+    let source = "let _ = () let main () = let _ = 1 + 2 + 3 in ()";
+    for planner in PLANNERS {
+        let a = analyze_with_planning(source, 1, &mut 4096, planner).unwrap();
+        let mut ir = Program::build(&a, &mut 4096).unwrap();
+        let unit = Id(ir
+            .nodes
+            .iter()
+            .position(|n| matches!(n.op, Op::Unit))
+            .unwrap());
+        let build = |ir: &Program<'_>| Plan::build(ir, &mut 4096, Limits::default()).err();
+        let rhs = ir.steps[0].right;
+        for bad in [
+            None,
+            Some(unit),
+            Some(ir.steps[0].owner),
+            Some(Id(usize::MAX)),
+        ] {
+            ir.steps[0].right = bad;
+            assert_eq!(build(&ir), Some(Failure::InconsistentAnalysis));
+        }
+        ir.steps[0].right = rhs;
+        let owner = ir.steps[0].owner.0;
+        let Op::Arithmetic { first, start, end } = ir.nodes[owner].op else {
+            panic!()
+        };
+        for (first, start, end) in [
+            (first, start + 1, end),
+            (first, start, end - 1),
+            (first, start, usize::MAX),
+            (first, end, end),
+            (unit, start, end),
+        ] {
+            ir.nodes[owner].op = Op::Arithmetic { first, start, end };
+            assert_eq!(build(&ir), Some(Failure::InconsistentAnalysis));
+        }
+    }
+}
+
+#[test]
+fn arithmetic_flat_work_and_nested_pending_depth() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(measure_arithmetic)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn measure_arithmetic() {
+    use crate::ir::faults::PEAK;
+    println!(
+        "node={} step={} task={} action={} body={}",
+        size_of::<Node>(),
+        size_of::<Step>(),
+        size_of::<Task>(),
+        size_of::<Action>(),
+        size_of::<Body>()
+    );
+    let expr = |s: String| format!("let main () = let _ = {s} in ()");
+    for (name, src, n) in [
+        ("unit", UNIT.to_owned(), 0),
+        ("calls", ARITHMETIC.to_owned(), 5),
+        ("sum64", expr("0".to_owned() + &" + 1".repeat(64)), 64),
+        ("sum512", expr("0".to_owned() + &" + 1".repeat(512)), 512),
+        ("sum4096", expr("0".to_owned() + &" + 1".repeat(4096)), 4096),
+        ("neg4096", expr("-".repeat(4096) + "(1)"), 4096),
+        (
+            "nested2048",
+            expr("1 + (".repeat(2048) + "1" + &")".repeat(2048)),
+            2048,
+        ),
+    ] {
+        for planner in PLANNERS {
+            let mut work = u32::MAX;
+            DELTA.set(0);
+            PEAK.set(0);
+            TRIAL.set(Some((0, 0)));
+            let a = analyze_with_planning(&src, 1, &mut work, planner).unwrap();
+            let checked = DELTA.get();
+            let check_work = u32::MAX - work;
+            let before = work;
+            let ir = Program::build(&a, &mut work).unwrap();
+            let built = DELTA.get();
+            let ir_work = before - work;
+            let before = work;
+            let p = Plan::build(&ir, &mut work, Limits::default()).unwrap();
+            let total = DELTA.get();
+            TRIAL.set(None);
+            assert_eq!(ir.steps.len(), n);
+            assert_eq!(
+                p.ops
+                    .iter()
+                    .filter(|a| matches!(a, Action::Arithmetic(_)))
+                    .count(),
+                n
+            );
+            if name.starts_with("sum") {
+                assert_eq!(p.usage.peak_pending, 5);
+                assert_eq!(p.ops.len(), 4 + 3 * n);
+            } else if name == "nested2048" {
+                assert_eq!(p.usage.peak_pending, n + 3);
+            }
+            println!(
+                "{planner:?} {name} steps={n} capacity={} bodies={} ops={} pending={} \
+                    check_work={check_work} ir_work={ir_work} plan_work={} checked={checked} \
+                    ir={} plan={} total={total} requested={} peak={}",
+                ir.steps.capacity(),
+                p.bodies.len(),
+                p.ops.len(),
+                p.usage.peak_pending,
+                before - work,
+                built - checked,
+                total - built,
+                p.usage.requested,
+                PEAK.get()
+            );
+        }
+    }
 }

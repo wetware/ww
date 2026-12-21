@@ -432,3 +432,23 @@ fn emission_stays_iterative_and_keeps_function_boundaries() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn arithmetic_stops_before_emission_even_in_dormant_bodies() {
+    for planner in [Full, Guarded] {
+        for (src, rejected) in [
+            ("let main () = let _ = 1 + 1 in ()", "1 + 1"),
+            ("let neg x = -x let main () = ()", "-x"),
+            ("let main () = let _ = 1 + 2 - 3 in ()", "1 + 2 - 3"),
+        ] {
+            let a = analyze_with_planning(src, 19, &mut 4096, planner).unwrap();
+            let Err(Failure::Ir(IrFailure::Unsupported(site))) =
+                core_wat(&a, &mut 4096, SpecializationLimits::default(), LIMITS)
+            else {
+                panic!("expected arithmetic rejection")
+            };
+            assert_eq!(site.source, 19);
+            assert_eq!(&src[site.span], rejected);
+        }
+    }
+}

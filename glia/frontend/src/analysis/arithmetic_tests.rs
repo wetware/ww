@@ -4,8 +4,7 @@ use crate::{
     types::{JoinSource, Shape},
 };
 
-#[path = "../../tests/fixtures/arithmetic_cases.rs"]
-mod cases;
+use crate::arithmetic_cases as cases;
 
 #[test]
 fn complete_steps_without_allocation_or_foreign_handles() {

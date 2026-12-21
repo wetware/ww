@@ -60,6 +60,13 @@ pub fn core_wat(
     limits: Limits,
 ) -> std::result::Result<String, Failure> {
     let ir = Program::build(analysis, work).map_err(Failure::Ir)?;
+    // Until the emitter supports arithmetic, reject even dormant bodies.
+    if let Some(step) = ir.steps.first() {
+        return Err(Failure::Ir(IrFailure::Unsupported(crate::types::Origin {
+            source: ir.revision,
+            span: ir.node(step.owner).span.clone(),
+        })));
+    }
     let plan = Plan::build(&ir, work, specialization).map_err(Failure::Specialization)?;
     emit(&plan, work, limits).map_err(Failure::Emission)
 }

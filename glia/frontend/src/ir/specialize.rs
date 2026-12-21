@@ -1,6 +1,6 @@
 //! A program-local plan for closed unary calls. Code is shared, values are
 //! evaluated at their source sites. No instruction here depends on a Wasm ABI.
-use super::{Definition, Id, Initializer, Node, Op, Program};
+use super::{ArithmeticOperator, Definition, Id, Initializer, Node, Op, Program, Step};
 use crate::types::{BindingId, Error, Instance, Origin, Row, RowExpr, Shape, Slot, Ty};
 use crate::Span;
 use std::ops::Range;
@@ -60,6 +60,10 @@ pub(crate) enum Action<'p> {
     Value(&'p Node<'p>, Scalar),
     /// Consume the initializer result, storing it once unless discarded.
     Bind(&'p Definition, Scalar),
+    /// Suspend one i32 while evaluating this step's right operand.
+    BeginRhs(&'p Step),
+    /// Apply wrapping negation or combine with the matching suspended i32.
+    Arithmetic(&'p Step),
     /// Consume one argument and push one result. Preserve the actual use
     /// (possibly an alias) and the original call's effect occurrence.
     Call {
@@ -106,6 +110,8 @@ enum Binding<'p> {
 
 enum Task<'p> {
     Eval(Id),
+    Step(&'p [Step]),
+    Combine(&'p Step),
     Bind(&'p Definition),
     Call(&'p Node<'p>, &'p Instance),
 }
@@ -339,7 +345,9 @@ impl<'p> Builder<'p, '_> {
         while let Some(task) = self.tasks.pop() {
             self.budget.charge(1)?;
             match task {
-                Task::Eval(id) => self.eval(self.program.node(id))?,
+                Task::Eval(id) => self.eval(id)?,
+                Task::Step(steps) => self.step(steps)?,
+                Task::Combine(step) => self.emit(Action::Arithmetic(step))?,
                 Task::Bind(def) => {
                     let value = self.program.node(def.body);
                     let scalar = self.scalar(value.judgment.ty, &value.span)?;
@@ -353,7 +361,43 @@ impl<'p> Builder<'p, '_> {
         Ok(())
     }
 
-    fn eval(&mut self, node: &'p Node<'p>) -> Result<()> {
+    fn operand(&mut self, owner: Id, id: Id) -> Result<()> {
+        // The append-only arena places every child before its parent.
+        if id.0 >= owner.0 {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        let node = self
+            .program
+            .nodes
+            .get(id.0)
+            .ok_or(Failure::InconsistentAnalysis)?;
+        if self.scalar(node.judgment.ty, &node.span)? != Scalar::I32 {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        self.schedule(Task::Eval(id))
+    }
+
+    fn step(&mut self, steps: &'p [Step]) -> Result<()> {
+        let (step, rest) = steps.split_first().ok_or(Failure::InconsistentAnalysis)?;
+        self.pure(step.result.evaluation, &step.span)?;
+        // Keep only one cursor for the remaining flat chain. The LIFO runs
+        // the whole RHS, then combines, before resuming the cursor.
+        if !rest.is_empty() {
+            self.schedule(Task::Step(rest))?;
+        }
+        match (step.operator, step.right) {
+            (ArithmeticOperator::Negate, None) => self.emit(Action::Arithmetic(step)),
+            (ArithmeticOperator::Infix(_), Some(rhs)) => {
+                self.emit(Action::BeginRhs(step))?;
+                self.schedule(Task::Combine(step))?;
+                self.operand(step.owner, rhs)
+            }
+            _ => Err(Failure::InconsistentAnalysis),
+        }
+    }
+
+    fn eval(&mut self, id: Id) -> Result<()> {
+        let node = self.program.node(id);
         self.pure(node.judgment.evaluation, &node.span)?;
         match node.op {
             Op::Unit | Op::Integer(_) | Op::Reference(_) => {
@@ -368,6 +412,26 @@ impl<'p> Builder<'p, '_> {
                 self.emit(Action::Value(node, scalar))
             }
             Op::Group(child) => self.schedule(Task::Eval(child)),
+            Op::Arithmetic { first, start, end } => {
+                let steps = self
+                    .program
+                    .steps
+                    .get(start..end)
+                    .ok_or(Failure::InconsistentAnalysis)?;
+                let last = steps.last().ok_or(Failure::InconsistentAnalysis)?;
+                // Construction checks the common i32 handle at every step.
+                if steps[0].owner != id
+                    || last.owner != id
+                    || last.result != node.judgment
+                    || (start > 0 && self.program.steps[start - 1].owner == id)
+                    || self.program.steps.get(end).is_some_and(|s| s.owner == id)
+                    || self.scalar(node.judgment.ty, &node.span)? != Scalar::I32
+                {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                self.schedule(Task::Step(steps))?;
+                self.operand(id, first)
+            }
             Op::Let(local, tail) => {
                 self.schedule(Task::Eval(tail))?;
                 self.define(self.program.local(local))
