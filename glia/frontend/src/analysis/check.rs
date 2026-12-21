@@ -36,6 +36,7 @@ enum Rhs<'f> {
 enum Task<'f> {
     Eval(Expr<'f>, Scope, Position),
     Group(Expr<'f>, Expr<'f>),
+    Pair(Expr<'f>),
     Apply(Expr<'f>, usize),
     Arithmetic(Expr<'f>),
     Infix {
@@ -141,6 +142,15 @@ pub(super) fn command(
 }
 
 impl Fact {
+    // Eligibility is syntactic. In particular a pure application can still
+    // carry a weak variable shared by every subsequent use of its result.
+    fn nonexpansive(&self) -> bool {
+        matches!(
+            self.detail,
+            Detail::Atom | Detail::Literal(_) | Detail::NonexpansiveProduct
+        )
+    }
+
     fn new(scope: Scope, ty: Ty, effect: impl Into<JoinOperand>) -> Self {
         let effect = effect.into();
         Self {
@@ -386,9 +396,12 @@ impl<'f> Checker<'_, 'f, '_> {
                 (id, BindingKind::Function { parameters }, body.effect)
             }
             Rhs::Value(mark) => {
-                let id = self
-                    .tx
-                    .freeze(mark, Initializer::Other, body.judgment, site)?;
+                let kind = if matches!(body.detail, Detail::NonexpansiveProduct) {
+                    Initializer::NonexpansiveProduct
+                } else {
+                    Initializer::Other
+                };
+                let id = self.tx.freeze(mark, kind, body.judgment, site)?;
                 (id, BindingKind::Value, body.effect)
             }
             Rhs::Alias(name) => {
@@ -453,6 +466,17 @@ impl<'f> Checker<'_, 'f, '_> {
                         push(&mut self.tasks, Task::Eval(child, scope, position))?;
                         return Ok(());
                     }
+                    Expression::Pair(left, right) => {
+                        // LIFO. Both fields see the same incoming scope. The
+                        // parent join supplies the endpoint of a pinned body.
+                        push(&mut self.tasks, Task::Pair(expr))?;
+                        push(
+                            &mut self.tasks,
+                            Task::Eval(right, scope, Position::Ordinary),
+                        )?;
+                        push(&mut self.tasks, Task::Eval(left, scope, Position::Ordinary))?;
+                        return Ok(());
+                    }
                     Expression::Func(params, body) => {
                         let mut inner = scope;
                         let parameters = self.parameters(params, &mut inner)?;
@@ -506,17 +530,36 @@ impl<'f> Checker<'_, 'f, '_> {
                     }
                     _ => return Err(Problem::Unsupported),
                 };
-                (expr, self.leaf(expr, fact, position)?)
+                // Only unit, integer literals and resolved names finish here.
+                let mut atom = self.leaf(expr, fact, position)?;
+                atom.detail = Detail::Atom;
+                (expr, atom)
             }
             Task::Group(expr, child) => {
                 let child = self.fact(child);
                 let mut group = Fact::new(child.scope, child.judgment.ty, child.effect);
                 // Parentheses preserve the callee occurrence without creating a use.
                 group.reference = child.reference;
-                if let Detail::Literal(_) = child.detail {
+                if child.nonexpansive() {
                     group.detail = child.detail;
                 }
                 (expr, group)
+            }
+            Task::Pair(expr) => {
+                let Expression::Pair(left, right) = expr.kind() else {
+                    unreachable!()
+                };
+                let (left, right) = (self.fact(left), self.fact(right));
+                *self.span = expr.span();
+                let ty = self
+                    .tx
+                    .alloc(Shape::Pair(left.judgment.ty, right.judgment.ty))?;
+                let effect = self.join(left.effect, right.effect, self.origin(expr.span()))?;
+                let mut fact = Fact::new(left.scope, ty, effect);
+                if left.nonexpansive() && right.nonexpansive() {
+                    fact.detail = Detail::NonexpansiveProduct;
+                }
+                (expr, fact)
             }
             Task::Let(expr, tail, id, initializer) => {
                 let tail = self.fact(tail);

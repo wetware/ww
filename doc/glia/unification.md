@@ -117,9 +117,9 @@ test. These comparisons do not measure execution of source products.
 
 ### Downstream contract for later checkpoints
 
-This checkpoint changes the graph API only. Source construction and
-nonexpansive product generalization belong to 2d.6a.2. The agreed
-`Analysis::pair` observation will retain both original field expressions,
+Checkpoint 2d.6a.1 changed the graph API. [Checkpoint 2d.6a.2](source-analysis.md#ordered-products-2d6a2)
+adds source construction and nonexpansive product generalization.
+`Analysis::pair` retains both original field expressions,
 their judgments, ordered `JoinOperand` occurrences even for equal rows,
 and the enclosing judgment and span.
 

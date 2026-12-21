@@ -3,6 +3,8 @@
 mod arithmetic_cases;
 #[path = "../glia/frontend/tests/fixtures/operation_cases.rs"]
 mod operation_cases;
+#[path = "../glia/frontend/tests/fixtures/pair_cases.rs"]
+mod pair_cases;
 #[path = "../glia/frontend/tests/fixtures/purity_cases.rs"]
 mod purity_cases;
 #[path = "glia/retention_cases.rs"]
@@ -278,7 +280,7 @@ async fn parser_cell() {
             "let bad f = let _ = f 42 in f () let main () = ()",
             "mismatch",
         ),
-        ("source-pair", "let main () = (1, 2)", "unsupported"),
+        ("source-pair", "let main () = (1, 2)", "mismatch"),
     ] {
         for mode in *b"RS" {
             run(case, mode, src, expected).await;
@@ -295,6 +297,12 @@ async fn parser_cell() {
         let input = format!("pure-{name}\0{}\0{command}", purity_cases::PRELUDE);
         for mode in *b"KL" {
             run(&format!("source-pure-{name}"), mode, &input, expected).await;
+        }
+    }
+    for (name, command, expected) in pair_cases::cases() {
+        let input = format!("pair-{name}\0{}\0{command}", pair_cases::PRELUDE);
+        for mode in *b"KL" {
+            run(&format!("source-pair-{name}"), mode, &input, expected).await;
         }
     }
     for (name, command, expected) in arithmetic_cases::cases() {
