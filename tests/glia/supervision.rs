@@ -19,6 +19,8 @@ use tokio::sync::{oneshot, watch, Semaphore};
 use tokio_util::sync::CancellationToken;
 use ww::system_capnp::{executor, process};
 
+#[path = "acceptance.rs"]
+mod acceptance;
 #[path = "cleanup_tests.rs"]
 mod cleanup_tests;
 pub(super) use cleanup_tests::cleanup_faults;
@@ -47,7 +49,7 @@ pub(super) enum Cause {
 
 #[derive(Default)]
 pub(super) struct Build {
-    pub(super) cause: Cell<Option<Cause>>,
+    decision: acceptance::Decision,
     stopped: CancellationToken,
     unused: RefCell<Vec<Ticket>>,
     closed: Cell<bool>,
@@ -120,17 +122,20 @@ impl Build {
     }
 
     pub(super) fn stop(&self, cause: Cause) {
-        if self.cause.get().is_none() {
-            self.cause.set(Some(cause));
-            self.close();
-            // Capture reachable controls before waking any transfer that
-            // might release the last owner. Never await an acknowledgement here.
-            let controls = self.controls.borrow().clone();
-            for entry in controls.into_iter().filter_map(|weak| weak.upgrade()) {
-                entry.interrupt();
-            }
-            self.stopped.cancel();
+        if self.decision.reject(cause) {
+            self.interrupt();
         }
+    }
+
+    fn interrupt(&self) {
+        self.close();
+        // Capture reachable controls before waking any transfer that
+        // might release the last owner. Never await an acknowledgement here.
+        let controls = self.controls.borrow().clone();
+        for entry in controls.into_iter().filter_map(|weak| weak.upgrade()) {
+            entry.interrupt();
+        }
+        self.stopped.cancel();
     }
 
     pub(super) async fn stopped(&self) {
@@ -351,7 +356,7 @@ impl Observation {
                 result = ack => result.is_ok(),
                 _ = self.build.stopped() => false,
             };
-        if !delivered || self.build.cause.get().is_some() {
+        if !delivered || self.build.cause().is_some() {
             self.interrupt();
         }
         drop(owner);
@@ -371,7 +376,11 @@ impl Observation {
             _ = interrupted => wait.await,
             result = &mut wait => result,
         };
-        let exit = result.and_then(|r| Ok(r.get()?.get_exit_code()));
+        let exit = if pause(&self.build.barrier, ticket.role(), Boundary::PrivateWait).await {
+            result.and_then(|r| Ok(r.get()?.get_exit_code()))
+        } else {
+            Err(capnp::Error::disconnected("lost private wait".into()))
+        };
         if exit.is_err() {
             // A failed private wait can itself be the first fault. The
             // Process may still be running. Signal it while control exists.
@@ -416,6 +425,7 @@ pub(super) enum Boundary {
     ReadDiagnostic,
     OutputEof,
     Wait,
+    PrivateWait,
     BeforeDispatch,
     AfterDispatch,
     BeforeReply,

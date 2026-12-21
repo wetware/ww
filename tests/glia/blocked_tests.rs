@@ -120,7 +120,7 @@ impl Admitted<'_> {
             } else {
                 drop(release);
                 assert!(invocation.await.is_err());
-                assert_eq!(trace.build.cause.get(), Some(Cause::OperationFailed));
+                assert_eq!(trace.build.cause(), Some(Cause::OperationFailed));
             }
         }
         Ok(())
@@ -138,7 +138,7 @@ impl Admitted<'_> {
             result = &mut invoke => panic!("missing blocked stage: {result:?}"),
         }
         assert!(invoke.await.is_err());
-        assert_eq!(trace.build.cause.get(), Some(Cause::StageFailed));
+        assert_eq!(trace.build.cause(), Some(Cause::StageFailed));
         assert_eq!(trace.exits().await?, [137, 1]);
         assert!(trace.observations.borrow()[0].requested());
         assert!(!release.is_closed());
@@ -169,7 +169,7 @@ impl Admitted<'_> {
             _ = &mut call => panic!("missing child graft"),
         }
         drop(call);
-        assert_eq!(trace.build.cause.get(), Some(Cause::CallerLost));
+        assert_eq!(trace.build.cause(), Some(Cause::CallerLost));
         assert!(trace.launches.borrow().is_empty());
         assert_eq!(pool.available(), 5);
         assert_eq!(budget.available_permits(), initial - 1);
@@ -198,7 +198,7 @@ impl Admitted<'_> {
         assert_eq!(status, 0);
         assert_eq!(bytes, wat::parse_bytes(WAT)?.as_ref());
         assert_eq!(trace.exits().await?, [0, 0, 0]);
-        assert!(trace.build.cause.get().is_none());
+        assert!(trace.build.cause().is_none());
         assert!(trace.observations.borrow().iter().all(|e| !e.requested()));
         Ok(())
     }
@@ -228,11 +228,11 @@ impl Admitted<'_> {
         let driver = trace.observations.borrow().first().cloned();
         if at == Boundary::Write && role == Role::Driver {
             drop(invoke);
-            assert_eq!(trace.build.cause.get(), Some(Cause::CallerLost));
+            assert_eq!(trace.build.cause(), Some(Cause::CallerLost));
         } else {
             trace.build.stop(Cause::Cancelled);
             assert!(invoke.await.is_err());
-            assert_eq!(trace.build.cause.get(), Some(Cause::Cancelled));
+            assert_eq!(trace.build.cause(), Some(Cause::Cancelled));
         }
         if let Some(driver) = driver {
             assert!(driver.requested(), "{role:?} {at:?}");
@@ -251,7 +251,7 @@ impl Admitted<'_> {
             let other = sibling.begin()?;
             assert_eq!(other.invoke(WAT, false).await?.0, 0);
             assert_eq!(other.trace().exits().await?, [0, 0]);
-            assert_eq!(other.trace().build.cause.get(), None);
+            assert_eq!(other.trace().build.cause(), None);
         }
         release.send(()).unwrap();
         pool.drained().await;
@@ -286,7 +286,7 @@ impl Admitted<'_> {
         }
         for trace in [a.trace(), b.trace()] {
             trace.build.stopped().await;
-            assert_eq!(trace.build.cause.get(), Some(Cause::Retired));
+            assert_eq!(trace.build.cause(), Some(Cause::Retired));
             assert!(trace.latest(Role::Driver).requested());
             assert_eq!(trace.exits().await?, [137]);
         }
@@ -300,7 +300,7 @@ impl Admitted<'_> {
         release_a.send(()).unwrap();
         release_b.send(()).unwrap();
         pool.drained().await;
-        assert_eq!(next.trace().build.cause.get(), None);
+        assert_eq!(next.trace().build.cause(), None);
         Ok(())
     }
 }

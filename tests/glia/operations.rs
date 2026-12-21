@@ -1,5 +1,6 @@
 //! Post-claim RPCs can outlive an interrupted launch or pipe consumer.
 //! Keep their observers bounded independently of launch and cleanup slots.
+use super::acceptance::Event;
 use super::{pause, stopped, Boundary, Build, Cause, Role};
 use std::{cell::OnceCell, future::Future, rc::Rc};
 use tokio::sync::OwnedSemaphorePermit;
@@ -124,6 +125,8 @@ impl process::Server for Owner {
         _: process::StdinParams,
         mut results: process::StdinResults,
     ) -> capnp::Result<()> {
+        self.build
+            .record(self.role, Event::Lookup(Boundary::Stdin))?;
         let reply = self
             .build
             .operation(self.role, Boundary::Stdin, || {
@@ -141,6 +144,8 @@ impl process::Server for Owner {
         _: process::StdoutParams,
         mut results: process::StdoutResults,
     ) -> capnp::Result<()> {
+        self.build
+            .record(self.role, Event::Lookup(Boundary::Stdout))?;
         let reply = self
             .build
             .operation(self.role, Boundary::Stdout, || {
@@ -158,6 +163,8 @@ impl process::Server for Owner {
         _: process::StderrParams,
         mut results: process::StderrResults,
     ) -> capnp::Result<()> {
+        self.build
+            .record(self.role, Event::Lookup(Boundary::Stderr))?;
         let reply = self
             .build
             .operation(self.role, Boundary::Stderr, || {
@@ -177,12 +184,14 @@ impl process::Server for Owner {
     ) -> capnp::Result<()> {
         let build = self.build.clone();
         let role = self.role;
+        build.record(role, Event::Waiting)?;
         let reply = build
             .operation(role, Boundary::Wait, move || {
                 self.process.wait_request().send().promise
             })
             .await?;
-        results.set(reply.get()?)
+        results.set(reply.get()?)?;
+        build.record(role, Event::Waited(reply.get()?.get_exit_code()))
     }
 }
 
@@ -204,6 +213,7 @@ impl byte_stream::Server for Stream {
         } else {
             Boundary::ReadOutput
         };
+        self.build.record(self.role, Event::Reading(self.pipe))?;
         let mut request = self.stream.read_request();
         request.set(params.get()?)?;
         let reply = self
@@ -218,7 +228,9 @@ impl byte_stream::Server for Stream {
                 _ = pause(&self.build.barrier, self.role, Boundary::OutputEof) => (),
             }
         }
-        results.set(chunk)
+        results.set(chunk)?;
+        self.build
+            .record(self.role, Event::Read(self.pipe, chunk.get_data()?))
     }
 
     async fn write(
@@ -226,12 +238,13 @@ impl byte_stream::Server for Stream {
         params: byte_stream::WriteParams,
         _: byte_stream::WriteResults,
     ) -> capnp::Result<()> {
+        self.build.record(self.role, Event::Writing(self.pipe))?;
         let mut request = self.stream.write_request();
         request.set(params.get()?)?;
         self.build
             .operation(self.role, Boundary::Write, || request.send().promise)
             .await?;
-        Ok(())
+        self.build.record(self.role, Event::Written)
     }
 
     async fn close(
@@ -239,11 +252,12 @@ impl byte_stream::Server for Stream {
         _: byte_stream::CloseParams,
         _: byte_stream::CloseResults,
     ) -> capnp::Result<()> {
+        self.build.record(self.role, Event::Writing(self.pipe))?;
         self.build
             .operation(self.role, Boundary::Close, || {
                 self.stream.close_request().send().promise
             })
             .await?;
-        Ok(())
+        self.build.record(self.role, Event::Closed)
     }
 }

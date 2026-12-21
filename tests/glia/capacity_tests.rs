@@ -214,7 +214,7 @@ impl Admitted<'_> {
         drop(child);
         assert_eq!(observation.cleanup().await, Cleanup::Confirmed(137));
         assert!(observation.request_termination().is_none());
-        assert_eq!(trace.build.cause.get(), Some(Cause::StageFailed));
+        assert_eq!(trace.build.cause(), Some(Cause::StageFailed));
         assert!(again.spawn_request().send().promise.await.is_err());
         assert_eq!(trace.launches.borrow().len(), 1);
         assert_eq!(pool.available(), 5);
@@ -256,7 +256,7 @@ impl Admitted<'_> {
         release.send(()).unwrap();
         old.assert_late().await;
         assert_eq!(pool.available(), 1);
-        assert_eq!(trace.build.cause.get(), Some(Cause::Retired));
+        assert_eq!(trace.build.cause(), Some(Cause::Retired));
         assert_eq!(next.invoke(WAT, false).await?.0, 0);
         assert_eq!(next.trace().exits().await?, [0, 0]);
         assert_eq!(pool.available(), 3);

@@ -585,7 +585,7 @@ pub(super) async fn controlled_launches(pool: &Pool) -> Result<()> {
     let (shutdown, stop) = watch::channel(());
     let service = tokio::task::spawn_blocking(move || CompilationService { request_rx }.run(stop));
     let exercise = async {
-        let bind = |rx| {
+        let bind = |pool: &Pool, rx| {
             Generation::bind(
                 pool,
                 rx,
@@ -594,6 +594,8 @@ pub(super) async fn controlled_launches(pool: &Pool) -> Result<()> {
                 compile.clone(),
             )
         };
+        Generation::acceptance_controls(pool, epoch(), &bind, grant, &release, read).await?;
+        let bind = |rx| bind(pool, rx);
         let (tx, rx) = watch::channel(epoch());
         let generation = bind(rx)?;
         let source = grant(&generation, Mode::Source);
