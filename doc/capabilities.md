@@ -81,7 +81,8 @@ client.
 ## Topic capability contract
 
 [`topic.capnp`](../capnp/topic.capnp) defines the shared RPC contract.
-The bindings provide no concrete Topic server or bootstrap grant. A trusted
+[`rpc::topic::InMemoryTopic`](../crates/rpc/src/topic.rs) implements
+`Topic(Payload)` on a Tokio `LocalSet`. No bootstrap grant exists. A trusted
 provisioner must delegate a preconfigured capability to a Cell. The reference
 determines authority. `Topic.name()` returns an immutable description. Two
 topics can share a name and a receive type while remaining independently
@@ -130,6 +131,44 @@ must remove affected registrations, discard queued messages, wake idle or
 blocked workers and release pending delivery work. A callback already in
 progress may finish. Its completion cannot restart delivery.
 
+### In-memory limits and ownership
+
+The owner supplies `TopicLimits` for one instance. All grants on that
+instance share the admission counter and registration budget. Rejected calls
+consume no quota. A publication with zero subscribers consumes one admission.
+
+The server admits at most `R = publications_per_second` messages in each
+fixed one-second window starting at construction. **Any rolling second can
+contain up to `2 × R` admissions.** For example, with `R = 2`, two admissions
+at 999 ms and two at 1,000 ms are valid. The counter limits accepted
+publications. It does not smooth bursts or limit attempted RPCs.
+
+With `N = registrations`, the following bounds apply across all grants,
+including workers still exiting after cancellation or revocation.
+
+| Resource | Maximum per Topic |
+| --- | --- |
+| Delivery workers | `N` |
+| Queued messages, including empty messages | `N × queue_messages` |
+| Queued payload bytes | `N × queue_bytes` |
+| Outstanding callback waits | `N` |
+| Payload bytes in outstanding callbacks | `N × payload_bytes` |
+
+The server shares one payload copy among receiving FIFOs. Each FIFO charges
+the full length and evicts its oldest queued messages until both limits
+permit insertion. These bounds describe logical delivery work. They exclude
+incoming requests, transient copies, retained client references, allocator
+overhead, transport buffers and work continuing at the consumer.
+
+`publisher()`, `subscriber()` and `combined()` each return a client and a
+separate `Revoker`. Calling `revoke()` stops all subscriptions on that grant.
+Callback failure ends only the affected registration. Explicit cancellation
+removes the registration from fan-out before replying. Its worker still
+counts toward the registration limit until it exits. Dropping the owner
+requests shutdown. Await `shutdown()` to join all workers while the
+`LocalSet` is running. Retained grants hold weak references to the Topic
+state. Old handles cannot cancel a replacement registration.
+
 The [experimental fixture](../tests/fixtures/topic/README.md) retains its
 streaming publisher and separate wire IDs. Its callback measurements do
 not measure acknowledged publication.
@@ -169,7 +208,7 @@ Decode the multihash and tagged Ed25519 protobuf, derive the ID again,
 and compare all 49 bytes. Reject other codes, lengths, domains, field
 orders, key types and trailing data.
 
-The first [golden vector](../crates/authority/src/user_id.rs) uses the
+The first [golden vector](../crates/user-id/src/lib.rs) uses the
 first Ed25519 public key from RFC 8032 §7.1. Both lines use hex.
 
 ```text
@@ -251,6 +290,23 @@ The existing PID0 initialization deadline bounds setup. PID0 retains the
 owning `Process` and observes `Process.wait` during registration and normal
 operation. Any exit, including status zero, or a failed wait stops PID0.
 Deployment retires the generation without automatically restarting the policy.
+
+#### Personal owner policy
+
+For development, `make owner-policy` builds the [Rust owner policy](../std/owner-policy/src/lib.rs)
+as `target/owner-policy.wasm`. The [stock PID0 tests](../tests/fixtures/policy-cell/README.md)
+mount this file at `/boot/auth.wasm`. The installed FHS remains unchanged.
+
+The principal uses the same persistent Ed25519 key for Host identity and
+Terminal login. The policy derives a PeerID from the verified login key and
+compares it with the Host `peerId` supplied by PID0. Only a match yields
+the canonical `UserId` and an owner session. The client's ephemeral transport
+PeerID plays no role in the decision. No enrollment file is required.
+
+The session carries Host peer metadata, `Stat`, available networking and
+routing capabilities, and `Authority.guard`. The policy omits `Identity`,
+`Runtime` and all extras, including registration and execution capabilities.
+Keep the persistent identity outside the image and all mounts.
 
 #### Stock delegation
 

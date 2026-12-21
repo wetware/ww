@@ -5,10 +5,10 @@ use std::{collections::HashMap, future::Future, rc::Rc};
 use auth::SigningDomain;
 use call_guard::{membrane_with_guarded_handoff, Policy};
 use ed25519_dalek::VerifyingKey;
+use user_id::valid_key;
 
 use crate::{
     system_capnp::{auth_policy, membrane},
-    user_id::valid_key,
     AuthPolicy, AuthenticatedIdentity, AuthorizationError, EpochGuard, LocalPolicyFuture,
     SessionGrant, SessionTemplate, TerminalServer, UserId,
 };

@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Add a personal owner policy for explicit development mounts. Stock PID0
+  can admit the Host principal through the user Terminal using the existing
+  identity. The session omits node signing, registration and execution.
+
 - Require PID0 to register a policy before the Host reports readiness when
   the effective FHS contains `/boot/auth.wasm`. The Host then gates the
   user Terminal and command listener on readiness. Each retains its own
@@ -256,6 +260,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   observe admission or rejection. Consumers acknowledge deliveries
   independently. The schema adds no bootstrap grant
   ([#1075](https://github.com/wetware/ww/issues/1075)).
+
+- Add a bounded in-memory `Topic(Payload)` server to `rpc`. Publishers
+  await admission only. Each subscriber has an independent queue and one
+  outstanding callback. Cancellation, revocation and epoch retirement
+  stop delivery ([#1075](https://github.com/wetware/ww/issues/1075)).
 
 - Add `AuthPolicy.authorize` and a typed `UserId` to the Cap’n Proto schema.
   A test PID0 launches a Rust policy Cell that issues live sessions. The

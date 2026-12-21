@@ -17,6 +17,7 @@ pub mod outbound;
 pub mod routing;
 pub mod stream_dialer;
 pub mod stream_listener;
+pub mod topic;
 pub mod user_terminal;
 pub mod vat_client;
 pub mod vat_dial;

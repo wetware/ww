@@ -153,7 +153,6 @@ pub mod issuer;
 mod kernel_ready;
 pub mod membrane;
 pub mod terminal;
-mod user_id;
 mod user_policy;
 
 pub use call_guard::{call_failure_code, stale_epoch_error, CallFailureCode};
