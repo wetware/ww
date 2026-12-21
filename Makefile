@@ -298,7 +298,12 @@ GLIA_P3_IMPORTS = $(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_ST
 GLIA_FIXTURE = $(P3_BUILD) --manifest tests/glia/stage/Cargo.toml \
 	--artifact glia_stage_fixture --target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT)
 
+GLIA_FRONTEND = $(P3_BUILD) --manifest glia/frontend-cell/Cargo.toml --artifact glia_frontend_cell \
+	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS)
+
 glia-stage-fixtures:
+	$(GLIA_FRONTEND) --name frontend --output target/glia/frontend.wasm
+	$(GLIA_FRONTEND) --features measure --name frontend-meter --output target/glia/frontend-meter.wasm
 	$(P3_BUILD) --manifest glia/assembler/Cargo.toml --artifact glia_assembler \
 		--target-dir $(P3_TARGET_DIR) --name assembler --output target/glia/assembler.wasm \
 		$(GLIA_P3_IMPORTS)

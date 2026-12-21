@@ -65,6 +65,26 @@ exactly-once effects before choosing a phrase boundary. Persistent ownership,
 captures, dynamic callbacks, operation imports and browser hosting remain
 outside this command API.
 
+## Frontend Cell
+
+The [ordinary WASI P3 command](../../glia/frontend-cell/src/lib.rs) reads
+one UTF-8 source file from stdin. It waits for successful stream completion,
+then calls `analysis::analyze` with revision 1 and an empty prelude.
+Checking and `core_wat` share a [10 million unit work allowance](../../glia/frontend-cell/src/profile.rs).
+Parser limits apply separately. The input reader uses fallible growth up
+to 1 MiB and a 16 KiB read buffer. The component declares a 128 MiB
+linear memory maximum.
+
+The frontend drops the source and analysis before transferring the owned
+WAT on stdout. Compiler rejection produces no stdout and sends a diagnostic
+of at most 1 KiB on stderr when available. Discard all bytes on a failed
+transfer, cancellation, unsuccessful exit or unconfirmed cleanup. A failed
+final flush can leave a complete module in the receiver's buffer.
+
+The frontend needs no tool grants. The [qualification harness](../../tests/glia/emission/qualification.rs)
+passes successful output to the existing driver fixture and assembler.
+The harness alone loads the generated command.
+
 ## Verification
 
 `cargo test --locked -p glia-frontend --lib ir::command` checks limits,
@@ -72,5 +92,13 @@ failure injection, retries and scaling. `make test-glia-stage` runs the
 [fixture matrix](../../tests/glia/emission/mod.rs) through the existing
 builder, assembler and Cells. The [oracle](../../tests/glia/emission/oracle.rs)
 checks actual arguments, results and event order in a separate test copy.
-The production artifact contains no probes. These tests run the emitter
-natively. They do not measure an integrated WASI P3 frontend.
+The production artifact contains no probes. Native compilation supplies
+the byte comparison. The frontend Cell supplies the WAT for execution.
+
+After building the fixtures, run
+`cargo test --locked -p ww --test glia_stage -- --include-ignored --nocapture`
+to see per-stage timings and fuel. The `exact` column distinguishes settled
+fuel totals from lower bounds. A separate `measure` build reports linear
+memory pages, peak simultaneously requested heap bytes and compiler work
+on stderr. The harness compares its WAT with the same native reference
+and excludes this replay from production timings.
