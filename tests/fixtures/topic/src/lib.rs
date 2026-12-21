@@ -17,10 +17,6 @@ pub mod lifecycle_capnp {
     include!(concat!(env!("OUT_DIR"), "/lifecycle_capnp.rs"));
 }
 
-pub mod datagram_capnp {
-    include!(concat!(env!("OUT_DIR"), "/datagram_capnp.rs"));
-}
-
 pub mod confinement;
 
 use capnp::capability::{FromClientHook, FromTypelessPipeline};
