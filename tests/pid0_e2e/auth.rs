@@ -3,7 +3,10 @@ use super::{policy_client::*, *};
 use anyhow::{bail, ensure, Context, Result};
 use authority::{auth_capnp::LoginStatus, call_failure_code, CallFailureCode};
 use futures::StreamExt;
-use libp2p::{swarm::SwarmEvent, Multiaddr, StreamProtocol, SwarmBuilder};
+use libp2p::{
+    swarm::{dial_opts::DialOpts, SwarmEvent},
+    Multiaddr, SwarmBuilder,
+};
 use rpc::vat_dial::{connect, VatDial};
 
 #[path = "owner.rs"]
@@ -33,14 +36,15 @@ fn mount_config(options: &mut NodeOptions, mode: &str) -> Result<tempfile::TempD
 }
 
 async fn terminal(control: &mut libp2p_stream::Control, peer: PeerId) -> Result<VatDial<Terminal>> {
-    let stream = control
-        .open_stream(peer, StreamProtocol::new(rpc::user_terminal::PROTOCOL))
-        .await?;
+    let stream = rpc::user_terminal::open(control, peer).await?;
     Ok(connect(stream))
 }
 
-fn client_swarm() -> Result<libp2p::Swarm<libp2p_stream::Behaviour>> {
-    Ok(SwarmBuilder::with_new_identity()
+async fn client_swarm(
+    address: Multiaddr,
+    pin: PeerId,
+) -> Result<libp2p::Swarm<libp2p_stream::Behaviour>> {
+    let mut swarm = SwarmBuilder::with_new_identity()
         .with_tokio()
         .with_tcp(
             Default::default(),
@@ -48,23 +52,29 @@ fn client_swarm() -> Result<libp2p::Swarm<libp2p_stream::Behaviour>> {
             libp2p::yamux::Config::default,
         )?
         .with_behaviour(|_| libp2p_stream::Behaviour::new())?
-        .build())
-}
-
-async fn exercise(address: Multiaddr, exit: bool) -> Result<()> {
-    let mut swarm = client_swarm()?;
-    let mut control = swarm.behaviour().new_control();
-    swarm.dial(address)?;
-    let peer = loop {
+        .build();
+    ensure!(*swarm.local_peer_id() != pin);
+    swarm.dial(DialOpts::peer_id(pin).addresses(vec![address]).build())?;
+    loop {
         match swarm.select_next_some().await {
-            SwarmEvent::ConnectionEstablished { peer_id, .. } => break peer_id,
+            SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                ensure!(peer_id == pin);
+                return Ok(swarm);
+            }
             SwarmEvent::OutgoingConnectionError { error, .. } => return Err(error.into()),
             _ => {}
         }
-    };
+    }
+}
+
+async fn exercise(address: Multiaddr, peer: PeerId, exit: bool) -> Result<()> {
+    let mut swarm = client_swarm(address, peer).await?;
+    let mut control = swarm.behaviour().new_control();
     let _driver = tokio::task::spawn_local(async move { while swarm.next().await.is_some() {} });
     let alice = terminal(&mut control, peer).await?;
-    let session = login(&alice.bootstrap, 3).await.expect("Alice admitted");
+    let session = login(&alice.bootstrap, peer, 3)
+        .await
+        .expect("Alice admitted");
     let writer = open(&session, true, &peer.to_bytes()).await?;
     ensure!(read(&writer).await? == 7);
     write(&writer, 41).await?;
@@ -74,7 +84,7 @@ async fn exercise(address: Multiaddr, exit: bool) -> Result<()> {
         // Bob triggers policy exit. Keep Alice's RPC and grant alive until
         // PID0 retires, even if Bob saw the denial before disconnection.
         let mut request = bob.bootstrap.login_request();
-        request.get().set_signer(signer(5));
+        request.get().set_signer(signer(peer, 5));
         if let Ok(response) = request.send().promise.await {
             ensure!(!response.get()?.has_session());
             ensure!(matches!(
@@ -85,7 +95,7 @@ async fn exercise(address: Multiaddr, exit: bool) -> Result<()> {
         let _ = alice.driver.await?;
         ensure!(read(&writer).await.is_err());
     } else {
-        let session = login(&bob.bootstrap, 5).await.expect("Bob admitted");
+        let session = login(&bob.bootstrap, peer, 5).await.expect("Bob admitted");
         let reader = open(&session, false, &peer.to_bytes()).await?;
         ensure!(read(&reader).await? == 41);
         assert_eq!(
@@ -95,7 +105,7 @@ async fn exercise(address: Multiaddr, exit: bool) -> Result<()> {
         ensure!(read(&writer).await? == 41);
         // The second credential for Alice resolves to the same writable grant.
         let alternate = terminal(&mut control, peer).await?;
-        let session = login(&alternate.bootstrap, 4)
+        let session = login(&alternate.bootstrap, peer, 4)
             .await
             .expect("Alice's second key");
         let second_writer = open(&session, true, &peer.to_bytes()).await?;
@@ -104,7 +114,7 @@ async fn exercise(address: Multiaddr, exit: bool) -> Result<()> {
 
         let unknown = terminal(&mut control, peer).await?;
         assert_eq!(
-            login(&unknown.bootstrap, 9).await.err(),
+            login(&unknown.bootstrap, peer, 9).await.err(),
             Some(LoginStatus::Denied)
         );
     }
@@ -117,6 +127,12 @@ async fn run(mode: &str) -> Result<()> {
     let home = tempfile::tempdir()?;
     let admin = unused_addr().await;
     let mut options = policy_options()?;
+    let host = ww::keys::generate()?;
+    ww::keys::save(&host, &home.path().join(".ww/identity"))?;
+    let pin = ww::keys::to_libp2p(&host)?.public().to_peer_id();
+    options.insecure_ephemeral = false;
+    let listen = unused_addr().await;
+    options.listen_addr = Some(listen);
     let expected_exit = match mode {
         "exit" => Some(42),
         "exit-zero" => Some(0),
@@ -133,21 +149,10 @@ async fn run(mode: &str) -> Result<()> {
     if let Some(http) = options.http_addr {
         assert_status_route(&client, http, &node).await;
     }
-    let addresses = client
-        .get(format!("http://{admin}/host/addrs"))
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    let address = addresses
-        .lines()
-        .find(|addr| addr.starts_with("/ip4/127.0.0.1/tcp/"))
-        .context("Host TCP address")?
-        .parse()?;
+    let address = format!("/ip4/127.0.0.1/tcp/{}", listen.port()).parse()?;
     tokio::time::timeout(
         EXIT_TIMEOUT,
-        tokio::task::LocalSet::new().run_until(exercise(address, exit)),
+        tokio::task::LocalSet::new().run_until(exercise(address, pin, exit)),
     )
     .await
     .context("Terminal RPC timeout")

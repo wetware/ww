@@ -32,12 +32,7 @@ async fn connect(
     control: &mut libp2p_stream::Control,
     peer: libp2p::PeerId,
 ) -> Result<(ManagedRpc, Terminal)> {
-    let stream = control
-        .open_stream(
-            peer,
-            libp2p::StreamProtocol::new(rpc::user_terminal::PROTOCOL),
-        )
-        .await?;
+    let stream = rpc::user_terminal::open(control, peer).await?;
     let (reader, writer) = stream.split();
     let network = VatNetwork::new(reader, writer, Side::Client, Default::default());
     let mut system = ManagedRpcSystem::new(Box::new(network), None);
@@ -45,9 +40,9 @@ async fn connect(
     Ok((ManagedRpc::spawn(system), terminal))
 }
 
-async fn expect_no_grant(terminal: Terminal, seed: u8) -> Result<()> {
+async fn expect_no_grant(terminal: Terminal, peer: libp2p::PeerId, seed: u8) -> Result<()> {
     let mut request = terminal.login_request();
-    request.get().set_signer(acceptance::signer(seed));
+    request.get().set_signer(policy_client::signer(peer, seed));
     // The listener may close the stream before the denial reaches the peer.
     if let Ok(response) = request.send().promise.await {
         ensure!(!response.get()?.has_session());
@@ -69,17 +64,23 @@ async fn exercise_logins(mut server: Swarm<libp2p_stream::Behaviour>) -> Result<
     };
     let mut client = swarm();
     let mut control = client.behaviour().new_control();
-    client.dial(address)?;
+    client.dial(
+        libp2p::swarm::dial_opts::DialOpts::peer_id(peer)
+            .addresses(vec![address])
+            .build(),
+    )?;
     let mut drivers = tokio::task::JoinSet::new();
     drivers.spawn_local(async move { while server.next().await.is_some() {} });
     while !matches!(
         client.select_next_some().await,
-        SwarmEvent::ConnectionEstablished { .. }
+        SwarmEvent::ConnectionEstablished { peer_id, .. } if peer_id == peer
     ) {}
     drivers.spawn_local(async move { while client.next().await.is_some() {} });
 
     let (alice_rpc, alice) = connect(&mut control, peer).await?;
-    let session = acceptance::login(&alice, 3).await.expect("Alice admitted");
+    let session = policy_client::login(&alice, peer, 3)
+        .await
+        .expect("Alice admitted");
     let grant = session.graft_request().send().promise.await?;
     let stat = grant.get()?.get_stat()?;
     stat.snapshot_request().send().promise.await?;
@@ -96,7 +97,7 @@ async fn exercise_logins(mut server: Swarm<libp2p_stream::Behaviour>) -> Result<
     ensure!(leaf.read_request().send().promise.await?.get()?.get_value() == 7);
 
     let (pending_rpc, second) = connect(&mut control, peer).await?;
-    let pending = expect_no_grant(second, 4);
+    let pending = expect_no_grant(second, peer, 4);
     tokio::pin!(pending);
     tokio::select! {
         result = &mut pending => anyhow::bail!("second login finished before exit: {result:?}"),
@@ -108,7 +109,7 @@ async fn exercise_logins(mut server: Swarm<libp2p_stream::Behaviour>) -> Result<
         } => entered?,
     }
     let (bob_rpc, bob) = connect(&mut control, peer).await?;
-    expect_no_grant(bob, 5).await?;
+    expect_no_grant(bob, peer, 5).await?;
     pending.await?;
 
     // Keep the swarms and the original session alive. The Host must close

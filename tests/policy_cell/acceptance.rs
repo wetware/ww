@@ -1,7 +1,8 @@
-pub(super) use super::policy_client::{config, login, signer};
+pub(super) use super::policy_client::config;
 use super::{
     fixture_capnp::{delegate, leaf},
-    policy_client::{read, user, write},
+    fixture_host,
+    policy_client::{read, user, write, Terminal},
     Fixture,
 };
 use anyhow::{Context, Result};
@@ -44,8 +45,13 @@ impl auth_policy::Server for ExpectBinding {
     }
 }
 
+pub(super) async fn login(terminal: &Terminal, seed: u8) -> Result<membrane::Client, LoginStatus> {
+    super::policy_client::login(terminal, fixture_host(), seed).await
+}
+
 async fn bound_login(fixture: &Fixture, seed: u8, expected: UserId) -> Result<membrane::Client> {
     let terminal = capnp_rpc::new_client(TerminalServer::with_policy_cell(
+        fixture_host(),
         fixture.guard.clone(),
         capnp_rpc::new_client(ExpectBinding {
             policy: fixture.policy.clone(),
@@ -58,7 +64,7 @@ async fn bound_login(fixture: &Fixture, seed: u8, expected: UserId) -> Result<me
 }
 
 async fn open(session: &membrane::Client, stat: bool) -> Result<leaf::Client> {
-    super::policy_client::open(session, stat, &[1, 2, 3]).await
+    super::policy_client::open(session, stat, &fixture_host().to_bytes()).await
 }
 
 #[tokio::test]

@@ -140,6 +140,12 @@ impl Kernel {
     }
 }
 
+// The in-process PID0 and test client share a fixed, out-of-band Host pin.
+fn fixture_host() -> libp2p::PeerId {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    ww::keys::to_libp2p(&key).unwrap().public().to_peer_id()
+}
+
 struct Fixture {
     kernel: Kernel,
     epoch: watch::Sender<Epoch>,
@@ -225,7 +231,7 @@ impl Fixture {
         let rpc = rpc::graft::build_kernel_membrane_rpc(
             reader,
             writer,
-            rpc::NetworkState::from_peer_id(vec![1, 2, 3]),
+            rpc::NetworkState::from_peer_id(fixture_host().to_bytes()),
             tokio::sync::mpsc::channel(1).0,
             receiver,
             gate.clone(),
@@ -285,6 +291,7 @@ impl Fixture {
 
     fn terminal(&self) -> auth_capnp::terminal::Client<membrane::Owned> {
         capnp_rpc::new_client(TerminalServer::with_policy_cell(
+            fixture_host(),
             self.guard.clone(),
             self.policy.clone(),
         ))

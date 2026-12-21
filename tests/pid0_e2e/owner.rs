@@ -1,6 +1,6 @@
 //! Personal owner policy on a pinned loopback Host, without a command grant.
 use super::*;
-use libp2p::swarm::{dial_opts::DialOpts, DialError};
+use libp2p::swarm::DialError;
 use libp2p_stream::OpenStreamError;
 
 async fn probe(
@@ -9,27 +9,16 @@ async fn probe(
     credential: &SigningKey,
     presentations: &mut usize,
 ) -> Result<LoginStatus> {
-    let mut swarm = client_swarm()?;
-    let transport = *swarm.local_peer_id();
-    ensure!(transport != pin);
-    ensure!(transport != ww::keys::to_libp2p(credential)?.public().to_peer_id());
+    let mut swarm = client_swarm(address, pin).await?;
+    let key = ww::keys::to_libp2p(credential)?;
+    ensure!(*swarm.local_peer_id() != key.public().to_peer_id());
     let mut control = swarm.behaviour().new_control();
-    swarm.dial(DialOpts::peer_id(pin).addresses(vec![address]).build())?;
-    loop {
-        match swarm.select_next_some().await {
-            SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                ensure!(peer_id == pin);
-                break;
-            }
-            SwarmEvent::OutgoingConnectionError { error, .. } => return Err(error.into()),
-            _ => {}
-        }
-    }
-
     let login = async {
         let vat = terminal(&mut control, pin).await?;
         let mut request = vat.bootstrap.login_request();
-        request.get().set_signer(signer_for(credential));
+        request
+            .get()
+            .set_signer(authority::user_terminal_signer(&pin, key));
         // Count presentations, even if the remote Terminal never calls sign.
         *presentations += 1;
         let response = request.send().promise.await?;

@@ -12,6 +12,14 @@ fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
+fn credential(seed: u8) -> libp2p_identity::Keypair {
+    libp2p_identity::Keypair::ed25519_from_bytes([seed; 32]).unwrap()
+}
+
+pub(super) fn host() -> libp2p_identity::PeerId {
+    credential(77).public().to_peer_id()
+}
+
 fn user(seed: u8) -> UserId {
     UserId::from_public_key(&key(seed).verifying_key()).unwrap()
 }
@@ -63,6 +71,7 @@ fn terminal(
     grants: Vec<(UserId, &'static str)>,
 ) -> Terminal {
     capnp_rpc::new_client(TerminalServer::with_user_policy(
+        host(),
         guard(receiver),
         membrane_client(receiver.clone(), b"unused-template"),
         move |identity, _| {
@@ -86,7 +95,7 @@ async fn login(terminal: &Terminal, seed: u8) -> Result<membrane::Client, auth_c
     let mut request = terminal.login_request();
     request
         .get()
-        .set_signer(capnp_rpc::new_client(TestSigner::from_ed25519(&key(seed))));
+        .set_signer(crate::user_terminal_signer(&host(), credential(seed)));
     let response = request.send().promise.await.unwrap();
     let result = response.get().unwrap();
     let status = result.get_status().unwrap();
@@ -189,6 +198,7 @@ async fn epoch_change_during_user_lookup_blocks_commit() {
             let (tx, rx) = watch::channel(test_epoch(1));
             let users = snapshot(&[(3, user(1))]).unwrap();
             let terminal = capnp_rpc::new_client(TerminalServer::with_user_policy(
+                host(),
                 guard(&rx),
                 membrane_client(rx.clone(), b"first"),
                 move |identity, template| {
@@ -215,10 +225,14 @@ async fn trusted_grant_keeps_user_until_commit_without_changing_fixed_sessions()
     let users = snapshot(&[(3, alice), (4, alice), (5, bob)]).unwrap();
     let (_tx, rx) = watch::channel(test_epoch(1));
     let session = membrane_client(rx.clone(), b"host");
-    let server =
-        TerminalServer::with_user_policy(guard(&rx), session.clone(), move |identity, template| {
+    let server = TerminalServer::with_user_policy(
+        host(),
+        guard(&rx),
+        session.clone(),
+        move |identity, template| {
             std::future::ready(users.authorize(&identity, |_| Ok(template.into_session())))
-        });
+        },
+    );
     for (seed, expected) in [(3, alice), (4, alice), (5, bob)] {
         let identity = AuthenticatedIdentity {
             verifying_key: key(seed).verifying_key(),
@@ -276,6 +290,7 @@ async fn asynchronous_policy_can_supply_a_live_session_without_a_profile() {
             let (_tx, rx) = watch::channel(test_epoch(1));
             let online = Cell::new(true);
             let terminal = capnp_rpc::new_client(TerminalServer::with_user_policy(
+                host(),
                 guard(&rx),
                 membrane_client(rx.clone(), b"unused-template"),
                 move |identity, _| {
@@ -372,7 +387,7 @@ mod policy_cell {
     }
 
     fn server(rx: &watch::Receiver<Epoch>, reply: Reply) -> TerminalServer<membrane::Owned> {
-        TerminalServer::with_policy_cell(guard(rx), capnp_rpc::new_client(reply))
+        TerminalServer::with_policy_cell(host(), guard(rx), capnp_rpc::new_client(reply))
     }
 
     #[tokio::test(start_paused = true)]
