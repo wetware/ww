@@ -163,8 +163,8 @@ Require `boot/kernel.wasm` and `bin/status.wasm`. Sort by ASCII path and
 reject duplicates, file/directory conflicts and symlinks. Each component
 matches `[a-z0-9][a-z0-9_.-]*` and cannot end in a dot. Allow up to 60
 components below `fhs/`, 255 bytes including that prefix, 128 nonempty
-files, 256 MiB per file and 1 GiB total. The proposed `0.2.1` manifest also
-includes `bin/welcome.wasm`. See [cutover](#fresh-install-cutover).
+files, 256 MiB per file and 1 GiB total. For R3, verify that the signed inventory includes both
+`bin/welcome.wasm` and the bundled `boot/auth.wasm`. See [cutover](#fresh-install-cutover).
 
 Consumers authenticate the manifest and binding before descriptor interpretation.
 Artifact selection requires a supported platform, matching compatibility profile,
@@ -225,7 +225,8 @@ See [the public package handoff](release-publisher-infra-contract.md),
 ## Fresh install cutover
 
 Keep publication on hold. Each external change requires separate approval.
-Use the following order for the proposed `v0.2.1`. The existing public
+Use the approved version from the [R3 release record](https://github.com/wetware/ww/issues/1093).
+No separate first-run release is planned. The existing public
 installer must remain usable while the candidate is under review.
 
 1. Land the reviewed public changes. Select the final source commit on
@@ -240,6 +241,13 @@ installer must remain usable while the candidate is under review.
    Verify the deployed worker can authenticate schema 2. Require the private
    qualification receipt, native recovery evidence, monitoring, retention
    and Owner checks in the operator runbook.
+   On clean accounts, verify the owner policy and welcome image against
+   the authenticated inventory. With one persistent `~/.ww/identity`, run
+   `ww boot` and `ww run welcome`, restart and repeat without manual grants.
+   Separately verify refusal with an unrelated identity and after policy
+   denial, even with valid legacy settings. Rehearse [migration and rollback](installation.md#team-reinstall-after-cutover)
+   on disposable copies. Preserve operator policy, private keys and trust
+   settings. Record evidence under [#1085](https://github.com/wetware/ww/issues/1085).
 3. Stage the four reviewed verifier binaries under a separately retained
    immutable root. Check each against independent build evidence. Fill
    `INVENTORY_VERIFIER_CID`, platform byte counts and SHA-256 values in
