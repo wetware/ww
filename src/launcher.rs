@@ -413,7 +413,12 @@ struct ExecutorImage {
 ///
 /// The task running this value owns the delegated authority through child exit.
 struct OwnedChildLifecycle {
-    instance_id: CellInstanceId,
+    /// Immediate local caller at spawn. Unknown for absent, retired or remote origins.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no production parentage reader yet")
+    )]
+    parent_id: Option<CellInstanceId>,
     /// Copied at spawn, independent of the child Membrane and Process holders.
     #[cfg_attr(
         not(test),
@@ -421,7 +426,7 @@ struct OwnedChildLifecycle {
     )]
     administrative_owner: Option<UserId>,
     #[cfg(test)]
-    identity_at_cleanup: Option<oneshot::Sender<(CellInstanceId, Option<UserId>)>>,
+    identity_at_cleanup: Option<oneshot::Sender<ownership_tests::Identity>>,
     proc: Option<Proc>,
     initialized: Option<oneshot::Sender<()>>,
     effects: CellEffects,
@@ -537,7 +542,11 @@ impl OwnedChildLifecycle {
                 cleanup.cleaned(exit_code);
                 #[cfg(test)]
                 if let Some(tx) = self.identity_at_cleanup.take() {
-                    let _ = tx.send((self.instance_id, self.administrative_owner));
+                    let _ = tx.send((
+                        self.effects.instance_id(),
+                        self.administrative_owner,
+                        self.parent_id,
+                    ));
                 }
             }
         }
@@ -651,6 +660,12 @@ impl system_capnp::executor::Server for ExecutorImpl {
     ) -> Promise<(), capnp::Error> {
         pry!(self.image.guard.check());
 
+        // Resolve once at dispatch. The caller can retire during asynchronous setup.
+        let parent_id = params
+            .hook
+            .invocation_origin()
+            .as_ref()
+            .and_then(|origin| self.image.outbound_registry.resolve_instance_id(origin));
         let params = pry!(params.get());
         let args = pry!(read_text_list(pry!(params.get_args())));
         let env = pry!(read_text_list(pry!(params.get_env())));
@@ -695,7 +710,6 @@ impl system_capnp::executor::Server for ExecutorImpl {
         span.follows_from(tracing::Span::current());
         let child_span = span.clone();
         let future = async move {
-            let instance_id = CellInstanceId::generate()?;
             let effects = image.outbound_registry.register()?;
             let cell_resources = cache::CellResources::new(
                 image.filesystem_resources.clone(),
@@ -809,7 +823,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
                 (None, None)
             };
             let lifecycle = OwnedChildLifecycle {
-                instance_id,
+                parent_id,
                 administrative_owner,
                 #[cfg(test)]
                 identity_at_cleanup: None,
@@ -828,7 +842,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
             let mut lifecycle = lifecycle;
             #[cfg(test)]
             let observation = ownership_tests::observe(&mut lifecycle, &image, observed_cleanup);
-            let instance_id = lifecycle.instance_id;
+            let instance_id = lifecycle.effects.instance_id();
             let lifecycle_task = tokio::task::spawn_local(lifecycle.run().instrument(child_span));
             let handoff = SpawnHandoffGuard::new(lifecycle_task.abort_handle(), terminate);
 
@@ -1435,7 +1449,7 @@ mod tests {
         );
         (
             OwnedChildLifecycle {
-                instance_id: CellInstanceId::generate().unwrap(),
+                parent_id: None,
                 administrative_owner: None,
                 identity_at_cleanup: None,
                 // Tests that exercise guest ownership supply their prepared Proc.
@@ -1482,7 +1496,7 @@ mod tests {
         drop(process);
 
         drop(OwnedChildLifecycle {
-            instance_id: CellInstanceId::generate().unwrap(),
+            parent_id: None,
             administrative_owner: None,
             identity_at_cleanup: None,
             proc: None,
@@ -2031,7 +2045,7 @@ mod tests {
                 let termination = kill_rx.clone();
                 let owner = tokio::task::spawn_local(
                     OwnedChildLifecycle {
-                        instance_id: CellInstanceId::generate().unwrap(),
+                        parent_id: None,
                         administrative_owner: None,
                         identity_at_cleanup: None,
                         proc: Some(proc),
