@@ -167,7 +167,7 @@ async fn pump(scope: &Scope, socket: &UdpSocket, tx: &std::net::UdpSocket) -> io
                 // Publication acknowledges the bounded outbox. Drain at most
                 // FIFO frames in this poll, with no retry on a failed send.
                 for (destination, bytes) in scope.egress.take() {
-                    if scope.retired.get() || scope.epoch.check().is_err() { return Ok(()); }
+                    if scope.check().is_err() { return Ok(()); }
                     assert_eq!(tx.send_to(&bytes, destination)?, bytes.len());
                 }
             }
@@ -178,7 +178,7 @@ async fn pump(scope: &Scope, socket: &UdpSocket, tx: &std::net::UdpSocket) -> io
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(error) => return Err(error),
                 };
-                if scope.retired.get() || scope.epoch.check().is_err() { return Ok(()); }
+                if scope.check().is_err() { return Ok(()); }
                 let (src, dst, index, truncated) = (packet.source, packet.destination, packet.ingress, packet.truncated);
                 let admitted = scope.observe(packet).await.is_ok();
                 println!("RX index={index:?} source={src:?} destination={dst:?} truncated={truncated} admitted={admitted}");

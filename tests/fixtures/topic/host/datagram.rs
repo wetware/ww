@@ -90,12 +90,19 @@ struct Scope {
     ingress: publisher::Client,
     egress: RefCell<Vec<(SocketAddrV4, Vec<u8>)>>,
     ready: tokio::sync::Notify,
-    retired: Cell<bool>,
+    // The socket task can outlive the owner. Its strong Scope reference
+    // must not keep candidate admission or transmission alive.
+    ingress_guard: Rc<Revoker>,
 }
 
 impl Scope {
+    fn check(&self) -> capnp::Result<()> {
+        self.ingress_guard.check()?;
+        self.epoch.check()
+    }
+
     async fn observe(&self, packet: Packet<'_>) -> capnp::Result<()> {
-        self.epoch.check()?;
+        self.check()?;
         let interface = &*self.interface;
         let source = packet.source.ok_or_else(invalid)?;
         if !std::ptr::eq(interface, packet.generation)
@@ -126,10 +133,7 @@ impl Scope {
         let scope = scope
             .upgrade()
             .ok_or_else(|| enforcement::revoked_error("interface retired"))?;
-        if scope.retired.get() {
-            return Err(enforcement::revoked_error("interface retired"));
-        }
-        scope.epoch.check()?;
+        scope.check()?;
         Ok(scope)
     }
 }
@@ -169,12 +173,13 @@ impl Host {
                 queue_bytes: FIFO * (HEADER + MAX_DATA),
             },
         )?;
+        let (ingress, ingress_guard) = topic.publisher();
         let scope = Rc::new(Scope {
             interface: Rc::new(interface),
             group,
-            ingress: topic.publisher().0,
+            ingress,
+            ingress_guard,
             ready: Default::default(),
-            retired: Cell::new(false),
             epoch,
             recorder,
             egress: RefCell::default(),
@@ -227,8 +232,6 @@ impl Host {
     }
 
     async fn retire(self) {
-        self.scope.retired.set(true);
-        drop(self.scope);
         self.topic.shutdown().await;
     }
 }

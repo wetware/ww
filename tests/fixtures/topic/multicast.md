@@ -1,4 +1,4 @@
-# Checkpoint 2B — IPv4 multicast through ordinary P3 Cells
+# Checkpoint 2B — Experimental IPv4 multicast through ordinary P3 Cells
 
 The [opt-in adapter](host/datagram/tests/multicast.rs) attaches real UDP
 sockets to the [2A fixture](datagram.md). The same ordinary Rust Cell uses
@@ -39,7 +39,9 @@ Host observes a change.
 
 Run from the repository root with submodules initialized and the
 [pinned P3 tools](../../../scripts/build_wasip3_component.sh) configured.
-The default suite skips the live tests. The loopback test needs only
+The default fixture command skips the live tests. Fast CI explicitly runs
+the loopback test as an unprivileged user. Only the manual Linux overlap
+driver needs network administration privileges. The loopback test needs
 Linux `lo` or macOS `lo0`. It enables multicast loopback on that interface
 and uses the fixture group `239.1.2.3:44000`. Only this probe permits a
 loopback datagram from the local IP. Candidate eligibility still excludes self.
@@ -85,7 +87,9 @@ deadline detects stalls. Success ends with
 
 ## Observations
 
-See the [qualification traces](multicast-evidence.txt). The Linux test
+See the [qualification traces](multicast-evidence.txt) from checkpoint
+`151daa02`. Ephemeral ports, interface indices, event order and binary
+hashes can vary between runs. The Linux test
 uses the [ratified endpoint](datagram.md#ratified-decisions-for-later-1043-checkpoints)
 only inside disconnected veth networks. It supplies the endpoint directly.
 
@@ -110,7 +114,15 @@ only inside disconnected veth networks. It supplies the endpoint directly.
    Both discovery memberships disappeared and `ss` found no UDP sockets
    in the hub namespace.
 
-The Linux evidence covers kernel network namespaces. The macOS evidence
-covers loopback. Physical LANs, overlapping macOS links, automatic
-interface detection, configuration parsing, stock activation, Survey,
-authentication and peer admission remain outside this experiment.
+## Outstanding qualification
+
+Linux veth links exercise real kernel routing and multicast in isolated
+namespaces. macOS evidence covers loopback only. Repeat the overlapping
+link, address replacement and retirement tests on a Mac with two controlled
+links. Record whether the kernel actually reuses the interface index.
+Neither platform establishes physical disconnected-LAN discovery.
+
+The fixture injects retirement events. Production still needs interface
+change detection and qualification of the interval before notification.
+Configuration parsing, stock activation, Survey, authentication and
+PeerStore admission remain outside this experiment.

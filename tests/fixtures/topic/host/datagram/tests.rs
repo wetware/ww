@@ -551,3 +551,28 @@ async fn fanout_shares_recording_capacity() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn socket_task_cannot_extend_grants_after_owner_drop() {
+    // Model the socket task retaining its scope until the next poll.
+    // No interface or privileged socket operations are needed here.
+    let recorder = recorder();
+    let host = Host::new(EpochGuard::fixed(Epoch::zero()), recorder.clone()).unwrap();
+    let (sink, _) = host.sink();
+    let (topic, _) = host.grant();
+    let pending = host.scope.clone();
+    let proposal = peer(1).to_bytes();
+    submit(&sink, &proposal, *SOURCE.ip(), PORT).await.unwrap();
+    drop(host);
+    expect_failure(
+        submit(&sink, &proposal, *SOURCE.ip(), PORT).await,
+        CallFailureCode::TargetRevoked,
+    );
+    expect_failure(
+        publish(&topic, b"late").await,
+        CallFailureCode::TargetRevoked,
+    );
+    assert_eq!(recorder.attempts.get(), (0, 1));
+    assert_eq!(recorder.records.borrow().len(), 1);
+    assert!(pending.egress.borrow().is_empty());
+}

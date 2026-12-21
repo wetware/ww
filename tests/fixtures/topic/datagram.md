@@ -58,11 +58,14 @@ attempt budget. It checks the peer ID encoding, excludes the Host's own ID,
 and checks the destination before recording a hint. These steps do not
 yield to another task. A rejected hint does not fail the callback.
 
-The grants hold weak references to the generation's scope. Retirement drops
-the scope and shuts down the production Topic, including its delivery workers.
-Retained records contain inert interface identity for assertions. Reusing an
-index cannot revive a retired grant. Epoch changes invalidate both grants.
-Explicit Topic revocation and sink revocation remain independent.
+The grants hold weak references to the generation's scope. The socket task
+can retain the scope briefly after the owner drops. The scope checks the
+private ingress publisher's revocation guard before admitting traffic or
+candidates. Dropping the Topic owner cancels that guard immediately.
+Explicit retirement also joins the Topic workers. Retained records contain
+inert interface identity for assertions. Reusing an index cannot revive a
+retired grant. Epoch changes invalidate both grants. Individual Topic and
+sink grants remain independently revocable.
 
 ### Provisional budgets
 
@@ -86,7 +89,7 @@ and Wasm memory.
 ## Qualification
 
 Run the [fixture commands](README.md) with the pinned P3 toolchain.
-The `topic-fanout` target includes six [Datagram tests](host/datagram/tests.rs).
+The `topic-fanout` target includes seven [Datagram tests](host/datagram/tests.rs).
 For a focused rerun after `topic-probe` with the default target directory, use
 
 ```sh
