@@ -2,6 +2,9 @@
 use glia_stdio::{read_input, write, STAGE_LIMIT};
 use wasmparser::{component_types::ComponentEntityType, Parser, Payload, Validator, WasmFeatures};
 
+#[cfg(all(feature = "measure", target_arch = "wasm32"))]
+use glia_stdio::meter;
+
 wit_bindgen::generate!({
     inline: r#"
         package wasi:cli@0.3.0;
@@ -89,7 +92,14 @@ impl exports::wasi::cli::run::Guest for Assembler {
             .map_err(|e| e.to_string())
             .and_then(|input| assemble(&input));
         match result {
-            Ok(bytes) => write(bytes, false).await.map_err(|_| ()),
+            Ok(bytes) => {
+                write(bytes, false).await.map_err(|_| ())?;
+                #[cfg(all(feature = "measure", target_arch = "wasm32"))]
+                write(meter::report("assembler"), true)
+                    .await
+                    .map_err(|_| ())?;
+                Ok(())
+            }
             Err(error) => {
                 let _ = write(format!("assembler: {error}\n").into_bytes(), true).await;
                 Err(())

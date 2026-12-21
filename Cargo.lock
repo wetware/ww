@@ -3109,6 +3109,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-driver-cell"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "capnp-rpc",
+ "glia-driver",
+ "glia-stdio",
+ "system",
+ "wit-bindgen 0.62.0",
+]
+
+[[package]]
 name = "glia-frontend"
 version = "0.1.0"
 dependencies = [
