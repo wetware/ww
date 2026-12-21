@@ -67,9 +67,11 @@ ww auth check --port 3025
 
 Both `ww auth check` and `ww stat` connect to `127.0.0.1` on TCP port
 `2025` by default. Use `--port` for another local libp2p TCP listener.
+Changing the port leaves the expected Host PeerID unchanged.
 The CLI derives the Host pin from `~/.ww/identity` and uses the same
 principal for login. Each invocation creates a fresh transport identity,
 verifies the Host before presenting a signer and closes the session on exit.
+Ctrl-C cancels a pending RPC and closes the session without retrying.
 The commands ignore command grants and require no HTTP admin endpoint.
 
 The effective FHS must select a policy at `/boot/auth.wasm`. The installer

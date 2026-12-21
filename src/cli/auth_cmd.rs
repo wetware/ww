@@ -69,20 +69,8 @@ impl LocalHost {
                     ),
                     _ => anyhow!(error).context("transport failure opening the user Terminal"),
                 })?;
-            let vat = rpc::vat_dial::connect::<_, Terminal>(stream);
-            let mut driver = vat.driver;
-            let response = timeout(
-                SETUP_TIMEOUT,
-                login_and_graft(vat.bootstrap, pin, key, operation),
-            )
-            .await;
-            let cleanup = driver.shutdown_and_join().await;
-            let output =
-                response.context("user Terminal timed out. Check the Host and its policy")??;
-            cleanup
-                .context("join user Terminal RPC driver")?
-                .context("transport failure closing the user Terminal")?;
-            Ok(output)
+            let vat = rpc::vat_dial::connect(stream);
+            run_session(vat, pin, key, operation, tokio::signal::ctrl_c()).await
         };
         let output = tokio::task::LocalSet::new().run_until(async {
             tokio::select! {
@@ -125,6 +113,30 @@ fn handshake_failed(mut error: &(dyn std::error::Error + 'static)) -> bool {
         };
         error = next;
     }
+}
+
+async fn run_session(
+    mut vat: rpc::vat_dial::VatDial<Terminal>,
+    pin: PeerId,
+    key: Keypair,
+    operation: Operation,
+    interrupt: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Result<String> {
+    // Cancel only the request. Keep the driver and swarm alive until the
+    // managed disconnect finishes, including on timeout and Ctrl-C.
+    let response = tokio::select! {
+        biased;
+        signal = interrupt => signal.context("listen for Ctrl-C")
+            .and(Err(anyhow!("user Terminal request cancelled"))),
+        result = timeout(SETUP_TIMEOUT, login_and_graft(vat.bootstrap, pin, key, operation)) =>
+            result.context("user Terminal timed out. Check the Host and its policy").flatten(),
+    };
+    let cleanup = vat.driver.shutdown_and_join().await;
+    let output = response?;
+    cleanup
+        .context("join user Terminal RPC driver")?
+        .context("transport failure closing the user Terminal")?;
+    Ok(output)
 }
 
 async fn login_and_graft(

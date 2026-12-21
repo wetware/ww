@@ -143,3 +143,96 @@ async fn verify_graft_before_stat_and_never_retry_on_retirement() {
     assert_eq!(calls.get(), 1);
     assert_eq!(logins.get(), 4);
 }
+
+struct PendingStat(Rc<tokio::sync::Notify>);
+
+impl stat::Server for PendingStat {
+    async fn snapshot(
+        self: capnp::capability::Rc<Self>,
+        _: stat::SnapshotParams,
+        _: stat::SnapshotResults,
+    ) -> capnp::Result<()> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_joins_rpc_before_returning_on_every_exit() {
+    use futures::FutureExt;
+    use rpc::local_tasks::LocalTaskScope;
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let identity = ww::keys::generate().unwrap();
+            let pin = ww::keys::to_libp2p(&identity)
+                .unwrap()
+                .public()
+                .to_peer_id();
+            let wrong = Keypair::generate_ed25519().public().to_peer_id();
+            for (op, peer, cancel, expected) in [
+                (Operation::Check, pin, false, None),
+                (Operation::Stat, wrong, false, Some("identity mismatch")),
+                (Operation::Stat, pin, true, Some("cancelled")),
+                (Operation::Stat, pin, false, Some("timed out")),
+            ] {
+                let started = Rc::new(tokio::sync::Notify::new());
+                let session = capnp_rpc::new_client(Session {
+                    peer,
+                    stat: capnp_rpc::new_client(PendingStat(started.clone())),
+                });
+                let terminal: Terminal = capnp_rpc::new_client(TerminalServer::new(
+                    identity.verifying_key(),
+                    session,
+                    authority::user_terminal_domain(&pin),
+                    EpochGuard::fixed(Epoch::zero()).receiver,
+                ));
+                let (client, server) = tokio::io::duplex(8192);
+                let (read, write) = futures::AsyncReadExt::split(server.compat());
+                let network = capnp_rpc::twoparty::VatNetwork::new(
+                    read,
+                    write,
+                    capnp_rpc::rpc_twoparty_capnp::Side::Server,
+                    Default::default(),
+                );
+                let server =
+                    rpc::managed_rpc::ManagedRpc::spawn(rpc::managed_rpc::ManagedRpcSystem::new(
+                        Box::new(network),
+                        Some(terminal.client),
+                    ));
+                // Track only the client's worker. It must already be gone when
+                // run_session returns, before this test yields to the LocalSet.
+                let scope = LocalTaskScope::enter();
+                let vat = rpc::vat_dial::connect(client.compat());
+                let interrupt = async {
+                    if cancel {
+                        started.notified().await;
+                        Ok(())
+                    } else {
+                        std::future::pending().await
+                    }
+                };
+                let result = run_session(
+                    vat,
+                    pin,
+                    ww::keys::to_libp2p(&identity).unwrap(),
+                    op,
+                    interrupt,
+                )
+                .await;
+                scope.shutdown();
+                assert!(scope.wait().now_or_never().is_some(), "{expected:?}");
+                match expected {
+                    None => assert!(result.unwrap().contains("Authenticated")),
+                    Some(message) => assert!(result.unwrap_err().to_string().contains(message)),
+                }
+                timeout(SETUP_TIMEOUT, server)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            }
+        })
+        .await;
+}

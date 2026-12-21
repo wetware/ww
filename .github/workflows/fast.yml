@@ -386,7 +386,9 @@ jobs:
 
     - name: Test owner admission and native CLI grants through stock PID0
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
-      run: python3 tests/test_owner_policy.py
+      run: |
+        python3 tests/test_owner_policy.py
+        cargo test --locked -p ww --bin ww auth_cmd::tests::
 
     - name: Test guest CID reads and cache retention with isolated Kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
