@@ -14,7 +14,7 @@ fn reserve<T>(count: usize) -> Result<Vec<T>, Failure> {
 impl<'a> Program<'a> {
     pub fn build(analysis: &'a Analysis<'_>, work: &mut u32) -> Result<Self, Failure> {
         Self::build_with(analysis, work, |id| {
-            analysis.projection(id).map(|p| (p.id, p.origin))
+            analysis.ordinary(id).map(|d| (d.id, d.origin))
         })
     }
 

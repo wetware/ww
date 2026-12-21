@@ -132,30 +132,57 @@ fn scratch_bytes(bindings: &[Binding]) -> usize {
 
 #[test]
 fn unused_prefix_costs_scratch_and_work_without_changing_code() {
+    use crate::analysis::{
+        analyze_with_ordinary, OrdinaryDeclaration, OrdinaryKind::*, ProjectionField::*, Retention,
+    };
+    let inventory = [
+        Projection(Second),
+        Projection(First),
+        ByteOfI32,
+        OptionFold,
+        ByteToI32,
+    ];
+    let inventory = std::array::from_fn::<_, 5, _>(|i| OrdinaryDeclaration {
+        kind: inventory[i],
+        origin: crate::types::Origin {
+            source: 89,
+            span: i..i + 1,
+        },
+    });
     for source in [
         UNIT,
         "let id x = x let alias = id let _ = alias 42 let main () = alias ()",
     ] {
         let mut baseline = None;
         for planner in [Guarded, Full] {
-            for prefix in [0, 2, 512] {
-                // Model an unused graph prefix with real committed IDs.
-                // Strip just the dummy roots before planning. Neither fixture
-                // has local definitions whose indices would need shifting.
-                let padded = "let _ = () ".repeat(prefix) + source;
+            // Only the 512-slot scaling control uses synthetic roots.
+            for (selected, padding) in [(0, 0), (2, 0), (5, 0), (0, 512)] {
+                let prefix = selected + padding;
+                let padded = "let _ = () ".repeat(padding) + source;
                 let mut work = u32::MAX;
-                let a = analyze_with_planning(&padded, 3, &mut work, planner).unwrap();
+                let a = analyze_with_ordinary(
+                    &padded,
+                    3,
+                    None,
+                    &inventory[..selected],
+                    &mut work,
+                    planner,
+                    Retention::Conservative,
+                )
+                .unwrap();
+                assert_eq!(a.ordinaries().len(), selected);
+                assert_eq!(a.bindings()[padding].id.index as usize, prefix);
                 let mut ir = Program::build(&a, &mut work).unwrap();
                 assert_eq!(ir.definitions.len(), ir.top_level);
-                ir.definitions.drain(..prefix);
-                ir.top_level -= prefix;
+                ir.definitions.drain(..padding);
+                ir.top_level -= padding;
 
                 let mut work = u32::MAX;
                 let plan = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
                 let planned = u32::MAX - work;
                 let requested = plan.usage.requested;
                 let exact = Limits {
-                    scratch_bytes: scratch_bytes(&a.bindings()[prefix..]),
+                    scratch_bytes: scratch_bytes(&a.bindings()[padding..]),
                     ..LIMITS
                 };
                 let before = work;

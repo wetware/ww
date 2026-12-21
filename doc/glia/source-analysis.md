@@ -165,16 +165,15 @@ missing source facts cannot establish external ownership.
 The [checked IR builder](../../glia/frontend/src/ir/build.rs) validates
 each reference and immediate alias target, including unused aliases.
 It checks the graph handle and the source binder's revision and span.
-When no source binding matches, only a registered projection with the
+When no source binding matches, only a registered ordinary declaration with the
 same full ID and graph origin yields `Unsupported`. An unexplained gap,
 stale ID or origin mismatch yields `InconsistentAnalysis`.
 The [guard tests](../../glia/frontend/src/ir/external_tests.rs) cover
 both outcomes. The [frontend Cell](../../glia/frontend-cell/src/lib.rs)
-still selects an empty prelude. The current provider recognizes projections
-only. Before integration, Belmopan must connect `Analysis::ordinary` for
-all five kinds and qualify direct references, unused aliases, stale IDs,
-origin mismatches, missing source facts and shifted source indices. A
-non-projection reference cannot yet cross that boundary correctly.
+still selects an empty prelude. The provider uses `Analysis::ordinary`
+for all five kinds. The [command tests](../../glia/frontend/src/ir/command/tests.rs)
+check unused inventories of zero, two and five declarations against the
+same scalar output and exercise exact resource limits at each offset.
 
 ## Ordered products (2d.6a.2)
 
