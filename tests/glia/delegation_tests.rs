@@ -1,3 +1,4 @@
+use super::supervision::Cleanup;
 use super::*;
 use authority::Epoch;
 use membrane::{
@@ -10,11 +11,14 @@ const COMPONENT: &[u8] = include_bytes!("../fixtures/counted-start-component.wat
 const CORE: &[u8] = include_bytes!("abi/alembic.wat");
 
 impl Trace {
-    async fn exits(&self) -> Result<Vec<i32>> {
-        let observations = self.observations.take();
+    pub(super) async fn exits(&self) -> Result<Vec<i32>> {
+        let observations = self.observations.borrow().clone();
         let mut exits = Vec::new();
         for observation in observations {
-            exits.push(observation.wait.await?.get()?.get_exit_code());
+            let Cleanup::Confirmed(code) = observation.cleanup().await else {
+                anyhow::bail!("unconfirmed cleanup")
+            };
+            exits.push(code);
         }
         Ok(exits)
     }
@@ -57,7 +61,7 @@ impl Admitted<'_> {
             .collect();
         assert_eq!(*trace.launches.borrow(), expected);
         assert_eq!(trace.grafts.get(), 1);
-        assert_eq!(trace.exits().await?, vec![0; expected.len() - 1]);
+        assert_eq!(trace.exits().await?, vec![0; expected.len()]);
         let children = trace.children.borrow();
         assert_eq!(children.len(), expected.len() - 1);
         if let [a, b] = children.as_slice() {
@@ -91,12 +95,29 @@ impl Admitted<'_> {
         trace
             .before_graft
             .set(Some(Box::new(move || tx.send_modify(|e| e.seq += 1))));
-        let (status, out, _) = self.invoke(&trace, b"", false).await?;
+        let result = self.invoke(&trace, b"", false).await;
+        // The guest may request its graft before spawn returns to the Host.
+        // In that order the Host must also suppress the driver handoff.
+        let observation = trace.observations.borrow()[0].clone();
+        let Cleanup::Confirmed(status) = observation.cleanup().await else {
+            anyhow::bail!("unconfirmed driver cleanup");
+        };
         assert_ne!(status, 0);
-        assert!(out.is_empty());
+        if observation.handed_off.get() {
+            let (exit, out, _) = result?;
+            assert_eq!(exit, status);
+            assert!(out.is_empty());
+        } else {
+            denied(
+                result.map_err(|e| e.downcast::<capnp::Error>().unwrap()),
+                StaleEpoch,
+            );
+            assert!(observation.termination_requested.get());
+        }
         assert!(trace.before_graft.take().is_none());
         assert_eq!(trace.grafts.get(), 0);
         assert_eq!(trace.launches.borrow().len(), 1);
+        assert_eq!(trace.exits().await?, [status]);
         Ok(())
     }
 
@@ -115,6 +136,7 @@ impl Admitted<'_> {
         assert!(trace.before_tool.take().is_none());
         assert_eq!(trace.grafts.get(), 1);
         assert_eq!(trace.launches.borrow().len(), 1);
+        assert_eq!(trace.exits().await?, [status]);
         Ok(())
     }
 
@@ -145,7 +167,7 @@ impl Admitted<'_> {
                 assert!(message.len() < 17 * 1024);
             }
             assert_eq!(trace.launches.borrow().len(), exits.len() + 1);
-            assert_eq!(trace.exits().await?, exits);
+            assert_eq!(trace.exits().await?, [vec![status], exits].concat());
         }
         Ok(())
     }
@@ -188,10 +210,10 @@ impl Admitted<'_> {
         };
         // A pending private wait must not defeat cancellation on final release.
         let released = spawn().promise.await?.get()?.get_process()?;
-        let observer = trace.observations.borrow_mut().pop().unwrap();
+        let observer = trace.observations.borrow().last().unwrap().clone();
         drop(released);
-        assert_eq!(observer.wait.await?.get()?.get_exit_code(), 137);
-        assert!(observer.control.upgrade().is_none());
+        assert_eq!(observer.cleanup().await, Cleanup::Confirmed(137));
+        assert!(observer.request_termination().is_none());
 
         let pending = spawn();
         let pipe = pending.pipeline.get_process();
@@ -252,9 +274,9 @@ impl Admitted<'_> {
 
         // The guest still owns a blocked child. Only the private side can
         // request cancellation and observe cleanup after retirement.
-        let observation = trace.observations.borrow_mut().pop().unwrap();
-        observation.request_termination().await?;
-        assert_eq!(observation.wait.await?.get()?.get_exit_code(), 137);
+        let observation = trace.observations.borrow().last().unwrap().clone();
+        observation.request_termination().unwrap().await?;
+        assert_eq!(observation.cleanup().await, Cleanup::Confirmed(137));
         drop(child);
         Ok(())
     }

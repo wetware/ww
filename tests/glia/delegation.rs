@@ -4,18 +4,22 @@ use super::super::pipes;
 use super::{Admitted, Binding, Mode, Role};
 use anyhow::Result;
 use authority::{EpochGuard, GraftBuilder, MembraneServer};
-use capnp::capability::{Promise, Response};
 use cid::Cid;
 use membrane::{Allowlist, CallGuard, GuardedPolicy, MethodProfile, Policy};
 use std::{
     cell::{Cell, RefCell},
-    rc::{Rc, Weak},
+    rc::Rc,
 };
+use supervision::{Barrier, Build, Cause, Observation};
 use ww::{
     rpc::{encode_exports, NamedCapabilities},
     system_capnp::{byte_stream, executor, membrane as grants, process},
 };
 
+#[path = "spawn_tests.rs"]
+mod spawn_tests;
+#[path = "supervision.rs"]
+mod supervision;
 #[path = "delegation_tests.rs"]
 mod tests;
 
@@ -138,13 +142,16 @@ impl Admitted<'_> {
         if let Some(retire) = trace.before_driver.take() {
             retire();
         }
-        let pending = {
-            let _live = binding.live()?;
-            trace.record(binding, Role::Driver, cid);
-            request.send().promise
-        };
-        let driver = pending.await?.get()?.get_process()?;
-        Ok(pipes::transfer(driver, input, close_stdout).await?)
+        let caller = trace.build.requester();
+        let driver = trace
+            .dispatch(binding, Role::Driver, cid, request, std::convert::identity)
+            .await?;
+        let result = pipes::transfer(driver, input, close_stdout).await;
+        if !matches!(result, Ok((0, _, _))) {
+            trace.build.stop(Cause::DriverFailed);
+        }
+        caller.complete();
+        Ok(result?)
     }
 }
 
@@ -158,7 +165,9 @@ struct Trace {
     grafts: Cell<usize>,
     launches: RefCell<Vec<(Role, Cid)>>,
     children: RefCell<Vec<grants::Client>>,
-    observations: RefCell<Vec<Observation>>,
+    observations: RefCell<Vec<Rc<Observation>>>,
+    build: Rc<Build>,
+    barrier: Rc<Cell<Option<Barrier>>>,
 }
 
 impl Trace {
@@ -211,44 +220,12 @@ impl executor::Server for Stage {
         if let Some(retire) = self.trace.before_tool.take() {
             retire();
         }
-        let pending = {
-            let _live = self.binding.current()?;
-            self.trace.record(&self.binding, self.role, cid);
-            self.trace.children.borrow_mut().push(child);
-            request.send().promise
-        };
-        let process = pending.await?.get()?.get_process()?;
-        let owner = Rc::new(Owner(process));
-        self.trace.observations.borrow_mut().push(Observation {
-            control: Rc::downgrade(&owner),
-            wait: owner.0.wait_request().send().promise,
-        });
-        let _live = self.binding.current()?;
-        results
-            .get()
-            .set_process(capnp_rpc::new_client_from_rc(owner));
-        Ok(())
-    }
-}
-
-// Minimum supervision seam for a returned Process. The dispatched wait
-// observes backend cleanup. A weak control can request termination without
-// keeping the child alive when the driver drops its final owner.
-struct Observation {
-    control: Weak<Owner>,
-    wait: Promise<Response<process::wait_results::Owned>, capnp::Error>,
-}
-
-impl Observation {
-    async fn request_termination(&self) -> capnp::Result<()> {
-        let owner = self
-            .control
-            .upgrade()
-            .expect("expected an outstanding stage");
-        let request = owner.0.kill_request().send();
-        drop(owner);
-        request.promise.await?;
-        Ok(())
+        self.trace
+            .dispatch(&self.binding, self.role, cid, request, |process| {
+                self.trace.children.borrow_mut().push(child);
+                results.get().set_process(process);
+            })
+            .await
     }
 }
 
