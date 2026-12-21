@@ -8,15 +8,18 @@ use std::cell::Cell;
 use std::time::Duration;
 use system_capnp::{executor, process};
 
+pub(super) type Identity = (CellInstanceId, Option<UserId>, Option<CellInstanceId>);
+
 // Each test uses one LocalSet and observes one successful handoff at a time.
 // The observer can outlive the last Process reference without retaining it.
 pub(super) struct Launch {
     instance_id: CellInstanceId,
+    parent_id: Option<CellInstanceId>,
     owner: Option<UserId>,
     compiled: Option<std::ops::Range<*const u8>>,
     termination: tokio::sync::watch::Receiver<bool>,
     cleanup: rpc::CleanupObserver,
-    at_cleanup: oneshot::Receiver<(CellInstanceId, Option<UserId>)>,
+    at_cleanup: oneshot::Receiver<Identity>,
 }
 
 thread_local! {
@@ -34,7 +37,8 @@ pub(super) fn observe(
     Some((
         tx,
         Launch {
-            instance_id: lifecycle.instance_id,
+            instance_id: lifecycle.effects.instance_id(),
+            parent_id: lifecycle.parent_id,
             owner: lifecycle.administrative_owner,
             compiled: image.component.as_ref().map(|c| c.image_range()),
             termination: lifecycle.kill_rx.clone(),
@@ -67,12 +71,18 @@ async fn launch(
     guard: &EpochGuard,
     claimed: UserId,
 ) -> (process::Client, Launch) {
-    // All three untrusted inputs name the wrong user.
+    // Untrusted inputs name the wrong user and a real but unrelated Cell.
+    let unrelated = OutboundRegistry::default().register().unwrap();
+    let parent_claim = format!("PARENT_ID={}", unrelated.instance_id());
     let membrane = authority::membrane_client(guard.receiver.clone(), claimed.to_bytes());
     let claim = format!("OWNER={:?}", claimed.to_bytes());
     let mut request = executor.spawn_request();
-    request.get().init_args(1).set(0, claim.as_str());
-    request.get().init_env(1).set(0, claim.as_str());
+    let mut args = request.get().init_args(2);
+    args.set(0, claim.as_str());
+    args.set(1, parent_claim.as_str());
+    let mut env = request.get().init_env(2);
+    env.set(0, claim.as_str());
+    env.set(1, parent_claim.as_str());
     request.get().set_membrane(membrane);
     let mut observed = observe_next();
     let result = tokio::time::timeout(Duration::from_secs(5), request.send().promise)
@@ -82,6 +92,7 @@ async fn launch(
     let launch = observed.try_recv().unwrap();
     let (process, id) = read_handoff(result.get().unwrap());
     assert_eq!(launch.instance_id, id);
+    assert_eq!(launch.parent_id, None);
     (process, launch)
 }
 
@@ -211,7 +222,10 @@ async fn legacy_execution_has_no_owner_and_observation_does_not_keep_it_alive() 
                     .unwrap(),
                 Ok(137)
             );
-            assert_eq!(observation.at_cleanup.await.unwrap(), (copied_id, None));
+            assert_eq!(
+                observation.at_cleanup.await.unwrap(),
+                (copied_id, None, None)
+            );
         })
         .await;
 }
@@ -273,7 +287,10 @@ async fn failed_and_cancelled_spawns_publish_no_handoff() {
             .expect("cancelled handoff retained a child");
             let (process, launch) = launch(&root, &guard, user(1)).await;
             assert_eq!(exit_code(process).await, 0);
-            assert_eq!(launch.at_cleanup.await.unwrap(), (launch.instance_id, None));
+            assert_eq!(
+                launch.at_cleanup.await.unwrap(),
+                (launch.instance_id, None, None)
+            );
         })
         .await;
 }
@@ -332,7 +349,10 @@ async fn generation_probe() {
                 let executor = load(&runtime, &bytes).await;
                 let (process, launch) = launch(&executor, &guard, user(1)).await;
                 assert_eq!(exit_code(process).await, 0);
-                assert_eq!(launch.at_cleanup.await.unwrap(), (launch.instance_id, None));
+                assert_eq!(
+                    launch.at_cleanup.await.unwrap(),
+                    (launch.instance_id, None, None)
+                );
                 println!("{}", launch.instance_id);
                 epoch.send_modify(|e| e.seq += 1);
                 assert!(executor
@@ -346,16 +366,21 @@ async fn generation_probe() {
         .await;
 }
 
-// The provisioner, Alice, the service and the retaining stand-in use independent
-// two-party RPC connections on one LocalSet. No Runtime crosses the boundary.
+// All two-party RPC connections use in-memory transports on one LocalSet.
+// The service receives restricted Executors. The Runtime stays with the issuer.
 mod delegation {
     use super::*;
     use crate::launcher::{compat_tests::connect, tests::RemoteProcessOwner};
     use capnp::traits::HasTypeId;
     use membrane::{denied_method_key, membrane_with_guarded_handoff, Allowlist};
     use std::rc::Rc;
+    use tokio_util::compat::TokioAsyncReadCompatExt;
 
-    async fn attenuate(runtime: system_capnp::runtime::Client, bytes: &[u8]) -> executor::Client {
+    async fn attenuate(
+        runtime: system_capnp::runtime::Client,
+        bytes: &[u8],
+        remote: bool,
+    ) -> executor::Client {
         let executor = load(&runtime, bytes).await;
         let methods = Allowlist::new()
             .allow(executor::Client::TYPE_ID, 0) // spawn
@@ -363,8 +388,13 @@ mod delegation {
             .allow(process::Client::TYPE_ID, 1) // stdout
             .allow(process::Client::TYPE_ID, 3); // wait
         let guarded = membrane_with_guarded_handoff(executor, Rc::new(methods));
-        let remote = connect(guarded.client);
-        derive(&remote, None, Some(10_000)).await.unwrap()
+        // An extra untagged two-party hop must not serialize the Cell origin.
+        let grant = if remote {
+            connect(guarded.client)
+        } else {
+            guarded
+        };
+        derive(&grant, None, Some(10_000)).await.unwrap()
     }
 
     struct ServiceGrants {
@@ -392,10 +422,7 @@ mod delegation {
     }
 
     impl ServiceGrants {
-        async fn handoff(self, guard: &EpochGuard) -> Self {
-            let bootstrap: system_capnp::membrane::Client =
-                capnp_rpc::new_client(authority::MembraneServer::new(guard.receiver.clone(), self));
-            let remote: system_capnp::membrane::Client = connect(bootstrap.client);
+        async fn receive(remote: &system_capnp::membrane::Client) -> Self {
             let response = remote.graft_request().send().promise.await.unwrap();
             let graft = response.get().unwrap();
             assert!(!graft.has_runtime());
@@ -474,39 +501,162 @@ mod delegation {
         stream
     }
 
-    async fn exercise(pipeline_alice: bool) {
+    fn issue(
+        guard: &EpochGuard,
+        engine: &cell::engine::RuntimeEngine,
+        fuel: &FuelObserver,
+        owner: UserId,
+    ) -> system_capnp::runtime::Client {
+        create_runtime_client_with_options(
+            false,
+            guard.clone(),
+            engine.clone(),
+            None,
+            CachePolicy::Shared,
+            crate::services::test_filesystem_resources(),
+            RuntimeClientOptions {
+                grant: ExecutionGrant {
+                    owner: Some(owner),
+                    limits: FuelLimits::default(),
+                },
+                fuel_observer: Some(fuel.clone()),
+                ..Default::default()
+            },
+        )
+    }
+
+    struct ProbeGrant {
+        executor: executor::Client,
+        child: Cell<Option<oneshot::Sender<Launch>>>,
+    }
+
+    impl authority::GraftBuilder for ProbeGrant {
+        fn build(
+            &self,
+            _: &EpochGuard,
+            mut result: system_capnp::membrane::graft_results::Builder<'_>,
+        ) -> capnp::Result<()> {
+            // The parent has launched. Arm the child observation before the
+            // guest can receive the Executor, even if the parent reply is pending.
+            assert!(NEXT.replace(self.child.take()).is_none());
+            result.set_peer_id(b"test-host");
+            let mut entry = result.init_extras(1).get(0);
+            entry.set_name("restricted-executor");
+            entry
+                .init_cap()
+                .set_as_capability(self.executor.clone().client.hook);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn guest_spawn_uses_the_parent_wire_id_until_cleanup_after_parent_exit() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let probe = std::fs::read(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/target/authority-probe/wasm32-wasip3/release/authority_probe.wasm"
+                ))
+                .expect("build the guest with make authority-probe");
+                let guard = EpochGuard::fixed(Epoch::zero());
+                let (engine, _held) = runtime_engine().unwrap();
+                let service = user(2);
+                let parent = load(
+                    &issue(&guard, &engine, &FuelObserver::default(), service),
+                    &probe,
+                )
+                .await;
+
+                // The guest requests a descendant and waits for stdout. Only
+                // the descendant has a per-epoch ceiling, so it stays parked.
+                let fuel = FuelObserver::default();
+                let alice = user(1);
+                let root = load(
+                    &issue(&guard, &engine, &fuel, alice),
+                    &wat::parse_str(COMMAND).unwrap(),
+                )
+                .await;
+                let (tx, child) = oneshot::channel();
+                let grant = ProbeGrant {
+                    executor: derive(&root, None, Some(10_000)).await.unwrap(),
+                    child: Cell::new(Some(tx)),
+                };
+                // A new call made by the guest must identify the guest itself,
+                // even while its own caller remains live.
+                let grandparent = OutboundRegistry::default().register().unwrap();
+                let mut request = parent.spawn_request();
+                request
+                    .hook
+                    .set_invocation_origin(grandparent.origin())
+                    .unwrap();
+                let mut args = request.get().init_args(2);
+                args.set(0, "authority-probe");
+                args.set(1, "scratch-parent");
+                request
+                    .get()
+                    .set_membrane(capnp_rpc::new_client(authority::MembraneServer::new(
+                        guard.receiver.clone(),
+                        grant,
+                    )));
+                let observed = observe_next();
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    let response = request.send().promise.await.unwrap();
+                    let (process, parent_id) = read_handoff(response.get().unwrap());
+                    drop(response);
+                    let caller = observed.await.unwrap();
+                    assert_eq!(caller.instance_id, parent_id);
+                    assert_eq!(caller.parent_id, Some(grandparent.instance_id()));
+                    assert_eq!(caller.owner, Some(service));
+                    let child = child.await.unwrap();
+                    fuel.wait_for_suspension(1).await;
+                    assert_eq!(child.parent_id, Some(parent_id));
+                    assert_eq!(child.owner, Some(alice));
+                    assert_ne!(child.instance_id, parent_id);
+                    assert_eq!(child.cleanup.state(), rpc::CleanupState::Running);
+                    drop(process);
+                    assert_eq!(caller.cleanup.wait().await, Ok(137));
+                    assert_eq!(
+                        caller.at_cleanup.await.unwrap(),
+                        (parent_id, Some(service), Some(grandparent.instance_id()))
+                    );
+                    assert_eq!(child.cleanup.wait().await, Ok(137));
+                    assert_eq!(
+                        child.at_cleanup.await.unwrap(),
+                        (child.instance_id, Some(alice), Some(parent_id))
+                    );
+                })
+                .await
+                .expect("guest and descendant must reach cleanup");
+            })
+            .await;
+    }
+
+    async fn exercise(pipeline_alice: bool, remote: bool) {
         let (engine, mut publisher) = runtime_engine().unwrap();
         let guard = EpochGuard::fixed(Epoch::zero());
         let fuel = FuelObserver::default();
         let bytes = wat::parse_str(COMMAND).unwrap();
         let alice = user(1);
         let service = user(2);
-        let issue = |owner| {
-            create_runtime_client_with_options(
-                false,
-                guard.clone(),
-                engine.clone(),
-                None,
-                CachePolicy::Shared,
-                crate::services::test_filesystem_resources(),
-                RuntimeClientOptions {
-                    grant: ExecutionGrant {
-                        owner: Some(owner),
-                        limits: FuelLimits::default(),
-                    },
-                    fuel_observer: Some(fuel.clone()),
-                    ..Default::default()
-                },
-            )
-        };
-        // Both restricted Executors cross the same service connection as named
-        // capabilities. Each was returned by withLimits on a separate RPC vat.
+        let issue = |owner| issue(&guard, &engine, &fuel, owner);
+        // A service receives both grants through its own tagged Cell ingress.
+        // Each grant and the service use independent local registries.
+        let caller = OutboundRegistry::default().register().unwrap();
+        let parent_id = (!remote).then_some(caller.instance_id());
         let grants = ServiceGrants {
-            delegated: attenuate(issue(alice), &bytes).await,
-            own: attenuate(issue(service), &bytes).await,
-        }
-        .handoff(&guard)
-        .await;
+            delegated: attenuate(issue(alice), &bytes, remote).await,
+            own: attenuate(issue(service), &bytes, remote).await,
+        };
+        let bootstrap = capnp_rpc::new_client(authority::MembraneServer::new(
+            guard.receiver.clone(),
+            grants,
+        ));
+        let (host, guest) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(host);
+        let (mut server, _export) =
+            graft::build_child_membrane_rpc_owned(read, write, bootstrap, caller.origin());
+        let mut dial = rpc::vat_dial::connect(guest.compat());
+        let grants = ServiceGrants::receive(&dial.bootstrap).await;
 
         let child = authority::membrane_client(guard.receiver.clone(), service.to_bytes());
         let (process, mut first) = service_spawn(&grants.delegated, &child, pipeline_alice).await;
@@ -521,11 +671,29 @@ mod delegation {
         assert_ne!(first.instance_id, second.instance_id);
         assert_ne!(first.instance_id, own_launch.instance_id);
         assert_ne!(second.instance_id, own_launch.instance_id);
-        drop(grants);
+        for launch in [&first, &second, &own_launch] {
+            assert_eq!(launch.parent_id, parent_id);
+            assert_ne!(Some(launch.instance_id), parent_id);
+        }
 
         let anchor = RemoteProcessOwner::new();
         let retained = anchor.acquire(process.clone()).await;
         drop(process);
+        // Keep the connection open after retirement to deliver a stale origin.
+        caller.close_and_join().await.unwrap();
+        drop(caller);
+        if !remote {
+            let (late, observed) = service_spawn(&grants.delegated, &child, pipeline_alice).await;
+            assert_eq!(observed.parent_id, None);
+            assert_eq!(observed.owner, Some(alice));
+            drop(late);
+            assert_eq!(observed.cleanup.wait().await, Ok(137));
+            assert_eq!(
+                observed.at_cleanup.await.unwrap(),
+                (observed.instance_id, Some(alice), None)
+            );
+        }
+        drop(grants);
         let stream = check_process_access(&retained).await;
         assert!(!*first.termination.borrow());
         assert_eq!(first.cleanup.state(), rpc::CleanupState::Running);
@@ -542,7 +710,7 @@ mod delegation {
         assert_eq!(first.cleanup.wait().await, Ok(137));
         assert_eq!(
             first.at_cleanup.await.unwrap(),
-            (first.instance_id, Some(alice))
+            (first.instance_id, Some(alice), parent_id)
         );
         drop(stream);
         assert!(!*second.termination.borrow());
@@ -553,22 +721,29 @@ mod delegation {
         assert_eq!(tokio::join!(exit_code(sibling), exit_code(own)), (0, 0));
         assert_eq!(
             second.at_cleanup.await.unwrap(),
-            (second.instance_id, Some(alice))
+            (second.instance_id, Some(alice), parent_id)
         );
         assert_eq!(
             own_launch.at_cleanup.await.unwrap(),
-            (own_launch.instance_id, Some(service))
+            (own_launch.instance_id, Some(service), parent_id)
         );
+        let _ = dial.driver.shutdown_and_join().await.unwrap();
+        let _ = server.shutdown_and_join().await.unwrap();
     }
 
     #[tokio::test]
     async fn rpc_handoff_preserves_owners_and_independent_lifetimes() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                for pipeline_alice in [false, true] {
-                    tokio::time::timeout(Duration::from_secs(15), exercise(pipeline_alice))
+                for remote in [false, true] {
+                    for pipeline_alice in [false, true] {
+                        tokio::time::timeout(
+                            Duration::from_secs(15),
+                            exercise(pipeline_alice, remote),
+                        )
                         .await
                         .expect("delegated children must reach cleanup");
+                    }
                 }
             })
             .await;

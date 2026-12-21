@@ -233,6 +233,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Record the immediate local spawning Cell's `CellInstanceId` through child
+  cleanup. Parentage remains unknown without a live local invocation origin
+  ([#926](https://github.com/wetware/ww/issues/926)).
+
 - Return a fresh `CellInstanceId` alongside the owning `Process` from
   `Executor.spawn`. Copying the ID grants no authority and does not keep
   the Cell alive ([#926](https://github.com/wetware/ww/issues/926)).
