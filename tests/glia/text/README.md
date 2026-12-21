@@ -35,6 +35,10 @@ A decoded non-LF scalar advances the decoder before oversize latches. Malformed 
 
 Logical lines expose payloads alone. Lossless records retain the original terminator and source span with each payload. The alias test reconstructs `\r\n\nx\rlast` byte for byte from the lossless records. The logical payload sequence is `["", "", "x\rlast"]`.
 
+## Ratified whitespace policy
+
+General-purpose whitespace splitting defaults to the `White_Space` property from the Unicode version pinned by the compatibility profile. Explicit ASCII splitting remains available. The independent ASCII `wc` control uses HT, LF, FF, CR and SPACE. It treats VT (U+000B) as payload. The [POSIX-locale `space` class](https://man.archlinux.org/man/isspace.3.en) includes VT. The fixture counts 2 ASCII and 3 POSIX tokens on the same input that Unicode splits into 5. The compatibility version and public names and signatures remain open. See the [Glia text contract](../../../doc/glia/README.md#whitespace-splitting) and [versioned Unicode property data](https://www.unicode.org/Public/17.0.0/ucd/PropList.txt).
+
 ## Decisions for approval
 
 | Decision | Recommendation and evidence |
@@ -42,7 +46,6 @@ Logical lines expose payloads alone. Lossless records retain the original termin
 | Record boundaries and output | Treat LF and CRLF as delimiters. Keep a bare CR as payload. Emit empty records at delimiters and one final nonempty record at clean EOF. Empty input and a terminal delimiter add no extra record. Preserve original byte spans and terminators for byte-preserving output. Normalize to LF only when the caller requests it. With LF alone, `é\r\n` yields payload `é\r`. Dropping an unterminated record would omit `x\r` at EOF. Reconsider LF-only handling if a selected consumer needs CR as payload before LF. |
 | Record limits and failure | Set an explicit payload byte limit that excludes the delimiter. Fail at the first scalar that would exceed the limit. Keep completed records visible and latch the failure without draining to the next delimiter. A split CRLF can follow a full payload. Bare CR counts toward the limit once classified. A source or decoding failure ends the partial record without emitting it. Preserve its typed cause, including while CR is pending. Select the numeric limit during integration. Reconsider fail-fast if a selected consumer requires recovery at the next delimiter. |
 | Stop and cancellation | Keep prefetched bytes, partial payload and pending CR with the shared view across early stop and a cooperative pause at confirmed progress. The fixture pauses between scalar steps. Cancellation during a suspended read and raw reads interleaved with a record view require separate decisions. |
-| Word boundaries | Recommend the `White_Space` property from the Unicode version pinned by the compatibility profile for general whitespace tokenization. Preserve the independent ASCII `wc` control with HT, LF, FF, CR and SPACE. The POSIX-locale `space` class also includes VT (U+000B). The fixture counts 2 ASCII and 3 POSIX tokens on the same input that Unicode splits into 5. Public names and signatures remain open. See [Unicode 17.0 property data](https://www.unicode.org/Public/17.0.0/ucd/PropList.txt) and [POSIX-locale character classification](https://man.archlinux.org/man/isspace.3.en). |
 | Diagnostic positions | Approve the fixture's byte positions before exposing a diagnostic contract. A sequence-start offset locates the malformed scalar. An additional offending-byte offset would help if a parser needs to identify the invalid continuation. |
 
-Each record policy above remains a candidate for review. The fixtures compare LF-only handling and dropping final records with the proposed behavior.
+Record policies, numeric limits and recovery semantics remain provisional. The fixtures compare LF-only handling and dropping final records with the proposed behavior.

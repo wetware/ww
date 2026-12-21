@@ -132,6 +132,10 @@ answer. These are service semantics under [#873](https://github.com/wetware/ww/i
 - Text is valid UTF-8. Bytes cover all octets. Normalize identifiers to NFC
   for lookup and duplicate checking, retaining original byte spans. Leave
   string contents and binary data unchanged.
+- Default general-purpose whitespace splitting to Unicode `White_Space`
+  from the Unicode version pinned by the compatibility profile. Keep explicit
+  ASCII splitting. The [text contract](README.md#whitespace-splitting) records
+  the separate ASCII `wc` control and the candidate record policy.
 - Prefer data-last functions. Use one advancing cursor for aliases of a live
   view, sharing pending transformed output as well as input position. Immutable
   data supports fresh traversals. Preserve callback timing, bounded demand,
