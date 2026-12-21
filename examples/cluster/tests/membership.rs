@@ -133,7 +133,7 @@ fn dropping_a_transaction_discards_record_index_and_clock_changes() {
     }
     let view = table.reader().snapshot().unwrap();
     assert_eq!(view.revision(), 1);
-    assert_eq!(view.lookup(&[1]).unwrap().incarnation(), Some(10));
+    assert_eq!(view.lookup(&[1]).unwrap().incarnation(), 10);
     assert!(equal_peers(&view, Attribute::Hostname, text("changed")).is_empty());
     assert_eq!(table.transaction().advance(Duration::ZERO), Ok(0));
 }
@@ -237,7 +237,6 @@ fn projection_cannot_restore_fields_or_expand_the_row_set() {
     let projected = restricted
         .project(Projection {
             hostname: false,
-            incarnation: false,
             metadata_keys: &["tier"],
         })
         .unwrap();
@@ -248,24 +247,19 @@ fn projection_cannot_restore_fields_or_expand_the_row_set() {
     let projected_again = projected
         .project(Projection {
             hostname: true,
-            incarnation: true,
             metadata_keys: &["tier", "secret"],
         })
         .unwrap();
     for row in projected_again.iter().chain(projected_again.lookup(&[2])) {
         assert!(row.hostname().is_none());
-        assert!(row.incarnation().is_none());
+        assert_eq!(row.incarnation(), u128::from(row.peer()[0]));
         assert_eq!(
             row.metadata().map(|(key, _)| key).collect::<Vec<_>>(),
             ["tier"]
         );
     }
 
-    for attribute in [
-        Attribute::Hostname,
-        Attribute::Incarnation,
-        Attribute::Metadata("secret".into()),
-    ] {
+    for attribute in [Attribute::Hostname, Attribute::Metadata("secret".into())] {
         assert!(matches!(
             projected_again.derive(&[
                 Operation::Limit(0),
@@ -278,6 +272,32 @@ fn projection_cannot_restore_fields_or_expand_the_row_set() {
             Err(Error::HiddenAttribute)
         ));
     }
+
+    assert_eq!(
+        equal_peers(
+            &projected_again,
+            Attribute::Incarnation,
+            Value::Incarnation(2)
+        ),
+        [2],
+    );
+    assert!(equal_peers(
+        &projected_again,
+        Attribute::Incarnation,
+        Value::Incarnation(1)
+    )
+    .is_empty());
+    assert_eq!(
+        peers(
+            &projected_again
+                .derive(&[Operation::OrderBy(
+                    Attribute::Incarnation,
+                    Direction::Descending
+                ),])
+                .unwrap()
+        ),
+        [3, 2],
+    );
 
     // The full index contains peer 1. The projected relation does not.
     assert_eq!(

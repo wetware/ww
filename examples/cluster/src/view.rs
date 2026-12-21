@@ -74,10 +74,9 @@ pub enum Operation {
     Reverse,
 }
 
-/// A local projection with a mandatory peer field. Metadata access is opt-in
-/// by key. Each projection can only remove fields from its input View.
+/// Projection always exposes peer identity and process incarnation.
+/// Hostname and metadata access can only narrow from the input View.
 pub struct Projection<'a> {
-    pub incarnation: bool,
     pub hostname: bool,
     pub metadata_keys: &'a [&'a str],
 }
@@ -86,7 +85,6 @@ pub struct Projection<'a> {
 enum Visibility {
     Full,
     Projected {
-        incarnation: bool,
         hostname: bool,
         metadata: BTreeSet<String>,
     },
@@ -197,8 +195,7 @@ impl Predicate {
 impl Visibility {
     fn allows(&self, attribute: &Attribute) -> bool {
         match (self, attribute) {
-            (Self::Full, _) | (_, Attribute::Peer) => true,
-            (Self::Projected { incarnation, .. }, Attribute::Incarnation) => *incarnation,
+            (Self::Full, _) | (_, Attribute::Peer | Attribute::Incarnation) => true,
             (Self::Projected { hostname, .. }, Attribute::Hostname) => *hostname,
             (Self::Projected { metadata, .. }, Attribute::Metadata(key)) => metadata.contains(key),
         }
@@ -309,8 +306,6 @@ impl View {
             state: Arc::clone(&self.state),
             selected,
             visibility: Visibility::Projected {
-                incarnation: projection.incarnation
-                    && self.visibility.allows(&Attribute::Incarnation),
                 hostname: projection.hostname && self.visibility.allows(&Attribute::Hostname),
                 metadata,
             },
@@ -379,10 +374,8 @@ impl<'a> Row<'a> {
         &self.member.peer
     }
 
-    pub fn incarnation(&self) -> Option<u128> {
-        self.visibility
-            .allows(&Attribute::Incarnation)
-            .then_some(self.member.incarnation)
+    pub fn incarnation(&self) -> u128 {
+        self.member.incarnation
     }
 
     pub fn hostname(&self) -> Option<&'a str> {

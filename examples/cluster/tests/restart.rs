@@ -78,7 +78,7 @@ fn authorized_equal_sequence_restart_and_delayed_old_traffic() {
     assert_eq!(clock.tick(&mut table, 3), 0);
     assert!(admission.receive(&mut table, 2, 7, Some(1))); // Go's strict old > new rejects.
     let rebooted = reader.snapshot().unwrap();
-    assert_eq!(rebooted.first().unwrap().incarnation(), Some(2));
+    assert_eq!(rebooted.first().unwrap().incarnation(), 2);
 
     assert_eq!(clock.tick(&mut table, 4), 0);
     let revision = reader.snapshot().unwrap().revision();
@@ -89,8 +89,8 @@ fn authorized_equal_sequence_restart_and_delayed_old_traffic() {
     assert_eq!(clock.tick(&mut table, 12), 0);
     assert_eq!(clock.tick(&mut table, 13), 1); // Authorized reboot's deadline.
     assert!(reader.snapshot().unwrap().first().is_none());
-    assert_eq!(old.first().unwrap().incarnation(), Some(1));
-    assert_eq!(rebooted.first().unwrap().incarnation(), Some(2));
+    assert_eq!(old.first().unwrap().incarnation(), 1);
+    assert_eq!(rebooted.first().unwrap().incarnation(), 2);
 }
 
 #[test]
