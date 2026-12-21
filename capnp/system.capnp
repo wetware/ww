@@ -70,10 +70,31 @@ struct UserId @0xbb3b119b4827a34e {
   # Canonical 49-byte ww:user:v1 identity. The ID carries no authority.
 }
 
+interface ExecutionOffer @0xe6704a9fea0b147e {
+  # Terminal supplies this capability for one authorization attempt.
+  # Sealing ends issuance. Calls on pending grants fail immediately.
+  # Only login commitment activates grants and binds the decision's UserId.
+  # Aborting the attempt permanently invalidates all its grants.
+  # Each fuel restriction intersects the corresponding operator ceiling.
+  runtime @0 (
+    lifetime :FuelLimit,
+    perEpoch :FuelLimit
+  ) -> (runtime :Runtime);
+
+  executor @1 (
+    wasm :Data,
+    lifetime :FuelLimit,
+    perEpoch :FuelLimit
+  ) -> (executor :Executor);
+  # The Host checks the supplied bytes against the execution ceiling.
+  # The resulting Executor can launch only those bytes.
+}
+
 interface AuthPolicy @0xb1322fcb32c13bc1 {
-  authorize @0 (verifyingKey :Data) -> (decision :Decision);
+  authorize @0 (verifyingKey :Data, execution :ExecutionOffer) -> (decision :Decision);
   # Terminal sends the 32-byte Ed25519 key from a verified challenge.
   # Only the trusted policy selected for this generation can bind a user.
+  # A null execution pointer withholds issuance. Keep the offer private.
 
   struct Decision {
     union {
