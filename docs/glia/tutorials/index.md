@@ -6,7 +6,7 @@ We'll build up to a small downloader that you can break, repair and run again. A
 
 **Start here.** If you've written a little code in any language, turn to chapter 1. Already comfortable with ML? Try the experiment in chapter 8. Here for the network? Start with the four bytes in chapter 11.
 
-**Using this edition.** Each example starts fresh. Select **Run** to see a value, change the code and run it again. The notebook displays the last definition's value. A file with `main` runs as a command instead. Input and output bytes appear in hexadecimal. If you have the text edition, work through the predictions beside each example.
+**Using this edition.** Each notebook exercise starts fresh. Chapter 12 also includes a [collections walkthrough](/docs/tutorials/files/#12-follow-the-list) for the planned installed shell. Its examples share one session. Select **Run** to see a value, change the code and run it again. The notebook displays the last definition's value. A file with `main` runs as a command instead. Input and output bytes appear in hexadecimal. If you have the text edition, work through the predictions beside each example.
 
 **What runs here.** The interactive edition uses Glia's Rust parser for syntax. A small teaching evaluator runs the examples locally. It checks values as it encounters them and cannot certify types, effects or production support. Names beginning with `Lab::` belong to this book. They supply a tiny test environment with simulated stores, workers and peers. Nothing contacts a real peer.
 
@@ -16,7 +16,7 @@ We'll build up to a small downloader that you can break, repair and run again. A
 
 1. [Your first few minutes](/docs/tutorials/first-steps/) · Calculate how much space you need. Give a calculation a name, call it again and recover from a typo.
 2. [From the shell to a command](/docs/tutorials/commands/) · Pass a function to another function, see what the compiler can infer and follow a byte from input to output.
-3. [Put a file back together](/docs/tutorials/files/) · Reconstruct a recording from pieces that arrive out of order. Find out what happens when two pieces are identical.
+3. [Put a file back together](/docs/tutorials/files/) · Explore lists and maps. Reconstruct a recording from pieces that arrive out of order. Find out what happens when two pieces are identical.
 4. [Ask a peer](/docs/tutorials/peers/) · Decide who to ask for a missing piece. Give a worker just enough authority to fetch it.
 5. [Finish the downloader](/docs/tutorials/downloader/) · Survive a lost reply, a corrupt block and a restart.
 
