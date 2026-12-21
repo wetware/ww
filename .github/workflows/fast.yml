@@ -389,6 +389,9 @@ jobs:
 
     - name: Test owner admission and native CLI grants through stock PID0
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      env:
+        # Reuse compiled components across Hosts with separate homes.
+        WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm
       run: |
         python3 tests/test_owner_policy.py
         cargo test --locked -p ww --bin ww auth_cmd::tests::

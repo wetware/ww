@@ -1,5 +1,6 @@
 """Exercise stock PID0 user admission and CLI grants with disposable offline Kubo."""
 
+import argparse
 import os
 from pathlib import Path
 import subprocess
@@ -8,6 +9,11 @@ from kubo_fixture import isolated_kubo
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--cold-release', action='store_true',
+                        help='Use a release Host with a fresh compilation cache for each boot')
+    args = parser.parse_args()
+
     root = Path(__file__).resolve().parents[1]
     subprocess.run(['make', 'std', 'owner-policy', 'policy-cell-only'], cwd=root, check=True)
     cases = [
@@ -18,8 +24,12 @@ def main():
     ]
     with isolated_kubo() as kubo:
         env = dict(os.environ, WW_TEST_KUBO_ADDR=kubo['IPFS_API'].removeprefix('http://'))
+        cargo = ['cargo', 'test', '--locked']
+        if args.cold_release:
+            env.pop('WW_CWASM_DIR', None)
+            cargo.append('--release')
         result = subprocess.run(
-            ['cargo', 'test', '--locked', '-p', 'ww', '--test', 'pid0_e2e', '--',
+            [*cargo, '-p', 'ww', '--test', 'pid0_e2e', '--',
              '--include-ignored', '--exact', *cases, '--test-threads=1',
              '--format', 'pretty', '--color', 'never'],
             cwd=root, env=env, text=True, stdout=subprocess.PIPE,
