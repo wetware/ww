@@ -33,7 +33,7 @@ Before we fix that, let's give the order a single home.
 
 **R3 preview.** The library names and signatures are provisional. The examples show intended behavior and haven’t been verified with an installed release. The notebook’s Run buttons use a smaller teaching language. The following shell session is a walkthrough.
 
-Start with `ww glia shell`. Enter one definition or expression at a time and keep the session open. We’ll use string labels for the blocks so you can tell a block’s name from its contents.
+Start with `ww glia shell`. Keep the session open. Submit each box separately. You can define several names together, then ask a question in a separate expression. If you paste a box, use [Submit](/docs/reference/shell/#phrases) when you’re ready. We’ll use string labels for the blocks so you can tell a block’s name from its contents.
 
 Our recording has four pieces. Let’s write down the order in which they play.
 
@@ -57,6 +57,9 @@ What order would we hear the notes in if we played it backwards?
 
 ```
 let backwards = recording | List::reverse
+```
+
+```
 backwards
 ```
 
@@ -86,6 +89,9 @@ Glia’s lists are *immutable*. Reversing a list gives you a new list. You’re 
 
 ```
 let restored = backwards | List::reverse
+```
+
+```
 restored == recording
 ```
 
@@ -95,6 +101,9 @@ Let’s give the recording a short introduction. Put one more C at the front.
 
 ```
 let extended = ["C", ..recording]
+```
+
+```
 extended
 ```
 
@@ -114,6 +123,9 @@ We’ve already downloaded A and C. Let’s keep them in a *map* so we can look 
 
 ```
 let cached = {"A": 8, "C": 32}
+```
+
+```
 cached | Map::get "A"
 ```
 
@@ -159,7 +171,7 @@ Expected result
 ["B"]
 ```
 
-Read the bar as “then.” Start with the recording, then keep the pieces missing from the cache. Giving `missing` just the cache leaves a function waiting for a label. The filter supplies those labels one at a time.
+Read the bar as “then.” Glia evaluates the input once and passes it as the last argument to the next stage. Start with the recording, then keep the pieces missing from the cache. Giving `missing` just the cache leaves a function waiting for a label. The filter supplies those labels one at a time.
 
 **Try it.** Which labels would you get with only C in the cache?
 
@@ -175,6 +187,9 @@ A peer named Jo sends us B. For now, assume we’ve checked the byte.
 
 ```
 let complete = cached | Map::insert "B" 16
+```
+
+```
 complete | Map::get "B"
 ```
 
@@ -224,7 +239,9 @@ Let’s look up every label in playback order.
 ```
 let assemble cache =
   recording | List::map (func id -> Map::get id cache)
+```
 
+```
 assemble cached
 ```
 
@@ -252,6 +269,9 @@ Playback order comes from the list. You can build the cache in a different order
 
 ```
 let fromLee = {"C": 32, "B": 16, "A": 8}
+```
+
+```
 fromLee == complete
 ```
 
@@ -285,6 +305,9 @@ let count counts id =
 
 let once = count {} "A"
 let twice = count once "A"
+```
+
+```
 twice | Map::get "A"
 ```
 
@@ -294,11 +317,11 @@ Expected result
 Some 2
 ```
 
-We keep passing the new table into the next call. A *fold* does that for us.
+We keep passing the new table into the next call. A *fold* does that for us. Give it the step, `count`, and the starting table, `{}`. The list comes through the pipe.
 
 ```
 let frequencies items =
-  items | List::fold {} count
+  items | List::fold count {}
 
 let plays = frequencies recording
 ```
@@ -331,7 +354,7 @@ let firstMissing cache items =
     if missing cache id then Stop (Some id)
     else Continue soFar
   in
-  items | List::fold_until None check
+  items | List::fold_until check None
 ```
 
 ```
@@ -379,6 +402,8 @@ recording | List::map (func id -> attempt (lookup id))
 
 The difference is where you put `attempt`. Around the whole traversal, it catches the failure after the traversal stops. Inside the callback, it turns each typed failure into a value the list can hold.
 
+The request to A still happened. Handling a failure doesn’t undo earlier work.
+
 A peer that answers “I don’t have B” gives you a successful lookup with no value, `Ok None`. A timeout leaves the question open.
 
 **Try thinking like the downloader.** Which version lets you retry just the failed requests?
@@ -391,6 +416,9 @@ The body of `frequencies` knows nothing about music. Try it on a list of peers w
 
 ```
 let senders = ["jo", "mina", "jo"]
+```
+
+```
 frequencies senders | Map::get "jo"
 ```
 
@@ -413,7 +441,7 @@ let count counts id =
   counts | Map::update id increment
 
 let frequencies items =
-  items | List::fold {} count
+  items | List::fold count {}
 
 let main () =
   let senders = ["jo", "mina", "jo"] in

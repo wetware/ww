@@ -53,7 +53,7 @@ let main () =
   let totals =
     stdin
     | Text::words
-    | Stream::fold {} count
+    | Stream::fold count {}
   in
   totals
   | Map::entries

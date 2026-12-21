@@ -62,4 +62,12 @@ Under the contract, passing `next` above and `()` to `apply` violates the requir
 
 A remote lookup can return the same byte as a local lookup. Its signature still needs to account for a possible remote call, even on a cache hit. Permission to read one store says nothing about another store. See [Effects and capabilities](/docs/explanation/).
 
-In the wider [language design](https://github.com/wetware/ww/blob/33d1a53b1ecb802beb169889649909d212e764df/doc/glia/README.md), a resident map supports pure lookup. A shared lookup can fail because a block is unavailable. A missing block cannot establish that a key is absent. Neither map API is in the first-command prelude.
+In the wider [language design](https://github.com/wetware/ww/blob/a1af11acad91a9c7474d88d46d9d952f6a84c961/doc/glia/language-design.md#persistent-collections), a resident map supports pure lookup. A shared lookup can fail because a block is unavailable. A missing block cannot establish that a key is absent. Neither map API is in the first-command prelude.
+
+## Typed failures
+
+**R3 design.** A typed failure propagates to the caller unless handled. In `attempt (lookup key)`, a successful lookup becomes `Ok value` and a typed failure becomes an error value carrying the original failure. A successful lookup can still yield `Ok None`.
+
+The boundary is the evaluation of the expression in parentheses. It includes resuming a suspended call. If the expression returns a function, calling it later is outside that boundary. A completed write stays written. Traps, resource limits and host cancellation remain separate runtime outcomes.
+
+[Compare stopping a batch with keeping one outcome per request.](/docs/tutorials/files/#when-a-lookup-fails)

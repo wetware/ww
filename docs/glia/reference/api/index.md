@@ -91,7 +91,7 @@ Names beginning with `Lab::` belong to [Learn Glia](/docs/tutorials/downloader/#
 
 The signatures here and in Map are sketches. Read an arrow as “takes this, then gives you that.” The same type variable, such as `'a`, stands for the same type wherever it appears in a signature. A repeated `!e` carries the callback’s effects into the traversal.
 
-A finite immutable sequence. Positions matter and duplicates are allowed. Each traversal starts at the beginning. These operations need no grants of their own. A supplied function can require grants and contribute effects.
+A list is a finite immutable sequence. In shell examples, submit each box separately. Positions matter and duplicates are allowed. Each traversal starts at the beginning. These operations need no grants of their own. A supplied function can require grants and contribute effects.
 
 ## List::length
 
@@ -162,14 +162,17 @@ Expected `["A", "A"]`.
 *Proposed signature*
 
 ```
-fold : 's -> ('s -> 'a -> 's !e) -> list<'a> -> 's !e
+fold : ('s -> 'a -> 's !e) -> 's -> list<'a> -> 's !e
 ```
 
-`List::fold initial step items` calls `step accumulator item` from left to right. The returned value becomes the next accumulator. An empty list returns `initial`. A typed failure escapes immediately.
+`List::fold step initial items` calls `step accumulator item` from left to right. The returned value becomes the next accumulator. An empty list returns `initial`. A typed failure escapes immediately.
 
 ```
 let subtract remaining size = remaining - size
-[8, 16] | List::fold 64 subtract
+```
+
+```
+[8, 16] | List::fold subtract 64
 ```
 
 Expected **40**. The first call computes `64 - 8`. The next computes `56 - 16`.
@@ -179,16 +182,18 @@ Expected **40**. The first call computes `64 - 8`. The next computes `56 - 16`.
 *Proposed signature*
 
 ```
-fold_until : 's -> ('s -> 'a -> step<'s> !e) -> list<'a> -> 's !e
+fold_until : ('s -> 'a -> step<'s> !e) -> 's -> list<'a> -> 's !e
 ```
 
-`List::fold_until initial step items` calls `step accumulator item`. Here `step` names the two possible decisions. A `Continue` supplies the next accumulator. A `Stop` returns its payload immediately. Exhaustion returns the final accumulator. A typed failure propagates separately.
+`List::fold_until step initial items` calls `step accumulator item`. Here `step` names the two possible decisions. A `Continue` supplies the next accumulator. A `Stop` returns its payload immediately. Exhaustion returns the final accumulator. A typed failure propagates separately. Returning a result value such as `Error e` as the accumulator does not by itself stop a fold.
 
 ```
 let beforeB n id =
   if id == "B" then Stop n else Continue (n + 1)
+```
 
-["A", "B", "C"] | List::fold_until 0 beforeB
+```
+["A", "B", "C"] | List::fold_until beforeB 0
 ```
 
 Expected **1**. The callback never sees C.
@@ -201,7 +206,7 @@ Expected **1**. The callback never sees C.
 sort_by : ('a -> string !pure) -> list<'a> -> list<'a>
 ```
 
-`List::sort_by key items` returns a list in ascending order of the selected key. This example shows just the case of a pure string key function and distinct ASCII keys. It makes no assumption about ties or the number of key evaluations.
+`List::sort_by key items` returns a list in ascending order of the selected key. This example shows just the case of a pure string key function and distinct ASCII keys. Tie handling is outside this example.
 
 ```
 [("pear", 2), ("apple", 1)] | List::sort_by Pair::first
@@ -213,7 +218,7 @@ Expected `[("apple", 1), ("pear", 2)]`.
 
 **R3 preview.** The names and signatures below are provisional.
 
-Here `map<'v>` is shorthand for a map with string keys and values of type `'v`. A resident map associates string keys with values in memory. Equal maps have the same bindings regardless of how they were constructed, provided the values support equality. No operation here requires network access. A callback can have effects of its own.
+Here `map<'v>` is shorthand for a map with string keys and values of type `'v`. A resident map associates string keys with values in memory. Keys compare by their original UTF-8 bytes. For example, a single é and an e followed by a combining acute accent are distinct keys. Equal maps have the same bindings regardless of how they were constructed, provided the values support equality. No operation here requires network access. A callback can have effects of its own.
 
 ## Map::get
 
@@ -223,10 +228,13 @@ Here `map<'v>` is shorthand for a map with string keys and values of type `'v`. 
 get : string -> map<'v> -> option<'v>
 ```
 
-`Map::get key table` returns `Some value` when the key is present and `None` otherwise. Lookup is pure. Obtaining the data from a remote store is a separate, fallible operation.
+`Map::get key table` returns `Some value` when the key is present and `None` otherwise. Lookup is pure. Obtaining the data from a remote store is a separate, fallible operation that requires authority.
 
 ```
 let sizes = {"empty": 0}
+```
+
+```
 (Map::get "empty" sizes, Map::get "unknown" sizes)
 ```
 
@@ -245,6 +253,9 @@ insert : string -> 'v -> map<'v> -> map<'v>
 ```
 let old = {"copies": 2}
 let revised = old | Map::insert "copies" 3
+```
+
+```
 (Map::get "copies" old, Map::get "copies" revised)
 ```
 
@@ -293,10 +304,17 @@ let toggle previous =
 
 let enabled = {} | Map::update "debug" toggle
 let disabled = enabled | Map::update "debug" toggle
+```
+
+```
 (Map::get "debug" enabled, Map::get "debug" disabled)
 ```
 
-Expected `(Some 1, None)`. If `change` raises a typed failure, it propagates. The old map remains available. Effects already performed by the callback are not undone.
+Expected `(Some 1, None)`.
+
+For optional values, returning `Some None` stores an empty option under the key. Returning `None` removes the key.
+
+Resuming a suspended update never repeats the callback. If `change` raises a typed failure, it propagates. No updated map is returned. The old map remains available. Effects already performed by the callback are not undone.
 
 ## Map::entries
 
@@ -306,7 +324,7 @@ Expected `(Some 1, None)`. If `change` raises a typed failure, it propagates. Th
 entries : map<'v> -> list<(string, 'v)>
 ```
 
-`Map::entries table` produces key-value pairs. Request sorting explicitly whenever output order matters.
+`Map::entries table` produces key-value pairs. Within a compatibility profile and key domain, the same set of keys gives the same order across supported hosts. Values, edit history and storage layout do not affect it. That order needn’t be alphabetical. Request sorting explicitly whenever output order matters.
 
 ```
 {"z": 1, "a": 2} | Map::entries | List::sort_by Pair::first
