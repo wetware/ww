@@ -1,7 +1,8 @@
 //! Two distinct test Cells. Only the driver links the production stage runner.
-use glia_stdio::write;
+use glia_stdio::failed;
 #[cfg(feature = "tool")]
-use glia_stdio::{failed, stdio};
+use glia_stdio::stdio;
+use glia_stdio::write;
 use system::{system_capnp::membrane, Guest};
 #[cfg(feature = "tool")]
 use wit_bindgen::StreamResult;
@@ -32,3 +33,25 @@ impl Guest for Fixture {
     }
 }
 system::export!(Fixture);
+
+// Successful grafts must withhold every service. Check this in the guest,
+// including the transport probe, independently of the Host observer.
+async fn restricted(
+    grants: &membrane::Client,
+    count: u32,
+) -> capnp::Result<capnp::capability::Response<membrane::graft_results::Owned>> {
+    let reply = grants.graft_request().send().promise.await?;
+    let g = reply.get()?;
+    if g.get_peer_id()?.is_empty()
+        || g.has_runtime()
+        || g.has_identity()
+        || g.has_authority()
+        || g.has_stat()
+        || g.has_network()
+        || g.has_routing()
+        || g.get_extras()?.len() != count
+    {
+        return Err(failed("unexpected graft"));
+    }
+    Ok(reply)
+}

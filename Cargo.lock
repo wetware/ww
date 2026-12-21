@@ -3117,6 +3117,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-frontend-cell"
+version = "0.1.0"
+dependencies = [
+ "glia-frontend",
+ "glia-stdio",
+ "wit-bindgen 0.62.0",
+]
+
+[[package]]
 name = "glia-parser-probe"
 version = "0.1.0"
 dependencies = [

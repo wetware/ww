@@ -21,6 +21,16 @@ pub async fn run(grants: membrane::Client, mode: String) -> capnp::Result<()> {
         "overflow" | "stderr-overflow" => {
             return write(vec![b'!'; 8 * 1024 * 1024 + 1], mode == "stderr-overflow").await;
         }
+        "probe" => {
+            restricted(&grants, 0).await?;
+            restricted(&grants, 0).await?;
+            let input = glia_stdio::read_input().await?;
+            if input == b"reject probe" {
+                write(vec![b'!'; 256 * 1024], true).await?;
+                return Err(failed("probe rejected"));
+            }
+            return write(input, false).await;
+        }
         "copy" => {}
         _ => return Err(failed("unknown mode")),
     }
