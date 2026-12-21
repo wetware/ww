@@ -34,7 +34,7 @@ impl std::error::Error for InvalidUserId {}
 
 // Dalek accepts some noncanonical encodings. Require one encoding per
 // nonidentity point in the Ed25519 prime-order subgroup.
-pub(crate) fn valid_key(key: &VerifyingKey) -> bool {
+pub fn valid_key(key: &VerifyingKey) -> bool {
     let point = key.to_edwards();
     !key.is_weak() && point.compress().to_bytes() == key.to_bytes() && point.is_torsion_free()
 }

@@ -27,15 +27,26 @@ that login failed and PID0 stopped.
 
 ## Stock PID0
 
+Fast CI runs `python3 tests/test_owner_policy.py` on pull requests and
+pushes to master. The script builds stock PID0 and the owner policy,
+starts an isolated offline Kubo and checks that both owner cases pass.
+Run it from the repository root with `ipfs` on PATH.
+
 The [stock boot tests](../../pid0_e2e/auth.rs) use a disposable Kubo daemon.
 Set `WW_TEST_KUBO_ADDR` to its API address in `host:port` form.
 
 ```sh
-make std policy-cell-probes
+make std owner-policy policy-cell-probes
 cargo test --locked -p ww --test pid0_e2e -- rust_pid0_policy rust_pid0_requires_selected_policy_registration --include-ignored --test-threads=1
 ```
 
-These tests boot the packaged kernel with the policy mounted at
+The [owner tests](../../pid0_e2e/owner.rs) use a disposable HOME and a
+loopback port. The client derives the Host pin from the same persistent
+identity that signs the login. Its transport uses a fresh key. The tests
+check an owner Stat call, denial of an unrelated key, zero signer
+presentations on a pin mismatch and no Terminal when the policy is absent.
+
+The fixture tests boot the packaged kernel with the policy mounted at
 `/boot/auth.wasm` and a separate directory mounted at the root. The
 ordinary policy Cell reads `etc/users` and `etc/mode` under `WW_ROOT`.
 The [client fixture](../../policy_cell/client.rs) supplies two public IDs

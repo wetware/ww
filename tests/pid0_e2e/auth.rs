@@ -6,6 +6,9 @@ use futures::StreamExt;
 use libp2p::{swarm::SwarmEvent, Multiaddr, StreamProtocol, SwarmBuilder};
 use rpc::vat_dial::{connect, VatDial};
 
+#[path = "owner.rs"]
+mod owner;
+
 fn policy_options() -> Result<NodeOptions> {
     let policy = Path::new("target/policy-cell/policy.wasm")
         .canonicalize()
@@ -36,8 +39,8 @@ async fn terminal(control: &mut libp2p_stream::Control, peer: PeerId) -> Result<
     Ok(connect(stream))
 }
 
-async fn exercise(address: Multiaddr, exit: bool) -> Result<()> {
-    let mut swarm = SwarmBuilder::with_new_identity()
+fn client_swarm() -> Result<libp2p::Swarm<libp2p_stream::Behaviour>> {
+    Ok(SwarmBuilder::with_new_identity()
         .with_tokio()
         .with_tcp(
             Default::default(),
@@ -45,7 +48,11 @@ async fn exercise(address: Multiaddr, exit: bool) -> Result<()> {
             libp2p::yamux::Config::default,
         )?
         .with_behaviour(|_| libp2p_stream::Behaviour::new())?
-        .build();
+        .build())
+}
+
+async fn exercise(address: Multiaddr, exit: bool) -> Result<()> {
+    let mut swarm = client_swarm()?;
     let mut control = swarm.behaviour().new_control();
     swarm.dial(address)?;
     let peer = loop {
