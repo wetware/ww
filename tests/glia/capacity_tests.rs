@@ -214,10 +214,9 @@ impl Admitted<'_> {
         drop(child);
         assert_eq!(observation.cleanup().await, Cleanup::Confirmed(137));
         assert!(observation.request_termination().is_none());
-        overloaded(again.spawn_request().send().promise.await);
+        assert_eq!(trace.build.cause.get(), Some(Cause::StageFailed));
+        assert!(again.spawn_request().send().promise.await.is_err());
         assert_eq!(trace.launches.borrow().len(), 1);
-        assert_eq!(pool.available(), 3);
-        trace.build.close();
         assert_eq!(pool.available(), 5);
         Ok(())
     }

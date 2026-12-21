@@ -1,7 +1,7 @@
 //! Qualification-only ownership of a spawn from reservation to private wait.
 //! No backend promise is ever polled by a driver or tool RPC requester.
 use super::super::capacity::Ticket;
-use super::{Binding, Owner, Role, Trace};
+use super::{Binding, Role, Trace};
 use authority::Epoch;
 use capnp::capability::Request;
 use cid::Cid;
@@ -13,13 +13,21 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     future::Future,
     rc::{Rc, Weak},
+    sync::Arc,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Semaphore};
 use tokio_util::sync::CancellationToken;
 use ww::system_capnp::{executor, process};
 
+#[path = "cleanup_tests.rs"]
+mod cleanup_tests;
+pub(super) use cleanup_tests::cleanup_faults;
 #[path = "launch.rs"]
 mod launch;
+
+#[path = "operations.rs"]
+mod operations;
+use operations::Owner;
 
 type Spawn = Request<executor::spawn_params::Owned, executor::spawn_results::Owned>;
 
@@ -29,10 +37,12 @@ pub(super) enum Cause {
     Cancelled,
     Retired,
     DriverFailed,
+    StageFailed,
     Deadline,
     ReplyLost,
     WaitLost,
     SupervisorLost,
+    OperationFailed,
 }
 
 #[derive(Default)]
@@ -41,14 +51,44 @@ pub(super) struct Build {
     stopped: CancellationToken,
     unused: RefCell<Vec<Ticket>>,
     closed: Cell<bool>,
+    controls: RefCell<Vec<Weak<Observation>>>,
+    operations: OnceCell<Arc<Semaphore>>,
+    pub(super) barrier: Rc<Cell<Option<Barrier>>>,
+    watcher: OnceCell<tokio::task::AbortHandle>,
+    active: Cell<usize>,
+    // Fault control for the ordering where public diagnostics finish first.
+    pub(super) defer_failure: OnceCell<CancellationToken>,
+}
+
+impl Drop for Build {
+    fn drop(&mut self) {
+        if let Some(task) = self.watcher.get() {
+            task.abort();
+        }
+    }
 }
 
 impl Build {
+    // Observe the original watch even when no caller is polling a launch.
+    fn watch(self: &Rc<Self>, mut epoch: watch::Receiver<Epoch>, operations: Arc<Semaphore>) {
+        self.operations.set(operations).unwrap();
+        let weak = Rc::downgrade(self);
+        let stopped = self.stopped.clone();
+        let task = tokio::task::spawn_local(async move {
+            tokio::select! {
+                _ = stopped.cancelled() => (),
+                _ = epoch.changed() => if let Some(build) = weak.upgrade() {
+                    build.stop(Cause::Retired);
+                },
+            }
+        });
+        self.watcher.set(task.abort_handle()).unwrap();
+    }
+
     pub(super) fn new(tickets: Vec<Ticket>) -> Self {
-        Self {
-            unused: RefCell::new(tickets),
-            ..Self::default()
-        }
+        let build = Self::default();
+        build.unused.replace(tickets);
+        build
     }
 
     pub(super) fn claim(&self, role: Role) -> capnp::Result<Ticket> {
@@ -66,12 +106,29 @@ impl Build {
     pub(super) fn close(&self) {
         self.closed.set(true);
         self.unused.borrow_mut().clear();
+        self.finish_watch();
+    }
+
+    // Retained grafts keep their reservation but need no watcher after
+    // closure and the last requester and join monitor have finished.
+    fn finish_watch(&self) {
+        if self.closed.get() && self.active.get() == 0 {
+            if let Some(task) = self.watcher.get() {
+                task.abort();
+            }
+        }
     }
 
     pub(super) fn stop(&self, cause: Cause) {
         if self.cause.get().is_none() {
             self.cause.set(Some(cause));
             self.close();
+            // Capture reachable controls before waking any transfer that
+            // might release the last owner. Never await an acknowledgement here.
+            let controls = self.controls.borrow().clone();
+            for entry in controls.into_iter().filter_map(|weak| weak.upgrade()) {
+                entry.interrupt();
+            }
             self.stopped.cancel();
         }
     }
@@ -87,22 +144,33 @@ impl Build {
         Ok(())
     }
 
-    pub(super) fn requester(&self) -> Requester<'_> {
-        Requester(Some(self))
+    pub(super) fn requester(self: &Rc<Self>) -> Requester {
+        self.active.set(self.active.get() + 1);
+        Requester {
+            build: self.clone(),
+            on_loss: Some(Cause::CallerLost),
+        }
     }
 }
 
-pub(super) struct Requester<'a>(Option<&'a Build>);
-impl Requester<'_> {
+pub(super) struct Requester {
+    build: Rc<Build>,
+    on_loss: Option<Cause>,
+}
+
+impl Requester {
     pub(super) fn complete(mut self) {
-        self.0 = None;
+        self.on_loss = None;
     }
 }
-impl Drop for Requester<'_> {
+
+impl Drop for Requester {
     fn drop(&mut self) {
-        if let Some(build) = self.0 {
-            build.stop(Cause::CallerLost);
+        if let Some(cause) = self.on_loss {
+            self.build.stop(cause);
         }
+        self.build.active.set(self.build.active.get() - 1);
+        self.build.finish_watch();
     }
 }
 
@@ -112,11 +180,22 @@ pub(super) enum Cleanup {
     Unconfirmed,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Termination {
+    #[default]
+    None,
+    Unavailable,
+    Sent,
+    Acknowledged,
+    Lost,
+}
+
 pub(super) struct Observation {
     build: Rc<Build>,
-    pub(super) control: RefCell<Weak<Owner>>,
+    control: RefCell<Weak<Owner>>,
     pub(super) handed_off: Cell<bool>,
-    pub(super) termination_requested: Cell<bool>,
+    termination: Rc<Cell<Termination>>,
+    kill: Cell<Option<LocalBoxFuture<'static, capnp::Result<()>>>>,
     pub(super) settled: Rc<tokio::sync::Notify>,
     completion: OnceCell<Shared<LocalBoxFuture<'static, Cleanup>>>,
 }
@@ -127,17 +206,23 @@ impl Observation {
             build,
             control: RefCell::default(),
             handed_off: Cell::new(false),
-            termination_requested: Cell::new(false),
+            termination: Rc::default(),
+            kill: Cell::default(),
             settled: Rc::default(),
             completion: OnceCell::new(),
         }
     }
 
-    pub(super) fn track(&self, task: tokio::task::JoinHandle<(Ticket, Cleanup)>) {
+    pub(super) fn track(
+        &self,
+        task: tokio::task::JoinHandle<(Ticket, Cleanup)>,
+    ) -> tokio::task::AbortHandle {
         // A dropped requester may never poll cleanup(). Reconcile capacity
         // independently after joining the worker, even with no free slots.
         let build = self.build.clone();
         let settled = self.settled.clone();
+        let mut guard = build.requester();
+        guard.on_loss = Some(Cause::SupervisorLost);
         let monitor = tokio::task::spawn_local(async move {
             let outcome = match task.await {
                 Ok((ticket, outcome)) => {
@@ -149,10 +234,12 @@ impl Observation {
                     Cleanup::Unconfirmed
                 }
             };
+            guard.complete();
             settled.notify_one();
             outcome
         });
         let build = self.build.clone();
+        let abort = monitor.abort_handle();
         let completion = monitor.map(move |result| {
             result.unwrap_or_else(|_| {
                 build.stop(Cause::SupervisorLost);
@@ -162,6 +249,7 @@ impl Observation {
         self.completion
             .set(completion.boxed_local().shared())
             .expect("single reservation");
+        abort
     }
 
     pub(super) async fn cleanup(&self) -> Cleanup {
@@ -173,11 +261,52 @@ impl Observation {
     }
 
     // Final release can win the race. Keep the independent wait in either case.
-    pub(super) fn request_termination(&self) -> Option<impl Future<Output = capnp::Result<()>>> {
-        let owner = self.control.borrow().upgrade()?;
-        let reply = owner.0.kill_request().send().promise;
-        self.termination_requested.set(true);
-        Some(async move { reply.await.map(drop) })
+    pub(super) fn request_termination(&self) -> Option<LocalBoxFuture<'static, capnp::Result<()>>> {
+        if self.termination.get() != Termination::None {
+            return None;
+        }
+        let Some(owner) = self.control.borrow().upgrade() else {
+            self.termination.set(Termination::Unavailable);
+            return None;
+        };
+        let state = self.termination.clone();
+        state.set(Termination::Sent);
+        let reply = owner.process.kill_request().send().promise;
+        let closing = owner.close_pipes();
+        Some(
+            async move {
+                let acknowledge = async {
+                    let result = reply.await.map(drop);
+                    state.set(if result.is_ok() {
+                        Termination::Acknowledged
+                    } else {
+                        Termination::Lost
+                    });
+                    result
+                };
+                // All sends precede any wait. The private terminal observation
+                // can still finish if a close or kill reply never arrives.
+                tokio::join!(biased; acknowledge, closing).0
+            }
+            .boxed_local(),
+        )
+    }
+
+    pub(super) fn available(&self) -> bool {
+        self.control.borrow().strong_count() > 0
+    }
+
+    pub(super) fn requested(&self) -> bool {
+        matches!(
+            self.termination.get(),
+            Termination::Sent | Termination::Acknowledged | Termination::Lost
+        )
+    }
+
+    fn interrupt(&self) {
+        if let Some(kill) = self.request_termination() {
+            self.kill.set(Some(kill));
+        }
     }
 
     pub(super) async fn observe_until(&self, deadline: impl Future<Output = ()>) -> Cleanup {
@@ -194,23 +323,13 @@ impl Observation {
     // The request may never complete. Retirement closes the build but never
     // drops the reply future. Only the private wait can establish an exit.
     async fn reconcile(
-        &self,
+        self: &Rc<Self>,
         ticket: &mut Ticket,
-        mut epoch: watch::Receiver<Epoch>,
         reply: impl Future<Output = capnp::Result<process::Client>>,
         ready: oneshot::Sender<capnp::Result<Weak<Owner>>>,
         ack: oneshot::Receiver<()>,
     ) -> Cleanup {
-        tokio::pin!(reply);
-        let result = tokio::select! {
-            biased;
-            _ = epoch.changed() => {
-                self.build.stop(Cause::Retired);
-                reply.await
-            }
-            result = &mut reply => result,
-        };
-        let process = match result {
+        let process = match reply.await {
             Ok(process) => process,
             Err(error) => {
                 self.build.stop(Cause::ReplyLost);
@@ -219,8 +338,9 @@ impl Observation {
             }
         };
         ticket.returned();
-        let owner = Rc::new(Owner(process));
-        let wait = owner.0.wait_request().send().promise;
+        let owner = Rc::new(Owner::new(process, self.build.clone(), ticket.role()));
+        let wait = owner.process.wait_request().send().promise;
+        self.build.controls.borrow_mut().push(Rc::downgrade(self));
         self.control.replace(Rc::downgrade(&owner));
         // A queued offer cannot keep the process alive. Keep the sole
         // strong reference until synchronous handoff or cancellation.
@@ -229,36 +349,55 @@ impl Observation {
             && tokio::select! {
                 biased;
                 result = ack => result.is_ok(),
-                _ = epoch.changed() => { self.build.stop(Cause::Retired); false },
                 _ = self.build.stopped() => false,
             };
-        let kill = if delivered {
-            None
-        } else {
-            self.request_termination()
-        };
+        if !delivered || self.build.cause.get().is_some() {
+            self.interrupt();
+        }
         drop(owner);
-        // Never serialize the wait behind a kill acknowledgement.
-        tokio::pin!(wait);
-        let result = if let Some(kill) = kill {
-            tokio::select! {
-                result = &mut wait => result,
-                _ = kill => wait.await,
+        // Keep the private wait independent of the acknowledgement. If
+        // the wait wins, a missing acknowledgement remains unconfirmed.
+        let interrupted = async {
+            if delivered {
+                self.build.stopped().await;
             }
-        } else {
-            wait.await
+            if let Some(kill) = self.kill.take() {
+                let _ = kill.await;
+            }
         };
-        match result.and_then(|r| Ok(r.get()?.get_exit_code())) {
+        tokio::pin!(wait);
+        let result = tokio::select! {
+            biased;
+            _ = interrupted => wait.await,
+            result = &mut wait => result,
+        };
+        let exit = result.and_then(|r| Ok(r.get()?.get_exit_code()));
+        if exit.is_err() {
+            // A failed private wait can itself be the first fault. The
+            // Process may still be running. Signal it while control exists.
+            self.build.stop(Cause::WaitLost);
+            if let Some(kill) = self.kill.take() {
+                let _ = kill.now_or_never();
+            }
+        }
+        self.control.replace(Weak::new());
+        if self.termination.get() == Termination::Sent {
+            self.termination.set(Termination::Lost);
+        }
+        match exit {
             Ok(code) => {
-                if ticket.role() == Role::Driver && code != 0 {
-                    self.build.stop(Cause::DriverFailed);
+                if code != 0 {
+                    if let Some(gate) = self.build.defer_failure.get() {
+                        gate.cancelled().await;
+                    }
+                    self.build.stop(match ticket.role() {
+                        Role::Driver => Cause::DriverFailed,
+                        _ => Cause::StageFailed,
+                    });
                 }
                 Cleanup::Confirmed(code)
             }
-            Err(_) => {
-                self.build.stop(Cause::WaitLost);
-                Cleanup::Unconfirmed
-            }
+            Err(_) => Cleanup::Unconfirmed,
         }
     }
 }
@@ -266,6 +405,17 @@ impl Observation {
 // One-shot gates pause actual requests without holding a watch borrow.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Boundary {
+    Identity,
+    Graft(usize),
+    Stdin,
+    Stdout,
+    Stderr,
+    Write,
+    Close,
+    ReadOutput,
+    ReadDiagnostic,
+    OutputEof,
+    Wait,
     BeforeDispatch,
     AfterDispatch,
     BeforeReply,
@@ -279,16 +429,17 @@ pub(super) struct Barrier {
     pub(super) resume: oneshot::Receiver<()>,
 }
 
-async fn pause(barrier: &Cell<Option<Barrier>>, role: Role, at: Boundary) {
+async fn pause(barrier: &Cell<Option<Barrier>>, role: Role, at: Boundary) -> bool {
     let gate = barrier.take();
     if let Some(gate) = gate {
         if (gate.role, gate.at) == (role, at) {
             let _ = gate.entered.send(());
-            let _ = gate.resume.await;
+            return gate.resume.await.is_ok();
         } else {
             barrier.set(Some(gate));
         }
     }
+    true
 }
 
 // A retained stage shares the original watch and budget, never the driver.
@@ -301,6 +452,10 @@ struct Pending<'a> {
     reservation: &'a Reservation,
     ticket: Ticket,
     request: Spawn,
+}
+
+fn stopped() -> capnp::Error {
+    capnp::Error::failed("build stopped".into())
 }
 
 impl Pending<'_> {
@@ -318,7 +473,11 @@ impl Pending<'_> {
         let trace = &reservation.trace;
         let role = ticket.role();
         let caller = trace.build.requester();
-        pause(&trace.barrier, role, Boundary::BeforeDispatch).await;
+        tokio::select! {
+            biased;
+            _ = trace.build.stopped() => { drop(binding.current()?); return Err(stopped()); },
+            _ = pause(&trace.build.barrier, role, Boundary::BeforeDispatch) => (),
+        }
         let (ready, receive) = oneshot::channel();
         let (accepted, ack) = oneshot::channel();
         let observation = Rc::new(Observation::new(trace.build.clone()));
@@ -332,7 +491,7 @@ impl Pending<'_> {
             trace.record(binding, role, cid);
             ticket.dispatch();
             let pending = request.send().promise;
-            let barrier = trace.barrier.clone();
+            let barrier = trace.build.barrier.clone();
             let reply = async move {
                 pause(&barrier, role, Boundary::AfterDispatch).await;
                 // Hold the real result on the backend side of the
@@ -341,10 +500,9 @@ impl Pending<'_> {
                 pause(&barrier, role, Boundary::BeforeReply).await;
                 reply
             };
-            let epoch = binding.guard.receiver.clone();
             let entry = observation.clone();
             let task = tokio::task::spawn_local(async move {
-                let outcome = entry.reconcile(&mut ticket, epoch, reply, ready, ack).await;
+                let outcome = entry.reconcile(&mut ticket, reply, ready, ack).await;
                 (ticket, outcome)
             });
             observation.track(task);
@@ -360,7 +518,11 @@ impl Pending<'_> {
                 return Err(capnp::Error::failed("build stopped".into()));
             }
         };
-        pause(&trace.barrier, role, Boundary::Handoff).await;
+        tokio::select! {
+            biased;
+            _ = trace.build.stopped() => { drop(binding.current()?); return Err(stopped()); },
+            _ = pause(&trace.build.barrier, role, Boundary::Handoff) => (),
+        }
         let _live = binding
             .current()
             .inspect_err(|_| trace.build.stop(Cause::Retired))?;

@@ -1,7 +1,8 @@
 //! One qualification owner across all builds and replacement watches.
 //! Slots are local bookkeeping. They never reach a guest or identify a Cell.
 use super::Role;
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
+use tokio::sync::Semaphore;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
@@ -23,8 +24,11 @@ struct Charge {
     phase: Phase,
 }
 
+const OPERATIONS_PER_LAUNCH: usize = 8;
+
 struct Table {
     last_build: Cell<u64>,
+    operations: Arc<Semaphore>,
     slots: Box<[Cell<Option<Charge>>]>,
 }
 
@@ -35,6 +39,9 @@ impl Pool {
     pub(in crate::glia_installation) fn new(capacity: usize) -> Self {
         Self(Rc::new(Table {
             last_build: Cell::new(0),
+            // Three streams plus public wait, with room for overlapping
+            // pipelined lookups. Private wait and kill never use this pool.
+            operations: Arc::new(Semaphore::new(OPERATIONS_PER_LAUNCH * capacity)),
             slots: (0..capacity).map(|_| Cell::new(None)).collect(),
         }))
     }
@@ -45,6 +52,21 @@ impl Pool {
             .iter()
             .filter(|slot| slot.get().is_none())
             .count()
+    }
+
+    pub(super) fn operations(&self) -> Arc<Semaphore> {
+        self.0.operations.clone()
+    }
+
+    // Only positive controls with no missing evidence may await this barrier.
+    pub(super) async fn drained(&self) {
+        let total = self.0.slots.len() * OPERATIONS_PER_LAUNCH;
+        let _all = self
+            .0
+            .operations
+            .acquire_many(total.try_into().unwrap())
+            .await
+            .unwrap();
     }
 
     pub(super) fn count(&self, role: Role, phase: Phase) -> usize {

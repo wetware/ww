@@ -8,9 +8,11 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
-use supervision::{Barrier, Build, Cause, Observation};
+use supervision::{Build, Cause, Observation};
 use ww::system_capnp::{byte_stream, executor, membrane as grants, process};
 
+#[path = "blocked_tests.rs"]
+mod blocked_tests;
 #[path = "capacity_tests.rs"]
 mod capacity_tests;
 #[path = "spawn_tests.rs"]
@@ -71,7 +73,6 @@ struct Trace {
     children: RefCell<Vec<grants::Client>>,
     observations: RefCell<Vec<Rc<Observation>>>,
     build: Rc<Build>,
-    barrier: Rc<Cell<Option<Barrier>>>,
 }
 
 impl Trace {
@@ -81,43 +82,5 @@ impl Trace {
             binding.guard.issued_seq, binding.descriptor, binding.root
         );
         self.launches.borrow_mut().push((role, cid));
-    }
-}
-
-struct Owner(process::Client);
-
-impl process::Server for Owner {
-    async fn stdin(
-        self: Rc<Self>,
-        _: process::StdinParams,
-        mut results: process::StdinResults,
-    ) -> capnp::Result<()> {
-        results.set(self.0.stdin_request().send().promise.await?.get()?)
-    }
-
-    async fn stdout(
-        self: Rc<Self>,
-        _: process::StdoutParams,
-        mut results: process::StdoutResults,
-    ) -> capnp::Result<()> {
-        results.set(self.0.stdout_request().send().promise.await?.get()?)
-    }
-
-    async fn stderr(
-        self: Rc<Self>,
-        _: process::StderrParams,
-        mut results: process::StderrResults,
-    ) -> capnp::Result<()> {
-        results.set(self.0.stderr_request().send().promise.await?.get()?)
-    }
-
-    async fn wait(
-        self: Rc<Self>,
-        _: process::WaitParams,
-        mut results: process::WaitResults,
-    ) -> capnp::Result<()> {
-        let waiting = self.0.wait_request().send().promise;
-        drop(self);
-        results.set(waiting.await?.get()?)
     }
 }

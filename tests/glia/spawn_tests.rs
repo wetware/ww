@@ -1,7 +1,7 @@
 //! Exercise the real qualification driver and both real stage dispatches.
 //! Only the lost-reply case substitutes a backend with no observable result.
 use super::{
-    supervision::{Boundary, Cleanup},
+    supervision::{Barrier, Boundary, Cleanup},
     *,
 };
 use authority::Epoch;
@@ -18,7 +18,7 @@ impl Trace {
     ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, reached) = oneshot::channel();
         let (release, resume) = oneshot::channel();
-        self.barrier.set(Some(Barrier {
+        self.build.barrier.set(Some(Barrier {
             role,
             at,
             entered,
@@ -39,7 +39,7 @@ impl Trace {
 impl Observation {
     pub(super) async fn assert_late(&self) {
         assert_eq!(self.cleanup().await, Cleanup::Confirmed(137));
-        assert!(self.termination_requested.get());
+        assert!(self.requested());
         assert!(!self.handed_off.get());
         assert!(self.request_termination().is_none());
     }
@@ -85,7 +85,7 @@ impl Admitted<'_> {
         assert!(trace.build.cause.get().is_none());
         for entry in trace.observations.borrow().iter() {
             assert!(entry.handed_off.get());
-            assert!(!entry.termination_requested.get());
+            assert!(!entry.requested());
         }
         Ok(())
     }
@@ -133,10 +133,7 @@ impl Admitted<'_> {
         let entry = dispatched.then(|| trace.latest(role));
         if let Some(entry) = &entry {
             assert!(!entry.handed_off.get());
-            assert_eq!(
-                entry.control.borrow().upgrade().is_some(),
-                at == Boundary::Handoff
-            );
+            assert_eq!(entry.available(), at == Boundary::Handoff);
         }
         match cause {
             Cause::CallerLost => {
@@ -156,15 +153,8 @@ impl Admitted<'_> {
             }
             Cause::Cancelled => {
                 trace.build.stop(cause);
+                assert!(caller.await.is_err());
                 let _ = release.send(());
-                let result = caller.await;
-                if role == Role::Driver {
-                    assert!(result.is_err());
-                } else {
-                    let (code, out, _) = result?;
-                    assert_ne!(code, 0);
-                    assert!(out.is_empty());
-                }
             }
             _ => unreachable!("not a test trigger"),
         }
@@ -203,11 +193,9 @@ impl Admitted<'_> {
             first,
             Some(Cause::CallerLost | Cause::DriverFailed)
         ));
+        assert!(caller.await.is_err());
         let _ = release.send(());
         child.assert_late().await;
-        let (status, out, _) = caller.await?;
-        assert_eq!(status, 137);
-        assert!(out.is_empty());
         assert_eq!(trace.launches.borrow().len(), 2);
         assert_eq!(trace.build.cause.get(), first);
         Ok(())
@@ -245,11 +233,11 @@ impl Admitted<'_> {
             child.assert_late().await;
             let _ = release.send(());
         }
-        let (status, out, _) = caller.await?;
-        assert_ne!(status, 0);
-        assert!(out.is_empty());
+        assert!(caller.await.is_err());
         assert_eq!(trace.build.cause.get(), Some(Cause::Retired));
-        assert_eq!(trace.exits().await?, [status, 137]);
+        let exits = trace.exits().await?;
+        assert_ne!(exits[0], 0);
+        assert_eq!(exits[1..], [137]);
         Ok(())
     }
 
@@ -280,7 +268,7 @@ impl Admitted<'_> {
             assert_eq!(entry.cleanup().await, Cleanup::Unconfirmed);
         }
         assert_eq!(trace.build.cause.get(), Some(Cause::Deadline));
-        assert!(!entry.termination_requested.get() && !entry.handed_off.get());
+        assert!(!entry.requested() && !entry.handed_off.get());
         Ok(())
     }
 }

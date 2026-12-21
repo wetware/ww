@@ -1,7 +1,11 @@
 //! Shared Host-side I/O for the two real launch qualifications.
 use ww::system_capnp::{byte_stream, process};
 
-async fn collect(stream: byte_stream::Client) -> capnp::Result<Vec<u8>> {
+// Match the 8 MiB stage transport ceiling for each Host drain. The
+// driver applies its smaller diagnostic retention limit before forwarding.
+const DRAIN_LIMIT: usize = 8 * 1024 * 1024;
+
+pub(super) async fn collect(stream: byte_stream::Client) -> capnp::Result<Vec<u8>> {
     let mut output = Vec::new();
     loop {
         let mut read = stream.read_request();
@@ -10,6 +14,9 @@ async fn collect(stream: byte_stream::Client) -> capnp::Result<Vec<u8>> {
         let data = reply.get()?.get_data()?;
         if data.is_empty() {
             return Ok(output);
+        }
+        if data.len() > DRAIN_LIMIT - output.len() {
+            return Err(capnp::Error::failed("Glia drain exceeds limit".into()));
         }
         output.extend_from_slice(data);
     }

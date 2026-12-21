@@ -1,6 +1,6 @@
 //! Keep the admitted tools and their build reservation behind one handle.
 use super::super::{stage_policy, Admitted, Mode};
-use super::{Build, Cause, Pending, Reservation, Role, Trace};
+use super::{Boundary, Build, Cause, Pending, Reservation, Role, Trace};
 use crate::glia_installation::pipes;
 use anyhow::Result;
 use authority::{EpochGuard, GraftBuilder, MembraneServer};
@@ -56,12 +56,17 @@ impl Admitted<'_> {
         let tickets = generation
             .pool
             .reserve(generation.binding.guard.issued_seq, self.grant.roles)?;
+        let build = Rc::new(Build::new(tickets));
+        build.watch(
+            generation.binding.guard.receiver.clone(),
+            generation.pool.operations(),
+        );
         Ok(BuildHandle {
             admitted: self,
             reservation: Rc::new(Reservation {
                 binding: generation.binding.clone(),
                 trace: Trace {
-                    build: Rc::new(Build::new(tickets)),
+                    build,
                     ..Trace::default()
                 },
             }),
@@ -130,10 +135,11 @@ impl BuildHandle<'_> {
             ticket: self.trace().build.claim(Role::Driver)?,
             request: fake.spawn_request(),
         };
+        let caller = self.trace().build.requester();
+        let cid = pending.identity(&self.admitted.driver).await?;
+        caller.complete();
         pending
-            .dispatch(identity(&self.admitted.driver).await?, |_| {
-                panic!("unknown spawn handed off")
-            })
+            .dispatch(cid, |_| panic!("unknown spawn handed off"))
             .await
     }
 
@@ -166,15 +172,27 @@ impl BuildHandle<'_> {
                 Mode::ComponentWat => "delegated-component",
             },
         );
-        let cid = identity(&self.admitted.driver).await?;
+        let cid = driver.identity(&self.admitted.driver).await?;
         trace.prepared.set(true);
         if let Some(retire) = trace.before_driver.take() {
             retire();
         }
         let driver = driver.dispatch(cid, std::convert::identity).await?;
-        let result = pipes::transfer(driver, input, close_stdout).await;
-        if !matches!(result, Ok((0, _, _))) {
-            trace.build.stop(Cause::DriverFailed);
+        caller.complete();
+        // Drop the requester before the transfer's last Process reference.
+        // This lets stop reach the weak control on invocation loss.
+        let transfer = pipes::transfer(driver, input, close_stdout);
+        tokio::pin!(transfer);
+        let caller = trace.build.requester();
+        let result = tokio::select! {
+            biased;
+            _ = trace.build.stopped() => Err(super::stopped()),
+            result = &mut transfer => result,
+        };
+        match result {
+            Err(_) => trace.build.stop(Cause::OperationFailed),
+            Ok((0, _, _)) => (),
+            Ok(_) => trace.build.stop(Cause::DriverFailed),
         }
         trace.build.close();
         caller.complete();
@@ -182,12 +200,38 @@ impl BuildHandle<'_> {
     }
 }
 
-async fn identity(tool: &executor::Client) -> capnp::Result<Cid> {
-    let reply = tool.bytecode_cid_request().send().promise.await?;
-    reply
-        .get()?
-        .get_cid()?
-        .to_str()?
+impl Pending<'_> {
+    async fn identity(&self, tool: &executor::Client) -> capnp::Result<Cid> {
+        let reply = self
+            .prepare(Boundary::Identity, || {
+                tool.bytecode_cid_request().send().promise
+            })
+            .await?;
+        parse_identity(reply.get()?.get_cid()?)
+    }
+
+    async fn prepare<T: 'static, F: std::future::Future<Output = capnp::Result<T>> + 'static>(
+        &self,
+        at: Boundary,
+        send: impl FnOnce() -> F,
+    ) -> capnp::Result<T> {
+        let build = &self.reservation.trace.build;
+        let check = || {
+            self.reservation
+                .binding
+                .check()
+                .inspect_err(|_| build.stop(Cause::Retired))?;
+            build.check()
+        };
+        check()?;
+        let result = build.operation(self.ticket.role(), at, send).await;
+        check()?;
+        result.inspect_err(|_| build.stop(Cause::OperationFailed))
+    }
+}
+
+fn parse_identity(cid: capnp::text::Reader<'_>) -> capnp::Result<Cid> {
+    cid.to_str()?
         .parse()
         .map_err(|_| capnp::Error::failed("invalid tool CID".into()))
 }
@@ -210,21 +254,26 @@ impl executor::Server for Stage {
             ticket: self.reservation.trace.build.claim(self.role)?,
             request: self.tool.spawn_request(),
         };
+        let caller = self.reservation.trace.build.requester();
         let child = params.get()?.get_membrane()?;
-        for _ in 0..2 {
-            let reply = child.graft_request().send().promise.await?;
-            self.reservation.binding.check()?;
+        for index in 0..2 {
+            let reply = pending
+                .prepare(Boundary::Graft(index), || {
+                    child.graft_request().send().promise
+                })
+                .await?;
             let g = reply.get()?;
             assert!(!g.get_peer_id()?.is_empty());
             assert!(!g.has_runtime() && !g.has_stat() && !g.has_identity() && !g.has_authority());
             assert!(!g.has_network() && !g.has_routing());
             assert_eq!(g.get_extras()?.len(), 0);
         }
-        let cid = identity(&self.tool).await?;
+        let cid = pending.identity(&self.tool).await?;
         pending.request.set(params.get()?)?;
         if let Some(retire) = self.reservation.trace.before_tool.take() {
             retire();
         }
+        caller.complete();
         pending
             .dispatch(cid, |process| {
                 self.reservation.trace.children.borrow_mut().push(child);
