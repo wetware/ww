@@ -39,6 +39,7 @@ fn compile(source: &str) -> String {
     first.unwrap()
 }
 
+mod arithmetic;
 mod qualification;
 
 struct Pipeline<'a> {
@@ -133,7 +134,7 @@ impl Pipeline<'_> {
             self.production.build("component", &wrapped).await,
             component
         );
-        oracle::metered(&self.engine, &embedded, true);
+        let fuel = oracle::metered(&self.engine, &embedded, true);
         self.run_command(&component).await;
         let copy = instrument(&text, sig, events);
         self.execute(&copy, Outcome::Unit).await;
@@ -143,7 +144,7 @@ impl Pipeline<'_> {
         );
         assert_eq!(bytes, wat::parse_str(&text).unwrap());
         eprintln!(
-            "emission bodies={} calls={} events={} wat={} wasm={}",
+            "emission bodies={} calls={} events={} wat={} wasm={} core_fuel={fuel}",
             sig.len(),
             calls.len(),
             events.len(),
@@ -319,6 +320,7 @@ pub async fn test(
     stage_limits(&p).await;
     qualification::test(&p).await;
     p.frontend.faults().await;
+    arithmetic::test(&p).await;
     initialization(&p).await;
     let start = Enter(0, None);
     let end = Leave(0, None);

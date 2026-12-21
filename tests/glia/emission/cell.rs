@@ -222,8 +222,16 @@ impl Frontend {
     }
 
     pub(super) async fn faults(&self) {
-        const UNIT: &[u8] = b"let main () = ()";
-        let expected = self.run(UNIT).await.output.unwrap();
+        for source in [
+            b"let main () = ()".as_slice(),
+            super::arithmetic::NESTED.as_bytes(),
+        ] {
+            self.transfer_faults(source).await;
+        }
+    }
+
+    async fn transfer_faults(&self, input: &[u8]) {
+        let expected = self.run(input).await.output.unwrap();
         for fault in [
             Fault::Input,
             Fault::Output,
@@ -237,7 +245,7 @@ impl Frontend {
             let source = if fault == Fault::Diagnostics {
                 b"let"
             } else {
-                UNIT
+                input
             };
             let r = self.capture(source, fault).await;
             assert!(!r.accepted(), "{fault:?}");
@@ -269,7 +277,7 @@ impl Frontend {
                 r.stdout.len()
             );
         }
-        assert_eq!(self.run(UNIT).await.output.unwrap(), expected);
+        assert_eq!(self.run(input).await.output.unwrap(), expected);
     }
 }
 

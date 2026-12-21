@@ -1,8 +1,9 @@
 //! Import-free ABI v2 commands. Only complete core text crosses this boundary.
 use super::specialize::{Action, Plan, Scalar};
-use super::{Initializer, Op, Program};
+use super::{ArithmeticOperator, Initializer, Op, Program, Step};
 use crate::analysis::Analysis;
 use crate::types::BindingId;
+use crate::Operator;
 use std::io::Write;
 
 pub use super::specialize::{Failure as SpecializationFailure, Limits as SpecializationLimits};
@@ -22,7 +23,7 @@ pub struct Limits {
     pub locals: usize,
     /// Planned actions, including erased unit actions.
     pub operations: usize,
-    /// Binding table only. The output buffer has a separate allowance.
+    /// Binding table and suspended operand identities. Output is separate.
     pub scratch_bytes: usize,
     /// Maximum core text bytes, capped at STAGE_LIMIT even for larger values.
     pub output_bytes: usize,
@@ -60,13 +61,6 @@ pub fn core_wat(
     limits: Limits,
 ) -> std::result::Result<String, Failure> {
     let ir = Program::build(analysis, work).map_err(Failure::Ir)?;
-    // Until the emitter supports arithmetic, reject even dormant bodies.
-    if let Some(step) = ir.steps.first() {
-        return Err(Failure::Ir(IrFailure::Unsupported(crate::types::Origin {
-            source: ir.revision,
-            span: ir.node(step.owner).span.clone(),
-        })));
-    }
     let plan = Plan::build(&ir, work, specialization).map_err(Failure::Specialization)?;
     emit(&plan, work, limits).map_err(Failure::Emission)
 }
@@ -95,6 +89,65 @@ fn charge(work: &mut u32, cost: usize) -> Result<()> {
     Ok(())
 }
 
+// Static maxima within one activation. A call replaces only its argument.
+// The callee has its own operands. Neither count bounds runtime call depth.
+#[derive(Default, Debug)]
+struct Requirements {
+    suspended: usize,
+    logical: usize,
+    machine: usize,
+    instructions: usize,
+}
+
+fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
+    charge(work, plan.ops.len())?;
+    // The wrapper calls main and returns status zero.
+    let mut need = Requirements {
+        instructions: 2,
+        machine: 1,
+        ..Default::default()
+    };
+    let mut depth = 0usize;
+    for (i, &action) in plan.ops.iter().enumerate() {
+        let invalid = InvalidPlan { action: i };
+        // Every action contributes at most two instructions and one saved
+        // operand, so the allocated action slice bounds all three counts.
+        let (current, instructions) = match action {
+            Action::Declare(_) => (None, 0),
+            Action::Value(_, repr) => (Some(repr), usize::from(repr == I32)),
+            Action::Bind(_, repr) => (None, usize::from(repr == I32)),
+            Action::Call { target, .. } => {
+                (Some(plan.bodies.get(target).ok_or(invalid)?.key.result), 1)
+            }
+            Action::BeginRhs(_) => {
+                depth += 1;
+                need.suspended = need.suspended.max(depth);
+                (None, 0)
+            }
+            Action::Arithmetic(step) => match step.operator {
+                ArithmeticOperator::Negate => {
+                    // The temporary -1 is live above the current operand.
+                    need.machine = need.machine.max(depth + 2);
+                    (Some(I32), 2)
+                }
+                ArithmeticOperator::Infix(_) => {
+                    depth = depth.checked_sub(1).ok_or(invalid)?;
+                    (Some(I32), 1)
+                }
+            },
+        };
+        need.logical = need.logical.max(depth + usize::from(current.is_some()));
+        need.machine = need.machine.max(depth + usize::from(current == Some(I32)));
+        need.instructions += instructions;
+    }
+    if depth != 0 {
+        return Err(InvalidPlan {
+            action: plan.ops.len(),
+        });
+    }
+    Ok(need)
+}
+
 fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
     let count = plan.bodies.len();
     if count >= limits.functions || count >= u32::MAX as usize {
@@ -113,8 +166,28 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         .max()
         .and_then(|i| i.checked_add(1))
         .ok_or(InvalidPlan { action: 0 })?;
-    if slots > limits.scratch_bytes / size_of::<Option<Local>>() {
-        return Err(ScratchLimit);
+    let bytes = slots
+        .checked_mul(size_of::<Option<Local>>())
+        .ok_or(ScratchLimit)?;
+    let remaining = limits
+        .scratch_bytes
+        .checked_sub(bytes)
+        .ok_or(ScratchLimit)?;
+    let mut suspended = Vec::new();
+    if !plan.program.steps.is_empty() {
+        let need = requirements(plan, work)?;
+        if need.suspended > remaining / size_of::<&Step>() {
+            return Err(ScratchLimit);
+        }
+        // Account for emitted instructions and both peak operand counts
+        // separately from the space reserved for validation references.
+        charge(work, need.instructions)?;
+        charge(work, need.logical)?;
+        charge(work, need.machine)?;
+        charge(work, need.suspended)?;
+        suspended
+            .try_reserve_exact(need.suspended)
+            .map_err(|_| Allocation)?;
     }
     charge(work, slots)?;
     let mut locals = Vec::new();
@@ -142,12 +215,12 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
             return Err(InvalidPlan { action: next });
         }
         next = body.ops.end;
-        e.function(plan, number)?;
+        e.function(plan, number, &mut suspended)?;
     }
     if next != plan.ops.len() {
         return Err(InvalidPlan { action: next });
     }
-    e.function(plan, count)?;
+    e.function(plan, count, &mut suspended)?;
     e.put(")\n")?;
     Ok(e.text)
 }
@@ -214,7 +287,12 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn function(&mut self, plan: &Plan<'_>, owner: usize) -> Result<()> {
+    fn function<'p>(
+        &mut self,
+        plan: &Plan<'p>,
+        owner: usize,
+        suspended: &mut Vec<&'p Step>,
+    ) -> Result<()> {
         charge(self.work, 1)?;
         let body = plan.bodies.get(owner);
         let range = body.map_or_else(|| plan.init.clone(), |b| b.ops.clone());
@@ -265,14 +343,38 @@ impl Emitter<'_> {
             }
         }
         self.put("\n")?;
-        // Unary straight-line expressions have at most one pending value.
-        // None is an empty stack, distinct from a logical unit.
+        // None is an empty current slot, distinct from logical unit. Saved
+        // left operands stay below it on the Wasm stack, even across calls.
         let mut top = None;
         for (i, &action) in range.clone().zip(actions) {
             charge(self.work, 1)?;
             let invalid = || InvalidPlan { action: i };
             match action {
                 Action::Declare(d) if top.is_none() && !matches!(d.kind, Initializer::Value) => {}
+                Action::BeginRhs(step)
+                    if top == Some(I32)
+                        && matches!(step.operator, ArithmeticOperator::Infix(_))
+                        && step.right.is_some()
+                        && suspended.len() < suspended.capacity() =>
+                {
+                    suspended.push(step);
+                    top = None;
+                }
+                Action::Arithmetic(step) if top == Some(I32) => match step.operator {
+                    ArithmeticOperator::Negate if step.right.is_none() => {
+                        self.put("    i32.const -1\n    i32.mul\n")?;
+                    }
+                    ArithmeticOperator::Infix(op)
+                        if suspended.pop().is_some_and(|s| std::ptr::eq(s, step)) =>
+                    {
+                        self.put(match op {
+                            Operator::Add => "    i32.add\n",
+                            Operator::Subtract => "    i32.sub\n",
+                            Operator::Multiply => "    i32.mul\n",
+                        })?;
+                    }
+                    _ => return Err(invalid()),
+                },
                 Action::Value(node, repr) if top.is_none() => {
                     match node.op {
                         Op::Integer(n) if repr == I32 => {
@@ -322,7 +424,7 @@ impl Emitter<'_> {
                 _ => return Err(invalid()),
             }
         }
-        if top != body.map(|b| b.key.result) || slots != index {
+        if !suspended.is_empty() || top != body.map(|b| b.key.result) || slots != index {
             return Err(InvalidPlan { action: range.end });
         }
         if body.is_none() {

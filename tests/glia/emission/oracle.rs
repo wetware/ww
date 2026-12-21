@@ -7,6 +7,7 @@ use wasmparser::{ExternalKind, Operator, Parser, Payload, ValType, Validator};
 pub enum Event {
     Enter(usize, Option<i32>),
     Leave(usize, Option<i32>),
+    Arithmetic(usize, &'static str, i32),
 }
 use Event::*;
 
@@ -62,6 +63,9 @@ pub fn inspect(text: &str, signatures: &[Signature]) -> Vec<u32> {
                         Operator::LocalGet { .. }
                         | Operator::LocalSet { .. }
                         | Operator::Drop
+                        | Operator::I32Add
+                        | Operator::I32Sub
+                        | Operator::I32Mul
                         | Operator::I32Const { .. }
                         | Operator::End => {}
                         other => panic!("unexpected command instruction {other:?}"),
@@ -81,23 +85,31 @@ pub fn inspect(text: &str, signatures: &[Signature]) -> Vec<u32> {
     calls
 }
 
+#[derive(Clone, Copy)]
+enum Point {
+    Entry,
+    Return,
+    Result(&'static str),
+}
+
 // Match one event at the current position. In particular two identical calls
 // must advance the cursor twice. Preserve the actual i32 result on the stack.
-fn probe(out: &mut String, events: &[Event], body: usize, returning: bool, scalar: bool) {
-    if returning && scalar {
+fn probe(out: &mut String, events: &[Event], body: usize, point: Point, scalar: bool) {
+    let read_top = !matches!(point, Point::Entry);
+    if read_top && scalar {
         out.push_str("local.tee $observed\n");
     }
     out.push_str("i32.const 0\n");
     for (pos, &event) in events.iter().enumerate() {
-        let value = match event {
-            Enter(n, v) if !returning && n == body => v,
-            Leave(n, v) if returning && n == body => v,
+        let value = match (event, point) {
+            (Enter(n, v), Point::Entry) | (Leave(n, v), Point::Return) if n == body => v,
+            (Arithmetic(n, op, v), Point::Result(actual)) if n == body && op == actual => Some(v),
             _ => continue,
         };
         assert_eq!(value.is_some(), scalar);
         writeln!(out, "global.get $event i32.const {pos} i32.eq").unwrap();
         if let Some(v) = value {
-            let local = if returning { "$observed" } else { "0" };
+            let local = if read_top { "$observed" } else { "0" };
             writeln!(out, "local.get {local} i32.const {v} i32.eq i32.and").unwrap();
         }
         out.push_str("i32.or\n");
@@ -112,35 +124,62 @@ pub fn instrument(text: &str, signatures: &[Signature], events: &[Event]) -> Str
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("(module"));
     let mut out = String::from("(module\n(global $event (mut i32) (i32.const 0))\n");
-    for (body, &(input, result)) in signatures.iter().enumerate() {
+    // Include the wrapper's initializers. Only visit original instructions,
+    // never the additions that advance the observation counter.
+    for (body, (input, result)) in signatures.iter().copied().chain([ONE]).enumerate() {
         let header = lines.next().unwrap();
         assert!(header.starts_with("  (func"));
         writeln!(out, "{header}").unwrap();
-        if result {
-            out.push_str("(local $observed i32)\n");
+        out.push_str("(local $observed i32)\n");
+        let wrapper = body == signatures.len();
+        if !wrapper {
+            probe(&mut out, events, body, Point::Entry, input);
         }
-        probe(&mut out, events, body, false, input);
         for instruction in lines.by_ref().take_while(|s| *s != "  )") {
             writeln!(out, "{instruction}").unwrap();
+            let op = match instruction.trim() {
+                "i32.add" => "i32.add",
+                "i32.sub" => "i32.sub",
+                "i32.mul" => "i32.mul",
+                _ => continue,
+            };
+            probe(&mut out, events, body, Point::Result(op), true);
         }
-        probe(&mut out, events, body, true, result);
+        if wrapper {
+            writeln!(
+                out,
+                "global.get $event i32.const {} i32.ne if unreachable end",
+                events.len()
+            )
+            .unwrap();
+        } else {
+            probe(&mut out, events, body, Point::Return, result);
+        }
         out.push_str("  )\n");
     }
-    for line in lines.by_ref().take_while(|s| *s != "  )") {
-        writeln!(out, "{line}").unwrap();
-    }
     assert_eq!(lines.collect::<Vec<_>>(), [")"]);
-    writeln!(
-        out,
-        "global.get $event i32.const {} i32.ne if unreachable end\n  )\n)",
-        events.len()
-    )
-    .unwrap();
+    out.push_str(")\n");
     out
 }
 
+// Expose the cursor only in a diagnostic core replay, after the production
+// command and the instrumented component have run with their usual exports.
+pub fn mismatch(engine: &wasmtime::Engine, copy: &str, position: usize) {
+    let diagnostic = copy.replacen("(global $event ", "(global $event (export \"cursor\") ", 1);
+    run(
+        engine,
+        &wat::parse_str(&diagnostic).unwrap(),
+        false,
+        Some(position),
+    );
+}
+
 // Bound total core execution independently of Cell scheduling and wall time.
-pub fn metered(engine: &wasmtime::Engine, bytes: &[u8], success: bool) {
+pub fn metered(engine: &wasmtime::Engine, bytes: &[u8], success: bool) -> u64 {
+    run(engine, bytes, success, None)
+}
+
+fn run(engine: &wasmtime::Engine, bytes: &[u8], success: bool, position: Option<usize>) -> u64 {
     use wasmtime::{Instance, Module, Store, Trap};
     let module = Module::from_binary(engine, bytes).unwrap();
     let mut store = Store::new(engine, ());
@@ -158,4 +197,9 @@ pub fn metered(engine: &wasmtime::Engine, bytes: &[u8], success: bool) {
             Some(&Trap::UnreachableCodeReached)
         );
     }
+    if let Some(expected) = position {
+        let cursor = instance.get_global(&mut store, "cursor").unwrap();
+        assert_eq!(cursor.get(&mut store).unwrap_i32() as usize, expected);
+    }
+    10_000_000 - store.get_fuel().unwrap()
 }

@@ -1,0 +1,5 @@
+let mark x = x
+let tick () = ()
+let observe x = x
+let main () =
+  let _ = observe (mark 20 - (mark 3 * (let _ = tick () in -mark 4))) in ()
