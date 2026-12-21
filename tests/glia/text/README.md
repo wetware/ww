@@ -1,0 +1,31 @@
+# Glia R3 text qualification
+
+[Issue #1137](https://github.com/wetware/ww/issues/1137) supplies the text cases for the [R3 inventory](https://github.com/wetware/ww/issues/1101). The [merged design](../../../doc/glia/language-design.md#data-and-sessions) distinguishes bytes from valid UTF-8. The [incremental I/O contract](../../../doc/glia/README.md#text-and-open-questions) separates malformed text, incomplete clean EOF and transport failure. [Issue #1136](https://github.com/wetware/ww/issues/1136#issuecomment-7856163302) accepts a shared advancing cursor and stopping folds. The preserved local research in `.context/1136/model.rs` informed the carry and suffix cases. The new fixtures use separate validation code and test traces.
+
+## Replay
+
+From the repository root:
+
+```sh
+mkdir -p .context/tmp
+rustc --edition 2021 --test -D warnings tests/glia/text/utf8.rs -o .context/tmp/glia-1137-tests
+.context/tmp/glia-1137-tests --nocapture
+```
+
+The incremental model classifies bytes explicitly. The independent oracle uses Rust's whole-input UTF-8 validator. Observations contain Unicode scalars with half-open source byte spans, followed by one terminal result. Offsets start at byte zero. Malformed input reports the start of the invalid sequence. Truncation reports the incomplete span. Upstream failures preserve the cause and the position after the last supplied byte. The decoder returns each valid scalar before reporting a later error. A clean EOF or error is sticky. Repeated demand makes no further source calls.
+
+The fixture compares all nonempty chunk partitions of each representative prefix, with empty chunks inserted at the boundaries. It tests clean EOF and two upstream failures at each prefix, including after incomplete sequences. It also checks all 65,536 lead/next byte pairs with fixed trailing bytes. Negative controls expose chunk-local validation, loss of a valid prefix, conversion of transport failure to EOF and loss of a prefetched record suffix.
+
+A 1 MiB stream split into single bytes reached three pending prefix bytes and one EOF observation. The decoder uses a scalar accumulator and borrows one current chunk. The source must bound chunk size to bound retained backing storage. The record model uses fixed payload storage and one pending CR position. Returned record strings belong to the consumer. These checks cover model state and demand counts. Allocation, suspended reads, command/shell parity and generated Glia remain unqualified.
+
+## Decisions for approval
+
+| Decision | Recommendation and evidence |
+|---|---|
+| Record boundaries and output | Treat LF and CRLF as delimiters. Keep a bare CR as payload. Emit empty records at delimiters and one final nonempty record at clean EOF. Empty input and a terminal delimiter add no extra record. Preserve original byte spans and terminators for byte-preserving output. Normalize to LF only when the caller requests it. With LF alone, `é\r\n` yields payload `é\r`. Dropping an unterminated record would omit `x\r` at EOF. Reconsider LF-only handling if a selected consumer needs CR as payload before LF. |
+| Record limits and failure | Set an explicit payload byte limit that excludes the delimiter. Fail at the first scalar that would exceed the limit. Keep completed records visible and latch the failure without draining to the next delimiter. A split CRLF can follow a full payload. Bare CR counts toward the limit once classified. A source or decoding failure ends the partial record without emitting it. Preserve its typed cause, including while CR is pending. Select the numeric limit during integration. Reconsider fail-fast if a selected consumer requires recovery at the next delimiter. |
+| Stop and cancellation | Keep prefetched bytes, partial payload and pending CR with the shared view across early stop and a cooperative pause at confirmed progress. The fixture pauses between scalar steps. Cancellation during a suspended read and raw reads interleaved with a record view require separate decisions. |
+| Word boundaries | Use ASCII whitespace for the initial word-count probe. Unicode whitespace splits `one\u{a0}two` into two words. Require an explicit rule if the selected corpus needs that behavior. Defer a general word helper. |
+| Diagnostic positions | Approve the fixture's byte positions before exposing a diagnostic contract. A sequence-start offset locates the malformed scalar. An additional offending-byte offset would help if a parser needs to identify the invalid continuation. |
+
+Each record policy above remains a candidate for review. The fixtures compare LF-only handling and dropping final records with the proposed behavior.
