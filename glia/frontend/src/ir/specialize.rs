@@ -227,10 +227,16 @@ impl<'p> Builder<'p, '_> {
 
     fn register(&mut self, key: Key) -> Result<usize> {
         self.budget.charge(1)?;
-        let Binding::Function(def, targets) = &mut self.bindings[key.declaration.index as usize]
+        // Correspondence returns the original declaration, not the alias at
+        // the call site. Require the exact source function before sharing code.
+        let Some(Binding::Function(def, targets)) =
+            self.bindings.get_mut(key.declaration.index as usize)
         else {
             return Err(Failure::InconsistentAnalysis);
         };
+        if def.binding != key.declaration {
+            return Err(Failure::InconsistentAnalysis);
+        }
         let cell = &mut targets[key.slot()];
         if let Some(number) = *cell {
             return Ok(number);

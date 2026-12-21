@@ -1,6 +1,6 @@
 use super::{Definition, Failure, Id, Initializer, Local, Node, Op, Program};
 use crate::analysis::{Analysis, Binding, BindingKind};
-use crate::types::Origin;
+use crate::types::{BindingId, Origin};
 use crate::{Expr, Expression, Parameter};
 
 fn reserve<T>(count: usize) -> Result<Vec<T>, Failure> {
@@ -45,7 +45,9 @@ impl<'a> Program<'a> {
                 Expression::Integer(i) => Op::Integer(i),
                 Expression::Name(name) if name.module.is_none() => {
                     let id = fact.reference.ok_or_else(inconsistent)?;
-                    Op::Reference(graph.instance(id).map_err(|_| inconsistent())?)
+                    let instance = graph.instance(id).map_err(|_| inconsistent())?;
+                    require_source(analysis, instance.binding, site)?;
+                    Op::Reference(instance)
                 }
                 Expression::Group(child) => Op::Group(index(child)),
                 Expression::Let(def, tail) => {
@@ -95,6 +97,22 @@ fn index(expr: Expr<'_>) -> Id {
     Id(expr.index())
 }
 
+// Only source bindings have slots in the command plan. A missing source
+// binding alone cannot distinguish a graph-only declaration from a stale ID.
+fn require_source(
+    analysis: &Analysis<'_>,
+    id: BindingId,
+    site: impl FnOnce() -> Origin,
+) -> Result<(), Failure> {
+    if analysis.graph().initializer(id).is_err() {
+        return Err(Failure::InconsistentAnalysis(site()));
+    }
+    if analysis.binding(id).is_none() {
+        return Err(Failure::Unsupported(site()));
+    }
+    Ok(())
+}
+
 fn definition(
     analysis: &Analysis<'_>,
     def: crate::Definition<'_>,
@@ -127,7 +145,15 @@ fn definition(
         (BindingKind::Function { .. }, []) if analysis.literal_parameters(def.body).is_some() => {
             return Err(Failure::Unsupported(site()));
         }
-        (BindingKind::Alias(target), []) => Initializer::Alias(target),
+        (BindingKind::Alias(target), []) => {
+            // Check every immediate edge once, even in unused definitions.
+            // Specialization can inspect the target without evaluating the RHS.
+            require_source(analysis, target, || Origin {
+                source: analysis.revision(),
+                span: def.body.span(),
+            })?;
+            Initializer::Alias(target)
+        }
         (BindingKind::Value, []) => Initializer::Value,
         _ => return Err(Failure::InconsistentAnalysis(site())),
     };
