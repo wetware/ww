@@ -133,25 +133,41 @@ progress may finish. Its completion cannot restart delivery.
 
 ### In-memory limits and ownership
 
-The owner supplies `TopicLimits`. Each instance counts accepted publications
-in fixed one-second windows starting at construction. All publisher grants
-share the counter. Oversized messages consume no quota. A publication with
-zero subscribers consumes one admission.
+The owner supplies `TopicLimits` for one instance. All grants on that
+instance share the admission counter and registration budget. Rejected calls
+consume no quota. A publication with zero subscribers consumes one admission.
 
-The server copies each message once for the queues and charges its full
-length to each receiving FIFO. It evicts the oldest queued messages until
-both limits permit insertion. Empty messages still occupy a slot. The
-outstanding callback has a separate allowance of one maximum-size payload.
-These limits cover application work. They do not measure allocator usage,
-RPC buffers or memory retained by a consumer.
+The server admits at most `R = publications_per_second` messages in each
+fixed one-second window starting at construction. **Any rolling second can
+contain up to `2 × R` admissions.** For example, with `R = 2`, two admissions
+at 999 ms and two at 1,000 ms are valid. The counter limits accepted
+publications. It does not smooth bursts or limit attempted RPCs.
+
+With `N = registrations`, the following bounds apply across all grants,
+including workers still exiting after cancellation or revocation.
+
+| Resource | Maximum per Topic |
+| --- | --- |
+| Delivery workers | `N` |
+| Queued messages, including empty messages | `N × queue_messages` |
+| Queued payload bytes | `N × queue_bytes` |
+| Outstanding callback waits | `N` |
+| Payload bytes in outstanding callbacks | `N × payload_bytes` |
+
+The server shares one payload copy among receiving FIFOs. Each FIFO charges
+the full length and evicts its oldest queued messages until both limits
+permit insertion. These bounds describe logical delivery work. They exclude
+incoming requests, transient copies, retained client references, allocator
+overhead, transport buffers and work continuing at the consumer.
 
 `publisher()`, `subscriber()` and `combined()` each return a client and a
 separate `Revoker`. Calling `revoke()` stops all subscriptions on that grant.
 Callback failure ends only the affected registration. Explicit cancellation
 removes the registration from fan-out before replying. Its worker still
-counts toward the registration limit until the callback wait and worker
-exit. Dropping the owner requests shutdown. Await `shutdown()` to join all
-workers while the `LocalSet` is running.
+counts toward the registration limit until it exits. Dropping the owner
+requests shutdown. Await `shutdown()` to join all workers while the
+`LocalSet` is running. Retained grants hold weak references to the Topic
+state. Old handles cannot cancel a replacement registration.
 
 The [experimental fixture](../tests/fixtures/topic/README.md) retains its
 streaming publisher and separate wire IDs. Its callback measurements do

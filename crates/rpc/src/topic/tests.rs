@@ -203,6 +203,103 @@ async fn admission_is_shared_across_grants_and_independent_of_delivery() {
 }
 
 #[tokio::test]
+async fn teardown_still_counts_against_the_shared_registration_budget() {
+    run(async {
+        let owner = topic();
+        let (first, _) = owner.subscriber();
+        let (second, revoke) = owner.subscriber();
+        let (third, _) = owner.subscriber();
+        let (publisher, _) = owner.publisher();
+        // Drive only the two delivery workers on this LocalSet. Stop polling
+        // them after dispatch so neither can return its slot during admission.
+        let workers = LocalSet::new();
+        let (mut a, mut b) = workers
+            .run_until(async { tokio::try_join!(Listener::new(&first), Listener::new(&second)) })
+            .await?;
+        publish(&publisher, b"hold").await?;
+        let (mut held_a, mut held_b) = workers
+            .run_until(async { (a.next(b"hold").await, b.next(b"hold").await) })
+            .await;
+        // Admission succeeds even while both worker tasks are suspended.
+        for data in [b"aa", b"bb", b"cc", b"dd"] {
+            publish(&publisher, data).await?;
+        }
+        let entries = owner.state.registrations.borrow().clone();
+        assert_eq!(entries.len(), LIMITS.registrations);
+        for weak in &entries {
+            let entry = weak.upgrade().unwrap();
+            let queue = entry.queue.borrow();
+            assert_eq!(queue.messages.len(), LIMITS.queue_messages);
+            assert_eq!(queue.bytes, LIMITS.queue_bytes);
+        }
+        cancel(&a.handle).await?;
+        revoke.revoke();
+        assert_eq!(owner.state.registrations.borrow().len(), 1);
+        let queued: usize = entries
+            .iter()
+            .map(|weak| weak.upgrade().unwrap().queue.borrow().bytes)
+            .sum();
+        assert!(queued <= LIMITS.queue_bytes);
+        assert_eq!(owner.state.workers.len(), LIMITS.registrations);
+        assert!(!held_a.is_closed() && !held_b.is_closed());
+        let error = Listener::new(&third)
+            .await
+            .err()
+            .expect("workers still exiting");
+        assert_eq!(error.kind, capnp::ErrorKind::Overloaded);
+        workers
+            .run_until(async {
+                held_a.closed().await;
+                held_b.closed().await;
+                a.closed().await;
+                b.closed().await;
+            })
+            .await;
+        empty(&owner.state);
+        assert!(entries.iter().all(|weak| weak.upgrade().is_none()));
+        let mut replacement = Listener::new(&third).await?;
+        cancel(&a.handle).await?;
+        drop((a, b));
+        publish(&publisher, b"new").await?;
+        replacement.ack(b"new").await;
+        owner.shutdown().await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn adjacent_fixed_windows_allow_two_full_bursts_across_grants() {
+    run(async {
+        let limits = TopicLimits {
+            publications_per_second: 2,
+            ..LIMITS
+        };
+        let owner = InMemoryTopic::new("boundary", EpochGuard::fixed(Epoch::zero()), limits)?;
+        let (a, _) = owner.publisher();
+        let (b, _) = owner.publisher();
+        tokio::time::advance(Duration::from_millis(999)).await;
+        let start = Instant::now();
+        for window in 0..2 {
+            if window == 1 {
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+            let (left, right) = tokio::join!(publish(&a, b"a"), publish(&b, b"b"));
+            left?;
+            right?;
+            assert_eq!(
+                publish(&b, b"c").await.unwrap_err().kind,
+                capnp::ErrorKind::Overloaded
+            );
+        }
+        assert_eq!(start.elapsed(), Duration::from_millis(1));
+        owner.shutdown().await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn stalled_callback_only_evicts_its_own_oldest_queued_payloads() {
     run(async {
         let owner = topic();
@@ -502,6 +599,7 @@ async fn owner_and_executor_shutdown_release_blocked_work_with_live_clients() {
                     scope.shutdown();
                     scope.wait().await;
                     empty(&state);
+                    drop(owner);
                 }
             }
             pending.closed().await;
@@ -509,6 +607,9 @@ async fn owner_and_executor_shutdown_release_blocked_work_with_live_clients() {
             assert!(lane.upgrade().is_none());
             assert!(queued.upgrade().is_none());
             empty(&state);
+            let released = Rc::downgrade(&state);
+            drop(state);
+            assert!(released.upgrade().is_none(), "clients retained Topic state");
             let error = publish(&publisher, b"no").await.unwrap_err();
             assert_eq!(
                 call_failure_code(&error),

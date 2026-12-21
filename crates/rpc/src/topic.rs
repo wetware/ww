@@ -33,6 +33,7 @@ mod tests;
 pub struct TopicLimits {
     pub payload_bytes: usize,
     /// Accepted publications per fixed one-second window across all grants.
+    /// An interval crossing a boundary can admit twice this many in one second.
     pub publications_per_second: usize,
     /// Includes workers still releasing a cancelled or failed callback.
     pub registrations: usize,
@@ -151,7 +152,7 @@ impl InMemoryTopic {
             .with_guard(Rc::new(self.state.epoch.clone()))
             .with_guard(revoker.clone());
         let client: topic::Client<payload::Owned> = capnp_rpc::new_client(Grant {
-            state: self.state.clone(),
+            state: Rc::downgrade(&self.state),
             revoker: revoker.clone(),
         });
         (
@@ -175,15 +176,22 @@ impl Drop for InMemoryTopic {
 }
 
 struct Grant {
-    state: Rc<State>,
+    // A caller can retain a revoked client indefinitely. Only the owner and
+    // live workers need to keep the registry and its storage alive.
+    state: Weak<State>,
     revoker: Rc<Revoker>,
 }
 
 impl Grant {
     // A request can pass hook checks before its server future is polled.
-    fn check(&self) -> capnp::Result<()> {
-        self.state.epoch.check()?;
-        self.revoker.check()
+    fn state(&self) -> capnp::Result<Rc<State>> {
+        let state = self
+            .state
+            .upgrade()
+            .ok_or_else(|| membrane::revoked_error("Topic closed"))?;
+        state.epoch.check()?;
+        self.revoker.check()?;
+        Ok(state)
     }
 }
 
@@ -193,8 +201,7 @@ impl topic::Server<payload::Owned> for Grant {
         _: topic::NameParams<payload::Owned>,
         mut results: topic::NameResults<payload::Owned>,
     ) -> capnp::Result<()> {
-        self.check()?;
-        results.get().set_name(self.state.name.as_str());
+        results.get().set_name(self.state()?.name.as_str());
         Ok(())
     }
 }
@@ -205,9 +212,8 @@ impl publisher::Server for Grant {
         params: publisher::PublishParams,
         _: publisher::PublishResults,
     ) -> capnp::Result<()> {
-        self.check()?;
+        let state = self.state()?;
         let data = params.get()?.get_msg()?;
-        let state = &self.state;
         if data.len() > state.limits.payload_bytes {
             return Err(Error::failed("Topic payload too large".into()));
         }
@@ -243,8 +249,7 @@ impl subscriber::Server<payload::Owned> for Grant {
         params: subscriber::SubscribeParams<payload::Owned>,
         mut results: subscriber::SubscribeResults<payload::Owned>,
     ) -> capnp::Result<()> {
-        self.check()?;
-        let state = &self.state;
+        let state = self.state()?;
         if state.workers.len() >= state.limits.registrations {
             return Err(Error::overloaded("Topic registration limit reached".into()));
         }
