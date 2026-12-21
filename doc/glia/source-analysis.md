@@ -1,4 +1,4 @@
-# Source judgments (2d.1 through 2d.6a.2)
+# Source judgments (2d.1 through 2d.6b)
 
 [`analysis::analyze`](../../glia/frontend/src/analysis.rs) checks one
 command file. Pass UTF-8 source, a caller-owned revision number and a
@@ -12,12 +12,13 @@ The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32 literals, wrapping arithmetic, grouping,
 binary products, function literals,
 grouped parameters, explicit `!pure` requirements, staged calls and
-operations from a selected prelude.
+operations from a selected prelude. Callers can also select the two
+ordinary pair projections independently.
 It checks every initializer, including unused ones.
 
 The command entry is `let main () = ...` with unit result. Multiple entry
-definitions are outside this slice. Unsupported constructs such as
-qualified ordinary names return `Failure::Unsupported`. The checker retains
+definitions are outside this slice. Unselected qualified ordinary names
+return `Failure::Unsupported`. The checker retains
 parser diagnostics and distinguishes unknown names, invalid entry points,
 non-callable values, type errors and exhausted resources. A limit gives
 no language verdict.
@@ -54,6 +55,61 @@ no language verdict.
   Direct aliases inherit their target's scheme. A computed value such as
   `keep ()` remains monomorphic even when construction is pure.
   `let id x = keep () x` generalizes the eligible argument type.
+
+## Ordinary projections (2d.6b)
+
+Pass a slice of [projection declarations](../../glia/frontend/src/analysis/projections.rs)
+to `analyze_with_projections`. Existing entry points select none. These
+bootstrap declarations use the caller's revision-qualified `Origin`.
+The caller remains responsible for source selection and authentication.
+An oversized inventory, duplicate field, repeated site or reversed span
+returns `Failure::InvalidHandle`. Unqualified names still use lexical
+scope. Only the operation inventory participates in `perform` lookup.
+Selecting a projection grants no execution authority.
+
+| Qualified name | Scheme | Result handle |
+|---|---|---|
+| `Pair::first` | `∀ a b. (a × b) → a` | Left component |
+| `Pair::second` | `∀ a b. (a × b) → b` | Right component |
+
+The checker freezes each declaration before checking source definitions.
+It allocates two fresh variables and shares the selected one with the arrow
+result. Construction and invocation use the shared empty row without a
+purity pin. Each occurrence instantiates the scheme through ordinary lookup.
+A direct alias preserves the scheme. Binding a computed projection such
+as `let g = Pair::first (id, id)` remains subject to the value restriction.
+
+The argument contributes both field evaluations in order. Discarding a
+field does not discard its effects. Selecting a stored function leaves
+its body effects latent. A subsequent call contributes those effects at
+its own stage. Use `Analysis::pair` for field occurrences and
+`Analysis::stages` for each application. Neither needs a special projection
+expression or a second inference pass.
+
+### Downstream identity checks
+
+Read `Fact::reference` and `Graph::instance` for the use site and referenced
+binding. Source aliases retain each immediate `BindingKind::Alias` edge,
+matching `Graph::initializer`. Follow `Graph::correspondence` to the original
+declaration. `Analysis::projection` returns the registered ID, selected field
+and borrowed origin on exact ID equality. A higher-order parameter call
+retains the parameter identity even when a projection supplied the value.
+
+Zero to two graph bindings precede the source table. `Analysis::binding`
+subtracts the prefix with checked arithmetic and compares the complete ID.
+`Analysis::projections` iterates the prefix in selection order, including
+unused entries. Neither lookup allocates. Numeric indices, spelling and
+missing source facts cannot establish external ownership.
+
+The [checked IR builder](../../glia/frontend/src/ir/build.rs) validates
+each reference and immediate alias target, including unused aliases.
+It checks the graph handle and the source binder's revision and span.
+When no source binding matches, only a registered projection with the
+same full ID and graph origin yields `Unsupported`. An unexplained gap,
+stale ID or origin mismatch yields `InconsistentAnalysis`.
+The [guard tests](../../glia/frontend/src/ir/external_tests.rs) cover
+both outcomes. The [frontend Cell](../../glia/frontend-cell/src/lib.rs)
+still selects an empty prelude.
 
 ## Ordered products (2d.6a.2)
 
@@ -93,8 +149,7 @@ It defers more permissive nonexpansive lets and variance-based generalization.
 The checked IR still rejects product construction as `Unsupported`.
 Static occurrences establish checker order. Product lowering must separately
 demonstrate once-only evaluation, observable order and suppression of the
-right field after an escaping failure. Projections and the external-reference
-guard remain separate.
+right field after an escaping failure.
 
 ## Staged calls
 
@@ -300,8 +355,8 @@ This establishes neither a general indirect call trace nor runtime order.
 The read-only API is unchanged. Use the existing `Definition::pure` span for the
 annotation, body fact for the endpoint and correspondence for replay.
 The unary checked IR returns `Unsupported` at the definition for both
-local and top-level annotated forms. The pair-dependent M1 map case
-still needs projections.
+local and top-level annotated forms. The M1 map rejection now has source
+coverage with the selected projections.
 
 ## Wrapping signed i32 arithmetic (2d.5)
 
@@ -657,8 +712,12 @@ conservative construction at those boundaries.
    Equal spellings always have equal keys. Collisions, duplicates, local
    names and shadowing can add edges. They cannot hide a real dependence.
    An edge in either direction connects both definitions for this proof.
-   Only `Checker::lookup` resolves a reference to a binding. A possible
-   earlier provider cannot make a forward or missing reference valid.
+   The classifier never resolves a reference. `Checker::lookup` resolves
+   unqualified names in lexical scope. `Tables::qualified` resolves
+   qualified ordinary names against the selected external declarations.
+   A qualified name blocks first-order eligibility even if its member
+   matches a local provider. A possible earlier provider cannot make a
+   forward or missing reference valid.
 3. Require a single explicit parameter in each definition in the final
    component. Its body can use unit, an integer, its own named parameter,
    parentheses or an application of an unqualified bare name to one
@@ -934,3 +993,82 @@ The shared probe grew from 451,241 to 462,338 bytes including test code.
 The production frontend Cell grew from 292,056 to 293,079 bytes.
 The command driver and assembler sizes stayed unchanged. These measurements
 do not qualify execution of product programs or end-to-end production costs.
+
+## Projection qualification (2d.6b)
+
+The [matrix](../../glia/frontend/tests/fixtures/projection_cases.rs) combines
+34 [focused cases](../../glia/frontend/tests/fixtures/projections.tsv) and
+three original M1 files. It yields 20 accepts, seven type mismatches,
+seven effect conflicts, two unsupported references and one unresolved
+operation. Four additional controls vary unused declarations. For each
+inventory order the [differential tests](../../glia/frontend/src/analysis/retention_tests.rs)
+compare both planners, both retention policies and all five replay policies
+with full conservative replay. The comparison includes occurrence order,
+resolved sharing, nested correspondence and conflict records.
+
+The [map checks](../../glia/frontend/src/analysis/projection_tests.rs)
+show why one callback imposes equal component types. Both invocations
+share the same argument type, result type and latent row. Independent
+callbacks accept mixed inputs. Pure map satisfies the pin on `compute`.
+The printing transform checks successfully. Constraining its `compute`
+judgment in a separate trial exposes the writer inside `tap`.
+
+In [the rejection fixture](../../tests/glia/conformance/m1/reject-transitive-output.glia)
+the selected pin is `196..201` in `compute`. The required writer is
+`153..176` in `tap`. The full trace includes the callback argument
+equality at `217..220`, the second callback application and the enclosing
+map call. The other writer in `main` contributes no selected evidence.
+This is one static proof. Both callback applications remain in the
+checked graph before rollback. Execution order and stdout require lowering
+and execution.
+
+The checker charges inventory validation and storage, scheme setup,
+lookup attempts, compared bytes, instantiation and application. The
+registry reserves at most two entries. Existing graph limits still apply.
+Across both planners and all five replay policies the post-parse fault
+sweep exercised 1,314 allocation refusals and 19,891 work cutoffs under
+selective retention. Exact-budget retries passed. Optional evidence
+truncated in 110 trials without losing mandatory conflict evidence.
+This sweep excludes parser hard OOM.
+
+Run `cargo test --locked -p glia-frontend --test source_projections -- --nocapture`
+and `python3 tests/glia/measure.py` with the [probe prerequisites](parser.md).
+Run `python3 tests/glia/measure_retention.py` for the separate retention
+controls. All 164 new ordinary Cell runs matched native verdicts and
+charged work. The table uses guarded planning and conservative retention.
+Peaks count requested bytes. Cell fuel includes parsing and observations.
+
+| Command | Work | Native peak bytes | Cell peak bytes | Pages | Fuel lower bound |
+|---|---:|---:|---:|---:|---:|
+| Unit, empty inventory | 47 | 7,479 | 12,185 | 18 | 246,640 |
+| Unit, unused first | 75 | 7,479 | 12,271 | 18 | 259,212 |
+| Unit, unused second | 75 | 7,479 | 12,271 | 18 | 259,285 |
+| Unit, both unused | 103 | 7,479 | 13,098 | 18 | 269,943 |
+| Direct first | 172 | 11,322 | 16,778 | 18 | 328,007 |
+| Alias chain | 293 | 21,022 | 24,183 | 18 | 434,684 |
+| Ordered writers | 305 | 16,203 | 20,432 | 18 | 429,222 |
+| M1 pure map | 2,715 | 48,463 | 43,910 | 18 | 1,257,605 |
+| M1 printing transform | 1,651 | 52,471 | 48,065 | 18 | 1,020,868 |
+| M1 transitive rejection | 2,307 | 56,038 | 48,551 | 18 | 1,163,350 |
+
+The unit controls use equal input envelope sizes. Retained native bytes
+grew from 4,137 to 5,321 with two unused declarations.
+Peak requested bytes stayed unchanged on the native run. The measurements
+exclude downstream IR scratch.
+
+With the production frontend profile, [the unused-prefix test](../../glia/frontend/tests/source_projections.rs)
+emitted identical core WAT across all four selections for unit main and
+a source alias used at two types. Under both planners, two unused slots
+added four work units to `core_wat` (126 to 130 and 465 to 469).
+Neither program references a projection.
+
+At `6794efc3`, all 631 historical Cell cases from `9f4a2ae4` preserved
+outcomes and peak requested bytes. The 98 graph and 56 retention
+comparisons preserved work and counters. Forty-six cases used one more
+page. Fuel lower bounds changed by −0.67% to +0.50%. The shared probe
+including tests grew from 462,181 to 479,602 bytes. The production
+frontend Cell grew from 296,915 to 297,614 bytes. Connecting the guard
+at `0fe9ea01` brought the frontend to 297,766 bytes with the same empty
+prelude. All 795 ordinary probe cases preserved outcomes, peak requested
+memory, pages and fuel lower bounds relative to `6794efc3`. These
+measurements do not qualify production execution of products or projections.

@@ -1,6 +1,7 @@
 //! A syntactic overapproximation of connectivity for a complete command.
 //! Never reuse these decisions in an open environment. See the closure proof
-//! in doc/glia/source-analysis.md. Checker::lookup remains authoritative.
+//! in doc/glia/source-analysis.md. Checker::lookup resolves unqualified names
+//! in lexical scope. Tables::qualified resolves qualified ordinary names.
 use crate::types::{Error, Transaction};
 use crate::{Definition, Expression, File, Parameter};
 

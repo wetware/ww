@@ -1,5 +1,4 @@
-//! Private fixtures for the IR boundary until the checker selects external
-//! declarations. Exercise reference and alias inputs independently.
+//! Exercise reference and alias inputs independently of reachability.
 use super::*;
 use crate::faults::{DELTA, TRIAL};
 use crate::ir::{Failure as IrFailure, Program};
@@ -174,6 +173,99 @@ fn alias_targets_are_checked_independently_of_rhs_and_reachability() {
             }
             a.tables.bindings[alias].kind = BindingKind::Alias(target);
             assert!(Program::build(&a, &mut 4096).is_ok());
+        }
+    }
+}
+
+fn with_projections(source: &str, planner: Planning) -> Analysis<'_> {
+    analyze_with_projections(
+        source,
+        19,
+        None,
+        &projection_tests::declarations(),
+        &mut 4096,
+        planner,
+        Retention::Conservative,
+    )
+    .unwrap()
+}
+
+#[test]
+fn registered_projections_stop_at_the_reference_or_direct_alias_edge() {
+    for planner in PLANNERS {
+        for (source, rejected) in [
+            (
+                "let main () = let _ = Pair::first (1, ()) in ()",
+                "Pair::first",
+            ),
+            (
+                "let unused x = Pair::second x let main () = ()",
+                "Pair::second",
+            ),
+            (
+                "let main () = let unused = Pair::second in ()",
+                "Pair::second",
+            ),
+            // The whole grouped RHS establishes that the alias edge itself
+            // was checked before the inner name, even without an invocation.
+            (
+                "let pick = (Pair::first) let unused = pick let main () = ()",
+                "(Pair::first)",
+            ),
+        ] {
+            let a = with_projections(source, planner);
+            let start = source.find(rejected).unwrap();
+            let site = Origin {
+                source: a.revision(),
+                span: start..start + rejected.len(),
+            };
+            let cost = (a.bindings().len() + a.file.expression_count()) as u32;
+            for (mut work, fail, expected) in [
+                (cost - 1, 0, IrFailure::WorkLimit),
+                (cost, 1, IrFailure::Allocation),
+                (cost, 2, IrFailure::Allocation),
+                (cost, 0, IrFailure::Unsupported(site)),
+            ] {
+                DELTA.set(0);
+                TRIAL.set(Some((0, fail)));
+                let result = Program::build(&a, &mut work).err();
+                TRIAL.set(None);
+                assert_eq!(result, Some(expected), "{source}");
+                assert_eq!(DELTA.get(), 0);
+                assert_eq!(work, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_missing_source_fact_is_not_a_projection() {
+    for planner in PLANNERS {
+        for (src, rhs) in [
+            ("let first = () let main () = first", "first"),
+            (
+                "let first = () let unused = (first) let main () = ()",
+                "(first)",
+            ),
+        ] {
+            let mut a = with_projections(src, planner);
+            let foreign = with_projections(src, planner);
+            let id = a.bindings()[0].id;
+            assert!(Program::build(&a, &mut 4096).is_ok());
+            // Lose only exact membership. Keep the source slice length,
+            // projection inventory, graph and reference or alias unchanged.
+            a.tables.bindings[0].id = foreign.bindings()[0].id;
+            assert!(a.graph().initializer(id).is_ok());
+            assert!(a.binding(id).is_none());
+            assert!(a.projection(id).is_none());
+            let start = src.rfind(rhs).unwrap();
+            assert_eq!(
+                Program::build(&a, &mut 4096).err(),
+                Some(IrFailure::InconsistentAnalysis(Origin {
+                    source: a.revision(),
+                    span: start..start + rhs.len(),
+                }))
+            );
         }
     }
 }

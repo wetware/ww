@@ -71,16 +71,22 @@ struct Checker<'a, 'f, 'g> {
     entry: Scope,
 }
 
+#[derive(Default)]
+pub(super) struct Declarations<'a> {
+    pub operations: Option<(u32, Vec<crate::Operation>)>,
+    pub projections: &'a [super::ProjectionDeclaration],
+}
+
 pub(super) fn command(
     tx: &mut Transaction<'_>,
     file: &File,
     source: &str,
     revision: u32,
     span: &mut Span,
-    declarations: Option<(u32, Vec<crate::Operation>)>,
+    declarations: Declarations<'_>,
     retention: Retention,
 ) -> Result<(BindingId, Tables)> {
-    let operations = match declarations {
+    let operations = match declarations.operations {
         Some((source, ops)) => Some(Operations::select(tx, source, ops)?),
         None => None,
     };
@@ -105,6 +111,7 @@ pub(super) fn command(
             span: 0..0,
         },
     )?;
+    let projections = super::projections::install(tx, empty, declarations.projections)?;
     let mut checker = Checker {
         tx,
         source,
@@ -115,6 +122,7 @@ pub(super) fn command(
         tasks: Vec::new(),
         tables: Tables {
             facts,
+            projections,
             retention_work,
             operations,
             ..Tables::default()
@@ -193,8 +201,9 @@ impl<'f> Checker<'_, 'f, '_> {
         top_level: bool,
         start: Allocation,
     ) -> Result<()> {
-        // This fresh graph contains exactly one binding per source binder.
-        debug_assert_eq!(id.index as usize, self.tables.bindings.len());
+        if id.index as usize != self.tables.projections.len() + self.tables.bindings.len() {
+            return Err(Error::InvalidHandle.into());
+        }
         let end = self.allocated();
         let allocation = Allocation {
             types: end.types - start.types,
@@ -217,7 +226,7 @@ impl<'f> Checker<'_, 'f, '_> {
 
     fn lookup(&mut self, mut scope: Scope, name: &str) -> Result<BindingId> {
         while let Some(id) = scope {
-            let b = &self.tables.bindings[id.index as usize];
+            let b = self.tables.binding(id).ok_or(Error::InvalidHandle)?;
             let candidate = &self.source[b.span.clone()];
             // Charge the link even on a length mismatch, then bound byte comparisons.
             self.tx.charge(1)?;
@@ -454,8 +463,14 @@ impl<'f> Checker<'_, 'f, '_> {
                     Expression::Integer(_) => {
                         Fact::new(scope, self.tx.alloc(Shape::I32)?, self.empty)
                     }
-                    Expression::Name(name) if name.module.is_none() => {
-                        let id = self.lookup(scope, &name.member.value)?;
+                    Expression::Name(name) => {
+                        let id = match &name.module {
+                            Some(module) => {
+                                self.tables
+                                    .qualified(self.tx, &module.value, &name.member.value)?
+                            }
+                            None => self.lookup(scope, &name.member.value)?,
+                        };
                         let instance = self.tx.instantiate(id, self.origin(expr.span()))?;
                         let mut fact = Fact::new(scope, instance.ty, self.empty);
                         fact.reference = Some(instance.id);
@@ -528,7 +543,6 @@ impl<'f> Checker<'_, 'f, '_> {
                     Expression::Let(def, tail) => {
                         return self.define(def, scope, Some((expr, tail)))
                     }
-                    _ => return Err(Problem::Unsupported),
                 };
                 // Only unit, integer literals and resolved names finish here.
                 let mut atom = self.leaf(expr, fact, position)?;
@@ -566,7 +580,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 *self.span = expr.span();
                 let effect = self.join(initializer, tail.effect, self.origin(expr.span()))?;
                 let mut fact = Fact::new(
-                    self.tables.bindings[id.index as usize].parent,
+                    self.tables.binding(id).ok_or(Error::InvalidHandle)?.parent,
                     tail.judgment.ty,
                     effect,
                 );

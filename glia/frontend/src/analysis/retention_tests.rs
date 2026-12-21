@@ -22,8 +22,10 @@ fn translate(c: &mut Conflict, from: &Tables, to: &Tables) {
                 d.instance = instance(d.instance);
             }
             for id in [&mut r.binding, &mut r.declaration] {
-                let i = id.index as usize;
-                assert_eq!(*id, from.bindings[i].id);
+                let i = (id.index as usize)
+                    .checked_sub(from.projections.len())
+                    .unwrap();
+                assert_eq!(*id, from.binding(*id).unwrap().id);
                 *id = to.bindings[i].id;
             }
         }
@@ -303,29 +305,52 @@ fn classification_never_authorizes_a_name_or_an_argument() {
 fn pair_construction_matches_full_replay() {
     use super::super::pair_tests::cases as products;
     for (name, src, _) in products::matrix() {
-        let file = parse_file(&src).unwrap();
-        let run = |g, p, r| trial_with(g, p, &src, &file, r, products::PRELUDE);
-        let baseline = run(Graph::reference(), Planning::Full, Retention::Conservative);
-        for policy in [
-            Graph::reference,
-            Graph::factoring,
-            Graph::summarizing,
-            Graph::covering,
-            Graph::endpoints,
-        ] {
-            for planner in [Planning::Full, Planning::Guarded] {
-                for retention in [Retention::Conservative, Retention::ClosedFirstOrder] {
-                    match (&baseline, run(policy(), planner, retention)) {
-                        (Err(a), Err(b)) => assert_eq!(*a, b, "{name}"),
-                        (Ok((a, t, None)), Ok((b, u, None))) => {
-                            assert_eq!(observe(a, t), observe(&b, &u), "{name}");
-                        }
-                        (Ok((_, t, Some(a))), Ok((_, u, Some(mut b)))) => {
-                            translate(&mut b, &u, t);
-                            assert_eq!(*a, b, "{name}");
-                        }
-                        _ => panic!("verdict changed for {name}"),
+        compare_product(name, &src, products::PRELUDE, &[]);
+    }
+}
+
+#[test]
+fn projection_matrix_matches_full_replay() {
+    use super::super::projection_tests::{cases, declarations};
+    let mut selected = declarations();
+    assert_eq!(cases::cases().count(), 37);
+    for _ in 0..2 {
+        for (name, src, _) in cases::cases().chain(cases::controls()) {
+            let inventory = match name {
+                "empty" | "unselected" => &selected[..0],
+                "unused-first" => &selected[..1],
+                "unused-second" => &selected[1..],
+                _ => &selected[..],
+            };
+            compare_product(name, src, cases::PRELUDE, inventory);
+        }
+        selected.reverse();
+    }
+}
+
+fn compare_product(name: &str, src: &str, prelude: &str, projections: &[ProjectionDeclaration]) {
+    let file = parse_file(src).unwrap();
+    let run = |g, p, r| trial_with(g, p, src, &file, r, prelude, projections);
+    let baseline = run(Graph::reference(), Planning::Full, Retention::Conservative);
+    for policy in [
+        Graph::reference,
+        Graph::factoring,
+        Graph::summarizing,
+        Graph::covering,
+        Graph::endpoints,
+    ] {
+        for planner in [Planning::Full, Planning::Guarded] {
+            for retention in [Retention::Conservative, Retention::ClosedFirstOrder] {
+                match (&baseline, run(policy(), planner, retention)) {
+                    (Err(a), Err(b)) => assert_eq!(*a, b, "{name}"),
+                    (Ok((a, t, None)), Ok((b, u, None))) => {
+                        assert_eq!(observe(a, t), observe(&b, &u), "{name}");
                     }
+                    (Ok((_, t, Some(a))), Ok((_, u, Some(mut b)))) => {
+                        translate(&mut b, &u, t);
+                        assert_eq!(*a, b, "{name}");
+                    }
+                    _ => panic!("verdict changed for {name}"),
                 }
             }
         }
