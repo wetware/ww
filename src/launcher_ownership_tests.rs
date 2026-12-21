@@ -296,7 +296,7 @@ async fn failed_and_cancelled_spawns_publish_no_handoff() {
 }
 
 // Start two independent Host launcher processes. Each starts at epoch zero
-// and replaces its Runtime and Executor after the first child exits.
+// and replaces PID0 and its Runtime after both children exit.
 #[test]
 fn replacement_generations_and_restarted_launchers_get_distinct_instance_ids() {
     let mut ids = std::collections::HashSet::new();
@@ -322,14 +322,38 @@ fn replacement_generations_and_restarted_launchers_get_distinct_instance_ids() {
             );
         }
     }
-    assert_eq!(ids.len(), 4);
+    // Two processes, two generations per process, one PID0 and two children each.
+    assert_eq!(ids.len(), 12);
+}
+
+// A guest-side service accepts a request and issues a new Host-facing call.
+// Only the child Membrane crosses from the original request into the new one.
+struct SpawnProxy(executor::Client);
+
+impl executor::Server for SpawnProxy {
+    async fn spawn(
+        self: std::rc::Rc<Self>,
+        params: executor::SpawnParams,
+        mut results: executor::SpawnResults,
+    ) -> capnp::Result<()> {
+        assert!(params.hook.invocation_origin().is_some());
+        let mut request = self.0.spawn_request();
+        request.get().set_membrane(params.get()?.get_membrane()?);
+        results.set(request.send().promise.await?.get()?)
+    }
 }
 
 #[tokio::test]
 #[ignore = "subprocess fixture for the launcher restart test"]
 async fn generation_probe() {
-    tokio::task::LocalSet::new()
-        .run_until(async {
+    use capnp::traits::HasTypeId;
+    use membrane::{membrane_with_guarded_handoff, Allowlist};
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    let local = tokio::task::LocalSet::new();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        local.run_until(async {
             let (engine, _publisher) = runtime_engine().unwrap();
             let (epoch, receiver) = tokio::sync::watch::channel(Epoch::zero());
             let bytes = wat::parse_str(COMMAND).unwrap();
@@ -338,22 +362,81 @@ async fn generation_probe() {
                     issued_seq,
                     receiver: receiver.clone(),
                 };
-                let runtime = create_runtime_client(
+                // Use the same registration and tagged root ingress as Generation::run.
+                let registry = OutboundRegistry::default();
+                let (publication, completion) = rpc::outbound::effects_completion();
+                let pid0 = registry.register_with_completion(publication).unwrap();
+                let runtime = create_runtime_client_with_outbound_registry(
                     false,
                     guard.clone(),
                     engine.clone(),
                     None,
                     CachePolicy::Shared,
+                    None,
                     crate::services::test_filesystem_resources(),
+                    registry.clone(),
                 );
-                let executor = load(&runtime, &bytes).await;
-                let (process, launch) = launch(&executor, &guard, user(1)).await;
-                assert_eq!(exit_code(process).await, 0);
-                assert_eq!(
-                    launch.at_cleanup.await.unwrap(),
-                    (launch.instance_id, None, None)
+                let methods = Allowlist::new()
+                    .allow(executor::Client::TYPE_ID, 0) // spawn
+                    .allow(process::Client::TYPE_ID, 3); // wait
+                let transparent = membrane_with_guarded_handoff(
+                    load(&runtime, &bytes).await,
+                    std::rc::Rc::new(methods),
                 );
-                println!("{}", launch.instance_id);
+                let (host, guest) = tokio::io::duplex(16 * 1024);
+                let (read, write) = tokio::io::split(host);
+                let (swarm, _commands) = mpsc::channel(1);
+                let (_scope, registration) = tokio::sync::watch::channel(());
+                let mut server = graft::build_kernel_membrane_rpc_owned(
+                    read,
+                    write,
+                    rpc::NetworkState::new(),
+                    swarm,
+                    receiver.clone(),
+                    Arc::new(authority::KernelReadyGate::new(receiver.clone())),
+                    None,
+                    libp2p_stream::Behaviour::new().new_control(),
+                    None,
+                    runtime,
+                    rpc::NamedCapabilities::default(),
+                    rpc::http_client::HttpDialGrants::default(),
+                    issued_seq,
+                    registration,
+                    registry.clone(),
+                    pid0.origin(),
+                );
+                let mut dial =
+                    rpc::vat_dial::connect::<_, system_capnp::membrane::Client>(guest.compat());
+                let graft = dial.bootstrap.graft_request().send().promise.await.unwrap();
+                let executor = load(&graft.get().unwrap().get_runtime().unwrap(), &bytes).await;
+                let upstream = OutboundRegistry::default().register().unwrap();
+                let proxy: executor::Client = capnp_rpc::new_client(SpawnProxy(executor.clone()));
+                // The same upstream caller uses both routes. A transparent
+                // Membrane preserves its origin. The proxy makes a fresh call
+                // through the current PID0 connection.
+                println!("{}", pid0.instance_id());
+                for (target, parent) in [
+                    (transparent, upstream.instance_id()),
+                    (proxy, pid0.instance_id()),
+                ] {
+                    let mut request = target.spawn_request();
+                    request
+                        .hook
+                        .set_invocation_origin(upstream.origin())
+                        .unwrap();
+                    request
+                        .get()
+                        .set_membrane(authority::membrane_client(receiver.clone(), b"child"));
+                    let observed = observe_next();
+                    let response = request.send().promise.await.unwrap();
+                    let (process, id) = read_handoff(response.get().unwrap());
+                    let launch = observed.await.unwrap();
+                    assert_eq!(launch.instance_id, id);
+                    assert_eq!(launch.parent_id, Some(parent));
+                    assert_eq!(exit_code(process).await, 0);
+                    assert_eq!(launch.at_cleanup.await.unwrap(), (id, None, Some(parent)));
+                    println!("{id}");
+                }
                 epoch.send_modify(|e| e.seq += 1);
                 assert!(executor
                     .bytecode_cid_request()
@@ -361,9 +444,16 @@ async fn generation_probe() {
                     .promise
                     .await
                     .is_err());
+                pid0.close();
+                assert!(completion.wait().await.unwrap().closed);
+                assert_eq!(registry.resolve_instance_id(&pid0.origin()), None);
+                let _ = dial.driver.shutdown_and_join().await.unwrap();
+                let _ = server.shutdown_and_join().await.unwrap();
             }
-        })
-        .await;
+        }),
+    )
+    .await
+    .expect("PID0 and its children must reach cleanup");
 }
 
 // All two-party RPC connections use in-memory transports on one LocalSet.

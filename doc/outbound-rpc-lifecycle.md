@@ -141,6 +141,13 @@ reclamation. Closing A does not close the shared peer connection or B's sessions
 
 ## Qualification
 
+`src/launcher_ownership_tests.rs` exercises a Wasm parent and compares
+transparent Membrane forwarding with a proxy issuing a fresh `Executor.spawn`.
+The restart fixture uses the PID0 registration path and root RPC ingress
+with a native test client. The remote boundary test adds an untagged
+two-party Cap'n Proto connection in memory. Qualification across physical
+Hosts remains outstanding.
+
 `tests/gate2b_cell_sessions.rs` exercises real native P3 Cells and libp2p memory
 swarms, including same-registry and cross-registry delegation, normal exit, trap,
 kill, root retirement, pending negotiation, native timeout, and cleanup ordering.
