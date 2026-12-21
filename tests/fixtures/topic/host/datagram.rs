@@ -1,5 +1,5 @@
-//! No sockets. A controlled receive path and a recording egress path share
-//! one interface generation. The candidate sink is a separate grant.
+//! Controlled observations and opt-in multicast use the same Topic adapter.
+//! The candidate sink is a separate grant.
 mod tests;
 
 use authority::{
@@ -86,64 +86,27 @@ struct Scope {
     interface: Rc<Interface>,
     epoch: EpochGuard,
     recorder: Rc<Recorder>,
+    group: SocketAddrV4,
+    ingress: publisher::Client,
     egress: RefCell<Vec<(SocketAddrV4, Vec<u8>)>>,
+    ready: tokio::sync::Notify,
+    retired: Cell<bool>,
 }
 
 impl Scope {
-    fn current(scope: &Weak<Self>) -> capnp::Result<Rc<Self>> {
-        let scope = scope
-            .upgrade()
-            .ok_or_else(|| enforcement::revoked_error("interface retired"))?;
-        scope.epoch.check()?;
-        Ok(scope)
-    }
-}
-
-struct Host {
-    scope: Rc<Scope>,
-    topic: InMemoryTopic,
-    ingress: publisher::Client,
-}
-
-impl Host {
-    fn new(epoch: EpochGuard, recorder: Rc<Recorder>) -> capnp::Result<Self> {
-        let topic = InMemoryTopic::new(
-            "same",
-            epoch.clone(),
-            TopicLimits {
-                payload_bytes: HEADER + MAX_DATA,
-                publications_per_second: 64,
-                registrations: 2,
-                queue_messages: FIFO,
-                queue_bytes: FIFO * (HEADER + MAX_DATA),
-            },
-        )?;
-        let scope = Rc::new(Scope {
-            interface: Rc::new(Interface {
-                index: 7,
-                local: Ipv4Addr::new(192, 0, 2, 1),
-            }),
-            epoch,
-            recorder,
-            egress: RefCell::default(),
-        });
-        Ok(Self {
-            scope,
-            ingress: topic.publisher().0,
-            topic,
-        })
-    }
-
     async fn observe(&self, packet: Packet<'_>) -> capnp::Result<()> {
-        self.scope.epoch.check()?;
-        let interface = &*self.scope.interface;
+        self.epoch.check()?;
+        let interface = &*self.interface;
         let source = packet.source.ok_or_else(invalid)?;
         if !std::ptr::eq(interface, packet.generation)
             || packet.ingress != Some(interface.index)
-            || packet.destination != Some(GROUP)
+            || packet.destination != Some(self.group)
             || packet.truncated
             || packet.data.len() > MAX_DATA
-            || !interface.eligible(*source.ip())
+            // The opt-in loopback probe hears its own publication. The
+            // candidate policy still excludes the local address.
+            || !(interface.eligible(*source.ip())
+                || (interface.local.is_loopback() && *source.ip() == interface.local))
             || source.port() == 0
         {
             return Err(invalid());
@@ -157,6 +120,70 @@ impl Host {
         frame[HEADER..].copy_from_slice(packet.data);
         call.send().promise.await?;
         Ok(())
+    }
+
+    fn current(scope: &Weak<Self>) -> capnp::Result<Rc<Self>> {
+        let scope = scope
+            .upgrade()
+            .ok_or_else(|| enforcement::revoked_error("interface retired"))?;
+        if scope.retired.get() {
+            return Err(enforcement::revoked_error("interface retired"));
+        }
+        scope.epoch.check()?;
+        Ok(scope)
+    }
+}
+
+struct Host {
+    scope: Rc<Scope>,
+    topic: InMemoryTopic,
+}
+
+impl Host {
+    fn new(epoch: EpochGuard, recorder: Rc<Recorder>) -> capnp::Result<Self> {
+        Self::configured(
+            epoch,
+            recorder,
+            Interface {
+                index: 7,
+                local: Ipv4Addr::new(192, 0, 2, 1),
+            },
+            GROUP,
+        )
+    }
+
+    fn configured(
+        epoch: EpochGuard,
+        recorder: Rc<Recorder>,
+        interface: Interface,
+        group: SocketAddrV4,
+    ) -> capnp::Result<Self> {
+        let topic = InMemoryTopic::new(
+            "same",
+            epoch.clone(),
+            TopicLimits {
+                payload_bytes: HEADER + MAX_DATA,
+                publications_per_second: 64,
+                registrations: 2,
+                queue_messages: FIFO,
+                queue_bytes: FIFO * (HEADER + MAX_DATA),
+            },
+        )?;
+        let scope = Rc::new(Scope {
+            interface: Rc::new(interface),
+            group,
+            ingress: topic.publisher().0,
+            ready: Default::default(),
+            retired: Cell::new(false),
+            epoch,
+            recorder,
+            egress: RefCell::default(),
+        });
+        Ok(Self { scope, topic })
+    }
+
+    async fn observe(&self, packet: Packet<'_>) -> capnp::Result<()> {
+        self.scope.observe(packet).await
     }
 
     fn grant(&self) -> (Topic, Rc<Revoker>) {
@@ -200,6 +227,7 @@ impl Host {
     }
 
     async fn retire(self) {
+        self.scope.retired.set(true);
         drop(self.scope);
         self.topic.shutdown().await;
     }
@@ -286,7 +314,8 @@ impl publisher::Server for Grant {
         if out.len() >= FIFO {
             return Err(Error::overloaded("egress capacity".into()));
         }
-        out.push((GROUP, data.to_vec()));
+        out.push((scope.group, data.to_vec()));
+        scope.ready.notify_one();
         Ok(())
     }
 }

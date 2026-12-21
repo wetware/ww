@@ -100,8 +100,9 @@ overload and revocation. The native harness also calls retained grants
 directly to check policy failures and exact retirement errors. RPC barriers
 control callback progress. The harness advances the submission clock.
 
-The fixture uses no sockets. Physical multicast, actual dialing, Survey,
-PeerStore changes, activation and disconnected-LAN qualification remain open.
+Checkpoint 2A uses no sockets. [Checkpoint 2B](multicast.md) adds opt-in
+IPv4 multicast tests. Physical LAN qualification, actual dialing, Survey,
+PeerStore changes and activation remain open.
 
 ## Ratified decisions for later [#1043](https://github.com/wetware/ww/issues/1043) checkpoints
 

@@ -17,6 +17,8 @@ keeps Host dependencies out of the guest build.
 
 The [Datagram fixture](datagram.md) uses controlled Host observations to
 test source metadata, separate candidate grants and bounded admission.
+The [opt-in multicast tests](multicast.md) use real IPv4 sockets on
+loopback and isolated Linux veth links.
 
 ## Production integration
 
