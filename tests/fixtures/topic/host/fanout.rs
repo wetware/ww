@@ -1,6 +1,7 @@
 //! In-memory Topic tests with ordinary P3 Cells.
 mod confinement;
 mod controls;
+mod datagram;
 mod pressure;
 mod production;
 use capnp::{capability::Client, traits::Owned};
