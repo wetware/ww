@@ -1,4 +1,4 @@
-# Source judgments (2d.1 through 2d.5)
+# Source judgments (2d.1 through 2d.6a.2)
 
 [`analysis::analyze`](../../glia/frontend/src/analysis.rs) checks one
 command file. Pass UTF-8 source, a caller-owned revision number and a
@@ -10,14 +10,14 @@ and replay policy with full capture discovery.
 
 The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32 literals, wrapping arithmetic, grouping,
-function literals,
+binary products, function literals,
 grouped parameters, explicit `!pure` requirements, staged calls and
 operations from a selected prelude.
 It checks every initializer, including unused ones.
 
 The command entry is `let main () = ...` with unit result. Multiple entry
 definitions are outside this slice. Unsupported constructs such as
-qualified ordinary names and pairs return `Failure::Unsupported`. The checker retains
+qualified ordinary names return `Failure::Unsupported`. The checker retains
 parser diagnostics and distinguishes unknown names, invalid entry points,
 non-callable values, type errors and exhausted resources. A limit gives
 no language verdict.
@@ -49,11 +49,52 @@ no language verdict.
   The checker builds arrows from right to left. Only the innermost arrow
   receives the body effect. Constructing the function and supplying fewer
   than all grouped parameters invoke no body effects.
-- Explicit definitions and direct function literals, including parenthesized
-  literals, generalize through the existing [scheme rules](schemes.md).
+- Function declarations, function literals and nonexpansive products use
+  the [scheme rules](schemes.md). Parentheses preserve eligibility.
   Direct aliases inherit their target's scheme. A computed value such as
   `keep ()` remains monomorphic even when construction is pure.
   `let id x = keep () x` generalizes the eligible argument type.
+
+## Ordered products (2d.6a.2)
+
+The checker schedules the left field, the right field and then one
+construction. Both fields start in the same lexical scope. Type refinements
+from the left are visible on the right. A static error stops the check.
+A possible escaping failure on the left still requires checking the right.
+The deferred task allocates one `Shape::Pair(left, right)` with the original
+type handles. It imposes no equality between the fields. Two occurrences
+of one parameter can still share a type.
+
+The result joins the immediate evaluation effects in field order. Arrows
+inside the product keep their latent effects. The join retains both
+occurrences even when both physical rows coincide. A pinned body keeps
+the binary endpoint. `Analysis::pair` reads the parent expression, span,
+judgment and result operand plus both child expressions, judgments and
+operands directly from syntax and facts. It allocates nothing and rejects
+foreign handles, groups and other non-pairs. A group forwards its child's
+judgment and effect without a second construction.
+
+A name, unit, integer literal or function literal is nonexpansive. Groups
+preserve this classification. A product qualifies exactly when both fields
+qualify recursively. The checker records the result on each completed fact
+and freezes an eligible product as one scheme after checking the whole RHS.
+It remains a `BindingKind::Value`. Captured types and rows stay shared.
+Generalization never runs the initializer again. A direct alias inherits
+the original scheme or monotype.
+
+For example, separate uses of `(id, g)` can refine the local instance of
+`id` independently while preserving the weak type of an earlier computed
+`g`. In contrast, `(id, discard ())` stays monomorphic even when the call
+has an empty effect. Arithmetic, calls, local lets and performed operations
+in either field block generalization through all enclosing products.
+This conservative bootstrap rule uses one capture proof for shared variables.
+It defers more permissive nonexpansive lets and variance-based generalization.
+
+The checked IR still rejects product construction as `Unsupported`.
+Static occurrences establish checker order. Product lowering must separately
+demonstrate once-only evaluation, observable order and suppression of the
+right field after an escaping failure. Projections and the external-reference
+guard remain separate.
 
 ## Staged calls
 
@@ -260,7 +301,7 @@ The read-only API is unchanged. Use the existing `Definition::pure` span for the
 annotation, body fact for the endpoint and correspondence for replay.
 The unary checked IR returns `Unsupported` at the definition for both
 local and top-level annotated forms. The pair-dependent M1 map case
-still needs pair construction and projections.
+still needs projections.
 
 ## Wrapping signed i32 arithmetic (2d.5)
 
@@ -836,3 +877,60 @@ by one page each. Fuel lower bounds rose by 0.13% to 0.51% across those
 sets. The shared probe grew from 431,101 to 448,352 bytes, including new
 test code. The comparison does not isolate production code size or qualify
 end-to-end compiler resources. Parser hard OOM remains open.
+
+## Product qualification (2d.6a.2)
+
+The [64 source cases](../../glia/frontend/tests/fixtures/pairs.tsv)
+include 42 accepted commands, 16 mismatches, four explicit purity conflicts
+and two infinite types. Both planners, both retention policies and all five
+replay policies agreed with full conservative replay. The comparison covers
+resolved type sharing, ordered joins, latent rows, substitutions, nested
+uses and conflict evidence with transaction-local IDs mapped by use site.
+
+The [observation tests](../../glia/frontend/src/analysis/pair_tests.rs)
+check foreign arenas, allocation-free access, weak identities, typed failure,
+suspension, shadowing, repeated equal-row calls and checked IR rejection.
+A right-field mismatch poisons the transaction and retries at the original
+cost. The [post-parse sweeps](../../glia/frontend/src/analysis/retention_faults.rs)
+exercised 1,259 allocation refusals and 18,258 work cutoffs with exact
+retries. In 80 cases optional evidence was truncated while the required
+conflict record remained available. Parser hard OOM remains open.
+
+Run `cargo test --locked -p glia-frontend --test source_pairs -- --nocapture`
+and `python3 tests/glia/measure.py` with the [probe prerequisites](parser.md).
+Run `python3 tests/glia/measure_retention.py` for the separate retention
+controls. The ordinary Cell and native runs agreed on all 136 verdicts
+and charged work totals under conservative retention. Each planner checked
+64 cases and four generated shapes. The table shows guarded planning.
+
+| Case | Work | Joins | Rows | Native peak bytes | Cell peak bytes | Pages | Fuel lower bound |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mixed i32 and unit | 82 | 2 | 0 | 7,871 | 13,672 | 18 | 283,999 |
+| Ordered calls | 197 | 8 | 1 | 13,257 | 17,591 | 18 | 375,386 |
+| Typed failure and suspension | 145 | 4 | 3 | 9,456 | 14,938 | 18 | 318,726 |
+| Captured weak field | 937 | 28 | 4 | 48,838 | 45,666 | 18 | 828,007 |
+| Right depth 64 | 1,216 | 65 | 0 | 105,657 | 87,094 | 19 | 1,304,398 |
+| Right depth 512 | 9,280 | 513 | 0 | 818,873 | 621,559 | 29 | 8,368,546 |
+| Right depth 4,096 | 73,792 | 4,097 | 0 | 6,524,601 | 4,897,272 | 109 | 64,728,285 |
+| Balanced, 1,024 leaves | 18,478 | 1,024 | 0 | 1,021,275 | 862,012 | 32 | 14,936,311 |
+
+Joins count logical occurrences across the command. Rows sum disjoint
+top-level physical allocations, excluding the shared empty row. Peaks
+measure requested bytes. Cell fuel includes parsing and observation checks.
+These right-nested literal controls used `18 × depth + 64` work units.
+That observation does not bound repeated instantiation or capture fallback.
+
+Compared with the integrated graph checkpoint at `62a3c87d`, 493 historical
+Cell cases retained their outcomes and peak requested bytes. The 98 graph
+and 56 retention comparisons preserved work and counters. Across the 493,
+29 grew by one page and fuel lower bounds changed by −0.26% to +0.42%.
+Two additional controls check `let main () = (1, 2)` under both planners.
+They now report a unit-result mismatch after checking the product.
+Each went from 7 to 17 work units and 9,764 to 10,164 peak requested
+bytes. Both stayed at 17 pages and used 6,521 additional fuel units
+on the lower-bound measure.
+
+The shared probe grew from 451,241 to 462,338 bytes including test code.
+The production frontend Cell grew from 292,056 to 293,079 bytes.
+The command driver and assembler sizes stayed unchanged. These measurements
+do not qualify execution of product programs or end-to-end production costs.

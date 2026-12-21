@@ -35,12 +35,17 @@ expression facts for inspection after commit.
 2. Check the entire RHS, including unused definitions. Call `freeze` with
    its `Judgment` and declaration `Origin`. The caller selects
    `Initializer::Function` only for explicit arguments and function literals.
+   Select `Initializer::NonexpansiveProduct` only after proving both
+   fields are [nonexpansive](source-analysis.md#ordered-products-2d6a2).
+   The graph checks that the resolved export is a product. Both fields
+   share one plan and substitution.
    Partial applications, effectful initializers and other expressions keep
    a shared monotype. An empty evaluation row alone confers no eligibility.
    Use `alias` directly for a resolved reference. Each alias gets a distinct
    `BindingId`, a pure lookup and a link to its target. It inherits the
    original plan or weak handle without a new generalization pass.
-3. For functions, the full scan resolves every older type **after** checking.
+3. For eligible declarations, the full scan resolves every older type
+   **after** checking.
    [Guarded planning](#guarded-planning) can prove this scan redundant.
    Follow its current children and latent rows. A local arrow can win a
    union by rank against an older variable. Its argument, result and row

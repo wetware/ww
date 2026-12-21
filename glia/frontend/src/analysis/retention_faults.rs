@@ -129,3 +129,24 @@ fn sweep(label: &str, cases: &[(&str, bool, bool)]) {
     assert!(truncated > 0);
     println!("{label} allocations={allocations} cutoffs={cutoffs} truncated={truncated}");
 }
+
+#[test]
+fn pair_faults_and_exact_retry() {
+    sweep(
+        "pairs",
+        &[
+            (
+                "let keep x y = y let g = keep () let p = ((func x -> x), (g, ())) let q = p
+          let main () !pure = let _ = (p, q) in ()",
+                true,
+                false,
+            ),
+            (
+                "let writer x = let _ = perform emit 7 in x let both f !pure = (f 1, f 2)
+          let main () = let _ = both writer in ()",
+                true,
+                true,
+            ),
+        ],
+    );
+}

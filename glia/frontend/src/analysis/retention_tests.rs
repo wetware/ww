@@ -47,6 +47,7 @@ enum Event<'a> {
     Obligation(usize, u32, usize, &'a Origin, bool, Option<&'a Origin>),
     Equation(&'a Origin),
     Type(usize, std::mem::Discriminant<Shape>),
+    Product(usize, usize),
     Variable(usize),
     Fixed(&'a Origin, &'a crate::types::Label),
     EndEffect,
@@ -90,6 +91,12 @@ fn observe<'a>(g: &'a Graph, t: &Tables) -> Vec<Event<'a>> {
         effect(&mut out, fact.judgment.evaluation);
         if let Shape::Arrow { latent, .. } = shape {
             effect(&mut out, latent);
+        }
+        if let Shape::Pair(left, right) = shape {
+            out.push(Event::Product(
+                ty(g.resolve(left, &mut work).unwrap().0),
+                ty(g.resolve(right, &mut work).unwrap().0),
+            ));
         }
         if let Some(id) = fact.reference {
             let ins = g.instance(id).unwrap();
@@ -288,6 +295,39 @@ fn classification_never_authorizes_a_name_or_an_argument() {
                 Failure::Unresolved(_) | Failure::Mismatch { .. }
             ));
             assert_eq!(check(Retention::ClosedFirstOrder), expected);
+        }
+    }
+}
+
+#[test]
+fn pair_construction_matches_full_replay() {
+    use super::super::pair_tests::cases as products;
+    for (name, src, _) in products::matrix() {
+        let file = parse_file(&src).unwrap();
+        let run = |g, p, r| trial_with(g, p, &src, &file, r, products::PRELUDE);
+        let baseline = run(Graph::reference(), Planning::Full, Retention::Conservative);
+        for policy in [
+            Graph::reference,
+            Graph::factoring,
+            Graph::summarizing,
+            Graph::covering,
+            Graph::endpoints,
+        ] {
+            for planner in [Planning::Full, Planning::Guarded] {
+                for retention in [Retention::Conservative, Retention::ClosedFirstOrder] {
+                    match (&baseline, run(policy(), planner, retention)) {
+                        (Err(a), Err(b)) => assert_eq!(*a, b, "{name}"),
+                        (Ok((a, t, None)), Ok((b, u, None))) => {
+                            assert_eq!(observe(a, t), observe(&b, &u), "{name}");
+                        }
+                        (Ok((_, t, Some(a))), Ok((_, u, Some(mut b)))) => {
+                            translate(&mut b, &u, t);
+                            assert_eq!(*a, b, "{name}");
+                        }
+                        _ => panic!("verdict changed for {name}"),
+                    }
+                }
+            }
         }
     }
 }

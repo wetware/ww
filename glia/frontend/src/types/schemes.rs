@@ -41,6 +41,8 @@ pub struct InstanceId {
 pub enum Initializer {
     /// Explicit arguments or a function literal.
     Function,
+    /// A product whose fields are syntactic values, recursively.
+    NonexpansiveProduct,
     PartialApplication,
     Effectful,
     Other,
@@ -292,7 +294,15 @@ impl Transaction<'_> {
             tx.node(rhs.ty)?;
             tx.row(rhs.evaluation)?;
             let joins = start.joins..tx.graph.schemes.joins.len() as u32;
-            let plan = if kind == Initializer::Function {
+            let plan = if matches!(
+                kind,
+                Initializer::Function | Initializer::NonexpansiveProduct
+            ) {
+                if kind == Initializer::NonexpansiveProduct
+                    && !matches!(tx.find(rhs.ty)?.1.shape, Shape::Pair(..))
+                {
+                    return Err(Error::InvalidHandle);
+                }
                 Some(tx.plan(&start, rhs)?)
             } else {
                 None

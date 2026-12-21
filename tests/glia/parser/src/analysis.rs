@@ -15,6 +15,8 @@ mod arithmetic_checks;
 mod merged_call;
 #[path = "../../../../glia/frontend/tests/fixtures/operations.rs"]
 mod operations;
+#[path = "../../../../glia/frontend/tests/fixtures/pair_checks.rs"]
+mod pair_checks;
 #[path = "../../../../glia/frontend/tests/fixtures/purity_checks.rs"]
 mod purity_checks;
 #[path = "../../../../glia/frontend/tests/fixtures/staged.rs"]
@@ -71,6 +73,10 @@ pub fn run(src: &str, mode: u8) -> Sample {
     let verdict = match result {
         Ok(analysis) => {
             let verdict = match case {
+                Some(name) if name.starts_with("pair-") => {
+                    pair_checks::success(&name[5..], &analysis, &mut work);
+                    "checked"
+                }
                 Some(name) if name.starts_with("arith-") => {
                     arithmetic_checks::success(&name[6..], &analysis, &mut work);
                     "checked"
@@ -94,6 +100,11 @@ pub fn run(src: &str, mode: u8) -> Sample {
             stats = Some(planning);
             verdict
         }
+        Err(failure) if case.is_some_and(|s| s.starts_with("pair-")) => pair_checks::rejection(
+            &case.unwrap()[5..],
+            src.rsplit_once('\0').unwrap().1,
+            failure,
+        ),
         Err(failure) if case.is_some_and(|s| s.starts_with("arith-")) => {
             arithmetic_checks::rejection(
                 &case.unwrap()[6..],

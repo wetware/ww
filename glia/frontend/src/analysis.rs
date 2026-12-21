@@ -150,6 +150,25 @@ pub struct Application {
     pub effect: JoinOperand,
 }
 
+/// One field as checked, before resolving any later type refinements.
+#[derive(Clone, Copy)]
+pub struct PairField<'a> {
+    pub expr: Expr<'a>,
+    pub judgment: Judgment,
+    pub effect: JoinOperand,
+}
+
+/// Ordered construction of a product. The result occurrence identifies the
+/// logical join even when its physical row is shared with one or both fields.
+pub struct PairConstruction<'a> {
+    pub expr: Expr<'a>,
+    pub span: Span,
+    pub left: PairField<'a>,
+    pub right: PairField<'a>,
+    pub judgment: Judgment,
+    pub effect: JoinOperand,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Fact {
     pub scope: Option<BindingId>,
@@ -167,6 +186,8 @@ pub struct Fact {
 #[derive(Clone, Copy, Debug)]
 enum Detail {
     Ordinary,
+    Atom,
+    NonexpansiveProduct,
     Literal(Parameters),
     Perform(usize),
     Infix(usize),
@@ -280,6 +301,31 @@ impl<'s> Analysis<'s> {
 
     pub fn stage_count(&self) -> usize {
         self.tables.stages.len()
+    }
+
+    /// Constant-time, allocation-free access to a pair in this analysis.
+    /// A surrounding group has no construction of its own.
+    pub fn pair<'a>(&'a self, expr: Expr<'a>) -> Option<PairConstruction<'a>> {
+        let parent = self.fact(expr)?;
+        let Expression::Pair(left, right) = expr.kind() else {
+            return None;
+        };
+        let field = |expr| {
+            let fact = self.fact(expr)?;
+            Some(PairField {
+                expr,
+                judgment: fact.judgment,
+                effect: fact.effect,
+            })
+        };
+        Some(PairConstruction {
+            expr,
+            span: expr.span(),
+            left: field(left)?,
+            right: field(right)?,
+            judgment: parent.judgment,
+            effect: parent.effect,
+        })
     }
 
     /// Reject expressions borrowed from another parse, even at identical spans.
@@ -428,6 +474,8 @@ fn run<'s>(
 
 #[cfg(test)]
 mod arithmetic_tests;
+#[cfg(test)]
+mod pair_tests;
 #[cfg(test)]
 mod purity_tests;
 #[cfg(test)]

@@ -17,13 +17,24 @@ fn check_case(graph: Graph, planner: Planning, source: &str, file: &File) -> Opt
 }
 
 fn trial(
-    mut graph: Graph,
+    graph: Graph,
     planner: Planning,
     source: &str,
     file: &File,
     retention: Retention,
 ) -> (Graph, Tables, Option<Conflict>) {
-    let ops = crate::parse_prelude(cases::PRELUDE).unwrap();
+    trial_with(graph, planner, source, file, retention, cases::PRELUDE).unwrap()
+}
+
+fn trial_with(
+    mut graph: Graph,
+    planner: Planning,
+    source: &str,
+    file: &File,
+    retention: Retention,
+    prelude: &str,
+) -> Result<(Graph, Tables, Option<Conflict>), Failure> {
+    let ops = crate::parse_prelude(prelude).unwrap();
     let mut work = 1 << 21;
     let mut tx = graph.begin_with_planning(&mut work, planner).unwrap();
     let mut span = 0..source.len();
@@ -36,13 +47,13 @@ fn trial(
         Some((9, ops)),
         retention,
     )
-    .unwrap_or_else(|e| panic!("{:?}", e.at(Origin { source: 1, span })));
+    .map_err(|e| e.at(Origin { source: 1, span }))?;
     let conflict = match tx.commit() {
         Ok(()) => None,
         Err(Error::Conflict(c)) => Some(c),
         Err(e) => panic!("{e:?}"),
     };
-    (graph, tables, conflict)
+    Ok((graph, tables, conflict))
 }
 
 // Transaction births differ. Identify each replay by its source use,
