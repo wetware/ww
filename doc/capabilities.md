@@ -82,7 +82,7 @@ client.
 
 [`topic.capnp`](../capnp/topic.capnp) defines the shared RPC contract.
 [`rpc::topic::InMemoryTopic`](../crates/rpc/src/topic.rs) implements
-`Topic(Payload)` on a Tokio `LocalSet`. No bootstrap grant exists. A trusted
+`Topic(Payload)` on a Tokio `LocalSet`. Stock PID0 grants no Topic. A trusted
 provisioner must delegate a preconfigured capability to a Cell. The reference
 determines authority. `Topic.name()` returns an immutable description. Two
 topics can share a name and a receive type while remaining independently
@@ -169,9 +169,17 @@ requests shutdown. Await `shutdown()` to join all workers while the
 `LocalSet` is running. Retained grants hold weak references to the Topic
 state. Old handles cannot cancel a replacement registration.
 
-The [experimental fixture](../tests/fixtures/topic/README.md) retains its
-streaming publisher and separate wire IDs. Its callback measurements do
-not measure acknowledged publication.
+The [P3 integration tests](../tests/fixtures/topic/README.md#production-integration)
+show how a trusted provisioner passes a grant to an ordinary Cell.
+Keep the owner and revoker with the provisioner. Select `publisher()`,
+`subscriber()` or `combined()` and put only the selected client in
+`NamedCapabilities`. Use `encode_exports` in the Cell's `GraftBuilder`
+to populate `Membrane.extras`. The Cell retrieves the reference with
+`system::get_extra`. The export key is local to the graft. Provisioning
+requires no `Network`, `Routing` or `Runtime` grant.
+
+The experimental cases retain their streaming publisher and separate wire
+IDs. Their callback measurements do not measure acknowledged publication.
 
 ## Portable user identity
 

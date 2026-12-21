@@ -87,7 +87,8 @@ the same runtime coverage.
 Prefer a deterministic test that exercises a distinct runtime failure mode
 and fits measured PR wall time and runner cost. On ordinary PRs and
 eligible pushes, Fast P3 also runs the [Topic fixture](../tests/fixtures/topic/README.md)
-with a native test server and independent Rust Cells. The Topic and
+with the production in-memory server, independent Rust Cells and the
+experimental callback comparison. The Topic and
 `cell` library fixtures require neither live Kubo nor the canonical FHS.
 
 The routing-key probe covers a narrower synchronous import. The Launcher, stream and discovery integration tests also need a

@@ -89,6 +89,8 @@ mod fanout;
 mod lifecycle;
 #[cfg(target_arch = "wasm32")]
 mod pressure;
+#[cfg(target_arch = "wasm32")]
+mod production;
 
 #[cfg(target_arch = "wasm32")]
 mod cell {
@@ -105,6 +107,9 @@ mod cell {
                         "publisher" | "payload" | "frame" => fanout::run(membrane, &role).await?,
                         "lifecycle" => lifecycle::run(membrane).await?,
                         "pressure" => pressure::run(membrane).await?,
+                        role if role.starts_with("prod-") => {
+                            production::run(membrane, role).await?
+                        }
                         _ => access::run(membrane, &role).await?,
                     }
                     done.complete();

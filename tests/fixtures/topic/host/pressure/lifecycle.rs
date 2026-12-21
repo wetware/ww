@@ -1,5 +1,6 @@
 //! Exercise ordinary acknowledged delivery with the checkpoint 4 FIFO.
 use super::*;
+use crate::controls::Control;
 use authority::{Epoch, EpochGuard};
 use enforcement::{membrane_with_guarded_handoff, GuardedPolicy, MethodProfile, RevocationGuard};
 use futures::future::{LocalBoxFuture, Shared};
@@ -262,61 +263,6 @@ impl Grant {
     }
 }
 
-// Separate control capability for deterministic guest-side barriers.
-struct Control {
-    commands: tokio::sync::Mutex<mpsc::Receiver<Command>>,
-    waiting: Notify,
-    entered: RefCell<Vec<u64>>,
-    started: Notify,
-    block: bool,
-    pending: Cell<bool>,
-    settled: Notify,
-    release: Notify,
-    fail: Cell<bool>,
-}
-
-// Independent of the native worker. Count the callback's nested RPC
-// until it returns or the connection drops the server future.
-struct Pending<'a>(&'a Control);
-
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        assert!(self.0.pending.replace(false));
-        self.0.settled.notify_one();
-    }
-}
-
-impl control::Server for Control {
-    async fn next(
-        self: Rc<Self>,
-        _: control::NextParams,
-        mut results: control::NextResults,
-    ) -> capnp::Result<()> {
-        self.waiting.notify_one();
-        let command = self.commands.lock().await.recv().await.unwrap();
-        results.get().set_command(command);
-        Ok(())
-    }
-
-    async fn entered(
-        self: Rc<Self>,
-        params: control::EnteredParams,
-        _: control::EnteredResults,
-    ) -> capnp::Result<()> {
-        assert!(!self.pending.replace(true));
-        let _pending = Pending(&self);
-        self.entered.borrow_mut().push(params.get()?.get_sequence());
-        self.started.notify_one();
-        if self.block {
-            self.release.notified().await;
-        }
-        if self.fail.get() {
-            return Err(capnp::Error::failed("fixture callback failed".into()));
-        }
-        Ok(())
-    }
-}
-
 struct Session {
     grant: Rc<Grant>,
     epoch: watch::Sender<Epoch>,
@@ -337,18 +283,7 @@ impl Session {
             worker: Default::default(),
             log: Default::default(),
         });
-        let (commands, rx) = mpsc::channel(1);
-        let control = Rc::new(Control {
-            commands: tokio::sync::Mutex::new(rx),
-            waiting: Notify::new(),
-            entered: Default::default(),
-            started: Notify::new(),
-            block,
-            pending: Cell::new(false),
-            settled: Notify::new(),
-            release: Notify::new(),
-            fail: Cell::new(false),
-        });
+        let (control, commands) = Control::new(block);
         let driver: control::Client = capnp_rpc::new_client_from_rc(control.clone());
         cell.send([("topic", grant.client()), ("control", driver.client)])
             .await
