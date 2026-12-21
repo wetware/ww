@@ -1,6 +1,6 @@
-use super::{Definition, Failure, Id, Initializer, Local, Node, Op, Program};
-use crate::analysis::{Analysis, Binding, BindingKind};
-use crate::types::{BindingId, Origin};
+use super::{Definition, Failure, Id, Initializer, Local, Node, Op, Program, Step};
+use crate::analysis::{Analysis, ArithmeticOperand, ArithmeticOperator, Binding, BindingKind};
+use crate::types::{BindingId, Judgment, Origin};
 use crate::{Expr, Expression, Parameter, Span};
 
 fn reserve<T>(count: usize) -> Result<Vec<T>, Failure> {
@@ -35,7 +35,7 @@ impl<'a> Program<'a> {
         let expressions = analysis.file().expressions();
         // Prepay both linear passes, including the binding scan hidden by
         // definitions(). Each definition has a binding, parameters included
-        // in the upper bound. All other lookups are constant time.
+        // in the upper bound. Arithmetic pays separately for its flat steps.
         let bindings = analysis.bindings().len();
         let cost = bindings + expressions.len();
         if cost > *work as usize {
@@ -46,6 +46,7 @@ impl<'a> Program<'a> {
 
         let mut definitions = reserve(bindings)?;
         let mut nodes = reserve(expressions.len())?;
+        let mut steps = Vec::new();
         let revision = analysis.revision();
         let graph = analysis.graph();
         let require_source = |id, span: Span| {
@@ -87,6 +88,9 @@ impl<'a> Program<'a> {
                     Op::Reference(instance)
                 }
                 Expression::Group(child) => Op::Group(index(child)),
+                Expression::Negate(_, first) | Expression::Infix(first, _) => {
+                    arithmetic(analysis, expr, first, fact.judgment, &mut steps, work)?
+                }
                 Expression::Let(def, tail) => {
                     let binding = fact
                         .binding
@@ -126,8 +130,75 @@ impl<'a> Program<'a> {
             definitions,
             top_level,
             nodes,
+            steps,
         })
     }
+}
+
+fn arithmetic<'a>(
+    analysis: &'a Analysis<'_>,
+    expr: Expr<'_>,
+    first: Expr<'_>,
+    judgment: Judgment,
+    steps: &mut Vec<Step>,
+    work: &mut u32,
+) -> Result<Op<'a>, Failure> {
+    let inconsistent = || {
+        Failure::InconsistentAnalysis(Origin {
+            source: analysis.revision(),
+            span: expr.span(),
+        })
+    };
+    let observed = analysis.arithmetic(expr).ok_or_else(inconsistent)?;
+    let start = steps.len();
+    let count = observed.len();
+    let end = start.checked_add(count).ok_or(Failure::Allocation)?;
+    // Charge each step once and all live entries on a potential move.
+    // Amortized growth avoids copying the table for each small expression.
+    let cost = if end > steps.capacity() { end } else { count };
+    if cost > *work as usize {
+        *work = 0;
+        return Err(Failure::WorkLimit);
+    }
+    *work -= cost as u32;
+    steps.try_reserve(count).map_err(|_| Failure::Allocation)?;
+    let child = |x: Expr<'_>| analysis.file().owns(x) && x.index() < expr.index();
+    for (i, step) in observed.enumerate() {
+        match step.operand {
+            ArithmeticOperand::Expression(x)
+                if i == 0 && child(x) && x.index() == first.index() => {}
+            ArithmeticOperand::Previous(j) if i.checked_sub(1) == Some(j) => {}
+            _ => return Err(inconsistent()),
+        }
+        match (step.operator, step.right) {
+            (ArithmeticOperator::Negate, None) => {}
+            (ArithmeticOperator::Infix(_), Some(rhs)) if child(rhs) => {}
+            _ => return Err(inconsistent()),
+        }
+        if i >= count
+            || step.result.ty != judgment.ty
+            || step.result.evaluation != step.effect.row()
+        {
+            return Err(inconsistent());
+        }
+        steps.push(Step {
+            owner: index(expr),
+            operator: step.operator,
+            operator_span: step.operator_span,
+            span: step.span,
+            right: step.right.map(index),
+            result: step.result,
+            effect: step.effect,
+        });
+    }
+    if count == 0 || steps.len() != end || steps[end - 1].result != judgment {
+        return Err(inconsistent());
+    }
+    Ok(Op::Arithmetic {
+        first: index(first),
+        start,
+        end,
+    })
 }
 
 fn index(expr: Expr<'_>) -> Id {

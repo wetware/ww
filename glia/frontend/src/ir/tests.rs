@@ -377,8 +377,6 @@ fn computed_callee_does_not_inherit_the_inner_reference() {
 fn checked_forms_beyond_unary_ir_are_unsupported_even_when_unused() {
     for (source, unsupported) in [
         ("let f x y = x let main () = ()", "let f x y = x"),
-        ("let main () = let _ = 1 + 1 in ()", "1 + 1"),
-        ("let neg x = -x let main () = ()", "-x"),
         (
             "let id = func x -> x let main () = ()",
             "let id = func x -> x",

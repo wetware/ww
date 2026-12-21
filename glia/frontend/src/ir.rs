@@ -1,8 +1,11 @@
 //! Checked expressions before specialization. Only the builder reads syntax
 //! and analysis facts. The committed graph owns all types, rows and uses.
+use crate::analysis::ArithmeticOperator;
 use crate::types::{BindingId, Graph, Instance, JoinOperand, Judgment, Origin, Row};
 use crate::Span;
 
+#[cfg(test)]
+mod arithmetic_tests;
 mod build;
 pub mod command;
 #[cfg(test)]
@@ -22,6 +25,7 @@ pub(crate) struct Program<'a> {
     definitions: Vec<Definition>,
     top_level: usize,
     nodes: Vec<Node<'a>>,
+    steps: Vec<Step>,
 }
 
 impl<'a> Program<'a> {
@@ -40,7 +44,7 @@ impl<'a> Program<'a> {
 }
 
 // Indices are local to a program. Storage order has no execution semantics.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Id(usize);
 
 #[derive(Clone, Copy, Debug)]
@@ -75,12 +79,31 @@ pub(crate) struct Node<'a> {
     pub op: Op<'a>,
 }
 
+/// One wrapping i32 operation. The first step consumes the original operand.
+/// Each later step consumes its immediate predecessor in the owner's range.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Step {
+    owner: Id,
+    operator: ArithmeticOperator,
+    operator_span: Span,
+    span: Span,
+    right: Option<Id>,
+    result: Judgment,
+    effect: JoinOperand,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Op<'a> {
     Unit,
     Integer(i32),
     Reference(&'a Instance),
     Group(Id),
+    /// One precedence level or inside-out run of prefix signs.
+    Arithmetic {
+        first: Id,
+        start: usize,
+        end: usize,
+    },
     /// Initialize the binding before evaluating the continuation.
     Let(Local, Id),
     /// Evaluate callee, evaluate argument, invoke. Preserve the checker's

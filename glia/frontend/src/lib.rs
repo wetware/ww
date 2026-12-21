@@ -3,6 +3,9 @@
 
 pub mod analysis;
 #[cfg(test)]
+#[path = "../tests/fixtures/arithmetic_cases.rs"]
+mod arithmetic_cases;
+#[cfg(test)]
 #[path = "../tests/fixtures/faults.rs"]
 mod faults;
 pub use ir::command;
