@@ -127,6 +127,46 @@ for 4,096 length-one calls, with timing close to scalar v1. One explicit
 4,096-byte write used one stream. A byte loop therefore does not satisfy
 the contiguous output requirement.
 
+## Interactive submission
+
+For the extended shell and browser, submit one expression (including a
+local binding) or a nonempty sequence of declarations. Use the
+[extended syntax](language-design.md#declarations-and-arrow-effects).
+Consume and check the whole buffer tentatively before any evaluation.
+Never run just a valid prefix, split on newlines or invoke `main` merely
+because the buffer defines it.
+No source terminator is required. The first-command `phrase` production
+above remains unchanged.
+
+Show the current editing mode and how to submit. Where the client can
+distinguish paste from typing, start each draft in single-line mode.
+
+| Action | Behavior |
+|---|---|
+| Enter on a complete single line | Submit once. To extend a complete prefix, use Newline first. |
+| Enter on incomplete single-line input | Insert a newline and enter multiline mode. |
+| Enter on invalid single-line input | Keep the draft and report the first definite error. |
+| Explicit Newline | Enter multiline mode even at a complete prefix. |
+| Enter in multiline mode | Insert a newline, even after edits leave one complete line. |
+| Paste or recall history | Insert editable text without dispatch and enter multiline mode. |
+| Explicit Submit | Submit the entire draft. Keep invalid or incomplete text editable. Blank or comment-only input has no effect. |
+| Cancel while editing | Discard the draft and keep the session alive. |
+| EOF | Never submit residual input. Distinguish deletion in a draft, EOF at an empty prompt and transport closure. |
+
+An open delimiter, unfinished literal, missing operand, incomplete arm or
+signature awaiting a definition can require continuation. Prefer an earlier
+incompatible token over an incomplete suffix. Reconsider an unfinished
+brace when `case`, a same-depth `with` or the matching close settles its role.
+Recovery can improve diagnostics but cannot initiate evaluation.
+
+Without reliable paste framing, require explicit submission from the outset
+and after each reset. Read sizes and delays cannot identify paste. Keep
+history and prompt input separate from program streams. Qualify terminal
+mode restoration, interrupt handling and bracketed paste in the client.
+Do not assume terminals distinguish modified Enter keys. Separate actions
+such as Escape then `n` or `s` are candidate bindings. In a browser, expose
+explicit actions and suppress repeated or composition-related submission.
+
 ## Persistent typed environment (#866/#871)
 
 The frontend accepts a phrase plus a session's current typed environment.
