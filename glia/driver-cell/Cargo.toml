@@ -1,0 +1,19 @@
+[package]
+name = "glia-driver-cell"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+measure = ["glia-stdio/measure"]
+
+[dependencies]
+capnp.workspace = true
+capnp-rpc.workspace = true
+glia-stdio = { path = "../stdio" }
+glia-driver = { path = "../driver" }
+system = { path = "../../std/system" }
+wit-bindgen.workspace = true

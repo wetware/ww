@@ -1,5 +1,8 @@
 use wit_bindgen::StreamResult;
 
+#[cfg(all(feature = "measure", target_arch = "wasm32"))]
+pub mod meter;
+
 // Match cell::sched::MAX_COMPONENT_BYTES without linking the Host into the Cell.
 pub const STAGE_LIMIT: usize = 8 * 1024 * 1024;
 
@@ -32,6 +35,8 @@ pub fn failed(message: &str) -> capnp::Error {
 }
 
 pub async fn write(bytes: Vec<u8>, stderr: bool) -> capnp::Result<()> {
+    #[cfg(all(feature = "measure", target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
     use stdio::wasi::cli;
     let (mut writer, reader) = stdio::wit_stream::new();
     let done = if stderr {
@@ -44,6 +49,10 @@ pub async fn write(bytes: Vec<u8>, stderr: bool) -> capnp::Result<()> {
     done.await.map_err(|_| failed("stdio completion"))?;
     if !remaining.is_empty() {
         return Err(failed("short write"));
+    }
+    #[cfg(all(feature = "measure", target_arch = "wasm32"))]
+    if !stderr {
+        meter::record_output(start);
     }
     Ok(())
 }
@@ -88,6 +97,8 @@ fn append(bytes: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), InputEr
 /// Bound the retained input independently of the stage's output allowance.
 /// A complete-looking prefix is unusable until the producer confirms EOF.
 pub async fn read_bounded(limit: usize) -> Result<Vec<u8>, InputError> {
+    #[cfg(all(feature = "measure", target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
     let (mut input, done) = stdio::wasi::cli::stdin::read_via_stream();
     let mut bytes = Vec::new();
     let mut buffer = Vec::new();
@@ -108,6 +119,8 @@ pub async fn read_bounded(limit: usize) -> Result<Vec<u8>, InputError> {
     }
     drop(input);
     done.await.map_err(|_| InputError::Completion)?;
+    #[cfg(all(feature = "measure", target_arch = "wasm32"))]
+    meter::record_input(start);
     Ok(bytes)
 }
 

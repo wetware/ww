@@ -150,6 +150,16 @@ async fn measure(p: &Pipeline<'_>, meter: &Frontend, case: &str, src: &str, repe
         let end = Instant::now();
         assert_eq!(native.get_or_insert_with(|| reference(src, case)), &text);
         let (core, wrapped) = p.verify(&text, &component).await;
+        if iteration == 0 && matches!(case, "initialize" | "roots6000") {
+            p.production
+                .measure(
+                    p.pool,
+                    &p.driver_meter,
+                    case,
+                    [src.as_bytes(), text.as_bytes(), &wrapped, &component],
+                )
+                .await;
+        }
         let (load, execute) = if repeat {
             p.run_command(&component).await
         } else {
@@ -161,7 +171,7 @@ async fn measure(p: &Pipeline<'_>, meter: &Frontend, case: &str, src: &str, repe
             src.len(),
             text.len(),
             core.len(),
-            wrapped,
+            wrapped.len(),
             component.len(),
             sample.fuel,
             sample.exact,
@@ -174,7 +184,7 @@ async fn measure(p: &Pipeline<'_>, meter: &Frontend, case: &str, src: &str, repe
     assert_eq!(native.unwrap(), measured.output.unwrap());
     let fields = measured.metrics.trim_end().strip_prefix("meter,").unwrap();
     let counters: Vec<usize> = fields.split(',').map(|s| s.parse().unwrap()).collect();
-    let [start, end, _, input, checked, output, peak, final_live, checking, lowering, total] =
+    let [start, end, _, input, checked, output, peak, final_live, checking, lowering, total, allocated, _, _] =
         counters[..]
     else {
         panic!("malformed frontend counters {fields}");
@@ -184,6 +194,7 @@ async fn measure(p: &Pipeline<'_>, meter: &Frontend, case: &str, src: &str, repe
     assert!([input, checked, output, final_live]
         .into_iter()
         .all(|n| n <= peak));
+    assert!(allocated >= peak);
     assert_eq!(checking + lowering, total);
     assert!(total <= profile::WORK as usize);
     eprintln!("memory,{case},{fields}");
@@ -192,7 +203,7 @@ async fn measure(p: &Pipeline<'_>, meter: &Frontend, case: &str, src: &str, repe
 pub(super) async fn test(p: &Pipeline<'_>) {
     let meter = Frontend::new(p.pool, "frontend-meter");
     eprintln!("timing,case,iteration,source,wat,wasm,wrapped,component,fuel,exact,frontend_us,backend_us,total_us,load_us,execute_us");
-    eprintln!("memory,case,pages_start,pages_end,live_start,live_input,live_checked,live_output,peak,live_end,check_work,lower_work,total_work");
+    eprintln!("memory,case,pages_start,pages_end,live_start,live_input,live_checked,live_output,peak,live_end,check_work,lower_work,total_work,allocated,read_us,write_us");
     let roots = format!("{}let main () = ()", "let _ = 42 ".repeat(6000));
     for (case, src) in [
         ("unit", UNIT),
@@ -251,6 +262,9 @@ pub(super) async fn test(p: &Pipeline<'_>) {
             Err(Lower::Specialization(SpecializationFailure::BodyLimit))
         ));
     }
+    p.production
+        .reject("source", excess.as_bytes(), "specialization BodyLimit")
+        .await;
     reject(&p.frontend, excess.as_bytes(), "specialization BodyLimit").await;
     let retry = independent(4095);
     assert_eq!(

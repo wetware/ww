@@ -7,6 +7,9 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+measure = ["glia-stdio/measure"]
+
 [dependencies]
 glia-stdio = { path = "../stdio" }
 wasmparser = { version = "=0.254.2", default-features = false, features = ["std", "validate", "component-model", "features", "simd"] }

@@ -301,12 +301,18 @@ GLIA_FIXTURE = $(P3_BUILD) --manifest tests/glia/stage/Cargo.toml \
 GLIA_FRONTEND = $(P3_BUILD) --manifest glia/frontend-cell/Cargo.toml --artifact glia_frontend_cell \
 	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS)
 
+GLIA_COMMAND_DRIVER = $(P3_BUILD) --manifest glia/driver-cell/Cargo.toml --artifact glia_driver_cell \
+	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT)
+GLIA_ASSEMBLER = $(P3_BUILD) --manifest glia/assembler/Cargo.toml --artifact glia_assembler \
+	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS)
+
 glia-stage-fixtures:
+	$(GLIA_COMMAND_DRIVER) --name command-driver --output target/glia/command-driver.wasm
+	$(GLIA_COMMAND_DRIVER) --features measure --name command-driver-meter --output target/glia/command-driver-meter.wasm
 	$(GLIA_FRONTEND) --name frontend --output target/glia/frontend.wasm
 	$(GLIA_FRONTEND) --features measure --name frontend-meter --output target/glia/frontend-meter.wasm
-	$(P3_BUILD) --manifest glia/assembler/Cargo.toml --artifact glia_assembler \
-		--target-dir $(P3_TARGET_DIR) --name assembler --output target/glia/assembler.wasm \
-		$(GLIA_P3_IMPORTS)
+	$(GLIA_ASSEMBLER) --name assembler --output target/glia/assembler.wasm
+	$(GLIA_ASSEMBLER) --features measure --name assembler-meter --output target/glia/assembler-meter.wasm
 	$(GLIA_FIXTURE) --name driver --output target/glia/driver.wasm
 	$(GLIA_FIXTURE) --name tool --features tool --output target/glia/tool.wasm
 

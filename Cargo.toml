@@ -16,6 +16,7 @@ members = [
     "std/system",
     "glia/assembler",
     "glia/driver",
+    "glia/driver-cell",
     "glia/frontend",
     "glia/frontend-cell",
     "glia/stdio",
