@@ -1665,3 +1665,185 @@ async fn local_capture_and_immutable_resolution_share_verification_allowances() 
         .await
         .is_err());
 }
+
+impl Memory {
+    fn whiteout(&mut self, payload: Option<Cid>, paths: &[&str]) -> Cid {
+        let (cid, bytes) = super::super::encode_whiteout_layer(payload, paths).unwrap();
+        self.blocks.insert(cid, bytes);
+        cid
+    }
+}
+
+#[tokio::test]
+async fn whiteout_materializes_only_the_final_tree_and_shares_unchanged_subtrees() {
+    let mut memory = Memory::default();
+    let old = raw(b"old");
+    let keep = memory.dir(&[("sibling", raw(b"keep"))]);
+    let old_dir = memory.dir(&[("old", old.clone())]);
+    let base = memory.dir(&[
+        ("remove", old.clone()),
+        ("service", old_dir),
+        ("keep", keep.clone()),
+    ]);
+    let payload_dir = memory.dir(&[("new", raw(b"new"))]);
+    let payload = memory.dir(&[("service", payload_dir.clone())]);
+    let delete = memory.whiteout(None, &["/service", "/remove"]);
+    let recreate = memory.whiteout(Some(payload.cid), &["/service", "/remove"]);
+    let masks = &[base.cid, delete];
+    let mask_only = compose_whiteout_layers(&memory, masks).await.unwrap();
+    let separate = compose_whiteout_layers(&memory, &[base.cid, delete, payload.cid])
+        .await
+        .unwrap();
+    let same_layer = compose_whiteout_layers(&memory, &[base.cid, recreate])
+        .await
+        .unwrap();
+
+    assert_eq!(separate.root, same_layer.root);
+    assert_eq!(separate.blocks, same_layer.blocks);
+    assert_eq!(same_layer.blocks.len(), 1);
+    assert_ne!(same_layer.root, mask_only.root);
+    let result = memory.result_dir(&same_layer, same_layer.root);
+    assert_eq!(
+        result.entries,
+        BTreeMap::from([("keep".into(), keep), ("service".into(), payload_dir)])
+    );
+
+    assert_eq!(
+        compose_whiteout_layers(&memory, &[base.cid])
+            .await
+            .unwrap()
+            .root,
+        base.cid
+    );
+    for layers in [[base.cid, recreate], [recreate, base.cid]] {
+        assert!(compose(&memory, &layers).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn whiteout_noops_and_unlink_preserve_directory_metadata_and_symlink_boundaries() {
+    let mut memory = Memory::default();
+    let symlink = memory.unixfs_node(4, b"elsewhere", None, vec![], &[]);
+    let metadata = [8, 1, 0x38, 0xed, 0x03];
+    let child = memory.dir_with_data(&[("link", symlink), ("file", raw(b"file"))], &metadata);
+    let base = memory.dir_with_data(&[("child", child)], &metadata);
+    let absent = memory.whiteout(None, &["/absent/path", "/child/absent"]);
+    let remove = memory.whiteout(None, &["/child/link", "/child/file"]);
+    let missing = compose_whiteout_layers(&memory, &[base.cid, absent])
+        .await
+        .unwrap();
+    assert_eq!(missing.root, base.cid);
+    assert!(missing.blocks.is_empty());
+    assert_eq!(
+        compose_whiteout_layers(&memory, &[absent, base.cid])
+            .await
+            .unwrap()
+            .root,
+        base.cid
+    );
+    let only_deletion = compose_whiteout_layers(&memory, &[absent]).await.unwrap();
+    assert!(memory
+        .result_dir(&only_deletion, only_deletion.root)
+        .entries
+        .is_empty());
+    let removed = compose_whiteout_layers(&memory, &[base.cid, remove])
+        .await
+        .unwrap();
+    let root = memory.result_dir(&removed, removed.root);
+    let child = memory.result_dir(&removed, root.entries["child"].cid);
+    assert_eq!(root.data.as_ref(), &metadata);
+    assert_eq!(child.data.as_ref(), &metadata);
+    assert!(child.entries.is_empty());
+    for path in ["/child/link/leaf", "/child/file/leaf"] {
+        let blocked = memory.whiteout(None, &[path]);
+        let error = compose_whiteout_layers(&memory, &[base.cid, blocked])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<CompositionError>(),
+            Some(CompositionError::TargetObstruction { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn whiteout_charges_aggregate_manifest_and_composer_budgets() {
+    let mut memory = Memory::default();
+    let base = memory.dir(&[("file", raw(b"file"))]);
+    let delete = memory.whiteout(None, &["/file"]);
+    let layers = [base.cid, delete];
+    let input_bytes = memory.blocks[&base.cid].len() + memory.blocks[&delete].len();
+    let output_bytes = compose_whiteout_layers(&memory, &layers)
+        .await
+        .unwrap()
+        .blocks[0]
+        .1
+        .len();
+    // Work: one input entry, one parsed component, one path visit, one copied entry.
+    compose_root_layers(
+        &memory,
+        &layers,
+        true,
+        limits(4, input_bytes, output_bytes, 4),
+    )
+    .await
+    .unwrap();
+    for limit in [
+        limits(3, input_bytes, output_bytes, 4),
+        limits(4, input_bytes - 1, output_bytes, 4),
+        limits(4, input_bytes, output_bytes - 1, 4),
+        limits(4, input_bytes, output_bytes, 3),
+    ] {
+        let error = compose_root_layers(&memory, &layers, true, limit)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<CompositionError>(),
+                Some(CompositionError::ResourceLimit(_))
+            ),
+            "{error:#}"
+        );
+    }
+    let paths: Vec<_> = (0..128).map(|i| format!("/path-{i:03}")).collect();
+    let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    let full = memory.whiteout(None, &paths);
+    compose_whiteout_layers(&memory, &[full]).await.unwrap();
+    let error = compose_whiteout_layers(&memory, &[full, delete])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<CompositionError>(),
+        Some(CompositionError::ResourceLimit(_))
+    ));
+
+    let long_paths: Vec<_> = (0..10)
+        .map(|i| format!("/{i}{}", "x".repeat(4094)))
+        .collect();
+    let long_paths: Vec<_> = long_paths.iter().map(String::as_str).collect();
+    let large = memory.whiteout(None, &long_paths);
+    let error = compose_whiteout_layers(&memory, &[large, large])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<CompositionError>(),
+        Some(CompositionError::ResourceLimit(_))
+    ));
+}
+
+#[tokio::test]
+async fn whiteout_cannot_hide_a_malformed_payload() {
+    let mut memory = Memory::default();
+    let wrong_child = memory.dir(&[]);
+    let invalid_file = memory.file(b"", vec![0], &[wrong_child]);
+    let invalid = memory.dir(&[("invalid", invalid_file)]);
+    let descriptor = memory.whiteout(Some(invalid.cid), &["/absent"]);
+    let masks_invalid = memory.whiteout(None, &["/invalid"]);
+    let error = compose_whiteout_layers(&memory, &[descriptor, masks_invalid])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<CompositionError>(),
+        Some(CompositionError::InvalidDag(_))
+    ));
+}

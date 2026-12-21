@@ -314,3 +314,53 @@ a fixed unit-test fixture. No automatic property-case shrinker is required.
 References: [DAG-PB specification](https://ipld.io/specs/codecs/dag-pb/spec/),
 [UnixFS specification](https://specs.ipfs.tech/unixfs/), and
 [CARv1 specification](https://ipld.io/specs/transport/car/carv1/).
+
+## Opt-in whiteout profile
+
+`cell::image::dag_merge_whiteout_layers` explicitly selects
+`wetware-composer-whiteout-v1` for an ordered sequence of root layers. Each
+layer is either an ordinary Composer v1 directory CID or a whiteout descriptor
+CID. Existing Composer v1 entry points retain their interpretation and reject
+descriptor CIDs. Boot, Stem and local mount admission continue to use their
+existing entry points.
+
+`cell::image::encode_whiteout_layer` produces one canonical DAG-CBOR block.
+Its CID is CIDv1, DAG-CBOR (`0x71`), SHA-256 with a 32-byte digest. The block
+encodes a three-element array containing:
+
+1. The string `wetware-composer-whiteout-v1`.
+2. One IPLD link to a Composer v1 UnixFS directory, or null.
+3. A nonempty array of guest paths in ascending UTF-8 byte order.
+
+The encoder sorts paths. The decoder verifies the requested CID and requires
+canonical bytes and the exact profile. Paths follow `GuestTarget` validation.
+The root, duplicate paths and ancestor/descendant pairs are invalid.
+A descriptor can appear only as a whole root layer. Every payload passes normal
+Composer v1 validation even if a later operation would hide it.
+
+Composer unlinks the requested paths from the inherited tree before merging
+the layer payload. An absent path or ancestor has no effect. A file or symlink
+in a strict ancestor obstructs the operation. An exact symlink target can be
+unlinked without following it. Unlink preserves surviving parent directories
+and their metadata. The current payload or a later layer can recreate the
+target without restoring the removed descendants. A sequence of deletion-only
+layers with no payload or ordinary root produces the canonical empty directory.
+
+Initial manifest allowances **proposed for review** are 64 KiB of descriptor
+bytes and 128 deletion paths per composition. Both apply in aggregate and count
+repeated descriptor applications. The existing 128 source-operation allowance
+still applies. Each descriptor application charges one node and its fetched
+bytes. Validated path components, deletion traversal and copied directory entries
+charge the existing work limit. Generated intermediate blocks charge the existing
+node and byte limits before final reachability removes them.
+
+The caller retains descriptor and payload DAGs until the materialized root has
+a recursive pin acknowledgement. The output is one ordinary UnixFS tree.
+The composition CAR supplies the new blocks to a Kubo repository
+that already holds the surviving input blocks. Portable export traverses the
+full effective root, including reused blocks. The Kubo regression exports that
+single root, compares every CAR record with its UnixFS closure and imports into
+an empty offline blockstore. Consumers that want the exact image must select the
+effective CID as their sole root. Deployment ownership of rollback roots and
+integration with Stem, local authoring and boot belong to later checkpoints.
+Whiteout descriptors are composition inputs outside authenticated release inventories.
