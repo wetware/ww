@@ -70,13 +70,14 @@ impl Admitted<'_> {
     }
 
     async fn resume(&self, at: Boundary) -> Result<()> {
-        let trace = self.begin()?;
+        let build = self.begin()?;
+        let trace = build.trace();
         let (reached, release) = trace.hold(Role::Frontend, at);
         let resume = async {
             reached.await.unwrap();
             release.send(()).unwrap();
         };
-        let (result, ()) = tokio::join!(self.invoke(&trace, WAT, false), resume);
+        let (result, ()) = tokio::join!(build.invoke(WAT, false), resume);
         let (status, out, _) = result?;
         assert_eq!(status, 0);
         assert_eq!(out, wat::parse_bytes(WAT)?.as_ref());
@@ -91,14 +92,10 @@ impl Admitted<'_> {
 
     // Drop just the incoming stage RPC, with no Host invocation guard.
     async fn drop_stage_request(&self) -> Result<()> {
-        let trace = self.begin()?;
+        let build = self.begin()?;
+        let trace = build.trace();
         let (reached, release) = trace.hold(Role::Frontend, Boundary::BeforeReply);
-        let graft = self
-            .driver_graft(&trace)?
-            .graft_request()
-            .send()
-            .promise
-            .await?;
+        let graft = build.driver_graft()?.graft_request().send().promise.await?;
         let tool: executor::Client =
             authority::get_extra(&graft.get()?.get_extras()?, "glia.frontend")?;
         let mut request = tool.spawn_request();
@@ -124,9 +121,10 @@ impl Admitted<'_> {
     }
 
     async fn interrupt(&self, role: Role, at: Boundary, cause: Cause) -> Result<()> {
-        let trace = self.begin()?;
+        let build = self.begin()?;
+        let trace = build.trace();
         let (reached, release) = trace.hold(role, at);
-        let mut caller = Box::pin(self.invoke(&trace, WAT, false));
+        let mut caller = Box::pin(build.invoke(WAT, false));
         tokio::select! {
             ready = reached => ready?,
             result = &mut caller => panic!("{role:?} {at:?} missed barrier: {result:?}"),
@@ -186,9 +184,10 @@ impl Admitted<'_> {
     }
 
     async fn driver_loss(&self) -> Result<()> {
-        let trace = self.begin()?;
+        let build = self.begin()?;
+        let trace = build.trace();
         let (reached, release) = trace.hold(Role::Frontend, Boundary::BeforeReply);
-        let mut caller = Box::pin(self.invoke(&trace, WAT, false));
+        let mut caller = Box::pin(build.invoke(WAT, false));
         tokio::select! {
             ready = reached => ready?,
             result = &mut caller => panic!("missing frontend: {result:?}"),
@@ -219,14 +218,15 @@ impl Admitted<'_> {
         tx: &watch::Sender<Epoch>,
         before_reply: bool,
     ) -> Result<()> {
-        let trace = self.begin()?;
+        let build = self.begin()?;
+        let trace = build.trace();
         let at = if before_reply {
             Boundary::BeforeReply
         } else {
             Boundary::Handoff
         };
         let (reached, release) = trace.hold(Role::Frontend, at);
-        let mut caller = Box::pin(self.invoke(&trace, WAT, false));
+        let mut caller = Box::pin(build.invoke(WAT, false));
         tokio::select! {
             ready = reached => ready?,
             result = &mut caller => panic!("missing handoff: {result:?}"),
@@ -254,22 +254,11 @@ impl Admitted<'_> {
     }
 
     async fn lost_reply(&self, never: bool) -> Result<()> {
-        let trace = self.begin()?;
+        let build = self.begin()?;
+        let trace = build.trace();
         let (entered, ready) = oneshot::channel();
         let (lose, signal) = oneshot::channel();
-        let fake: executor::Client = capnp_rpc::new_client(NoReply {
-            entered: Cell::new(Some(entered)),
-            trace: Rc::downgrade(&trace),
-            signal: Cell::new((!never).then_some(signal)),
-        });
-        let binding = &self.grant.generation.binding;
-        let mut caller = Box::pin(trace.dispatch(
-            binding,
-            trace.build.claim(Role::Driver)?,
-            identity(&self.driver).await?,
-            fake.spawn_request(),
-            |_| panic!("unknown spawn handed off"),
-        ));
+        let mut caller = Box::pin(build.lost_reply(entered, (!never).then_some(signal)));
         tokio::select! {
             done = ready => done?,
             _ = &mut caller => panic!("early result"),
@@ -293,30 +282,5 @@ impl Admitted<'_> {
         assert_eq!(trace.build.cause.get(), Some(Cause::Deadline));
         assert!(!entry.termination_requested.get() && !entry.handed_off.get());
         Ok(())
-    }
-}
-
-struct NoReply {
-    trace: std::rc::Weak<Trace>,
-    entered: Cell<Option<oneshot::Sender<()>>>,
-    signal: Cell<Option<oneshot::Receiver<()>>>,
-}
-
-impl executor::Server for NoReply {
-    async fn spawn(
-        self: Rc<Self>,
-        _: executor::SpawnParams,
-        _: executor::SpawnResults,
-    ) -> capnp::Result<()> {
-        // Check the reservation from inside the backend at first receipt.
-        let record = self.trace.upgrade().unwrap().latest(Role::Driver);
-        assert!(!record.handed_off.get());
-        drop(record);
-        self.entered.take().unwrap().send(()).unwrap();
-        let Some(signal) = self.signal.take() else {
-            return std::future::pending().await;
-        };
-        let _ = signal.await;
-        Err(capnp::Error::disconnected("lost spawn reply".into()))
     }
 }

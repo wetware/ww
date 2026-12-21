@@ -36,7 +36,8 @@ impl Admitted<'_> {
         images: &[(Role, Cid)],
     ) -> Result<()> {
         assert_eq!(self.grant.mode, mode);
-        let trace = self.begin()?;
+        let build = self.begin()?;
+        let trace = build.trace();
         let input = if mode == Mode::CoreWat {
             CORE
         } else {
@@ -44,7 +45,7 @@ impl Admitted<'_> {
         };
         let (status, bytes, err) = tokio::time::timeout(
             std::time::Duration::from_secs(120),
-            self.invoke(&trace, input, false),
+            build.invoke(input, false),
         )
         .await??;
         assert_eq!(status, 0, "{mode:?}: {}", String::from_utf8_lossy(&err));
@@ -78,9 +79,10 @@ impl Admitted<'_> {
             denied(self.begin(), StaleEpoch);
             return Ok(());
         }
-        let trace = self.begin()?;
+        let build = self.begin()?;
+        let trace = build.trace();
         trace.before_driver.set(retire);
-        let error = self.invoke(&trace, COMPONENT, false).await.unwrap_err();
+        let error = build.invoke(COMPONENT, false).await.unwrap_err();
         assert!(trace.before_driver.take().is_none());
         assert!(trace.prepared.get());
         assert!(error.to_string().contains("stale") || error.to_string().contains("closed"));
@@ -93,12 +95,13 @@ impl Admitted<'_> {
         &self,
         tx: &watch::Sender<Epoch>,
     ) -> Result<()> {
-        let trace = self.begin()?;
+        let build = self.begin()?;
+        let trace = build.trace();
         let tx = tx.clone();
         trace
             .before_graft
             .set(Some(Box::new(move || tx.send_modify(|e| e.seq += 1))));
-        let result = self.invoke(&trace, b"", false).await;
+        let result = build.invoke(b"", false).await;
         // The guest may request its graft before spawn returns to the Host.
         // In that order the Host must also suppress the driver handoff.
         let observation = trace.observations.borrow()[0].clone();
@@ -128,12 +131,13 @@ impl Admitted<'_> {
         &self,
         tx: &watch::Sender<Epoch>,
     ) -> Result<()> {
-        let trace = self.begin()?;
+        let build = self.begin()?;
+        let trace = build.trace();
         let tx = tx.clone();
         trace
             .before_tool
             .set(Some(Box::new(move || tx.send_modify(|e| e.root = None))));
-        let (status, out, _) = self.invoke(&trace, CORE, false).await?;
+        let (status, out, _) = build.invoke(CORE, false).await?;
         assert_ne!(status, 0);
         assert!(out.is_empty());
         assert!(trace.before_tool.take().is_none());
@@ -159,8 +163,9 @@ impl Admitted<'_> {
             ),
             (COMPONENT, true, "final output transfer", vec![0, 0]),
         ] {
-            let trace = self.begin()?;
-            let (status, out, err) = self.invoke(&trace, input, close).await?;
+            let build = self.begin()?;
+            let trace = build.trace();
+            let (status, out, err) = build.invoke(input, close).await?;
             assert_ne!(status, 0);
             assert!(out.is_empty());
             let message = String::from_utf8_lossy(&err);
@@ -179,8 +184,9 @@ impl Admitted<'_> {
         &self,
         tx: &watch::Sender<Epoch>,
     ) -> Result<()> {
-        let trace = self.begin()?;
-        let membrane = self.driver_graft(&trace)?;
+        let build = self.begin()?;
+        let trace = build.trace();
+        let membrane = build.driver_graft()?;
         let saved = membrane.graft_request().send().promise.await?;
         let again = membrane.graft_request().send().promise.await?;
         for response in [&saved, &again] {

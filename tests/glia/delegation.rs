@@ -1,9 +1,7 @@
 //! Private qualification boundary. Only an admitted set can construct the
 //! driver graft. No request parameter selects an image, role or issuer.
-use super::super::pipes;
 use super::{Admitted, Binding, Mode, Role};
 use anyhow::Result;
-use authority::{EpochGuard, GraftBuilder, MembraneServer};
 use cid::Cid;
 use membrane::{Allowlist, CallGuard, GuardedPolicy, MethodProfile, Policy};
 use std::{
@@ -11,10 +9,7 @@ use std::{
     rc::Rc,
 };
 use supervision::{Barrier, Build, Cause, Observation};
-use ww::{
-    rpc::{encode_exports, NamedCapabilities},
-    system_capnp::{byte_stream, executor, membrane as grants, process},
-};
+use ww::system_capnp::{byte_stream, executor, membrane as grants, process};
 
 #[path = "capacity_tests.rs"]
 mod capacity_tests;
@@ -64,116 +59,6 @@ fn stage_policy(binding: Rc<Binding>) -> Result<Rc<dyn Policy>> {
     ))
 }
 
-struct DriverGraft {
-    binding: Rc<Binding>,
-    tools: NamedCapabilities,
-    trace: Rc<Trace>,
-}
-
-impl GraftBuilder for DriverGraft {
-    fn build(
-        &self,
-        _: &EpochGuard,
-        mut graft: grants::graft_results::Builder<'_>,
-    ) -> capnp::Result<()> {
-        if let Some(retire) = self.trace.before_graft.take() {
-            retire();
-        }
-        // MembraneServer samples a fresh guard. Only the original binding
-        // authorizes this immutable set, including on repeated grafts.
-        let _live = self.binding.current()?;
-        graft.set_peer_id(b"glia-test");
-        encode_exports(&self.tools, graft.init_extras(self.tools.len() as u32))?;
-        self.trace.grafts.set(self.trace.grafts.get() + 1);
-        Ok(())
-    }
-}
-
-impl Admitted<'_> {
-    fn begin(&self) -> capnp::Result<Rc<Trace>> {
-        let generation = self.grant.generation;
-        let _live = generation.binding.current()?;
-        let tickets = generation
-            .pool
-            .reserve(generation.binding.guard.issued_seq, self.grant.roles)?;
-        Ok(Rc::new(Trace {
-            build: Rc::new(Build::new(tickets)),
-            ..Trace::default()
-        }))
-    }
-
-    fn driver_graft(&self, trace: &Rc<Trace>) -> Result<grants::Client> {
-        let binding = &self.grant.generation.binding;
-        let _live = binding.live()?;
-        let policy = stage_policy(binding.clone())?;
-        let export = |tool: &executor::Client, role| {
-            let client: executor::Client = capnp_rpc::new_client(Stage {
-                tool: tool.clone(),
-                role,
-                binding: binding.clone(),
-                trace: trace.clone(),
-            });
-            membrane::membrane_with_guarded_handoff(client, policy.clone()).client
-        };
-        let mut pairs = Vec::new();
-        if let Some(frontend) = &self.frontend {
-            pairs.push(("glia.frontend", export(frontend, Role::Frontend)));
-        }
-        pairs.push(("glia.assembler", export(&self.assembler, Role::Assembler)));
-        let tools = NamedCapabilities::try_from_pairs(pairs)?;
-        Ok(capnp_rpc::new_client(MembraneServer::new(
-            binding.guard.receiver.clone(),
-            DriverGraft {
-                binding: binding.clone(),
-                tools,
-                trace: trace.clone(),
-            },
-        )))
-    }
-
-    async fn invoke(
-        &self,
-        trace: &Rc<Trace>,
-        input: &[u8],
-        close_stdout: bool,
-    ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
-        let binding = &self.grant.generation.binding;
-        binding
-            .check()
-            .inspect_err(|_| trace.build.stop(Cause::Retired))?;
-        let driver = trace.build.claim(Role::Driver)?;
-        let caller = trace.build.requester();
-        let mut request = self.driver.spawn_request();
-        request.get().set_pipe_stderr(true);
-        request.get().set_membrane(self.driver_graft(trace)?);
-        let mut args = request.get().init_args(2);
-        args.set(0, "driver");
-        args.set(
-            1,
-            match self.grant.mode {
-                Mode::Source => "delegated-source",
-                Mode::CoreWat => "delegated-core",
-                Mode::ComponentWat => "delegated-component",
-            },
-        );
-        let cid = identity(&self.driver).await?;
-        trace.prepared.set(true);
-        if let Some(retire) = trace.before_driver.take() {
-            retire();
-        }
-        let driver = trace
-            .dispatch(binding, driver, cid, request, std::convert::identity)
-            .await?;
-        let result = pipes::transfer(driver, input, close_stdout).await;
-        if !matches!(result, Ok((0, _, _))) {
-            trace.build.stop(Cause::DriverFailed);
-        }
-        trace.build.close();
-        caller.complete();
-        Ok(result?)
-    }
-}
-
 // Test evidence at the trusted boundary, never returned to the guest.
 #[derive(Default)]
 struct Trace {
@@ -196,56 +81,6 @@ impl Trace {
             binding.guard.issued_seq, binding.descriptor, binding.root
         );
         self.launches.borrow_mut().push((role, cid));
-    }
-}
-
-async fn identity(tool: &executor::Client) -> capnp::Result<Cid> {
-    let reply = tool.bytecode_cid_request().send().promise.await?;
-    reply
-        .get()?
-        .get_cid()?
-        .to_str()?
-        .parse()
-        .map_err(|_| capnp::Error::failed("invalid tool CID".into()))
-}
-
-struct Stage {
-    tool: executor::Client,
-    role: Role,
-    binding: Rc<Binding>,
-    trace: Rc<Trace>,
-}
-
-impl executor::Server for Stage {
-    async fn spawn(
-        self: Rc<Self>,
-        params: executor::SpawnParams,
-        mut results: executor::SpawnResults,
-    ) -> capnp::Result<()> {
-        self.binding.check()?;
-        let ticket = self.trace.build.claim(self.role)?;
-        let child = params.get()?.get_membrane()?;
-        for _ in 0..2 {
-            let reply = child.graft_request().send().promise.await?;
-            self.binding.check()?;
-            let g = reply.get()?;
-            assert!(!g.get_peer_id()?.is_empty());
-            assert!(!g.has_runtime() && !g.has_stat() && !g.has_identity() && !g.has_authority());
-            assert!(!g.has_network() && !g.has_routing());
-            assert_eq!(g.get_extras()?.len(), 0);
-        }
-        let cid = identity(&self.tool).await?;
-        let mut request = self.tool.spawn_request();
-        request.set(params.get()?)?;
-        if let Some(retire) = self.trace.before_tool.take() {
-            retire();
-        }
-        self.trace
-            .dispatch(&self.binding, ticket, cid, request, |process| {
-                self.trace.children.borrow_mut().push(child);
-                results.get().set_process(process);
-            })
-            .await
     }
 }
 

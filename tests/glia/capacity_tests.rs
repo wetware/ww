@@ -90,8 +90,10 @@ impl Admitted<'_> {
         isolated_recovery().await?;
         assert_eq!(pool.available(), 5);
         for (first, second) in [(self, wat), (wat, self)] {
-            let a = first.begin()?;
-            let b = second.begin()?;
+            let first_build = first.begin()?;
+            let a = first_build.trace();
+            let second_build = second.begin()?;
+            let b = second_build.trace();
             assert_eq!(pool.available(), 0);
             for _ in 0..32 {
                 overloaded(self.begin());
@@ -100,8 +102,8 @@ impl Admitted<'_> {
             // Each already admitted driver can dispatch without another slot.
             let (entered_a, release_a) = a.hold(Role::Driver, Boundary::BeforeReply);
             let (entered_b, release_b) = b.hold(Role::Driver, Boundary::BeforeReply);
-            let mut caller_a = Box::pin(first.invoke(&a, WAT, false));
-            let mut caller_b = Box::pin(second.invoke(&b, WAT, false));
+            let mut caller_a = Box::pin(first_build.invoke(WAT, false));
+            let mut caller_b = Box::pin(second_build.invoke(WAT, false));
             tokio::select! {
                 ready = async {tokio::try_join!(entered_a,entered_b)} => { ready?; },
                 result = &mut caller_a => panic!("missing first driver: {result:?}"),
@@ -138,9 +140,9 @@ impl Admitted<'_> {
         // Stopping returns only unused reservations. An in-flight preflight
         // retains its slot until it can no longer reach dispatch.
         let interrupted = self.begin()?;
-        let pending = interrupted.build.claim(Role::Assembler)?;
-        overloaded(interrupted.build.claim(Role::Assembler));
-        interrupted.build.stop(Cause::Cancelled);
+        let pending = interrupted.trace().build.claim(Role::Assembler)?;
+        overloaded(interrupted.trace().build.claim(Role::Assembler));
+        interrupted.trace().build.stop(Cause::Cancelled);
         assert_eq!(pool.available(), 4);
         drop(pending);
         assert_eq!(pool.available(), 5);
@@ -153,13 +155,9 @@ impl Admitted<'_> {
     // Hand a guarded capability back through the same boundary while the
     // role is still available. Its disallowed graft must hit policy first.
     async fn same_boundary_handback(&self) -> Result<()> {
-        let trace = self.begin()?;
-        let graft = self
-            .driver_graft(&trace)?
-            .graft_request()
-            .send()
-            .promise
-            .await?;
+        let build = self.begin()?;
+        let trace = build.trace();
+        let graft = build.driver_graft()?.graft_request().send().promise.await?;
         let tool: executor::Client =
             authority::get_extra(&graft.get()?.get_extras()?, "glia.frontend")?;
         let mut request = tool.spawn_request();
@@ -178,8 +176,9 @@ impl Admitted<'_> {
 
     async fn duplicate_role(&self) -> Result<()> {
         let pool = &self.grant.generation.pool;
-        let trace = self.begin()?;
-        let membrane = self.driver_graft(&trace)?;
+        let build = self.begin()?;
+        let trace = build.trace();
+        let membrane = build.driver_graft()?;
         let frontend = async || -> capnp::Result<executor::Client> {
             let graft = membrane.graft_request().send().promise.await?;
             authority::get_extra(&graft.get()?.get_extras()?, "glia.frontend")
@@ -233,9 +232,10 @@ impl Admitted<'_> {
         assert_eq!(pool.count(Role::Driver, Phase::ReplyLost), 1);
         assert_eq!(pool.count(Role::Driver, Phase::ReplyPending), 1);
         assert_eq!(pool.available(), 3);
-        let trace = self.begin()?;
+        let build = self.begin()?;
+        let trace = build.trace();
         let (entered, release) = trace.hold(Role::Driver, Boundary::BeforeReply);
-        let mut caller = Box::pin(self.invoke(&trace, WAT, false));
+        let mut caller = Box::pin(build.invoke(WAT, false));
         tokio::select! {
             done = entered => done?,
             result = &mut caller => panic!("missing old driver: {result:?}"),
@@ -258,8 +258,8 @@ impl Admitted<'_> {
         old.assert_late().await;
         assert_eq!(pool.available(), 1);
         assert_eq!(trace.build.cause.get(), Some(Cause::Retired));
-        assert_eq!(replacement.invoke(&next, WAT, false).await?.0, 0);
-        assert_eq!(next.exits().await?, [0, 0]);
+        assert_eq!(next.invoke(WAT, false).await?.0, 0);
+        assert_eq!(next.trace().exits().await?, [0, 0]);
         assert_eq!(pool.available(), 3);
         Ok(())
     }
