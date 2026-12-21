@@ -392,3 +392,20 @@ fn unsupported_targets_are_distinct_from_ir_and_source_failures() {
         }
     }
 }
+
+#[test]
+fn registration_requires_the_exact_declaration_even_at_an_occupied_slot() {
+    for planner in PLANNERS {
+        let a = analyze_with_planning(UNIT, 1, &mut 4096, planner).unwrap();
+        let mut ir = Program::build(&a, &mut 4096).unwrap();
+        for other in [UNIT, POLY] {
+            let foreign = analyze_with_planning(other, 1, &mut 4096, planner).unwrap();
+            ir.entry = foreign.entry();
+            assert_ne!(ir.entry, a.entry());
+            assert_eq!(
+                Plan::build(&ir, &mut 4096, Limits::default()).err(),
+                Some(Failure::InconsistentAnalysis)
+            );
+        }
+    }
+}

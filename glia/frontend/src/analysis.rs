@@ -429,6 +429,9 @@ fn run<'s>(
 #[cfg(test)]
 mod arithmetic_tests;
 #[cfg(test)]
+#[path = "ir/external_tests.rs"]
+mod external_tests;
+#[cfg(test)]
 mod purity_tests;
 #[cfg(test)]
 mod retention_faults;
