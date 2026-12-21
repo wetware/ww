@@ -52,6 +52,7 @@ fn grant(generation: &Generation, mode: Mode) -> Grant<'_> {
 // receiver that guards Runtime.load. The other Host's admin response is only
 // an observation. Neither the response nor the installed receipt is a grant.
 async fn with_generation(
+    pool: &Pool,
     client: &ipfs::HttpClient,
     active: Cid,
     release: &AuthenticatedRelease,
@@ -90,7 +91,7 @@ async fn with_generation(
     let (compile, request_rx) = mpsc::channel(1);
     let (shutdown, stop) = watch::channel(());
     let service = tokio::task::spawn_blocking(move || CompilationService { request_rx }.run(stop));
-    let generation = Generation::bind(rx, release.descriptor_cid(), engine, compile)?;
+    let generation = Generation::bind(pool, rx, release.descriptor_cid(), engine, compile)?;
     check(&generation).await?;
     drop(shutdown);
     service.await??;
@@ -107,6 +108,7 @@ async fn with_generation(
 }
 
 pub(super) async fn running_generation(
+    pool: &Pool,
     client: &ipfs::HttpClient,
     active: Cid,
     keys: &TrustedKeys,
@@ -116,7 +118,7 @@ pub(super) async fn running_generation(
 ) -> Result<()> {
     let release = authenticate(first, keys)?;
     let installed = authenticate(next, keys)?;
-    with_generation(client, active, &release, async |generation| {
+    with_generation(pool, client, active, &release, async |generation| {
         let read = async |root, path: &'static str| {
             cell::image::read_verified_path(client, root, path).await
         };
@@ -165,6 +167,7 @@ pub(super) async fn running_generation(
 }
 
 pub(super) async fn mixed_overlay(
+    pool: &Pool,
     client: &ipfs::HttpClient,
     mixed: Cid,
     keys: &TrustedKeys,
@@ -173,7 +176,7 @@ pub(super) async fn mixed_overlay(
 ) -> Result<()> {
     let old = authenticate(first, keys)?;
     let baseline = authenticate(next, keys)?;
-    with_generation(client, mixed, &baseline, async |generation| {
+    with_generation(pool, client, mixed, &baseline, async |generation| {
         let read = async |root, path: &'static str| {
             cell::image::read_verified_path(client, root, path).await
         };
@@ -273,30 +276,31 @@ async fn read(root: Cid, path: &'static str) -> Result<Vec<u8>> {
 // controls there and provide a standalone entry point without Kubo.
 #[tokio::test]
 async fn admission_controls() -> Result<()> {
-    controls().await
+    controls(&Pool::new(5)).await
 }
 
-pub(super) async fn controls() -> Result<()> {
+pub(super) async fn controls(pool: &Pool) -> Result<()> {
     let release = signed(&[component(0), component(1), component(2)])?;
     let (engine, _clock) = cell::engine::runtime_engine()?;
     tokio::task::LocalSet::new()
         .run_until(async {
-            authorize_before_lookup(&release, &engine).await?;
-            mixed_images_need_independent_overlay_approval(&release, &engine).await?;
-            read_cannot_cross_retirement_even_if_root_returns(&release, &engine).await?;
-            late_final_load_cannot_publish_a_partial_set(&release, &engine).await?;
-            retire_before_dispatch(&release, &engine).await
+            authorize_before_lookup(pool, &release, &engine).await?;
+            mixed_images_need_independent_overlay_approval(pool, &release, &engine).await?;
+            read_cannot_cross_retirement_even_if_root_returns(pool, &release, &engine).await?;
+            late_final_load_cannot_publish_a_partial_set(pool, &release, &engine).await?;
+            retire_before_dispatch(pool, &release, &engine).await
         })
         .await
 }
 
 async fn authorize_before_lookup(
+    pool: &Pool,
     release: &AuthenticatedRelease,
     engine: &cell::engine::RuntimeEngine,
 ) -> Result<()> {
     let (compile, mut queue) = mpsc::channel(1);
     let (tx, rx) = watch::channel(epoch());
-    let generation = Generation::bind(rx, release.descriptor_cid(), engine.clone(), compile)?;
+    let generation = Generation::bind(pool, rx, release.descriptor_cid(), engine.clone(), compile)?;
     let source = grant(&generation, Mode::Source);
     for (key, mode) in [
         (
@@ -423,12 +427,13 @@ fn complete(request: CompileRequest, tag: u8) {
 }
 
 async fn mixed_images_need_independent_overlay_approval(
+    pool: &Pool,
     release: &AuthenticatedRelease,
     engine: &cell::engine::RuntimeEngine,
 ) -> Result<()> {
     let (compile, mut queue) = mpsc::channel(1);
     let (_tx, rx) = watch::channel(epoch());
-    let generation = Generation::bind(rx, release.descriptor_cid(), engine.clone(), compile)?;
+    let generation = Generation::bind(pool, rx, release.descriptor_cid(), engine.clone(), compile)?;
     let mut wat = grant(&generation, Mode::CoreWat);
     rejected(
         wat.admit(recipient(), wat.mode, release, async |_, _| Ok(vec![]))
@@ -477,6 +482,7 @@ async fn mixed_images_need_independent_overlay_approval(
 }
 
 async fn read_cannot_cross_retirement_even_if_root_returns(
+    pool: &Pool,
     release: &AuthenticatedRelease,
     engine: &cell::engine::RuntimeEngine,
 ) -> Result<()> {
@@ -484,6 +490,7 @@ async fn read_cannot_cross_retirement_even_if_root_returns(
     let (tx, rx) = watch::channel(Epoch::zero());
     let bind = || {
         Generation::bind(
+            pool,
             rx.clone(),
             release.descriptor_cid(),
             engine.clone(),
@@ -518,13 +525,15 @@ async fn read_cannot_cross_retirement_even_if_root_returns(
 }
 
 async fn late_final_load_cannot_publish_a_partial_set(
+    pool: &Pool,
     release: &AuthenticatedRelease,
     engine: &cell::engine::RuntimeEngine,
 ) -> Result<()> {
     for close in [false, true] {
         let (compile, mut queue) = mpsc::channel(1);
         let (tx, rx) = watch::channel(epoch());
-        let generation = Generation::bind(rx, release.descriptor_cid(), engine.clone(), compile)?;
+        let generation =
+            Generation::bind(pool, rx, release.descriptor_cid(), engine.clone(), compile)?;
         let source = grant(&generation, Mode::Source);
         // Real Runtime.load calls block on the production CompileRequest.
         // Retire only after the driver and frontend have both passed identity checks.
@@ -550,12 +559,12 @@ async fn late_final_load_cannot_publish_a_partial_set(
 #[tokio::test]
 #[ignore = "requires make glia-stage-fixtures"]
 async fn delegation_controls() -> Result<()> {
-    controlled_launches().await
+    controlled_launches(&Pool::new(5)).await
 }
 
 // Repeatable publications on controlled watches. Use the same signed fixtures,
 // Runtime, compiler and launcher as live qualification, without starting Kubo.
-pub(super) async fn controlled_launches() -> Result<()> {
+pub(super) async fn controlled_launches(pool: &Pool) -> Result<()> {
     let images = TOOLS.map(|(_, name)| fs::read(format!("target/glia/{name}.wasm")).unwrap());
     let release = signed(&images)?;
     let expected: Vec<_> = TOOLS
@@ -578,6 +587,7 @@ pub(super) async fn controlled_launches() -> Result<()> {
     let exercise = async {
         let bind = |rx| {
             Generation::bind(
+                pool,
                 rx,
                 release.descriptor_cid(),
                 engine.clone(),
@@ -592,6 +602,9 @@ pub(super) async fn controlled_launches() -> Result<()> {
             .await?;
         set.qualify(Mode::Source, &expected).await?;
         set.stage_failures().await?;
+        let wat = grant(&generation, Mode::ComponentWat);
+        let peer = wat.admit(recipient(), wat.mode, &release, read).await?;
+        set.capacity_controls(&peer).await?;
         set.spawn_races().await?;
         set.retained_grants(&tx).await?;
         // A new channel with the same sequence and root cannot revive A.
@@ -601,6 +614,11 @@ pub(super) async fn controlled_launches() -> Result<()> {
         let current = wat.admit(recipient(), wat.mode, &release, read).await?;
         set.denied_before_dispatch(None).await?;
         current.qualify(wat.mode, &expected).await?;
+        let (old_tx, old_rx) = watch::channel(epoch());
+        let old = bind(old_rx)?;
+        let plan = grant(&old, Mode::Source);
+        let pending = plan.admit(recipient(), plan.mode, &release, read).await?;
+        pending.replace_while_charged(&old_tx, &current).await?;
         current.retire_at_graft(&next).await?;
 
         let (tx, rx) = watch::channel(epoch());
@@ -626,18 +644,24 @@ pub(super) async fn controlled_launches() -> Result<()> {
         .await;
     drop(shutdown);
     service.await??;
-    result?
+    result??;
+    // Neither the missing reply nor the never-returning worker supplied
+    // cleanup evidence. Replacing the LocalSet must not erase either charge.
+    assert_eq!(pool.available(), 3);
+    Ok(())
 }
 
 // Tiny components suffice here. The driver must never be dispatched.
 async fn retire_before_dispatch(
+    pool: &Pool,
     release: &AuthenticatedRelease,
     engine: &cell::engine::RuntimeEngine,
 ) -> Result<()> {
     for case in ["closed", "changed root", "same root successor"] {
         let (compile, mut queue) = mpsc::channel(1);
         let (tx, rx) = watch::channel(epoch());
-        let generation = Generation::bind(rx, release.descriptor_cid(), engine.clone(), compile)?;
+        let generation =
+            Generation::bind(pool, rx, release.descriptor_cid(), engine.clone(), compile)?;
         let wat = grant(&generation, Mode::CoreWat);
         let reply = async {
             for tag in [0, 2] {

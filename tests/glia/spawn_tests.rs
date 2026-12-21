@@ -11,7 +11,11 @@ use tokio::sync::{oneshot, watch};
 const WAT: &[u8] = include_bytes!("../fixtures/counted-start-component.wat");
 
 impl Trace {
-    fn hold(&self, role: Role, at: Boundary) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub(super) fn hold(
+        &self,
+        role: Role,
+        at: Boundary,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, reached) = oneshot::channel();
         let (release, resume) = oneshot::channel();
         self.barrier.set(Some(Barrier {
@@ -23,7 +27,7 @@ impl Trace {
         (reached, release)
     }
 
-    fn latest(&self, role: Role) -> Rc<Observation> {
+    pub(super) fn latest(&self, role: Role) -> Rc<Observation> {
         let launches = self.launches.borrow();
         let records = self.observations.borrow();
         assert_eq!(launches.len(), records.len());
@@ -33,7 +37,7 @@ impl Trace {
 }
 
 impl Observation {
-    async fn assert_late(&self) {
+    pub(super) async fn assert_late(&self) {
         assert_eq!(self.cleanup().await, Cleanup::Confirmed(137));
         assert!(self.termination_requested.get());
         assert!(!self.handed_off.get());
@@ -66,7 +70,7 @@ impl Admitted<'_> {
     }
 
     async fn resume(&self, at: Boundary) -> Result<()> {
-        let trace = Rc::new(Trace::default());
+        let trace = self.begin()?;
         let (reached, release) = trace.hold(Role::Frontend, at);
         let resume = async {
             reached.await.unwrap();
@@ -87,7 +91,7 @@ impl Admitted<'_> {
 
     // Drop just the incoming stage RPC, with no Host invocation guard.
     async fn drop_stage_request(&self) -> Result<()> {
-        let trace = Rc::new(Trace::default());
+        let trace = self.begin()?;
         let (reached, release) = trace.hold(Role::Frontend, Boundary::BeforeReply);
         let graft = self
             .driver_graft(&trace)?
@@ -120,7 +124,7 @@ impl Admitted<'_> {
     }
 
     async fn interrupt(&self, role: Role, at: Boundary, cause: Cause) -> Result<()> {
-        let trace = Rc::new(Trace::default());
+        let trace = self.begin()?;
         let (reached, release) = trace.hold(role, at);
         let mut caller = Box::pin(self.invoke(&trace, WAT, false));
         tokio::select! {
@@ -182,7 +186,7 @@ impl Admitted<'_> {
     }
 
     async fn driver_loss(&self) -> Result<()> {
-        let trace = Rc::new(Trace::default());
+        let trace = self.begin()?;
         let (reached, release) = trace.hold(Role::Frontend, Boundary::BeforeReply);
         let mut caller = Box::pin(self.invoke(&trace, WAT, false));
         tokio::select! {
@@ -215,7 +219,7 @@ impl Admitted<'_> {
         tx: &watch::Sender<Epoch>,
         before_reply: bool,
     ) -> Result<()> {
-        let trace = Rc::new(Trace::default());
+        let trace = self.begin()?;
         let at = if before_reply {
             Boundary::BeforeReply
         } else {
@@ -250,7 +254,7 @@ impl Admitted<'_> {
     }
 
     async fn lost_reply(&self, never: bool) -> Result<()> {
-        let trace = Rc::new(Trace::default());
+        let trace = self.begin()?;
         let (entered, ready) = oneshot::channel();
         let (lose, signal) = oneshot::channel();
         let fake: executor::Client = capnp_rpc::new_client(NoReply {
@@ -261,7 +265,7 @@ impl Admitted<'_> {
         let binding = &self.grant.generation.binding;
         let mut caller = Box::pin(trace.dispatch(
             binding,
-            Role::Driver,
+            trace.build.claim(Role::Driver)?,
             identity(&self.driver).await?,
             fake.spawn_request(),
             |_| panic!("unknown spawn handed off"),

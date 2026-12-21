@@ -36,7 +36,7 @@ impl Admitted<'_> {
         images: &[(Role, Cid)],
     ) -> Result<()> {
         assert_eq!(self.grant.mode, mode);
-        let trace = Rc::new(Trace::default());
+        let trace = self.begin()?;
         let input = if mode == Mode::CoreWat {
             CORE
         } else {
@@ -74,12 +74,15 @@ impl Admitted<'_> {
         &self,
         retire: Option<Box<dyn FnOnce()>>,
     ) -> Result<()> {
-        let trace = Rc::new(Trace::default());
-        let already_stale = retire.is_none();
+        if retire.is_none() {
+            denied(self.begin(), StaleEpoch);
+            return Ok(());
+        }
+        let trace = self.begin()?;
         trace.before_driver.set(retire);
         let error = self.invoke(&trace, COMPONENT, false).await.unwrap_err();
         assert!(trace.before_driver.take().is_none());
-        assert_eq!(trace.prepared.get(), !already_stale);
+        assert!(trace.prepared.get());
         assert!(error.to_string().contains("stale") || error.to_string().contains("closed"));
         assert!(trace.launches.borrow().is_empty());
         assert_eq!(trace.grafts.get(), 0);
@@ -90,7 +93,7 @@ impl Admitted<'_> {
         &self,
         tx: &watch::Sender<Epoch>,
     ) -> Result<()> {
-        let trace = Rc::new(Trace::default());
+        let trace = self.begin()?;
         let tx = tx.clone();
         trace
             .before_graft
@@ -125,7 +128,7 @@ impl Admitted<'_> {
         &self,
         tx: &watch::Sender<Epoch>,
     ) -> Result<()> {
-        let trace = Rc::new(Trace::default());
+        let trace = self.begin()?;
         let tx = tx.clone();
         trace
             .before_tool
@@ -156,7 +159,7 @@ impl Admitted<'_> {
             ),
             (COMPONENT, true, "final output transfer", vec![0, 0]),
         ] {
-            let trace = Rc::new(Trace::default());
+            let trace = self.begin()?;
             let (status, out, err) = self.invoke(&trace, input, close).await?;
             assert_ne!(status, 0);
             assert!(out.is_empty());
@@ -176,7 +179,7 @@ impl Admitted<'_> {
         &self,
         tx: &watch::Sender<Epoch>,
     ) -> Result<()> {
-        let trace = Rc::new(Trace::default());
+        let trace = self.begin()?;
         let membrane = self.driver_graft(&trace)?;
         let saved = membrane.graft_request().send().promise.await?;
         let again = membrane.graft_request().send().promise.await?;
@@ -197,7 +200,7 @@ impl Admitted<'_> {
         let dependent = derived.pipeline.get_executor().spawn_request().send();
         denied(derived.promise.await, PermissionDenied);
         denied(dependent.promise.await, PermissionDenied);
-        let spawn = || {
+        let spawn = |tool: &executor::Client| {
             let mut request = tool.spawn_request();
             request.get().set_pipe_stderr(true);
             request
@@ -208,14 +211,7 @@ impl Admitted<'_> {
             args.set(1, "copy");
             request.send()
         };
-        // A pending private wait must not defeat cancellation on final release.
-        let released = spawn().promise.await?.get()?.get_process()?;
-        let observer = trace.observations.borrow().last().unwrap().clone();
-        drop(released);
-        assert_eq!(observer.cleanup().await, Cleanup::Confirmed(137));
-        assert!(observer.request_termination().is_none());
-
-        let pending = spawn();
+        let pending = spawn(&tool);
         let pipe = pending.pipeline.get_process();
         let kill = pipe.kill_request().send();
         let bootstrap = pipe.bootstrap_request().send();
@@ -242,10 +238,11 @@ impl Admitted<'_> {
         read.get().set_max_bytes(4);
         assert_eq!(read.send().promise.await?.get()?.get_data()?, b"live");
 
-        // Return a restricted Process through the very same Executor boundary.
-        // Its unlisted graft method must fail at the membrane, before the
-        // Process server can receive a call for an unknown interface.
-        let mut handback = tool.spawn_request();
+        // The frontend reservation is spent. The assembler still has a
+        // reservation, so only membrane policy can deny this handback.
+        let assembler: executor::Client =
+            authority::get_extra(&again.get()?.get_extras()?, "glia.assembler")?;
+        let mut handback = assembler.spawn_request();
         handback.get().set_membrane(grants::Client {
             client: child.client.clone(),
         });
@@ -270,7 +267,7 @@ impl Admitted<'_> {
         denied(stdin.close_request().send().promise.await, StaleEpoch);
         denied(stdout.read_request().send().promise.await, StaleEpoch);
         assert_eq!(trace.grafts.get(), 2);
-        assert_eq!(trace.launches.borrow().len(), 2);
+        assert_eq!(trace.launches.borrow().len(), 1);
 
         // The guest still owns a blocked child. Only the private side can
         // request cancellation and observe cleanup after retirement.
