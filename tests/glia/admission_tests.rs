@@ -592,6 +592,7 @@ pub(super) async fn controlled_launches() -> Result<()> {
             .await?;
         set.qualify(Mode::Source, &expected).await?;
         set.stage_failures().await?;
+        set.spawn_races().await?;
         set.retained_grants(&tx).await?;
         // A new channel with the same sequence and root cannot revive A.
         let (next, rx) = watch::channel(epoch());
@@ -608,6 +609,16 @@ pub(super) async fn controlled_launches() -> Result<()> {
         let set = wat.admit(recipient(), wat.mode, &release, read).await?;
         set.qualify(wat.mode, &expected).await?;
         set.retire_at_tool(&tx).await?;
+
+        for before_reply in [true, false] {
+            let (tx, rx) = watch::channel(epoch());
+            let generation = bind(rx)?;
+            let source = grant(&generation, Mode::Source);
+            let set = source
+                .admit(recipient(), source.mode, &release, read)
+                .await?;
+            set.retire_during_spawn(&tx, before_reply).await?;
+        }
         Ok::<(), anyhow::Error>(())
     };
     let result = tokio::task::LocalSet::new()
