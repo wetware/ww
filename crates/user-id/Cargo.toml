@@ -1,0 +1,14 @@
+[package]
+name = "wetware-user-id"
+version = "0.1.0"
+edition = "2021"
+description = "Canonical portable Wetware user identity for native and guest code"
+
+[dependencies]
+cid = { workspace = true }
+ed25519-dalek = { workspace = true }
+libp2p-identity = { workspace = true, features = ["ed25519"] }
+
+[dev-dependencies]
+hex = { workspace = true }
+libp2p-identity = { workspace = true, features = ["peerid"] }

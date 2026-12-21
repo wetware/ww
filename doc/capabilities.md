@@ -208,7 +208,7 @@ Decode the multihash and tagged Ed25519 protobuf, derive the ID again,
 and compare all 49 bytes. Reject other codes, lengths, domains, field
 orders, key types and trailing data.
 
-The first [golden vector](../crates/authority/src/user_id.rs) uses the
+The first [golden vector](../crates/user-id/src/lib.rs) uses the
 first Ed25519 public key from RFC 8032 §7.1. Both lines use hex.
 
 ```text
@@ -290,6 +290,23 @@ The existing PID0 initialization deadline bounds setup. PID0 retains the
 owning `Process` and observes `Process.wait` during registration and normal
 operation. Any exit, including status zero, or a failed wait stops PID0.
 Deployment retires the generation without automatically restarting the policy.
+
+#### Personal owner policy
+
+For development, `make owner-policy` builds the [Rust owner policy](../std/owner-policy/src/lib.rs)
+as `target/owner-policy.wasm`. The [stock PID0 tests](../tests/fixtures/policy-cell/README.md)
+mount this file at `/boot/auth.wasm`. The installed FHS remains unchanged.
+
+The principal uses the same persistent Ed25519 key for Host identity and
+Terminal login. The policy derives a PeerID from the verified login key and
+compares it with the Host `peerId` supplied by PID0. Only a match yields
+the canonical `UserId` and an owner session. The client's ephemeral transport
+PeerID plays no role in the decision. No enrollment file is required.
+
+The session carries Host peer metadata, `Stat`, available networking and
+routing capabilities, and `Authority.guard`. The policy omits `Identity`,
+`Runtime` and all extras, including registration and execution capabilities.
+Keep the persistent identity outside the image and all mounts.
 
 #### Stock delegation
 

@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Add a personal owner policy for explicit development mounts. Stock PID0
+  can admit the Host principal through the user Terminal using the existing
+  identity. The session omits node signing, registration and execution.
+
 - Require PID0 to register a policy before the Host reports readiness when
   the effective FHS contains `/boot/auth.wasm`. The Host then gates the
   user Terminal and command listener on readiness. Each retains its own
