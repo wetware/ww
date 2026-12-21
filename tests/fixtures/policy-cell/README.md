@@ -29,7 +29,7 @@ that login failed and PID0 stopped.
 
 Fast CI runs `python3 tests/test_owner_policy.py` on pull requests and
 pushes to master. The script builds stock PID0 and the owner policy,
-starts an isolated offline Kubo and checks that both owner cases pass.
+starts an isolated offline Kubo and checks that all three owner cases pass.
 Run it from the repository root with `ipfs` on PATH.
 
 The [stock boot tests](../../pid0_e2e/auth.rs) use a disposable Kubo daemon.
@@ -45,6 +45,11 @@ loopback port. The client derives the Host pin from the same persistent
 identity that signs the login. Its transport uses a fresh key. The tests
 check an owner Stat call, denial of an unrelated key, zero signer
 presentations on a pin mismatch and no Terminal when the policy is absent.
+The Host refuses the retired protocol before signer presentation. On the
+current protocol it rejects valid signatures for another Host, another
+service or the legacy domain. A fresh proof for the intended Host succeeds
+on a new connection. The proof binds the Host and service. It contains
+no identifier for the individual transport connection.
 
 The fixture tests boot the packaged kernel with the policy mounted at
 `/boot/auth.wasm` and a separate directory mounted at the root. The
