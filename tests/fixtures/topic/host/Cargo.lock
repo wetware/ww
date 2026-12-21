@@ -6661,6 +6661,7 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "futures",
+ "libp2p-identity",
  "tokio",
  "topic-probe",
  "wetware-authority",

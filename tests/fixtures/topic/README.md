@@ -15,6 +15,9 @@ component alone. The fixture generates its own test interfaces. The separate
 host manifest pins the repository's Cap’n Proto and Wasmtime patches and
 keeps Host dependencies out of the guest build.
 
+The [Datagram fixture](datagram.md) uses controlled Host observations to
+test source metadata, separate candidate grants and bounded admission.
+
 ## Production integration
 
 The [Host harness](host/production.rs) creates the production
