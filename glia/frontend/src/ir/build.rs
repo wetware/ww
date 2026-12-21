@@ -1,7 +1,7 @@
 use super::{Definition, Failure, Id, Initializer, Local, Node, Op, Program};
 use crate::analysis::{Analysis, Binding, BindingKind};
 use crate::types::{BindingId, Origin};
-use crate::{Expr, Expression, Parameter};
+use crate::{Expr, Expression, Parameter, Span};
 
 fn reserve<T>(count: usize) -> Result<Vec<T>, Failure> {
     let mut table = Vec::new();
@@ -13,6 +13,25 @@ fn reserve<T>(count: usize) -> Result<Vec<T>, Failure> {
 
 impl<'a> Program<'a> {
     pub fn build(analysis: &'a Analysis<'_>, work: &mut u32) -> Result<Self, Failure> {
+        // The current checker selects no external bindings. Supply its
+        // checked declaration lookup here once selection is supported.
+        Self::build_with(analysis, work, |_| None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_with_external(
+        analysis: &'a Analysis<'_>,
+        work: &mut u32,
+        declaration: (BindingId, &Origin),
+    ) -> Result<Self, Failure> {
+        Self::build_with(analysis, work, |_| Some(declaration))
+    }
+
+    fn build_with<'d>(
+        analysis: &'a Analysis<'_>,
+        work: &mut u32,
+        external: impl Fn(BindingId) -> Option<(BindingId, &'d Origin)>,
+    ) -> Result<Self, Failure> {
         let expressions = analysis.file().expressions();
         // Prepay both linear passes, including the binding scan hidden by
         // definitions(). Each definition has a binding, parameters included
@@ -29,8 +48,23 @@ impl<'a> Program<'a> {
         let mut nodes = reserve(expressions.len())?;
         let revision = analysis.revision();
         let graph = analysis.graph();
+        let require_source = |id, span: Span| {
+            let site = Origin {
+                source: revision,
+                span,
+            };
+            let Ok((_, origin, _)) = graph.initializer(id) else {
+                return Err(Failure::InconsistentAnalysis(site));
+            };
+            // Absence from the source table is not proof of external ownership.
+            match analysis.binding(id) {
+                Some(b) if origin.source == revision && origin.span == b.span => Ok(()),
+                None if external(id) == Some((id, origin)) => Err(Failure::Unsupported(site)),
+                _ => Err(Failure::InconsistentAnalysis(site)),
+            }
+        };
         for (def, binding) in analysis.definitions() {
-            definitions.push(definition(analysis, def, binding)?);
+            definitions.push(definition(analysis, def, binding, &require_source)?);
         }
         let top_level = definitions.len();
         for expr in expressions {
@@ -43,10 +77,13 @@ impl<'a> Program<'a> {
             let op = match expr.kind() {
                 Expression::Unit => Op::Unit,
                 Expression::Integer(i) => Op::Integer(i),
-                Expression::Name(name) if name.module.is_none() => {
+                Expression::Name(name) => {
                     let id = fact.reference.ok_or_else(inconsistent)?;
                     let instance = graph.instance(id).map_err(|_| inconsistent())?;
-                    require_source(analysis, instance.binding, site)?;
+                    require_source(instance.binding, expr.span())?;
+                    if name.module.is_some() {
+                        return Err(Failure::Unsupported(site()));
+                    }
                     Op::Reference(instance)
                 }
                 Expression::Group(child) => Op::Group(index(child)),
@@ -56,7 +93,7 @@ impl<'a> Program<'a> {
                         .and_then(|id| analysis.binding(id))
                         .ok_or_else(inconsistent)?;
                     let local = Local(definitions.len());
-                    definitions.push(definition(analysis, def, binding)?);
+                    definitions.push(definition(analysis, def, binding, &require_source)?);
                     Op::Let(local, index(tail))
                 }
                 Expression::Apply(callee, _) => {
@@ -97,26 +134,11 @@ fn index(expr: Expr<'_>) -> Id {
     Id(expr.index())
 }
 
-// Only source bindings have slots in the command plan. A missing source
-// binding alone cannot distinguish a graph-only declaration from a stale ID.
-fn require_source(
-    analysis: &Analysis<'_>,
-    id: BindingId,
-    site: impl FnOnce() -> Origin,
-) -> Result<(), Failure> {
-    if analysis.graph().initializer(id).is_err() {
-        return Err(Failure::InconsistentAnalysis(site()));
-    }
-    if analysis.binding(id).is_none() {
-        return Err(Failure::Unsupported(site()));
-    }
-    Ok(())
-}
-
 fn definition(
     analysis: &Analysis<'_>,
     def: crate::Definition<'_>,
     binding: &Binding,
+    require_source: &impl Fn(BindingId, Span) -> Result<(), Failure>,
 ) -> Result<Definition, Failure> {
     let site = || Origin {
         source: analysis.revision(),
@@ -148,10 +170,7 @@ fn definition(
         (BindingKind::Alias(target), []) => {
             // Check every immediate edge once, even in unused definitions.
             // Specialization can inspect the target without evaluating the RHS.
-            require_source(analysis, target, || Origin {
-                source: analysis.revision(),
-                span: def.body.span(),
-            })?;
+            require_source(target, def.body.span())?;
             Initializer::Alias(target)
         }
         (BindingKind::Value, []) => Initializer::Value,

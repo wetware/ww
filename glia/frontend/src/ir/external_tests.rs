@@ -1,5 +1,5 @@
 //! Private fixtures for the IR boundary until the checker selects external
-//! declarations. Exercise the two inputs independently, without a test API.
+//! declarations. Exercise reference and alias inputs independently.
 use super::*;
 use crate::faults::{DELTA, TRIAL};
 use crate::ir::{Failure as IrFailure, Program};
@@ -56,11 +56,56 @@ fn graph_only_references_stop_in_ir_even_in_dormant_bodies() {
             let fact = a.tables.facts[index].as_mut().unwrap();
             assert_eq!(fact.judgment.ty, instance.ty);
             fact.reference = Some(instance.id);
+            let id = instance.binding;
+            let origin = a.graph.initializer(id).unwrap().1;
+            let inconsistent = Some(IrFailure::InconsistentAnalysis(instance.origin.clone()));
+            assert_eq!(Program::build(&a, &mut 4096).err(), inconsistent);
+            for (candidate, at) in [
+                (a.entry(), origin.clone()),
+                (
+                    id,
+                    Origin {
+                        source: origin.source + 1,
+                        ..origin.clone()
+                    },
+                ),
+                (
+                    id,
+                    Origin {
+                        span: 5..9,
+                        ..origin.clone()
+                    },
+                ),
+            ] {
+                assert_eq!(
+                    Program::build_with_external(&a, &mut 4096, (candidate, &at)).err(),
+                    inconsistent
+                );
+            }
             assert_eq!(
-                Program::build(&a, &mut 4096).err(),
+                Program::build_with_external(&a, &mut 4096, (id, origin)).err(),
                 Some(IrFailure::Unsupported(instance.origin))
             );
         }
+    }
+}
+
+#[test]
+fn a_source_binding_with_the_wrong_origin_is_inconsistent() {
+    for planner in PLANNERS {
+        let source = "let first = () let main () = first";
+        let mut a = analyze_with_planning(source, 19, &mut 4096, planner).unwrap();
+        let id = a.bindings()[0].id;
+        let origin = a.graph.initializer(id).unwrap().1;
+        a.tables.bindings[0].span = 0..1;
+        let start = source.rfind("first").unwrap();
+        assert_eq!(
+            Program::build_with_external(&a, &mut 4096, (id, origin)).err(),
+            Some(IrFailure::InconsistentAnalysis(Origin {
+                source: 19,
+                span: start..source.len(),
+            }))
+        );
     }
 }
 
@@ -106,6 +151,11 @@ fn alias_targets_are_checked_independently_of_rhs_and_reachability() {
                 Some(IrFailure::InconsistentAnalysis(site.clone()))
             );
             a.tables.bindings[alias].kind = BindingKind::Alias(instance.binding);
+            assert_eq!(
+                Program::build(&a, &mut 4096).err(),
+                Some(IrFailure::InconsistentAnalysis(site.clone()))
+            );
+            let origin = a.graph.initializer(instance.binding).unwrap().1;
             let cost = (a.bindings().len() + a.file.expression_count()) as u32;
             for (mut work, fail, expected) in [
                 (cost - 1, 0, IrFailure::WorkLimit),
@@ -115,7 +165,8 @@ fn alias_targets_are_checked_independently_of_rhs_and_reachability() {
             ] {
                 DELTA.set(0);
                 TRIAL.set(Some((0, fail)));
-                let result = Program::build(&a, &mut work).err();
+                let result =
+                    Program::build_with_external(&a, &mut work, (instance.binding, origin)).err();
                 TRIAL.set(None);
                 assert_eq!(result, Some(expected));
                 assert_eq!(DELTA.get(), 0);
