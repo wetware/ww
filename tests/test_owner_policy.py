@@ -1,4 +1,4 @@
-"""Exercise stock PID0 admission and authenticated execution through test PID0."""
+"""Exercise authenticated execution through stock and test PID0."""
 
 import argparse
 import os
@@ -37,6 +37,7 @@ def main():
     run_cases(root, ['--lib'], [
         'kernel::registration::tests::registration_enforces_execution_ceiling',
         'launcher::ownership_tests::terminal_binds_each_launch_to_the_current_policy_decision',
+        'launcher::ownership_tests::owner_runtime_is_per_login_and_retires_with_the_epoch',
     ])
     run_cases(root, ['--test', 'policy_cell'], [
         'stock::login_commits_only_policy_selected_execution',
@@ -49,6 +50,7 @@ def main():
             'stock_auth::owner::rust_pid0_policy_owner_same_key',
             'stock_auth::owner::rust_pid0_policy_requires_bound_proof',
             'stock_auth::owner::rust_pid0_policy_absent_disables_terminal',
+            'stock_auth::rust_pid0_policy_replacement_selects_execution',
             'stock_auth::rust_pid0_policy_cli_distinguishes_denial_from_missing_stat',
         ], env, release=args.cold_release)
 

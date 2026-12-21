@@ -31,7 +31,7 @@ Fast CI runs `python3 tests/test_owner_policy.py` on pull requests and
 pushes to master. The script builds stock PID0, the owner policy and the
 fixture components. It checks ceiling registration, native owner attribution
 and login issuance through test PID0. It then starts an isolated offline Kubo
-and checks all four stock cases.
+and checks five stock cases.
 Run it from the repository root with `ipfs` on PATH.
 
 The [stock boot tests](../../pid0_e2e/auth.rs) use a disposable Kubo daemon.
@@ -45,7 +45,8 @@ cargo test --locked -p ww --test pid0_e2e -- rust_pid0_policy rust_pid0_requires
 The [owner tests](../../pid0_e2e/owner.rs) use a disposable HOME and a
 loopback port. The client derives the Host pin from the same persistent
 identity that signs the login. Its transport uses a fresh key. The tests
-check an owner Stat call, denial of an unrelated key, zero signer
+check an owner Stat call, Runtime loading, an attenuated Executor and
+successful child completion, denial of an unrelated key, zero signer
 presentations on a pin mismatch and no Terminal when the policy is absent.
 The Host refuses the retired protocol before signer presentation. On the
 current protocol it rejects valid signatures for another Host, another
@@ -59,7 +60,7 @@ credential and once with an unenrolled credential. Bob can authenticate
 but lacks `Stat`. The policy denies the unenrolled credential at login.
 
 Run `python3 tests/test_owner_policy.py --cold-release` under the CPU limit
-being qualified. This runs the same four cases with a release Host and an
+being qualified. This runs the same five cases with a release Host and an
 empty compilation cache for each boot, independently of Fast CI's shared cache.
 
 The fixture tests boot the packaged kernel with the policy mounted at
@@ -76,8 +77,10 @@ resolves the promised export after validating the grant. The normal case
 enables the HTTP listener and checks `/status`. PID0 drains more than one
 pipe buffer of policy output during setup.
 Alice receives Stat and a writable Leaf. Bob can read Alice's value, but
-`Leaf.write` returns `PermissionDenied`. Neither user gets execution authority.
-An unknown key receives no session.
+`Leaf.write` returns `PermissionDenied`. In normal mode the policy receives
+the offer and withholds execution from both users. In general mode the same
+policy grants Runtime to Alice, withholds it from Bob and denies the Host
+principal. An unknown key receives no session.
 
 Invalid Wasm, missing configuration, failed policy setup and the wrong
 bootstrap interface all fail before readiness. Other cases trigger policy exit with status 42 or 0

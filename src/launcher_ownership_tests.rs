@@ -263,6 +263,124 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
         .await
 }
 
+// Observe the actual owner Cell's decisions inside the launcher. Neither
+// administrative ownership nor the offer is visible to the login client.
+#[tokio::test]
+#[ignore = "requires make owner-policy"]
+async fn owner_runtime_is_per_login_and_retires_with_the_epoch() -> capnp::Result<()> {
+    use authority::{auth_capnp, RegisteredPolicy, TerminalServer};
+    use libp2p::identity::Keypair;
+    use system_capnp::{auth_policy, membrane, stat};
+
+    struct Bootstrap(libp2p::PeerId);
+    impl stat::Server for Bootstrap {}
+    impl authority::GraftBuilder for Bootstrap {
+        fn build(
+            &self,
+            _: &EpochGuard,
+            mut result: membrane::graft_results::Builder<'_>,
+        ) -> capnp::Result<()> {
+            result.set_peer_id(&self.0.to_bytes());
+            result.set_stat(capnp_rpc::new_client(Bootstrap(self.0)));
+            Ok(())
+        }
+    }
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let key = Keypair::ed25519_from_bytes([1; 32]).unwrap();
+            let host = key.public().to_peer_id();
+            let (engine, _publisher) = runtime_engine().unwrap();
+            let (epoch, receiver) = tokio::sync::watch::channel(Epoch::zero());
+            let guard = EpochGuard {
+                issued_seq: 0,
+                receiver,
+            };
+            let root = create_runtime_client(
+                false,
+                guard.clone(),
+                engine.clone(),
+                None,
+                CachePolicy::Shared,
+                crate::services::test_filesystem_resources(),
+            );
+            let wasm = std::fs::read("target/owner-policy.wasm").expect("make owner-policy");
+            let executor = load(&root, &wasm).await;
+            let bootstrap = capnp_rpc::new_client(authority::MembraneServer::new(
+                guard.receiver.clone(),
+                Bootstrap(host),
+            ));
+            let process = spawn(&executor, &bootstrap, Policy::Omitted, false).await?;
+            let export = process.bootstrap_request().send().promise.await?;
+            let policy: auth_policy::Client = export.get()?.get_cap().get_as_capability()?;
+            let bytes = wat::parse_str(COMMAND).unwrap();
+            let mut sessions = Vec::new();
+
+            // Distinct ceilings expose accidental reuse of either login's Runtime.
+            for (lifetime, expected_exit) in [(None, 0), (Some(0), 1)] {
+                let issuer = ExecutionFactory::new(
+                    false,
+                    guard.clone(),
+                    engine.clone(),
+                    None,
+                    CachePolicy::Shared,
+                    crate::services::test_filesystem_resources(),
+                    None,
+                    OutboundRegistry::default(),
+                    ExecutionCeiling::general(FuelLimits {
+                        lifetime,
+                        ..Default::default()
+                    }),
+                );
+                let registration = RegisteredPolicy {
+                    policy: policy.clone(),
+                    issuer: Some(std::rc::Rc::new(issuer)),
+                };
+                let terminal: auth_capnp::terminal::Client<membrane::Owned> = capnp_rpc::new_client(
+                    TerminalServer::with_registered_policy(host, guard.clone(), registration)
+                        .single_use(),
+                );
+                let mut login = terminal.login_request();
+                login
+                    .get()
+                    .set_signer(authority::user_terminal_signer(&host, key.clone()));
+                let reply = login.send().promise.await?;
+                assert_eq!(reply.get()?.get_status()?, auth_capnp::LoginStatus::Granted);
+                sessions.push((reply.get()?.get_session()?, expected_exit));
+            }
+
+            // Graft after both logins so a shared mutable session would fail.
+            let mut retained = Vec::new();
+            for (session, expected_exit) in sessions {
+                let graft = session.graft_request().send().promise.await?;
+                let runtime = graft.get()?.get_runtime()?;
+                let loaded = load(&runtime, &bytes).await;
+                let limited = derive(&loaded, Some(1_000_000), None).await?;
+                let (child, observed) = launch(&limited, &guard, user(2)).await;
+                assert_eq!(observed.owner, Some(user(1)));
+                assert_eq!(exit_code(child).await, expected_exit);
+                retained.push((session, runtime, limited));
+            }
+            epoch.send_modify(|current| current.seq += 1);
+            for (session, runtime, executor) in retained {
+                let mut request = runtime.load_request();
+                request.get().set_wasm(&bytes);
+                for error in [
+                    session.graft_request().send().promise.await.err(),
+                    request.send().promise.await.err(),
+                    derive(&executor, None, None).await.err(),
+                ] {
+                    assert_eq!(
+                        authority::call_failure_code(&error.expect("grant survived retirement")),
+                        Some(authority::CallFailureCode::StaleEpoch)
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await
+}
+
 #[tokio::test]
 async fn independent_grants_share_compilation_and_preserve_attribution() {
     tokio::task::LocalSet::new()
