@@ -277,7 +277,8 @@ async fn strict_native_derivation_releases_intermediate_views() {
             let membrane = authority::membrane_client(guard.receiver.clone(), b"test");
             let image = Rc::new(ExecutorImage {
                 bytecode: Arc::new(wat::parse_str(COMMAND).unwrap()),
-                component: None,
+                component: tokio::sync::OnceCell::from(None),
+                compile_tx: None,
                 runtime_engine: engine,
                 wasm_debug: false,
                 guard,
@@ -366,7 +367,8 @@ async fn measure_spawn_after_one_and_one_hundred_derivations() {
             let root = capnp_rpc::new_client(ExecutorImpl {
                 image: Rc::new(ExecutorImage {
                     bytecode,
-                    component: Some(Arc::new(component)),
+                    component: tokio::sync::OnceCell::from(Some(Arc::new(component))),
+                    compile_tx: None,
                     runtime_engine: engine,
                     guard,
                     wasm_debug: false,

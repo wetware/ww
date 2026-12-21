@@ -190,6 +190,43 @@ impl system_capnp::auth_policy::Server for Policy {
 }
 
 #[tokio::test]
+async fn user_terminal_never_negotiates_the_legacy_service() {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::LocalSet::new().run_until(async {
+            let (mut server, mut dial, peer) = connected_controls().await;
+            let _legacy = server
+                .accept(libp2p::StreamProtocol::new("/ww/0.1.0/terminal"))
+                .unwrap();
+            let result = crate::user_terminal::open(&mut dial, peer).await;
+            assert!(
+                matches!(result, Err(libp2p_stream::OpenStreamError::UnsupportedProtocol(p))
+                if p.as_ref() == "/ww/0.2.0/terminal")
+            );
+        }),
+    )
+    .await
+    .expect("negotiation must fail without a fallback");
+}
+
+#[test]
+fn invalid_local_peer_id_does_not_reserve_the_user_terminal() {
+    let mut control = memory_swarm().behaviour().new_control();
+    let guard = EpochGuard::fixed(Epoch::zero());
+    let ready = Arc::new(authority::KernelReadyGate::new(guard.receiver.clone()));
+    let result = NetworkState::from_peer_id(vec![]).bind_user_terminal(
+        control.clone(),
+        guard,
+        ready,
+        Default::default(),
+    );
+    assert!(result.is_err());
+    assert!(control
+        .accept(libp2p::StreamProtocol::new(crate::user_terminal::PROTOCOL))
+        .is_ok());
+}
+
+#[tokio::test]
 async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
     use crate::user_terminal::PROTOCOL;
     use std::{cell::OnceCell, rc::Rc, sync::Arc};
@@ -200,12 +237,14 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
             let (server, mut dial, peer) = connected_controls().await;
             let network = NetworkState {
                 vat_budget: ConnectionBudget::new(2).unwrap(),
-                ..NetworkState::new()
+                ..NetworkState::from_peer_id(peer.to_bytes())
             };
             let (tx, rx) = watch::channel(Epoch::zero());
             let gate = authority::KernelReadyGate::new(rx.clone());
             let fixed = EpochGuard::fixed(Epoch::zero());
-            let (key, signer) = crate::graft::terminal_test_signer(fixed.clone());
+            let credential = libp2p::identity::Keypair::generate_ed25519();
+            let key = credential.public().try_into_ed25519().unwrap().to_bytes();
+            let signer = || authority::user_terminal_signer(&peer, credential.clone());
             let bind = |issued_seq| -> capnp::Result<_> {
                 let ready = Arc::new(gate.for_generation(issued_seq, true));
                 let policy = Rc::new(OnceCell::new());
@@ -262,16 +301,31 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
                 crate::stream_protocol("terminal").unwrap().as_ref(),
                 PROTOCOL
             );
+            assert!(crate::vat_protocol(PROTOCOL).is_err());
+            assert!(crate::stream_protocol(PROTOCOL).is_err());
             let protocol = libp2p::StreamProtocol::new(PROTOCOL);
             let (_early, early) = open_terminal(&mut dial, peer, protocol.clone()).await;
             assert_eq!(
-                login(&early, &signer).await.err().expect("unready").kind,
+                login(&early, &signer()).await.err().expect("unready").kind,
                 capnp::ErrorKind::Disconnected
             );
             ready.kernel_ready().unwrap();
             let (mut denied, command) =
                 open_terminal(&mut dial, peer, crate::vat_protocol(SERVICE).unwrap()).await;
-            assert!(login(&command, &signer).await.unwrap().is_none());
+            let (_, unrelated) = crate::graft::terminal_test_signer(fixed.clone());
+            assert!(login(&command, &unrelated).await.unwrap().is_none());
+            let _ = denied.shutdown_and_join().await.unwrap();
+            // Application vats still require the application signing domain.
+            let (mut denied, command) =
+                open_terminal(&mut dial, peer, crate::vat_protocol(SERVICE).unwrap()).await;
+            let mut request = command.login_request();
+            request.get().set_signer(signer());
+            let response = request.send().promise.await.unwrap();
+            assert_eq!(
+                response.get().unwrap().get_status().unwrap(),
+                auth_capnp::LoginStatus::InvalidProof
+            );
+            assert!(!response.get().unwrap().has_session());
             let _ = denied.shutdown_and_join().await.unwrap();
             let (mut command, session) = connect(&mut dial, peer, &command_signer).await.unwrap();
             session.graft_request().send().promise.await.unwrap();
@@ -280,18 +334,18 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
                 tokio::task::yield_now().await;
             }
             let (first, original) = open_terminal(&mut dial, peer, protocol.clone()).await;
-            let session = login(&original, &signer)
+            let session = login(&original, &signer())
                 .await
                 .unwrap()
                 .expect("login granted");
             session.graft_request().send().promise.await.unwrap();
-            assert!(login(&original, &signer).await.unwrap().is_none());
+            assert!(login(&original, &signer()).await.unwrap().is_none());
             let (second, fresh) = open_terminal(&mut dial, peer, protocol.clone()).await;
-            assert!(login(&fresh, &signer).await.unwrap().is_some());
+            assert!(login(&fresh, &signer()).await.unwrap().is_some());
             assert_eq!(network.vat_budget.active(), 2);
             let (_excess, excess) = open_terminal(&mut dial, peer, protocol.clone()).await;
             assert_eq!(
-                login(&excess, &signer)
+                login(&excess, &signer())
                     .await
                     .err()
                     .expect("at capacity")
@@ -315,7 +369,7 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
             // just as it does for EpochGuard::fixed.
             drop(tx);
             let (fixed_rpc, terminal) = open_terminal(&mut dial, peer, protocol).await;
-            assert!(login(&terminal, &signer).await.unwrap().is_some());
+            assert!(login(&terminal, &signer()).await.unwrap().is_some());
             assert_eq!(network.vat_budget.active(), 2);
             successor.shutdown().await.unwrap();
             let _ = fixed_rpc.await.unwrap();

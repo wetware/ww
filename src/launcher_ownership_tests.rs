@@ -1,12 +1,13 @@
 //! Trusted native provisioning. No login, public owner selector or policy Cell.
 use super::fuel_tests::{derive, exit_code, load, spawn, Policy, COMMAND};
+use super::issuance::{ExecutionCeiling, ExecutionFactory};
 use super::*;
 use crate::services::{CompilationService, Service};
-use authority::{Epoch, UserId};
+use authority::{Epoch, ExecutionIssuer, UserId};
 use cell::engine::runtime_engine;
 use std::cell::Cell;
 use std::time::Duration;
-use system_capnp::{executor, process};
+use system_capnp::{execution_offer, executor, process};
 
 pub(super) type Identity = (CellInstanceId, Option<UserId>, Option<CellInstanceId>);
 
@@ -40,7 +41,11 @@ pub(super) fn observe(
             instance_id: lifecycle.effects.instance_id(),
             parent_id: lifecycle.parent_id,
             owner: lifecycle.administrative_owner,
-            compiled: image.component.as_ref().map(|c| c.image_range()),
+            compiled: image
+                .component
+                .get()
+                .and_then(Option::as_ref)
+                .map(|c| c.image_range()),
             termination: lifecycle.kill_rx.clone(),
             cleanup,
             at_cleanup,
@@ -96,6 +101,20 @@ async fn launch(
     (process, launch)
 }
 
+async fn request_image(offer: &execution_offer::Client, bytes: &[u8]) -> executor::Client {
+    let mut request = offer.executor_request();
+    request.get().set_wasm(bytes);
+    request
+        .send()
+        .promise
+        .await
+        .unwrap()
+        .get()
+        .unwrap()
+        .get_executor()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn independent_grants_share_compilation_and_preserve_attribution() {
     tokio::task::LocalSet::new()
@@ -115,32 +134,45 @@ async fn independent_grants_share_compilation_and_preserve_attribution() {
                     issued_seq: 0,
                     receiver,
                 };
-                let issue = |owner: UserId, lifetime: Option<u64>| {
-                    create_runtime_client_with_options(
+                let factory = |ceiling| {
+                    ExecutionFactory::new(
                         false,
                         guard.clone(),
                         engine.clone(),
                         Some(tx.clone()),
                         policy,
                         crate::services::test_filesystem_resources(),
-                        RuntimeClientOptions {
-                            grant: ExecutionGrant {
-                                owner: Some(owner),
-                                limits: FuelLimits {
-                                    lifetime,
-                                    per_epoch: None,
-                                },
-                            },
-                            ..Default::default()
-                        },
+                        None,
+                        OutboundRegistry::default(),
+                        ceiling,
                     )
                 };
-                let restricted = issue(alice, Some(0));
-                let full = issue(alice, None);
-                // Give the service just its image-bound Executor.
-                let bound = load(&issue(service, None), &bytes).await;
-                let (root, other) = tokio::join!(load(&restricted, &bytes), load(&full, &bytes));
-                let reload = load(&restricted, &bytes).await;
+                // Two Runtime grants in a single attempt must still have distinct caches.
+                let general = factory(ExecutionCeiling::general(FuelLimits::default()));
+                let attempt = general.begin().unwrap();
+                let mut request = attempt.offer.runtime_request();
+                request.get().init_lifetime().set_restrict_to(0);
+                let response = request.send().promise.await.unwrap();
+                let restricted = response.get().unwrap().get_runtime().unwrap();
+                let response = attempt
+                    .offer
+                    .runtime_request()
+                    .send()
+                    .promise
+                    .await
+                    .unwrap();
+                let full = response.get().unwrap().get_runtime().unwrap();
+                attempt.seal().commit_for_test(alice, || Ok(())).unwrap();
+                // Warm the shared compiler before issuing the same bytes to the service.
+                let root = load(&restricted, &bytes).await;
+                let images = factory(ExecutionCeiling::images(
+                    [cell::routing_key::derive(&bytes)],
+                    FuelLimits::default(),
+                ));
+                let attempt = images.begin().unwrap();
+                let bound = request_image(&attempt.offer, &bytes).await;
+                attempt.seal().commit_for_test(service, || Ok(())).unwrap();
+                let (other, reload) = tokio::join!(load(&full, &bytes), load(&restricted, &bytes));
                 let ptr = |e: &executor::Client| e.client.hook.get_ptr();
                 assert_ne!(ptr(&root), ptr(&other));
                 assert_eq!(
@@ -524,6 +556,98 @@ mod delegation {
         }
     }
 
+    #[tokio::test]
+    async fn delegated_images_follow_only_their_own_commitment_across_rpc() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (engine, _publisher) = runtime_engine().unwrap();
+                let (epoch, receiver) = tokio::sync::watch::channel(Epoch::zero());
+                let bytes = wat::parse_str(COMMAND).unwrap();
+                let registry = OutboundRegistry::default();
+                let caller = registry.register().unwrap();
+                let factory = ExecutionFactory::new(
+                    false,
+                    EpochGuard {
+                        issued_seq: 0,
+                        receiver: receiver.clone(),
+                    },
+                    engine,
+                    None,
+                    CachePolicy::Shared,
+                    crate::services::test_filesystem_resources(),
+                    None,
+                    registry,
+                    ExecutionCeiling::images(
+                        [cell::routing_key::derive(&bytes)],
+                        FuelLimits::default(),
+                    ),
+                );
+                let alice = factory.begin().unwrap();
+                let service = factory.begin().unwrap();
+                let (retained, own) = tokio::join!(
+                    request_image(&alice.offer, &bytes),
+                    request_image(&service.offer, &bytes)
+                );
+                let grants = ServiceGrants {
+                    delegated: retained.clone(),
+                    own,
+                };
+                let bootstrap =
+                    capnp_rpc::new_client(authority::MembraneServer::new(receiver.clone(), grants));
+                let (host, guest) = tokio::io::duplex(4096);
+                let (read, write) = tokio::io::split(host);
+                let (mut server, _export) =
+                    graft::build_child_membrane_rpc_owned(read, write, bootstrap, caller.origin());
+                let mut dial = rpc::vat_dial::connect(guest.compat());
+                let grants = ServiceGrants::receive(&dial.bootstrap).await;
+                let child = authority::membrane_client(receiver, user(2).to_bytes());
+
+                // A sealed attempt and an open one both reject use without waiting for commit.
+                let commitment = alice.seal();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    for grant in [&retained, &grants.delegated, &grants.own] {
+                        assert!(spawn(grant, &child, Policy::Omitted, false).await.is_err());
+                        assert!(derive(grant, None, None).await.is_err());
+                    }
+                })
+                .await
+                .expect("pending execution must reject calls without waiting for commit");
+                drop(service);
+                commitment.commit_for_test(user(1), || Ok(())).unwrap();
+                assert!(spawn(&grants.own, &child, Policy::Omitted, false)
+                    .await
+                    .is_err());
+                // The same references now work locally and through the service's tagged ingress.
+                for (grant, parent) in [
+                    (&retained, None),
+                    (&grants.delegated, Some(caller.instance_id())),
+                ] {
+                    let view = if parent.is_some() {
+                        grant.clone()
+                    } else {
+                        derive(grant, None, None).await.unwrap()
+                    };
+                    let observed = observe_next();
+                    let process = spawn(&view, &child, Policy::Omitted, false).await.unwrap();
+                    let launch = observed.await.unwrap();
+                    assert_eq!(launch.owner, Some(user(1)));
+                    assert_eq!(launch.parent_id, parent);
+                    assert_eq!(exit_code(process).await, 0);
+                    assert_eq!(
+                        launch.at_cleanup.await.unwrap(),
+                        (launch.instance_id, Some(user(1)), parent)
+                    );
+                }
+                epoch.send_modify(|e| e.seq += 1);
+                for grant in [&retained, &grants.delegated] {
+                    assert!(spawn(grant, &child, Policy::Omitted, false).await.is_err());
+                }
+                let _ = dial.driver.shutdown_and_join().await.unwrap();
+                let _ = server.shutdown_and_join().await.unwrap();
+            })
+            .await;
+    }
+
     async fn spawn_from_view(
         view: &executor::Client,
         child: &system_capnp::membrane::Client,
@@ -838,4 +962,59 @@ mod delegation {
             })
             .await;
     }
+}
+
+#[tokio::test]
+async fn retirement_after_admission_rejects_the_pending_process_handoff() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (engine, mut scheduler) = runtime_engine().unwrap();
+            let (epoch, receiver) = tokio::sync::watch::channel(Epoch::zero());
+            let child = authority::membrane_client(receiver.clone(), b"child");
+            let fuel = FuelObserver::default();
+            let registry = OutboundRegistry::default();
+            let runtime = create_runtime_client_with_options(
+                false,
+                EpochGuard {
+                    issued_seq: 0,
+                    receiver,
+                },
+                engine,
+                None,
+                CachePolicy::Shared,
+                crate::services::test_filesystem_resources(),
+                RuntimeClientOptions {
+                    fuel_observer: Some(fuel.clone()),
+                    outbound_registry: registry.clone(),
+                    ..Default::default()
+                },
+            );
+            let root = load(&runtime, &wat::parse_str(COMMAND).unwrap()).await;
+            let parked = derive(&root, None, Some(10_000)).await.unwrap();
+            let observed = observe_next();
+            let pending = spawn(&parked, &child, Policy::Omitted, true);
+            tokio::pin!(pending);
+            tokio::select! {
+                _ = fuel.wait_for_suspension(1) => {}
+                _ = &mut pending => panic!("spawn did not park in component initialization"),
+            }
+            assert_eq!(registry.live_snapshots().len(), 1);
+            // Retire the Host grant before allowing guest initialization to finish.
+            epoch.send_modify(|current| current.seq += 1);
+            scheduler.tick();
+            let error = pending.await.err().expect("stale handoff");
+            assert_eq!(
+                authority::call_failure_code(&error),
+                Some(authority::CallFailureCode::StaleEpoch)
+            );
+            assert!(observed.await.is_err());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !registry.live_snapshots().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("stale handoff retained the child");
+        })
+        .await;
 }

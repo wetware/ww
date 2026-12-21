@@ -110,6 +110,10 @@ mod wire_type_id_tests {
             0xbb3b_119b_4827_a34e
         );
         assert_eq!(
+            <crate::system_capnp::execution_offer::Client as HasTypeId>::TYPE_ID,
+            0xe670_4a9f_ea0b_147e
+        );
+        assert_eq!(
             <crate::system_capnp::auth_policy::Client as HasTypeId>::TYPE_ID,
             0xb132_2fcb_32c1_3bc1
         );
@@ -149,14 +153,17 @@ mod wire_type_id_tests {
 }
 
 pub mod epoch;
+mod execution;
 pub mod issuer;
 mod kernel_ready;
 pub mod membrane;
 pub mod terminal;
+mod user_login;
 mod user_policy;
 
 pub use call_guard::{call_failure_code, stale_epoch_error, CallFailureCode};
 pub use epoch::{Epoch, EpochGuard};
+pub use execution::{ExecutionAttempt, ExecutionCommitment, ExecutionIssuer, PendingExecution};
 pub use issuer::{AuthorityServer, KeyMethodAuthorization, PolicyCompileError};
 pub use kernel_ready::{KernelReadyError, KernelReadyGate};
 pub use membrane::{get_extra, membrane_client, GraftBuilder, MembraneServer, NoExtension};
@@ -165,4 +172,5 @@ pub use terminal::{
     LocalPolicyFuture, SessionGrant, SessionTemplate, TerminalServer, DEFAULT_POLICY_TIMEOUT,
 };
 pub use user_id::{InvalidUserId, UserId};
+pub use user_login::{user_terminal_domain, user_terminal_signer, USER_TERMINAL_PROTOCOL};
 pub use user_policy::{InMemoryUsers, UserGrant};

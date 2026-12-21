@@ -12,6 +12,7 @@ def main():
     subprocess.run(['make', 'std', 'owner-policy'], cwd=root, check=True)
     cases = [
         'stock_auth::owner::rust_pid0_policy_owner_same_key',
+        'stock_auth::owner::rust_pid0_policy_requires_bound_proof',
         'stock_auth::owner::rust_pid0_policy_absent_disables_terminal',
     ]
     with isolated_kubo() as kubo:

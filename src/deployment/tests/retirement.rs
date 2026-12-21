@@ -9,33 +9,6 @@ use capnp::capability::Rc;
 use tokio::sync::Notify;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
-struct FixtureSigner(libp2p::identity::Keypair);
-
-impl auth_capnp::signer::Server for FixtureSigner {
-    async fn sign(
-        self: capnp::capability::Rc<Self>,
-        params: auth_capnp::signer::SignParams,
-        mut results: auth_capnp::signer::SignResults,
-    ) -> capnp::Result<()> {
-        let params = params.get()?;
-        let payload = [
-            params.get_nonce().to_be_bytes(),
-            params.get_epoch_seq().to_be_bytes(),
-        ]
-        .concat();
-        let domain = auth::SigningDomain::terminal_membrane();
-        let envelope = libp2p::core::SignedEnvelope::new(
-            &self.0,
-            domain.as_str().into(),
-            domain.payload_type().to_vec(),
-            payload,
-        )
-        .map_err(|e| capnp::Error::failed(e.to_string()))?;
-        results.get().set_sig(&envelope.into_protobuf_encoding());
-        Ok(())
-    }
-}
-
 struct Service;
 impl stat::Server for Service {
     async fn snapshot(
@@ -169,9 +142,13 @@ async fn exercise(stop: Stop) -> Result<()> {
     let entered = Rc::new(Notify::new());
     let release = Rc::new(Notify::new());
     let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let host = libp2p::identity::Keypair::generate_ed25519()
+        .public()
+        .to_peer_id();
     let user_id = UserId::from_public_key(&key.verifying_key()).unwrap();
     let terminal: auth_capnp::terminal::Client<membrane::Owned> =
         capnp_rpc::new_client(TerminalServer::with_user_policy(
+            host,
             EpochGuard {
                 issued_seq: 0,
                 receiver: epoch.clone(),
@@ -195,9 +172,10 @@ async fn exercise(stop: Stop) -> Result<()> {
         ));
     let login = || {
         let mut req = terminal.login_request();
-        req.get().set_signer(capnp_rpc::new_client(FixtureSigner(
+        req.get().set_signer(authority::user_terminal_signer(
+            &host,
             crate::keys::to_libp2p(&key).unwrap(),
-        )));
+        ));
         req.send().promise
     };
     release.notify_one();
