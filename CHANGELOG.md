@@ -402,6 +402,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fix Fast CI owner-policy startup timeouts by sharing compiled Wasmtime
+  components within the job. Keep a separate release-profile check that starts
+  each Host with an empty compilation cache.
+
 - Recover relay reservation capacity after a failed request or a closed relay
   listener. The Host can reserve a replacement without restarting.
 
