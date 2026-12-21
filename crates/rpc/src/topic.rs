@@ -30,6 +30,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::local_tasks;
 
+pub mod datagram;
+
 #[cfg(test)]
 mod tests;
 
@@ -65,8 +67,36 @@ struct State {
     stop: CancellationToken,
     workers: TaskTracker,
     registrations: RefCell<Vec<Weak<Registration>>>,
+    rate: PublicationRate,
+}
+
+// Separate instances for inbound and outbound admission. Charge only
+// after payload and capacity checks, before committing the publication.
+struct PublicationRate {
     start: Instant,
     window: Cell<(u64, usize)>,
+    limit: usize,
+}
+
+impl PublicationRate {
+    fn new(limit: usize) -> Self {
+        Self {
+            start: Instant::now(),
+            window: Cell::new((0, 0)),
+            limit,
+        }
+    }
+
+    fn admit(&self) -> capnp::Result<()> {
+        let now = self.start.elapsed().as_secs();
+        let (second, count) = self.window.get();
+        let used = if second == now { count } else { 0 };
+        if used >= self.limit {
+            return Err(Error::overloaded("Topic publication rate exceeded".into()));
+        }
+        self.window.set((now, used + 1));
+        Ok(())
+    }
 }
 
 /// Owner-side authority over one grant and all subscriptions made through it.
@@ -123,8 +153,7 @@ impl InMemoryTopic {
                 stop: local_tasks::shutdown_token(),
                 workers: TaskTracker::new(),
                 registrations: RefCell::default(),
-                start: Instant::now(),
-                window: Cell::new((0, 0)),
+                rate: PublicationRate::new(limits.publications_per_second),
             }),
         })
     }
@@ -228,13 +257,7 @@ impl publisher::Server for Grant {
         if data.len() > state.limits.payload_bytes {
             return Err(Error::failed("Topic payload too large".into()));
         }
-        let now = state.start.elapsed().as_secs();
-        let (second, count) = state.window.get();
-        let used = if second == now { count } else { 0 };
-        if used >= state.limits.publications_per_second {
-            return Err(Error::overloaded("Topic publication rate exceeded".into()));
-        }
-        state.window.set((now, used + 1));
+        state.rate.admit()?;
 
         // Copy once, only if needed. Each FIFO charges the full payload size.
         let mut shared = None;
@@ -323,6 +346,10 @@ impl Queue {
         {
             self.pop();
         }
+        self.push(msg);
+    }
+
+    fn push(&mut self, msg: Rc<[u8]>) {
         self.bytes += msg.len();
         self.messages.push_back(msg);
     }

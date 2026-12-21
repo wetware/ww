@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add a bounded in-memory `Topic(Datagram)` adapter with independent
+  ingress and egress limits. Only the Host supplies receive metadata.
+  Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Add shared native and guest bindings for IPv4 `SocketAddress`, `Datagram`
   and `CandidateSink`. The P3 fixture uses the shared schema. Stock discovery
   remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).

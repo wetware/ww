@@ -131,7 +131,6 @@ impl Link {
             }
             // Closing both sockets drops membership and queued kernel data.
             drop((socket, tx));
-            owner.egress.borrow_mut().clear();
             println!("CLOSED index={index} local={local}");
         });
         println!("JOIN index={index} source={source} group={group} ttl=1");
@@ -154,7 +153,7 @@ impl Link {
         // Keep the stop sender alive. Only the epoch change can wake the worker.
         self.worker.await.unwrap();
         assert!(self.host.scope.epoch.check().is_err());
-        assert!(self.host.scope.egress.borrow().is_empty());
+        assert!(self.host.scope.port.try_recv().is_err());
         self.host.retire().await;
     }
 }
@@ -163,13 +162,10 @@ async fn pump(scope: &Scope, socket: &UdpSocket, tx: &std::net::UdpSocket) -> io
     let mut data = [0; MAX_DATA];
     loop {
         tokio::select! {
-            _ = scope.ready.notified() => {
-                // Publication acknowledges the bounded outbox. Drain at most
-                // FIFO frames in this poll, with no retry on a failed send.
-                for (destination, bytes) in scope.egress.take() {
-                    if scope.check().is_err() { return Ok(()); }
-                    assert_eq!(tx.send_to(&bytes, destination)?, bytes.len());
-                }
+            outgoing = scope.port.recv() => {
+                let Ok((destination, bytes)) = outgoing else { return Ok(()) };
+                if scope.check().is_err() { return Ok(()); }
+                assert_eq!(tx.send_to(&bytes, destination)?, bytes.len());
             }
             result = socket.readable() => {
                 result?;

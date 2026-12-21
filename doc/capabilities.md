@@ -100,13 +100,39 @@ Each handle exposes only these operations on its own registration, even
 when the parent grant permits publication. The subscriber separately
 supplies a callback restricted to `Consumer.consume`.
 
-### Discovery bindings
+### Datagram delivery
 
 [`discovery.capnp`](../capnp/discovery.capnp) defines the receive type for
 `Topic(Datagram)`. A publisher supplies only bytes. The Host supplies the
 observed UDP source and payload to each consumer. `SocketAddress.ipv4`
 stores the first octet in the high byte. For example, `192.0.2.22` encodes
 as `0xc0000216`.
+
+[`rpc::topic::datagram::DatagramTopic`](../crates/rpc/src/topic/datagram.rs)
+runs on a Tokio `LocalSet`. A trusted owner fixes the destination and
+issues publish-only, subscribe-only or combined grants. Only the Host
+holds a `DatagramPort`. The Host must validate the interface, source,
+destination and truncation before calling `observe`.
+
+| Path | Admission and delivery |
+| --- | --- |
+| Host to Cell | A private `InMemoryTopic` publisher admits one frame per observation. Each registration charges six source bytes plus the payload. Overload evicts the oldest queued frames. |
+| Cell to Host | `publish` admits raw bytes to one FIFO shared by the scope's publishers. Reject excess bytes or messages without evicting accepted publications. The Host drains the FIFO with `recv` or `try_recv`. |
+
+`DatagramLimits` sets the raw payload limit in both directions. Each
+direction has its own fixed one-second admission window across all grants.
+A one-second interval crossing a boundary can admit twice the configured
+rate. A full outbox rejects calls before charging the rate. Empty
+publications still consume a slot. The adapter opens no sockets.
+
+Grant revocation ends that grant's subscriptions and rejects new calls.
+Accepted egress belongs to the scope. Owner release stops admission and
+requests cancellation. A tracked task discards pending egress on epoch
+retirement or executor shutdown and wakes waiting readers. Await
+`DatagramTopic::shutdown` to join that task and the delivery workers.
+The limits cover application queues and registrations. A dequeued
+publication belongs to the Host. RPC, allocator and Wasm memory are
+outside these limits.
 
 A separate `CandidateSink` grant accepts a binary PeerID and proposed TCP
 destination without requiring a previous datagram. The sink fixes the
