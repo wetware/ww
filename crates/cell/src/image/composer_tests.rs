@@ -1805,30 +1805,65 @@ async fn whiteout_charges_aggregate_manifest_and_composer_budgets() {
             "{error:#}"
         );
     }
-    let paths: Vec<_> = (0..128).map(|i| format!("/path-{i:03}")).collect();
+}
+
+#[tokio::test]
+async fn whiteout_path_limit_is_inclusive_across_layers() {
+    let mut memory = Memory::default();
+    let paths: Vec<_> = (0..65).map(|i| format!("/path-{i:03}")).collect();
     let paths: Vec<_> = paths.iter().map(String::as_str).collect();
-    let full = memory.whiteout(None, &paths);
-    compose_whiteout_layers(&memory, &[full]).await.unwrap();
-    let error = compose_whiteout_layers(&memory, &[full, delete])
+    let first = memory.whiteout(None, &paths[..64]);
+    let extra = memory.whiteout(None, &paths);
+    compose_whiteout_layers(&memory, &[first, first])
+        .await
+        .unwrap();
+    let error = compose_whiteout_layers(&memory, &[first, extra])
         .await
         .unwrap_err();
-    assert!(matches!(
+    assert_eq!(
         error.downcast_ref::<CompositionError>(),
-        Some(CompositionError::ResourceLimit(_))
-    ));
+        Some(&CompositionError::ResourceLimit(
+            "composition exceeds 128 whiteout paths"
+        ))
+    );
+}
 
-    let long_paths: Vec<_> = (0..10)
+#[tokio::test]
+async fn whiteout_byte_limit_is_inclusive_across_layers() {
+    let mut memory = Memory::default();
+    let paths: Vec<_> = (0..8)
         .map(|i| format!("/{i}{}", "x".repeat(4094)))
         .collect();
-    let long_paths: Vec<_> = long_paths.iter().map(String::as_str).collect();
-    let large = memory.whiteout(None, &long_paths);
-    let error = compose_whiteout_layers(&memory, &[large, large])
+    let originals: Vec<_> = paths.iter().map(String::as_str).collect();
+    let mut paths = originals.clone();
+    let full = memory.whiteout(None, &paths);
+    // Keep the last path above the same CBOR text length threshold after trimming.
+    let trim = memory.blocks[&full].len() - 32 * 1024;
+    paths[7] = &paths[7][..4096 - trim];
+    let half = memory.whiteout(None, &paths);
+    assert_eq!(memory.blocks[&half].len(), 32 * 1024);
+    compose_whiteout_layers(&memory, &[half, half])
+        .await
+        .unwrap();
+
+    paths[7] = &paths[7][..4096 - trim - 1];
+    let under = memory.whiteout(None, &paths);
+    assert_eq!(memory.blocks[&under].len(), 32 * 1024 - 1);
+    paths[7] = &originals[7][..4096 - trim + 1];
+    let over = memory.whiteout(None, &paths);
+    assert_eq!(memory.blocks[&over].len(), 32 * 1024 + 1);
+    compose_whiteout_layers(&memory, &[under, over])
+        .await
+        .unwrap();
+    let error = compose_whiteout_layers(&memory, &[half, over])
         .await
         .unwrap_err();
-    assert!(matches!(
+    assert_eq!(
         error.downcast_ref::<CompositionError>(),
-        Some(CompositionError::ResourceLimit(_))
-    ));
+        Some(&CompositionError::ResourceLimit(
+            "composition exceeds 64 KiB of whiteout manifests"
+        ))
+    );
 }
 
 #[tokio::test]

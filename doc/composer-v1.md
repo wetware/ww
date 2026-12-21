@@ -346,9 +346,8 @@ and their metadata. The current payload or a later layer can recreate the
 target without restoring the removed descendants. A sequence of deletion-only
 layers with no payload or ordinary root produces the canonical empty directory.
 
-Initial manifest allowances **proposed for review** are 64 KiB of descriptor
-bytes and 128 deletion paths per composition. Both apply in aggregate and count
-repeated descriptor applications. The existing 128 source-operation allowance
+The inclusive aggregate limits are 64 KiB of descriptor bytes and 128 deletion
+paths per composition. Both count repeated descriptor applications. The existing 128 source-operation allowance
 still applies. Each descriptor application charges one node and its fetched
 bytes. Validated path components, deletion traversal and copied directory entries
 charge the existing work limit. Generated intermediate blocks charge the existing
