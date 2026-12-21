@@ -15,6 +15,10 @@ use ww::{
     system_capnp::{executor, runtime},
 };
 
+#[path = "capacity.rs"]
+mod capacity;
+pub(super) use capacity::Pool;
+
 #[path = "delegation.rs"]
 mod delegation;
 
@@ -47,6 +51,7 @@ impl Role {
 pub(super) struct Generation {
     binding: Rc<Binding>,
     runtime: runtime::Client,
+    pool: Pool,
 }
 
 // Propagate the original observation, never Runtime or a resampled epoch.
@@ -58,6 +63,7 @@ struct Binding {
 
 impl Generation {
     pub(super) fn bind(
+        pool: &Pool,
         mut receiver: watch::Receiver<Epoch>,
         descriptor: Cid,
         engine: RuntimeEngine,
@@ -85,6 +91,7 @@ impl Generation {
             crate::support::filesystem_resources(),
         );
         let generation = Self {
+            pool: pool.clone(),
             binding: Rc::new(Binding {
                 guard,
                 root,

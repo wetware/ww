@@ -16,6 +16,8 @@ use ww::{
     system_capnp::{byte_stream, executor, membrane as grants, process},
 };
 
+#[path = "capacity_tests.rs"]
+mod capacity_tests;
 #[path = "spawn_tests.rs"]
 mod spawn_tests;
 #[path = "supervision.rs"]
@@ -88,6 +90,18 @@ impl GraftBuilder for DriverGraft {
 }
 
 impl Admitted<'_> {
+    fn begin(&self) -> capnp::Result<Rc<Trace>> {
+        let generation = self.grant.generation;
+        let _live = generation.binding.current()?;
+        let tickets = generation
+            .pool
+            .reserve(generation.binding.guard.issued_seq, self.grant.roles)?;
+        Ok(Rc::new(Trace {
+            build: Rc::new(Build::new(tickets)),
+            ..Trace::default()
+        }))
+    }
+
     fn driver_graft(&self, trace: &Rc<Trace>) -> Result<grants::Client> {
         let binding = &self.grant.generation.binding;
         let _live = binding.live()?;
@@ -124,6 +138,11 @@ impl Admitted<'_> {
         close_stdout: bool,
     ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
         let binding = &self.grant.generation.binding;
+        binding
+            .check()
+            .inspect_err(|_| trace.build.stop(Cause::Retired))?;
+        let driver = trace.build.claim(Role::Driver)?;
+        let caller = trace.build.requester();
         let mut request = self.driver.spawn_request();
         request.get().set_pipe_stderr(true);
         request.get().set_membrane(self.driver_graft(trace)?);
@@ -142,14 +161,14 @@ impl Admitted<'_> {
         if let Some(retire) = trace.before_driver.take() {
             retire();
         }
-        let caller = trace.build.requester();
         let driver = trace
-            .dispatch(binding, Role::Driver, cid, request, std::convert::identity)
+            .dispatch(binding, driver, cid, request, std::convert::identity)
             .await?;
         let result = pipes::transfer(driver, input, close_stdout).await;
         if !matches!(result, Ok((0, _, _))) {
             trace.build.stop(Cause::DriverFailed);
         }
+        trace.build.close();
         caller.complete();
         Ok(result?)
     }
@@ -204,6 +223,7 @@ impl executor::Server for Stage {
         mut results: executor::SpawnResults,
     ) -> capnp::Result<()> {
         self.binding.check()?;
+        let ticket = self.trace.build.claim(self.role)?;
         let child = params.get()?.get_membrane()?;
         for _ in 0..2 {
             let reply = child.graft_request().send().promise.await?;
@@ -221,7 +241,7 @@ impl executor::Server for Stage {
             retire();
         }
         self.trace
-            .dispatch(&self.binding, self.role, cid, request, |process| {
+            .dispatch(&self.binding, ticket, cid, request, |process| {
                 self.trace.children.borrow_mut().push(child);
                 results.get().set_process(process);
             })
