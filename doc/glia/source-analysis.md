@@ -101,12 +101,15 @@ subtracts the prefix with checked arithmetic and compares the complete ID.
 unused entries. Neither lookup allocates. Numeric indices, spelling and
 missing source facts cannot establish external ownership.
 
-Before integration the [checked IR provider](../../glia/frontend/src/ir/build.rs)
-must consult this registry. Verify both the full ID and graph origin before
-reporting `Unsupported` for references or aliases, even unused ones.
-Unregistered missing facts, stale IDs and origin mismatches must remain
-`InconsistentAnalysis`. Production provider wiring and the negative regression
-belong to the lowering workspace.
+The [checked IR builder](../../glia/frontend/src/ir/build.rs) validates
+each reference and immediate alias target, including unused aliases.
+It checks the graph handle and the source binder's revision and span.
+When no source binding matches, only a registered projection with the
+same full ID and graph origin yields `Unsupported`. An unexplained gap,
+stale ID or origin mismatch yields `InconsistentAnalysis`.
+The [guard tests](../../glia/frontend/src/ir/external_tests.rs) cover
+both outcomes. The [frontend Cell](../../glia/frontend-cell/src/lib.rs)
+still selects an empty prelude.
 
 ## Ordered products (2d.6a.2)
 
@@ -146,8 +149,7 @@ It defers more permissive nonexpansive lets and variance-based generalization.
 The checked IR still rejects product construction as `Unsupported`.
 Static occurrences establish checker order. Product lowering must separately
 demonstrate once-only evaluation, observable order and suppression of the
-right field after an escaping failure. Projections and the external-reference
-guard remain separate.
+right field after an escaping failure.
 
 ## Staged calls
 
@@ -1056,10 +1058,13 @@ a source alias used at two types. Under both planners, two unused slots
 added four work units to `core_wat` (126 to 130 and 465 to 469).
 Neither program references a projection.
 
-Against `9f4a2ae4`, all 631 historical Cell cases preserved outcomes and
-peak requested bytes. The 98 graph and 56 retention comparisons preserved
-work and counters. Across the 631 cases, 46 grew by one page and fuel
-lower bounds changed by −0.67% to +0.50%. The shared probe including tests
-grew from 462,181 to 479,602 bytes. The production frontend Cell grew from
-296,915 to 297,614 bytes with its existing selection unchanged. These
-figures do not qualify production execution of products or projections.
+At `6794efc3`, all 631 historical Cell cases from `9f4a2ae4` preserved
+outcomes and peak requested bytes. The 98 graph and 56 retention
+comparisons preserved work and counters. Forty-six cases used one more
+page. Fuel lower bounds changed by −0.67% to +0.50%. The shared probe
+including tests grew from 462,181 to 479,602 bytes. The production
+frontend Cell grew from 296,915 to 297,614 bytes. Connecting the guard
+at `0fe9ea01` brought the frontend to 297,766 bytes with the same empty
+prelude. All 795 ordinary probe cases preserved outcomes, peak requested
+memory, pages and fuel lower bounds relative to `6794efc3`. These
+measurements do not qualify production execution of products or projections.

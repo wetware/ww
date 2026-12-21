@@ -132,11 +132,11 @@ without invoking the function.
 
 Source binding lookup rejects external identities. Resolve projection
 identity through `Analysis::projection`. An index alone cannot
-establish ownership. Before 2d.6b integrates, Belmopan owns the
-[checked IR guard](../../glia/frontend/src/ir/build.rs) for external
-references and alias targets. Unsupported projections must reach
-`Unsupported` before any source-local indexing, including an unused
-`let pick = Pair::first` in a program with no pair expressions.
+establish ownership. The [checked IR guard](../../glia/frontend/src/ir/build.rs)
+checks references and immediate alias targets against the graph origin.
+It rejects registered projections as `Unsupported` before source-local
+indexing, even for an unused `let pick = Pair::first` with no pair
+expressions. An unregistered missing source fact yields `InconsistentAnalysis`.
 
 ## Checkpoint 2a qualification limits
 
