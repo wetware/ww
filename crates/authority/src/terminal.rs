@@ -1220,7 +1220,7 @@ mod tests {
             let p = pry!(params.get());
             let nonce = p.get_nonce();
             let epoch_seq = p.get_epoch_seq();
-            let domain = SigningDomain::terminal_membrane();
+            let domain = crate::user_terminal_domain(&user::host());
 
             // Sign correctly with the epoch_seq the Terminal sent.
             let mut payload = Vec::with_capacity(16);
@@ -1255,6 +1255,7 @@ mod tests {
                 let (tx, rx) = watch::channel(test_epoch(1));
                 let terminal: auth_capnp::terminal::Client<system_capnp::membrane::Owned> =
                     capnp_rpc::new_client(TerminalServer::with_user_policy(
+                        user::host(),
                         crate::EpochGuard {
                             issued_seq: 1,
                             receiver: rx.clone(),

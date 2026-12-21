@@ -221,6 +221,42 @@ wraps the canonical bytes in its `bytes` field. Native code validates the
 field with `UserId::from_bytes`. A future text format could use unpadded
 lowercase base32 with a multibase prefix (80 characters total).
 
+### User Terminal login
+
+The client authenticates the pinned Host PeerID and opens only
+`/ww/0.2.0/terminal` before presenting a single-use `Signer`. A local client
+derives the pin from the public key of the persistent Host identity.
+The same principal can use that identity or a separate login credential.
+The client uses a fresh transport identity in either case.
+
+The client derives the signing domain from the verified pin. The Host
+derives the expected domain from its own local PeerID. Both use the
+reserved service identifier. Neither takes the destination from the
+challenge, login credential or policy.
+
+| Field | Encoding |
+|---|---|
+| `peer-hex` | Lowercase hex of the canonical binary `PeerId::to_bytes()`, including the multihash prefix |
+| Domain | `ww-user-login/ww/0.2.0/terminal/peer/<peer-hex>` |
+| Payload type | `/<domain>/challenge` |
+| Payload | `uint64_be(nonce) || uint64_be(epochSeq)` (exactly 16 bytes) |
+
+Use the existing libp2p `SignedEnvelope` framing. Sign the domain,
+payload type and payload in order, each prefixed by its unsigned varint
+byte length. Return the protobuf envelope in `Signer.sign`. The
+[golden vectors](../crates/authority/src/user_login.rs) include both the
+signing input and complete envelope.
+
+Terminal verifies the signature, payload type and exact challenge before
+policy lookup. It checks the epoch again at grant commit. A proof binds
+the Host and service. It contains no transport connection identifier or
+channel binding. Each new login requires a fresh proof.
+
+An unsupported protocol ends negotiation before signer presentation.
+Neither side falls back to `/ww/0.1.0/terminal` or the application domain.
+Application vats and the command service retain their existing protocols
+and signing domains.
+
 ### Trusted policy boundary
 
 `Terminal.login` accepts a `Signer`. Terminal verifies the challenge
@@ -319,7 +355,7 @@ generation before and after the call and again at readiness. A repeated
 graft cannot replace the registered policy. PID0 owns the policy Process
 and must exit if the Process fails. Deployment then retires the generation.
 
-The Host reserves `/ww/0.1.0/terminal` for this generation and admits logins
+The Host reserves `/ww/0.2.0/terminal` for this generation and admits logins
 only after readiness. Each stream receives a single-use Terminal.
 PID0 can publish the command service during initialization. When the FHS
 selects a policy, the command listener also waits for readiness before

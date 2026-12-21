@@ -17,6 +17,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Stock Terminal and PID0 do not enable issuance yet
   ([#926](https://github.com/wetware/ww/issues/926)).
 
+- Bind user login proofs to the pinned Host PeerID and the reserved
+  `/ww/0.2.0/terminal` service. Upgrade user Terminal clients and Hosts
+  together. There is no fallback. Application and command authentication
+  stay unchanged ([#925](https://github.com/wetware/ww/issues/925)).
+
 - Add a personal owner policy for explicit development mounts. Stock PID0
   can admit the Host principal through the user Terminal using the existing
   identity. The session omits node signing, registration and execution.
