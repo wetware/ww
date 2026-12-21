@@ -32,7 +32,14 @@ the following three production cases for [#1075](https://github.com/wetware/ww/i
 | --- | --- |
 | `fanout_and_overload` | Two subscribers register before publication. A third receives `Overloaded`. The server rejects a five-byte message from a publish-only Cell, then admits seven four-byte messages. The healthy Cell sees 0 through 6. The stalled Cell holds 0 in flight and retains 5 and 6 within eight queued bytes. The healthy Cell receives 7 after the stalled Cell cancels twice. Releasing the last handle destroys the healthy callback. |
 | `grants_and_recursive_attenuation` | Name-only access permits neither publication nor subscription. No Router or platform capabilities are present. A relay returns a combined reference under a narrower policy. Only publication succeeds through the pipeline, resolved reference and forwarded grant in a second Cell. Revoking the grant preserves sibling grants. A same-name combined grant in another scope survives epoch retirement. |
-| `lifecycle_and_capacity_recovery` | One Cell retains its slot while the other slot cycles through idle revocation, blocked cancellation, blocked revocation, Cell exit and forced termination. Replacement subscriptions succeed before further publication. Epoch retirement releases both callbacks and rejects stale calls. |
+| `lifecycle_and_capacity_recovery` | One Cell retains its slot while the other slot cycles through idle revocation, blocked cancellation, blocked revocation, Cell exit, forced termination and callback failure. Replacement subscriptions succeed before further publication. Epoch retirement releases both callbacks and rejects stale calls. |
+
+The production Cells start two waits before signalling readiness. One
+uses a promise pipeline. The other uses the resolved handle. Both settle
+on cancellation, final release, callback failure, revocation, epoch
+retirement and owner shutdown. The Cells repeat waits on retained handles
+and check the [RPC outcomes](../../../doc/capabilities.md#observing-termination).
+A publish-only delegate cannot gain wait authority by casting its grant.
 
 The lifecycle checks observe guest callback destruction while the Cell
 is live, settlement of nested RPCs, reuse of registration capacity and
@@ -196,7 +203,7 @@ require the denial marker and method key. Revocation checks require
 **Enforcement.** The existing `membrane_with_guarded_handoff` preserves
 restrictions on results and handoffs. The outbound policy does not narrow
 a caller-supplied callback. The Cell wraps its callback with a consume-only
-policy. The server separately wraps each returned handle with a cancel-only
+policy. The experimental server wraps each returned handle with a cancel-only
 policy because a combined parent grant permits more methods. The tests
 count cancellation calls before the server checks whether the handle is
 still active. A revoked call must never reach that check. The Cells

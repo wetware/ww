@@ -94,11 +94,11 @@ interface. All instantiations of a generic interface share method keys.
 Enforce separate grants on separate references, even when the receive types
 differ. Casting a client changes the Rust type and preserves the grant.
 
-Allow `Subscription.cancel` through the recursive policy on a subscribe grant
-so both pipelined and resolved handles work. Restrict each returned handle
-to `cancel` on its own registration, even when the parent grant permits
-publication. The subscriber separately supplies a callback restricted to
-`Consumer.consume`.
+Allow `Subscription.cancel` and `Subscription.wait` through the recursive
+policy on a subscribe grant so both pipelined and resolved handles work.
+Each handle exposes only these operations on its own registration, even
+when the parent grant permits publication. The subscriber separately
+supplies a callback restricted to `Consumer.consume`.
 
 ### Publication
 
@@ -131,6 +131,32 @@ must remove affected registrations, discard queued messages, wake idle or
 blocked workers and release pending delivery work. A callback already in
 progress may finish. Its completion cannot restart delivery.
 
+### Observing termination
+
+`Subscription.wait() -> ()` observes closure of one registration. A pending
+wait retains only a receiver for the result. Keep a separate handle to stay
+subscribed. Dropping a wait does not cancel the subscription. Concurrent
+waiters receive the same outcome. Later calls through a valid handle read
+that outcome again, even after another `cancel()`.
+
+| Event | Result for a pending wait |
+| --- | --- |
+| Cancellation or final reference release | Success |
+| Consumer disconnect reported by RPC | `Disconnected` |
+| Other callback error | `Failed` |
+| Grant revocation or shutdown | `TargetRevoked` |
+| Epoch retirement | `StaleEpoch` |
+
+The first closure records the result after removing the registration and
+discarding queued messages. The server retains a fixed-size outcome and
+omits consumer diagnostics. New calls still pass through the membrane.
+A revoked or stale handle cannot recover an earlier result.
+
+A wait can complete before the worker exits or an outstanding callback
+finishes. It gives no delivery receipt. A caller that loses its own
+connection might receive a transport error without learning the outcome.
+There is no automatic resubscription.
+
 ### In-memory limits and ownership
 
 The owner supplies `TopicLimits` for one instance. All grants on that
@@ -152,7 +178,12 @@ including workers still exiting after cancellation or revocation.
 | Queued messages, including empty messages | `N × queue_messages` |
 | Queued payload bytes | `N × queue_bytes` |
 | Outstanding callback waits | `N` |
+| Pending `Subscription.wait` observers on active registrations | `16 × N` |
 | Payload bytes in outstanding callbacks | `N × payload_bytes` |
+
+The provisional limit is 16 pending waits per registration across aliases.
+Additional waits return `Overloaded`. A slot becomes available when the
+server drops a pending wait. Completed registrations need no waiter slots.
 
 The server shares one payload copy among receiving FIFOs. Each FIFO charges
 the full length and evicts its oldest queued messages until both limits

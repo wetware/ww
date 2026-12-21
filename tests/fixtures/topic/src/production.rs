@@ -10,7 +10,7 @@ use membrane::{call_failure_code, membrane_with_guarded_handoff, CallFailureCode
 use std::rc::Rc;
 use system::{
     system_capnp::membrane::Client as Membrane,
-    topic_capnp::{consumer, payload, publisher, subscriber, topic},
+    topic_capnp::{consumer, payload, publisher, subscriber, subscription, topic},
 };
 
 type Topic = topic::Client<payload::Owned>;
@@ -152,8 +152,14 @@ async fn listen(grant: Topic, control: control::Client, role: &str) -> capnp::Re
         assert_eq!(err.kind, capnp::ErrorKind::Overloaded, "{err}");
         return Ok(());
     }
-    let mut handle = Some({
+    let (handle, mut observations) = {
         let pending = request.send();
+        let first = pending
+            .pipeline
+            .get_subscription()
+            .wait_request()
+            .send()
+            .promise;
         let forbidden = pending
             .pipeline
             .get_subscription()
@@ -166,9 +172,15 @@ async fn listen(grant: Topic, control: control::Client, role: &str) -> capnp::Re
             key(publisher::Client::publish_request),
         );
         let handle = response.get()?.get_subscription()?;
+        let second = handle.wait_request().send().promise;
+        // A later round trip through this handle precedes the ready barrier.
         deny_subscribe(&handle.clone().cast_to()).await;
-        handle
-    });
+        (handle, vec![first, second])
+    };
+    for observation in &mut observations {
+        assert!(futures::poll!(observation).is_pending());
+    }
+    let mut handle = Some(handle);
     if role == "prod-combined" {
         publish(&grant, &[9; 4]).await?;
     }
@@ -182,15 +194,29 @@ async fn listen(grant: Topic, control: control::Client, role: &str) -> capnp::Re
             .get_command()?;
         match command {
             Command::Cancel => {
-                handle
-                    .as_ref()
-                    .unwrap()
-                    .cancel_request()
-                    .send()
-                    .promise
-                    .await?;
+                let handle = handle.as_ref().unwrap();
+                handle.cancel_request().send().promise.await?;
+                for observation in observations.drain(..) {
+                    observation.await?;
+                }
+                handle.wait_request().send().promise.await?;
             }
-            Command::DropLast => drop(handle.take().unwrap()),
+            Command::DropLast => {
+                drop(handle.take().unwrap());
+                for observation in observations.drain(..) {
+                    observation.await?;
+                }
+            }
+            Command::CheckFailed => {
+                let handle = handle.as_ref().unwrap();
+                observations.push(handle.wait_request().send().promise);
+                for observation in observations.drain(..) {
+                    let err = observation.await.err().expect("expected callback failure");
+                    assert_eq!(err.kind, capnp::ErrorKind::Failed);
+                    assert!(err.to_string().contains("Topic callback failed"), "{err}");
+                }
+                handle.cancel_request().send().promise.await?;
+            }
             Command::CheckReleased => assert!((&mut released).await.is_err()),
             Command::CheckRevoked | Command::CheckStale => {
                 let expected = if command == Command::CheckRevoked {
@@ -198,16 +224,12 @@ async fn listen(grant: Topic, control: control::Client, role: &str) -> capnp::Re
                 } else {
                     CallFailureCode::StaleEpoch
                 };
-                rejected(
-                    handle
-                        .as_ref()
-                        .unwrap()
-                        .cancel_request()
-                        .send()
-                        .promise
-                        .await,
-                    expected,
-                );
+                let handle = handle.as_ref().unwrap();
+                observations.push(handle.wait_request().send().promise);
+                for observation in observations.drain(..) {
+                    rejected(observation.await, expected);
+                }
+                rejected(handle.cancel_request().send().promise.await, expected);
                 rejected(
                     subscriber.subscribe_request().send().promise.await,
                     expected,
@@ -243,6 +265,18 @@ pub(super) async fn run(membrane: Membrane, role: &str) -> capnp::Result<()> {
         );
     } else {
         deny_name(&grant).await;
+    }
+    if matches!(role, "prod-name" | "prod-publisher" | "prod-delegate") {
+        denied(
+            grant
+                .clone()
+                .cast_to::<subscription::Client>()
+                .wait_request()
+                .send()
+                .promise
+                .await,
+            key(subscription::Client::wait_request),
+        );
     }
     match role {
         "prod-name" => {

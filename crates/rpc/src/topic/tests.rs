@@ -43,6 +43,23 @@ async fn cancel(handle: &subscription::Client) -> capnp::Result<()> {
     Ok(())
 }
 
+fn wait(handle: &subscription::Client) -> LocalBoxFuture<'static, capnp::Result<()>> {
+    handle
+        .wait_request()
+        .send()
+        .promise
+        .map(|result| result.map(drop))
+        .boxed_local()
+}
+
+// Drive local dispatch before triggering the event. An unpolled request
+// could still own its target and observe only a later membrane rejection.
+async fn pending_wait(handle: &subscription::Client) -> LocalBoxFuture<'static, capnp::Result<()>> {
+    let mut observation = wait(handle);
+    assert!(futures::poll!(&mut observation).is_pending());
+    observation
+}
+
 type Subscriber = subscriber::Client<payload::Owned>;
 type Completion = Shared<LocalBoxFuture<'static, capnp::Result<()>>>;
 type Reply = oneshot::Sender<capnp::Result<()>>;
@@ -355,6 +372,86 @@ async fn stalled_callback_only_evicts_its_own_oldest_queued_payloads() {
 }
 
 #[tokio::test]
+async fn waits_are_bounded_and_observe_only_their_registration() {
+    run(async {
+        let owner = topic();
+        let (subscriber, _) = owner.subscriber();
+        let mut listener = Listener::new(&subscriber).await?;
+        let sibling = Listener::new(&subscriber).await?;
+        let policy = MethodProfile::new()
+            .allow_method(subscription::Client::wait_request)
+            .unwrap()
+            .build();
+        let observer = membrane_with_guarded_handoff(sibling.handle.clone(), Rc::new(policy));
+        let mut sibling_wait = pending_wait(&observer).await;
+        let error = cancel(&observer).await.unwrap_err();
+        assert_eq!(
+            call_failure_code(&error),
+            Some(CallFailureCode::PermissionDenied)
+        );
+        drop(observer);
+        let mut waits = Vec::new();
+        for _ in 0..MAX_PENDING_WAITS {
+            waits.push(pending_wait(&listener.handle).await);
+        }
+        let error = wait(&listener.handle).await.unwrap_err();
+        assert_eq!(error.kind, capnp::ErrorKind::Overloaded);
+        drop(waits.pop().unwrap());
+        waits.push(pending_wait(&listener.handle).await);
+        publish(&owner.publisher().0, b"live").await?;
+        listener.ack(b"live").await;
+        for observation in &mut waits {
+            assert!(futures::poll!(observation).is_pending());
+        }
+        cancel(&listener.handle).await?;
+        // Repeated reads bypass the pending limit even before earlier
+        // observers poll their completed results.
+        wait(&listener.handle).await?;
+        cancel(&listener.handle).await?;
+        for observation in waits {
+            observation.await?;
+        }
+        assert!(futures::poll!(&mut sibling_wait).is_pending());
+        drop(sibling.handle);
+        sibling_wait.await?;
+        owner.shutdown().await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn callback_failure_is_stable_across_waits_and_later_cancellation() {
+    run(async {
+        let owner = topic();
+        let (subscriber, _) = owner.subscriber();
+        for kind in [capnp::ErrorKind::Failed, capnp::ErrorKind::Disconnected] {
+            let mut listener = Listener::new(&subscriber).await?;
+            let first = pending_wait(&listener.handle).await;
+            let second = pending_wait(&listener.handle).await;
+            publish(&owner.publisher().0, b"fail").await?;
+            let mut error = membrane::revoked_error("private callback diagnostic");
+            error.kind = kind;
+            listener.next(b"fail").await.send(Err(error)).unwrap();
+            let failure = first.await.unwrap_err();
+            assert_eq!(failure.kind, kind);
+            assert_eq!(call_failure_code(&failure), None);
+            assert!(!failure.to_string().contains("private"));
+            cancel(&listener.handle).await?;
+            for observation in [second, wait(&listener.handle)] {
+                let repeated = observation.await.unwrap_err();
+                assert_eq!(repeated.kind, kind);
+                assert_eq!(failure.to_string(), repeated.to_string());
+            }
+            listener.closed().await;
+            empty(&owner.state);
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn cancellation_discards_the_queue_before_late_completion() {
     run(async {
         let owner = topic();
@@ -407,7 +504,17 @@ async fn revocation_wakes_idle_and_blocked_workers_without_another_call() {
         let entry = owner.state.registrations.borrow()[1].upgrade().unwrap();
         entry.idle.notified().await;
         drop(entry);
+        let waits = [
+            pending_wait(&idle.handle).await,
+            pending_wait(&blocked.handle).await,
+        ];
         revoke.revoke();
+        for observation in waits {
+            assert_eq!(
+                call_failure_code(&observation.await.unwrap_err()),
+                Some(CallFailureCode::TargetRevoked)
+            );
+        }
         pending.closed().await;
         idle.closed().await;
         blocked.closed().await;
@@ -451,7 +558,11 @@ async fn final_handle_release_and_epoch_retirement_interrupt_delivery() {
         tx.send_modify(|current| current.head.push(1));
         publish(&publisher, b"one").await?;
         let (_, mut pending) = first.events.recv().await.unwrap();
+        let first_wait = pending_wait(&retained).await;
+        let second_wait = pending_wait(&retained).await;
         drop(retained);
+        first_wait.await?;
+        second_wait.await?;
         pending.closed().await;
         assert!(first.events.recv().await.is_none());
         empty(&owner.state);
@@ -462,7 +573,12 @@ async fn final_handle_release_and_epoch_retirement_interrupt_delivery() {
         idle.ack(b"one").await;
         publish(&publisher, b"two").await?;
         idle.ack(b"two").await;
+        let observation = pending_wait(&blocked.handle).await;
         tx.send_modify(|current| current.seq += 1);
+        assert_eq!(
+            call_failure_code(&observation.await.unwrap_err()),
+            Some(CallFailureCode::StaleEpoch)
+        );
         pending.closed().await;
         blocked.closed().await;
         idle.closed().await;
@@ -546,9 +662,11 @@ async fn pipelined_cancel_only_stops_its_own_registration() {
             observe: Cell::new(None),
         }));
         let pending = call.send();
+        let observation = pending.pipeline.get_subscription().wait_request().send();
         let first = pending.pipeline.get_subscription().cancel_request().send();
         let response = pending.promise.await?;
         first.promise.await?;
+        observation.promise.await?;
         let handle = response.get()?.get_subscription()?;
         cancel(&handle).await?;
         assert!(rx.recv().await.is_none());
@@ -589,6 +707,7 @@ async fn owner_and_executor_shutdown_release_blocked_work_with_live_clients() {
                 let q = entry.queue.borrow();
                 Rc::downgrade(&q.messages[0])
             };
+            let observation = pending_wait(&blocked.handle).await;
             match stop {
                 Stop::Drop => drop(owner),
                 Stop::Shutdown => {
@@ -602,6 +721,10 @@ async fn owner_and_executor_shutdown_release_blocked_work_with_live_clients() {
                     drop(owner);
                 }
             }
+            assert_eq!(
+                call_failure_code(&observation.await.unwrap_err()),
+                Some(CallFailureCode::TargetRevoked)
+            );
             pending.closed().await;
             blocked.closed().await;
             assert!(lane.upgrade().is_none());

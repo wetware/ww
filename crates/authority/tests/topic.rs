@@ -31,6 +31,17 @@ fn methods<T: Owned + 'static>() -> [MethodKey; 5] {
 
 #[test]
 fn method_keys_identify_declaring_interfaces_across_instantiations() {
+    let wait = MethodProfile::new()
+        .allow_method(subscription::Client::wait_request)
+        .unwrap();
+    let guest_wait = MethodProfile::new()
+        .allow_method(guest::subscription::Client::wait_request)
+        .unwrap();
+    assert_eq!(
+        wait.method_keys(),
+        [MethodKey::new(subscription::Client::TYPE_ID, 1)]
+    );
+    assert_eq!(guest_wait.method_keys(), wait.method_keys());
     let keys = methods::<native::payload::Owned>();
     assert_eq!(keys, methods::<authority::system_capnp::node_stat::Owned>());
     assert_eq!(

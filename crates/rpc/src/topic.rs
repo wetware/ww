@@ -15,17 +15,26 @@ use authority::{
     topic_capnp::{consumer, payload, publisher, subscriber, subscription, topic},
     EpochGuard,
 };
-use capnp::{capability::FromClientHook, Error};
+use capnp::{
+    capability::{FromClientHook, Promise},
+    Error,
+};
 use membrane::{
     membrane_with_guarded_handoff, Allowlist, CallGuard, GuardedPolicy, MethodKey, MethodProfile,
 };
-use tokio::{sync::Notify, time::Instant};
+use tokio::{
+    sync::{watch, Notify},
+    time::Instant,
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::local_tasks;
 
 #[cfg(test)]
 mod tests;
+
+// Provisional cap on pending observations, independent of FIFO capacity.
+const MAX_PENDING_WAITS: usize = 16;
 
 /// Per-topic budgets. All limits must be positive. The FIFO must fit one
 /// maximum-size message. Overload evicts the oldest queued messages first.
@@ -125,11 +134,12 @@ impl InMemoryTopic {
         self.grant(&[key(publisher::Client::publish_request)])
     }
 
-    /// Issue subscription authority and permission to cancel returned handles.
+    /// Issue subscription authority and permission to cancel and wait on returned handles.
     pub fn subscriber(&self) -> (subscriber::Client<payload::Owned>, Rc<Revoker>) {
         self.grant(&[
             key(subscriber::Client::<payload::Owned>::subscribe_request),
             key(subscription::Client::cancel_request),
+            key(subscription::Client::wait_request),
         ])
     }
 
@@ -140,6 +150,7 @@ impl InMemoryTopic {
             key(publisher::Client::publish_request),
             key(subscriber::Client::<payload::Owned>::subscribe_request),
             key(subscription::Client::cancel_request),
+            key(subscription::Client::wait_request),
         ])
     }
 
@@ -259,7 +270,9 @@ impl subscriber::Server<payload::Owned> for Grant {
             return Err(membrane::revoked_error("executor shutting down"));
         }
         let callback = params.get()?.get_consumer()?;
+        let termination = watch::Sender::new(None);
         let entry = Rc::new(Registration {
+            termination: termination.clone(),
             state: state.clone(),
             stop: self.revoker.0.child_token(),
             queue: RefCell::default(),
@@ -274,10 +287,15 @@ impl subscriber::Server<payload::Owned> for Grant {
             .spawn_local(local_tasks::track(entry.run(callback, shutdown)));
 
         // The parent policy also applies to returned and pipelined references.
-        let handle: subscription::Client = capnp_rpc::new_client(Handle(Cell::new(weak)));
+        let handle: subscription::Client = capnp_rpc::new_client(Handle {
+            entry: Cell::new(weak),
+            termination,
+        });
         let policy = MethodProfile::new()
             .allow_method(subscription::Client::cancel_request)
             .expect("generated cancel method")
+            .allow_method(subscription::Client::wait_request)
+            .expect("generated wait method")
             .build();
         results
             .get()
@@ -310,9 +328,33 @@ impl Queue {
     }
 }
 
+// Keep a fixed-size outcome for repeated waits. Never store or relay
+// arbitrary consumer error text through a subscription capability.
+#[derive(Clone, Copy)]
+enum Termination {
+    Closed,
+    CallbackFailed,
+    Disconnected,
+    Revoked,
+    Stale,
+}
+
+impl Termination {
+    fn result(self) -> capnp::Result<()> {
+        match self {
+            Self::Closed => Ok(()),
+            Self::CallbackFailed => Err(Error::failed("Topic callback failed".into())),
+            Self::Disconnected => Err(Error::disconnected("Topic callback disconnected".into())),
+            Self::Revoked => Err(membrane::revoked_error("Topic grant revoked or shut down")),
+            Self::Stale => Err(membrane::stale_epoch_error("Topic epoch retired")),
+        }
+    }
+}
+
 // Only the worker owns a strong reference across awaits. Neither a stale
 // handle nor the publication index can retain a callback or its queue.
 struct Registration {
+    termination: watch::Sender<Option<Termination>>,
     state: Rc<State>,
     stop: CancellationToken,
     queue: RefCell<Queue>,
@@ -322,13 +364,25 @@ struct Registration {
 }
 
 impl Registration {
-    fn close(&self) {
+    fn close(&self, cause: Termination) {
+        if self.termination.borrow().is_some() {
+            return;
+        }
+        // A final release or callback can race the worker's guard wakeup.
+        let cause = if self.state.epoch.check().is_err() {
+            Termination::Stale
+        } else if self.stop.is_cancelled() {
+            Termination::Revoked
+        } else {
+            cause
+        };
         self.stop.cancel();
         self.queue.take();
         self.state
             .registrations
             .borrow_mut()
             .retain(|weak| !std::ptr::eq(weak.as_ptr(), self));
+        self.termination.send_replace(Some(cause));
     }
 
     async fn run(
@@ -338,21 +392,22 @@ impl Registration {
     ) {
         let mut epochs = self.state.epoch.receiver.clone();
         let issued = self.state.epoch.issued_seq;
-        tokio::select! {
+        let cause = tokio::select! {
             biased;
-            _ = self.stop.cancelled() => {}
-            _ = shutdown.cancelled() => {}
+            _ = self.stop.cancelled() => Termination::Revoked,
+            _ = shutdown.cancelled() => Termination::Revoked,
             // EpochGuard::fixed has no sender. Only a sequence change retires it.
-            Ok(_) = epochs.wait_for(|epoch| epoch.seq != issued) => {}
-            _ = self.deliver(callback, &shutdown) => {}
-        }
+            Ok(_) = epochs.wait_for(|epoch| epoch.seq != issued) => Termination::Stale,
+            result = self.deliver(callback, &shutdown) => result,
+        };
+        self.close(cause);
     }
 
     async fn deliver(
         &self,
         callback: consumer::Client<payload::Owned>,
         shutdown: &CancellationToken,
-    ) {
+    ) -> Termination {
         loop {
             let msg = self.queue.borrow_mut().pop();
             let Some(msg) = msg else {
@@ -366,13 +421,16 @@ impl Registration {
                 || shutdown.is_cancelled()
                 || self.state.epoch.check().is_err()
             {
-                return;
+                return Termination::Revoked;
             }
             let mut call = callback.consume_request();
             call.get().init_msg().set_data(&msg);
             drop(msg);
-            if call.send().promise.await.is_err() {
-                return;
+            if let Err(error) = call.send().promise.await {
+                return match error.kind {
+                    capnp::ErrorKind::Disconnected => Termination::Disconnected,
+                    _ => Termination::CallbackFailed,
+                };
             }
             // A local callback can acknowledge and publish again in one poll.
             tokio::task::consume_budget().await;
@@ -382,16 +440,19 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.close();
+        self.close(Termination::Revoked);
     }
 }
 
-struct Handle(Cell<Weak<Registration>>);
+struct Handle {
+    entry: Cell<Weak<Registration>>,
+    termination: watch::Sender<Option<Termination>>,
+}
 
 impl Handle {
     fn close(&self) {
-        if let Some(entry) = self.0.take().upgrade() {
-            entry.close();
+        if let Some(entry) = self.entry.take().upgrade() {
+            entry.close(Termination::Closed);
         }
     }
 }
@@ -410,5 +471,28 @@ impl subscription::Server for Handle {
     ) -> capnp::Result<()> {
         self.close();
         Ok(())
+    }
+
+    fn wait(
+        self: Rc<Self>,
+        _: subscription::WaitParams,
+        _: subscription::WaitResults,
+    ) -> impl std::future::Future<Output = capnp::Result<()>> + 'static {
+        // Dispatch must release self before the first await. Only the watch
+        // receiver belongs to the pending RPC. Dropping it frees its slot.
+        if let Some(outcome) = *self.termination.borrow() {
+            return Promise::from_future(std::future::ready(outcome.result()));
+        }
+        if self.termination.receiver_count() >= MAX_PENDING_WAITS {
+            return Promise::err(Error::overloaded("Topic wait limit reached".into()));
+        }
+        let mut rx = self.termination.subscribe();
+        Promise::from_future(async move {
+            let outcome = rx
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| Error::disconnected("Topic subscription lost".into()))?;
+            outcome.expect("terminal outcome").result()
+        })
     }
 }

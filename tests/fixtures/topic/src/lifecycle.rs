@@ -115,6 +115,7 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
                     drop(alias.take());
                     released = lifetime;
                 }
+                Command::CheckFailed => unreachable!("production wait probe only"),
                 Command::Finish => break,
                 Command::Exit => return Ok(()),
             }

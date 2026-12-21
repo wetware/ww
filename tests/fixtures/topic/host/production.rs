@@ -306,9 +306,11 @@ async fn grants_and_recursive_attenuation() {
         publish(&b.publisher().0, 10).await?;
         second.expect(&[9, 10]).await;
         first.exit().await?;
-        second.exit().await?;
         a.shutdown().await;
         b.shutdown().await;
+        second.command(Command::CheckReleased).await;
+        second.command(Command::CheckRevoked).await;
+        second.exit().await?;
         Ok(())
     })
     .await;
@@ -321,6 +323,7 @@ enum Stop {
     Revoke,
     Exit,
     Kill,
+    Fail,
     Retire,
 }
 
@@ -351,6 +354,7 @@ async fn lifecycle_and_capacity_recovery() {
             Stop::Revoke,
             Stop::Exit,
             Stop::Kill,
+            Stop::Fail,
             Stop::Retire,
         ] {
             let (grant, revoker) = topic.subscriber();
@@ -375,6 +379,7 @@ async fn lifecycle_and_capacity_recovery() {
                     let wait = subject.process.wait_request().send().promise.await?;
                     assert_ne!(wait.get()?.get_exit_code(), 0);
                 }
+                Stop::Fail => subject.control.fail.set(true),
                 Stop::Retire => epochs.send_modify(|current| current.seq += 1),
             }
             if !matches!(stop, Stop::Exit | Stop::Kill) {
@@ -385,6 +390,7 @@ async fn lifecycle_and_capacity_recovery() {
                 match stop {
                     Stop::IdleRevoke | Stop::Revoke => subject.command(Command::CheckRevoked).await,
                     Stop::Cancel => subject.command(Command::Cancel).await,
+                    Stop::Fail => subject.command(Command::CheckFailed).await,
                     Stop::Retire => subject.command(Command::CheckStale).await,
                     _ => unreachable!(),
                 }
