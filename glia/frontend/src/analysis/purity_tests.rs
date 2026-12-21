@@ -23,7 +23,7 @@ fn trial(
     file: &File,
     retention: Retention,
 ) -> (Graph, Tables, Option<Conflict>) {
-    trial_with(graph, planner, source, file, retention, cases::PRELUDE).unwrap()
+    trial_with(graph, planner, source, file, retention, cases::PRELUDE, &[]).unwrap()
 }
 
 fn trial_with(
@@ -33,6 +33,7 @@ fn trial_with(
     file: &File,
     retention: Retention,
     prelude: &str,
+    projections: &[ProjectionDeclaration],
 ) -> Result<(Graph, Tables, Option<Conflict>), Failure> {
     let ops = crate::parse_prelude(prelude).unwrap();
     let mut work = 1 << 21;
@@ -44,7 +45,10 @@ fn trial_with(
         source,
         1,
         &mut span,
-        Some((9, ops)),
+        check::Declarations {
+            operations: Some((9, ops)),
+            projections,
+        },
         retention,
     )
     .map_err(|e| e.at(Origin { source: 1, span }))?;

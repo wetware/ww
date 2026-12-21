@@ -9,9 +9,11 @@ use crate::{parse_file, DiagnosticKind, Expr, Expression, File, Span};
 mod arithmetic;
 mod check;
 mod operations;
+mod projections;
 mod retention;
 pub use arithmetic::{ArithmeticOperand, ArithmeticOperator, ArithmeticStep, ArithmeticSteps};
 pub use operations::{OperationId, OperationUse, Prelude};
+pub use projections::{Projection, ProjectionDeclaration, ProjectionField};
 
 /// Retain the parser diagnostic and the solver's owned conflict record.
 /// Resource failures give no language verdict.
@@ -205,6 +207,7 @@ pub enum Retention {
 
 #[derive(Default)]
 struct Tables {
+    projections: Vec<projections::Registered>,
     retention_work: u32,
     operations: Option<operations::Operations>,
     bindings: Vec<Binding>,
@@ -261,10 +264,7 @@ impl<'s> Analysis<'s> {
     }
 
     pub fn binding(&self, id: BindingId) -> Option<&Binding> {
-        self.tables
-            .bindings
-            .get(id.index as usize)
-            .filter(|b| b.id == id)
+        self.tables.binding(id)
     }
 
     /// Formal parameters in source order for an explicit definition or bound literal.
@@ -344,7 +344,15 @@ pub fn analyze<'s>(
     revision: u32,
     work: &mut u32,
 ) -> Result<Analysis<'s>, Failure> {
-    run(source, revision, work, None, None, Retention::Conservative)
+    run(
+        source,
+        revision,
+        work,
+        None,
+        None,
+        &[],
+        Retention::Conservative,
+    )
 }
 
 /// Use the same source checker with an explicitly selected capture planner.
@@ -360,6 +368,7 @@ pub fn analyze_with_planning<'s>(
         work,
         Some(planning),
         None,
+        &[],
         Retention::Conservative,
     )
 }
@@ -377,6 +386,7 @@ pub fn analyze_with_prelude<'s>(
         work,
         None,
         Some(prelude),
+        &[],
         Retention::Conservative,
     )
 }
@@ -395,6 +405,7 @@ pub fn analyze_with_prelude_and_planning<'s>(
         work,
         Some(planning),
         Some(prelude),
+        &[],
         Retention::Conservative,
     )
 }
@@ -409,7 +420,38 @@ pub fn analyze_with_retention<'s>(
     planning: Planning,
     retention: Retention,
 ) -> Result<Analysis<'s>, Failure> {
-    run(source, revision, work, Some(planning), prelude, retention)
+    run(
+        source,
+        revision,
+        work,
+        Some(planning),
+        prelude,
+        &[],
+        retention,
+    )
+}
+
+/// Select up to two ordinary Pair projections, independently of operation
+/// signatures. Repeated fields, duplicate declaration sites and reversed
+/// spans are invalid caller input and return `Failure::InvalidHandle`.
+pub fn analyze_with_projections<'s>(
+    source: &'s str,
+    revision: u32,
+    prelude: Option<Prelude<'s>>,
+    projections: &[ProjectionDeclaration],
+    work: &mut u32,
+    planning: Planning,
+    retention: Retention,
+) -> Result<Analysis<'s>, Failure> {
+    run(
+        source,
+        revision,
+        work,
+        Some(planning),
+        prelude,
+        projections,
+        retention,
+    )
 }
 
 fn run<'s>(
@@ -418,6 +460,7 @@ fn run<'s>(
     work: &mut u32,
     planning: Option<Planning>,
     prelude: Option<Prelude<'s>>,
+    projections: &[ProjectionDeclaration],
     retention: Retention,
 ) -> Result<Analysis<'s>, Failure> {
     let file = parse_file(source).map_err(|diagnostic| Failure::Parse {
@@ -447,7 +490,10 @@ fn run<'s>(
             source,
             revision,
             &mut span,
-            declarations,
+            check::Declarations {
+                operations: declarations,
+                projections,
+            },
             retention,
         )?;
         let stats = tx.scheme_stats();
@@ -479,6 +525,8 @@ mod arithmetic_tests;
 mod external_tests;
 #[cfg(test)]
 mod pair_tests;
+#[cfg(test)]
+mod projection_tests;
 #[cfg(test)]
 mod purity_tests;
 #[cfg(test)]

@@ -5,6 +5,8 @@ mod arithmetic_cases;
 mod operation_cases;
 #[path = "../glia/frontend/tests/fixtures/pair_cases.rs"]
 mod pair_cases;
+#[path = "../glia/frontend/tests/fixtures/projection_cases.rs"]
+mod projection_cases;
 #[path = "../glia/frontend/tests/fixtures/purity_cases.rs"]
 mod purity_cases;
 #[path = "glia/retention_cases.rs"]
@@ -297,6 +299,13 @@ async fn parser_cell() {
         let input = format!("pure-{name}\0{}\0{command}", purity_cases::PRELUDE);
         for mode in *b"KL" {
             run(&format!("source-pure-{name}"), mode, &input, expected).await;
+        }
+    }
+    for (name, command, expected) in projection_cases::cases().chain(projection_cases::controls()) {
+        // Equal envelope sizes for the unused-inventory measurements.
+        let input = format!("proj-{name:13}\0{}\0{command}", projection_cases::PRELUDE);
+        for mode in *b"KLXY" {
+            run(&format!("source-proj-{name}"), mode, &input, expected).await;
         }
     }
     for (name, command, expected) in pair_cases::cases() {

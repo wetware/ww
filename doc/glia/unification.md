@@ -123,16 +123,17 @@ adds source construction and nonexpansive product generalization.
 their judgments, ordered `JoinOperand` occurrences even for equal rows,
 and the enclosing judgment and span.
 
-For 2d.6b, preserve the referenced `BindingId`, use `InstanceId`,
+[Checkpoint 2d.6b](source-analysis.md#ordinary-projections-2d6b) preserves
+the referenced `BindingId`, use `InstanceId`,
 original projection declaration identity and revision, selected field,
-alias correspondence and use span. Keep `Analysis::stages` authoritative
+alias correspondence and use span. `Analysis::stages` remains authoritative
 for application effects. Selecting a function preserves its latent row
 without invoking the function.
 
-Source binding lookup must reject external identities. Resolve projection
-identity through a validated external lookup. An index alone cannot
+Source binding lookup rejects external identities. Resolve projection
+identity through `Analysis::projection`. An index alone cannot
 establish ownership. Before 2d.6b integrates, Belmopan owns the
-[checked IR guard](../../glia/frontend/src/ir/specialize.rs) for external
+[checked IR guard](../../glia/frontend/src/ir/build.rs) for external
 references and alias targets. Unsupported projections must reach
 `Unsupported` before any source-local indexing, including an unused
 `let pick = Pair::first` in a program with no pair expressions.

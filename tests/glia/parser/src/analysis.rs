@@ -3,7 +3,7 @@
 use glia_frontend::{
     analysis::{
         analyze, analyze_with_planning, analyze_with_prelude, analyze_with_prelude_and_planning,
-        analyze_with_retention, Analysis, Failure, Prelude, Retention,
+        analyze_with_projections, analyze_with_retention, Analysis, Failure, Prelude, Retention,
     },
     types::{Graph, Planning, RowExpr, SchemeStats, Shape, Ty},
     Expression,
@@ -17,6 +17,8 @@ mod merged_call;
 mod operations;
 #[path = "../../../../glia/frontend/tests/fixtures/pair_checks.rs"]
 mod pair_checks;
+#[path = "../../../../glia/frontend/tests/fixtures/projection_checks.rs"]
+mod projection_checks;
 #[path = "../../../../glia/frontend/tests/fixtures/purity_checks.rs"]
 mod purity_checks;
 #[path = "../../../../glia/frontend/tests/fixtures/staged.rs"]
@@ -42,7 +44,28 @@ pub fn run(src: &str, mode: u8) -> Sample {
             source,
             revision: 9,
         };
-        if matches!(mode, b'X' | b'Y') {
+        if let Some(key) = name.strip_prefix("proj-") {
+            let selected = projection_checks::inventory();
+            let planning = if full {
+                Planning::Full
+            } else {
+                Planning::Guarded
+            };
+            let retention = if matches!(mode, b'X' | b'Y') {
+                Retention::ClosedFirstOrder
+            } else {
+                Retention::Conservative
+            };
+            analyze_with_projections(
+                command,
+                1,
+                Some(prelude),
+                projection_checks::select(key.trim_end(), &selected),
+                &mut work,
+                planning,
+                retention,
+            )
+        } else if matches!(mode, b'X' | b'Y') {
             let planner = if full {
                 Planning::Full
             } else {
@@ -73,6 +96,10 @@ pub fn run(src: &str, mode: u8) -> Sample {
     let verdict = match result {
         Ok(analysis) => {
             let verdict = match case {
+                Some(name) if name.starts_with("proj-") => {
+                    projection_checks::success(name[5..].trim_end(), &analysis, &mut work);
+                    "checked"
+                }
                 Some(name) if name.starts_with("pair-") => {
                     pair_checks::success(&name[5..], &analysis, &mut work);
                     "checked"
@@ -99,6 +126,13 @@ pub fn run(src: &str, mode: u8) -> Sample {
             }
             stats = Some(planning);
             verdict
+        }
+        Err(failure) if case.is_some_and(|s| s.starts_with("proj-")) => {
+            projection_checks::rejection(
+                case.unwrap()[5..].trim_end(),
+                src.rsplit_once('\0').unwrap().1,
+                failure,
+            )
         }
         Err(failure) if case.is_some_and(|s| s.starts_with("pair-")) => pair_checks::rejection(
             &case.unwrap()[5..],

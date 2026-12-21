@@ -258,7 +258,7 @@ fn right_field_mismatch_rolls_back_the_left_refinement() {
                 &source,
                 1,
                 &mut span,
-                None,
+                check::Declarations::default(),
                 Retention::Conservative,
             ) else {
                 panic!()

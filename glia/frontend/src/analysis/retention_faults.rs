@@ -40,6 +40,30 @@ fn arithmetic_faults_and_exact_retry() {
 }
 
 fn sweep(label: &str, cases: &[(&str, bool, bool)]) {
+    sweep_with(label, cases, &[]);
+}
+
+#[test]
+fn projection_faults_and_exact_retry() {
+    let cases = [
+        (
+            "let pick = Pair::second let p = ((), (func x -> x)) let main () !pure = pick p ()",
+            true,
+            false,
+        ),
+        (
+            concat!(
+                "let writer x = let _ = perform emit 7 in x ",
+                "let both f !pure = Pair::first (f 1, f 2) let main () = let _ = both writer in ()"
+            ),
+            true,
+            true,
+        ),
+    ];
+    sweep_with("projections", &cases, &projection_tests::declarations());
+}
+
+fn sweep_with(label: &str, cases: &[(&str, bool, bool)], projections: &[ProjectionDeclaration]) {
     let mut allocations = 0;
     let mut cutoffs = 0;
     let mut truncated = 0;
@@ -65,7 +89,10 @@ fn sweep(label: &str, cases: &[(&str, bool, bool)]) {
                         &source,
                         1,
                         &mut (0..source.len()),
-                        Some((2, ops)),
+                        check::Declarations {
+                            operations: Some((2, ops)),
+                            projections,
+                        },
                         Retention::ClosedFirstOrder,
                     );
                     let mut tentative = None;
