@@ -37,3 +37,57 @@ impl Action {
         }
     }
 }
+
+/// Returning Err from main prints synchronously. A stalled diagnostics
+/// pipe could then block forever after the user cancelled the transfer.
+#[cfg(unix)]
+pub(super) fn exit(result: anyhow::Result<()>) -> std::process::ExitCode {
+    use std::process::ExitCode;
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // The final status line is best effort. Never retry a failed
+            // stderr write through the process's blocking error reporter.
+            let _ = write_error(std::io::stderr().lock(), &error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_error(
+    mut stderr: impl std::io::Write + std::os::fd::AsFd,
+    error: &anyhow::Error,
+) -> std::io::Result<()> {
+    use std::os::fd::AsFd;
+    let fd = stderr.as_fd().try_clone_to_owned()?;
+    let mut mode = descriptor::Mode::nonblocking(fd.as_fd())?;
+    let result = writeln!(stderr, "Error: {error:#}");
+    mode.restore()?;
+    result
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn final_error_does_not_block_or_leave_stderr_nonblocking() {
+    use std::io::{self, Read, Write};
+    use std::os::fd::AsFd;
+    let (mut reader, mut writer) = io::pipe().unwrap();
+    let error = anyhow::anyhow!("cancelled").context("read compiler input");
+    write_error(&mut writer, &error).unwrap();
+    let expected = b"Error: read compiler input: cancelled\n";
+    let mut line = vec![0; expected.len()];
+    reader.read_exact(&mut line).unwrap();
+    assert_eq!(&line, expected);
+    let initial = descriptor::flags(&writer).unwrap();
+    let fd = writer.as_fd().try_clone_to_owned().unwrap();
+    let mut mode = descriptor::Mode::nonblocking(fd.as_fd()).unwrap();
+    let full = std::io::copy(&mut io::repeat(1), &mut writer).unwrap_err();
+    assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
+    mode.restore().unwrap();
+    assert_eq!(
+        write_error(&mut writer, &error).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(descriptor::flags(&writer).unwrap(), initial);
+}
