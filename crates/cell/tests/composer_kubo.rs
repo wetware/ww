@@ -1659,7 +1659,7 @@ async fn immutable_mount_resolution_fetches_remote_roots_and_subpaths_before_ack
         )
         .await
         .unwrap();
-        assert_eq!(frozen.mounts[0].source().cid().to_string(), expected);
+        assert_eq!(frozen.mounts[0].cid().to_string(), expected);
         assert!(frozen.retained_roots.contains(&root.parse().unwrap()));
         assert!(frozen.retained_roots.contains(&expected.parse().unwrap()));
         selected.push((root, expected, suffix, bytes));

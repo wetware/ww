@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use cell::engine::RuntimeEngine;
-use cell::image::{compose_mounts, inspect_source, select_kernel_file, FrozenMount, GuestTarget};
+use cell::image::{compose_layers, select_kernel_file, FrozenLayer};
 use cid::Cid;
 use tokio::sync::watch;
 
@@ -61,41 +61,53 @@ pub(crate) async fn bounded<T>(
         })?
 }
 
-/// Compose retained inputs in boot order: installed baseline, authoritative
-/// head, then frozen namespace and positional operations.
-///
-/// An invalid or unavailable head fails even if a baseline exists. Missing
-/// files in a valid head can inherit baseline files under Composer's policy.
+/// Admit the selected Stem CID under the same deadline in deployment and preflight.
+pub async fn retain_head_image(
+    cid: Cid,
+    client: &BootClient,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    bounded(
+        "head image admission",
+        cell::image::retain_head_image(cid, client, cancel),
+    )
+    .await
+    .with_context(|| format!("admitting authoritative head {cid}"))
+}
+
+pub(crate) fn selected_root(
+    head: Option<Cid>,
+    installed_baseline: Option<&FrozenLayer>,
+) -> Result<Cid> {
+    let root = match (head, installed_baseline) {
+        (Some(root), None) => root,
+        (None, Some(root)) => root.cid(),
+        _ => {
+            return Err(PermanentPreparationError(
+                "deployment requires exactly one image root".to_owned(),
+            )
+            .into())
+        }
+    };
+    cell::image::validate_image_root_cid(root)?;
+    Ok(root)
+}
+
+/// Compose one retained image root followed by frozen namespace and CLI overlays.
 pub async fn compose_root(
     head: Option<Cid>,
-    installed_baseline: Option<&FrozenMount>,
-    frozen_mounts: &[FrozenMount],
+    installed_baseline: Option<&FrozenLayer>,
+    frozen_mounts: &[FrozenLayer],
     client: &BootClient,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<Cid> {
     if *cancel.borrow() {
         anyhow::bail!("deployment preparation cancelled");
     }
-    if head.is_none() && installed_baseline.is_none() && frozen_mounts.is_empty() {
-        return Err(PermanentPreparationError(
-            "deployment has neither a Stem head nor configured root layers".to_owned(),
-        )
-        .into());
-    }
-    let mut operations = Vec::new();
-    let initial_root = if let Some(baseline) = installed_baseline {
-        if let Some(head) = head {
-            let source = inspect_source(head, client, cancel).await?;
-            operations.push(FrozenMount::new(source, GuestTarget::root())?);
-        }
-        Some(baseline.source().cid())
-    } else {
-        head
-    };
-    operations.extend_from_slice(frozen_mounts);
+    let root = selected_root(head, installed_baseline)?;
     bounded(
         "effective-root merge",
-        compose_mounts(initial_root, &operations, client, cancel),
+        compose_layers(Some(root), frozen_mounts, client, cancel),
     )
     .await
     .context("composing effective deployment root")

@@ -452,7 +452,7 @@ class AuthenticatedBootFixture(unittest.TestCase):
             self.assertNotIn('--namespace-root', launches[1])
             self.assertTrue(launches[2][-1].endswith('override.wasm:/boot/kernel.wasm'))
             self.assertEqual(launches[3][-1], '/ipfs/bafysource:/boot/kernel.wasm')
-            self.assertEqual(launches[4][-1], str(fhs.resolve()))
+            self.assertEqual(launches[4][-2:], ['--fhs-root', str(fhs.resolve())])
             report = json.loads((evidence / 'report.json').read_text())
             self.assertEqual(report['status'], 'completed')
             self.assertEqual(len(report['modes']), 5)
