@@ -375,3 +375,43 @@ async fn invalid_destinations_and_unusable_budgets_are_rejected() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn ingress_charges_six_bytes_even_for_empty_payloads() {
+    run(async {
+        // A four-byte payload and an empty datagram require 10 + 6 bytes.
+        // Hold one callback so only the FIFO byte limit can evict a frame.
+        for queue_bytes in [15, 16] {
+            let limits = DatagramLimits {
+                ingress: TopicLimits {
+                    queue_bytes,
+                    ..LIMITS.ingress
+                },
+                egress_bytes: 4,
+                ..LIMITS
+            };
+            let topic =
+                DatagramTopic::new("same", GROUP, EpochGuard::fixed(Epoch::zero()), limits)?;
+            let port = topic.port();
+            let mut listener = Listener::subscribe(&topic.subscriber().0).await?;
+            port.observe(SOURCE, b"hold").await?;
+            let held = listener.next(b"hold").await;
+            port.observe(SOURCE, b"").await?;
+            port.observe(SOURCE, b"full").await?;
+
+            // The same raw payload fits the outbox without a source header.
+            publish(&topic.publisher().0, b"full").await?;
+            assert_eq!(&*port.try_recv()?.unwrap().1, b"full");
+
+            held.send(Ok(())).unwrap();
+            if queue_bytes == 16 {
+                listener.next(b"").await.send(Ok(())).unwrap();
+            }
+            listener.next(b"full").await.send(Ok(())).unwrap();
+            topic.shutdown().await;
+            listener.closed().await;
+        }
+        Ok(())
+    })
+    .await;
+}
