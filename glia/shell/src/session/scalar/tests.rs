@@ -1,0 +1,488 @@
+use super::body::{Initializer, Op};
+use super::*;
+use crate::{Outcome, PasteFraming};
+use glia_frontend::analysis::{ArithmeticOperator, Failure as Check};
+use glia_frontend::types::{Constructor, JoinSource, Shape};
+use glia_frontend::Operator;
+
+// Non-cloneable slot markers exercise ownership. No phrase is evaluated.
+#[derive(Debug, PartialEq, Eq)]
+struct Token(u32);
+
+fn editor() -> Session {
+    Session::new(PasteFraming::Reliable).unwrap()
+}
+
+fn submit(editor: &mut Session, text: &str) -> Submission {
+    editor.edit(0..editor.draft().len(), text).unwrap();
+    editor.submit().unwrap().unwrap()
+}
+
+fn bind(editor: &mut Session, state: &mut Scalars<Token>, text: &str) -> Handle {
+    let input = submit(editor, text);
+    let mut work = 10_000;
+    let running = state
+        .prepare(editor, &input, &mut work)
+        .unwrap()
+        .begin_evaluation(editor)
+        .unwrap();
+    let id = running
+        .publish(editor, Token(input.ticket().revision()))
+        .unwrap();
+    editor.finish(input, Outcome::Consumed).unwrap();
+    Handle {
+        index: state.store.revisions.len() - 1,
+        id,
+    }
+}
+
+#[test]
+fn owns_original_formal_body_and_both_call_joins_across_rejection() {
+    let mut e = editor();
+    let mut s = Scalars::new(&e);
+    let x = bind(&mut e, &mut s, "let x = 21");
+    let double = bind(&mut e, &mut s, "let double x = x * 2");
+    let (body, _) = s.store.lookup(double).unwrap();
+    let def = body.definition.as_ref().unwrap();
+    let Initializer::Function { formal, site } = &def.initializer else {
+        panic!()
+    };
+    let formal = formal.binding.unwrap();
+    assert_ne!(formal, x.id);
+    assert_eq!(site.span, 11..12);
+    assert_eq!(def.binder.source, 2);
+    assert_eq!(def.parent, Some(x.id));
+    let [param, two, mul] = &body.code[..] else {
+        panic!()
+    };
+    let Op::Reference {
+        instance,
+        prior: None,
+        ..
+    } = &param.op
+    else {
+        panic!()
+    };
+    assert_eq!(instance.binding, formal);
+    assert_eq!(param.scope, Some(formal));
+    assert_eq!(two.op, Op::Integer(2));
+    let Op::Arithmetic {
+        operator,
+        site,
+        inputs: Some(inputs),
+    } = &mul.op
+    else {
+        panic!()
+    };
+    assert_eq!(operator, &ArithmeticOperator::Infix(Operator::Multiply));
+    assert_eq!(&s.source(site.source).unwrap()[site.span.clone()], "*");
+    assert_eq!((inputs.left, inputs.right), (param.effect, two.effect));
+    assert_eq!(
+        mul.site,
+        Origin {
+            source: 2,
+            span: 15..20
+        }
+    );
+    let Shape::Arrow { latent, .. } = body.shape else {
+        panic!()
+    };
+    assert_eq!(latent, mul.effect.row());
+    assert_ne!(body.effect, mul.effect);
+
+    let mut previous = None;
+    for revision in 3..=5 {
+        let mut work = 10_000;
+        if revision == 4 {
+            let input = submit(&mut e, "double ()");
+            assert_eq!(
+                s.prepare(&e, &input, &mut work).err(),
+                Some(Rejected::Check(Check::Mismatch {
+                    site: Origin {
+                        source: 4,
+                        span: 7..9
+                    },
+                    expected: Constructor::I32,
+                    actual: Constructor::Unit,
+                }))
+            );
+            e.finish(input, Outcome::Rejected).unwrap();
+            assert_eq!(e.draft(), "double ()");
+            assert_eq!(s.source(4), None);
+            continue;
+        }
+        let input = submit(&mut e, "double x");
+        let running = s
+            .prepare(&e, &input, &mut work)
+            .unwrap()
+            .begin_evaluation(&e)
+            .unwrap();
+        assert_eq!(running.body.shape, Shape::I32);
+        let [f, arg, call] = &running.body.code[..] else {
+            panic!()
+        };
+        let Op::Reference {
+            instance,
+            prior,
+            declaration,
+            scheme,
+        } = &f.op
+        else {
+            panic!()
+        };
+        assert_eq!(*prior, Some(double));
+        assert_eq!(*declaration, double.id);
+        assert!(scheme.is_some());
+        assert_ne!(previous.replace(instance.id), Some(instance.id));
+        assert!(matches!(arg.op, Op::Reference { prior: Some(h), .. } if h==x));
+        let Op::Apply {
+            callee,
+            argument,
+            latent,
+            evaluated,
+            invoked,
+        } = &call.op
+        else {
+            panic!()
+        };
+        assert_eq!((*callee, *argument), (f.judgment, arg.judgment));
+        assert_eq!((evaluated.left, evaluated.right), (f.effect, arg.effect));
+        assert_eq!(invoked.right.source(), JoinSource::Call(instance.id));
+        assert_eq!(invoked.right.row(), *latent);
+        assert_ne!(invoked.left, call.effect);
+        assert_eq!(
+            call.site,
+            Origin {
+                source: revision,
+                span: 0..8
+            }
+        );
+        assert_eq!(call.judgment, running.body.judgment);
+        assert_eq!(call.effect, running.body.effect);
+        assert_eq!(running.store.lookup(x).unwrap().1, &Token(1));
+        assert_eq!(running.publish(&e, Token(999)), Err(Token(999)));
+        e.finish(input, Outcome::Consumed).unwrap();
+    }
+}
+
+#[test]
+fn aliases_and_captures_keep_original_slots_after_shadow_and_history_eviction() {
+    let mut e = editor();
+    let mut s = Scalars::new(&e);
+    let x = bind(&mut e, &mut s, "let x = 21");
+    let f = bind(&mut e, &mut s, "let f y = x + y");
+    let alias = bind(&mut e, &mut s, "let copy = f");
+    let next = bind(&mut e, &mut s, "let x = 9");
+    assert_ne!(next, x);
+    for _ in 0..33 {
+        let input = submit(&mut e, "(copy) x");
+        let mut work = 10_000;
+        let running = s
+            .prepare(&e, &input, &mut work)
+            .unwrap()
+            .begin_evaluation(&e)
+            .unwrap();
+        let [name, group, arg, _] = &running.body.code[..] else {
+            panic!()
+        };
+        let Op::Reference {
+            instance,
+            prior,
+            declaration,
+            ..
+        } = &name.op
+        else {
+            panic!()
+        };
+        assert_eq!(instance.binding, alias.id);
+        assert_eq!(instance.origin.span, 1..5);
+        assert_eq!(*prior, Some(alias));
+        assert_eq!(*declaration, f.id);
+        assert_eq!(group.op, Op::Group);
+        assert!(matches!(arg.op, Op::Reference { prior: Some(id), .. } if id == next));
+        drop(running);
+        e.finish(input, Outcome::Consumed).unwrap();
+    }
+    assert!(matches!(s.store.lookup(f).unwrap().0.code[0].op,
+        Op::Reference { prior: Some(captured), .. } if captured == x));
+    assert!(
+        matches!(s.store.lookup(alias).unwrap().0.definition.as_ref().unwrap().initializer,
+        Initializer::Alias(id) if id == f.id)
+    );
+    assert_eq!(s.source(1), Some("let x = 21"));
+    assert_eq!(s.store.lookup(x).unwrap().1, &Token(1));
+}
+
+#[test]
+fn cancellation_before_start_rolls_back_and_abandonment_after_start_keeps_only_source() {
+    let mut e = editor();
+    let mut s = Scalars::new(&e);
+    let x = bind(&mut e, &mut s, "let x = 21");
+    let mut work = 10_000;
+    let input = submit(&mut e, "let x = ()");
+    let ready = s.prepare(&e, &input, &mut work).unwrap();
+    assert_eq!(e.cancel(), Some(input.ticket()));
+    assert!(ready.begin_evaluation(&e).is_none());
+    e.finish(input, Outcome::CancelledBeforeStart).unwrap();
+    assert_eq!(s.source(2), None);
+
+    let input = submit(&mut e, "let x = ()");
+    let active = s
+        .prepare(&e, &input, &mut work)
+        .unwrap()
+        .begin_evaluation(&e)
+        .unwrap();
+    let abandoned = active.body.target.unwrap();
+    assert_eq!(e.cancel(), Some(input.ticket()));
+    assert_eq!(active.publish(&e, Token(3)), Err(Token(3)));
+    e.finish(input, Outcome::Consumed).unwrap();
+    assert_eq!(s.source(3), Some("let x = ()"));
+    assert!(s
+        .store
+        .lookup(Handle {
+            index: 1,
+            id: abandoned
+        })
+        .is_none());
+    let saved = bind(&mut e, &mut s, "let saved = x");
+    assert_eq!(s.store.lookup(saved).unwrap().0.shape, Shape::I32);
+    assert!(matches!(s.store.lookup(saved).unwrap().0.code[0].op,
+        Op::Reference { prior:Some(h), .. } if h==x));
+}
+
+#[test]
+fn foreign_owner_stale_ticket_and_mismatched_handle_cannot_access_another_session() {
+    let (mut a, mut b) = (editor(), editor());
+    let (mut left, mut right) = (Scalars::new(&a), Scalars::new(&b));
+    let x = bind(&mut a, &mut left, "let x = 1");
+    let y = bind(&mut b, &mut right, "let x = 2");
+    assert_eq!(x.index, y.index);
+    assert!(left.store.lookup(y).is_none());
+    let s = submit(&mut a, "x");
+    let t = submit(&mut b, "x");
+    let mut work = 10_000;
+    assert!(left.prepare(&b, &t, &mut work).is_err());
+    let ready = left.prepare(&a, &s, &mut work).unwrap();
+    assert!(ready.begin_evaluation(&b).is_none());
+    assert_eq!(
+        left.prepare(&a, &s, &mut work).err(),
+        Some(Rejected::Check(Check::InvalidHandle))
+    );
+    assert!(left.store.source(2).is_none());
+    a.finish(s, Outcome::Rejected).unwrap();
+    b.finish(t, Outcome::Rejected).unwrap();
+}
+
+#[test]
+fn exact_work_budget_and_limits_fail_before_publication() {
+    let text = "let answer = 21 * 2";
+    let mut e = editor();
+    let mut s = Scalars::<Token>::new(&e);
+    let mut work = 10000;
+    let input = submit(&mut e, text);
+    drop(s.prepare(&e, &input, &mut work).unwrap());
+    let needed = 10000 - work;
+    e.finish(input, Outcome::Rejected).unwrap();
+    for mut budget in [needed - 1, needed] {
+        let input = submit(&mut e, text);
+        let short = budget < needed;
+        let result = s.prepare(&e, &input, &mut budget);
+        if short {
+            assert_eq!(
+                result.err(),
+                Some(Rejected::Admission(Failure::Graph(Error::WorkLimit)))
+            );
+        } else {
+            drop(result.unwrap());
+        }
+        assert_eq!(budget, 0);
+        e.finish(input, Outcome::Rejected).unwrap();
+    }
+    assert!(s.store.revisions.is_empty());
+    let input = submit(&mut e, text);
+    s.store.bytes = SOURCE_BYTES;
+    assert_eq!(
+        s.prepare(&e, &input, &mut work).err(),
+        Some(Rejected::Admission(Failure::Limit))
+    );
+    e.finish(input, Outcome::Rejected).unwrap();
+    s.store.bytes = 0;
+    s.store.records = MAX_RECORDS;
+    let input = submit(&mut e, text);
+    assert_eq!(
+        s.prepare(&e, &input, &mut work).err(),
+        Some(Rejected::Admission(Failure::Limit))
+    );
+    e.finish(input, Outcome::Rejected).unwrap();
+    assert!(s.store.revisions.is_empty());
+}
+
+#[test]
+fn operator_order_and_unsupported_checked_forms_are_explicit() {
+    let mut e = editor();
+    let mut s = Scalars::<Token>::new(&e);
+    let mut work = 10_000;
+    let input = submit(&mut e, "1 + 2 * 3 - 4");
+    let active = s
+        .prepare(&e, &input, &mut work)
+        .unwrap()
+        .begin_evaluation(&e)
+        .unwrap();
+    let order: Vec<_> = active
+        .body
+        .code
+        .iter()
+        .map(|r| r.site.span.clone())
+        .collect();
+    assert_eq!(order, [0..1, 4..5, 8..9, 4..9, 0..9, 12..13, 0..13]);
+    drop(active);
+    e.finish(input, Outcome::Consumed).unwrap();
+    for text in ["let id x = x", "let pair = (1, 2)", "let y = 1 in y"] {
+        let input = submit(&mut e, text);
+        assert!(
+            matches!(s.prepare(&e, &input, &mut work), Err(Rejected::Admission(Failure::Unsupported(Origin { source, .. }))) if source == input.ticket().revision())
+        );
+        e.finish(input, Outcome::Rejected).unwrap();
+    }
+    assert_eq!(s.store.revisions.len(), 1);
+}
+#[test]
+fn transport_can_interrupt_sealed_preparation_and_reuse_the_original_binding() {
+    use crate::transport::{Action, Client, Control, Endpoint, Event};
+    use std::{num::NonZeroU64, time::Instant};
+
+    fn send(client: &mut Client, cell: &mut Endpoint) -> Option<Submission> {
+        let bytes = client.next_write().unwrap().unwrap();
+        cell.receive(&mut bytes.as_slice()).unwrap()
+    }
+    fn receive(client: &mut Client, cell: &mut Endpoint) -> Event {
+        let bytes = cell.next_write().unwrap().unwrap();
+        client.receive(&mut bytes.as_slice()).unwrap().unwrap()
+    }
+
+    let id = NonZeroU64::new(1).unwrap();
+    let mut client = Client::new(id, PasteFraming::Reliable);
+    let mut cell = Endpoint::new(id);
+    assert!(send(&mut client, &mut cell).is_none());
+    assert_eq!(receive(&mut client, &mut cell), Event::Ready);
+    let mut state = Scalars::new(cell.editor().unwrap());
+    for text in [
+        "let x = 21",
+        "let double x = x * 2",
+        "let x = ()",
+        "double x",
+    ] {
+        client.request(Action::Edit { range: 0..0, text }).unwrap();
+        assert!(send(&mut client, &mut cell).is_none());
+        assert!(matches!(receive(&mut client, &mut cell), Event::Draft(_)));
+        client.request(Action::Submit).unwrap();
+        let input = send(&mut client, &mut cell).unwrap();
+        let n = input.ticket().revision();
+        assert_eq!(receive(&mut client, &mut cell), Event::Pending(n));
+        let mut work = 10_000;
+        let ready = state
+            .prepare(cell.editor().unwrap(), &input, &mut work)
+            .unwrap();
+        let outcome = if n == 3 {
+            assert!(matches!(
+                client.interrupt(Instant::now()),
+                Control::Deadline(_)
+            ));
+            assert!(send(&mut client, &mut cell).is_none());
+            assert_eq!(receive(&mut client, &mut cell), Event::Cancelling(n));
+            assert_eq!(cell.cancellation(), Some(input.ticket()));
+            assert!(ready.begin_evaluation(cell.editor().unwrap()).is_none());
+            Outcome::CancelledBeforeStart
+        } else {
+            let active = ready.begin_evaluation(cell.editor().unwrap()).unwrap();
+            if n == 4 {
+                assert_eq!(active.body.shape, Shape::I32);
+                assert!(active.store.source(3).is_none());
+            } else {
+                active.publish(cell.editor().unwrap(), Token(n)).unwrap();
+            }
+            Outcome::Consumed
+        };
+        cell.finish(input, outcome).unwrap();
+        assert_eq!(receive(&mut client, &mut cell), Event::Finished(n, outcome));
+    }
+}
+
+#[test]
+fn long_flat_arithmetic_is_bounded_before_start() {
+    let mut e = editor();
+    let mut s = Scalars::<Token>::new(&e);
+    let input = submit(&mut e, &format!("{}1", "1 + ".repeat(MAX_RECORDS / 2)));
+    let mut work = 10_000_000;
+    assert_eq!(
+        s.prepare(&e, &input, &mut work).err(),
+        Some(Rejected::Admission(Failure::Limit))
+    );
+    e.finish(input, Outcome::Rejected).unwrap();
+    assert!(s.store.revisions.is_empty());
+    assert!(!e.draft().is_empty());
+    bind(&mut e, &mut s, "let x = 21");
+}
+#[path = "../../../../frontend/tests/fixtures/faults.rs"]
+mod faults;
+
+#[test]
+fn allocation_and_work_cutoffs_do_not_publish_or_damage_earlier_handles() {
+    use faults::TRIAL;
+    let setup = || {
+        let mut e = editor();
+        let mut s = Scalars::new(&e);
+        let x = bind(&mut e, &mut s, "let x = 21");
+        bind(&mut e, &mut s, "let double x = x * 2");
+        let input = submit(&mut e, "let y = double x");
+        (e, s, x, input)
+    };
+    let (e, mut s, _, input) = setup();
+    let mut budget = 10000;
+    TRIAL.set(Some((0, 0)));
+    let ready = s.prepare(&e, &input, &mut budget);
+    let count = TRIAL.take().unwrap().0;
+    let ready = ready.unwrap();
+    TRIAL.set(Some((0, 0)));
+    let result = ready.begin_evaluation(&e).unwrap().publish(&e, Token(3));
+    assert_eq!(TRIAL.take().unwrap().0, 0);
+    result.unwrap();
+    let cost = 10000 - budget;
+    println!("scalar preparation used {count} allocations and {cost} work units");
+    for (fail, mut work) in (1..=count)
+        .map(|i| (i, cost))
+        .chain((0..cost).map(|w| (0, w)))
+    {
+        let (mut e, mut s, x, input) = setup();
+        TRIAL.set(Some((0, fail)));
+        let failure = s.prepare(&e, &input, &mut work).err();
+        TRIAL.take();
+        let reason = match failure.unwrap() {
+            Rejected::Check(Check::Resource(error))
+            | Rejected::Admission(Failure::Graph(error)) => error,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            reason,
+            if fail == 0 {
+                Error::WorkLimit
+            } else {
+                Error::Allocation
+            }
+        );
+        assert_eq!(s.store.revisions.len(), 2);
+        assert_eq!(s.store.lookup(x).unwrap().1, &Token(1));
+        e.finish(input, Outcome::Rejected).unwrap();
+        let retry = e.submit().unwrap().unwrap();
+        assert_eq!(retry.ticket().revision(), 4);
+        let mut exact = cost;
+        let active = s
+            .prepare(&e, &retry, &mut exact)
+            .unwrap()
+            .begin_evaluation(&e)
+            .unwrap();
+        active.publish(&e, Token(4)).unwrap();
+        assert_eq!(exact, 0);
+        e.finish(retry, Outcome::Consumed).unwrap();
+    }
+}
