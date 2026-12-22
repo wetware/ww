@@ -52,7 +52,13 @@ impl auth_policy::Server for Policy {
 
         // Only this login can activate the staged Runtime. Never cache it on
         // Policy or substitute a bootstrap capability if issuance fails.
+        // The development profile makes an owner decision and grants Stat.
+        // Never request a Runtime, including on an unpaired Host.
+        #[cfg(feature = "glia-source")]
+        let session = self.base.clone();
+        #[cfg(not(feature = "glia-source"))]
         let mut session = self.base.clone();
+        #[cfg(not(feature = "glia-source"))]
         if params.has_execution() {
             let request = params.get_execution()?.runtime_request();
             session.runtime = Some(request.send().promise.await?.get()?.get_runtime()?);
@@ -139,6 +145,9 @@ impl membrane::Server for OwnerSession {
         let mut grant = results.get();
         grant.set_peer_id(&self.peer_id);
         grant.set_stat(self.stat.clone());
+        if cfg!(feature = "glia-source") {
+            return Ok(());
+        }
         if let Some(runtime) = &self.runtime {
             grant.set_runtime(runtime.clone());
         }
