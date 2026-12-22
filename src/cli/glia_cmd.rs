@@ -70,7 +70,7 @@ fn write_error(
 #[cfg(all(test, unix))]
 #[test]
 fn final_error_does_not_block_or_leave_stderr_nonblocking() {
-    use std::io::{self, Read, Write};
+    use std::io::{self, Read};
     use std::os::fd::AsFd;
     let (mut reader, mut writer) = io::pipe().unwrap();
     let error = anyhow::anyhow!("cancelled").context("read compiler input");

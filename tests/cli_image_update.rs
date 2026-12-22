@@ -287,6 +287,9 @@ async fn run(
     }
 }
 
+#[path = "glia/installed_cli.rs"]
+mod glia_cli;
+
 #[path = "support/isolated_kubo.rs"]
 mod isolated_kubo;
 
