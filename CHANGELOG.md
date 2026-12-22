@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Use a shared user Terminal client for `ww auth check` and `ww stat`.
+  Each invocation opens its own pinned session. Ctrl-C can now cancel the
+  initial dial and protocol negotiation. Command admission remains unchanged
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
+
 - Add a bounded in-memory `Topic(Datagram)` adapter with independent
   ingress and egress limits. Only the Host supplies receive metadata.
   Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
@@ -261,6 +266,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+
+- Add an opt-in Composer profile for whiteout manifests. Composer applies
+  deletions before merging the layer payload and produces a compact UnixFS
+  root ([#1178](https://github.com/wetware/ww/issues/1178)).
 
 - Add regression tests for execution ownership across concurrent logins,
   credential replacement and delegated Executors. The tests also check

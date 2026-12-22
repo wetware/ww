@@ -22,6 +22,7 @@ mod resolution;
 mod selection;
 mod snapshot;
 mod verify_capture;
+mod whiteout;
 
 pub use capture::{
     CaptureBatch, CaptureCancellation, CaptureRequest, CaptureStats, CapturedSource,
@@ -34,6 +35,7 @@ pub use selection::{
     KernelFileError, KernelFileFailure, VerifiedKernelFile,
 };
 pub use snapshot::{PublishedSources, SnapshotPublicationFailure};
+pub use whiteout::{encode_whiteout_layer, WHITEOUT_PROFILE};
 
 /// Versioned identity profile for structural image composition.
 pub const COMPOSER_PROFILE: &str = composer::PROFILE;
@@ -171,13 +173,36 @@ pub async fn dag_merge_cids(
 ) -> Result<Cid> {
     await_or_cancel(cancel, async {
         let composition = composer::compose(client, cids).await?;
-        client
-            .import_composed(&composition.root, &composition.blocks)
-            .await
-            .context("storing and pinning composed root")?;
-        Ok(composition.root)
+        store_composition(client, composition).await
     })
     .await
+}
+
+/// Explicitly opt into whiteout composition for a sequence of root layers.
+/// Accepts ordinary v1 root CIDs and whiteout descriptor CIDs. The caller must
+/// retain descriptor and payload DAGs through composition. Returns the pinned,
+/// materialized UnixFS root.
+pub async fn dag_merge_whiteout_layers(
+    layers: &[Cid],
+    client: &ipfs::BootClient,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Cid> {
+    await_or_cancel(cancel, async {
+        let composition = composer::compose_whiteout_layers(client, layers).await?;
+        store_composition(client, composition).await
+    })
+    .await
+}
+
+async fn store_composition(
+    client: &ipfs::BootClient,
+    composition: composer::Composition,
+) -> Result<Cid> {
+    client
+        .import_composed(&composition.root, &composition.blocks)
+        .await
+        .context("storing and pinning composed root")?;
+    Ok(composition.root)
 }
 
 /// Inspect an immutable source already retained and available to the caller.
