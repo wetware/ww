@@ -14,3 +14,9 @@ mod output;
     )
 )]
 mod input;
+
+#[allow(
+    dead_code,
+    reason = "private until a policy exports the supervised source Executor"
+)]
+mod compile;
