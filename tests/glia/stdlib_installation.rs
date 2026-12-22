@@ -5,6 +5,10 @@ use anyhow::ensure;
 use release::descriptor::AuthenticatedRelease;
 use serde::{Deserialize, Serialize};
 
+#[path = "stdlib_resolver.rs"]
+mod resolver;
+use resolver::{AdmissionError, Budget, LookupError, Resolver, Usage};
+
 const LIBRARY: &str = "lib/glia/stdlib/";
 const INDEX: &str = "lib/glia/stdlib/index.json";
 const LEAF: &str = "lib/glia/stdlib/leaf.glia";
@@ -140,11 +144,39 @@ fn validate_index<'a>(
 
 // The caller supplies one authenticated release and one independently selected,
 // immutable baseline root. The snapshot retains bytes and exposes only module names.
-#[derive(Debug)]
-struct Snapshot {
+#[derive(Debug, PartialEq, Eq)]
+struct SnapshotIdentity {
+    root: cid::Cid,
     descriptor: cid::Cid,
     inventory: cid::Cid,
-    modules: BTreeMap<String, Vec<u8>>,
+    profile: &'static str,
+}
+
+#[derive(Debug)]
+struct Source {
+    path: String,
+    digest: [u8; 32],
+    bytes: Box<[u8]>,
+}
+
+#[derive(Debug)]
+struct Snapshot {
+    identity: SnapshotIdentity,
+    modules: BTreeMap<String, Source>,
+}
+
+fn compare_snapshot(handle: &Resolver<'_>, snapshot: Snapshot) {
+    assert_eq!(handle.identity(), &snapshot.identity);
+    for (name, source) in snapshot.modules {
+        let (found, comparisons) = handle.lookup(&name);
+        let found = found.expect("verified module");
+        assert!(comparisons <= resolver::MAX_MODULES);
+        assert_eq!(found.identity, handle.identity());
+        assert_eq!(found.name, name);
+        assert_eq!(found.signed_path, source.path);
+        assert_eq!(found.digest, source.digest);
+        assert_eq!(found.bytes, source.bytes.as_ref());
+    }
 }
 
 async fn snapshot(
@@ -156,20 +188,53 @@ async fn snapshot(
     let inventory = artifacts
         .get(INDEX)
         .context("Glia source library unavailable")?;
+    ensure!(
+        inventory.size <= resolver::MAX_INDEX_BYTES,
+        "fixture index exceeds limit"
+    );
     let bytes = cell::image::read_verified_path(client, root, INDEX).await?;
     inventory.verify(&bytes)?;
     let index = serde_json::from_slice::<Index>(&bytes)?;
     let inventory = inventory.root;
     let sources = validate_index(&index, artifacts)?;
+    ensure!(
+        sources.len() <= resolver::MAX_MODULES,
+        "too many fixture modules"
+    );
+    let mut total_bytes = 0;
+    for (entry, source) in index.modules.iter().zip(&sources) {
+        ensure!(
+            entry.name.len() <= resolver::MAX_NAME_BYTES
+                && entry.path.len() <= resolver::MAX_PATH_BYTES
+                && source.size <= resolver::MAX_SOURCE_BYTES,
+            "fixture source exceeds limit"
+        );
+        total_bytes += source.size;
+    }
+    ensure!(
+        total_bytes <= resolver::MAX_SNAPSHOT_BYTES,
+        "fixture snapshot exceeds limit"
+    );
     let mut modules = BTreeMap::new();
     for (entry, source) in index.modules.into_iter().zip(sources) {
         let bytes = cell::image::read_verified_path(client, root, &entry.path).await?;
         source.verify(&bytes)?;
-        modules.insert(entry.name, bytes);
+        modules.insert(
+            entry.name,
+            Source {
+                path: entry.path,
+                digest: source.sha256,
+                bytes: bytes.into_boxed_slice(),
+            },
+        );
     }
     Ok(Snapshot {
-        descriptor: release.descriptor_cid(),
-        inventory,
+        identity: SnapshotIdentity {
+            root,
+            descriptor: release.descriptor_cid(),
+            inventory,
+            profile: PROFILE,
+        },
         modules,
     })
 }
@@ -302,8 +367,34 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
     installed(&root, &first)?;
     let mut running = Host::boot(home, &kubo, None).await?;
     let active_a = running.root().await?;
+    let budget = Budget::default();
     let snapshot_a = snapshot(&client, active_a, &a).await?;
-    assert_eq!(snapshot_a.modules["Leaf"], LEAVES[0]);
+    let resolver_a = budget.open(snapshot_a, PROFILE).unwrap();
+    let (leaf_a, comparisons) = resolver_a.lookup("Leaf");
+    let leaf_a = leaf_a.unwrap();
+    assert_eq!(comparisons, 1);
+    assert_eq!(leaf_a.bytes, LEAVES[0]);
+    assert_eq!(leaf_a.identity.root, active_a);
+    assert_eq!(leaf_a.identity.descriptor, a.descriptor_cid());
+    assert_eq!(leaf_a.identity.profile, PROFILE);
+    assert_eq!(leaf_a.digest, file(LEAF, LEAVES[0]).sha256);
+    assert_eq!(leaf_a.signed_path, LEAF);
+    let used_a = budget.usage();
+    assert_eq!(used_a.snapshots, 1);
+    assert_eq!(&resolver_a.lookup("Leaf").0.unwrap(), &leaf_a);
+    assert_eq!(
+        resolver_a.lookup("leaf"),
+        (Err(LookupError::MissingModule), 3)
+    );
+    assert_eq!(
+        resolver_a.lookup(LEAF),
+        (Err(LookupError::MissingModule), 3)
+    );
+    assert_eq!(
+        resolver_a.lookup(&"x".repeat(resolver::MAX_NAME_BYTES + 1)),
+        (Err(LookupError::NameLimit), 0)
+    );
+    assert_eq!(budget.usage(), used_a);
 
     let paths = library_artifacts(&next.descriptor.deployment);
     let next_leaf = paths[LEAF];
@@ -355,19 +446,18 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
     assert!(!pending.exists());
     installed(&root, &next)?;
     assert_eq!(running.root().await?, active_a);
-    assert_eq!(
-        snapshot(&client, active_a, &a).await?.modules,
-        snapshot_a.modules
-    );
+    compare_snapshot(&resolver_a, snapshot(&client, active_a, &a).await?);
     assert!(snapshot(&client, active_a, &b).await.is_err());
     running.child.kill().await?;
 
     let mut running = Host::boot(home, &kubo, None).await?;
     let active_b = running.root().await?;
-    let snapshot_b = snapshot(&client, active_b, &b).await?;
+    let verified_b = snapshot(&client, active_b, &b).await?;
     assert_ne!(active_a, active_b);
-    assert_ne!(snapshot_a.inventory, snapshot_b.inventory);
-    assert_eq!(snapshot_b.modules["Leaf"], LEAVES[1]);
+    assert_ne!(
+        resolver_a.identity().inventory,
+        verified_b.identity.inventory
+    );
     assert!(snapshot(&client, active_b, &a).await.is_err());
     running.child.kill().await?;
 
@@ -394,10 +484,41 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
             .to_string(),
         "release artifact SHA-256 mismatch: fhs/lib/glia/stdlib/index.json"
     );
+    let resolver_b = budget.open(verified_b, PROFILE).unwrap();
+    let (leaf_b, comparisons) = resolver_b.lookup("Leaf");
+    let leaf_b = leaf_b.unwrap();
+    assert_eq!(comparisons, 1);
+    assert_eq!(leaf_b.bytes, LEAVES[1]);
+    assert_eq!(leaf_b.identity.root, active_b);
+    assert_eq!(leaf_b.identity.descriptor, b.descriptor_cid());
+    assert_eq!(leaf_b.identity.profile, PROFILE);
+    assert_eq!(leaf_b.name, "Leaf");
+    assert_eq!(leaf_b.digest, next_leaf.sha256);
+    assert_eq!(leaf_b.signed_path, LEAF);
+
+    let used_both = Usage {
+        snapshots: 2,
+        source_bytes: used_a.source_bytes * 2,
+    };
+    assert_eq!(budget.usage(), used_both);
     assert_eq!(
-        snapshot(&client, active_b, &b).await?.modules,
-        snapshot_b.modules
+        budget
+            .open(snapshot(&client, active_b, &b).await?, PROFILE)
+            .err(),
+        Some(AdmissionError::LiveLimit)
     );
+    assert_eq!(budget.usage(), used_both);
+    compare_snapshot(&resolver_b, snapshot(&client, active_b, &b).await?);
+
+    // Interleave accesses through the two retained handles while the overlay is live.
+    for (handle, expected) in [
+        (&resolver_a, &leaf_a),
+        (&resolver_b, &leaf_b),
+        (&resolver_a, &leaf_a),
+    ] {
+        assert_eq!(&handle.lookup("Leaf").0.unwrap(), expected);
+    }
+    assert_eq!(budget.usage(), used_both);
 
     // In a second interruption, B's retained leaf is unavailable.
     fs::copy(&retained, &pending)?;
@@ -422,20 +543,29 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
 
     let mut running = Host::boot(home, &kubo, None).await?;
     assert_eq!(running.root().await?, active_a);
-    assert_eq!(
-        snapshot(&client, active_a, &a).await?.modules,
-        snapshot_a.modules
-    );
+    compare_snapshot(&resolver_a, snapshot(&client, active_a, &a).await?);
     running.child.kill().await?;
-    for ((root, snapshot), expected) in [(active_a, snapshot_a), (active_b, snapshot_b)]
-        .into_iter()
-        .zip(INVENTORY_CIDS)
-    {
-        assert_eq!(snapshot.inventory, expected.parse::<cid::Cid>()?);
+    for (handle, expected) in [&resolver_a, &resolver_b].into_iter().zip(INVENTORY_CIDS) {
+        let identity = handle.identity();
+        assert_eq!(identity.inventory, expected.parse::<cid::Cid>()?);
         eprintln!(
-            "synthetic library {} {} {} {root}",
-            PROFILE, snapshot.inventory, snapshot.descriptor
+            "synthetic library {} {} {} {}",
+            identity.profile, identity.inventory, identity.descriptor, identity.root
         );
     }
+    let recovered_a = snapshot(&client, active_a, &a).await?;
+    // The test consumer needs only its retained handles after provisioning.
+    drop(client);
+    drop(kubo);
+    assert_eq!(&resolver_b.lookup("Leaf").0.unwrap(), &leaf_b);
+    assert_eq!(&resolver_a.lookup("Leaf").0.unwrap(), &leaf_a);
+    drop(resolver_b);
+    assert_eq!(budget.usage(), used_a);
+    let reopened_a = budget.open(recovered_a, PROFILE).unwrap();
+    assert_eq!(reopened_a.lookup("Leaf"), resolver_a.lookup("Leaf"));
+    assert_eq!(budget.usage(), used_both);
+    drop(reopened_a);
+    drop(resolver_a);
+    assert_eq!(budget.usage(), Usage::default());
     Ok(())
 }
