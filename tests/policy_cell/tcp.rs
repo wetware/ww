@@ -1,4 +1,4 @@
-//! Production TCP, Noise and Yamux on loopback with an isolated policy Cell.
+//! Production TCP and QUIC on loopback with an isolated policy Cell.
 use super::*;
 use futures::{future::try_join_all, AsyncWriteExt};
 use libp2p::{swarm::DialError, Multiaddr, PeerId};
@@ -16,6 +16,19 @@ const PENDING_CONNECTIONS: usize = 16;
 #[tokio::test]
 #[ignore = "requires make policy-cell-probes"]
 async fn tcp_inbound_stream_admission() -> Result<()> {
+    run_host("/ip4/127.0.0.1/tcp/0", false).await
+}
+
+#[tokio::test]
+#[ignore = "requires make policy-cell-probes"]
+async fn sustained_stream_contention() -> Result<()> {
+    for listen in ["/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"] {
+        run_host(listen, true).await.with_context(|| listen)?;
+    }
+    Ok(())
+}
+
+async fn run_host(listen: &'static str, contention: bool) -> Result<()> {
     with_compiler(async |ticked, compiler| {
         let image = image::Image::new("rotated").await?;
         let keypair = libp2p::identity::Keypair::generate_ed25519();
@@ -26,7 +39,7 @@ async fn tcp_inbound_stream_admission() -> Result<()> {
         let swarm = SwarmService {
             params: SwarmServiceParams {
                 keypair,
-                listen: vec!["/ip4/127.0.0.1/tcp/0".parse()?],
+                listen: vec![listen.parse()?],
                 kubo_bootstrap: None,
                 kubo_peers: vec![],
             },
@@ -46,7 +59,12 @@ async fn tcp_inbound_stream_admission() -> Result<()> {
         });
         let init = ready.await??;
         let address = Multiaddr::try_from(init.network_state.wait_for_listen_addr().await)?;
-        ensure!(address.to_string().starts_with("/ip4/127.0.0.1/tcp/"));
+        let bound = address.to_string();
+        if listen.ends_with("/quic-v1") {
+            ensure!(bound.starts_with("/ip4/127.0.0.1/udp/") && bound.ends_with("/quic-v1"));
+        } else {
+            ensure!(bound.starts_with("/ip4/127.0.0.1/tcp/"));
+        }
         let host = Host::with_network(&image, init.network_state, init.stream_control);
         let tasks = LocalTaskScope::enter();
         let mut running = host.start(&image, ticked, compiler).await?;
@@ -56,14 +74,18 @@ async fn tcp_inbound_stream_admission() -> Result<()> {
         }
 
         let mut dial_errors = 0;
-        for (schedule, n) in [
-            (Schedule::Staged, BURST),
-            (Schedule::Established, BURST),
-            (Schedule::Fresh, 12),
-            (Schedule::Fresh, BURST),
-        ] {
-            dial_errors += burst(&host, peer, &address, schedule, n).await
-                .with_context(|| format!("{schedule:?} clients={n}"))?;
+        if contention {
+            contend(&host, peer, &address).await?;
+        } else {
+            for (schedule, n) in [
+                (Schedule::Staged, BURST),
+                (Schedule::Established, BURST),
+                (Schedule::Fresh, 12),
+                (Schedule::Fresh, BURST),
+            ] {
+                dial_errors += burst(&host, peer, &address, schedule, n).await
+                    .with_context(|| format!("{schedule:?} clients={n}"))?;
+            }
         }
         running.terminate.send(())?;
         ensure!(running.worker.await?? == Outcome::Terminated);
@@ -71,6 +93,9 @@ async fn tcp_inbound_stream_admission() -> Result<()> {
         tasks.wait().await;
         shutdown.send(())?;
         service.await??;
+        if contention {
+            return Ok(());
+        }
         // The Host flushes the last deltas at shutdown. Every failed dial must
         // have a matching connection-limit event in this isolated fixture.
         let mut limited = 0;
@@ -82,14 +107,14 @@ async fn tcp_inbound_stream_admission() -> Result<()> {
             if code == rpc::observability::EventCode::InboundConnectionLimited as u64 {
                 ensure!(fields["capacity"] == PENDING_CONNECTIONS);
                 limited += fields["count"].as_u64().context("missing count")?;
-            } else if (116..=120).contains(&code) {
+            } else if (116..=120).contains(&code) || code == 122 {
                 *discarded.entry(code).or_insert(0) += fields["count"].as_u64().context("missing count")?;
             }
         }
         println!("dial_errors={dial_errors} host_connection_limited={limited}");
         ensure!(limited == dial_errors as u64);
-        let limit = ww::host::PENDING_PER_REGISTRATION as u64;
-        ensure!(discarded == [(116, 1), (117, 1), (118, limit), (119, limit)].into(), "{discarded:?}");
+        let share = 2 * ww::host::PENDING_PER_REGISTRATION as u64 / 3;
+        ensure!(discarded == [(116, 1), (117, 1), (118, share), (119, 2 * share), (122, share)].into(), "{discarded:?}");
         Ok(())
     }).await
 }
@@ -286,7 +311,15 @@ async fn stalled_sibling(host: &Host, peer: PeerId, clients: &mut [Control]) -> 
         tokio::task::yield_now().await;
     }
     let third = rpc::stream_protocol("other")?;
-    let _other = host.control.clone().accept(third.clone())?;
+    let other = host.control.clone().accept(third.clone())?;
+    // A third stalled listener takes one third of the slots. Once the
+    // depths equalize, an additional arrival cannot displace another tail.
+    let share = 2 * LIMIT / 3;
+    let _third_queue = try_join_all(clients.iter().take(share).cloned().map(|mut c| {
+        let third = third.clone();
+        async move { c.open_stream(peer, third).await }
+    }))
+    .await?;
     let _full = clients[0].open_stream(peer, third).await;
     while host.control.inbound_stats().aggregate_full == before.aggregate_full {
         ensure!(host.control.inbound_stats().expired == before.expired);
@@ -297,9 +330,10 @@ async fn stalled_sibling(host: &Host, peer: PeerId, clients: &mut [Control]) -> 
         start.elapsed().as_micros(),
         host.control.inbound_stats()
     );
-    drop(stalled);
+    drop((stalled, other));
     let drained = host.control.inbound_stats();
-    ensure!(drained.pending == LIMIT && drained.closed == before.closed + LIMIT as u64);
+    ensure!(drained.pending == share && drained.closed == before.closed + 2 * share as u64);
+    ensure!(drained.evicted == before.evicted + share as u64);
     drop((queued, overflow));
 
     // Rebind the first protocol while the second queue still holds streams.
@@ -319,7 +353,103 @@ async fn stalled_sibling(host: &Host, peer: PeerId, clients: &mut [Control]) -> 
         "expiry elapsed_ms={} cumulative={end:?}",
         start.elapsed().as_millis()
     );
-    ensure!(end.pending == 0 && end.expired == before.expired + LIMIT as u64);
-    ensure!(end.accepted == end.delivered + end.expired + end.closed);
+    ensure!(end.pending == 0 && end.expired == before.expired + share as u64);
+    ensure!(end.accepted == end.delivered + end.expired + end.closed + end.evicted);
+    Ok(())
+}
+
+// Keep two listeners stalled across several expiry cycles. Every probe
+// represents new work on an already authenticated connection.
+async fn contend(host: &Host, peer: PeerId, address: &Multiaddr) -> Result<()> {
+    use ww::host::PENDING_PER_REGISTRATION as LIMIT;
+    let mut server = host.control.clone();
+    let a = rpc::stream_protocol("stalled")?;
+    let b = rpc::vat_protocol("stalled")?;
+    let stalled = [server.accept(a.clone())?, server.accept(b.clone())?];
+    let other = rpc::stream_protocol("echo")?;
+    let mut echo = server.accept(other.clone())?;
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn_local(async move {
+        while let Some((_, mut stream)) = echo.next().await {
+            stream.write_all(b"X").await.unwrap();
+            stream.flush().await.unwrap();
+        }
+    });
+    let mut clients = Vec::new();
+    for _ in 0..12 {
+        let mut client = cli::dial(address.clone(), peer).await?;
+        clients.push(client.behaviour().new_control());
+        tasks.spawn_local(async move { while client.next().await.is_some() {} });
+    }
+
+    let start = Instant::now();
+    let mut times = Vec::new();
+    let mut held = std::collections::VecDeque::new();
+    let mut full = 0;
+    let mut rounds = 0;
+    while start.elapsed() < Duration::from_millis(3300) {
+        let before = server.inbound_stats();
+        let outcomes = |s: libp2p_stream::InboundStats| {
+            s.accepted + s.registration_full + s.aggregate_full + s.stale
+        };
+        let offers = clients
+            .iter()
+            .cycle()
+            .take(2 * LIMIT)
+            .enumerate()
+            .map(|(i, c)| {
+                let mut c = c.clone();
+                let protocol = if i < LIMIT { a.clone() } else { b.clone() };
+                async move { c.open_stream(peer, protocol).await }
+            });
+        // Retain client endpoints beyond the Host deadline. A client close
+        // must not be what frees a pending slot.
+        let streams = try_join_all(offers).await?;
+        held.push_back((Instant::now(), streams));
+        while held
+            .front()
+            .is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(1))
+        {
+            held.pop_front();
+        }
+        while outcomes(server.inbound_stats()) < outcomes(before) + 2 * LIMIT as u64 {
+            tokio::task::yield_now().await;
+        }
+        let filled = server.inbound_stats();
+        full += usize::from(filled.pending == 2 * LIMIT);
+        let mut probe = clients[0].clone();
+        let mut user = clients[1].clone();
+        let sent = Instant::now();
+        let (ack, login) = tokio::join!(
+            async {
+                let mut stream = probe.open_stream(peer, other.clone()).await?;
+                let mut byte = [0];
+                stream.read_exact(&mut byte).await?;
+                ensure!(&byte == b"X");
+                anyhow::Ok(())
+            },
+            async {
+                let (mut driver, terminal) = connect(&mut user, peer).await?;
+                let login = policy_client::try_login(&terminal, peer, 6).await?;
+                check_decision(login, peer, 6).await?;
+                let _ = driver.shutdown_and_join().await?;
+                anyhow::Ok(())
+            }
+        );
+        ack.context("raw service lost progress")?;
+        login.context("Terminal lost progress")?;
+        times.push(sent.elapsed().as_micros());
+        rounds += 1;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    times.sort_unstable();
+    println!("transport={address} rounds={rounds} full={full} elapsed_ms={} pair_us={times:?} stats={:?}", start.elapsed().as_millis(),server.inbound_stats());
+    drop(stalled);
+    let end = server.inbound_stats();
+    println!("cleanup={end:?}");
+    ensure!(full > 1 && end.evicted > 0 && end.expired > 0);
+    ensure!(end.pending == 0 && end.delivered == 2 * rounds);
+    ensure!(end.accepted == end.delivered + end.expired + end.closed + end.evicted);
+    tasks.shutdown().await;
     Ok(())
 }

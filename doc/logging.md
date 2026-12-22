@@ -46,6 +46,7 @@ them. Every recognized event includes numeric `contract_version=1`.
 | 119 | host | accept_stream | discarded | pending_closed | WARN |
 | 120 | host | accept_stream | rejected | registration_closed | WARN |
 | 121 | host | accept_stream | changed | queue_activity | DEBUG |
+| 122 | host | accept_stream | discarded | pending_evicted | WARN |
 | 200 | cell | run | completed | process_exited | TRACE |
 | 201 | cell | run | failed | process_failed | WARN or ERROR |
 | 202 | cell | teardown | failed | cleanup_failed | ERROR |
@@ -90,7 +91,7 @@ Cell dependency on RPC. The subscriber resolves these codes through the same cat
 ### Inbound admission
 
 The Host samples inbound counters once per second and on swarm teardown.
-Codes 115–120 report each nonzero `count` since the previous sample.
+Codes 115–120 and 122 report each nonzero `count` since the previous sample.
 Code 115 counts only inbound connections that libp2p rejected with
 `connection_limits::Exceeded`. It groups counts by the configured `capacity`
 (16 pending or 64 established). Caller transport errors cannot identify the
@@ -100,7 +101,13 @@ Code 119 counts pending streams discarded when a registration, connection
 or swarm closed. Code 120 counts negotiations that finished after their
 registration closed, even if a successor registered the same protocol.
 
-Code 121 reports queue activity. A listener still needs a live permit after
+Code 121 reports queue activity. Code 122 counts pending streams displaced
+at the Host limit to admit work for a shorter queue. A displaced stream
+counts as an earlier acceptance and one eviction. Code 117 counts arrivals
+that could not enter the full queue. Neither event affects active work.
+See the [admission rule](dependencies/libp2p-stream.md#contention-at-the-host-limit).
+
+A listener still needs a live permit after
 delivery. Code 402 reports live permit exhaustion. Code 406 reports each
 login that exhausted per-Terminal or aggregate proof capacity. Neither event
 reports a policy denial. A disconnect does not authorize an operation replay.
@@ -134,6 +141,7 @@ compact output retains `field=value` pairs, including numeric
 | `timeout_ms`, `retry_ms` | integer | Configured deadline or retry delay; not measured elapsed time |
 | `capacity`, `active` | integer | Connection budget capacity and observed active connections |
 | `pending`, `high_water` | integer | Current and peak pending streams over the swarm lifetime (121) |
+| `max_wait_us` | integer | Longest queue residence in microseconds among streams delivered since Swarm start (121) |
 | `accepted`, `delivered` | integer | Streams queued and handed to listeners since the previous sample (121) |
 | `workers`, `worker` | integer | Executor count or process-local worker identity |
 | `count`, `bytes`, `grant`, `current_epoch`, `generation` | integer | Explicitly permitted bounded numeric diagnostics |

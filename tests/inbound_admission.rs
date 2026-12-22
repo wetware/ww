@@ -142,14 +142,24 @@ async fn stalled_services_hit_independent_then_aggregate_limits() {
         let s = pair.server.inbound_stats();
         assert_eq!((s.pending, s.registration_full), (2, 1));
         pair.exchange(&c, &mut live).await;
-        let _second = pair.burst(&b, 2).await;
-        let _refused = pair.burst(&c, 1).await;
+        let mut oldest = pair.burst(&b, 1).await.pop().unwrap();
+        let mut tail = pair.burst(&b, 1).await.pop().unwrap();
+        // 2/2/0 becomes 2/1/1. Another arrival for C would only swap depths.
+        let _third = pair.burst(&c, 2).await;
         let s = pair.server.inbound_stats();
-        assert_eq!((s.pending, s.high_water, s.aggregate_full), (4, 4, 1));
-
-        // One dequeue restores aggregate headroom while the first service stays full.
-        slow.next().await.unwrap();
-        pair.exchange(&c, &mut live).await;
+        assert_eq!(
+            (s.pending, s.high_water, s.evicted, s.aggregate_full),
+            (4, 4, 1, 1)
+        );
+        assert!(!matches!(tail.read(&mut [0]).await, Ok(1)));
+        let (_, mut survivor) = slow.next().await.unwrap();
+        survivor.write_all(b"X").await.unwrap();
+        survivor.flush().await.unwrap();
+        let mut byte = [0];
+        oldest.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"X");
+        live.next().await.unwrap();
+        let _refill = pair.burst(&b, 1).await;
         drop(stalled);
         let s = pair.server.inbound_stats();
         assert_eq!((s.pending, s.closed), (1, 2));
@@ -163,7 +173,37 @@ async fn stalled_services_hit_independent_then_aggregate_limits() {
         assert!(live.next().await.is_none());
         assert!(replacement.next().await.is_none());
         let s = pair.server.inbound_stats();
-        assert_eq!((s.pending, s.closed, s.delivered, s.accepted), (0, 3, 4, 7));
+        assert_eq!((s.pending, s.closed, s.delivered, s.accepted), (0, 3, 4, 8));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_full_host_preserves_the_last_stream_of_each_registration() {
+    // Keep expiration outside this test's timeout so slow CI scheduling
+    // cannot free a slot while the peer negotiates 96 distinct protocols.
+    let per_registration = ww::host::PENDING_PER_REGISTRATION;
+    let capacity = 2 * per_registration;
+    let limits =
+        Behaviour::with_inbound_limits(per_registration, capacity, Duration::from_secs(30));
+    over_memory(limits, |mut pair| async move {
+        let terminal = StreamProtocol::new(rpc::user_terminal::PROTOCOL);
+        let mut live = pair.server.accept(terminal.clone()).unwrap();
+        let mut registrations = Vec::new();
+        let mut clients = Vec::new();
+        for i in 0..capacity {
+            let name = rpc::stream_protocol(&format!("service{i}")).unwrap();
+            registrations.push(pair.server.accept(name.clone()).unwrap());
+            clients.extend(pair.burst(&name, 1).await);
+        }
+        let _refused = pair.burst(&terminal, 1).await;
+        let s = pair.server.inbound_stats();
+        assert_eq!((s.pending, s.evicted, s.aggregate_full), (capacity, 0, 1));
+        drop(registrations.pop());
+        pair.exchange(&terminal, &mut live).await;
+        drop(registrations);
+        let s = pair.server.inbound_stats();
+        assert_eq!((s.pending, s.closed, s.delivered), (0, capacity as u64, 1));
     })
     .await;
 }

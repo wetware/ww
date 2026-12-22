@@ -436,7 +436,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Bound pending inbound application streams per registration and Host.
-  Expire stalled queues and discard work when a listener retires. Report
+  At capacity, shorter queues can claim space from longer queues. Expire
+  stalled streams and discard work when a listener retires. Report
   stream and connection rejection reasons separately
   ([#1204](https://github.com/wetware/ww/issues/1204)).
 

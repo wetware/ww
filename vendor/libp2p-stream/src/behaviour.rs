@@ -48,6 +48,8 @@ impl Behaviour {
     }
 
     /// Configure pending negotiated streams independently of live sessions.
+    /// At aggregate capacity a queue at least two entries shorter than the
+    /// longest can take its newest slot. No active stream can be displaced.
     /// Panics if any limit is zero.
     pub fn with_inbound_limits(
         per_registration: usize,

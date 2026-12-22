@@ -173,6 +173,7 @@ fn report_admission(previous: InboundStats, current: InboundStats) {
         (StreamExpired, current.expired - previous.expired),
         (StreamClosed, current.closed - previous.closed),
         (StreamStale, current.stale - previous.stale),
+        (StreamEvicted, current.evicted - previous.evicted),
     ] {
         if count > 0 {
             tracing::warn!(target: "ww::host", event_code = code as u16, count);
@@ -183,6 +184,7 @@ fn report_admission(previous: InboundStats, current: InboundStats) {
             event_code = StreamActivity as u16,
             pending = current.pending,
             high_water = current.high_water,
+            max_wait_us = current.max_wait.as_micros() as u64,
             accepted = current.accepted - previous.accepted,
             delivered = current.delivered - previous.delivered,
         );
@@ -244,6 +246,7 @@ fn numeric(name: &str) -> bool {
             | "count"
             | "pending"
             | "high_water"
+            | "max_wait_us"
             | "accepted"
             | "delivered"
             | "bytes"
@@ -715,10 +718,12 @@ mod tests {
         let current = InboundStats {
             pending: 2,
             high_water: 10,
+            max_wait: std::time::Duration::from_micros(450),
             accepted: 30,
             delivered: 19,
             expired: 5,
-            closed: 4,
+            closed: 3,
+            evicted: 1,
             registration_full: 21,
             aggregate_full: 2,
             stale: 5,
@@ -733,7 +738,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
             .collect();
-        assert_eq!(events.len(), 10, "{events:?}");
+        assert_eq!(events.len(), 11, "{events:?}");
         assert_eq!(events[0]["capacity"], 16);
         assert_eq!(events[1]["capacity"], 64);
         for (event, (reason, count)) in events.iter().zip([
@@ -742,19 +747,21 @@ mod tests {
             ("registration_full", 1),
             ("aggregate_full", 2),
             ("pending_expired", 3),
-            ("pending_closed", 4),
+            ("pending_closed", 3),
             ("registration_closed", 5),
+            ("pending_evicted", 1),
         ]) {
             assert_eq!(event["reason"], reason);
             assert_eq!(event["count"], count);
         }
-        assert_eq!(events[7]["reason"], "queue_activity");
-        assert_eq!(events[7]["pending"], 2);
-        assert_eq!(events[7]["high_water"], 10);
-        assert_eq!(events[7]["accepted"], 10);
-        assert_eq!(events[7]["delivered"], 1);
-        assert_eq!(events[8]["reason"], "connection_budget_exhausted");
-        assert_eq!(events[9]["reason"], "proof_capacity_exhausted");
+        assert_eq!(events[8]["reason"], "queue_activity");
+        assert_eq!(events[8]["pending"], 2);
+        assert_eq!(events[8]["high_water"], 10);
+        assert_eq!(events[8]["max_wait_us"], 450);
+        assert_eq!(events[8]["accepted"], 10);
+        assert_eq!(events[8]["delivered"], 1);
+        assert_eq!(events[9]["reason"], "connection_budget_exhausted");
+        assert_eq!(events[10]["reason"], "proof_capacity_exhausted");
     }
 
     #[test]

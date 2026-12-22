@@ -2,7 +2,7 @@
 
 The [native harness](../../policy_cell.rs) runs a test PID0, an ordinary
 Rust policy Cell and an ordinary delegate Cell. The Host generation tests
-use libp2p memory streams or authenticated TCP loopback. The other tests
+use libp2p memory streams or authenticated TCP and QUIC loopback. The other tests
 call native `Terminal.login` in process. Calls between Cells and the Host use the existing P3 transport.
 A loopback server supplies read-only UnixFS blocks
 and size metadata to `CidTree`. The test needs no Kubo daemon.
@@ -31,13 +31,14 @@ workload, recovery schedules and resource measurements.
 ## Inbound admission
 
 The [memory tests](../../inbound_admission.rs) run without Wasm probes.
-The [TCP test](../../policy_cell/tcp.rs) requires the probes above. Use
+The [TCP and QUIC tests](../../policy_cell/tcp.rs) require the probes above. Use
 the default connection, proof and login limits for qualification.
 
 ```sh
 cargo test --locked -p libp2p-stream
 cargo test --locked -p ww --test inbound_admission
 cargo test --locked -p ww --test policy_cell -- tcp_inbound_stream_admission --ignored --nocapture
+cargo test --locked -p ww --test policy_cell -- sustained_stream_contention --ignored --nocapture
 WW_TEST_CLIENTS=48 WW_TEST_RECOVERY=sync cargo test --locked -p ww --test policy_cell -- concurrent_reauthentication --ignored --nocapture
 ```
 
@@ -51,8 +52,18 @@ stream opening. Each issued grant must open and read the expected Leaf.
 
 The mixed phase stalls a raw listener, checks a signed Terminal login and
 fills the remaining pending capacity with a second protocol. The test
-sends 16 KiB on each stream of the second protocol. It checks overflow, deregistration,
-replacement, expiry without arrivals and the final Host event counts.
+sends 16 KiB on each stream of the second protocol. A third stalled
+listener claims an equal share. The test checks tail eviction, overflow,
+deregistration, replacement, idle expiry and the final Host event counts.
+
+`sustained_stream_contention` runs each transport separately. It keeps two
+listeners stalled, offers a full burst to each before every pair of probes
+and checks a raw reply and a fresh signed login with a grant read. The
+probes use established connections. Each trial spans multiple queue
+deadlines. The test requires repeated saturation, eviction, expiration and
+zero remaining pending charges after listener teardown. The reported
+`pair_us` includes the slower of the two probes and RPC shutdown.
+
 The memory recovery command separately exercises two generations and
 the original synchronized workload. See the [admission contract](../../../doc/dependencies/libp2p-stream.md#inbound-admission).
 

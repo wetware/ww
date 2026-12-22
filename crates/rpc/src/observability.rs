@@ -32,6 +32,7 @@ pub enum EventCode {
     StreamClosed = 119,
     StreamStale = 120,
     StreamActivity = 121,
+    StreamEvicted = 122,
     CellExited = 200,
     CellFailed = 201,
     CellCleanupFailed = 202,
@@ -183,6 +184,13 @@ pub fn contract(code: u64) -> Option<Contract> {
             "changed",
             "queue_activity",
             "Inbound stream queue activity",
+        ),
+        122 => (
+            "host",
+            "accept_stream",
+            "discarded",
+            "pending_evicted",
+            "Pending stream displaced by a shorter queue",
         ),
         100 => (
             "host",

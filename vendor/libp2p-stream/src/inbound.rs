@@ -15,14 +15,17 @@ use libp2p_swarm::{ConnectionId, Stream, StreamProtocol};
 use crate::{AlreadyRegistered, queue::lock};
 
 /// Cumulative for one behaviour. Each accepted stream is either pending,
-/// delivered, expired or closed. Rejected arrivals never enter that total.
+/// delivered, expired, evicted or closed. Rejected arrivals never enter that total.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InboundStats {
     pub pending: usize,
     pub high_water: usize,
+    /// Longest queue residence among streams delivered to listeners.
+    pub max_wait: Duration,
     pub accepted: u64,
     pub delivered: u64,
     pub expired: u64,
+    pub evicted: u64,
     pub closed: u64,
     pub registration_full: u64,
     pub aggregate_full: u64,
@@ -50,10 +53,32 @@ struct Registry {
     // One bounded, arrival-ordered list. Scans are bounded by pending
     // capacity, even with many idle registrations. No per-listener buffers.
     pending: Vec<Pending>,
+    // Reused only under aggregate pressure. At most one key per occupied slot.
+    depths: HashMap<u64, usize>,
     stats: InboundStats,
 }
 
 impl Registry {
+    /// Transfer one slot only when doing so strictly reduces the difference
+    /// in depths. Never displace a sole entry, or shuffle equal contenders.
+    fn displace_tail(&mut self, incoming: usize) -> Option<Pending> {
+        self.depths.clear();
+        let mut threshold = incoming + 2;
+        let mut victim = None;
+        for (i, pending) in self.pending.iter().enumerate() {
+            let depth = self.depths.entry(pending.id).or_default();
+            *depth += 1;
+            // Last maximum wins: the newest tail among the longest queues.
+            if *depth >= threshold {
+                victim = Some(i);
+                threshold = *depth;
+            }
+        }
+        let index = victim?;
+        self.stats.evicted += 1;
+        Some(self.pending.remove(index))
+    }
+
     fn discard(&mut self, remove: impl FnMut(&mut Pending) -> bool) -> Vec<Pending> {
         let retired: Vec<_> = self.pending.extract_if(.., remove).collect();
         self.stats.closed += retired.len() as u64;
@@ -162,14 +187,20 @@ impl Inbound {
         let ready = registration.ready.clone();
         let arrived = Instant::now();
         expired = state.expire(arrived, self.max_age);
-        if state.pending.iter().filter(|p| p.id == id).count() >= self.per_registration {
+        let depth = state.pending.iter().filter(|p| p.id == id).count();
+        if depth >= self.per_registration {
             state.stats.registration_full += 1;
             return;
         }
-        if state.pending.len() >= self.aggregate {
-            state.stats.aggregate_full += 1;
-            return;
-        }
+        let displaced = if state.pending.len() == self.aggregate {
+            let Some(tail) = state.displace_tail(depth) else {
+                state.stats.aggregate_full += 1;
+                return;
+            };
+            Some(tail)
+        } else {
+            None
+        };
         let arm = state.pending.is_empty();
         state.pending.push(Pending {
             id,
@@ -182,6 +213,7 @@ impl Inbound {
         state.stats.accepted += 1;
         drop(state);
         drop(expired);
+        drop(displaced);
         if arm {
             self.timer.wake();
         }
@@ -244,10 +276,12 @@ impl IncomingStreams {
         if state.stopped {
             return Poll::Ready(None);
         }
-        let expired = state.expire(Instant::now(), self.inbound.max_age);
+        let now = Instant::now();
+        let expired = state.expire(now, self.inbound.max_age);
         let result = if let Some(index) = state.pending.iter().position(|p| p.id == self.id) {
             let item = state.pending.remove(index);
             state.stats.delivered += 1;
+            state.stats.max_wait = state.stats.max_wait.max(now.duration_since(item.arrived));
             Poll::Ready(Some((item.peer, item.stream, item.arrived)))
         } else {
             Poll::Pending

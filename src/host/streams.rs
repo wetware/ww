@@ -30,7 +30,9 @@ pub fn application_streams() -> libp2p_stream::Behaviour {
     libp2p_stream::Behaviour::with_inbound_limits(
         PENDING_PER_REGISTRATION,
         2 * PENDING_PER_REGISTRATION,
-        std::time::Duration::from_secs(1),
+        // Limit time spent retaining unread transport buffers. This is
+        // separate from the login deadline and transport receive credit.
+        std::time::Duration::from_millis(250),
     )
 }
 

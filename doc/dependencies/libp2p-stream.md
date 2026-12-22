@@ -11,7 +11,7 @@ source. To obtain its exact Git tree ID, run
 The outbound withdrawal baseline is
 `14f8c83a3af92c42c50c4d8c6714a66c0e0ea35e`, vendor tree
 `49c1a1ff55e11a46448d29e5e21b9759d94acbc6`. The inbound admission patch
-produces vendor tree `1530e554d674c0aec4295f65f01d0b68b951798b`.
+produces vendor tree `a5c93c3c354ee372b28624f537a4dbcf5e7e822b`.
 
 The source distribution is the crates.io package `libp2p-stream 0.5.0-alpha`,
 archive SHA-256 `f601608210b097bfd4433de5fd262fdfddc89b70ebdb00fb7f2f10c2f5ffb677`.
@@ -41,12 +41,37 @@ requests. The Swarm retains any upgrade that the handler has already emitted.
 [Host policy](../../src/host/streams.rs) selects
 `Behaviour::with_inbound_limits` for raw streams, both VAT modes and the
 user Terminal. The provisional limits are **48 per registration, 96 per
-Host and one second pending**. The [original synchronized workload](../../tests/fixtures/policy-cell/recovery.md#qualification-findings-at-28307d43)
+Host and 250 ms pending**. The [original synchronized workload](../../tests/fixtures/policy-cell/recovery.md#qualification-findings-at-28307d43)
 lost 45 of 48 streams. A 16-slot variant still lost 27 on shared-executor
 TCP. A listener can now absorb the entire measured burst even when no
-dequeue interleaves. A second listener can absorb an equal burst. The Host
-rejects additional streams at the aggregate bound. This scheme gives no
-reserved capacity to a third service, individual peers or live RPCs.
+dequeue interleaves. A second listener can absorb an equal burst.
+
+Across three local trials of the [admission tests](../../tests/fixtures/policy-cell/README.md#inbound-admission),
+the longest successful queue wait was 16.32 ms. The 250 ms deadline
+leaves more than 15 times that observed wait for listener scheduling.
+Measure queue time separately from the time to authenticate and use a
+grant. Only the former needs to fit the pending deadline.
+
+### Contention at the Host limit
+
+Two stalled listeners can refill every slot before another service runs,
+even across successive expirations. When the Host queue is full, an
+arrival can displace the newest entry of a longest queue if that queue
+has at least two more entries than the arriving registration. Among ties
+the newest tail loses its slot. The registry replaces the entry under
+the same lock and drops the displaced stream after releasing the lock.
+The per-registration limit still applies first.
+
+For example, depths of 48, 48 and 0 can become 48, 47 and 1. Continued
+offers to the third listener can bring the depths to 32 each. No transfer
+can swap two depths that differ by one or remove a registration's only
+stream. This avoids cycling slots between equally backlogged services.
+A full queue with one stream on each of 96 registrations rejects a new
+registration's first arrival until a slot opens. The rule treats Terminal
+like any other registration. It assigns no tenant quotas or live RPC
+permits.
+
+### Lifecycle
 
 The [inbound registry](../../vendor/libp2p-stream/src/inbound.rs) stores
 one arrival-ordered list. Each listener takes the earliest stream matching
@@ -67,8 +92,9 @@ Idle registrations have no preallocated stream queues.
 3. One `futures-timer` deadline drives expiry in `Behaviour::poll`, even
    when a listener never polls. Admission and dequeue also check age.
    A delayed Swarm poll can delay disposal but cannot make an expired
-   entry eligible. No per-stream timer task runs. One second limits idle
-   retention to a tenth of the default login timeout.
+   entry eligible. No per-stream timer task runs.
+   Check `max_wait_us` on successful deliveries and
+   expiration counts together when assessing scheduler delays.
 4. Removing an entry releases both charges. On delivery the listener
    checks the generation and any readiness gate and tries the existing
    live budget synchronously before dispatch. No second waiting queue
@@ -80,7 +106,7 @@ Idle registrations have no preallocated stream queues.
    Handler drop removes work for its connection. Swarm shutdown drains
    all pending streams and wakes surviving listeners. The accounting
    identity in `Control::inbound_stats` is
-   `accepted = pending + delivered + expired + closed`. Rejections before
+   `accepted = pending + delivered + expired + closed + evicted`. Rejections before
    insertion have separate [Host events](../logging.md#inbound-admission).
 
 Each pending entry retains a negotiated transport stream, peer, connection,
@@ -90,8 +116,16 @@ Yamux receive windows of 256 KiB represent 24 MiB of credit. QUIC has
 different limits. The pinned `libp2p-quic 0.14.0` defaults allow 10,000,000
 bytes per stream and 15,000,000 per connection. The stream count bounds
 retained handles. Process RSS also depends on payloads and transport state.
-Measure transport buffers separately before adopting limits for other
-deployment profiles.
+A shorter deadline reduces the time available to accumulate data in one
+burst. A fast sender can still fill the available credit before expiration.
+Under sustained pressure, faster turnover also admits more streams per
+second. This can increase CPU use and retained QUIC receive buffer capacity.
+Quinn can retain storage for frame descriptors after dropping unread
+payloads. Zero pending streams does not imply zero transport allocations.
+
+Changing the QUIC stream receive window also affects active transfers
+and all other protocols on both inbound and outbound connections.
+Measure long-path throughput before selecting a different transport limit.
 
 ## Maintenance
 
@@ -110,8 +144,9 @@ On each upgrade, verify that the Swarm captures `InboundOpenInfo` with
 the advertised protocols and returns it unchanged on negotiation.
 
 Remove the inbound patch when upstream provides equivalent bounded
-handoff, registration identity, idle expiry, accounting and cleanup.
-Rerun the [memory and TCP regressions](../../tests/fixtures/policy-cell/README.md#inbound-admission)
+handoff, service isolation, registration identity, idle expiry, accounting
+and cleanup.
+Rerun the [memory, TCP and QUIC regressions](../../tests/fixtures/policy-cell/README.md#inbound-admission)
 and the vendored handler race tests. A larger upstream channel alone
 cannot reject a negotiation completed against a retired registration.
 
