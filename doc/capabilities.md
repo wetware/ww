@@ -78,6 +78,472 @@ client.
   ordinal mistakes; it is not a security boundary against malicious deployer
   code.
 
+## Topic capability contract
+
+[`topic.capnp`](../capnp/topic.capnp) defines the shared RPC contract.
+[`rpc::topic::InMemoryTopic`](../crates/rpc/src/topic.rs) implements
+`Topic(Payload)` on a Tokio `LocalSet`. Stock PID0 grants no Topic. A trusted
+provisioner must delegate a preconfigured capability to a Cell. The reference
+determines authority. `Topic.name()` returns an immutable description. Two
+topics can share a name and a receive type while remaining independently
+revocable.
+
+`Topic(T)` inherits `Publisher` and `Subscriber(T)`. A provisioner can grant
+`publish` and `subscribe` independently. Capture each method on its declaring
+interface. All instantiations of a generic interface share method keys.
+Enforce separate grants on separate references, even when the receive types
+differ. Casting a client changes the Rust type and preserves the grant.
+
+Allow `Subscription.cancel` and `Subscription.wait` through the recursive
+policy on a subscribe grant so both pipelined and resolved handles work.
+Each handle exposes only these operations on its own registration, even
+when the parent grant permits publication. The subscriber separately
+supplies a callback restricted to `Consumer.consume`.
+
+### Datagram delivery
+
+[`discovery.capnp`](../capnp/discovery.capnp) defines the receive type for
+`Topic(Datagram)`. A publisher supplies only bytes. The Host supplies the
+observed UDP source and payload to each consumer. `SocketAddress.ipv4`
+stores the first octet in the high byte. For example, `192.0.2.22` encodes
+as `0xc0000216`.
+
+[`rpc::topic::datagram::DatagramTopic`](../crates/rpc/src/topic/datagram.rs)
+runs on a Tokio `LocalSet`. A trusted owner fixes the destination and
+issues publish-only, subscribe-only or combined grants. Only the Host
+holds a `DatagramPort`. The Host must validate the interface, source,
+destination and truncation before calling `observe`.
+
+| Path | Admission and delivery |
+| --- | --- |
+| Host to Cell | A private `InMemoryTopic` publisher admits one frame per observation. Each registration charges six source bytes plus the payload. Overload evicts the oldest queued frames. |
+| Cell to Host | `publish` admits raw bytes to one FIFO shared by the scope's publishers. Reject excess bytes or messages without evicting accepted publications. The Host drains the FIFO with `recv` or `try_recv`. |
+
+`DatagramLimits` sets the raw payload limit in both directions. Each
+direction has its own fixed one-second admission window across all grants.
+A one-second interval crossing a boundary can admit twice the configured
+rate. A full outbox rejects calls before charging the rate. Empty
+publications still consume a slot. The adapter opens no sockets.
+
+Grant revocation ends that grant's subscriptions and rejects new calls.
+Accepted egress belongs to the scope. Owner release stops admission and
+requests cancellation. A tracked task discards pending egress on epoch
+retirement or executor shutdown and wakes waiting readers. Await
+`DatagramTopic::shutdown` to join that task and the delivery workers.
+The limits cover application queues and registrations. A dequeued
+publication belongs to the Host. RPC, allocator and Wasm memory are
+outside these limits.
+
+A separate `CandidateSink` grant accepts a binary PeerID and proposed TCP
+destination without requiring a previous datagram. The sink fixes the
+interface generation. Acknowledgement means local admission only. A
+nomination establishes no authenticated identity, membership or execution
+authority. Only the [experimental fixture](../tests/fixtures/topic/datagram.md)
+currently supplies these grants.
+
+### Publication
+
+`Publisher.publish(msg :Data) -> ()` acknowledges admission only. A Topic
+can accept a publication with zero subscribers. The call must never wait
+for a subscriber to consume a message. Success promises no delivery,
+consumption, persistence, retransmission or delivery tracking.
+
+Permission denial, revocation, excessive payload size and rate limits must
+reject the RPC. Await the response to observe rejection. A transport failure
+can leave admission unknown. Do not retry automatically.
+
+### Delivery and cancellation
+
+`T` describes the received message. Use `Topic(Payload)` for unchanged
+bytes. Each subscription has an independent FIFO bounded by message count
+and payload bytes. Bound registration count, publication size and admission
+rate separately. Delivery is best effort. Retained messages stay in order.
+For periodic announcements, prefer evicting the oldest queued message on
+overflow. Numerical limits remain provisional.
+
+Each subscription permits one outstanding `Consumer.consume(msg :T) -> ()`.
+Its acknowledgement lets that worker dispatch the next message. Other
+subscriptions progress independently. Do not retry failed callbacks.
+
+Keep the returned `Subscription` alive. `cancel()` is idempotent while the
+handle remains valid. Final release closes the registration when RPC observes
+the last reference disappear. Cancellation, revocation and epoch retirement
+must remove affected registrations, discard queued messages, wake idle or
+blocked workers and release pending delivery work. A callback already in
+progress may finish. Its completion cannot restart delivery.
+
+### Observing termination
+
+`Subscription.wait() -> ()` observes closure of one registration. A pending
+wait retains only a receiver for the result. Keep a separate handle to stay
+subscribed. Dropping a wait does not cancel the subscription. Concurrent
+waiters receive the same outcome. Later calls through a valid handle read
+that outcome again, even after another `cancel()`.
+
+| Event | Result for a pending wait |
+| --- | --- |
+| Cancellation or final reference release | Success |
+| Consumer disconnect reported by RPC | `Disconnected` |
+| Other callback error | `Failed` |
+| Grant revocation or shutdown | `TargetRevoked` |
+| Epoch retirement | `StaleEpoch` |
+
+The first closure records the result after removing the registration and
+discarding queued messages. The server retains a fixed-size outcome and
+omits consumer diagnostics. New calls still pass through the membrane.
+A revoked or stale handle cannot recover an earlier result.
+
+A wait can complete before the worker exits or an outstanding callback
+finishes. It gives no delivery receipt. A caller that loses its own
+connection might receive a transport error without learning the outcome.
+There is no automatic resubscription.
+
+### In-memory limits and ownership
+
+The owner supplies `TopicLimits` for one instance. All grants on that
+instance share the admission counter and registration budget. Rejected calls
+consume no quota. A publication with zero subscribers consumes one admission.
+
+The server admits at most `R = publications_per_second` messages in each
+fixed one-second window starting at construction. **Any rolling second can
+contain up to `2 × R` admissions.** For example, with `R = 2`, two admissions
+at 999 ms and two at 1,000 ms are valid. The counter limits accepted
+publications. It does not smooth bursts or limit attempted RPCs.
+
+With `N = registrations`, the following bounds apply across all grants,
+including workers still exiting after cancellation or revocation.
+
+| Resource | Maximum per Topic |
+| --- | --- |
+| Delivery workers | `N` |
+| Queued messages, including empty messages | `N × queue_messages` |
+| Queued payload bytes | `N × queue_bytes` |
+| Outstanding callback waits | `N` |
+| Pending `Subscription.wait` observers on active registrations | `16 × N` |
+| Payload bytes in outstanding callbacks | `N × payload_bytes` |
+
+The provisional limit is 16 pending waits per registration across aliases.
+Additional waits return `Overloaded`. A slot becomes available when the
+server drops a pending wait. Completed registrations need no waiter slots.
+
+The server shares one payload copy among receiving FIFOs. Each FIFO charges
+the full length and evicts its oldest queued messages until both limits
+permit insertion. These bounds describe logical delivery work. They exclude
+incoming requests, transient copies, retained client references, allocator
+overhead, transport buffers and work continuing at the consumer.
+
+`publisher()`, `subscriber()` and `combined()` each return a client and a
+separate `Revoker`. Calling `revoke()` stops all subscriptions on that grant.
+Callback failure ends only the affected registration. Explicit cancellation
+removes the registration from fan-out before replying. Its worker still
+counts toward the registration limit until it exits. Dropping the owner
+requests shutdown. Await `shutdown()` to join all workers while the
+`LocalSet` is running. Retained grants hold weak references to the Topic
+state. Old handles cannot cancel a replacement registration.
+
+The [P3 integration tests](../tests/fixtures/topic/README.md#production-integration)
+show how a trusted provisioner passes a grant to an ordinary Cell.
+Keep the owner and revoker with the provisioner. Select `publisher()`,
+`subscriber()` or `combined()` and put only the selected client in
+`NamedCapabilities`. Use `encode_exports` in the Cell's `GraftBuilder`
+to populate `Membrane.extras`. The Cell retrieves the reference with
+`system::get_extra`. The export key is local to the graft. Provisioning
+requires no `Network`, `Routing` or `Runtime` grant.
+
+The experimental cases retain their streaming publisher and separate wire
+IDs. Their callback measurements do not measure acknowledged publication.
+
+## Portable user identity
+
+`authority::UserId` identifies an Ed25519 identity public key across Hosts.
+Each Host separately decides which login credentials map to that identity
+and which capabilities to issue. Rotating a login credential preserves the
+ID. Replacing the identity key changes it. Even when one key serves both
+roles, login requires explicit authorization. An ID alone conveys no rights.
+
+### Canonical v1 bytes
+
+The wire value is exactly 49 bytes. Offsets start at zero. Byte values use hexadecimal.
+Offsets and lengths use decimal.
+
+| Offset | Bytes | Meaning |
+|---|---|---|
+| 0 | `00` | Identity multihash code |
+| 1 | `2f` | Payload length, 47 bytes |
+| 2–12 | `77 77 3a 75 73 65 72 3a 76 31 00` | ASCII `ww:user:v1` and one NUL byte |
+| 13–14 | `08 01` | libp2p PublicKey protobuf field 1, Ed25519 |
+| 15–16 | `12 20` | Field 2, length 32 |
+| 17–48 | 32 bytes | Canonical compressed Ed25519 public key |
+
+The versioned domain separates user IDs from transport peer IDs even for
+the same key. The identity multihash embeds the complete tagged key. A
+decoder can validate the key offline without a key lookup or a second
+copy of the key. A digest would shorten the ID but require the original
+key to check its encoding. The ID exposes the public key and permits
+correlation across Hosts. It proves neither possession nor enrollment.
+
+Require a canonical compressed point in the prime-order subgroup. Reject
+the identity point, weak keys, invalid points and alternate encodings.
+Decode the multihash and tagged Ed25519 protobuf, derive the ID again,
+and compare all 49 bytes. Reject other codes, lengths, domains, field
+orders, key types and trailing data.
+
+The first [golden vector](../crates/user-id/src/lib.rs) uses the
+first Ed25519 public key from RFC 8032 §7.1. Both lines use hex.
+
+```text
+key  d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+id   002f77773a757365723a76310008011220d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+```
+
+The Cap’n Proto `UserId` struct in [system.capnp](../capnp/system.capnp)
+wraps the canonical bytes in its `bytes` field. Native code validates the
+field with `UserId::from_bytes`. A future text format could use unpadded
+lowercase base32 with a multibase prefix (80 characters total).
+
+### User Terminal login
+
+The client authenticates the pinned Host PeerID and opens only
+`/ww/0.2.0/terminal` before presenting a single-use `Signer`. A local client
+derives the pin from the public key of the persistent Host identity.
+The same principal can use that identity or a separate login credential.
+The client uses a fresh transport identity in either case.
+
+The client derives the signing domain from the verified pin. The Host
+derives the expected domain from its own local PeerID. Both use the
+reserved service identifier. Neither takes the destination from the
+challenge, login credential or policy.
+
+| Field | Encoding |
+|---|---|
+| `peer-hex` | Lowercase hex of the canonical binary `PeerId::to_bytes()`, including the multihash prefix |
+| Domain | `ww-user-login/ww/0.2.0/terminal/peer/<peer-hex>` |
+| Payload type | `/<domain>/challenge` |
+| Payload | `uint64_be(nonce) || uint64_be(epochSeq)` (exactly 16 bytes) |
+
+Use the existing libp2p `SignedEnvelope` framing. Sign the domain,
+payload type and payload in order, each prefixed by its unsigned varint
+byte length. Return the protobuf envelope in `Signer.sign`. The
+[golden vectors](../crates/authority/src/user_login.rs) include both the
+signing input and complete envelope.
+
+Terminal verifies the signature, payload type and exact challenge before
+policy lookup. It checks the epoch again at grant commit. A proof binds
+the Host and service. It contains no transport connection identifier or
+channel binding. Each new login requires a fresh proof.
+
+An unsupported protocol ends negotiation before signer presentation.
+Neither side falls back to `/ww/0.1.0/terminal` or the application domain.
+Application vats and the command service retain their existing protocols
+and signing domains.
+
+### Trusted policy boundary
+
+`Terminal.login` accepts a `Signer`. Terminal verifies the challenge
+and passes `AuthenticatedIdentity` to the installed policy. Trusted native
+code selects a callback with `TerminalServer::with_user_policy` or the
+registered policy Cell with `TerminalServer::with_registered_policy`.
+Only trusted user policies bind a `UserId` to a local `SessionGrant`. Callers of
+`Authority.guard` and `VatListener.serveAuthenticated` can select methods
+on capabilities they supply. Their profile names and recipient keys never
+supply an administrative identity.
+
+Terminal sends the verified 32-byte Ed25519 public key to `AuthPolicy.authorize`.
+When PID0 registers an effective execution ceiling, Terminal also supplies
+a fresh [execution offer](#native-execution-issuance-contract).
+`TerminalServer::with_policy_cell` omits issuance. The policy returns
+denial or a `UserId` and a session `Membrane`.
+The adapter rejects missing or invalid IDs and missing session capabilities.
+A disconnected policy fails closed. Terminal applies its own deadline.
+The local `SessionGrant` holds the binding until commit. The login result
+contains only the session and status information.
+
+Every holder of `AuthPolicy` can request a session for a public key.
+The RPC carries no proof of possession. Keep the export private to the
+trusted installer and Terminal. The policy must construct each session
+from the capabilities it intends to distribute. The epoch guard limits
+their lifetime but cannot decide which capabilities belong in a session.
+
+The default decision union arm denies access. A grant requires both fields.
+Another language can implement the service without adopting Rust's
+credential store or method profiles. A Glia binding would need to
+preserve the capability reference across the asynchronous reply.
+
+### Native execution issuance contract
+
+The [native factory](../src/launcher_issuance.rs) and
+[commitment handle](../crates/authority/src/execution.rs) support staged
+execution grants. The [registrar](../src/kernel/registration.rs) accepts
+the optional ceiling in [registration.capnp](../src/kernel/registration.capnp).
+The Host currently permits the same images and default fuel limits as
+PID0's root Runtime. Stock PID0 registers `general` and inherits both Host
+fuel limits. The [test PID0 and Rust policy](../tests/fixtures/policy-cell/README.md#test-pid0-capability-graph)
+also exercise an image-only ceiling through the reserved user Terminal.
+
+Only the trusted policy receives the offer in [system.capnp](../capnp/system.capnp).
+Keep the offer private. A policy can retain or wrap issued capabilities.
+The Host activates all staged grants for the winning decision and cannot
+inspect which capabilities the policy placed inside its session. Sealing
+makes every retained offer reference unusable.
+
+1. Decode `Registrar.install.execution` with `ExecutionCeiling::decode`.
+   Intersect the result with the Host ceiling. Omission, `disabled` and an
+   empty image set withhold execution. Reject malformed ceilings. Bind the
+   `launcher::issuance::ExecutionFactory` to the registration's epoch,
+   compiler, engine, cache settings, filesystem resources and outbound
+   registry. Publish the registered policy and optional
+   `Rc<dyn ExecutionIssuer>` together through `KernelReadyGate`. Skip factory
+   creation when `ExecutionCeiling::is_disabled()` returns true.
+2. After proof verification, call `ExecutionIssuer::begin()` once per attempt.
+   Only the registered policy receives `AuthPolicy.authorize.execution`.
+   In `authorize_with_cell`, send `attempt.offer.clone()` via `set_execution`.
+   Keep the unique `ExecutionAttempt` in the authorization future. An absent
+   issuer leaves the offer null. Do not recover from issuance errors by
+   granting PID0's Runtime.
+3. Policy can select multiple live capabilities, wrap them and return a
+   session. `ExecutionOffer.runtime` requires `general`. For `images`,
+   `ExecutionOffer.executor` checks the canonical CIDv1/raw/BLAKE3-256
+   of the supplied bytes against the allowed set. The CID identifies
+   bytecode only. The Host defers compilation until use. Fuel limits
+   intersect independently per Cell. The provisional retention limits
+   are 16 grants and 16 MiB of component bytes per attempt, with at most
+   8 MiB per component. Releasing a reference does not refund the attempt.
+4. Policy must await the requested grants before returning its decision.
+   Call `attempt.seal()` immediately on reply. All aliases then lose issuance
+   authority. Move the resulting `ExecutionCommitment` into `SessionGrant`
+   with the same decision's validated `UserId` and guarded session. Calls
+   dispatched to pending grants fail immediately, including pipelined calls.
+   Dropping either handle discards the pending constructors. A denial, timeout,
+   cancellation, malformed reply or losing login must drop the handle.
+5. In `TerminalServer::login`, serialize commitment with generation retirement,
+   the connection deadline, disconnect and the single-use decision. Keep the
+   existing epoch borrow and the generation's readiness lock through
+   session installation and activation. The listener and Terminal share
+   one absolute deadline. RPC connection shutdown closes admission before
+   the driver finishes flushing. The listener tracks each login question
+   until commitment. A received `Finish` makes its retained parameters
+   unreadable before a policy reply can activate staged grants. Commitment
+   means local session installation.
+   It does not require the remote caller to acknowledge receipt. Use
+   `commitment.commit_in_epoch(user_id, &self.epoch_rx, &current, || builder.set_session(session))`.
+   Only successful installation activates the grants. Preserve rollback of
+   the single-use flag on error. Notify the supervisor only after success.
+   No policy RPC, second watch borrow or await belongs in this section.
+   The `commit_for_test` adapter is for native tests only.
+
+The execution grant fixes the owner for every derived Executor. A delegate
+can supply a child Membrane but cannot change that owner. The native server
+forwards the original spawn parameters to preserve invocation provenance.
+Epoch retirement blocks new admission and stale handoffs. Existing owning
+Process references retain their normal lifetime semantics.
+
+### Stock policy Cell
+
+The Host checks for `/boot/auth.wasm` in the same verified directory as
+`/boot/kernel.wasm` in the effective FHS. An absent entry leaves the user
+Terminal disabled. A directory, symlink or failed lookup fails preparation.
+With a policy file present, the Host supplies a private registrar only in
+PID0's root `Membrane` under `auth.register`. The registrar checks the
+Host-local invocation origin against PID0's root RPC. PID0 must complete
+[`Registrar.install`](../src/kernel/registration.capnp) before returning
+from `initialize`. The Host calls `PolicyService.ready` on the candidate
+`AuthPolicy` export without sending a credential. The Host checks the
+generation before and after the call and again at readiness. A repeated
+graft cannot replace the registered policy. PID0 owns the policy Process
+and must exit if the Process fails. Deployment then retires the generation.
+
+The Host reserves `/ww/0.2.0/terminal` for this generation and admits logins
+only after readiness. Each stream receives a single-use Terminal.
+PID0 can publish the command service during initialization. When the FHS
+selects a policy, the command listener also waits for readiness before
+admitting streams. Command access still requires a separate recipient
+grant. A user session does not confer command access.
+
+Stock PID0 uses the registrar's presence as the Host's selection result.
+PID0 reads `$WW_ROOT/boot/auth.wasm`, calls `Runtime.load` and spawns an
+ordinary Cell with argument zero `auth`. PID0 passes only
+`WW_ROOT=/ipfs/<effective-root-cid>` in the environment. The policy can
+read files such as `$WW_ROOT/etc/users` through the existing verified WASI
+file path. A separate mount can supply these files. The policy defines
+their names and format. Keep private keys out of the FHS.
+
+The policy exports `PolicyService` with `system::serve`. The Host can call
+`ready` before the Cell finishes setup. A policy must delay success until
+it can authorize requests. The [Rust fixture](../tests/fixtures/policy-cell/README.md)
+uses a promised capability that resolves after configuration and graft.
+PID0 drains and discards stdout. Only the RPC handshake signals readiness.
+The existing PID0 initialization deadline bounds setup. PID0 retains the
+owning `Process` and observes `Process.wait` during registration and normal
+operation. Any exit, including status zero, or a failed wait stops PID0.
+Deployment retires the generation without automatically restarting the policy.
+
+#### Personal owner policy
+
+For development, `make owner-policy` builds the [Rust owner policy](../std/owner-policy/src/lib.rs)
+as `target/owner-policy.wasm`. The [stock PID0 tests](../tests/fixtures/policy-cell/README.md)
+mount this file at `/boot/auth.wasm`. The installed FHS remains unchanged.
+
+The principal uses the same persistent Ed25519 key for Host identity and
+Terminal login. The policy derives a PeerID from the verified login key and
+compares it with the Host `peerId` supplied by PID0. Only a match yields
+the canonical `UserId` and an owner session. The client's ephemeral transport
+PeerID plays no role in the decision. No enrollment file is required.
+
+Each successful authorization creates a fresh session with Host peer
+metadata, `Stat`, available networking and routing capabilities, and
+`Authority.guard`. After matching the owner, the policy awaits
+`ExecutionOffer.runtime` and adds the result to that session's `runtime`
+field. Terminal binds the Runtime to the owner's `UserId` at login commitment.
+Without an offer the session omits Runtime. A failed request fails login.
+The session omits `Identity` and all extras. Keep the persistent identity
+outside the image and all mounts.
+
+Existing installations require explicit migration. Before activating this
+kernel, review any selected `/boot/auth.wasm` for how it handles execution
+offers. Selecting the new owner policy with this kernel grants the Host
+principal general execution. Preserve operator policies and existing keys.
+Legacy command grants do not enroll users or authorize migration.
+
+#### Stock delegation
+
+The policy is trusted code. Stock PID0 creates a separate `Membrane` and
+forwards these references without further attenuation. The Host's existing
+epoch checks and operator limits still apply. Custom kernels can choose a
+different grant.
+
+| Root graft field | Stock policy Cell |
+| --- | --- |
+| `peerId`, `stat` | Copied peer metadata and the live `Stat` capability |
+| `network.stream` | `StreamListener` and `StreamDialer` |
+| `network.vat` | `VatListener` and `VatClient`, including raw service publication |
+| `network.http` | `HttpListener` and `HttpClient` independently when present. The dialer retains the configured destination limits. |
+| `routing` | `Finder` and `Announcer` |
+| `authority` | `Authority.guard` can construct a Terminal for a supplied capability. |
+| `identity` | Withheld. Stock PID0 keeps node signing private and copies only the public `peerId` metadata. |
+| `runtime` | Withheld. PID0 alone uses the root Runtime to load the policy. |
+| `extras` | Withheld, including `auth.register`. |
+
+PID0 retains its root `Membrane` and the policy `Process`. The policy bootstrap
+contains no Executor. At generation activation, a replacement `/boot/auth.wasm`
+inherits the same distribution ceiling. Only the selected policy receives the
+private [execution offer](#native-execution-issuance-contract) during verified
+authorization. The policy can withhold execution, request narrower grants or
+deny the Host principal. The command service retains independent admission.
+
+A holder of `Identity` can call `Identity.signer` for any nonempty domain,
+including Terminal challenges. A policy holding that capability could
+authenticate as the node to a remote service that trusts the node key.
+For example, a remote command grant for that key could supply an Executor.
+Stock PID0 therefore withholds the entire `Identity` capability. The Host
+still verifies each user's signed response and supplies the verified public key
+to the policy. Custom kernels can explicitly delegate `Identity` from
+their root graft.
+
+Terminal checks the epoch before dispatching policy work and again while
+committing a successful result. A new epoch invalidates the registration,
+the issued session and references obtained through it. The recursive
+guard checks subsequent calls. It does not roll back work already started.
+
 ## Capabilities exposed at bootstrap
 
 `Membrane.graft()` returns the typed surface below. Every successful graft has
@@ -253,6 +719,8 @@ Schema definitions live in `capnp/`:
 - **`auth.capnp`** — Terminal, Signer, Identity, Authority policy constructor
 - **`routing.capnp`** — independent Kademlia provider `Finder` and `Announcer`
 - **`http.capnp`** — HttpClient
+- **`discovery.capnp`** — SocketAddress, Datagram, CandidateSink
+- **`topic.capnp`** — Topic, Publisher, Subscriber, Consumer, Subscription, Payload
 
 Epoch lifecycle state is host-owned in `authority::Epoch`
 (`crates/authority/src/epoch.rs`).

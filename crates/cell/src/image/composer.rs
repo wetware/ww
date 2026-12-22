@@ -104,7 +104,7 @@ struct Composer<'a, S> {
     work: usize,
     capture_blocks: Option<HashMap<Cid, Vec<u8>>>,
     bounded_source_reads: bool,
-    file_only: bool,
+    selected_file: Option<Cid>,
 }
 
 pub(super) async fn compose(source: &impl BlockSource, layers: &[Cid]) -> Result<Composition> {
@@ -140,6 +140,19 @@ pub(super) async fn inspect_path(
     components: &[String],
     budget: &mut InspectionBudget,
 ) -> Result<FrozenSource> {
+    let (selected, _) = inspect_path_with_sibling(source, root, components, None, budget).await?;
+    Ok(selected)
+}
+
+/// Inspect an optional sibling in the same verified parent directory. Only a
+/// missing entry denotes absence. Failed reads of a linked block propagate.
+pub(super) async fn inspect_path_with_sibling(
+    source: &impl BlockSource,
+    root: Cid,
+    components: &[String],
+    sibling: Option<&str>,
+    budget: &mut InspectionBudget,
+) -> Result<(FrozenSource, Option<FrozenSource>)> {
     let mut inspector = Composer::new(
         source,
         Limits {
@@ -153,6 +166,7 @@ pub(super) async fn inspect_path(
     let result = async {
         let mut selected = root;
         let mut selected_size = None;
+        let mut sibling_link = None;
         for (depth, component) in components.iter().enumerate() {
             inspector.charge_work(1)?;
             let node = inspector
@@ -171,22 +185,24 @@ pub(super) async fn inspect_path(
             })?;
             selected = link.cid;
             selected_size = Some(link.size);
+            if depth + 1 == components.len() {
+                sibling_link = sibling
+                    .and_then(|name| directory.entries.get(name))
+                    .cloned();
+            }
         }
         let inspected = inspector
-            .inspect(
-                selected,
-                components.len(),
-                false,
-                selected_size.unwrap_or(u64::MAX),
-            )
+            .inspect_selected(selected, components.len(), selected_size)
             .await?;
-        // Ordinary directory raw links stay opaque during whole-DAG inspection.
-        // Selecting that raw file measures its bytes and validates its own link.
-        ensure!(
-            selected_size.is_none_or(|size| size == inspected.dag_size()),
-            CompositionError::InvalidDag(format!("incorrect Tsize for {selected}"))
-        );
-        Ok(inspected)
+        let sibling = match sibling_link {
+            Some(link) => Some(
+                inspector
+                    .inspect_selected(link.cid, components.len(), Some(link.size))
+                    .await?,
+            ),
+            None => None,
+        };
+        Ok((inspected, sibling))
     }
     .await;
     budget.nodes += inspector.nodes.len();
@@ -256,7 +272,7 @@ pub(super) async fn capture_file_path(
     }
     // Ancestor blocks were decoded and discarded before capture.
     inspector.limits.max_nodes -= path.components().len();
-    inspector.file_only = true;
+    inspector.selected_file = Some(cid);
     inspector.capture_blocks = Some(HashMap::new());
     let selected = inspector
         .inspect(
@@ -434,8 +450,26 @@ impl<S: BlockSource> Composer<'_, S> {
             work: 0,
             capture_blocks: None,
             bounded_source_reads: false,
-            file_only: false,
+            selected_file: None,
         }
+    }
+
+    // Ordinary directory raw links stay opaque during whole-DAG inspection.
+    // Selecting a raw file measures its bytes and validates its own link.
+    async fn inspect_selected(
+        &mut self,
+        cid: Cid,
+        depth: usize,
+        expected_size: Option<u64>,
+    ) -> Result<FrozenSource> {
+        let inspected = self
+            .inspect(cid, depth, false, expected_size.unwrap_or(u64::MAX))
+            .await?;
+        ensure!(
+            expected_size.is_none_or(|size| size == inspected.dag_size()),
+            CompositionError::InvalidDag(format!("incorrect Tsize for {cid}"))
+        );
+        Ok(inspected)
     }
 
     async fn inspect(
@@ -817,12 +851,14 @@ impl<S: BlockSource> Composer<'_, S> {
                     }
                 }
                 Node::Directory(directory) => {
-                    ensure!(
-                        !self.file_only,
-                        CompositionError::InvalidSource(
-                            "selected file contains a directory".into()
+                    if let Some(selected) = self.selected_file {
+                        // A directory below a file is malformed, not a directory selection.
+                        ensure!(cid != selected, CompositionError::SelectedDirectory);
+                        return Err(CompositionError::InvalidDag(
+                            "selected file contains a directory".into(),
                         )
-                    );
+                        .into());
+                    }
                     self.charge_work(directory.entries.len())?;
                     let mut size = block_size;
                     let mut height = 0;

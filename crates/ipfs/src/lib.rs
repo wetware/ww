@@ -676,6 +676,14 @@ impl BootClient {
         self.retry("IPFS directory listing", || self.client.ls(path))
             .await
     }
+
+    /// Inspect an immutable UnixFS path under the boot client timeout policy.
+    pub async fn unixfs_stat(&self, path: &str) -> Result<MfsStat> {
+        self.retry("UnixFS stat", || async {
+            self.client.mfs().files_stat(path, false).await
+        })
+        .await
+    }
 }
 
 impl HttpClient {
@@ -705,6 +713,18 @@ impl HttpClient {
     /// The Kubo HTTP API base URL, for diagnostics/logging.
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Return the untrusted signed wire record, never a resolved path.
+    pub async fn raw_release_record(&self, name: &str) -> Result<Vec<u8>> {
+        let request = self
+            .http_client
+            .post(format!("{}/api/v0/name/get", self.base_url))
+            .query(&[("arg", name)]);
+        BoundedResponse::send(request, ipns::MAX_RECORD_SIZE, "release IPNS record")
+            .await?
+            .collect()
+            .await
     }
 
     async fn cat_response(&self, path: &str, max_bytes: usize) -> Result<BoundedResponse> {

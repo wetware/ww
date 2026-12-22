@@ -21,9 +21,10 @@ DEFERRED_TARGETS = {
     "cell": {"lib:cell", "test:composer_kubo"},
     # Native chess tests link the Host. Full also checks the proof transcript.
     "chess": {"cdylib,rlib:chess", "test:authority_proof"},
-    # Fast Glia runs glia_stage and the signed installation case in cli_image_update.
-    # All of these link the Host. Full supplies fixtures, Kubo and the FHS;
-    # libtest leaves the explicitly ignored measurement probes opt-in.
+    # All of these link the Host. Fast P3 runs scoped TCP loopback tests
+    # from lib:ww. Fast Glia runs glia_stage and the signed installation
+    # case in cli_image_update. Full supplies fixtures, Kubo and the FHS.
+    # Measurement probes and Linux veth qualification require explicit invocation.
     "ww": {
         "lib:ww", "bin:ww",
         *("test:" + name for name in """
@@ -33,16 +34,20 @@ DEFERRED_TARGETS = {
             fuel_overhead gate2b_cell_sessions glia_parser glia_stage image_check installation_mutation
             ipfs_integration ipns_kubo_interop kad_integration kernel_preparation
             lifecycle_observed lifecycle_overhead lifecycle_service logging_contract
-            logging_output logging_volume metrics_http observability_incident pid0_e2e
+            logging_output logging_volume metrics_http observability_incident pid0_e2e policy_cell remote_executor
             runtime_spike_test status_cell_e2e status_cell_http_listener_e2e
-            stdin_shutdown_integration stream_listener_integration worker_liveness_service_overhead
+            stdin_shutdown_integration stream_dial_selection stream_listener_integration
+            worker_liveness_service_overhead
         """.split()),
     },
 }
 
-# Standalone generated guests under tests/fixtures. Full builds every fixture.
+# Standalone test workspaces under tests/fixtures. The two-Host checkpoint
+# uses a disposable Kubo daemon and runs on demand.
 NATIVE = "p3::tests::p3_"
 SESSION = "p3::session_tests::p3_guest_session_"
+TOPIC = "topic-fanout"  # Standalone native and P3 tests, outside the cell library.
+POLICY = "stock-policy"  # Fast CI runs the policy probes via tests/test_owner_policy.py.
 FIXTURE_TIERS = {
     "native-p3": NATIVE,
     "guest-session-cancel/parent": SESSION,
@@ -51,6 +56,10 @@ FIXTURE_TIERS = {
     "gate2b-root": "full",
     "routing-key-probe": "full",
     "stream-lifecycle-probe": "full",
+    "remote-executor": "manual",
+    "policy-cell": POLICY,
+    "topic": TOPIC,
+    "topic/host": TOPIC,
 }
 
 # These prefixes select every matching ignored case, including future additions.
@@ -99,9 +108,9 @@ def check_targets(metadata, fast_packages):
 
 
 def check_fixtures(paths):
-    check_members("fixture tiers", set(FIXTURE_TIERS.values()), P3_CASES.keys() | {"full"})
+    check_members("fixture tiers", set(FIXTURE_TIERS.values()), P3_CASES.keys() | {"full", "manual", TOPIC, POLICY})
     expected = {f"tests/fixtures/{fixture}/Cargo.toml" for fixture in FIXTURE_TIERS}
-    check_members("standalone guest manifests", set(paths), expected)
+    check_members("standalone fixture manifests", set(paths), expected)
 
 
 def fixture_selector(manifests):

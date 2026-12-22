@@ -11,6 +11,7 @@ use crate::image::GuestTarget;
 
 pub const MAX_MOUNT_ARGUMENT_BYTES: usize = 16 * 1024;
 pub const MAX_MOUNT_OPERATIONS: usize = 128;
+pub(crate) const MAX_SOURCE_COMPONENTS: usize = 128;
 
 /// Parsed mount syntax. Local paths are frozen against invocation CWD separately.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,7 +170,7 @@ pub(crate) fn resolved_named_path(
 ) -> Result<(Cid, Vec<String>)> {
     let (root, mut prefix) = parse_immutable_path(resolved)?;
     ensure!(
-        prefix.len() + components.len() <= 128,
+        prefix.len() + components.len() <= MAX_SOURCE_COMPONENTS,
         "resolved IPNS source depth limit exceeded"
     );
     prefix.extend(components);
@@ -187,7 +188,10 @@ fn canonical_components(path: &str) -> Result<Vec<String>> {
             !component.bytes().any(|byte| byte.is_ascii_control()),
             "ASCII control byte in source component"
         );
-        ensure!(components.len() < 128, "source path depth limit exceeded");
+        ensure!(
+            components.len() < MAX_SOURCE_COMPONENTS,
+            "source path depth limit exceeded"
+        );
         components.push(component.to_owned());
     }
     Ok(components)

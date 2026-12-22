@@ -37,6 +37,8 @@ them. Every recognized event includes numeric `contract_version=1`.
 | 109 | host | compile | failed | worker_panicked | ERROR |
 | 110 | kernel | run | completed | process_exited | INFO |
 | 112 | host | listen | completed | bound | INFO |
+| 113 | host | listen | changed | address_added | DEBUG |
+| 114 | host | listen | changed | address_expired | DEBUG |
 | 200 | cell | run | completed | process_exited | TRACE |
 | 201 | cell | run | failed | process_failed | WARN or ERROR |
 | 202 | cell | teardown | failed | cleanup_failed | ERROR |
@@ -83,14 +85,17 @@ Each JSON record contains `timestamp`, `level`, `target`, `line`, and `fields`.
 `timestamp` is UTC wall time. `line` and `target` identify the source callsite;
 neither is a stable event identifier. `span`, when present, describes only the
 current event span. For listener announcements, compact output renders
-`[host][INFO] listening on <local_addr> (<kind>)`. JSON retains the full code 112
-record. For other events, compact output retains `field=value` pairs, including numeric
+`[host][INFO] listening on <local_addr> (<kind>)`. Compact output summarizes swarm
+listeners once per confirmed transport and port, with `:port` for wildcard
+binds. JSON retains the full per-address code 112 record. For other events,
+compact output retains `field=value` pairs, including numeric
 `event_code=N`, and renders the same safe human message.
 
 | Optional field | Type | Meaning |
 | --- | --- | --- |
 | `listener` | string | Code 112 listener kind: `admin`, `wagi`, or `swarm` |
-| `local_addr` | string | Code 112 effective IP socket address (HTTP) or direct TCP/QUIC IP multiaddress (swarm) |
+| `local_addr` | string | Effective HTTP socket address (112) or direct TCP/QUIC multiaddress (112–114) |
+| `listener_id` | integer | Process-local swarm listener identity (113–114) |
 | `owner_id` | integer | Process-local ExecutorPool owner identity |
 | `cell_id` | integer | Process-local ordinary child Cell identity |
 | `rpc_id` | integer | Process-local managed RPC connection identity |
@@ -136,11 +141,11 @@ paths, protocol names, route prefixes, peer names, CIDs, arbitrary identifiers,
 panic payloads, and error messages. It does not attempt to recognize secrets by
 regular expression. Host-owned literal contract messages remain readable.
 
-Code 112 discloses the local interface address and port. Only the Host listener
-callsite can supply its two string fields. The HTTP services obtain the address
-from the bound socket. The swarm reports a newly active direct IP address from
-the transport. The callsite excludes DNS names, filesystem paths, peer IDs,
-relay reservations, and multiaddresses with additional components.
+Codes 112–114 can disclose the local interface address and port. Only the Host
+listener callsites can supply these fields. The HTTP services obtain the address
+from the bound socket. The swarm reports direct IP addresses from transport
+events. DNS names, filesystem paths, peer IDs, relay reservations, and
+multiaddresses with additional components remain redacted.
 
 Record real errors with `error = &error as &dyn std::error::Error`. For `anyhow`,
 use `error = error.as_ref() as &dyn std::error::Error`. `%error`, `?error`, and

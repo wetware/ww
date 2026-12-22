@@ -1,0 +1,191 @@
+# Live policy Cell proof
+
+The [native harness](../../policy_cell.rs) runs a test PID0, an ordinary
+Rust policy Cell and an ordinary delegate Cell. The Host generation tests
+use libp2p memory streams. The other tests call native `Terminal.login`
+in process. Calls between Cells and the Host use the existing P3 transport.
+A loopback server supplies read-only UnixFS blocks
+and size metadata to `CidTree`. The test needs no Kubo daemon.
+
+## Reproduce
+
+From the repository root, use `capnp`, the pinned host Rust toolchain and
+`nightly-2026-08-30` with `rust-src`. Set `WASI_SDK_PATH` to the extracted
+WASI SDK 34.0 directory. Put `wasm-tools` 1.258.0 on `PATH` or set
+`WASM_TOOLS` to its executable.
+
+```sh
+make policy-cell-probes
+cargo test --locked -p wetware-authority
+cargo test --locked --test policy_cell -- --include-ignored
+```
+
+The build validates three components under `target/policy-cell/`.
+The integration command includes the Host registration and issuance tests.
+The policy-exit case intentionally stops the policy with status 42. A passing
+test confirms that login failed and PID0 stopped.
+
+## Stock PID0
+
+Fast CI runs `python3 tests/test_owner_policy.py` on pull requests and
+pushes to master. The script builds stock PID0, the owner policy and the
+fixture components. It checks ceiling registration, native owner attribution
+and login issuance through test PID0. It then starts an isolated offline Kubo
+and checks five stock cases.
+Run it from the repository root with `ipfs` on PATH.
+
+The [stock boot tests](../../pid0_e2e/auth.rs) use a disposable Kubo daemon.
+Set `WW_TEST_KUBO_ADDR` to its API address in `host:port` form.
+
+```sh
+make std owner-policy policy-cell-probes
+cargo test --locked -p ww --test pid0_e2e -- rust_pid0_policy rust_pid0_requires_selected_policy_registration --include-ignored --test-threads=1
+```
+
+The [owner tests](../../pid0_e2e/owner.rs) use a disposable HOME and a
+loopback port. The client derives the Host pin from the same persistent
+identity that signs the login. Its transport uses a fresh key. The tests
+check an owner Stat call, Runtime loading, an attenuated Executor and
+successful child completion, denial of an unrelated key, zero signer
+presentations on a pin mismatch and no Terminal when the policy is absent.
+The Host refuses the retired protocol before signer presentation. On the
+current protocol it rejects valid signatures for another Host, another
+service or the legacy domain. A fresh proof for the intended Host succeeds
+on a new connection. The proof binds the Host and service. It contains
+no identifier for the individual transport connection.
+
+The CLI tests invoke `ww auth check` and `ww stat` in separate processes.
+The owner receives a live snapshot. The fixture Host runs once with Bob's
+credential and once with an unenrolled credential. Bob can authenticate
+but lacks `Stat`. The policy denies the unenrolled credential at login.
+
+Run `python3 tests/test_owner_policy.py --cold-release` under the CPU limit
+being qualified. This runs the same five cases with a release Host and an
+empty compilation cache for each boot, independently of Fast CI's shared cache.
+
+The fixture tests boot the packaged kernel with the policy mounted at
+`/boot/auth.wasm` and a separate directory mounted at the root. The
+ordinary policy Cell reads `etc/users` and `etc/mode` under `WW_ROOT`.
+The [client fixture](../../policy_cell/client.rs) supplies two public IDs
+and four public keys. These files belong to this example only.
+
+The Cell checks the [stock grant](../../../doc/capabilities.md#stock-delegation)
+and refuses readiness if the bootstrap contains `Identity` or lacks a
+nonempty `peerId`. The client checks that each session reports the peer
+ID of the connected Host. The Cell creates its own shared Service and
+resolves the promised export after validating the grant. The normal case
+enables the HTTP listener and checks `/status`. PID0 drains more than one
+pipe buffer of policy output during setup.
+Alice receives Stat and a writable Leaf. Bob can read Alice's value, but
+`Leaf.write` returns `PermissionDenied`. In normal mode the policy receives
+the offer and withholds execution from both users. In general mode the same
+policy grants Runtime to Alice, withholds it from Bob and denies the Host
+principal. An unknown key receives no session.
+
+Invalid Wasm, missing configuration, failed policy setup and the wrong
+bootstrap interface all fail before readiness. Other cases trigger policy exit with status 42 or 0
+while Alice holds a live session. PID0 exits with failure in both cases.
+Interactive EOF ends a healthy generation normally.
+
+## Test PID0 capability graph
+
+Each arrow shows the capabilities supplied to the recipient.
+
+```text
+Host → test PID0     root Membrane with private Registrar and pending-test Barrier
+PID0 → policy        child Membrane with Stat, Service and pending-test Barrier
+policy → PID0        PolicyService via system::serve and Process.bootstrap
+PID0 → Host          PolicyService and optional ceiling via Registrar.install
+client → Terminal    Signer for the login challenge
+Terminal → policy    verified login public key and optional ExecutionOffer
+policy → Terminal    session Membrane on success, paired with a UserId
+Terminal → Alice     session → Stat and Service → Leaf.read and Leaf.write
+                     optional Runtime or image-bound Executor
+Terminal → Bob       session → Service → Leaf.read
+                     Runtime only in the shared execution test
+harness → delegate   Bob's session as the entire child Membrane
+delegate → harness   Delegate.check → Bob's restricted Leaf
+```
+
+The root graft supplies peer metadata, Stat, Runtime, Authority, stream
+and vat listeners and dialers, Finder and Announcer. Only the Host
+generation tests supply a Host signer to PID0. Neither harness supplies
+HTTP capabilities. PID0 creates the shared Service and retains the policy
+Process. The harness uses its own Runtime to spawn
+the delegate and retains that Process. Neither ordinary Cell receives
+Runtime, Authority, network or routing capabilities at bootstrap. Both
+receive peer metadata on graft. The Barrier enters the policy only in
+the pending test.
+
+Test PID0 loads `/boot/auth.wasm` from the fixture image. It passes public
+fixture IDs, login keys and a test mode as arguments. The policy signals
+readiness on stdout after its graft succeeds. PID0 registers the export
+from that specific Process before returning from initialization. The
+Host waits for committed PID0 readiness. The registrar rejects a missing
+policy, reuse and stale epochs. Only PID0 receives the registrar. The
+Host trusts PID0 to select the correct Process. The stdout signal indicates
+readiness and does not authenticate the Cell. Both harnesses use the
+[private bootstrap schema](../../../src/kernel/registration.capnp).
+The registrar calls `PolicyService.ready` on the same export that implements
+`AuthPolicy`. A successful cast alone cannot satisfy the handshake.
+
+Terminal sends the verified public key to `AuthPolicy.authorize`.
+Only the execution tests enable a private `ExecutionOffer` on this call.
+The policy selects an identity and a live session. The Host checks the
+[canonical ID](../../../doc/capabilities.md#portable-user-identity) and
+applies recursive epoch checks. The login client receives no identity
+assertion. A test proxy checks the expected binding on selected replies
+before forwarding the decision to Terminal. Session grafts expose only
+the fields listed above. No offer, registrar or policy export
+enters the session. The public fixture data and the two user roles
+define no production configuration format.
+
+## What the proof checks
+
+- The [Host generation test](../../policy_cell/stock.rs) selects
+  `/boot/kernel.wasm` from the effective FHS. With no `/boot/auth.wasm`,
+  PID0 receives no registrar and the Host leaves the user Terminal unbound.
+  With the file present, missing or invalid registration must fail startup.
+  After a valid registration, Alice signs in through the Host listener.
+  Alice's second login writes a marker to the shared Leaf and waits inside
+  the policy. Bob's login then stops the policy. Neither login receives a
+  session. The Host closes all three streams while both swarms are live.
+  The test checks the retained Stat and Leaf, verifies readiness is clear
+  and reacquires the protocol before executor teardown.
+- `stock::login_commits_only_policy_selected_execution` boots the Host four times.
+  Test PID0 registers a general ceiling on the first boot. On the second
+  boot it registers only the CID of the [test command](../counted-start-component.wat)
+  and passes the command bytes to the policy. The policy checks that the
+  restricted offer rejects a Runtime request and other bytes. In both
+  cases the policy verifies that the pending grant rejects calls before
+  it returns Alice's decision. Alice loads the command through Runtime or
+  receives the image-bound Executor as the `command` export. The client
+  checks the CID, spawns the command and verifies its instance ID length
+  and zero exit status. On the third boot PID0 registers a general ceiling
+  with one lifetime fuel unit. The same policy grants Runtime. The client
+  requests `u64::MAX` through `withLimits`. The test checks exit status 1
+  and observes lifetime fuel exhaustion. Bob receives no execution
+  authority on those three boots. On the fourth boot both of Alice’s credentials
+  and Bob log in concurrently. Each session loads the same command through
+  Runtime. Bob still lacks Stat. The three spawns return distinct instance
+  IDs. On each boot an unknown key receives no session. Advancing the epoch
+  invalidates all retained Executors and sessions while both swarms remain live.
+- Two keys resolve to Alice. A separate boot with the replacement key
+  preserves Alice's ID and denies the removed key. Unknown credentials
+  and malformed IDs produce no session.
+- Bob observes Alice's writes. The policy omits Stat and wraps Service
+  with `membrane_with_guarded_handoff`. The guard follows the Leaf returned
+  by `Service.open`. Writes fail directly, inside the delegate and after the
+  delegate returns the Leaf. Alice verifies the shared value stayed intact.
+- A barrier advances the epoch while authorization is pending. The old
+  decision cannot commit. A separate test checks that an epoch change
+  invalidates an issued session and direct and delegated references.
+- Failed startup blocks readiness. PID0 waits on the policy Process.
+  When Bob's login triggers policy exit, that login fails and PID0 exits.
+  The fixture clears readiness and retires the epoch at PID0 exit or
+  cancellation. Alice's retained Stat fails before harness teardown.
+  Native adapter tests cover missing fields, a disconnected service and
+  a policy deadline.
+
+These tests omit native CLI identity management. Native launcher tests
+check the administrative owner, which the Process interface does not expose.

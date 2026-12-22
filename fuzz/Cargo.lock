@@ -3584,6 +3584,7 @@ dependencies = [
  "tokio",
  "tracing",
  "wetware-membrane",
+ "wetware-user-id",
 ]
 
 [[package]]
@@ -3594,6 +3595,15 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "futures",
+]
+
+[[package]]
+name = "wetware-user-id"
+version = "0.1.0"
+dependencies = [
+ "cid",
+ "ed25519-dalek 2.2.0",
+ "libp2p-identity",
 ]
 
 [[package]]
