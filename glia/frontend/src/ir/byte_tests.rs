@@ -380,19 +380,16 @@ fn profiles_are_distinct_even_with_identical_source_spelling() {
                 Err(Failure::Unsupported(_))
             ));
         }
-        // A read or reverse conversion remains unsupported even through a
-        // dormant body or unused alias. Inventory inspection is charged.
-        for (src, rejected) in [
-            (ECHO, "perform IO::read_byte ()"),
-            (
-                "let f = Byte::to_i32 let g = f let main () = ()",
-                "Byte::to_i32",
-            ),
-            (
-                "let unused () = perform IO::read_byte () let main () = ()",
-                "perform IO::read_byte ()",
-            ),
-        ] {
+        // A dormant read requires no executable body or input authority.
+        let dormant = "let unused () = perform IO::read_byte () let main () = ()";
+        let a = check(dormant, planner, &mut 4096);
+        let ir = Program::build(&a, &mut 4096).unwrap();
+        specialize::Plan::build(&ir, &mut 4096, specialize::Limits::default()).unwrap();
+
+        // Reverse conversion remains unsupported even through an unused alias.
+        {
+            let src = "let f = Byte::to_i32 let g = f let main () = ()";
+            let rejected = "Byte::to_i32";
             let a = check(src, planner, &mut 4096);
             let ir = Program::build(&a, &mut 4096).unwrap();
             let build = |mut work| {

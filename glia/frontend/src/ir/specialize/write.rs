@@ -17,6 +17,8 @@ pub(crate) enum ByteAction {
     IfSome { fold: Id, callback: Id },
     /// Join the fallback and callback results, leaving one unit.
     End(Id),
+    /// Consume unit. EOF produces None. ReadError escapes at this site.
+    ReadOrFail(Id),
     /// Consume Byte. Success produces unit. WriteError exits immediately
     /// at this occurrence, including from inside a nested callback.
     WriteOrFail(Id),
@@ -27,25 +29,19 @@ pub(crate) enum ByteAction {
 pub(super) fn check_inventory(program: &Program<'_>, budget: &mut Budget<'_>) -> Result<()> {
     budget.charge(program.nodes.len())?;
     for node in &program.nodes {
-        match node.op {
-            Op::Perform {
-                operation: ByteOperation::Read,
-                ..
-            }
-            | Op::Ordinary {
-                declaration:
-                    Ordinary {
-                        kind: OrdinaryKind::ByteToI32,
-                        ..
-                    },
-                ..
-            } => {
-                return Err(Failure::Unsupported(Origin {
-                    source: program.revision,
-                    span: node.span.clone(),
-                }));
-            }
-            _ => {}
+        if let Op::Ordinary {
+            declaration:
+                Ordinary {
+                    kind: OrdinaryKind::ByteToI32,
+                    ..
+                },
+            ..
+        } = node.op
+        {
+            return Err(Failure::Unsupported(Origin {
+                source: program.revision,
+                span: node.span.clone(),
+            }));
         }
     }
     Ok(())
@@ -74,7 +70,7 @@ fn origin_key(site: &Origin) -> (u32, usize, usize) {
 }
 
 impl<'p> Builder<'p, '_> {
-    pub(super) fn write_scope(&self) -> bool {
+    pub(super) fn io_scope(&self) -> bool {
         self.program.first_byte.is_some()
             && self
                 .frame
@@ -165,9 +161,9 @@ impl<'p> Builder<'p, '_> {
         self.schedule(Task::Eval(argument))
     }
 
-    pub(super) fn write(&mut self, site: Id, node: &Node<'_>) -> Result<()> {
+    pub(super) fn perform(&mut self, site: Id, node: &Node<'_>) -> Result<()> {
         let Op::Perform {
-            operation: ByteOperation::Write,
+            operation,
             occurrence,
             argument,
             ..
@@ -175,8 +171,25 @@ impl<'p> Builder<'p, '_> {
         else {
             return Err(self.unsupported(&node.span));
         };
-        if self.value_kind(self.program.node(argument))? != ValueKind::Byte
-            || self.value_kind(node)? != ValueKind::Scalar(Scalar::Unit)
+        let unit = ValueKind::Scalar(Scalar::Unit);
+        let (input, output, effect, failure, action) = match operation {
+            ByteOperation::Read => (
+                unit,
+                ValueKind::OptionByte,
+                "input",
+                "ReadError",
+                ByteAction::ReadOrFail(site),
+            ),
+            ByteOperation::Write => (
+                ValueKind::Byte,
+                unit,
+                "output",
+                "WriteError",
+                ByteAction::WriteOrFail(site),
+            ),
+        };
+        if self.value_kind(self.program.node(argument))? != input
+            || self.value_kind(node)? != output
         {
             return Err(Failure::InconsistentAnalysis);
         }
@@ -190,16 +203,16 @@ impl<'p> Builder<'p, '_> {
         let mut flags = 0;
         for label in labels {
             flags |= match (label.name(), label.argument()) {
-                ("output", None) => 1,
+                (name, None) if name == effect => 1,
                 ("suspend", None) => 2,
-                ("fail", Some("WriteError")) => 4,
+                ("fail", Some(name)) if name == failure => 4,
                 _ => return Err(self.unsupported(&node.span)),
             };
         }
         if flags != 7 || origin.source != self.program.revision || origin.span != node.span {
             return Err(Failure::InconsistentAnalysis);
         }
-        self.schedule(Task::Byte(ByteAction::WriteOrFail(site)))?;
+        self.schedule(Task::Byte(action))?;
         self.schedule(Task::Eval(argument))
     }
 
