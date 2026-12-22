@@ -235,7 +235,7 @@ outside the command profile yield `Unsupported`. An unexplained gap,
 stale ID or origin mismatch yields `InconsistentAnalysis`.
 The [guard tests](../../glia/frontend/src/ir/external_tests.rs) cover
 both outcomes. The [command profile](../../glia/frontend-cell/src/prelude.rs)
-selects `IO::read_byte`, `IO::write_byte`, `Byte::of_i32`, `Byte::to_i32`
+selects `IO::read_byte`, `IO::write_byte`, `IO::write_string`, `Byte::of_i32`, `Byte::to_i32`
 and `Option::fold` via `analyze_with_ordinary`. Other checker callers keep
 their own selections. The provider uses `Analysis::ordinary`
 for all five kinds. The [command tests](../../glia/frontend/src/ir/command/tests.rs)

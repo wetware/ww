@@ -23,6 +23,7 @@ enum Token<'a> {
     Phrase,
     Identifier(&'a str),
     Integer,
+    Text,
     Symbol(&'a str),
 }
 
@@ -44,7 +45,13 @@ pub struct ParseFailure {
 impl ParseFailure {
     fn from_parser(source: &str, phrase: bool, error: Error<'_>) -> Self {
         Self {
-            unexpected_eof: matches!(error, ParseError::UnrecognizedEof { .. }),
+            unexpected_eof: matches!(
+                error,
+                ParseError::UnrecognizedEof { .. }
+                    | ParseError::User {
+                        error: Failure::UnclosedString(_)
+                    }
+            ),
             diagnostic: report(source, error, |expected, prefix| {
                 source_hint(expected, phrase.then_some(prefix))
             }),
@@ -121,8 +128,18 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
         }
         remaining -= 1;
         offset = token.span.end;
+        // Adjacent f"..." is reserved for interpolation. Never silently
+        // change it into an ordinary application of a binding named f.
+        if !prelude && token.value == "f" && source[offset..].starts_with('"') {
+            return Some(Err(Failure::StringSyntax(
+                token.span.start..offset + 1,
+                "a gap before a string argument (interpolation is unsupported)",
+            )));
+        }
         let kind = if token.decimal() {
             Token::Integer
+        } else if !prelude && token.value.starts_with('"') {
+            Token::Text
         } else if token.identifier() && !(prelude && token.value == "Option") {
             Token::Identifier(token.value)
         } else {
@@ -192,6 +209,43 @@ fn decimal<'a>(
     Ok((signs, arena.push(span, Node::Integer(value))?))
 }
 
+// Reserve the remainder after the opening quote. All accepted escapes
+// shrink, and unescaped scalar values retain their original UTF-8 bytes.
+fn string_literal(source: &str, span: Span, arena: &mut Arena) -> Result<ExprId, Failure> {
+    let mut value = String::new();
+    value
+        .try_reserve_exact(span.len() - 1)
+        .map_err(|_| Failure::Allocation(span.start))?;
+    let mut chars = source[span.clone()].char_indices().skip(1);
+    while let Some((i, ch)) = chars.next() {
+        let start = span.start + i;
+        value.push(match ch {
+            '"' => return arena.push(span, Node::String(value)),
+            '\\' => match chars.next() {
+                Some((_, 'n')) => '\n',
+                Some((_, 'r')) => '\r',
+                Some((_, 't')) => '\t',
+                Some((_, c @ ('"' | '\\'))) => c,
+                Some((_, c)) => {
+                    return Err(Failure::StringSyntax(
+                        start..start + 1 + c.len_utf8(),
+                        r#"a string escape (\\, \", \n, \r or \t)"#,
+                    ))
+                }
+                None => return Err(Failure::UnclosedString(span.end)),
+            },
+            '\n' | '\r' => {
+                return Err(Failure::StringSyntax(
+                    start..start + 1,
+                    "an escaped line break",
+                ))
+            }
+            c => c,
+        });
+    }
+    Err(Failure::UnclosedString(span.end))
+}
+
 fn unary(
     arena: &mut Arena,
     (signs, head): (Vec<Span>, ExprId),
@@ -238,6 +292,8 @@ fn report(
                 span,
                 "an i32 literal in -2147483648..=2147483647",
             ),
+            Failure::StringSyntax(span, expected) => (Syntax, span, expected),
+            Failure::UnclosedString(at) => (Syntax, at..at, "a closing double quote"),
             Failure::Tokens(span) => (TokenLimit, span, "at most 65534 source tokens"),
         },
         ParseError::UnrecognizedToken {
@@ -323,7 +379,7 @@ fn source_hint(expected: &[String], phrase_prefix: Option<&str>) -> &'static str
         return "an expression continuation or end of phrase";
     }
     if has("integer") {
-        return "an operand (name, integer or parenthesized expression)";
+        return "an operand (name, integer, string or parenthesized expression)";
     }
     if has("identifier") {
         return "an identifier";

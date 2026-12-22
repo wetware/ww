@@ -524,6 +524,7 @@ impl<'p> Builder<'p, '_> {
             Op::Ordinary { .. } | Op::Perform { .. } | Op::Callback { .. } | Op::Fold { .. } => {
                 Err(self.unsupported(&node.span))
             }
+            Op::String(_) => Err(self.unsupported(&node.span)),
             Op::Unit | Op::Integer(_) => {
                 let scalar = self.scalar(node.judgment.ty, &node.span)?;
                 self.emit(Action::Value(node, ValueKind::Scalar(scalar)))

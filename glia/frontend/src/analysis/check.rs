@@ -540,6 +540,10 @@ impl<'f> Checker<'_, 'f, '_> {
                 *self.span = expr.span();
                 let fact = match expr.kind() {
                     Expression::Unit => Fact::new(scope, self.tx.alloc(Shape::Unit)?, self.empty),
+                    Expression::String(_) => {
+                        self.tx.charge(expr.span().len())?;
+                        Fact::new(scope, self.tx.alloc(Shape::String)?, self.empty)
+                    }
                     Expression::Integer(_) => {
                         Fact::new(scope, self.tx.alloc(Shape::I32)?, self.empty)
                     }
