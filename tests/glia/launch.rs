@@ -1,6 +1,7 @@
 //! Keep the admitted tools and their build reservation behind one handle.
 use super::super::{stage_policy, Admitted, Mode};
 use super::{Boundary, Build, Cause, Pending, Reservation, Role, Trace};
+use crate::glia_installation::admission::DriverProfile;
 use crate::glia_installation::pipes;
 use anyhow::Result;
 use authority::{EpochGuard, GraftBuilder, MembraneServer};
@@ -163,15 +164,16 @@ impl BuildHandle<'_> {
         request.get().set_pipe_stderr(true);
         request.get().set_membrane(self.driver_graft()?);
         let mut args = request.get().init_args(2);
-        args.set(0, "driver");
-        args.set(
-            1,
-            match self.admitted.grant.mode {
-                Mode::Source => "delegated-source",
-                Mode::CoreWat => "delegated-core",
-                Mode::ComponentWat => "delegated-component",
-            },
-        );
+        let (program, mode) = match (binding.profile, self.admitted.grant.mode) {
+            (DriverProfile::Probe, Mode::Source) => ("driver", "delegated-source"),
+            (DriverProfile::Probe, Mode::CoreWat) => ("driver", "delegated-core"),
+            (DriverProfile::Probe, Mode::ComponentWat) => ("driver", "delegated-component"),
+            (DriverProfile::Command, Mode::Source) => ("command-driver", "source"),
+            (DriverProfile::Command, Mode::CoreWat) => ("command-driver", "core"),
+            (DriverProfile::Command, Mode::ComponentWat) => ("command-driver", "component"),
+        };
+        args.set(0, program);
+        args.set(1, mode);
         let cid = driver.identity(&self.admitted.driver).await?;
         trace.prepared.set(true);
         if let Some(retire) = trace.before_driver.take() {
@@ -249,6 +251,18 @@ impl executor::Server for Stage {
         mut results: executor::SpawnResults,
     ) -> capnp::Result<()> {
         self.reservation.binding.check()?;
+        if self.reservation.binding.profile == DriverProfile::Command {
+            let p = params.get()?;
+            assert!(p.get_pipe_stderr());
+            assert_eq!(p.get_env()?.len(), 0);
+            assert_eq!(p.get_args()?.len(), 1);
+            let name = match self.role {
+                Role::Frontend => "frontend",
+                Role::Assembler => "assembler",
+                Role::Driver => unreachable!("driver cannot delegate itself"),
+            };
+            assert_eq!(p.get_args()?.get(0)?.to_str()?, name);
+        }
         let mut pending = Pending {
             reservation: &self.reservation,
             ticket: self.reservation.trace.build.claim(self.role)?,

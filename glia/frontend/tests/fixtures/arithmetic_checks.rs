@@ -63,7 +63,8 @@ pub fn rejection(name: &str, src: &str, error: Failure) -> &'static str {
             assert_eq!(&src[site.span], "double");
             "Unresolved"
         }
-        Failure::NotCallable(site) => {
+        Failure::NotCallable { site, actual } => {
+            assert_eq!(actual, Constructor::I32);
             assert_eq!(&src[site.span], "n");
             "NotCallable"
         }

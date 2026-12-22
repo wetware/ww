@@ -122,6 +122,12 @@ impl Decision {
 }
 
 impl Build {
+    pub(super) fn assert_frontend_complete(&self) {
+        if let Some((_, transfers)) = self.decision.evidence.get() {
+            transfers.assert_frontend_complete();
+        }
+    }
+
     pub(in super::super) fn cause(&self) -> Option<Cause> {
         match self.decision.outcome.get() {
             Some(Outcome::Rejected(cause)) => Some(*cause),

@@ -14,6 +14,7 @@ pub enum CompositionError {
     InvalidTarget(String),
     InvalidSource(String),
     MissingPath(String),
+    SelectedDirectory,
     UnsupportedProfile(String),
     InvalidDag(String),
     ResourceLimit(&'static str),
@@ -32,6 +33,7 @@ impl fmt::Display for CompositionError {
             | Self::MissingPath(message)
             | Self::UnsupportedProfile(message)
             | Self::InvalidDag(message) => f.write_str(message),
+            Self::SelectedDirectory => f.write_str("selected path is a directory"),
             Self::ResourceLimit(message) => f.write_str(message),
             Self::TargetObstruction { target, ancestor } => {
                 write!(

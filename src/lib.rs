@@ -3,6 +3,11 @@
 //! This library provides cell execution capabilities using Wasmtime, supporting
 //! per-stream instantiation with duplex pipe communication.
 
+#[allow(dead_code)]
+mod registration_capnp {
+    include!(concat!(env!("OUT_DIR"), "/registration_capnp.rs"));
+}
+
 #[cfg(test)]
 #[allow(dead_code, clippy::all)]
 mod legacy_executor_capnp {
@@ -66,11 +71,15 @@ pub mod stem;
 #[cfg(not(target_arch = "wasm32"))]
 pub use authority::auth_capnp;
 #[cfg(not(target_arch = "wasm32"))]
+pub use authority::discovery_capnp;
+#[cfg(not(target_arch = "wasm32"))]
 pub use authority::http_capnp;
 #[cfg(not(target_arch = "wasm32"))]
 pub use authority::routing_capnp;
 #[cfg(not(target_arch = "wasm32"))]
 pub use authority::system_capnp;
+#[cfg(not(target_arch = "wasm32"))]
+pub use authority::topic_capnp;
 
 // Example schemas compiled by build.rs for integration tests.
 #[cfg(not(target_arch = "wasm32"))]

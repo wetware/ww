@@ -19,7 +19,7 @@ use tokio::io;
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument;
 
-use ::authority::EpochGuard;
+use ::authority::{EpochGuard, UserId};
 
 use crate::services::CompileRequest;
 use crate::system_capnp;
@@ -28,8 +28,8 @@ use cell::proc::FuelScheduler;
 use cell::proc::{FuelLimits, FuelObserver};
 use cell::{Builder, Proc, Program};
 use rpc::{
-    cleanup_channel, graft, ByteStreamImpl, CachePolicy, CleanupPublisher, ProcessBootstrapControl,
-    ProcessImpl, StreamMode, TerminationHandle,
+    cleanup_channel, graft, ByteStreamImpl, CachePolicy, CellInstanceId, CleanupPublisher,
+    ProcessBootstrapControl, ProcessImpl, StreamMode, TerminationHandle,
 };
 
 use rpc::managed_rpc::{ManagedRpc, DISCONNECT_GRACE};
@@ -38,6 +38,9 @@ use rpc::outbound::{CellEffects, OutboundRegistry};
 static RPC_EOF_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static NEXT_CHILD_CELL_ID: AtomicU64 = AtomicU64::new(1);
 
+#[path = "launcher_issuance.rs"]
+pub mod issuance;
+
 #[path = "launcher_stderr.rs"]
 mod stderr;
 use stderr::ChildStderr;
@@ -45,6 +48,10 @@ use stderr::ChildStderr;
 #[cfg(test)]
 #[path = "launcher_fuel_tests.rs"]
 mod fuel_tests;
+
+#[cfg(test)]
+#[path = "launcher_ownership_tests.rs"]
+mod ownership_tests;
 
 #[cfg(test)]
 #[path = "launcher_tracing_tests.rs"]
@@ -71,17 +78,27 @@ pub fn rpc_eof_fallback_count() -> u64 {
 // RuntimeImpl — system-wide WASM compilation + execution runtime
 // =========================================================================
 
+/// Only trusted native issuance selects the owner and initial fuel ceilings.
+/// None means unattributed legacy execution. It confers no administrative rights.
+#[derive(Clone, Copy, Default)]
+struct ExecutionGrant {
+    owner: Option<UserId>,
+    limits: FuelLimits,
+}
+
 /// The Runtime capability: compiles WASM and returns attenuated Executors.
 ///
 /// **OCAP discipline**: Runtime is the powerful capability (can load any binary).
 /// An Executor can spawn instances of one image and derive restricted Executors.
 /// Runtime owns compilation and caching. Executors carry no Runtime capability.
 pub struct RuntimeImpl {
+    grant: ExecutionGrant,
     wasm_debug: bool,
     guard: EpochGuard,
     /// Runtime-wide cache policy (from `WW_RUNTIME_CACHE_POLICY` env var).
     cache_policy: CachePolicy,
-    /// BLAKE3(wasm bytes) → cached Executor client (used when policy = Shared).
+    /// Shared reuses Executor clients only within this grant. Independent grants
+    /// can share CompilationService components, even for the same UserId.
     ///
     /// RefCell is correct because Cap'n Proto server dispatch runs on a
     /// single-threaded LocalSet.
@@ -114,11 +131,21 @@ impl RuntimeImpl {
         bytecode: Arc<Vec<u8>>,
         component: Option<Arc<wasmtime::component::Component>>,
     ) -> system_capnp::executor::Client {
-        capnp_rpc::new_client(ExecutorImpl {
-            limits: FuelLimits::default(),
+        capnp_rpc::new_client(self.executor(bytecode, tokio::sync::OnceCell::from(component), None))
+    }
+
+    fn executor(
+        &self,
+        bytecode: Arc<Vec<u8>>,
+        component: tokio::sync::OnceCell<Option<Arc<wasmtime::component::Component>>>,
+        compile_tx: Option<mpsc::Sender<CompileRequest>>,
+    ) -> ExecutorImpl {
+        ExecutorImpl {
+            grant: self.grant,
             image: capnp::capability::Rc::new(ExecutorImage {
                 bytecode,
                 component,
+                compile_tx,
                 runtime_engine: self.runtime_engine.clone(),
                 wasm_debug: self.wasm_debug,
                 guard: self.guard.clone(),
@@ -127,7 +154,7 @@ impl RuntimeImpl {
                 fuel_observer: self.fuel_observer.clone(),
                 outbound_registry: self.outbound_registry.clone(),
             }),
-        })
+        }
     }
 }
 
@@ -159,9 +186,8 @@ async fn compile_with_service(
 
 /// Create the image-loading Runtime capability.
 ///
-/// This is the only way to construct a `runtime::Client` backed by a real RuntimeImpl.
-/// The returned client owns compilation and executor-cache state only; host
-/// services used by pid0's graft are passed separately at the pid0 call site.
+/// Public constructors issue unattributed grants. Only private launcher
+/// options can bind a UserId or impose initial fuel ceilings.
 pub fn create_runtime_client(
     wasm_debug: bool,
     guard: EpochGuard,
@@ -263,6 +289,7 @@ pub fn create_runtime_client_with_fuel_observer(
 
 #[derive(Default)]
 struct RuntimeClientOptions {
+    grant: ExecutionGrant,
     pinset_cache: Option<Arc<cache::PinsetCache>>,
     fuel_observer: Option<FuelObserver>,
     outbound_registry: OutboundRegistry,
@@ -277,7 +304,28 @@ fn create_runtime_client_with_options(
     filesystem_resources: Arc<cache::HostResources>,
     options: RuntimeClientOptions,
 ) -> system_capnp::runtime::Client {
-    let runtime = RuntimeImpl {
+    capnp_rpc::new_client(runtime_with_options(
+        wasm_debug,
+        guard,
+        runtime_engine,
+        compile_tx,
+        cache_policy,
+        filesystem_resources,
+        options,
+    ))
+}
+
+fn runtime_with_options(
+    wasm_debug: bool,
+    guard: EpochGuard,
+    runtime_engine: cell::engine::RuntimeEngine,
+    compile_tx: Option<mpsc::Sender<CompileRequest>>,
+    cache_policy: CachePolicy,
+    filesystem_resources: Arc<cache::HostResources>,
+    options: RuntimeClientOptions,
+) -> RuntimeImpl {
+    RuntimeImpl {
+        grant: options.grant,
         wasm_debug,
         guard,
         cache_policy,
@@ -288,19 +336,23 @@ fn create_runtime_client_with_options(
         fuel_observer: options.fuel_observer,
         filesystem_resources,
         outbound_registry: options.outbound_registry,
-    };
-    capnp_rpc::new_client(runtime)
+    }
 }
 
 fn read_text_list(list: capnp::text_list::Reader<'_>) -> capnp::Result<Vec<String>> {
     list.iter().map(|text| Ok(text?.to_string()?)).collect()
 }
 
-fn read_data_result(data: capnp::Result<capnp::data::Reader<'_>>) -> Vec<u8> {
-    match data {
-        Ok(reader) => reader.to_vec(),
-        Err(_) => Vec::new(),
+// Keep retirement serialized with each synchronous publication. Never
+// hold this borrow across an await or another check of the same watch.
+fn current_epoch(
+    guard: &EpochGuard,
+) -> capnp::Result<tokio::sync::watch::Ref<'_, authority::Epoch>> {
+    let epoch = guard.receiver.borrow();
+    if epoch.seq != guard.issued_seq {
+        return Err(authority::stale_epoch_error("execution epoch expired"));
     }
+    Ok(epoch)
 }
 
 #[allow(refining_impl_trait)]
@@ -311,7 +363,8 @@ impl system_capnp::runtime::Server for RuntimeImpl {
         mut results: system_capnp::runtime::LoadResults,
     ) -> Promise<(), capnp::Error> {
         pry!(self.check_epoch());
-        let wasm = read_data_result(pry!(params.get()).get_wasm());
+        let params = pry!(params.get());
+        let wasm = pry!(params.get_wasm());
 
         if wasm.len() > cell::sched::MAX_COMPONENT_BYTES {
             return Promise::err(capnp::Error::failed(format!(
@@ -321,8 +374,8 @@ impl system_capnp::runtime::Server for RuntimeImpl {
             )));
         }
 
-        let key = *blake3::hash(&wasm).as_bytes();
-        let bytecode = Arc::new(wasm);
+        let key = *blake3::hash(wasm).as_bytes();
+        let bytecode = Arc::new(wasm.to_vec());
         let compile_tx = self.compile_tx.clone();
         let engine = self.runtime_engine.engine();
         let server = self.clone();
@@ -342,6 +395,7 @@ impl system_capnp::runtime::Server for RuntimeImpl {
                             bytecode.clone(),
                         )
                         .await?;
+                        let _current = current_epoch(&server.guard)?;
                         let client = server.make_executor(bytecode.clone(), component);
                         server
                             .executor_cache
@@ -358,6 +412,7 @@ impl system_capnp::runtime::Server for RuntimeImpl {
                 }
             };
 
+            let _current = current_epoch(&server.guard)?;
             results.get().set_executor(executor);
             Ok(())
         })
@@ -378,13 +433,16 @@ impl system_capnp::runtime::Server for RuntimeImpl {
 /// REQUEST_METHOD, PATH_INFO, etc.).
 pub struct ExecutorImpl {
     image: capnp::capability::Rc<ExecutorImage>,
-    limits: FuelLimits,
+    grant: ExecutionGrant,
 }
 
 /// Resources and issuance epoch shared by every native view of this image.
 struct ExecutorImage {
     bytecode: Arc<Vec<u8>>,
-    component: Option<Arc<wasmtime::component::Component>>,
+    // Runtime.load supplies a ready result. An offered image starts empty
+    // and shares the first successful compilation across all derived views.
+    component: tokio::sync::OnceCell<Option<Arc<wasmtime::component::Component>>>,
+    compile_tx: Option<mpsc::Sender<CompileRequest>>,
     runtime_engine: cell::engine::RuntimeEngine,
     wasm_debug: bool,
     guard: EpochGuard,
@@ -398,6 +456,20 @@ struct ExecutorImage {
 ///
 /// The task running this value owns the delegated authority through child exit.
 struct OwnedChildLifecycle {
+    /// Immediate local caller at spawn. Unknown for absent, retired or remote origins.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no production parentage reader yet")
+    )]
+    parent_id: Option<CellInstanceId>,
+    /// Copied at spawn, independent of the child Membrane and Process holders.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no production attribution reader yet")
+    )]
+    administrative_owner: Option<UserId>,
+    #[cfg(test)]
+    identity_at_cleanup: Option<oneshot::Sender<ownership_tests::Identity>>,
     proc: Option<Proc>,
     initialized: Option<oneshot::Sender<()>>,
     effects: CellEffects,
@@ -511,6 +583,14 @@ impl OwnedChildLifecycle {
         if filesystem_completed && auxiliary_terminalization_completed && effects_result.is_ok() {
             if let Some(cleanup) = self.cleanup.take() {
                 cleanup.cleaned(exit_code);
+                #[cfg(test)]
+                if let Some(tx) = self.identity_at_cleanup.take() {
+                    let _ = tx.send((
+                        self.effects.instance_id(),
+                        self.administrative_owner,
+                        self.parent_id,
+                    ));
+                }
             }
         }
         // A worker lost before its terminal return cannot certify
@@ -623,6 +703,12 @@ impl system_capnp::executor::Server for ExecutorImpl {
     ) -> Promise<(), capnp::Error> {
         pry!(self.image.guard.check());
 
+        // Resolve once at dispatch. The caller can retire during asynchronous setup.
+        let parent_id = params
+            .hook
+            .invocation_origin()
+            .as_ref()
+            .and_then(|origin| self.image.outbound_registry.resolve_instance_id(origin));
         let params = pry!(params.get());
         let args = pry!(read_text_list(pry!(params.get_args())));
         let env = pry!(read_text_list(pry!(params.get_env())));
@@ -630,8 +716,8 @@ impl system_capnp::executor::Server for ExecutorImpl {
 
         // An omitted policy reads as the Cap'n Proto default, scheduled @0.
         let fuel_scheduler = match pry!(pry!(params.get_fuel_policy()).which()) {
-            system_capnp::fuel_policy::Scheduled(()) => self.limits.scheduled(),
-            system_capnp::fuel_policy::Oneshot(Ok(oneshot)) => self.limits.oneshot(
+            system_capnp::fuel_policy::Scheduled(()) => self.grant.limits.scheduled(),
+            system_capnp::fuel_policy::Oneshot(Ok(oneshot)) => self.grant.limits.oneshot(
                 oneshot.get_total_budget(),
                 oneshot.get_max_per_epoch(),
                 oneshot.get_min_per_epoch(),
@@ -653,6 +739,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
         let child_membrane = pry!(params.get_membrane());
 
         let image = self.image.clone();
+        let administrative_owner = self.grant.owner;
 
         // A spawned child has its own lifetime and identity. Unlike the named
         // ExecutorPool owner (`cell_name`), each child gets a process-local ID.
@@ -666,6 +753,23 @@ impl system_capnp::executor::Server for ExecutorImpl {
         span.follows_from(tracing::Span::current());
         let child_span = span.clone();
         let future = async move {
+            let component = image
+                .component
+                .get_or_try_init(|| async {
+                    // A concurrent spawn may have waited for a failed or
+                    // cancelled initializer across an epoch change.
+                    image.guard.check()?;
+                    let compiled = compile_with_service(
+                        image.compile_tx.clone(),
+                        image.runtime_engine.engine(),
+                        image.bytecode.clone(),
+                    )
+                    .await?;
+                    image.guard.check()?;
+                    Ok::<_, capnp::Error>(compiled)
+                })
+                .await?;
+            image.guard.check()?;
             let effects = image.outbound_registry.register()?;
             let cell_resources = cache::CellResources::new(
                 image.filesystem_resources.clone(),
@@ -683,7 +787,7 @@ impl system_capnp::executor::Server for ExecutorImpl {
             // All cells get data_streams + membrane RPC.
             // stdin/stdout semantics vary by cell type (wire protocol, CGI,
             // or shutdown signal), but the WIT membrane channel is universal.
-            let program = match &image.component {
+            let program = match component {
                 Some(component) => Program::Precompiled(component.clone()),
                 None => Program::Bytes((*image.bytecode).clone()),
             };
@@ -761,6 +865,8 @@ impl system_capnp::executor::Server for ExecutorImpl {
                 capnp_rpc::new_client(ByteStreamImpl::new(host_stdout, StreamMode::ReadOnly));
             let stderr =
                 capnp_rpc::new_client(ByteStreamImpl::new(stderr_reader, StreamMode::ReadOnly));
+            #[cfg(test)]
+            let observed_cleanup = observer.clone();
             let (process_impl, bootstrap_control) = ProcessImpl::with_controlled_bootstrap(
                 stdin,
                 stdout,
@@ -776,22 +882,30 @@ impl system_capnp::executor::Server for ExecutorImpl {
             } else {
                 (None, None)
             };
-            let lifecycle_task = tokio::task::spawn_local(
-                OwnedChildLifecycle {
-                    proc: Some(proc),
-                    initialized,
-                    effects,
-                    filesystem_completion,
-                    rpc_task: Some(rpc_task),
-                    stderr_task,
-                    membrane: Some(child_membrane),
-                    bootstrap_control,
-                    kill_rx,
-                    cleanup: Some(cleanup),
-                }
-                .run()
-                .instrument(child_span),
-            );
+            let lifecycle = OwnedChildLifecycle {
+                parent_id,
+                administrative_owner,
+                #[cfg(test)]
+                identity_at_cleanup: None,
+                proc: Some(proc),
+                initialized,
+                effects,
+                filesystem_completion,
+                rpc_task: Some(rpc_task),
+                stderr_task,
+                membrane: Some(child_membrane),
+                bootstrap_control,
+                kill_rx,
+                cleanup: Some(cleanup),
+            };
+            #[cfg(test)]
+            let mut lifecycle = lifecycle;
+            #[cfg(test)]
+            let observation = ownership_tests::observe(&mut lifecycle, &image, observed_cleanup);
+            let instance_id = lifecycle.effects.instance_id();
+            let admission = current_epoch(&image.guard)?;
+            let lifecycle_task = tokio::task::spawn_local(lifecycle.run().instrument(child_span));
+            drop(admission);
             let handoff = SpawnHandoffGuard::new(lifecycle_task.abort_handle(), terminate);
 
             // Make the post-instantiation cancellation boundary explicit. If
@@ -815,9 +929,18 @@ impl system_capnp::executor::Server for ExecutorImpl {
 
             // Expose the parent-held process authority only after the entire
             // owned child lifecycle exists.
+            let _current = current_epoch(&image.guard)?;
             let process_client: system_capnp::process::Client = capnp_rpc::new_client(process_impl);
             results.get().set_process(process_client);
+            results
+                .get()
+                .init_instance_id()
+                .set_bytes(instance_id.as_bytes());
             handoff.complete();
+            #[cfg(test)]
+            if let Some((tx, launch)) = observation {
+                let _ = tx.send(launch);
+            }
 
             // Detach only the single lifecycle owner. It remains responsible
             // for aborting its subordinate RPC/stderr tasks on every exit path.
@@ -847,23 +970,36 @@ impl system_capnp::executor::Server for ExecutorImpl {
     ) -> Promise<(), capnp::Error> {
         pry!(self.image.guard.check());
         let params = pry!(params.get());
-        let lifetime = pry!(read_limit(pry!(params.get_lifetime())));
-        let per_epoch = pry!(read_limit(pry!(params.get_per_epoch())));
-        let per_epoch = pry!(per_epoch
-            .map(|n| NonZeroU64::new(n).ok_or_else(|| {
-                capnp::Error::failed("executor.withLimits: perEpoch must be positive".into())
-            }))
-            .transpose());
-        let limits = self.limits.intersect(FuelLimits {
-            lifetime,
-            per_epoch,
-        });
+        let requested = pry!(read_limits(
+            pry!(params.get_lifetime()),
+            pry!(params.get_per_epoch())
+        ));
+        let limits = self.grant.limits.intersect(requested);
         results.get().set_executor(capnp_rpc::new_client(Self {
             image: self.image.clone(),
-            limits,
+            grant: ExecutionGrant {
+                limits,
+                ..self.grant
+            },
         }));
         Promise::ok(())
     }
+}
+
+fn read_limits(
+    lifetime: system_capnp::fuel_limit::Reader<'_>,
+    per_epoch: system_capnp::fuel_limit::Reader<'_>,
+) -> capnp::Result<FuelLimits> {
+    Ok(FuelLimits {
+        lifetime: read_limit(lifetime)?,
+        per_epoch: read_limit(per_epoch)?
+            .map(|n| {
+                NonZeroU64::new(n).ok_or_else(|| {
+                    capnp::Error::failed("executor.withLimits: perEpoch must be positive".into())
+                })
+            })
+            .transpose()?,
+    })
 }
 
 fn read_limit(limit: system_capnp::fuel_limit::Reader<'_>) -> capnp::Result<Option<u64>> {
@@ -1386,6 +1522,9 @@ mod tests {
         );
         (
             OwnedChildLifecycle {
+                parent_id: None,
+                administrative_owner: None,
+                identity_at_cleanup: None,
                 // Tests that exercise guest ownership supply their prepared Proc.
                 proc: None,
                 initialized: None,
@@ -1430,6 +1569,9 @@ mod tests {
         drop(process);
 
         drop(OwnedChildLifecycle {
+            parent_id: None,
+            administrative_owner: None,
+            identity_at_cleanup: None,
             proc: None,
             initialized: None,
             effects: OutboundRegistry::default().register().unwrap(),
@@ -1839,7 +1981,7 @@ mod tests {
         }
     }
 
-    struct RemoteProcessOwner {
+    pub(super) struct RemoteProcessOwner {
         server: ManagedRpc,
         _client: ManagedRpc,
         exports: Rc<RefCell<Option<system_capnp::process::Client>>>,
@@ -1848,7 +1990,7 @@ mod tests {
     }
 
     impl RemoteProcessOwner {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork};
             use rpc::managed_rpc::ManagedRpcSystem as RpcSystem;
             use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -1893,7 +2035,7 @@ mod tests {
             }
         }
 
-        async fn acquire(
+        pub(super) async fn acquire(
             &self,
             process: system_capnp::process::Client,
         ) -> system_capnp::process::Client {
@@ -1976,6 +2118,9 @@ mod tests {
                 let termination = kill_rx.clone();
                 let owner = tokio::task::spawn_local(
                     OwnedChildLifecycle {
+                        parent_id: None,
+                        administrative_owner: None,
+                        identity_at_cleanup: None,
                         proc: Some(proc),
                         initialized: None,
                         effects: OutboundRegistry::default().register().unwrap(),

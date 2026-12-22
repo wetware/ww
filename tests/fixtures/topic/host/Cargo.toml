@@ -1,0 +1,39 @@
+[package]
+name = "topic-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[test]]
+name = "fanout"
+path = "fanout.rs"
+
+[dev-dependencies]
+authority = { package = "wetware-authority", path = "../../../../crates/authority" }
+cache = { package = "ww-cache", path = "../../../../crates/cache" }
+capnp = "0.25.3"
+capnp-rpc = "0.25.0"
+enforcement = { package = "wetware-membrane", path = "../../../../crates/membrane" }
+futures = "0.3"
+libp2p-identity = { version = "0.3", features = ["peerid"] }
+tokio = { version = "1.48.0", features = ["full"] }
+topic-probe = { path = ".." }
+ww = { path = "../../../.." }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+nix = { version = "0.30.1", features = ["socket", "net", "uio"] }
+socket2 = { version = "0.6.3", features = ["all"] }
+
+[profile.test]
+debug = 0
+
+[patch.crates-io]
+capnp = { git = "https://github.com/wetware/capnproto-rust", rev = "25261268e254b2d45283233e7feebe79389a1509" }
+capnp-rpc = { git = "https://github.com/wetware/capnproto-rust", rev = "25261268e254b2d45283233e7feebe79389a1509" }
+# Filesystem operation lifecycle hooks, sparse fuel checkpoints, and synchronized epoch accounting.
+# Provenance and removal gates: doc/dependencies/wasmtime.md.
+wasmtime = { git = "https://github.com/wetware/wasmtime", rev = "07f22883c4acbdbbb406f720a0b7f479fbfb25fd" }
+wasmtime-wasi = { git = "https://github.com/wetware/wasmtime", rev = "07f22883c4acbdbbb406f720a0b7f479fbfb25fd" }
+wasmtime-wasi-io = { git = "https://github.com/wetware/wasmtime", rev = "07f22883c4acbdbbb406f720a0b7f479fbfb25fd" }

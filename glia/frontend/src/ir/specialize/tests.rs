@@ -7,6 +7,7 @@ use crate::types::{JoinSource, Planning};
 use Scalar::{Unit as U, I32 as I};
 
 mod arithmetic;
+mod pairs;
 
 const PLANNERS: [Planning; 2] = [Planning::Guarded, Planning::Full];
 const UNIT: &str = include_str!("../../../../../tests/glia/conformance/m1/unit-main.glia");
@@ -29,8 +30,10 @@ type Invocation = (usize, Value);
 #[derive(Debug, PartialEq)]
 enum Event {
     Declare(usize),
-    Bind(usize, Scalar),
-    Value(usize, Scalar),
+    Bind(usize, ValueKind),
+    Value(usize, ValueKind),
+    SaveLeft(crate::Span),
+    FinishPair(crate::Span, [Scalar; 2]),
     Call(crate::Span, usize, usize),
     BeginRhs(crate::Span),
     Arithmetic(ArithmeticOperator, crate::Span, crate::Span),
@@ -40,6 +43,11 @@ enum Event {
 enum Observation {
     Call(usize, Value),
     Result(i32),
+    Saved(Value),
+    Pair([Value; 2]),
+    Read([Value; 2]),
+    Store([Value; 2]),
+    Discard([Value; 2]),
 }
 
 // These positive fixtures have no nested function declarations. Each
@@ -82,6 +90,8 @@ fn events(plan: &Plan<'_>) -> Vec<Event> {
             Action::Declare(def) => Event::Declare(def.span.start),
             Action::Bind(def, repr) => Event::Bind(def.span.start, repr),
             Action::Value(node, repr) => Event::Value(node.span.start, repr),
+            Action::SaveLeft(node) => Event::SaveLeft(node.span.clone()),
+            Action::FinishPair(node, fields) => Event::FinishPair(node.span.clone(), fields),
             Action::BeginRhs(step) => Event::BeginRhs(step.operator_span.clone()),
             Action::Arithmetic(step) => {
                 Event::Arithmetic(step.operator, step.operator_span.clone(), step.span.clone())
@@ -133,17 +143,45 @@ fn events(plan: &Plan<'_>) -> Vec<Event> {
         .collect()
 }
 
-// Only the fixed, shallow fixtures below run here. Each invocation gets a
-// new set of scalar bindings even on a hit in the specialization cache.
+#[derive(Clone, Copy)]
+enum Datum {
+    Scalar(Value),
+    Pair([Value; 2]),
+}
+
+impl Datum {
+    fn kind(self) -> ValueKind {
+        match self {
+            Self::Scalar(v) => ValueKind::Scalar(repr(v)),
+            Self::Pair(fields) => ValueKind::Pair(fields.map(repr)),
+        }
+    }
+
+    fn scalar(self) -> Value {
+        let Self::Scalar(v) = self else {
+            panic!("pair in scalar position")
+        };
+        v
+    }
+}
+
+enum Saved<'a> {
+    Arithmetic(&'a Step, i32),
+    Left(&'a Node<'a>, Value),
+}
+
+// Only shallow fixtures run here. Every invocation gets fresh bindings.
+// A test may interrupt a call at a specific action before its body runs.
 fn execute(
     plan: &Plan<'_>,
     frame: Option<Invocation>,
     trace: &mut Vec<Observation>,
     depth: usize,
-) -> Option<Value> {
+    interrupt: Option<usize>,
+) -> std::result::Result<Option<Value>, &'static str> {
     assert!(depth <= plan.bodies.len(), "cycle in the call plan");
     let mut values = Vec::new();
-    let mut stack: Vec<Value> = Vec::new();
+    let mut top: Option<Datum> = None;
     let mut suspended = Vec::new();
     let range = if let Some((number, input)) = frame {
         trace.push(Observation::Call(number, input));
@@ -154,25 +192,44 @@ fn execute(
             ..
         } = body.def.kind
         {
-            values.push((id, input));
+            values.push((id, Datum::Scalar(input)));
         }
         body.ops.clone()
     } else {
         plan.init.clone()
     };
-    for &op in &plan.ops[range] {
-        match op {
+    for i in range {
+        match plan.ops[i] {
             Action::Declare(_) => {}
+            Action::SaveLeft(node) => {
+                let left = top.take().ok_or("missing left")?.scalar();
+                trace.push(Observation::Saved(left));
+                suspended.push(Saved::Left(node, left));
+            }
+            Action::FinishPair(node, fields) => {
+                let Some(Saved::Left(begin, left)) = suspended.pop() else {
+                    return Err("unmatched pair");
+                };
+                if !std::ptr::eq(begin, node) {
+                    return Err("wrong pair");
+                }
+                let pair = [left, top.take().ok_or("missing right")?.scalar()];
+                assert_eq!(pair.map(repr), fields);
+                trace.push(Observation::Pair(pair));
+                top = Some(Datum::Pair(pair));
+            }
             Action::BeginRhs(step) => {
-                let left = stack.pop().unwrap().unwrap();
-                suspended.push((step, left));
+                let left = top.take().unwrap().scalar().unwrap();
+                suspended.push(Saved::Arithmetic(step, left));
             }
             Action::Arithmetic(step) => {
-                let value = stack.pop().unwrap().unwrap();
+                let value = top.take().unwrap().scalar().unwrap();
                 let result = match step.operator {
                     ArithmeticOperator::Negate => value.wrapping_neg(),
                     ArithmeticOperator::Infix(op) => {
-                        let (begin, left) = suspended.pop().unwrap();
+                        let Some(Saved::Arithmetic(begin, left)) = suspended.pop() else {
+                            return Err("unmatched arithmetic");
+                        };
                         assert!(std::ptr::eq(begin, step));
                         match op {
                             crate::Operator::Add => left.wrapping_add(value),
@@ -182,39 +239,54 @@ fn execute(
                     }
                 };
                 trace.push(Observation::Result(result));
-                stack.push(Some(result));
+                top = Some(Datum::Scalar(Some(result)));
             }
-            Action::Value(node, scalar) => {
+            Action::Value(node, kind) => {
                 let v = match node.op {
-                    Op::Unit => None,
-                    Op::Integer(i) => Some(i),
+                    Op::Unit => Datum::Scalar(None),
+                    Op::Integer(i) => Datum::Scalar(Some(i)),
                     Op::Reference(r) => values.iter().find(|(id, _)| *id == r.binding).unwrap().1,
                     _ => panic!(),
                 };
-                assert_eq!(repr(v), scalar);
-                stack.push(v);
+                if let Datum::Pair(pair) = v {
+                    trace.push(Observation::Read(pair));
+                }
+                assert_eq!(v.kind(), kind);
+                assert!(top.replace(v).is_none());
             }
-            Action::Bind(def, scalar) => {
-                let v = stack.pop().unwrap();
-                assert_eq!(repr(v), scalar);
+            Action::Bind(def, kind) => {
+                let v = top.take().unwrap();
+                assert_eq!(v.kind(), kind);
+                if let Datum::Pair(pair) = v {
+                    trace.push(if def.discard {
+                        Observation::Discard(pair)
+                    } else {
+                        Observation::Store(pair)
+                    });
+                }
                 if !def.discard {
                     values.push((def.binding, v));
                 }
             }
             Action::Call { target, .. } => {
-                let arg = stack.pop().unwrap();
-                stack.push(execute(plan, Some((target, arg)), trace, depth + 1).unwrap());
+                let arg = top.take().unwrap().scalar();
+                if interrupt == Some(i) {
+                    trace.push(Observation::Call(target, arg));
+                    return Err("interrupted");
+                }
+                let result = execute(plan, Some((target, arg)), trace, depth + 1, interrupt)?;
+                top = Some(Datum::Scalar(result.unwrap()));
             }
         }
     }
     let result = frame.map(|(number, _)| {
-        let v = stack.pop().unwrap();
+        let v = top.take().unwrap().scalar();
         assert_eq!(repr(v), plan.bodies[number].key.result);
         v
     });
-    assert!(stack.is_empty());
+    assert!(top.is_none());
     assert!(suspended.is_empty());
-    result
+    Ok(result)
 }
 
 fn repr(value: Value) -> Scalar {
@@ -230,7 +302,7 @@ fn accept(source: &str, expected: &[Signature]) -> Vec<Invocation> {
         .into_iter()
         .map(|event| match event {
             Observation::Call(target, input) => (target, input),
-            Observation::Result(_) => panic!("unexpected arithmetic"),
+            _ => panic!("expected calls only"),
         })
         .collect()
 }
@@ -262,10 +334,10 @@ fn observe(source: &str, expected: &[Signature]) -> Vec<Observation> {
                 }
                 let ranges: Vec<_> = plan.bodies.iter().map(|b| b.ops.clone()).collect();
                 trace.clear();
-                assert_eq!(execute(&plan, None, &mut trace, 0), None);
+                assert_eq!(execute(&plan, None, &mut trace, 0, None), Ok(None));
                 assert_eq!(
-                    execute(&plan, Some((plan.entry, None)), &mut trace, 1),
-                    Some(None)
+                    execute(&plan, Some((plan.entry, None)), &mut trace, 1, None),
+                    Ok(Some(None))
                 );
                 let normalized = (
                     plan.entry,
@@ -413,7 +485,7 @@ fn unsupported_targets_are_distinct_from_ir_and_source_failures() {
         let analyze = |src: &'static str| analyze_with_planning(src, 19, &mut 4096, planner);
         assert!(matches!(
             analyze(fixture!("bad-source")),
-            Err(CheckFailure::NotCallable(_))
+            Err(CheckFailure::NotCallable { .. })
         ));
         assert!(matches!(
             analyze(fixture!("weak-error")),

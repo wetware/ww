@@ -1474,6 +1474,7 @@ dependencies = [
  "rust-ipns",
  "rustix",
  "serde",
+ "serde_ipld_dagcbor",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -4212,9 +4213,9 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libp2p"
-version = "0.57.0"
+version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54f17d9972941cedec62309d4a8ff52c05beb20550d6f1f961625eda0aae1e37"
+checksum = "9bd752f66522780daa3acfd0103a2dccb3921e4c09db5f777bfca98227c8e74d"
 dependencies = [
  "bytes",
  "either",
@@ -4233,6 +4234,7 @@ dependencies = [
  "libp2p-mdns",
  "libp2p-metrics",
  "libp2p-noise",
+ "libp2p-peer-store",
  "libp2p-quic",
  "libp2p-relay",
  "libp2p-request-response",
@@ -4483,6 +4485,17 @@ dependencies = [
  "tracing",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "libp2p-peer-store"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88d4bf3ee6f9a5607ebc833f1085b0c5c7e8602c9ab7e25f65683715da1e1047"
+dependencies = [
+ "hashlink",
+ "libp2p-core",
+ "libp2p-swarm",
 ]
 
 [[package]]
@@ -5225,6 +5238,20 @@ name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+
+[[package]]
+name = "owner-policy"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "capnp-rpc",
+ "capnpc",
+ "ed25519-dalek 2.2.0",
+ "futures",
+ "libp2p-identity",
+ "system",
+ "wetware-user-id",
+]
 
 [[package]]
 name = "parity-scale-codec"
@@ -8289,9 +8316,11 @@ dependencies = [
  "libp2p-core",
  "libp2p-identity",
  "rand 0.8.6",
+ "system",
  "tokio",
  "tracing",
  "wetware-membrane",
+ "wetware-user-id",
 ]
 
 [[package]]
@@ -8305,6 +8334,16 @@ dependencies = [
  "futures",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "wetware-user-id"
+version = "0.1.0"
+dependencies = [
+ "cid",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "libp2p-identity",
 ]
 
 [[package]]
@@ -8920,6 +8959,7 @@ dependencies = [
  "libp2p",
  "libp2p-stream",
  "nix",
+ "nu-ansi-term",
  "rand 0.9.4",
  "rcgen",
  "release",
@@ -8929,6 +8969,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",

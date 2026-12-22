@@ -1226,7 +1226,12 @@ import json
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as report:
-    for warning in json.load(report)["warnings"]:
+    result = json.load(report)
+    # Older pinned verifiers do not provision command callers.
+    public = result.get("caller_verifying_key")
+    if public:
+        print(f"Caller verifying key: {public}")
+    for warning in result["warnings"]:
         # R1 includes the routine installation scope in its warnings array.
         if warning != "Host, baseline FHS, and identity only. Register a daemon separately with ww daemon install.":
             print(warning)

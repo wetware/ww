@@ -57,7 +57,7 @@ pub(super) fn check(error: Failure) -> Vec<u8> {
         Entry(o) => message(format_args!("check Entry {:?}", o.span)),
         DuplicateOperation(o) => message(format_args!("check DuplicateOperation {:?}", o.span)),
         Unresolved(o) => message(format_args!("check Unresolved {:?}", o.span)),
-        NotCallable(o) => message(format_args!("check NotCallable {:?}", o.span)),
+        NotCallable { site, .. } => message(format_args!("check NotCallable {:?}", site.span)),
         InfiniteType(o) => message(format_args!("check InfiniteType {:?}", o.span)),
         Unsupported(o) => message(format_args!("check Unsupported {:?}", o.span)),
         InvalidHandle => message(format_args!("check InvalidHandle")),

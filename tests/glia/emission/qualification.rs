@@ -68,7 +68,7 @@ async fn boundaries(front: &Frontend) {
                 Failure::Entry(o)
                 | Failure::Unsupported(o)
                 | Failure::Unresolved(o)
-                | Failure::NotCallable(o)
+                | Failure::NotCallable { site: o, .. }
                 | Failure::Mismatch { site: o, .. },
             ) => o.span,
             Err(e) => panic!("unexpected native failure {e:?}"),
