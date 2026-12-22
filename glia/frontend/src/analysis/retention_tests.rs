@@ -346,12 +346,16 @@ fn compare_source(name: &str, src: &str, prelude: &str, selection: Selection<'_>
         for planner in [Planning::Full, Planning::Guarded] {
             for retention in [Retention::Conservative, Retention::ClosedFirstOrder] {
                 match (&baseline, run(policy(), planner, retention)) {
-                    (Err(a), Err(b)) => assert_eq!(*a, b, "{name}"),
+                    (Err(a), Err(b)) => {
+                        assert_eq!(a.observation(), b.observation(), "{name}");
+                        assert_eq!(*a, b, "{name}");
+                    }
                     (Ok((a, t, None)), Ok((b, u, None))) => {
                         assert_eq!(observe(a, t), observe(&b, &u), "{name}");
                     }
                     (Ok((_, t, Some(a))), Ok((_, u, Some(mut b)))) => {
                         translate(&mut b, &u, t);
+                        assert_eq!(a.evidence(), b.evidence(), "{name}");
                         assert_eq!(*a, b, "{name}");
                     }
                     _ => panic!("verdict changed for {name}"),

@@ -491,6 +491,8 @@ fn byte_conversions_and_callback_restrictions() {
 
 #[test]
 fn original_m1_stages_entry_types_and_error_sites() {
+    use crate::diagnostic::{Class, Detail, Stage};
+    use crate::types::Constructor;
     for c in cases::m1() {
         let (items, n) = checks::inventory(c.profile);
         for p in [Planning::Full, Planning::Guarded] {
@@ -514,15 +516,66 @@ fn original_m1_stages_entry_types_and_error_sites() {
             if let Some(expected) = span {
                 let error = result.err().unwrap();
                 assert_eq!(checks::rejection(&error), c.expected);
-                let actual = match error {
-                    Failure::Parse { diagnostic, .. } => diagnostic.span,
-                    Failure::Conflict(c) => c.primary.span,
-                    Failure::Mismatch { site, .. }
-                    | Failure::NotCallable(site)
-                    | Failure::Unresolved(site) => site.span,
-                    _ => panic!(),
-                };
-                assert_eq!(actual, expected, "{}", c.id);
+                TRIAL.set(Some((0, 1)));
+                let observed = error.observation();
+                assert_eq!(TRIAL.take().unwrap().0, 0);
+                assert_eq!(observed.class, Class::SourceError);
+                assert_eq!(
+                    observed.primary,
+                    Some(Origin {
+                        source: 1,
+                        span: expected
+                    })
+                );
+                assert_eq!(
+                    observed.stage,
+                    if c.expected == "Parse" {
+                        Stage::Parse
+                    } else {
+                        Stage::Check
+                    }
+                );
+                match (c.id, observed.detail) {
+                    ("m1-reject-syntax", Detail::Parse(d)) => {
+                        assert_eq!(d.found.as_deref(), Some(")"));
+                        assert_eq!(
+                            d.expected,
+                            "an operand (name, integer or parenthesized expression)"
+                        );
+                        assert_eq!((d.line, d.column), (1, 42));
+                    }
+                    ("m1-reject-transitive-output", Detail::Conflict(e)) => {
+                        assert_eq!(e.label.name(), "output");
+                        assert_eq!(
+                            e.required,
+                            &Origin {
+                                source: 1,
+                                span: 153..176
+                            }
+                        );
+                        assert_eq!(e.pin.unwrap().origin.span, 196..201);
+                        assert!(!e.truncated);
+                        assert_eq!(e.steps.len(), 11);
+                        assert_eq!(e.steps[2].origin.span, 217..220);
+                        assert_eq!(e.steps[3].origin.span, 55..73);
+                        assert_eq!(e.steps[6].origin.span, 213..231);
+                    }
+                    (
+                        "m1-reject-pure-partial" | "m1-reject-generalization",
+                        Detail::Mismatch {
+                            expected: Constructor::Unit,
+                            actual: Constructor::I32,
+                        },
+                    )
+                    | (
+                        "m1-reject-application",
+                        Detail::NotCallable {
+                            actual: Constructor::I32,
+                        },
+                    )
+                    | ("m1-reject-perform-function", Detail::Unresolved) => (),
+                    other => panic!("unexpected evidence {other:?}"),
+                }
             } else {
                 let a = result.unwrap();
                 assert_eq!(a.stage_count(), stages);
@@ -543,6 +596,78 @@ fn original_m1_stages_entry_types_and_error_sites() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn not_callable_reports_the_resolved_constructor_and_exact_callee() {
+    use crate::diagnostic::{Class, Detail, Stage};
+    use Constructor::*;
+
+    let (items, _) = checks::inventory("All");
+    for (source, callee, actual) in [
+        ("let main () = (1 + 2) ()", "(1 + 2)", I32),
+        ("let f () = () let main () = f () 1 missing", "f ()", Unit),
+        (
+            "let n x = x let main () = let n = ((), 1) in n ()",
+            "n",
+            Pair,
+        ),
+        ("let main () = Byte::of_i32 7 ()", "Byte::of_i32 7", Option),
+        (
+            "let main () = (perform get ()) ()",
+            "(perform get ())",
+            Byte,
+        ),
+        // The fresh integer wins against x. The alias still names x.
+        (
+            "let f x = let alias = x in let _ = x + 1 in alias () let main () = ()",
+            "alias",
+            I32,
+        ),
+        // Unifying y with x first gives their variable root higher rank.
+        (
+            "let f x = let _ = (func y -> y) x in let _ = x + 1 in x () let main () = ()",
+            "x",
+            I32,
+        ),
+    ] {
+        for planner in [Planning::Guarded, Planning::Full] {
+            let failure = analyze_with_ordinary(
+                source,
+                19,
+                Some(Prelude {
+                    source: "operation get : unit -> Byte !{input}",
+                    revision: 91,
+                }),
+                &items,
+                &mut (1 << 21),
+                planner,
+                Retention::Conservative,
+            )
+            .err()
+            .unwrap();
+            let start = source.rfind(callee).unwrap();
+            let site = Origin {
+                source: 19,
+                span: start..start + callee.len(),
+            };
+            assert_eq!(
+                failure,
+                Failure::NotCallable {
+                    site: site.clone(),
+                    actual
+                },
+                "{source}"
+            );
+            TRIAL.set(Some((0, 1)));
+            let view = failure.observation();
+            assert_eq!(TRIAL.take().unwrap().0, 0);
+            assert_eq!(view.stage, Stage::Check);
+            assert_eq!(view.class, Class::SourceError);
+            assert_eq!(view.primary, Some(site));
+            assert_eq!(view.detail, Detail::NotCallable { actual });
         }
     }
 }

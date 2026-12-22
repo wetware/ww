@@ -6,11 +6,55 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add a bounded in-memory `Topic(Datagram)` adapter with independent
+  ingress and egress limits. Only the Host supplies receive metadata.
+  Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Add shared native and guest bindings for IPv4 `SocketAddress`, `Datagram`
+  and `CandidateSink`. The P3 fixture uses the shared schema. Stock discovery
+  remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Propose `0.2.1` for fresh installations. Release descriptor schema 2 signs
   the FHS file inventory, including the bundled `welcome` command. The installer
   requires an independently pinned schema 2 verifier.
 
 ### Security
+
+- Let PID0 register an execution ceiling for the trusted policy Cell.
+  The user Terminal binds staged Runtime and image-bound Executor grants
+  to the policy's validated `UserId` only when login commits. Cancellation,
+  disconnect, deadlines and generation retirement discard pending grants.
+  Stock PID0 registers a general ceiling for each selected policy within
+  Host limits. Review replacement policies before explicit migration
+  ([#925](https://github.com/wetware/ww/issues/925),
+  [#926](https://github.com/wetware/ww/issues/926)).
+
+- Bind user login proofs to the pinned Host PeerID and the reserved
+  `/ww/0.2.0/terminal` service. Upgrade user Terminal clients and Hosts
+  together. There is no fallback. Application and command authentication
+  stay unchanged ([#925](https://github.com/wetware/ww/issues/925)).
+
+- Add a personal owner policy for explicit development mounts. Stock PID0
+  can admit the Host principal through the user Terminal using the existing
+  identity. Each owner login receives a user-bound Runtime under stock
+  PID0. Node signing, registration and issuance remain private. Existing
+  installations require explicit migration ([#1151](https://github.com/wetware/ww/issues/1151)).
+
+- Require PID0 to register a policy before the Host reports readiness when
+  the effective FHS contains `/boot/auth.wasm`. The Host then gates the
+  user Terminal and command listener on readiness. Each retains its own
+  authorization policy.
+
+- Stock PID0 now launches and supervises the policy Cell selected by
+  `/boot/auth.wasm`. The Cell can read configuration from the effective
+  FHS through `WW_ROOT`. Stock PID0 supplies public `peerId` metadata and
+  keeps node signing private. Failed initialization blocks readiness. Any policy
+  exit retires the generation. With no policy file, boot behavior stays
+  unchanged ([#925](https://github.com/wetware/ww/issues/925)).
+
+- Revoke epoch-scoped grants when PID0 exits or the Host cancels supervision.
+  Pending logins cannot commit after retirement. Late cleanup leaves the next
+  generation's grants intact.
 
 - Update the Cell engine to Wasmtime 48.0.11 LTS and its component, compiler,
   filesystem and fuel-accounting fixes. Recompile cached guest code on upgrade.
@@ -84,6 +128,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   repeated headers.
 
 ### Changed
+
+- Finder and new application stream dials share a bounded peer address store.
+  New stream dials exclude expired and backed-off routes. They try up to
+  two routes concurrently so one stalled negotiation can no longer block
+  the second route. Rust callers constructing `host::Behaviour` can set
+  `stream` to `host::Streams::default()` instead of `libp2p_stream::Behaviour::new()`.
+  `Net::stream_control()` and `stream.new_control()` keep their signatures.
+
+- Update libp2p to 0.57.1 with the existing networking features.
+
+- Summarize confirmed swarm TCP and QUIC listeners by port in compact Host
+  logs. Log address additions and expirations at DEBUG (#1033).
+
+- Use faint metadata and terminal-native severity colors in compact Host logs.
 
 - Pass the CLI stdout terminal hint to each `ww run` invocation. The welcome
   Cell colors terminal output automatically, honors `NO_COLOR`, and prints
@@ -198,6 +256,107 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer carry backing-content ownership automatically.
 
 ### Added
+
+- Add an opt-in Composer profile for whiteout manifests. Composer applies
+  deletions before merging the layer payload and produces a compact UnixFS
+  root ([#1178](https://github.com/wetware/ww/issues/1178)).
+
+- Add regression tests for execution ownership across concurrent logins,
+  credential replacement and delegated Executors. The tests also check
+  fuel limits, login cancellation and policy generation replacement
+  ([#926](https://github.com/wetware/ww/issues/926)).
+
+- Add `ww auth check` and `ww stat` for the local user Terminal. Each command
+  pins the Host from `~/.ww/identity` and authenticates once. `ww stat`
+  requires the policy to grant `Stat`
+  ([#925](https://github.com/wetware/ww/issues/925)).
+
+- Record the immediate local spawning Cell's `CellInstanceId` through child
+  cleanup. Parentage remains unknown without a live local invocation origin
+  ([#926](https://github.com/wetware/ww/issues/926)).
+
+- Return a fresh `CellInstanceId` alongside the owning `Process` from
+  `Executor.spawn`. Copying the ID grants no authority and does not keep
+  the Cell alive ([#926](https://github.com/wetware/ww/issues/926)).
+
+- Test administrative attribution across Cap’n Proto RPC delegation. A service
+  uses its own and a delegated `Executor` on one connection. Transferring a
+  `Process` preserves the recorded owner through cleanup
+  ([#926](https://github.com/wetware/ww/issues/926)).
+
+- Preserve the administrative `UserId` of privately issued execution grants
+  through `Runtime.load`, `Executor.withLimits` and spawn. Grants can share
+  compiled code while retaining separate fuel limits. Existing public
+  constructors still issue unattributed grants ([#926](https://github.com/wetware/ww/issues/926)).
+
+- Test experimental in-memory Topic capabilities with ordinary Rust Cells.
+  The fixture checks ordered delivery, cancellation, delegation and independent
+  revocation for same-name topics ([#1075](https://github.com/wetware/ww/issues/1075)).
+
+- Compare streaming and acknowledged Topic callbacks under overload.
+  Test bounded queues, cancellation races and subscription cleanup on
+  Cell exit, disconnection, revocation and epoch retirement in the P3 fixture
+  ([#1075](https://github.com/wetware/ww/issues/1075)).
+
+- Add shared native and guest bindings for `Topic(T)`. Publishers can
+  observe admission or rejection. Consumers acknowledge deliveries
+  independently. The schema adds no bootstrap grant
+  ([#1075](https://github.com/wetware/ww/issues/1075)).
+
+- Add a bounded in-memory `Topic(Payload)` server to `rpc`. Publishers
+  await admission only. Each subscriber has an independent queue and one
+  outstanding callback. Cancellation, revocation and epoch retirement
+  stop delivery ([#1075](https://github.com/wetware/ww/issues/1075)).
+
+- Add `Subscription.wait()` to observe Topic subscription termination.
+  Concurrent waits permit final reference release. Valid handles retain
+  the termination result ([#1075](https://github.com/wetware/ww/issues/1075)).
+
+- Qualify production Topic grants through `Membrane.extras` with ordinary
+  Rust Cells over P3. Test recursive attenuation, bounded fan-out and
+  registration cleanup ([#1075](https://github.com/wetware/ww/issues/1075)).
+
+- Add interface-bound IPv4 TCP dialing to the Host. Retiring a generation
+  cancels pending attempts through connection admission. Ordinary dials
+  to the same peer can use independent routes. Discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Qualify experimental `Topic(Datagram)` and `CandidateSink` grants with
+  ordinary Rust P3 Cells. The fixture tests IPv4 multicast on loopback and
+  overlapping Linux links. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Add `AuthPolicy.authorize` and a typed `UserId` to the Cap’n Proto schema.
+  A test PID0 launches a Rust policy Cell that issues live sessions. The
+  fixture checks method restrictions through delegation and retires
+  issued grants when PID0 stops ([#925](https://github.com/wetware/ww/issues/925)).
+
+- Add portable `UserId` values and `TerminalServer::with_user_policy` to
+  `wetware-authority`. Trusted policies can map multiple login keys to one
+  user and issue epoch-bound sessions. Rotating a login key preserves the
+  user ID ([#925](https://github.com/wetware/ww/issues/925)).
+
+- Resolve UnixFS directory operands in `ww run` to their immediate `main.wasm`.
+  Preserve the immutable root, relative executable path, and application
+  arguments. Directory and explicit file operands use the existing command
+  grant checks ([#1068](https://github.com/wetware/ww/issues/1068)).
+
+- Add test coverage for package-bound supervisor launch and delegation of an
+  image-bound Executor. Document the proposed application launch contract (#1059).
+- Add an on-demand two-Host fixture for authenticated remote Cell execution,
+  result capability delegation, and Process ownership cleanup.
+- Add a test-only ARM64 bootstrap for fresh installs without Python.
+  The public installer and its verifier pins remain unchanged.
+- On macOS, the preview installer can add `~/.ww/bin` to an existing
+  `~/.zshrc` with your consent. Set `WW_CONFIGURE_PATH=1` for the installer,
+  answer `y` and open a new terminal (#1028).
+- Create a private caller key on install and reuse it on rerun. Keep the
+  Host identity separate (#1026).
+- On a fresh preview install with no saved Host setting, pin the local Host
+  and grant the installed caller access only to the authenticated bundled
+  `welcome` Cell. Run `ww boot`, then `ww run welcome` in another terminal.
+  The grant survives Host restarts and reinstall. A change to the kernel
+  or welcome bytes disables it. Explicit settings take precedence (#1028).
 - Save the default Host multiaddr with its Peer ID in `~/.ww/command-host`
   and the recipient key path in `~/.ww/command-identity`. `ww run` still
   requires a Host grant. Each command environment variable overrides its file.
@@ -275,6 +434,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   pending authenticated selection, compatibility, and native restart admission.
 
 ### Fixed
+
+- Fix Fast CI owner-policy startup timeouts by sharing compiled Wasmtime
+  components within the job. Keep a separate release-profile check that starts
+  each Host with an empty compilation cache.
+
+- Recover relay reservation capacity after a failed request or a closed relay
+  listener. The Host can reserve a replacement without restarting.
+
+- Keep shared listen addresses in Host snapshots and advertisements until the
+  last listener expires the address or closes. Ignore duplicate address events
+  when updating advertisements.
 
 - Honor `FHS_DIR` in `make run-kernel` and group the CI checks and fixtures in the Makefile.
 - Make `ww image upgrade` verify and recover the complete signed FHS inventory,

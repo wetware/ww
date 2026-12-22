@@ -272,18 +272,49 @@ pub(super) async fn select_update_release(
         "release consumer directory must be private (mode 0700)"
     );
     let mut consumer = ww::release::descriptor::Consumer::open(&directory, name, trust.keyring())?;
-    select_release_with_consumer(&immutable, scope, Some((&mut consumer, &raw))).await
+    select_release_with_consumer(&immutable, scope, Some((&mut consumer, &raw)), None).await
 }
 
 /// Explicit historical selection never opens or rewrites a Consumer freshness floor.
 pub(super) async fn select_release(args: &ReleaseArgs, scope: Scope) -> Result<SelectedRelease> {
-    select_release_with_consumer(args, scope, None).await
+    select_release_with_consumer(args, scope, None, None).await
+}
+
+/// Fresh bootstrap has no installed channel or Consumer floor. Keep discovery
+/// separate from upgrade so that it cannot write or bypass an existing floor.
+pub(super) async fn bootstrap(args: &mut ReleaseArgs, channel: &str) -> Result<SelectedRelease> {
+    let name = ww::ipns::parse_name(channel)?;
+    ensure!(
+        ww::ipns::canonical_name(name) == channel,
+        "noncanonical release channel"
+    );
+    let client = ww::ipfs::HttpClient::with_http_client(
+        args.ipfs_url
+            .clone()
+            .context("missing bootstrap Kubo endpoint")?,
+        http_client()?,
+    );
+    let record = ww::ipns::SignedRecord::decode(name, client.raw_release_record(channel).await?)?;
+    ensure!(
+        !record.is_expired_at(chrono::Utc::now()),
+        "expired IPNS record"
+    );
+    let cid = record
+        .deployment_cid()
+        .context("invalid IPNS release value")?;
+    ensure!(
+        cid.version() == cid::Version::V1 && record.value() == format!("/ipfs/{cid}").as_bytes(),
+        "noncanonical IPNS release value"
+    );
+    args.release = Some(cid.to_string());
+    select_release_with_consumer(args, Scope::Both, None, Some(channel)).await
 }
 
 async fn select_release_with_consumer(
     args: &ReleaseArgs,
     scope: Scope,
     consumer: Option<(&mut ww::release::descriptor::Consumer, &[u8])>,
+    bootstrap_channel: Option<&str>,
 ) -> Result<SelectedRelease> {
     let selected = args.release.as_deref().context(
         "no trusted raw IPNS channel selected; use --release <CID> with independently provisioned release keys"
@@ -312,9 +343,25 @@ async fn select_release_with_consumer(
         let binding = cat(&ipfs, &format!("/ipfs/{root}/RELEASE-DESCRIPTOR"), 128).await?;
         authenticated_manifest.verify_artifact("RELEASE-DESCRIPTOR", &binding)?;
         let descriptor_cid = binding_cid(&binding)?;
-        let descriptor = ipfs
-            .block_get(&descriptor_cid, ww::ipfs::map::MAX_BLOCK_BYTES)
-            .await?;
+        let bootstrap_root = if bootstrap_channel.is_some() {
+            Some(ipfs.block_get(&root, MAX_ROOT_BYTES).await?)
+        } else {
+            None
+        };
+        let limit = match &bootstrap_root {
+            Some(bytes) => ww::release::descriptor::bootstrap_descriptor_size(
+                root,
+                bytes,
+                &manifest,
+                descriptor_cid,
+            )?,
+            None => ww::ipfs::map::MAX_BLOCK_BYTES,
+        };
+        let descriptor = ipfs.block_get(&descriptor_cid, limit).await?;
+        ensure!(
+            bootstrap_channel.is_none() || descriptor.len() == limit,
+            "bootstrap descriptor size mismatch"
+        );
         let authenticated = AuthenticatedRelease::authenticate(
             &keys,
             &manifest,
@@ -323,14 +370,28 @@ async fn select_release_with_consumer(
             descriptor_cid,
             &descriptor,
         )?;
-        let root_bytes = ipfs.block_get(&root, MAX_ROOT_BYTES).await?;
+        if let Some(channel) = bootstrap_channel {
+            ensure!(
+                authenticated.descriptor().channel == channel,
+                "wrong release channel"
+            );
+        }
+        let root_bytes = match bootstrap_root {
+            Some(bytes) => bytes,
+            None => ipfs.block_get(&root, MAX_ROOT_BYTES).await?,
+        };
         let proof = SignedReleaseProof::capture(root, &root_bytes, &authenticated)?;
         let deployment = &authenticated.descriptor().deployment;
         if deployment.schema == 2 && !matches!(scope, Scope::Host) {
             ww::release::descriptor::verify_fhs_link(root, &root_bytes, deployment.root)?;
             let mut pending = vec![("fhs/".to_owned(), deployment.root)];
             while let Some((prefix, cid)) = pending.pop() {
-                let bytes = ipfs.block_get(&cid, MAX_ROOT_BYTES).await?;
+                let limit = if bootstrap_channel.is_some() {
+                    ww::ipfs::map::MAX_BLOCK_BYTES
+                } else {
+                    MAX_ROOT_BYTES
+                };
+                let bytes = ipfs.block_get(&cid, limit).await?;
                 pending.extend(deployment.verify_directory(&prefix, cid, &bytes)?);
             }
         }

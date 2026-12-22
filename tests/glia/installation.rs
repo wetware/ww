@@ -1,13 +1,10 @@
 //! Synthetic installation and scoped compiler delegation. No generated program execution.
+use super::isolated_kubo::Kubo;
 use super::*;
 use anyhow::{Context, Result};
 use release::{auth::TrustedKeys, package};
 use std::fs;
 use std::time::Duration;
-
-#[path = "../support/isolated_kubo.rs"]
-mod isolated_kubo;
-use isolated_kubo::Kubo;
 
 #[path = "admission.rs"]
 mod admission;

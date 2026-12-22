@@ -46,7 +46,7 @@ fn rejection(source: &str, planner: Planning) -> String {
         Err(Failure::Entry(o)) => ("check Entry", o),
         Err(Failure::Unsupported(o)) => ("check Unsupported", o),
         Err(Failure::Unresolved(o)) => ("check Unresolved", o),
-        Err(Failure::NotCallable(o)) => ("check NotCallable", o),
+        Err(Failure::NotCallable { site, .. }) => ("check NotCallable", site),
         Err(Failure::Mismatch { site, .. }) => ("check Mismatch", site),
         Err(Failure::Conflict(c)) => ("check Conflict", c.primary),
         Err(e) => panic!("unexpected native failure {e:?}"),

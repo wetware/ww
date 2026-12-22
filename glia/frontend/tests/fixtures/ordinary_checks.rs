@@ -48,13 +48,68 @@ pub fn success(a: &Analysis<'_>, profile: &str) {
 }
 
 pub fn rejection(f: &Failure) -> &'static str {
-    match f {
-        Failure::Unsupported(_) => "Unsupported",
-        Failure::Mismatch { .. } => "Mismatch",
-        Failure::Unresolved(_) => "Unresolved",
-        Failure::Conflict(_) => "Conflict",
-        Failure::NotCallable(_) => "NotCallable",
-        Failure::Parse { .. } => "Parse",
+    use glia_frontend::diagnostic::{Class, Detail, Stage};
+    // Keep the independent failure verdict. Check its borrowed view in
+    // both the native fixtures and the ordinary P3 guest.
+    let view = f.observation();
+    let (stage, class, primary, verdict) = match f {
+        Failure::Unsupported(o) => (Stage::Check, Class::Unsupported, o.clone(), "Unsupported"),
+        Failure::Mismatch {
+            site,
+            expected,
+            actual,
+        } => {
+            assert_eq!(
+                view.detail,
+                Detail::Mismatch {
+                    expected: *expected,
+                    actual: *actual
+                }
+            );
+            (Stage::Check, Class::SourceError, site.clone(), "Mismatch")
+        }
+        Failure::Unresolved(o) => (Stage::Check, Class::SourceError, o.clone(), "Unresolved"),
+        Failure::Conflict(c) => {
+            let Detail::Conflict(effect) = view.detail else {
+                panic!("missing conflict")
+            };
+            assert_eq!(effect.label, &c.label);
+            assert_eq!(effect.required, &c.required);
+            assert_eq!(effect.pin, c.pin());
+            assert_eq!(effect.steps, c.absence);
+            assert_eq!(effect.truncated, c.truncated);
+            (
+                Stage::Check,
+                Class::SourceError,
+                c.primary.clone(),
+                "Conflict",
+            )
+        }
+        Failure::NotCallable { site, actual } => {
+            assert_eq!(*actual, glia_frontend::types::Constructor::I32);
+            assert_eq!(view.detail, Detail::NotCallable { actual: *actual });
+            (
+                Stage::Check,
+                Class::SourceError,
+                site.clone(),
+                "NotCallable",
+            )
+        }
+        Failure::Parse {
+            revision,
+            diagnostic,
+        } => {
+            assert_eq!(view.detail, Detail::Parse(diagnostic));
+            let origin = Origin {
+                source: *revision,
+                span: diagnostic.span.clone(),
+            };
+            (Stage::Parse, Class::SourceError, origin, "Parse")
+        }
         _ => panic!("unexpected failure {f:?}"),
-    }
+    };
+    assert_eq!(view.stage, stage);
+    assert_eq!(view.class, class);
+    assert_eq!(view.primary, Some(primary));
+    verdict
 }

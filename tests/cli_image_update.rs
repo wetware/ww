@@ -272,6 +272,153 @@ async fn run(
     }
 }
 
+#[path = "support/isolated_kubo.rs"]
+mod isolated_kubo;
+
+// Use a fresh Host for each signed image. Nothing in the parent environment
+// may supply the grant being tested.
+async fn check_welcome(
+    home: &Path,
+    kubo: &isolated_kubo::Kubo,
+    overlay: Option<&str>,
+    allowed: bool,
+) {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let ww = || {
+        let mut cmd = tokio::process::Command::new(home.join(".ww/bin/ww"));
+        cmd.env_clear()
+            .env("HOME", home)
+            .env("IPFS_API", &kubo.url)
+            .current_dir(home)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        cmd
+    };
+    let admin = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut host = ww()
+        .args([
+            "boot",
+            "--listen",
+            "/ip4/127.0.0.1/tcp/0",
+            "--with-http-admin",
+        ])
+        .arg(admin.to_string())
+        .args(overlay)
+        .stderr(std::fs::File::create(home.join("boot.log")).unwrap())
+        .spawn()
+        .unwrap();
+    let http = reqwest::Client::new();
+    timeout(Duration::from_secs(90), async {
+        loop {
+            assert!(
+                host.try_wait().unwrap().is_none(),
+                "{}",
+                std::fs::read_to_string(home.join("boot.log")).unwrap()
+            );
+            if http
+                .get(format!("http://{admin}/readyz"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("Host readiness");
+    // Only the port comes from admin. Use the original installed Host key.
+    let addrs = http
+        .get(format!("http://{admin}/host/addrs"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let key = ww::keys::load(home.join(".ww/identity").to_str().unwrap()).unwrap();
+    let peer = ww::keys::to_libp2p(&key).unwrap().public().to_peer_id();
+    let address = format!("{}/p2p/{peer}", addrs.lines().next().unwrap());
+    let result = timeout(
+        Duration::from_secs(45),
+        ww().args(["run", "welcome"])
+            .env("WW_COMMAND_HOST", address)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    host.kill().await.unwrap();
+    if allowed {
+        isolated_kubo::success(&result);
+        assert!(String::from_utf8_lossy(&result.stdout).contains("Welcome to Wetware"));
+    } else {
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("open command grant service"),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn signed_image_upgrade_preserves_only_the_original_welcome_grant() {
+    let Some(kubo) = isolated_kubo::Kubo::start() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let kernel = std::fs::read(repo.join("std/kernel/bin/main.wasm")).unwrap();
+    let status = std::fs::read(repo.join("std/status/bin/status.wasm")).unwrap();
+    let welcome = std::fs::read(repo.join("examples/welcome/bin/welcome.wasm")).unwrap();
+    let host = file(
+        platform_path(platform()).unwrap(),
+        &std::fs::read(env!("CARGO_BIN_EXE_ww")).unwrap(),
+    );
+    let original = Fixture::new(&host, &kernel, &status, Some(&welcome));
+    install(&home, &original).await;
+    let grant = home.join(".ww/welcome-grant.json");
+    let issued = std::fs::read(&grant).unwrap();
+    let old_cid = String::from_utf8(kubo.bytes(&[
+        "add",
+        "-Q",
+        home.join("fhs/bin/welcome.wasm").to_str().unwrap(),
+    ]))
+    .unwrap();
+
+    // A custom section changes the digest without changing executable behavior.
+    let changed = |bytes: &[u8]| [bytes, b"\0\x02\x01x"].concat();
+    let next_status = changed(&status);
+    let next_welcome = changed(&welcome);
+    let next_kernel = changed(&kernel);
+    for (kernel_bytes, welcome_bytes, allowed) in [
+        (&kernel, Some(welcome.as_slice()), true),
+        (&kernel, Some(next_welcome.as_slice()), false),
+        (&next_kernel, Some(welcome.as_slice()), false),
+        (&kernel, None, false),
+    ] {
+        let image = Fixture::new(&host, kernel_bytes, &next_status, welcome_bytes);
+        let server = Server::start(image.routes.clone()).await;
+        let result = update(&home, &server, &image, false).await;
+        assert!(!result["changed_paths"].as_array().unwrap().is_empty());
+        assert_eq!(std::fs::read(&grant).unwrap(), issued);
+        check_welcome(&home, &kubo, None, allowed).await;
+        if welcome_bytes == Some(next_welcome.as_slice()) {
+            // Even mounting the old bytes cannot override the new receipt.
+            let mount = format!("/ipfs/{}:/bin/welcome.wasm", old_cid.trim());
+            check_welcome(&home, &kubo, Some(&mount), false).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn signed_image_update_adds_welcome_without_replacing_the_installed_host() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));

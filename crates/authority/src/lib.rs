@@ -29,6 +29,20 @@ pub mod http_capnp {
     include!(concat!(env!("OUT_DIR"), "/capnp/http_capnp.rs"));
 }
 
+#[allow(unused_parens, clippy::match_single_binding)]
+pub mod discovery_capnp {
+    include!(concat!(env!("OUT_DIR"), "/capnp/discovery_capnp.rs"));
+}
+
+#[allow(
+    unused_parens,
+    clippy::extra_unused_type_parameters,
+    clippy::match_single_binding
+)]
+pub mod topic_capnp {
+    include!(concat!(env!("OUT_DIR"), "/capnp/topic_capnp.rs"));
+}
+
 /// Implement Cap'n Proto promise-pipeline conversion for a generated capability client.
 ///
 /// `capnpc` 0.25 declares capability interfaces as pipelined but does not emit the
@@ -97,6 +111,18 @@ mod wire_type_id_tests {
             0xdb52_c251_06bc_2c5e
         );
         assert_eq!(
+            <crate::system_capnp::user_id::Reader<'static> as HasTypeId>::TYPE_ID,
+            0xbb3b_119b_4827_a34e
+        );
+        assert_eq!(
+            <crate::system_capnp::execution_offer::Client as HasTypeId>::TYPE_ID,
+            0xe670_4a9f_ea0b_147e
+        );
+        assert_eq!(
+            <crate::system_capnp::auth_policy::Client as HasTypeId>::TYPE_ID,
+            0xb132_2fcb_32c1_3bc1
+        );
+        assert_eq!(
             <crate::system_capnp::node_stat::Reader<'static> as HasTypeId>::TYPE_ID,
             0xa003_44c4_66fb_1f93
         );
@@ -132,17 +158,24 @@ mod wire_type_id_tests {
 }
 
 pub mod epoch;
+mod execution;
 pub mod issuer;
 mod kernel_ready;
 pub mod membrane;
 pub mod terminal;
+mod user_login;
+mod user_policy;
 
 pub use call_guard::{call_failure_code, stale_epoch_error, CallFailureCode};
 pub use epoch::{Epoch, EpochGuard};
+pub use execution::{ExecutionAttempt, ExecutionCommitment, ExecutionIssuer, PendingExecution};
 pub use issuer::{AuthorityServer, KeyMethodAuthorization, PolicyCompileError};
-pub use kernel_ready::{KernelReadyError, KernelReadyGate};
+pub use kernel_ready::{KernelReadyError, KernelReadyGate, RegisteredPolicy};
 pub use membrane::{get_extra, membrane_client, GraftBuilder, MembraneServer, NoExtension};
 pub use terminal::{
     AllowAllPolicy, AuthPolicy, AuthenticatedIdentity, AuthorizationError, FixedSessionPolicy,
     LocalPolicyFuture, SessionGrant, SessionTemplate, TerminalServer, DEFAULT_POLICY_TIMEOUT,
 };
+pub use user_id::{InvalidUserId, UserId};
+pub use user_login::{user_terminal_domain, user_terminal_signer, USER_TERMINAL_PROTOCOL};
+pub use user_policy::{InMemoryUsers, UserGrant};

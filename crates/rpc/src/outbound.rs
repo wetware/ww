@@ -2,6 +2,7 @@
 //!
 //! A token selects a live scope; it grants no capability authority. The registry
 //! never selects an owner from the task currently polling an RPC operation.
+use crate::CellInstanceId;
 use capnp::capability::Promise;
 use capnp::private::capability::InvocationOrigin;
 use capnp_rpc::{Connection, IncomingMessage, OutgoingMessage, VatNetwork};
@@ -210,6 +211,12 @@ struct OriginDirectory {
     owners: RefCell<HashMap<InvocationOrigin, Weak<Scope>>>,
 }
 
+impl OriginDirectory {
+    fn lookup(&self, origin: &InvocationOrigin) -> Option<Rc<Scope>> {
+        self.owners.borrow().get(origin).and_then(Weak::upgrade)
+    }
+}
+
 thread_local! {
     static ORIGIN_DIRECTORY: Rc<OriginDirectory> = Rc::default();
 }
@@ -313,11 +320,13 @@ impl OutboundRegistry {
             ));
         }
         let owner_slot = OwnerSlot::acquire()?;
+        let instance_id = CellInstanceId::generate()?;
         publisher.bound = true;
         let scope = Rc::new(Scope {
             registry: Rc::downgrade(&self.0),
             owner_slot: RefCell::new(Some(owner_slot)),
             origin: InvocationOrigin::new(),
+            instance_id,
             closed: publisher.closure.cancelled.clone(),
             gate: publisher.closure.gate.clone(),
             state: Cell::new(EffectsSnapshot::default()),
@@ -352,17 +361,20 @@ impl OutboundRegistry {
             .collect()
     }
 
+    /// Copy the live local caller's identity without admitting an effect or
+    /// retaining the caller. A close handle can seal the gate before removal.
+    pub fn resolve_instance_id(&self, origin: &InvocationOrigin) -> Option<CellInstanceId> {
+        let scope = self.0.directory.lookup(origin)?;
+        (!scope.is_closed()).then_some(scope.instance_id)
+    }
+
     pub(crate) fn admit(&self, origin: Option<InvocationOrigin>) -> capnp::Result<Admission> {
         let origin =
             origin.ok_or_else(|| capnp::Error::failed("missing invocation origin".into()))?;
-        let scope = self
-            .0
-            .directory
-            .owners
-            .borrow()
-            .get(&origin)
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| capnp::Error::failed("unknown or retired invocation origin".into()))?;
+        let scope =
+            self.0.directory.lookup(&origin).ok_or_else(|| {
+                capnp::Error::failed("unknown or retired invocation origin".into())
+            })?;
         // The grant's registry is only a directory entry point. Limits and
         // charges follow the initiating scope's home registry, including when
         // the original VatClient has been delegated across Runtime instances.
@@ -403,6 +415,11 @@ pub struct CellEffects {
 }
 
 impl CellEffects {
+    /// This Cell keeps the same identity after its invocation origin retires.
+    pub fn instance_id(&self) -> CellInstanceId {
+        self.scope.instance_id
+    }
+
     pub fn origin(&self) -> InvocationOrigin {
         self.scope.origin.clone()
     }
@@ -482,6 +499,7 @@ pub(crate) struct Scope {
     registry: Weak<Registry>,
     owner_slot: RefCell<Option<OwnerSlot>>,
     origin: InvocationOrigin,
+    instance_id: CellInstanceId,
     pub(crate) closed: CancellationToken,
     gate: Arc<Mutex<Option<Instant>>>,
     state: Cell<EffectsSnapshot>,
@@ -702,6 +720,31 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio_util::compat::TokioAsyncReadCompatExt;
     type Stream = tokio_util::compat::Compat<tokio::io::DuplexStream>;
+
+    #[test]
+    fn origin_lookup_copies_only_live_identities_across_registries() {
+        let home = OutboundRegistry::default();
+        let other = OutboundRegistry::default();
+        let (publication, _completion) = effects_completion();
+        let caller = home.register_with_completion(publication).unwrap();
+        let origin = caller.origin();
+        let id = caller.instance_id();
+        let weak = Rc::downgrade(&caller.scope);
+        assert_eq!(other.resolve_instance_id(&InvocationOrigin::new()), None);
+        assert_eq!(other.resolve_instance_id(&origin), Some(id));
+        assert_eq!(home.total_active(), 0);
+        assert_eq!(other.total_active(), 0);
+
+        caller.close_handle().close();
+        assert_eq!(other.resolve_instance_id(&origin), None);
+        caller.close();
+        assert_eq!(caller.instance_id(), id);
+        drop(caller);
+        assert!(weak.upgrade().is_none());
+        let replacement = home.register().unwrap();
+        assert_ne!(replacement.instance_id(), id);
+        assert_eq!(other.resolve_instance_id(&origin), None);
+    }
 
     #[test]
     fn cross_registry_admission_charges_initiating_home_limits_and_budget() {

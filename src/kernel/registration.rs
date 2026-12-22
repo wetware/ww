@@ -1,0 +1,304 @@
+//! PID0's private one-shot policy installation capability.
+use std::{cell::OnceCell, rc::Rc, sync::Arc};
+
+use authority::{
+    system_capnp::auth_policy, EpochGuard, ExecutionIssuer, KernelReadyError, KernelReadyGate,
+    RegisteredPolicy,
+};
+
+use crate::launcher::issuance::{ExecutionCeiling, ExecutionFactory};
+use crate::registration_capnp::registrar;
+use capnp::private::capability::InvocationOrigin;
+use rpc::outbound::OutboundRegistry;
+
+use super::RuntimeInputs;
+
+struct Registrar {
+    gate: Arc<KernelReadyGate>,
+    policy: Rc<OnceCell<RegisteredPolicy>>,
+    pid0: InvocationOrigin,
+    guard: EpochGuard,
+    runtime: RuntimeInputs,
+    registry: OutboundRegistry,
+    ceiling: ExecutionCeiling,
+}
+
+pub(super) fn root_export(
+    gate: Arc<KernelReadyGate>,
+    policy: Rc<OnceCell<RegisteredPolicy>>,
+    pid0: InvocationOrigin,
+    guard: EpochGuard,
+    runtime: RuntimeInputs,
+    registry: OutboundRegistry,
+) -> capnp::Result<rpc::NamedCapabilities> {
+    let client: registrar::Client = capnp_rpc::new_client(Registrar {
+        gate,
+        policy,
+        pid0,
+        guard,
+        runtime,
+        registry,
+        // PID0's root Runtime currently permits any image with default fuel limits.
+        ceiling: ExecutionCeiling::general(cell::proc::FuelLimits::default()),
+    });
+    rpc::NamedCapabilities::try_from_pairs([("auth.register", client.client)])
+}
+
+impl Registrar {
+    fn issuer(&self, ceiling: ExecutionCeiling) -> Rc<dyn ExecutionIssuer> {
+        Rc::new(ExecutionFactory::new(
+            self.runtime.wasm_debug,
+            self.guard.clone(),
+            self.runtime.runtime_engine.clone(),
+            Some(self.runtime.compile_tx.clone()),
+            self.runtime.cache_policy,
+            self.runtime.filesystem_resources.clone(),
+            Some(self.runtime.pinset_cache.clone()),
+            self.registry.clone(),
+            ceiling,
+        ))
+    }
+}
+
+fn rejected(error: KernelReadyError) -> capnp::Error {
+    let reason = match error {
+        KernelReadyError::DuplicatePolicy => "duplicate registration",
+        KernelReadyError::StaleGeneration => "stale registration",
+        _ => "registration closed",
+    };
+    capnp::Error::failed(reason.into())
+}
+
+impl registrar::Server for Registrar {
+    async fn install(
+        self: Rc<Self>,
+        params: registrar::InstallParams,
+        _: registrar::InstallResults,
+    ) -> capnp::Result<()> {
+        // A forwarded reference must not let a child claim PID0's slot.
+        if params.hook.invocation_origin().as_ref() != Some(&self.pid0) {
+            return Err(capnp::Error::failed("registration requires PID0".into()));
+        }
+        let params = params.get()?;
+        if !params.has_policy() {
+            return Err(capnp::Error::failed("missing policy".into()));
+        }
+        let policy = params.get_policy()?;
+        // A null pointer decodes to the disabled union arm.
+        let requested = ExecutionCeiling::decode(params.get_execution()?)?;
+        let ceiling = self.ceiling.intersect(&requested);
+        self.gate.begin_registration().map_err(rejected)?;
+        // PID0's initialize deadline bounds this round trip. No watch borrow
+        // or gate lock crosses the await. A racing commit or retirement wins.
+        policy.ready_request().send().promise.await?;
+        self.gate
+            .register_policy(
+                &self.policy,
+                RegisteredPolicy {
+                    policy: auth_policy::Client {
+                        client: policy.client,
+                    },
+                    issuer: (!ceiling.is_disabled()).then(|| self.issuer(ceiling)),
+                },
+            )
+            .map_err(rejected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registration_capnp::policy_service;
+    use authority::Epoch;
+    use tokio::sync::{watch, Notify};
+
+    #[derive(Default)]
+    struct Policy {
+        entered: Notify,
+        proceed: Notify,
+    }
+
+    impl auth_policy::Server for Policy {}
+    impl policy_service::Server for Policy {
+        async fn ready(
+            self: Rc<Self>,
+            _: policy_service::ReadyParams,
+            _: policy_service::ReadyResults,
+        ) -> capnp::Result<()> {
+            self.entered.notify_one();
+            self.proceed.notified().await;
+            Ok(())
+        }
+    }
+
+    async fn registrar(rx: watch::Receiver<Epoch>, ceiling: ExecutionCeiling) -> Rc<Registrar> {
+        let gate = Arc::new(KernelReadyGate::new(rx.clone()).for_generation(0, true));
+        gate.bind_generation(0);
+        Rc::new(Registrar {
+            gate,
+            policy: Rc::new(OnceCell::new()),
+            pid0: InvocationOrigin::new(),
+            guard: EpochGuard {
+                issued_seq: 0,
+                receiver: rx,
+            },
+            runtime: super::super::tests::test_runtime_inputs(crate::ipfs::HttpClient::new(
+                "http://127.0.0.1:1".into(),
+            ))
+            .await,
+            registry: OutboundRegistry::default(),
+            ceiling,
+        })
+    }
+
+    #[tokio::test]
+    async fn registration_enforces_execution_ceiling() {
+        let allowed = cell::routing_key::derive(b"allowed");
+        for mode in [
+            "omitted",
+            "disabled",
+            "empty",
+            "disjoint",
+            "general",
+            "invalid-cid",
+            "invalid-fuel",
+        ] {
+            let (tx, rx) = watch::channel(Epoch::zero());
+            let host = ExecutionCeiling::images([allowed], Default::default());
+            let server = registrar(rx, host).await;
+            let client: registrar::Client = capnp_rpc::new_client_from_rc(server.clone());
+            let mut request = client.install_request();
+            request
+                .hook
+                .set_invocation_origin(server.pid0.clone())
+                .unwrap();
+            let policy = Rc::new(Policy::default());
+            request
+                .get()
+                .set_policy(capnp_rpc::new_client_from_rc(policy.clone()));
+            match mode {
+                "omitted" => {}
+                "disabled" => request.get().init_execution().set_disabled(()),
+                "empty" => {
+                    request.get().init_execution().init_images(0);
+                }
+                "disjoint" => request
+                    .get()
+                    .init_execution()
+                    .init_images(1)
+                    .set(0, cell::routing_key::derive(b"other").to_string().as_str()),
+                "general" => request.get().init_execution().set_general(()),
+                "invalid-cid" => request.get().init_execution().init_images(1).set(0, "bad"),
+                "invalid-fuel" => request
+                    .get()
+                    .init_execution()
+                    .init_per_epoch()
+                    .set_restrict_to(0),
+                _ => unreachable!(),
+            }
+            let mut pending = request.send().promise;
+            tokio::select! {
+                _ = policy.entered.notified() => assert!(!mode.starts_with("invalid")),
+                result = &mut pending => {
+                    let error = result.err().unwrap().to_string();
+                    match mode {
+                        "invalid-cid" => assert!(error.contains("invalid executable CID")),
+                        "invalid-fuel" => assert!(error.contains("perEpoch must be positive")),
+                        _ => panic!("unexpected error: {error}"),
+                    }
+                    assert!(server.policy.get().is_none());
+                    assert_eq!(server.gate.kernel_ready(), Err(KernelReadyError::MissingPolicy));
+                    continue;
+                }
+            }
+            assert!(server.policy.get().is_none());
+            policy.proceed.notify_one();
+            pending.await.unwrap();
+            let installed = server.policy.get().unwrap();
+            assert!(!server.gate.is_ready());
+            server.gate.kernel_ready().unwrap();
+            assert_eq!(installed.issuer.is_some(), mode == "general");
+            if let Some(issuer) = &installed.issuer {
+                let attempt = issuer.begin().unwrap();
+                assert!(attempt
+                    .offer
+                    .runtime_request()
+                    .send()
+                    .promise
+                    .await
+                    .is_err());
+                let mut image = attempt.offer.executor_request();
+                image.get().set_wasm(b"allowed");
+                image.send().promise.await.unwrap();
+                tx.send_modify(|epoch| epoch.seq += 1);
+                assert!(issuer.begin().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_pid0_can_install_and_only_during_current_initialization() {
+        for stop in ["replace", "cancel", "initialize"] {
+            let (tx, rx) = watch::channel(Epoch::zero());
+            let server = registrar(rx, ExecutionCeiling::general(Default::default())).await;
+            let gate = &server.gate;
+            let slot = &server.policy;
+            let pid0 = server.pid0.clone();
+            let client: registrar::Client = capnp_rpc::new_client_from_rc(server.clone());
+            let install = |origin| {
+                let mut request = client.install_request();
+                request.hook.set_invocation_origin(origin).unwrap();
+                request
+            };
+            let absent = client.install_request().send().promise.await.err().unwrap();
+            assert!(absent.to_string().contains("requires PID0"));
+            let denied = install(InvocationOrigin::new())
+                .send()
+                .promise
+                .await
+                .err()
+                .unwrap();
+            assert!(denied.to_string().contains("requires PID0"));
+            let missing = install(pid0.clone()).send().promise.await.err().unwrap();
+            assert!(missing.to_string().contains("missing policy"));
+
+            let policy = Rc::new(Policy::default());
+            let mut request = install(pid0);
+            request.get().init_execution().set_general(());
+            request
+                .get()
+                .set_policy(capnp_rpc::new_client_from_rc(policy.clone()));
+            let mut pending = request.send().promise;
+            tokio::select! {
+                _ = policy.entered.notified() => {}
+                _ = &mut pending => panic!("registration skipped the readiness call"),
+            }
+            assert!(slot.get().is_none());
+            let expected = match stop {
+                "replace" => {
+                    tx.send_modify(|epoch| epoch.seq += 1);
+                    "stale registration"
+                }
+                "cancel" => {
+                    gate.clear();
+                    gate.bind_generation(0);
+                    assert_eq!(
+                        gate.begin_registration(),
+                        Err(KernelReadyError::RegistrationClosed)
+                    );
+                    assert_eq!(gate.kernel_ready(), Err(KernelReadyError::NotBound));
+                    "registration closed"
+                }
+                _ => {
+                    assert_eq!(gate.kernel_ready(), Err(KernelReadyError::MissingPolicy));
+                    "registration closed"
+                }
+            };
+            policy.proceed.notify_one();
+            let error = pending.await.err().unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(slot.get().is_none());
+            assert!(!gate.is_ready());
+        }
+    }
+}

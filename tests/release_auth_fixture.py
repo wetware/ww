@@ -110,7 +110,7 @@ def write_fixture_inventory(tree):
 
 
 def package_release(tool, tree, spool, private, trusted_keys, targets, *, provenance=None,
-                    command_runner=None):
+                    command_runner=None, channel_name=None):
     """Package exact fixture bytes; producer provenance must be supplied explicitly."""
     if provenance is None:
         provenance = {'repository': 'https://github.com/wetware/ww',
@@ -120,7 +120,7 @@ def package_release(tool, tree, spool, private, trusted_keys, targets, *, proven
     while value:
         value, digit = divmod(value, 36)
         channel = '0123456789abcdefghijklmnopqrstuvwxyz'[digit] + channel
-    metadata = {'channel': 'k' + channel, 'sequence': 1,
+    metadata = {'channel': channel_name or 'k' + channel, 'sequence': 1,
                 'version': '0.0.0-fixture', 'source': provenance,
                 'hosts': {target: provenance for target in targets}}
     (tree / 'VERSION').write_text(metadata['version'] + '\n')
