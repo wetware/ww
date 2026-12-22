@@ -17,7 +17,10 @@ mod parser;
 mod syntax;
 pub mod types;
 
-pub use parser::{parse_file, parse_phrase, parse_prelude, SOURCE_BYTES, TOKEN_BUDGET};
+pub use parser::{
+    parse_file, parse_phrase, parse_phrase_with_status, parse_prelude, ParseFailure, SOURCE_BYTES,
+    TOKEN_BUDGET,
+};
 pub use syntax::*;
 
 #[derive(Debug)]
@@ -45,7 +48,8 @@ pub struct Diagnostic {
     /// One-based column in Unicode scalar values.
     pub column: usize,
     pub expected: &'static str,
-    /// Up to 48 characters of the offending text. None denotes EOF or a failed allocation.
+    /// Up to 48 characters of the offending text. An empty span gives None.
+    /// Use [`ParseFailure::unexpected_eof`] to identify unexpected end of input.
     pub found: Option<String>,
 }
 

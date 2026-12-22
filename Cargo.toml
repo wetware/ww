@@ -21,6 +21,7 @@ members = [
     "glia/driver-cell",
     "glia/frontend",
     "glia/frontend-cell",
+    "glia/shell",
     "glia/stdio",
     "tests/glia/parser",
     "tests/glia/stage",
