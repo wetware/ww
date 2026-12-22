@@ -249,8 +249,10 @@ async fn check(test: impl AsyncFnOnce(executor::Client) -> capnp::Result<()>) {
                     resources,
                 );
                 let mut load = runtime.load_request();
-                load.get().set_wasm(&wasm);
-                let executor = load.send().promise.await?.get()?.get_executor()?;
+                load.get().init_executable().set_bytecode(&wasm);
+                let response = load.send().promise.await?;
+                let executor = ww::cell::executable::loaded_bytecode(&wasm, response.get()?)
+                    .expect("valid bytecode load reply");
 
                 test(executor).await
             })

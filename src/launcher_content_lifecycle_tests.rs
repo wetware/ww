@@ -1,5 +1,5 @@
 use super::*;
-use system_capnp::runtime_v2;
+use system_capnp::runtime;
 use tokio::io::AsyncReadExt;
 
 fn factory(
@@ -26,8 +26,8 @@ fn factory(
 }
 
 fn bytecode(
-    runtime: &runtime_v2::Client,
-) -> capnp::capability::RemotePromise<runtime_v2::load_results::Owned> {
+    runtime: &runtime::Client,
+) -> capnp::capability::RemotePromise<runtime::load_results::Owned> {
     let mut request = runtime.load_request();
     request
         .get()
@@ -48,11 +48,12 @@ async fn overlapping_cold_loads_publish_one_executor_per_shared_grant() {
                 ExecutionCeiling::general(FuelLimits::default()),
             );
             let runtime = general
-                .runtime_v2(
+                .issue_runtime(
                     user(1),
                     FuelLimits::default(),
                     ipfs::HttpClient::new("http://127.0.0.1:0".into()),
                 )
+                .await
                 .unwrap();
             let load = || async {
                 bytecode(&runtime)
@@ -112,7 +113,7 @@ async fn concurrent_loads_share_code_but_keep_owner_and_fuel() {
                 ExecutionCeiling::general(FuelLimits::default()),
             );
             let limited = original
-                .runtime_v2(
+                .issue_runtime(
                     user(1),
                     FuelLimits {
                         lifetime: Some(0),
@@ -120,9 +121,11 @@ async fn concurrent_loads_share_code_but_keep_owner_and_fuel() {
                     },
                     client.clone(),
                 )
+                .await
                 .unwrap();
             let full = original
-                .runtime_v2(user(2), FuelLimits::default(), client.clone())
+                .issue_runtime(user(2), FuelLimits::default(), client.clone())
+                .await
                 .unwrap();
             let mut raw = full.load_request();
             let cid = cell::routing_key::derive(&wat::parse_str(COMMAND).unwrap());
@@ -154,7 +157,8 @@ async fn concurrent_loads_share_code_but_keep_owner_and_fuel() {
                 ExecutionCeiling::general(FuelLimits::default()),
             );
             let current = replacement
-                .runtime_v2(user(3), FuelLimits::default(), client)
+                .issue_runtime(user(3), FuelLimits::default(), client)
+                .await
                 .unwrap();
             let live = bytecode(&current)
                 .promise
@@ -201,13 +205,15 @@ async fn retirement_cancels_compilation_wait_and_breaks_pipeline() {
                 FuelLimits::default(),
             ));
             assert!(restricted
-                .runtime_v2(user(1), FuelLimits::default(), client.clone())
+                .issue_runtime(user(1), FuelLimits::default(), client.clone())
+                .await
                 .is_err());
             let (general, _publisher) = make(ExecutionCeiling::general(FuelLimits::default()));
             let runtime = general
-                .runtime_v2(user(1), FuelLimits::default(), client)
+                .issue_runtime(user(1), FuelLimits::default(), client)
+                .await
                 .unwrap();
-            let remote: runtime_v2::Client = compat_tests::connect(runtime.client);
+            let remote: runtime::Client = compat_tests::connect(runtime.client);
             let load = bytecode(&remote);
             let dependent = load.pipeline.get_executor().bytecode_cid_request().send();
             let mut job = tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -253,9 +259,10 @@ async fn cancellation_and_retirement_release_retrieval_permits() {
             let client =
                 ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
             let runtime = general
-                .runtime_v2(user(1), FuelLimits::default(), client)
+                .issue_runtime(user(1), FuelLimits::default(), client)
+                .await
                 .unwrap();
-            let remote: runtime_v2::Client = compat_tests::connect(runtime.client);
+            let remote: runtime::Client = compat_tests::connect(runtime.client);
             let request = || {
                 let mut req = remote.load_request();
                 req.get()

@@ -97,7 +97,9 @@ impl ExecutionCeiling {
 #[derive(Clone)]
 pub struct ExecutionFactory(Rc<Resources>);
 
+#[derive(Clone)]
 struct Resources {
+    content_client: Option<ipfs::HttpClient>,
     wasm_debug: bool,
     guard: EpochGuard,
     engine: cell::engine::RuntimeEngine,
@@ -110,27 +112,10 @@ struct Resources {
 }
 
 impl ExecutionFactory {
-    /// Native construction for a trusted caller with an established owner.
-    /// Never convert an existing Runtime grant or expose this through the offer.
-    pub fn runtime_v2(
-        &self,
-        owner: UserId,
-        limits: FuelLimits,
-        client: ipfs::HttpClient,
-    ) -> capnp::Result<system_capnp::runtime_v2::Client> {
-        self.0.guard.check()?;
-        if !matches!(self.0.ceiling.scope, Scope::General) {
-            return Err(capnp::Error::failed("general execution disabled".into()));
-        }
-        if self.0.compile_tx.is_none() {
-            return Err(capnp::Error::failed(
-                "RuntimeV2 requires compilation service".into(),
-            ));
-        }
-        Ok(capnp_rpc::new_client(content::RuntimeV2 {
-            runtime: self.0.runtime(owner, limits),
-            client,
-        }))
+    /// Supply the Host's immutable retrieval facility to general Runtime grants.
+    pub fn with_content_client(mut self, client: ipfs::HttpClient) -> Self {
+        Rc::make_mut(&mut self.0).content_client = Some(client);
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -146,6 +131,7 @@ impl ExecutionFactory {
         ceiling: ExecutionCeiling,
     ) -> Self {
         Self(Rc::new(Resources {
+            content_client: None,
             wasm_debug,
             guard,
             engine,
@@ -169,6 +155,7 @@ impl Resources {
             self.cache_policy,
             self.filesystem.clone(),
             RuntimeClientOptions {
+                content_client: self.content_client.clone(),
                 grant: ExecutionGrant {
                     owner: Some(owner),
                     limits: self.ceiling.limits.intersect(limits),
@@ -305,7 +292,7 @@ impl runtime::Server for Deferred<RuntimeImpl> {
         params: runtime::LoadParams,
         results: runtime::LoadResults,
     ) -> Promise<(), capnp::Error> {
-        runtime::Server::load(pry!(self.active()), params, results)
+        Promise::from_future(runtime::Server::load(pry!(self.active()), params, results))
     }
 }
 

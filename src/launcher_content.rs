@@ -1,19 +1,14 @@
-//! Immutable input selection for the explicitly provisioned RuntimeV2 provider.
+//! Immutable input selection for the explicitly provisioned RuntimeImpl provider.
 use super::{current_epoch, RuntimeImpl};
-use crate::system_capnp::runtime_v2;
+use crate::system_capnp::runtime;
 use capnp::capability::Rc;
 use cell::executable::Executable;
 use cell::image::{select_executable, ExecutableSelection};
 use cid::Cid;
 
-pub(super) struct RuntimeV2 {
-    pub(super) runtime: RuntimeImpl,
-    pub(super) client: ipfs::HttpClient,
-}
-
-impl RuntimeV2 {
+impl RuntimeImpl {
     async fn select(&self, root: Cid, path: &[String]) -> capnp::Result<ExecutableSelection> {
-        let host = &self.runtime.filesystem_resources;
+        let host = &self.filesystem_resources;
         let busy = |_| capnp::Error::overloaded("executable retrieval unavailable".into());
         let logical = host.try_logical_io().map_err(busy)?;
         let _transaction = host
@@ -21,7 +16,11 @@ impl RuntimeV2 {
             .map_err(busy)?;
         // Keep the entire traversal in the call future. Dropping the call drops
         // the HTTP body and the Host permits, including on epoch retirement.
-        select_executable(&self.client, root, path)
+        let client = self
+            .content_client
+            .as_ref()
+            .ok_or_else(|| capnp::Error::failed("executable retrieval not provisioned".into()))?;
+        select_executable(client, root, path)
             .await
             .map_err(|_| capnp::Error::failed("executable retrieval failed".into()))
     }
@@ -29,7 +28,7 @@ impl RuntimeV2 {
     async fn load_input(
         &self,
         input: Executable<'_>,
-        mut results: runtime_v2::LoadResults,
+        mut results: runtime::LoadResults,
     ) -> capnp::Result<()> {
         let selection = match input {
             Executable::Bytecode(bytes) => {
@@ -43,12 +42,12 @@ impl RuntimeV2 {
                 self.compile(bytes, Some(source_file), results).await
             }
             ExecutableSelection::Missing => {
-                let _current = current_epoch(&self.runtime.guard)?;
+                let _current = current_epoch(&self.guard)?;
                 results.get().init_outcome().set_missing(());
                 Ok(())
             }
             ExecutableSelection::Directory(cid) => {
-                let _current = current_epoch(&self.runtime.guard)?;
+                let _current = current_epoch(&self.guard)?;
                 results
                     .get()
                     .init_outcome()
@@ -63,10 +62,10 @@ impl RuntimeV2 {
         &self,
         bytes: Vec<u8>,
         source: Option<Cid>,
-        mut results: runtime_v2::LoadResults,
+        mut results: runtime::LoadResults,
     ) -> capnp::Result<()> {
-        let (identity, executor) = self.runtime.load_bytes(bytes).await?;
-        let _current = current_epoch(&self.runtime.guard)?;
+        let (identity, executor) = self.load_bytes(bytes).await?;
+        let _current = current_epoch(&self.guard)?;
         let mut reply = results.get();
         let mut loaded = reply.reborrow().init_outcome().init_loaded();
         loaded
@@ -81,16 +80,16 @@ impl RuntimeV2 {
     }
 }
 
-impl runtime_v2::Server for RuntimeV2 {
+impl runtime::Server for RuntimeImpl {
     async fn load(
         self: Rc<Self>,
-        params: runtime_v2::LoadParams,
-        results: runtime_v2::LoadResults,
+        params: runtime::LoadParams,
+        results: runtime::LoadResults,
     ) -> capnp::Result<()> {
-        self.runtime.check_epoch()?;
+        self.check_epoch()?;
         let input = Executable::read(params.get()?.get_executable()?)
             .map_err(|error| capnp::Error::failed(error.to_string()))?;
-        let guard = &self.runtime.guard;
+        let guard = &self.guard;
         let mut epoch = guard.receiver.clone();
         tokio::select! {
             biased;

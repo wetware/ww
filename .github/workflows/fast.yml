@@ -344,7 +344,7 @@ jobs:
       if: github.event_name != 'workflow_dispatch'
       run: make test-guest-session-cancel
 
-    - name: Test Runtime wire compatibility and pipelined execution
+    - name: Test Runtime wire contract and pipelined execution
       if: github.event_name != 'workflow_dispatch'
       shell: bash
       run: |
@@ -358,8 +358,9 @@ jobs:
         for case_name in \
           guest_pipelines_spawn_for_all_inputs \
           only_verified_absence_is_missing \
-          frozen_runtime_interoperates_without_granting_v2 \
-          method_guards_distinguish_runtime_ids_and_follow_executors \
+          standalone_runtime_rejects_bad_bytecode_and_unprovisioned_retrieval \
+          native_and_guest_agree_on_runtime_id \
+          method_guards_follow_executors \
           rejects_malformed_inputs_before_retrieval \
           rejects_inconsistent_or_uninitialized_outcomes
         do
@@ -443,7 +444,7 @@ jobs:
     - uses: ./.github/actions/setup-kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
 
-    - name: Test RuntimeV2 against isolated Kubo peers
+    - name: Test Runtime against isolated Kubo peers
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
       env:
         WW_TEST_REQUIRE_KUBO: "1"

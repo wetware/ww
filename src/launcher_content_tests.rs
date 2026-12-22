@@ -7,21 +7,36 @@ use cell::executable::{Executable, LoadOutcome};
 use cid::{multihash::Multihash, Cid};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
-use system_capnp::runtime_v2;
+use system_capnp::runtime;
 
 #[derive(Default)]
-struct Store {
+pub(super) struct Store {
     backing: HashMap<Cid, Vec<u8>>,
     local: HashMap<Cid, Vec<u8>>,
     hits: usize,
 }
 
 impl Store {
-    fn insert(&mut self, codec: u64, bytes: Vec<u8>) -> Cid {
+    pub(super) fn insert(&mut self, codec: u64, bytes: Vec<u8>) -> Cid {
         let hash = Multihash::wrap(0x12, &Sha256::digest(&bytes)).unwrap();
         let cid = Cid::new_v1(codec, hash);
         self.backing.insert(cid, bytes);
         cid
+    }
+
+    // DAG-PB directory with a single "app" link and its varint-encoded Tsize.
+    pub(super) fn directory(&mut self, target: Cid, mut size: usize) -> Cid {
+        let mut directory = vec![18, 0, 10, 36];
+        directory.extend(target.to_bytes());
+        directory.extend([18, 3, b'a', b'p', b'p', 24]);
+        while size >= 128 {
+            directory.push((size as u8 & 0x7f) | 0x80);
+            size >>= 7;
+        }
+        directory.push(size as u8);
+        directory[1] = (directory.len() - 2).try_into().unwrap();
+        directory.extend([10, 2, 8, 1]);
+        self.insert(0x70, directory)
     }
 
     fn fetch(&mut self, cid: Cid) -> Result<Vec<u8>, StatusCode> {
@@ -35,7 +50,7 @@ impl Store {
     }
 }
 
-async fn load(runtime: &runtime_v2::Client, input: Executable<'_>) -> capnp::Result<LoadOutcome> {
+async fn load(runtime: &runtime::Client, input: Executable<'_>) -> capnp::Result<LoadOutcome> {
     let mut request = runtime.load_request();
     let mut wire = request.get().init_executable();
     match &input {
@@ -66,10 +81,32 @@ async fn load(runtime: &runtime_v2::Client, input: Executable<'_>) -> capnp::Res
     Ok(outcome)
 }
 
-fn provider(
+impl ExecutionFactory {
+    pub(super) async fn issue_runtime(
+        &self,
+        owner: UserId,
+        limits: FuelLimits,
+        client: ipfs::HttpClient,
+    ) -> capnp::Result<runtime::Client> {
+        use authority::ExecutionIssuer;
+        let attempt = self.clone().with_content_client(client).begin()?;
+        let mut request = attempt.offer.runtime_request();
+        if let Some(fuel) = limits.lifetime {
+            request.get().init_lifetime().set_restrict_to(fuel);
+        }
+        if let Some(fuel) = limits.per_epoch {
+            request.get().init_per_epoch().set_restrict_to(fuel.get());
+        }
+        let grant = request.send().promise.await?.get()?.get_runtime()?;
+        attempt.seal().commit_for_test(owner, || Ok(()))?;
+        Ok(grant)
+    }
+}
+
+async fn provider(
     client: ipfs::HttpClient,
 ) -> (
-    runtime_v2::Client,
+    runtime::Client,
     cell::engine::EpochPublisher,
     tokio::sync::watch::Sender<()>,
     tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -93,10 +130,28 @@ fn provider(
     let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
     let owner = UserId::from_public_key(&key.verifying_key()).unwrap();
     let grant = factory
-        .runtime_v2(owner, FuelLimits::default(), client)
+        .issue_runtime(owner, FuelLimits::default(), client)
+        .await
         .unwrap();
-    let runtime: runtime_v2::Client = compat_tests::connect(grant.client);
+    let runtime: runtime::Client = compat_tests::connect(grant.client);
     (runtime, publisher, shutdown, compiler)
+}
+
+pub(super) async fn serve(
+    store: Arc<Mutex<Store>>,
+) -> (ipfs::HttpClient, tokio::task::JoinHandle<()>) {
+    let route = post(
+        move |Query(query): Query<HashMap<String, String>>| async move {
+            let cid = query["arg"].parse().unwrap();
+            store.lock().unwrap().fetch(cid)
+        },
+    );
+    let app = Router::new().route("/api/v0/block/get", route);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    (client, server)
 }
 
 #[tokio::test]
@@ -114,28 +169,13 @@ async fn verified_content_preserves_identity_and_pipeline_outcomes() {
             inline.extend_from_slice(&bytes);
             inline.extend([24, 8]);
             let file = blocks.insert(0x70, inline);
-            let mut directory = vec![18, 45, 10, 36];
-            directory.extend(file.to_bytes());
-            directory.extend([18, 3, b'a', b'p', b'p', 24, 16, 10, 2, 8, 1]);
-            let root = blocks.insert(0x70, directory);
+            let root = blocks.directory(file, 16);
             let malformed = blocks.insert(0x70, vec![0xff]);
             let invalid_component = blocks.insert(0x55, b"invalid".to_vec());
 
             let store = Arc::new(Mutex::new(blocks));
-            let state = store.clone();
-            let route = post(
-                move |Query(query): Query<HashMap<String, String>>| async move {
-                    let cid = query["arg"].parse().unwrap();
-                    state.lock().unwrap().fetch(cid)
-                },
-            );
-            let app = Router::new().route("/api/v0/block/get", route);
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client =
-                ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-            let (runtime, _publisher, shutdown, compiler) = provider(client);
+            let (client, server) = serve(store.clone()).await;
+            let (runtime, _publisher, shutdown, compiler) = provider(client).await;
             let path = |name: &str| Executable::Unixfs {
                 root,
                 components: vec![name.into()],
@@ -256,7 +296,7 @@ async fn kubo_peer_cold_warm_and_unavailable() {
                 .to_owned();
             receiver.bytes(&["swarm", "connect", &addr]);
             let (runtime, _publisher, shutdown, compiler) =
-                provider(ipfs::HttpClient::new(receiver.url.clone()));
+                provider(ipfs::HttpClient::new(receiver.url.clone())).await;
             let check = || async {
                 for (input, file) in [
                     (path("app"), inline),
@@ -294,7 +334,7 @@ async fn kubo_peer_cold_warm_and_unavailable() {
             offline.bytes(&["block", "rm", &inline.to_string()]);
             assert!(!local(&offline, inline));
             let (runtime, _publisher, shutdown, compiler) =
-                provider(ipfs::HttpClient::new(offline.url.clone()));
+                provider(ipfs::HttpClient::new(offline.url.clone())).await;
             assert!(matches!(
                 load(&runtime, path("absent")).await.unwrap(),
                 LoadOutcome::Missing

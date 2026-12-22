@@ -206,26 +206,15 @@ UnixFS mutation, or CID derivation.
 
 ### Runtime
 
-| Method | Signature | Description |
-|--------|-----------|-------------|
-| `load` | `(wasm: Data) -> (executor: Executor)` | Compile (or cache-hit) WASM bytes and return an Executor bound to that binary. |
+`system::system_capnp::runtime` and `authority::system_capnp::runtime`
+share the [wire contract](../../capnp/system.capnp). Rebuild Hosts, PID0,
+policies and callers together. The interface ID changed to
+`0x9bdd19be8444b694` because the first parameter changed from a data pointer
+to a struct pointer. Update method allowlists to use the generated ID.
+`Membrane` and `ExecutionOffer.runtime` retain their existing fields.
 
-`Runtime` provides image loading. Retain the owning `Process` capability to
-keep a spawned process running; use `Process.kill()` to request termination
-and `Process.wait()` to observe completed cleanup.
-
-### RuntimeV2
-
-`system::system_capnp::runtime_v2` and `authority::system_capnp::runtime_v2`
-share the [wire contract](../../capnp/system.capnp). The native launcher
-implements this interface. Stock policy sessions do not yet receive it.
-`Membrane.graft` and `ExecutionOffer.runtime` still return
-`Runtime`. Its first parameter is a data pointer. The new interface uses
-a struct pointer and a distinct interface ID. Neither interface extends
-the other. Existing grants and image-bound Executors retain their scope.
-
-`RuntimeV2.load(executable) -> (executor, outcome)` grants all three input
-forms under one method key. Providers must bound retrieval independently
+`Runtime.load(executable: Executable) -> (executor: Executor, outcome: LoadOutcome)`
+grants all three input forms under one method key. Providers must bound retrieval independently
 and use only facilities provisioned for the provider.
 
 | `Executable` arm | Input |
@@ -241,9 +230,10 @@ Match names literally. The native `cell::executable::Executable` reader
 limits paths to 16 KiB and 128 components and bytecode to 8 MiB.
 The loader never selects a Host path, resolves IPNS or appends `main.wasm`.
 
-The trusted native caller supplies the owner, limits and Kubo client to
-`ExecutionFactory::runtime_v2`. Construction requires a general ceiling and
-the compilation service. Each content load acquires Host logical I/O and
+The stock Host supplies its Kubo client to PID0 and to the registered
+execution factory. A provider without a content client rejects retrieval.
+An image-bound grant exposes only the selected Executor.
+Each content load acquires Host logical I/O and
 foreground capacity without queuing. The provider verifies blocks on every
 load, including Kubo cache hits. Standalone raw objects support SHA-256 and
 BLAKE3-256 up to 8 MiB. UnixFS files use the [Composer v1](../composer-v1.md)
@@ -271,6 +261,9 @@ Callers can send `load.pipeline.get_executor().spawn_request()` before
 awaiting the load promise. A rejected load or a result without an Executor
 breaks the dependent call. Inspect the load result to distinguish those cases.
 Callers that need to check identity before launch must wait for that check.
+
+Retain the owning `Process` capability to keep a spawned process running.
+Use `Process.kill()` to request termination and `Process.wait()` to observe cleanup.
 
 ### Executor
 

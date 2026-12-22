@@ -142,8 +142,8 @@ async fn execute_command(
     let executor: executor::Client = if matches!(mode, "general" | "limited" | "shared") {
         ensure!(extras.len() == 1 && grant.has_runtime());
         let mut load = grant.get_runtime()?.load_request();
-        load.get().set_wasm(&wasm);
-        load.send().promise.await?.get()?.get_executor()?
+        load.get().init_executable().set_bytecode(&wasm);
+        cell::executable::loaded_bytecode(&wasm, load.send().promise.await?.get()?)?
     } else {
         ensure!(extras.len() == 2 && !grant.has_runtime());
         authority::get_extra(&extras, "command")?

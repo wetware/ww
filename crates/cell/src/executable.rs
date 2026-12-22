@@ -1,9 +1,9 @@
-//! Checked native readers for the immutable RuntimeV2 wire contract.
+//! Checked native readers for the immutable Runtime wire contract.
 //! Decoding never fetches content or resolves names.
 
 use crate::{mount, routing_key, sched::MAX_COMPONENT_BYTES};
 use anyhow::{bail, ensure, Result};
-use authority::system_capnp::{c_i_d, executable, executor, load_outcome, runtime_v2};
+use authority::system_capnp::{c_i_d, executable, executor, load_outcome, runtime};
 use cid::Cid;
 use ipfs::cid_identity::decode_cid;
 
@@ -72,7 +72,7 @@ impl<'a> Executable<'a> {
 
     /// Check the reply against the original input. Only a verified path miss
     /// permits search to continue. RPC errors never reach this reader.
-    pub fn read_outcome(&self, reply: runtime_v2::load_results::Reader<'_>) -> Result<LoadOutcome> {
+    pub fn read_outcome(&self, reply: runtime::load_results::Reader<'_>) -> Result<LoadOutcome> {
         match reply.get_outcome()?.which()? {
             load_outcome::Loaded(loaded) => {
                 let executor = reply.get_executor()?;
@@ -119,5 +119,16 @@ impl<'a> Executable<'a> {
             }
             _ => bail!("invalid load outcome"),
         }
+    }
+}
+
+/// Require a successful inline load with the identity of the supplied bytes.
+pub fn loaded_bytecode(
+    bytes: &[u8],
+    reply: runtime::load_results::Reader<'_>,
+) -> Result<executor::Client> {
+    match Executable::Bytecode(bytes).read_outcome(reply)? {
+        LoadOutcome::Loaded { executor, .. } => Ok(executor),
+        _ => bail!("expected a loaded bytecode result"),
     }
 }

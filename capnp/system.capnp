@@ -107,12 +107,6 @@ interface AuthPolicy @0xb1322fcb32c13bc1 {
   }
 }
 
-interface Runtime @0x87384748df10173c {
-  # Existing grants retain the original interface ID and bytecode-only ABI.
-  load @0 (wasm :Data) -> (executor :Executor);
-  # Compile or retrieve cached code and return an Executor bound to the supplied WASM bytes.
-}
-
 struct CID {
   bytes @0 :Data;
   # One canonical binary CID, including version, codec and multihash.
@@ -152,7 +146,7 @@ struct LoadOutcome {
   }
 }
 
-interface RuntimeV2 @0xe7befcde172da491 {
+interface Runtime @0x9bdd19be8444b694 {
   load @0 (executable :Executable) -> (executor :Executor, outcome :LoadOutcome);
   # One method grants all three input forms. Use only provisioned retrieval
   # facilities and enforce resource limits independently of method access.

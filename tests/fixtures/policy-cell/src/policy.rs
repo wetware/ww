@@ -41,7 +41,7 @@ async fn stage(offer: execution_offer::Client, image: Option<&[u8]>) -> capnp::R
     } else {
         let runtime = response?.get()?.get_runtime()?;
         expect_rejection(
-            runtime.load_request().send().promise.await,
+            system::load_bytecode(&runtime, b"\0asm\x0d\0\x01\0").await,
             "inactive execution grant",
         )?;
         Ok(Execution::Runtime(runtime))

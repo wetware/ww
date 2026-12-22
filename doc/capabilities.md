@@ -380,6 +380,12 @@ PID0's root Runtime. Stock PID0 registers `general` and inherits both Host
 fuel limits. The [test PID0 and Rust policy](../tests/fixtures/policy-cell/README.md#test-pid0-capability-graph)
 also exercise an image-only ceiling through the reserved user Terminal.
 
+A general Runtime permits all three [load inputs](api/wasm-guest.md#runtime)
+through one method grant. The stock Host supplies its Kubo client to PID0
+and to each general Runtime. Holders can cause bounded retrieval of known
+immutable content outside the deployment. Use an image-bound Executor when
+a user must run only one approved image. Withhold Runtime from that user.
+
 Only the trusted policy receives the offer in [system.capnp](../capnp/system.capnp).
 Keep the offer private. A policy can retain or wrap issued capabilities.
 The Host activates all staged grants for the winning decision and cannot
@@ -614,7 +620,7 @@ See the [Executor wire contract](api/wasm-guest.md#executor).
 Cells do not receive an explicit filesystem capability over the membrane.
 Filesystem substrate is fixed by the trusted execution context:
 
-- an Executor created from `Runtime.load(wasm bytes)` has a private empty
+- an Executor created from `Runtime.load(executable)` has a private empty
   read-only root because those bytes have no associated FHS image;
 - an image-backed cell retains its actual `CidTree`-rooted read-only image;
 - each process has a separate writable `/tmp`, removed with that process and

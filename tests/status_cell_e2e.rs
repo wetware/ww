@@ -139,13 +139,13 @@ async fn status_cell_serves_json_with_required_peer_id() {
             // Load the status WASM.
             let wasm = std::fs::read(STATUS_WASM_PATH).expect("failed to read status.wasm");
             let mut load_req = runtime.load_request();
-            load_req.get().set_wasm(&wasm);
+            load_req.get().init_executable().set_bytecode(&wasm);
             let load_resp = load_req.send().promise.await.expect("runtime.load failed");
-            let executor = load_resp
-                .get()
-                .expect("get load response")
-                .get_executor()
-                .expect("get executor");
+            let executor = cell::executable::loaded_bytecode(
+                &wasm,
+                load_resp.get().expect("get load response"),
+            )
+            .expect("get executor");
 
             // ── Spawn the cell with WAGI env vars (GET /status) ─────────
             let env = wagi::build_cgi_env(

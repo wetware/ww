@@ -405,7 +405,7 @@ async fn owner_runtime_is_per_login_and_retires_with_the_epoch() -> capnp::Resul
             epoch.send_modify(|current| current.seq += 1);
             for (session, runtime, executor) in retained {
                 let mut request = runtime.load_request();
-                request.get().set_wasm(&bytes);
+                request.get().init_executable().set_bytecode(&bytes);
                 for error in [
                     session.graft_request().send().promise.await.err(),
                     request.send().promise.await.err(),
@@ -516,7 +516,7 @@ async fn independent_grants_share_compilation_and_preserve_attribution() {
                     .is_err());
                 assert!(derive(&bound, None, None).await.is_err());
                 let mut stale = full.load_request();
-                stale.get().set_wasm(&bytes);
+                stale.get().init_executable().set_bytecode(&bytes);
                 assert!(stale.send().promise.await.is_err());
             }
             shutdown.send(()).unwrap();
@@ -714,6 +714,7 @@ async fn generation_probe() {
                     None,
                     crate::services::test_filesystem_resources(),
                     registry.clone(),
+                    None,
                 );
                 let methods = Allowlist::new()
                     .allow(executor::Client::TYPE_ID, 0) // spawn
