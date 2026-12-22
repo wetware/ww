@@ -348,17 +348,17 @@ test-glia-stdlib-installation: $(FHS_COMPONENTS) glia-stage-fixtures
 
 # Disposable local qualification only. Build the ordinary Host separately from
 # the test executable so its dependency features match the native Host recipe.
-.PHONY: glia-dev-package
-glia-dev-package:
+.PHONY: glia-dev-package glia-personal-package
+glia-dev-package glia-personal-package:
 	@test "$$(uname -sm)" = "Darwin arm64" || { echo "requires macOS ARM64" >&2; exit 1; }
 	@set -e; revision=$$(git rev-parse --verify HEAD); \
 		test -z "$$(git status --porcelain)" || { echo "requires a clean checkout" >&2; exit 1; }; \
 		export WW_BUILD_GIT_SHA="$$revision"; \
-		$(MAKE) -j1 host $(FHS_COMPONENTS) glia-stage-fixtures; \
+		$(MAKE) -j1 host $(FHS_COMPONENTS) glia-stage-fixtures $(if $(filter glia-personal-package,$@),owner-policy policy-cell-only); \
 		test "$$(git rev-parse HEAD)" = "$$revision" && test -z "$$(git status --porcelain)" || exit 1; \
 		WW_GLIA_DEV_HOST="$(abspath $(or $(CARGO_TARGET_DIR),target))/release/ww" WW_TEST_REQUIRE_KUBO=1 \
 		cargo test --locked -p ww --test cli_image_update -- \
-		--ignored --exact glia_development::disposable_package --show-output
+		--ignored --exact glia_development::$(if $(filter glia-personal-package,$@),personal::owner_package,disposable_package) --show-output
 
 .PHONY: test-glia-parser
 test-glia-parser:
