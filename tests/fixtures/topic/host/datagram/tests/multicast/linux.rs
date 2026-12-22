@@ -1,5 +1,28 @@
 //! Run only under the private namespace driver in multicast_linux.py.
 use super::*;
+use tokio::net::UdpSocket;
+
+// Independent witness for unrelated traffic, outside the Topic.
+fn join(interface: &Interface, group: SocketAddrV4) -> std::io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+    socket.set_nonblocking(true)?;
+    socket.set_multicast_all_v4(false)?;
+    socket.bind(&group.into())?;
+    socket.join_multicast_v4(group.ip(), &interface.local)?;
+    UdpSocket::from_std(socket.into())
+}
+
+impl Link {
+    async fn admitted(&self, n: u64) -> multicast::ReceiveCounts {
+        let Owner::Multicast(link) = &self.host.topic else {
+            unreachable!()
+        };
+        let mut counts = link.counts();
+        let seen = *counts.wait_for(|c| c.admitted >= n).await.unwrap();
+        assert_eq!(seen.admitted, n);
+        seen
+    }
+}
 
 const ENDPOINT: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(228, 8, 8, 8), 8822);
 const A: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -82,6 +105,9 @@ async fn overlap() {
         slow.receive(1, SOURCE).await;
         fast.receive(1, SOURCE).await;
         other.receive(20, SOURCE).await;
+        let counts = a.admitted(1).await;
+        assert_eq!(counts.truncated, 1);
+        println!("PASS rejected a truncated datagram");
         fast.report(true).await;
         other.report(true).await;
         {
@@ -151,9 +177,10 @@ async fn overlap() {
         step("epoch").await;
         current.receive(8, SOURCE).await;
         other.receive(21, SOURCE).await;
-        // The driver waits for both additional ingress acknowledgements
-        // before retiring the epoch. Each callback above is still blocked.
+        // Wait for both additional admissions with the callbacks still blocked.
         step("queued").await;
+        fresh.admitted(3).await;
+        b.admitted(3).await;
         epochs.send_modify(|e| e.seq += 1);
         expect_failure(
             submit(&sink_b, &peer(1).to_bytes(), *SOURCE.ip(), PORT).await,
