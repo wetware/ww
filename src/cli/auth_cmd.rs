@@ -33,7 +33,7 @@ impl Default for LocalHost {
     }
 }
 
-type Interrupt<'a> = Pin<&'a mut dyn Future<Output = std::io::Result<()>>>;
+pub(super) type Interrupt<'a> = Pin<&'a mut dyn Future<Output = std::io::Result<()>>>;
 
 /// A checked graft borrowed for one operation. Finish all RPCs and release
 /// issued capabilities before returning. Cloning a client cannot extend the
@@ -156,7 +156,7 @@ fn handshake_failed(mut error: &(dyn std::error::Error + 'static)) -> bool {
     }
 }
 
-async fn interruptible<T>(
+pub(super) async fn interruptible<T>(
     interrupt: Interrupt<'_>,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
@@ -331,4 +331,4 @@ fn rpc_error(method: &str, error: capnp::Error) -> anyhow::Error {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

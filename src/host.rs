@@ -464,6 +464,8 @@ mod delayed_dial_tests;
 #[cfg(test)]
 mod listener_tests;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod multicast;
 mod peer_store;
 mod relays;
 mod scoped_tcp;

@@ -159,10 +159,29 @@ impl stat::Server for PendingStat {
     }
 }
 
-// Use a real two-party RPC connection. Track only the client's worker so
-// the assertion checks teardown before the test yields to the LocalSet.
-async fn exercise<T>(
+pub(crate) fn serve(
     terminal: Terminal,
+    stream: tokio::io::DuplexStream,
+) -> rpc::managed_rpc::ManagedRpc {
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    let (read, write) = futures::AsyncReadExt::split(stream.compat());
+    let network = capnp_rpc::twoparty::VatNetwork::new(
+        read,
+        write,
+        capnp_rpc::rpc_twoparty_capnp::Side::Server,
+        Default::default(),
+    );
+    rpc::managed_rpc::ManagedRpc::spawn(rpc::managed_rpc::ManagedRpcSystem::new(
+        Box::new(network),
+        Some(terminal.client),
+    ))
+}
+
+// No other tracked workers may start on this thread during the session.
+// Execution tests therefore run this client on a separate LocalSet thread.
+pub(crate) async fn exercise_client<T>(
+    client: tokio::io::DuplexStream,
     pin: PeerId,
     key: Keypair,
     interrupt: impl Future<Output = std::io::Result<()>>,
@@ -172,25 +191,27 @@ async fn exercise<T>(
     use rpc::local_tasks::LocalTaskScope;
     use tokio_util::compat::TokioAsyncReadCompatExt;
 
+    let scope = LocalTaskScope::enter();
+    let vat = rpc::vat_dial::connect(client.compat());
+    tokio::pin!(interrupt);
+    let result = run_session(vat, pin, key, interrupt, operation).await;
+    scope.shutdown();
+    assert!(scope.wait().now_or_never().is_some(), "unjoined RPC driver");
+    result
+}
+
+async fn exercise<T>(
+    terminal: Terminal,
+    pin: PeerId,
+    key: Keypair,
+    interrupt: impl Future<Output = std::io::Result<()>>,
+    operation: impl AsyncFnOnce(UserSession<'_>) -> Result<T>,
+) -> Result<T> {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let (client, server) = tokio::io::duplex(8192);
-            let (read, write) = futures::AsyncReadExt::split(server.compat());
-            let network = capnp_rpc::twoparty::VatNetwork::new(
-                read,
-                write,
-                capnp_rpc::rpc_twoparty_capnp::Side::Server,
-                Default::default(),
-            );
-            let server = rpc::managed_rpc::ManagedRpc::spawn(
-                rpc::managed_rpc::ManagedRpcSystem::new(Box::new(network), Some(terminal.client)),
-            );
-            let scope = LocalTaskScope::enter();
-            let vat = rpc::vat_dial::connect(client.compat());
-            tokio::pin!(interrupt);
-            let result = run_session(vat, pin, key, interrupt, operation).await;
-            scope.shutdown();
-            assert!(scope.wait().now_or_never().is_some(), "unjoined RPC driver");
+            let (client, stream) = tokio::io::duplex(8192);
+            let server = serve(terminal, stream);
+            let result = exercise_client(client, pin, key, interrupt, operation).await;
             timeout(SETUP_TIMEOUT, server)
                 .await
                 .unwrap()

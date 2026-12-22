@@ -13,7 +13,8 @@ method. The Host and Cell now use separate bindings generated from the
 and 2B used the [original fixture schema](https://github.com/wetware/ww/blob/ce4da462ecec175be7c6998c7d2dfa27605694ca/tests/fixtures/topic/datagram.capnp).
 The production identifiers differ. Rebuild the Cell and Host together.
 The fixture uses the [production Datagram adapter](../../../crates/rpc/src/topic/datagram.rs).
-The recording sink and multicast driver remain experimental.
+The [live tests](multicast.md) use the production Host multicast owner.
+The recording sink and test driver remain experimental.
 The [production Topic API](../../../capnp/topic.capnp) stays unchanged.
 
 | Reference | What the Cell can do | What the Host determines |

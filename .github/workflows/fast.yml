@@ -376,13 +376,15 @@ jobs:
       run: |
         set -euo pipefail
         log="$RUNNER_TEMP/topic.log"
-        cargo test --locked --manifest-path tests/fixtures/topic/Cargo.toml --lib -- --format pretty --color never | tee "$log"
+        cargo test --locked -p ww --lib host::multicast:: -- --format pretty --color never | tee "$log"
+        cargo test --locked --manifest-path tests/fixtures/topic/Cargo.toml --lib -- --format pretty --color never | tee -a "$log"
         make -f Makefile -f tests/fixtures/topic/probe.mk topic-fanout | tee -a "$log"
         # Select only unprivileged loopback. The veth driver is manual.
         TOPIC_WASM="$P3_TARGET_DIR/wasm32-wasip3/release/topic_probe.wasm" \
           cargo test --locked --manifest-path tests/fixtures/topic/host/Cargo.toml --test fanout -- \
           --ignored --exact datagram::tests::multicast::loopback --format pretty --color never | tee -a "$log"
         for case_name in \
+          host::multicast::tests::ingress_requires_the_selected_link_group_and_unicast_source \
           tests::inherited_dispatch_and_streaming_callbacks \
           tests::method_capture_uses_declaring_interface \
           ordinary_cells_fan_out_then_cancel_one_subscriber \

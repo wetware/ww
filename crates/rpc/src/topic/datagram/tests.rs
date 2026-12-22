@@ -106,7 +106,7 @@ impl consumer::Server<datagram::Owned> for Consumer {
     ) -> capnp::Result<()> {
         let msg = params.get()?.get_msg()?;
         let source = msg.get_source()?;
-        assert_eq!(source.get_ipv4(), 0xc000_0216);
+        assert_eq!(u32::from(source.require_ipv4()?), 0xc000_0216);
         assert_eq!(source.get_port(), SOURCE.port());
         let (tx, rx) = oneshot::channel();
         self.0
