@@ -251,7 +251,7 @@ enum Commands {
     /// Show the local Host's listen addresses and connected peer count.
     Stat(auth_cmd::LocalHost),
 
-    /// Compile Glia programs with the installed toolchain.
+    /// Compile Glia programs or start an interactive shell.
     #[cfg(unix)]
     Glia {
         #[command(subcommand)]
@@ -2244,7 +2244,9 @@ fn main() -> Result<std::process::ExitCode> {
     match Cli::parse().command {
         Commands::Run(args) => args.execute(),
         #[cfg(unix)]
-        command @ Commands::Glia { .. } => Ok(glia_cmd::exit(host_cli(command))),
+        command @ Commands::Glia { .. } => Ok(glia_cmd::exit(
+            host_cli(command).map(|()| std::process::ExitCode::SUCCESS),
+        )),
         command => host_cli(command).map(|()| std::process::ExitCode::SUCCESS),
     }
 }

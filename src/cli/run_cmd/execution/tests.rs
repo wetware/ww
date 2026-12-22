@@ -849,6 +849,7 @@ fn owner_terminal_local_files(matches: clap::ArgMatches) -> Result<()> {
     ] {
         std::fs::write(&source, text)?;
         let result = command(&source).execute_local(
+            LocalOperand::classify(source.to_str().unwrap())?,
             LocalHost::from_arg_matches(&matches)?,
             async |_, path, _| {
                 assert_eq!(path, source);
@@ -859,10 +860,11 @@ fn owner_terminal_local_files(matches: clap::ArgMatches) -> Result<()> {
         assert!(!wasm.exists());
     }
     std::fs::write(&wasm, wat::parse_str(wat)?)?;
-    let result = command(&wasm)
-        .execute_local(LocalHost::from_arg_matches(&matches)?, async |_, _, _| {
-            panic!("component selected the compiler")
-        })?;
+    let result = command(&wasm).execute_local(
+        LocalOperand::classify(wasm.to_str().unwrap())?,
+        LocalHost::from_arg_matches(&matches)?,
+        async |_, _, _| panic!("component selected the compiler"),
+    )?;
     assert_eq!(result, ExitCode::SUCCESS);
     Ok(())
 }

@@ -12,6 +12,8 @@ mod output;
 mod compile;
 #[cfg(unix)]
 pub(crate) use compile::policy::configure;
+#[cfg(unix)]
+pub(crate) use dispatch::compile_local;
 
 #[cfg(unix)]
 #[derive(clap::Subcommand)]
@@ -39,10 +41,10 @@ impl Action {
 /// Returning Err from main prints synchronously. A stalled diagnostics
 /// pipe could then block forever after the user cancelled the transfer.
 #[cfg(unix)]
-pub(super) fn exit(result: anyhow::Result<()>) -> std::process::ExitCode {
+pub(super) fn exit(result: anyhow::Result<std::process::ExitCode>) -> std::process::ExitCode {
     use std::process::ExitCode;
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             // The final status line is best effort. Never retry a failed
             // stderr write through the process's blocking error reporter.
