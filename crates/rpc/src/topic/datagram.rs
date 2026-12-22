@@ -118,6 +118,12 @@ impl DatagramTopic {
         })
     }
 
+    /// Owner-only shutdown authority for a tracked transport task. Cancelling
+    /// this token closes all grants. It never keeps the Topic alive.
+    pub fn cancellation_token(&self) -> tokio_util::sync::CancellationToken {
+        self.delivery.state.stop.clone()
+    }
+
     /// Obtain a weak Host handle. Never export the private ingress publisher.
     pub fn port(&self) -> DatagramPort {
         DatagramPort(Rc::downgrade(&self.endpoint))

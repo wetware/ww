@@ -119,9 +119,30 @@ impl Scope {
     }
 }
 
+fn limits() -> DatagramLimits {
+    DatagramLimits {
+        ingress: TopicLimits {
+            payload_bytes: MAX_DATA,
+            publications_per_second: 64,
+            registrations: 2,
+            queue_messages: FIFO,
+            queue_bytes: FIFO * (6 + MAX_DATA),
+        },
+        egress_per_second: 64,
+        egress_messages: FIFO,
+        egress_bytes: FIFO * MAX_DATA,
+    }
+}
+
+enum Owner {
+    Controlled(DatagramTopic),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Multicast(ww::host::multicast::MulticastTopic),
+}
+
 struct Host {
     scope: Rc<Scope>,
-    topic: DatagramTopic,
+    topic: Owner,
 }
 
 impl Host {
@@ -143,23 +164,7 @@ impl Host {
         interface: Interface,
         group: SocketAddrV4,
     ) -> capnp::Result<Self> {
-        let topic = DatagramTopic::new(
-            "same",
-            group,
-            epoch.clone(),
-            DatagramLimits {
-                ingress: TopicLimits {
-                    payload_bytes: MAX_DATA,
-                    publications_per_second: 64,
-                    registrations: 2,
-                    queue_messages: FIFO,
-                    queue_bytes: FIFO * (6 + MAX_DATA),
-                },
-                egress_per_second: 64,
-                egress_messages: FIFO,
-                egress_bytes: FIFO * MAX_DATA,
-            },
-        )?;
+        let topic = DatagramTopic::new("same", group, epoch.clone(), limits())?;
         let scope = Rc::new(Scope {
             interface: Rc::new(interface),
             group,
@@ -167,7 +172,10 @@ impl Host {
             epoch,
             recorder,
         });
-        Ok(Self { scope, topic })
+        Ok(Self {
+            scope,
+            topic: Owner::Controlled(topic),
+        })
     }
 
     async fn observe(&self, packet: Packet<'_>) -> capnp::Result<()> {
@@ -175,7 +183,11 @@ impl Host {
     }
 
     fn grant(&self) -> (Topic, Rc<Revoker>) {
-        self.topic.combined()
+        match &self.topic {
+            Owner::Controlled(topic) => topic.combined(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Owner::Multicast(link) => link.topic().combined(),
+        }
     }
 
     fn sink(&self) -> (candidate_sink::Client, Rc<Sink>) {
@@ -192,7 +204,11 @@ impl Host {
     }
 
     async fn retire(self) {
-        self.topic.shutdown().await;
+        match self.topic {
+            Owner::Controlled(topic) => topic.shutdown().await,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Owner::Multicast(link) => link.shutdown().await.unwrap(),
+        }
     }
 }
 
@@ -221,7 +237,7 @@ impl candidate_sink::Server for Sink {
         recorder.charge()?;
         let proposal = params.get()?;
         let destination = proposal.get_destination()?;
-        let ip = Ipv4Addr::from(destination.get_ipv4());
+        let ip = destination.require_ipv4()?;
         let port = destination.get_port();
         let peer = proposal.get_peer_id()?;
         if !scope.interface.eligible(ip) || !matches!(port, 43144 | 43145) || peer.len() > 64 {
