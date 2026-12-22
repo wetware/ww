@@ -111,23 +111,29 @@ impl SourcePolicy {
     }
 }
 
+impl Tool {
+    async fn verify(&self, generation: &Generation) -> Result<()> {
+        generation
+            .until_retired(async {
+                let response = self.client.bytecode_cid_request().send().promise.await?;
+                let id = response.get()?;
+                ensure!(
+                    id.get_supports_piped_stderr()
+                        && id.get_cid()?.to_str()? == self.expected.to_string(),
+                    "unexpected installed Executor"
+                );
+                Ok(())
+            })
+            .await
+    }
+}
+
 impl Tools {
     // All three are pending during authorize. Check only on first use
     // after user commitment and before any launch.
     async fn verify(&self) -> Result<()> {
         for tool in [&self.driver, &self.frontend, &self.assembler] {
-            self.generation
-                .until_retired(async {
-                    let response = tool.client.bytecode_cid_request().send().promise.await?;
-                    let id = response.get()?;
-                    ensure!(
-                        id.get_supports_piped_stderr()
-                            && id.get_cid()?.to_str()? == tool.expected.to_string(),
-                        "unexpected installed Executor"
-                    );
-                    Ok(())
-                })
-                .await?;
+            tool.verify(&self.generation).await?;
         }
         Ok(())
     }

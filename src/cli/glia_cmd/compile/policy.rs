@@ -5,6 +5,8 @@ use super::*;
 use authority::UserId;
 use ww::{kernel::RuntimeInputs, launcher::issuance::ExecutionCeiling};
 
+mod shell;
+
 const POLICY: &str = "boot/auth.wasm";
 
 const COMMAND: &str = "command.executor";
@@ -63,6 +65,8 @@ pub(crate) async fn configure(
         .map(|name| installed.image(name))
         .collect::<Option<Vec<_>>>()
         .unwrap_or_default();
+    let shell = shell::approved(installed, option_env!("WW_GLIA_SHELL_SHA256"));
+    images.extend(shell);
     images.extend(program);
     let installed = installed.clone();
     inputs.with_policy_binding(
@@ -80,6 +84,7 @@ pub(crate) async fn configure(
                 source,
                 owner,
                 program,
+                shell,
                 generation: generation.clone(),
             })
         },
@@ -91,6 +96,7 @@ struct Development {
     owner: auth_policy::Client,
     generation: Generation,
     program: Option<Cid>,
+    shell: Option<Cid>,
 }
 
 impl Development {
@@ -145,6 +151,12 @@ impl auth_policy::Server for Development {
         match self.source.bind(params).await {
             Ok(bound) => grants.push((GRANT, bound)),
             Err(error) => tracing::warn!(%error, "Installed source grant withheld"),
+        }
+        if let Some(cid) = self.shell {
+            match self.shell(params, cid).await {
+                Ok(shell) => grants.push((shell::NAME, shell)),
+                Err(error) => tracing::warn!(%error, "Signed shell withheld"),
+            }
         }
         if let Some(cid) = self.program {
             match self.command(params, cid).await {
