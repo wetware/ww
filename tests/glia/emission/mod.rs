@@ -42,6 +42,7 @@ fn compile(source: &str) -> String {
 
 mod arithmetic;
 mod qualification;
+mod write;
 
 struct Pipeline<'a> {
     production: crate::command_driver::Driver,
@@ -56,13 +57,22 @@ struct Pipeline<'a> {
 
 impl Pipeline<'_> {
     async fn verify(&self, text: &str, component: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        self.verify_imports(text, component, &[]).await
+    }
+
+    async fn verify_imports(
+        &self,
+        text: &str,
+        component: &[u8],
+        imports: &[&str],
+    ) -> (Vec<u8>, Vec<u8>) {
         let wrapped = build(self.driver, self.assembler, "wrap", text)
             .await
             .unwrap();
         assert_eq!(wat::parse_bytes(&wrapped).unwrap(), component);
         let core = wat::parse_str(text).unwrap();
         check_embedded(component, &core);
-        check_interface(component, &[]);
+        check_interface(component, imports);
         (core, wrapped)
     }
 
@@ -89,6 +99,16 @@ impl Pipeline<'_> {
     }
 
     async fn run_command(&self, component: &[u8]) -> (u128, u128) {
+        let (load, execute, out) = self.capture_command(component, None).await;
+        assert!(out.is_empty());
+        (load, execute)
+    }
+
+    async fn capture_command(
+        &self,
+        component: &[u8],
+        record: Option<&str>,
+    ) -> (u128, u128, Vec<u8>) {
         let start = std::time::Instant::now();
         let mut request = self.runtime.load_request();
         request.get().set_wasm(component);
@@ -107,9 +127,14 @@ impl Pipeline<'_> {
                 .await
                 .unwrap()
                 .unwrap();
+        let execute = loaded.elapsed().as_micros();
         assert_eq!(status, 0);
-        assert!(out.is_empty() && err.is_empty());
-        ((loaded - start).as_micros(), loaded.elapsed().as_micros())
+        assert!(err.is_empty());
+        if let Some(name) = record {
+            std::fs::write(format!("target/glia/{name}.stderr"), err).unwrap();
+            std::fs::write(format!("target/glia/{name}.exit"), status.to_string()).unwrap();
+        }
+        ((loaded - start).as_micros(), execute, out)
     }
 
     async fn case(
@@ -318,6 +343,7 @@ pub async fn test(
     };
     assert_eq!(STAGE_LIMIT, ::cell::sched::MAX_COMPONENT_BYTES);
     p.production.controls(runtime).await;
+    write::test(&p).await;
     stage_limits(&p).await;
     qualification::test(&p).await;
     p.frontend.faults().await;

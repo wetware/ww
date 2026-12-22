@@ -299,8 +299,8 @@ value. Conversions and writes each charge another call. The action and
 pending limits also apply inside conditional regions.
 
 The [plan tests](../../glia/frontend/src/ir/specialize/write_tests.rs)
-model successful and failed writes. The production emitter remains
-[import-free](core-emission.md).
+model successful and failed writes. The [command emitter](core-emission.md#byte-output)
+uses the ABI v2 stdout adapter for reachable writes.
 
 ## Ordered products (2d.6a.2)
 
