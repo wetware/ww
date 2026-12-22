@@ -234,15 +234,53 @@ It installs both reserved slots without allocation. Drop the evaluation on
 failure or interruption. Expressions and discarded definitions publish
 nothing. A forgotten guard blocks further preparation in that session.
 
-**Bounds.** Each lexical link and equal-length spelling comparison uses
-the checking budget. Lookup can visit every earlier published name.
-The directory keeps shadowed entries for earlier uses. Its aggregate
+**Current names.** Resolve parameters and local definitions before entering
+the published scope. Verify its head by full binding ID. Try the newest
+publication first. The session keeps up to 64 directory positions sorted
+by spelling length and then by exact bytes. Each position points to the
+latest publication of one of the first 64 distinct spellings. Directory
+positions skip locals and failed evaluations. Read the full graph ID
+from the selected entry.
+
+A new spelling fills a free slot. A shadow replaces the position for
+an indexed spelling, even when full. No spelling is evicted. Before
+saturation, a miss proves absence. At saturation, a miss resumes the
+reverse lexical walk after the newest entry. Repeated fallback can still
+cost quadratic cumulative work. Earlier closures, aliases and published
+value lookups continue to use their original full IDs.
+
+**Charging and rollback.** Charge one unit per visited lexical link, one
+per index search, one per probe and the spelling length for each equal-length
+comparison. Plan the update before admission. Charge 64 units to initialize
+the first publication, one per shifted position and one for the final
+position write. These charges survive rejection or cancellation. The
+exclusive guard keeps the plan valid. Only successful value publication
+applies it. The inline index needs no heap allocation.
+
+**Bounds.** The directory keeps shadowed entries for earlier uses. Its aggregate
 spelling limit is `MAX_NAME_BYTES` (one source buffer). Graph limits bound
 the number of definitions and formal parameters. The caller budgets
 runtime payloads, IR and source history separately. Graph allocations can
 grow after expression checks and failed evaluations. Rollback restores
 logical contents and can leave reusable vector capacity. Closing the
 session releases these allocations.
+
+**Native session measurements ([#1226](https://github.com/wetware/ww/issues/1226)).**
+Checking and publishing `let x = 21` and `let double x = x * 2`, then checking
+`double x`, cost 185 work units with the index and 114 with the reverse walk.
+After those two definitions, 2,046 submissions of `let x = double x` cost
+112,527 units with the index and 2,190,240 with the walk. Publishing 2,046
+distinct ascending names instead cost 148,423 and 36,828 units respectively.
+The index added 272 inline bytes to `Session<u32>` on arm64 macOS.
+
+The native scalar evaluator at `5ff9afeb` reached the same limits with both
+lookup strategies. After the two definitions, 4,094 short expressions or
+fuel failures fit before the start limit. Retained code filled after 2,046
+additional small definitions. Expressions with six nested calls reached
+`RowLimit` after 3,449 successes. The session remained usable after 4,096
+rejections or pre-start cancellations. These limits depend on the workload.
+Graph reclamation remains deferred. Even a failed evaluation can leave
+committed refinements reachable from an earlier binding.
 
 The command frontend still uses `commit` with no additional admission work.
 Installed execution and the production phrase IR adapter remain separate.

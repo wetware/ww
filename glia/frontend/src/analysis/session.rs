@@ -1,6 +1,8 @@
 //! Check one already parsed submission against a session's published bindings.
 //! The caller owns source revisions, runtime storage and the evaluation decision.
 //! Keep one session per submission owner. Never recover by replaying input.
+mod names;
+
 use super::{
     check, Application, ArithmeticSteps, Binding, BindingKind, Detail, Fact, Failure,
     PairConstruction, ParameterFact, Tables,
@@ -30,17 +32,34 @@ impl<E> From<Error> for Rejected<E> {
     }
 }
 
-pub(super) struct Entry {
-    pub id: BindingId,
-    pub parent: Option<BindingId>,
-    pub name: String,
+struct Entry {
+    id: BindingId,
+    parent: Option<BindingId>,
+    name: String,
     parameters: Option<Vec<ParameterFact>>,
+}
+
+pub(super) struct History<'a> {
+    entries: &'a [Entry],
+    slots: &'a [u32],
+}
+
+impl History<'_> {
+    pub(super) fn head(&self) -> Option<BindingId> {
+        self.entries.last().map(|b| b.id)
+    }
+}
+
+struct Pending {
+    entry: Entry,
+    position: names::Position,
 }
 
 // Same publication order. The checker only needs the lexical entries.
 // Both slots are reserved before admission and filled under one exclusive borrow.
 struct Directory<V> {
     entries: Vec<Entry>,
+    current: Option<names::Index>,
     values: Vec<V>,
     bytes: usize,
 }
@@ -60,6 +79,7 @@ impl<V> Default for Session<V> {
             graph: Graph::default(),
             directory: Directory {
                 entries: Vec::new(),
+                current: None,
                 values: Vec::new(),
                 bytes: 0,
             },
@@ -176,13 +196,20 @@ pub struct Published<'a, V> {
 }
 
 impl<V> Directory<V> {
+    fn history(&self) -> History<'_> {
+        History {
+            entries: &self.entries,
+            slots: self.current.as_ref().map_or(&[], names::Index::slots),
+        }
+    }
+
     fn reserve(
         &mut self,
         work: &mut u32,
         name: &str,
         binding: &Binding,
         tables: &Tables,
-    ) -> Result<Entry, Error> {
+    ) -> Result<Pending, Error> {
         let parameters = match binding.kind {
             BindingKind::Function { parameters } => Some(&tables.parameters[parameters.range()]),
             _ => None,
@@ -191,6 +218,7 @@ impl<V> Directory<V> {
         if name.len() > MAX_NAME_BYTES - self.bytes {
             return Err(Error::SchemeLimit);
         }
+        let position = self.history().plan(name, work)?;
         self.entries.try_reserve(1).map_err(|_| Error::Allocation)?;
         self.values.try_reserve(1).map_err(|_| Error::Allocation)?;
         let mut owned = String::new();
@@ -208,12 +236,13 @@ impl<V> Directory<V> {
         } else {
             None
         };
-        Ok(Entry {
+        let entry = Entry {
             id: binding.id,
             parent: binding.parent,
             name: owned,
             parameters,
-        })
+        };
+        Ok(Pending { entry, position })
     }
 }
 
@@ -243,22 +272,27 @@ impl<'a, V, A> Prepared<'a, V, A> {
 /// Already committed refinements remain in the graph.
 pub struct Evaluation<'a, V> {
     directory: &'a mut Directory<V>,
-    pending: Option<Entry>,
+    pending: Option<Pending>,
     _active: Active<'a>,
 }
 
 impl<V> Evaluation<'_, V> {
     pub fn target(&self) -> Option<BindingId> {
-        self.pending.as_ref().map(|b| b.id)
+        self.pending.as_ref().map(|b| b.entry.id)
     }
 
     /// Publish once after successful evaluation. Return the value unchanged
     /// for an expression or discard. No allocation or user callback intervenes.
     pub fn publish(self, value: V) -> Result<BindingId, V> {
-        let Some(entry) = self.pending else {
+        let Some(Pending { entry, position }) = self.pending else {
             return Err(value);
         };
         let id = entry.id;
+        names::Index::publish(
+            &mut self.directory.current,
+            position,
+            self.directory.entries.len(),
+        );
         self.directory.bytes += entry.name.len();
         self.directory.entries.push(entry);
         self.directory.values.push(value);
@@ -292,7 +326,7 @@ impl<V> Session<V> {
             parsed,
             revision,
             &mut span,
-            &self.directory.entries,
+            self.directory.history(),
         )
         .map_err(|problem| {
             Rejected::Check(problem.at(Origin {
@@ -330,7 +364,7 @@ impl<V> Session<V> {
                 graph,
                 judgment,
                 effect,
-                target: pending.as_ref().map(|b| b.id),
+                target: pending.as_ref().map(|b| b.entry.id),
                 tables: &tables,
                 directory: &self.directory,
             };

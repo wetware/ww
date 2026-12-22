@@ -2,6 +2,7 @@
 //! issuance and the Host owns the only filesystem cleanup root.
 use super::*;
 use crate::auth_cmd::tests::{exercise_client, serve};
+use crate::run_cmd::local::LocalOperand;
 use authority::{Epoch, EpochGuard, RegisteredPolicy, TerminalServer, UserId};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -38,6 +39,23 @@ enum Case {
     RefuseSpawn,
     CancelRunning,
     Disconnect,
+    CompileFailed,
+    CancelBeforeCompile,
+    CancelCompile,
+    InterruptConsumed,
+    EmptyDesignation,
+    Image(Image),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Image {
+    Exact,
+    ZeroFuel,
+    Mismatch,
+    Retired,
+    Duplicate,
+    Ambiguous,
+    Unrelated,
 }
 
 #[derive(Default)]
@@ -77,7 +95,45 @@ impl auth_policy::Server for Policy {
         mut results: auth_policy::AuthorizeResults,
     ) -> capnp::Result<()> {
         self.calls.logins.set(self.calls.logins.get() + 1);
-        let runtime = if self.case == Case::CompileOnly {
+        let mut extras = Vec::new();
+        if let Case::Image(image) = self.case {
+            let offer = params.get()?.get_execution()?;
+            let code = if image == Image::Mismatch {
+                SPIN
+            } else {
+                COMMAND
+            };
+            let mut request = offer.executor_request();
+            request.get().set_wasm(&wat::parse_str(code).unwrap());
+            if image == Image::ZeroFuel {
+                request.get().init_lifetime().set_restrict_to(0);
+            }
+            let issued = request.send().promise.await?.get()?.get_executor()?;
+            let program: executor::Client = capnp_rpc::new_client(AdmissionProbe {
+                issued,
+                case: self.case,
+                calls: self.calls.clone(),
+            });
+            if image == Image::Duplicate {
+                extras.push(("command.executor", program.clone()));
+            }
+            if matches!(image, Image::Unrelated | Image::ZeroFuel) {
+                // Same image, no fuel restriction. This capability must never
+                // substitute for a missing or more restricted program grant.
+                let mut other = offer.executor_request();
+                other.get().set_wasm(&wat::parse_str(COMMAND).unwrap());
+                extras.push((
+                    "command",
+                    other.send().promise.await?.get()?.get_executor()?,
+                ));
+            }
+            if image != Image::Unrelated {
+                extras.push(("command.executor", program));
+            }
+        }
+        let runtime = if self.case == Case::CompileOnly
+            || matches!(self.case, Case::Image(image) if image != Image::Ambiguous)
+        {
             None
         } else {
             let offer = params.get()?.get_execution()?;
@@ -93,12 +149,22 @@ impl auth_policy::Server for Policy {
             .reborrow()
             .init_user_id()
             .set_bytes(&self.owner.to_bytes());
-        grant.set_session(capnp_rpc::new_client(Session(self.peer, runtime)));
+        grant.set_session(capnp_rpc::new_client(Session {
+            peer: self.peer,
+            runtime,
+            extras,
+            empty_designation: self.case == Case::EmptyDesignation,
+        }));
         Ok(())
     }
 }
 
-struct Session(PeerId, Option<runtime::Client>);
+struct Session {
+    peer: PeerId,
+    runtime: Option<runtime::Client>,
+    extras: Vec<(&'static str, executor::Client)>,
+    empty_designation: bool,
+}
 
 impl membrane::Server for Session {
     async fn graft(
@@ -107,9 +173,21 @@ impl membrane::Server for Session {
         mut results: membrane::GraftResults,
     ) -> capnp::Result<()> {
         let mut grant = results.get();
-        grant.set_peer_id(&self.0.to_bytes());
-        if let Some(runtime) = &self.1 {
+        grant.set_peer_id(&self.peer.to_bytes());
+        if let Some(runtime) = &self.runtime {
             grant.set_runtime(runtime.clone());
+        }
+        if self.empty_designation {
+            grant.init_extras(1).get(0).set_name("command.executor");
+            return Ok(());
+        }
+        let mut extras = grant.init_extras(self.extras.len() as u32);
+        for (i, (name, executor)) in self.extras.iter().enumerate() {
+            let mut entry = extras.reborrow().get(i as u32);
+            entry.set_name(*name);
+            entry
+                .init_cap()
+                .set_as_capability(executor.client.clone().hook);
         }
         Ok(())
     }
@@ -189,7 +267,8 @@ impl runtime::Server for Loader {
         }
         let probe = capnp_rpc::new_client(AdmissionProbe {
             issued,
-            loader: self,
+            calls: self.calls.clone(),
+            case: self.case,
         });
         results.get().set_executor(probe);
         Ok(())
@@ -200,7 +279,8 @@ impl runtime::Server for Loader {
 // exposing the issued Executor as an alternative to the policy decision.
 struct AdmissionProbe {
     issued: executor::Client,
-    loader: Rc<Loader>,
+    calls: Rc<Calls>,
+    case: Case,
 }
 
 impl executor::Server for AdmissionProbe {
@@ -209,8 +289,8 @@ impl executor::Server for AdmissionProbe {
         _: executor::BytecodeCidParams,
         mut results: executor::BytecodeCidResults,
     ) -> capnp::Result<()> {
-        if self.loader.case == Case::CancelInspect {
-            self.loader.calls.signals.cancel.notify_one();
+        if self.case == Case::CancelInspect {
+            self.calls.signals.cancel.notify_one();
             return std::future::pending().await;
         }
         let info = self.issued.bytecode_cid_request().send().promise.await?;
@@ -222,10 +302,15 @@ impl executor::Server for AdmissionProbe {
         params: executor::SpawnParams,
         mut results: executor::SpawnResults,
     ) -> capnp::Result<()> {
-        let calls = &self.loader.calls;
+        let calls = &self.calls;
         calls.spawn_attempts.set(calls.spawn_attempts.get() + 1);
         let request = params.get()?;
         assert!(request.get_pipe_stderr());
+        let args = request.get_args()?;
+        assert_eq!(args.len(), 3);
+        assert_eq!(args.get(0)?.to_str()?, "hello.glia");
+        assert_eq!(args.get(1)?.to_str()?, "--flag");
+        assert_eq!(args.get(2)?.to_str()?, "two words");
         let reply = request
             .get_membrane()?
             .graft_request()
@@ -238,7 +323,7 @@ impl executor::Server for AdmissionProbe {
         assert!(!child.has_network() && !child.has_routing() && !child.has_stat());
         assert!(child.get_extras()?.is_empty());
         assert!(!calls.signals.input.load(Ordering::SeqCst));
-        if self.loader.case == Case::RefuseSpawn {
+        if self.case == Case::RefuseSpawn {
             return Err(capnp::Error::failed("policy refused spawn".into()));
         }
         let mut spawn = self.issued.spawn_request();
@@ -247,7 +332,7 @@ impl executor::Server for AdmissionProbe {
         let admitted = response.get()?;
         let process = admitted.get_process()?;
         assert!(!calls.started.replace(true));
-        match self.loader.case {
+        match self.case {
             Case::DisconnectSpawn => {
                 // Retain a Host reference across disconnect. The client's
                 // return cannot prove that the spinning child has stopped.
@@ -263,7 +348,7 @@ impl executor::Server for AdmissionProbe {
         }
         results.set(admitted)?;
         if matches!(
-            self.loader.case,
+            self.case,
             Case::CancelSpawn
                 | Case::CancelStreams
                 | Case::DisconnectWait
@@ -273,7 +358,7 @@ impl executor::Server for AdmissionProbe {
                 .get()
                 .set_process(capnp_rpc::new_client(CleanupProbe {
                     process,
-                    case: self.loader.case,
+                    case: self.case,
                     calls: calls.clone(),
                 }));
         }
@@ -421,27 +506,11 @@ impl Case {
                 key,
                 interrupt,
                 async |session| {
-                    // A successful in-memory WAT build stands in for the accepted
-                    // output of the installed toolchain. The launcher gets no path.
-                    let bytes = wat::parse_str(self.component())?;
-                    let features = wasmparser::WasmFeatures::default()
-                        | wasmparser::WasmFeatures::CM_ASYNC_STACKFUL;
-                    wasmparser::Validator::new_with_features(features).validate_all(&bytes)?;
-                    signals
-                        .accepted
-                        .set(bytes)
-                        .expect("only one accepted output");
-                    let bytes = signals.accepted.get().unwrap();
-                    if self == Self::Retire {
-                        epochs.send_modify(|e| e.seq += 1);
-                    }
-                    if self == Self::CancelBeforeLoad {
-                        signals.cancel.notify_one();
-                    }
-                    let execution = Execution::try_from(session)?;
                     // Reading input proves spawn returned and all streams opened.
                     let mut input = futures::stream::poll_fn(|_| {
-                        if !signals.input.swap(true, Ordering::SeqCst) && self != Self::Success {
+                        if !signals.input.swap(true, Ordering::SeqCst)
+                            && !matches!(self, Self::Success | Self::Image(Image::Exact))
+                        {
                             assert_root_charged(&client_resources);
                             match self {
                                 Self::CancelRunning => signals.cancel.notify_one(),
@@ -458,14 +527,53 @@ impl Case {
                         stderr: &mut tokio::io::sink(),
                         terminal: false,
                     };
-                    execution
-                        .run_exact(
-                            bytes,
-                            RunArgs {
-                                argv: vec!["hello.glia".into()],
-                            },
-                            io,
-                        )
+                    let command = RunArgs {
+                        argv: ["hello.glia", "--flag", "two words"]
+                            .map(String::from)
+                            .into(),
+                    };
+                    let local = LocalOperand::classify(&command.argv[0])?;
+                    if self == Self::CancelBeforeCompile {
+                        signals.cancel.notify_one();
+                    }
+                    local
+                        .run(session, command, io, async |grant, path, interrupt| {
+                            assert_ne!(self, Self::CancelBeforeCompile);
+                            assert_eq!(grant.get_peer_id()?, peer.to_bytes());
+                            assert_eq!(path, std::path::Path::new("hello.glia"));
+                            assert!(!signals.input.load(Ordering::SeqCst));
+                            if self == Self::CompileFailed {
+                                anyhow::bail!("compiler refused source");
+                            }
+                            if self == Self::CancelCompile {
+                                signals.cancel.notify_one();
+                                interrupt.await?;
+                                anyhow::bail!("compiler cancelled after cleanup");
+                            }
+                            // Validate a real component in place of the installed compiler.
+                            let bytes = wat::parse_str(self.component())?;
+                            let features = wasmparser::WasmFeatures::default()
+                                | wasmparser::WasmFeatures::CM_ASYNC_STACKFUL;
+                            wasmparser::Validator::new_with_features(features)
+                                .validate_all(&bytes)?;
+                            signals
+                                .accepted
+                                .set(bytes.clone())
+                                .expect("only one accepted output");
+                            if matches!(self, Self::Retire | Self::Image(Image::Retired)) {
+                                epochs.send_modify(|e| e.seq += 1);
+                            }
+                            if self == Self::CancelBeforeLoad {
+                                signals.cancel.notify_one();
+                            }
+                            // Completion can race a compiler that already
+                            // observed the shared signal while draining work.
+                            if self == Self::InterruptConsumed {
+                                signals.cancel.notify_one();
+                                interrupt.await?;
+                            }
+                            Ok(bytes)
+                        })
                         .await
                 },
             )))
@@ -490,7 +598,11 @@ impl Case {
         finalizer.run().await.unwrap();
         fs.shutdown().await.unwrap();
         assert_eq!(calls.logins.get(), 1);
-        assert!(calls.signals.accepted.get().is_some());
+        let compiled = !matches!(
+            self,
+            Self::CompileFailed | Self::CancelBeforeCompile | Self::CancelCompile
+        );
+        assert_eq!(calls.signals.accepted.get().is_some(), compiled);
         let running = matches!(self, Self::CancelRunning | Self::Disconnect);
         let cleanup = matches!(
             self,
@@ -499,24 +611,48 @@ impl Case {
                 | Self::DisconnectWait
                 | Self::WithholdKillReply
         );
-        let admitted = running || cleanup || matches!(self, Self::Success | Self::DisconnectSpawn);
-        let loaded = !matches!(
-            self,
-            Self::CompileOnly | Self::Retire | Self::CancelBeforeLoad
-        );
+        let completed = matches!(self, Self::Success | Self::Image(Image::Exact));
+        let admitted = running || cleanup || completed || self == Self::DisconnectSpawn;
+        let loaded = compiled
+            && !matches!(
+                self,
+                Self::CompileOnly
+                    | Self::Retire
+                    | Self::CancelBeforeLoad
+                    | Self::InterruptConsumed
+                    | Self::Image(_)
+                    | Self::EmptyDesignation
+            );
         assert_eq!(calls.loads.get(), usize::from(loaded));
         assert_eq!(
             calls.spawn_attempts.get(),
-            usize::from(admitted || self == Self::RefuseSpawn)
+            usize::from(
+                admitted || matches!(self, Self::RefuseSpawn | Self::Image(Image::ZeroFuel))
+            ),
+            "{self:?}: {result:?}"
         );
-        assert_eq!(calls.started.get(), admitted);
+        assert_eq!(calls.started.get(), admitted, "{self:?}: {result:?}");
         assert_eq!(calls.killed.get(), cleanup);
         assert_eq!(calls.waited.get(), cleanup);
-        if self != Self::Success {
+        if !completed {
             assert_eq!(calls.signals.input.load(Ordering::SeqCst), running);
         }
         let expected = match self {
-            Self::Success => return assert_eq!(result.unwrap(), ExitCode::SUCCESS),
+            Self::Success | Self::Image(Image::Exact) => {
+                return assert_eq!(result.unwrap(), ExitCode::SUCCESS)
+            }
+            // Piped stderr requires initialization before Process handoff.
+            Self::Image(Image::ZeroFuel) => "failed to initialize",
+            Self::Image(Image::Mismatch) => "does not match",
+            Self::Image(Image::Duplicate) => "duplicate command.executor",
+            Self::Image(Image::Ambiguous) => "ambiguous execution authority",
+            Self::Image(Image::Unrelated) => "session lacks execution authority",
+            Self::Image(Image::Retired) => "epoch",
+            Self::CompileFailed => "compiler refused source",
+            Self::CancelBeforeCompile => "user Terminal request cancelled",
+            Self::CancelCompile => "compiler cancelled after cleanup",
+            Self::InterruptConsumed => "compilation interrupted",
+            Self::EmptyDesignation => "empty command.executor",
             Self::CompileOnly => "session lacks execution authority",
             Self::RefuseLoad => "policy refused load",
             Self::RefuseSpawn => "policy refused spawn",
@@ -540,7 +676,8 @@ impl Case {
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains(expected), "{self:?}: {error}");
         let outcome = match self {
-            Self::CancelBeforeLoad
+            Self::InterruptConsumed
+            | Self::CancelBeforeLoad
             | Self::CancelLoad
             | Self::CancelInspect
             | Self::DisconnectLoad => "command not dispatched",
@@ -548,9 +685,10 @@ impl Case {
             | Self::CancelSpawn
             | Self::CancelStreams
             | Self::WithholdKillReply => "command termination confirmed",
-            Self::Disconnect | Self::DisconnectSpawn | Self::DisconnectWait => {
-                "command cleanup unconfirmed"
-            }
+            Self::Disconnect
+            | Self::DisconnectSpawn
+            | Self::DisconnectWait
+            | Self::Image(Image::ZeroFuel) => "command cleanup unconfirmed",
             _ => return,
         };
         assert!(error.starts_with(outcome), "{self:?}: {error}");
@@ -572,6 +710,11 @@ fn assert_root_charged(resources: &Arc<cache::HostResources>) {
 #[tokio::test]
 async fn exact_bytes_require_independent_live_execution() {
     for case in [
+        Case::CompileFailed,
+        Case::CancelBeforeCompile,
+        Case::CancelCompile,
+        Case::InterruptConsumed,
+        Case::EmptyDesignation,
         Case::Success,
         Case::CompileOnly,
         Case::RefuseLoad,
@@ -587,6 +730,23 @@ async fn exact_bytes_require_independent_live_execution() {
         timeout(SETUP_TIMEOUT, case.run())
             .await
             .unwrap_or_else(|_| panic!("timeout: {case:?}"));
+    }
+}
+
+#[tokio::test]
+async fn only_the_designated_image_can_run_with_its_original_limits() {
+    for image in [
+        Image::Exact,
+        Image::ZeroFuel,
+        Image::Mismatch,
+        Image::Retired,
+        Image::Duplicate,
+        Image::Ambiguous,
+        Image::Unrelated,
+    ] {
+        timeout(SETUP_TIMEOUT, Case::Image(image).run())
+            .await
+            .unwrap_or_else(|_| panic!("timeout: {image:?}"));
     }
 }
 
@@ -685,6 +845,10 @@ async fn owner_terminal_duplex_command() -> Result<()> {
     let matches = LocalHost::augment_args(clap::Command::new("ww"))
         .try_get_matches_from(["ww", "--port", &port])?;
     let host = LocalHost::from_arg_matches(&matches)?;
+    // These are independent invocations against one disposable listener.
+    // Run the native entry points outside the duplex probe's Tokio runtime.
+    #[cfg(unix)]
+    tokio::task::spawn_blocking(move || owner_terminal_local_files(matches)).await??;
     let bytes = std::fs::read(std::env::var("WW_COMMAND_FIXTURE")?)?;
     let input = vec![0xab; 300_000];
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
@@ -701,8 +865,11 @@ async fn owner_terminal_duplex_command() -> Result<()> {
                 stderr: &mut stderr,
                 terminal: false,
             };
-            Execution::try_from(session)?
-                .run_exact(&bytes, command, io)
+            LocalOperand::classify(&command.argv[0])?
+                .run(session, command, io, async |_, path, _| {
+                    assert_eq!(path, std::path::Path::new("hello.glia"));
+                    Ok(bytes)
+                })
                 .await
         })
         .await?;
@@ -713,5 +880,44 @@ async fn owner_terminal_duplex_command() -> Result<()> {
         stdout == [block, input].concat(),
         "stdout or stdin mismatch"
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn owner_terminal_local_files(matches: clap::ArgMatches) -> Result<()> {
+    use crate::auth_cmd::LocalHost;
+    use clap::FromArgMatches;
+    use std::path::Path;
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("hello.glia");
+    let wasm = dir.path().join("hello.wasm");
+    let command = |path: &Path| RunArgs {
+        argv: vec![path.to_str().unwrap().into()],
+    };
+
+    // Stand in for compile_local with a local WAT file. Each invocation
+    // must read the current source, without consulting an adjacent artifact.
+    let wat = COMMAND;
+    for (text, expected) in [
+        (wat.to_owned(), ExitCode::SUCCESS),
+        (wat.replace("i32.const 0", "i32.const 1"), ExitCode::FAILURE),
+    ] {
+        std::fs::write(&source, text)?;
+        let result = command(&source).execute_local(
+            LocalHost::from_arg_matches(&matches)?,
+            async |_, path, _| {
+                assert_eq!(path, source);
+                Ok(wat::parse_file(path)?)
+            },
+        )?;
+        assert_eq!(result, expected);
+        assert!(!wasm.exists());
+    }
+    std::fs::write(&wasm, wat::parse_str(wat)?)?;
+    let result = command(&wasm)
+        .execute_local(LocalHost::from_arg_matches(&matches)?, async |_, _, _| {
+            panic!("component selected the compiler")
+        })?;
+    assert_eq!(result, ExitCode::SUCCESS);
     Ok(())
 }

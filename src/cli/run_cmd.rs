@@ -1,5 +1,10 @@
 //! Native command resolution and execution. Authority never comes from the operand.
 mod execution;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "private until stock command admission retires")
+)]
+mod local;
 mod transport;
 
 #[cfg(unix)]
@@ -23,19 +28,30 @@ pub(super) struct RunArgs {
 impl RunArgs {
     #[cfg(unix)]
     pub(super) fn execute(self) -> Result<ExitCode> {
-        use tokio_util::compat::TokioAsyncReadCompatExt;
         let socket = inherited_socket()?;
         let host = transport::Host::configured()?;
+        self.execute_with(socket.map(|s| (s, host.peer)), async move |command| {
+            host.invoke(command).await
+        })
+    }
+
+    #[cfg(unix)]
+    fn execute_with(
+        self,
+        inherited: Option<(std::os::unix::net::UnixStream, libp2p::PeerId)>,
+        ordinary: impl AsyncFnOnce(Self) -> Result<ExitCode>,
+    ) -> Result<ExitCode> {
+        use tokio_util::compat::TokioAsyncReadCompatExt;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let result = runtime.block_on(tokio::task::LocalSet::new().run_until(async {
-            let Some(socket) = socket else {
-                return host.invoke(self).await;
+            let Some((socket, peer)) = inherited else {
+                return ordinary(self).await;
             };
             let socket = tokio::net::UnixStream::from_std(socket)?;
             let vat = rpc::vat_dial::connect::<_, membrane::Client>(socket.compat());
-            self.run(vat.bootstrap, host.peer, vat.driver).await
+            self.run(vat.bootstrap, peer, vat.driver).await
         }));
         // A command may finish without consuming terminal stdin. Tokio implements
         // stdin with a blocking read that can outlive its cancelled Future.
@@ -73,7 +89,7 @@ impl RunArgs {
             .context("Host unavailable or command grant refused")?;
         let graft = response.get()?;
         let executor: executor::Client =
-            authority::get_extra(&graft.get_extras()?, "command.executor")
+            authority::get_extra(&graft.get_extras()?, execution::COMMAND_EXECUTOR)
                 .context("launch denied: grant lacks command.executor")?;
         let peer_id = graft.get_peer_id()?;
         ensure!(

@@ -30,16 +30,13 @@ fn private_grammar_selects_one_input_mode_and_output() {
         assert_eq!(args.file, file.map(PathBuf::from));
         assert_eq!(args.from_wat, wat);
         assert!(
-            matches!(args.destination(&mut Vec::new()), Destination::File(p) if p == std::path::Path::new("hello.wasm"))
+            matches!(args.destination(()), Destination::File(p) if p == std::path::Path::new("hello.wasm"))
         );
     }
     let args = parse(&[]).unwrap();
     assert!(args.file.is_none());
     assert!(!args.from_wat);
-    assert!(matches!(
-        args.destination(&mut Vec::new()),
-        Destination::Stdout(_)
-    ));
+    assert!(matches!(args.destination(()), Destination::Stdout(_)));
     assert!(crate::Cli::try_parse_from(["ww", "glia", "compile", "hello.glia"]).is_err());
 }
 
@@ -217,8 +214,8 @@ async fn pre_cancelled_file_does_not_attempt_to_open_missing_input() {
 
 #[cfg(unix)]
 mod native {
-    use super::super::native::flags as file_flags;
     use super::*;
+    use crate::glia_cmd::descriptor::flags as file_flags;
     use std::io::{Read, Write};
     use std::os::fd::AsFd;
 
