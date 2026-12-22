@@ -69,7 +69,18 @@ outside this command API.
 
 The [ordinary WASI P3 command](../../glia/frontend-cell/src/lib.rs) reads
 one UTF-8 source file from stdin. It waits for successful stream completion,
-then calls `analysis::analyze` with revision 1 and an empty prelude.
+then checks revision 1 with the [command prelude](../../glia/frontend-cell/src/prelude.rs).
+The compiler image supplies the byte operation signatures at revision 2
+and the ordinary declaration sites at revision 3. Native qualification
+uses the same selection. The Cell uses guarded capture planning and
+conservative join retention. These revisions identify sources within
+this image. They do not authenticate a library or grant runtime authority.
+
+The checker can accept [byte echo](../../tests/glia/conformance/m1/echo-byte.glia)
+and [a greeting](../../glia/frontend/tests/fixtures/emission/greeting.glia).
+Both still stop at `IR Unsupported` before emission. Digit operations and
+pair projections belong to separate checker profiles.
+
 Checking and `core_wat` share a [10 million unit work allowance](../../glia/frontend-cell/src/profile.rs).
 Parser limits apply separately. The input reader uses fallible growth up
 to 1 MiB and a 16 KiB read buffer. The component declares a 128 MiB

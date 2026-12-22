@@ -3,12 +3,13 @@ use super::{
     Inject, Outcome, TickedExecutor,
 };
 use glia_frontend::{
-    analysis::analyze_with_planning,
     command::{core_wat, STAGE_LIMIT},
     types::Planning::{Full, Guarded},
 };
 mod cell;
 mod oracle;
+#[path = "../../../glia/frontend-cell/src/prelude.rs"]
+mod prelude;
 #[path = "../../../glia/frontend-cell/src/profile.rs"]
 mod profile;
 use oracle::{Event::*, *};
@@ -30,7 +31,7 @@ fn compile(source: &str) -> String {
     for planner in [Full, Guarded] {
         for revision in [1, 1, 7] {
             let mut work = profile::WORK;
-            let a = analyze_with_planning(source, revision, &mut work, planner).unwrap();
+            let a = prelude::analyze(source, revision, &mut work, planner).unwrap();
             let wat = core_wat(&a, &mut work, profile::PLAN, profile::EMIT).unwrap();
             assert!(wat.ends_with(")\n"));
             assert_eq!(first.get_or_insert_with(|| wat.clone()), &wat);

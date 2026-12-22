@@ -57,3 +57,150 @@ fn late_output_failure_never_returns_a_prefix() {
         assert_eq!(compile(source, &mut work, PLAN, emit).unwrap(), expected);
     }
 }
+
+const ECHO: &str = include_str!("../../../tests/glia/conformance/m1/echo-byte.glia");
+
+#[test]
+fn command_inventory_has_exact_sites_and_analysis_local_handles() {
+    use super::{prelude, REVISION};
+    use glia_frontend::{
+        analysis::{Failure, OrdinaryKind::*},
+        types::Planning::*,
+    };
+    for revision in [2, 3] {
+        assert_eq!(
+            prelude::analyze(ECHO, revision, &mut { WORK }, Guarded).err(),
+            Some(Failure::InvalidHandle)
+        );
+    }
+    let previous = prelude::analyze(ECHO, REVISION, &mut { WORK }, Full).unwrap();
+    let a = prelude::analyze(ECHO, REVISION, &mut { WORK }, Guarded).unwrap();
+    assert_eq!(a.projections().len(), 0);
+    assert_eq!(a.ordinaries().len(), 3);
+    for (d, (kind, span)) in a.ordinaries().zip([
+        (ByteOfI32, 0..12),
+        (ByteToI32, 13..25),
+        (OptionFold, 26..38),
+    ]) {
+        assert_eq!(d.kind, kind);
+        assert_eq!(d.origin.source, 3);
+        assert_eq!(d.origin.span, span);
+        assert_eq!(a.graph().initializer(d.id).unwrap().1, d.origin);
+        assert_eq!(a.ordinary(d.id), Some(d));
+        assert!(a.binding(d.id).is_none());
+        assert!(previous.ordinary(d.id).is_none());
+    }
+    let ops = a.prelude().unwrap();
+    assert_eq!(ops.revision, 2);
+    assert_eq!(ops.source, "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}\noperation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}");
+    assert_eq!(a.operations().count(), 2);
+    for (id, op) in a.operations() {
+        assert!(std::ptr::eq(a.operation(id).unwrap(), op));
+        assert!(previous.operation(id).is_none());
+    }
+    assert_eq!(a.stage_count(), 3);
+}
+
+#[test]
+fn diagnostics_keep_command_and_prelude_revisions_separate() {
+    use super::diagnostic;
+    use glia_frontend::analysis::{analyze_with_prelude, Prelude};
+    for (src, expected) in [
+        (
+            "let main () = perform IO::write_byte 7",
+            "check Mismatch 37..38 expected Byte, found I32",
+        ),
+        (
+            "let main () = perform IO::write_i32 7",
+            "check Unresolved 22..35",
+        ),
+        (
+            "let main () = let _ = Pair::first (1, 2) in ()",
+            "check Unsupported 22..33",
+        ),
+        (ECHO, "IR Unsupported 16..28"),
+    ] {
+        let diagnostic = compile(src.as_bytes(), &mut { WORK }, PLAN, EMIT).unwrap_err();
+        assert_eq!(
+            diagnostic,
+            format!("frontend revision 1 {expected}\n").as_bytes()
+        );
+    }
+    for (source, reason) in [
+        ("operation Bad::x : unit ->", "parse Syntax"),
+        ("operation Bad::x : unit -> Other !{}", "check Unsupported"),
+        (
+            "operation Bad::x : unit -> unit !{} operation Bad::x : unit -> unit !{}",
+            "check DuplicateOperation",
+        ),
+    ] {
+        let err = analyze_with_prelude(
+            "let main () = ()",
+            1,
+            Prelude {
+                source,
+                revision: 2,
+            },
+            &mut { WORK },
+        )
+        .err()
+        .unwrap();
+        let msg = String::from_utf8(diagnostic::check(err)).unwrap();
+        assert!(
+            msg.starts_with(&format!("frontend revision 2 {reason} ")),
+            "{msg}"
+        );
+    }
+}
+
+#[test]
+fn profile_admission_retries_with_the_exact_checking_allowance() {
+    use super::{prelude, REVISION};
+    use glia_frontend::{
+        analysis::Failure,
+        types::{Error, Planning::*},
+    };
+    for src in [
+        ECHO,
+        include_str!("../../frontend/tests/fixtures/emission/greeting.glia"),
+    ] {
+        for planner in [Full, Guarded] {
+            let mut work = WORK;
+            faults::TRIAL.set(Some((0, 0)));
+            let ops = prelude::analyze(src, REVISION, &mut work, planner)
+                .unwrap()
+                .prelude()
+                .unwrap();
+            let requests = faults::TRIAL.take().unwrap().0;
+            let cost = WORK - work;
+            // LALRPOP's own stack growth is infallible. Count both parser
+            // prefixes separately and inject only into the checker, as in
+            // the frontend's post-parse allocation trials.
+            faults::TRIAL.set(Some((0, 0)));
+            glia_frontend::parse_file(src).unwrap();
+            glia_frontend::parse_prelude(ops.source).unwrap();
+            let parsed = faults::TRIAL.take().unwrap().0;
+            assert!(requests > parsed);
+            for fail in parsed + 1..=requests {
+                faults::TRIAL.set(Some((0, fail)));
+                let rejected = prelude::analyze(src, REVISION, &mut { WORK }, planner);
+                faults::TRIAL.set(None);
+                assert!(rejected.err().unwrap().is_resource(), "allocation {fail}");
+            }
+            for mut limit in 0..cost {
+                assert_eq!(
+                    prelude::analyze(src, REVISION, &mut limit, planner).err(),
+                    Some(Failure::Resource(Error::WorkLimit))
+                );
+                assert_eq!(limit, 0);
+            }
+            let mut exact = cost;
+            prelude::analyze(src, REVISION, &mut exact, planner).unwrap();
+            assert_eq!(exact, 0);
+            eprintln!(
+                "command prelude bytes={} {planner:?} work={cost} requests={requests} parsed={parsed}",
+                src.len()
+            );
+        }
+    }
+}
