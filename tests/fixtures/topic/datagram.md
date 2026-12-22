@@ -8,7 +8,12 @@ nomination establishes no peer identity, membership or execution authority.
 
 The trusted provisioner exports two independent references through
 `Membrane.extras`. Neither reference supplies a Router, a socket or a dial
-method. The [fixture schema](datagram.capnp) adds a value type and a sink.
+method. The Host and Cell now use separate bindings generated from the
+[shared discovery schema](../../../capnp/discovery.capnp). Checkpoints 2A
+and 2B used the [original fixture schema](https://github.com/wetware/ww/blob/ce4da462ecec175be7c6998c7d2dfa27605694ca/tests/fixtures/topic/datagram.capnp).
+The production identifiers differ. Rebuild the Cell and Host together.
+The fixture uses the [production Datagram adapter](../../../crates/rpc/src/topic/datagram.rs).
+The recording sink and multicast driver remain experimental.
 The [production Topic API](../../../capnp/topic.capnp) stays unchanged.
 
 | Reference | What the Cell can do | What the Host determines |
@@ -43,7 +48,9 @@ cannot infer the sink scope from the source IP or the Topic reference.
 
 The [Host fixture](host/datagram.rs) accepts controlled receive events.
 It checks the generation object, ingress index, destination group and
-port, source, truncation and payload size. A private publisher places the
+port, source and truncation. The Host passes eligible observations to
+`DatagramPort::observe`, which checks the source port and payload size.
+A private publisher places the
 four IPv4 octets, two UDP port bytes and payload in one bounded
 [`InMemoryTopic`](../../../crates/rpc/src/topic.rs) message. An adapter
 per subscription converts the message to `Datagram` and awaits the Cell's
@@ -58,11 +65,10 @@ attempt budget. It checks the peer ID encoding, excludes the Host's own ID,
 and checks the destination before recording a hint. These steps do not
 yield to another task. A rejected hint does not fail the callback.
 
-The grants hold weak references to the generation's scope. The socket task
-can retain the scope briefly after the owner drops. The scope checks the
-private ingress publisher's revocation guard before admitting traffic or
-candidates. Dropping the Topic owner cancels that guard immediately.
-Explicit retirement also joins the Topic workers. Retained records contain
+The grants and Host port hold weak references. A retained fixture scope
+checks `DatagramPort::check` before charging a nomination. Dropping the
+Topic owner immediately invalidates the port. Explicit retirement also
+joins the delivery workers and the outbox cleanup task. Retained records contain
 inert interface identity for assertions. Reusing an index cannot revive a
 retired grant. Epoch changes invalidate both grants. Individual Topic and
 sink grants remain independently revocable.
@@ -74,7 +80,7 @@ sink grants remain independently revocable.
 | Payload | 96 bytes, plus six internal receive metadata bytes |
 | Ingress | 64 admissions per fixed second per Topic |
 | Delivery | Two registrations per Topic, two queued frames per registration, drop oldest, one outstanding callback each |
-| Recorded egress | Two messages per generation to `239.1.2.3:44000` |
+| Recorded egress | Separate 64 admissions per fixed second per Topic, two queued messages and 192 bytes to `239.1.2.3:44000` |
 | Destination | Eligible unicast in the controlled `192.0.2.0/24`, excluding self, TCP port 43144 or 43145 |
 | Peer ID | At most 64 bytes before parsing |
 | Shared sink budget | Six attempts per fixed second and three total records across grants and generations |
@@ -87,6 +93,12 @@ cover application state and admission work, excluding transport, allocator
 and Wasm memory.
 
 ## Qualification
+
+Run `cargo test --locked -p rpc --lib topic::` for the native adapter
+and underlying Topic regressions. The [adapter tests](../../../crates/rpc/src/topic/datagram/tests.rs)
+use controlled observations and no sockets. They cover separate admission
+windows, blocked callbacks, cancellation, failure, revocation, owner release
+and structured shutdown.
 
 Run the [fixture commands](README.md) with the pinned P3 toolchain.
 The `topic-fanout` target includes seven [Datagram tests](host/datagram/tests.rs).

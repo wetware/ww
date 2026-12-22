@@ -3,27 +3,24 @@
 mod tests;
 
 use authority::{
-    topic_capnp::{consumer, payload, publisher, subscriber, subscription, topic},
+    discovery_capnp::{candidate_sink, datagram},
+    topic_capnp::{publisher, subscriber, topic},
     EpochGuard,
 };
 use capnp::Error;
-use enforcement::{
-    membrane_with_guarded_handoff, Allowlist, CallGuard, GuardedPolicy, MethodProfile,
-};
+use enforcement::{membrane_with_guarded_handoff, MethodProfile};
 use libp2p_identity::PeerId;
 use std::{
     cell::{Cell, RefCell},
     net::{Ipv4Addr, SocketAddrV4},
     rc::{Rc, Weak},
 };
-use topic_probe::{
-    confinement::key,
-    datagram_capnp::{candidate_sink, datagram},
+use ww::rpc::topic::{
+    datagram::{DatagramLimits, DatagramPort, DatagramTopic},
+    Revoker, TopicLimits,
 };
-use ww::rpc::topic::{InMemoryTopic, Revoker, TopicLimits};
 
 const MAX_DATA: usize = 96;
-const HEADER: usize = 6;
 const FIFO: usize = 2;
 const ATTEMPTS_PER_SECOND: usize = 6;
 const RECORDS: usize = 3;
@@ -87,18 +84,12 @@ struct Scope {
     epoch: EpochGuard,
     recorder: Rc<Recorder>,
     group: SocketAddrV4,
-    ingress: publisher::Client,
-    egress: RefCell<Vec<(SocketAddrV4, Vec<u8>)>>,
-    ready: tokio::sync::Notify,
-    // The socket task can outlive the owner. Its strong Scope reference
-    // must not keep candidate admission or transmission alive.
-    ingress_guard: Rc<Revoker>,
+    port: DatagramPort,
 }
 
 impl Scope {
     fn check(&self) -> capnp::Result<()> {
-        self.ingress_guard.check()?;
-        self.epoch.check()
+        self.port.check()
     }
 
     async fn observe(&self, packet: Packet<'_>) -> capnp::Result<()> {
@@ -109,24 +100,14 @@ impl Scope {
             || packet.ingress != Some(interface.index)
             || packet.destination != Some(self.group)
             || packet.truncated
-            || packet.data.len() > MAX_DATA
             // The opt-in loopback probe hears its own publication. The
             // candidate policy still excludes the local address.
             || !(interface.eligible(*source.ip())
                 || (interface.local.is_loopback() && *source.ip() == interface.local))
-            || source.port() == 0
         {
             return Err(invalid());
         }
-        // Keep metadata and bytes together in the production bounded FIFO.
-        // This internal publisher never crosses the graft.
-        let mut call = self.ingress.publish_request();
-        let frame = call.get().init_msg((HEADER + packet.data.len()) as u32);
-        frame[..4].copy_from_slice(&source.ip().octets());
-        frame[4..HEADER].copy_from_slice(&source.port().to_be_bytes());
-        frame[HEADER..].copy_from_slice(packet.data);
-        call.send().promise.await?;
-        Ok(())
+        self.port.observe(source, packet.data).await
     }
 
     fn current(scope: &Weak<Self>) -> capnp::Result<Rc<Self>> {
@@ -140,7 +121,7 @@ impl Scope {
 
 struct Host {
     scope: Rc<Scope>,
-    topic: InMemoryTopic,
+    topic: DatagramTopic,
 }
 
 impl Host {
@@ -162,27 +143,29 @@ impl Host {
         interface: Interface,
         group: SocketAddrV4,
     ) -> capnp::Result<Self> {
-        let topic = InMemoryTopic::new(
+        let topic = DatagramTopic::new(
             "same",
+            group,
             epoch.clone(),
-            TopicLimits {
-                payload_bytes: HEADER + MAX_DATA,
-                publications_per_second: 64,
-                registrations: 2,
-                queue_messages: FIFO,
-                queue_bytes: FIFO * (HEADER + MAX_DATA),
+            DatagramLimits {
+                ingress: TopicLimits {
+                    payload_bytes: MAX_DATA,
+                    publications_per_second: 64,
+                    registrations: 2,
+                    queue_messages: FIFO,
+                    queue_bytes: FIFO * (6 + MAX_DATA),
+                },
+                egress_per_second: 64,
+                egress_messages: FIFO,
+                egress_bytes: FIFO * MAX_DATA,
             },
         )?;
-        let (ingress, ingress_guard) = topic.publisher();
         let scope = Rc::new(Scope {
             interface: Rc::new(interface),
             group,
-            ingress,
-            ingress_guard,
-            ready: Default::default(),
+            port: topic.port(),
             epoch,
             recorder,
-            egress: RefCell::default(),
         });
         Ok(Self { scope, topic })
     }
@@ -192,30 +175,7 @@ impl Host {
     }
 
     fn grant(&self) -> (Topic, Rc<Revoker>) {
-        let (subscriber, revoker) = self.topic.subscriber();
-        let methods = [
-            key(Topic::name_request),
-            key(publisher::Client::publish_request),
-            key(subscriber::Client::<datagram::Owned>::subscribe_request),
-            key(subscription::Client::cancel_request),
-            key(subscription::Client::wait_request),
-        ]
-        .into_iter()
-        .fold(Allowlist::new(), |p, k| {
-            p.allow(k.interface_id, k.method_id)
-        });
-        let policy = GuardedPolicy::new(Box::new(methods))
-            .with_guard(Rc::new(self.scope.epoch.clone()))
-            .with_guard(revoker.clone());
-        let client: Topic = capnp_rpc::new_client(Grant {
-            scope: Rc::downgrade(&self.scope),
-            subscriber,
-            revoker: revoker.clone(),
-        });
-        (
-            membrane_with_guarded_handoff(client, Rc::new(policy)),
-            revoker,
-        )
+        self.topic.combined()
     }
 
     fn sink(&self) -> (candidate_sink::Client, Rc<Sink>) {
@@ -280,82 +240,6 @@ impl candidate_sink::Server for Sink {
             address: SocketAddrV4::new(ip, port),
             peer,
         });
-        Ok(())
-    }
-}
-
-struct Grant {
-    scope: Weak<Scope>,
-    subscriber: subscriber::Client<payload::Owned>,
-    revoker: Rc<Revoker>,
-}
-
-impl topic::Server<datagram::Owned> for Grant {
-    async fn name(
-        self: Rc<Self>,
-        _: topic::NameParams<datagram::Owned>,
-        mut results: topic::NameResults<datagram::Owned>,
-    ) -> capnp::Result<()> {
-        results.get().set_name("same");
-        Ok(())
-    }
-}
-
-impl publisher::Server for Grant {
-    async fn publish(
-        self: Rc<Self>,
-        params: publisher::PublishParams,
-        _: publisher::PublishResults,
-    ) -> capnp::Result<()> {
-        self.revoker.check()?;
-        let scope = Scope::current(&self.scope)?;
-        let data = params.get()?.get_msg()?;
-        if data.len() > MAX_DATA {
-            return Err(invalid());
-        }
-        let mut out = scope.egress.borrow_mut();
-        if out.len() >= FIFO {
-            return Err(Error::overloaded("egress capacity".into()));
-        }
-        out.push((scope.group, data.to_vec()));
-        scope.ready.notify_one();
-        Ok(())
-    }
-}
-
-impl subscriber::Server<datagram::Owned> for Grant {
-    async fn subscribe(
-        self: Rc<Self>,
-        params: subscriber::SubscribeParams<datagram::Owned>,
-        mut results: subscriber::SubscribeResults<datagram::Owned>,
-    ) -> capnp::Result<()> {
-        let mut call = self.subscriber.subscribe_request();
-        call.get()
-            .set_consumer(capnp_rpc::new_client(Bridge(params.get()?.get_consumer()?)));
-        let handle = call.send().promise.await?.get()?.get_subscription()?;
-        results.get().set_subscription(handle);
-        Ok(())
-    }
-}
-
-// One adapter per subscription. The production worker awaits the real
-// callback and owns cancellation, queueing and the subscription handle.
-struct Bridge(consumer::Client<datagram::Owned>);
-
-impl consumer::Server<payload::Owned> for Bridge {
-    async fn consume(
-        self: Rc<Self>,
-        params: consumer::ConsumeParams<payload::Owned>,
-        _: consumer::ConsumeResults<payload::Owned>,
-    ) -> capnp::Result<()> {
-        let frame = params.get()?.get_msg()?.get_data()?;
-        let mut call = self.0.consume_request();
-        let mut msg = call.get().init_msg();
-        msg.set_data(&frame[HEADER..]);
-        let mut source = msg.init_source();
-        source.set_ipv4(u32::from_be_bytes(frame[..4].try_into().unwrap()));
-        source.set_port(u16::from_be_bytes(frame[4..HEADER].try_into().unwrap()));
-        call.send().promise.await?;
         Ok(())
     }
 }

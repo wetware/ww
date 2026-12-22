@@ -107,6 +107,7 @@ struct Policy {
     // Fixture data consists of two canonical IDs and four public login keys.
     users: [Vec<u8>; 6],
     mode: String,
+    stock: bool,
     image: Option<Vec<u8>>,
     source: Grants,
     barrier: Option<barrier::Client>,
@@ -133,7 +134,8 @@ impl auth_policy::Server for Policy {
         let [alice, bob, first, second, third, replacement] = &self.users;
         let params = params.get()?;
         let key = params.get_verifying_key()?;
-        if params.has_execution() != matches!(self.mode.as_str(), "general" | "images" | "shared") {
+        let grant_execution = matches!(self.mode.as_str(), "general" | "images" | "shared");
+        if params.has_execution() != (self.stock || grant_execution) {
             return Err(failed("unexpected execution offer presence"));
         }
         // Signal the harness through Alice's existing service, then keep
@@ -175,7 +177,7 @@ impl auth_policy::Server for Policy {
         if let Some(barrier) = &self.barrier {
             barrier.entered_request().send().promise.await?;
         }
-        let execution = if params.has_execution() && (id == alice || self.mode == "shared") {
+        let execution = if grant_execution && (id == alice || self.mode == "shared") {
             Some(stage(params.get_execution()?, self.image.as_deref()).await?)
         } else {
             None
@@ -207,13 +209,13 @@ fn stock_service(
     if grant.has_identity() || grant.get_peer_id()?.is_empty() {
         return Err(failed("expected peerId without node signing authority"));
     }
-    // The normal case enables /status. The exit cases omit the HTTP listener.
+    // The exit cases omit the HTTP listener.
     if !grant.has_authority()
         || !stream.has_listener()
         || !stream.has_dialer()
         || !vat.has_listener()
         || !vat.has_dialer()
-        || network.get_http().has_listener() != (mode == "normal")
+        || network.get_http().has_listener() != matches!(mode, "normal" | "general")
         || network.get_http().has_dialer()
         || !routing.has_finder()
         || !routing.has_announcer()
@@ -303,6 +305,7 @@ pub(super) async fn run() -> capnp::Result<()> {
         send.send(Policy {
             users,
             mode,
+            stock,
             image,
             source,
             barrier,

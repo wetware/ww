@@ -9,10 +9,11 @@ the generated Rust traits interchangeable.
 
 Host crates import generated types from `crates/authority`. For example,
 `crates/rpc` uses shared bindings instead of compiling another Host copy.
-The native Topic bindings live in `authority::topic_capnp`.
+The native Topic and discovery bindings live in `authority::topic_capnp`
+and `authority::discovery_capnp`.
 
 RPC guests import `system::system_capnp`, `system::auth_capnp`,
-`system::routing_capnp`, `system::http_capnp` and `system::topic_capnp`
+`system::routing_capnp`, `system::http_capnp`, `system::topic_capnp` and `system::discovery_capnp`
 from `std/system`. Guests do not generate another copy of these schemas.
 Guests without an application schema need no `build.rs` or `capnpc` build
 dependency. Non-RPC guests do not need to depend on `system`.
@@ -59,9 +60,10 @@ provider crate unless generation redirects the imported paths to another
 provider. Importing `system::system_capnp` preserves its references to
 companion modules inside `system`.
 
-Both providers also generate the independent [Topic schema](../capnp/topic.capnp).
-`system.capnp` does not import it. Native callers can use the
-`ww::topic_capnp` re-export. Both providers use a stable source prefix.
+Both providers generate the [Topic](../capnp/topic.capnp) and
+[discovery](../capnp/discovery.capnp) schemas independently of `system.capnp`.
+Native callers can use the `ww::topic_capnp` and `ww::discovery_capnp`
+re-exports. Both providers use a stable source prefix.
 
 ```rust
 let schemas = [
@@ -70,6 +72,7 @@ let schemas = [
     "auth.capnp",
     "http.capnp",
     "topic.capnp",
+    "discovery.capnp",
 ];
 
 let mut compiler = capnpc::CompilerCommand::new();

@@ -71,6 +71,8 @@ pub mod stem;
 #[cfg(not(target_arch = "wasm32"))]
 pub use authority::auth_capnp;
 #[cfg(not(target_arch = "wasm32"))]
+pub use authority::discovery_capnp;
+#[cfg(not(target_arch = "wasm32"))]
 pub use authority::http_capnp;
 #[cfg(not(target_arch = "wasm32"))]
 pub use authority::routing_capnp;

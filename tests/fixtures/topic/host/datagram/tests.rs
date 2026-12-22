@@ -164,14 +164,16 @@ async fn independent_grants_and_source_metadata() {
             );
             assert_eq!(records[0].peer, peer(2));
         }
-        assert!(host.scope.egress.borrow().is_empty());
+        assert!(host.scope.port.try_recv()?.is_none());
 
         let passive = Listener::start(&executor, &host, None).await?;
         let active = Listener::start(&executor, &host, Some(sink.clone())).await?;
-        assert_eq!(
-            *host.scope.egress.borrow(),
-            vec![(GROUP, b"test".to_vec()); 2]
-        );
+        for _ in 0..2 {
+            let (destination, bytes) = host.scope.port.try_recv()?.unwrap();
+            assert_eq!(destination, GROUP);
+            assert_eq!(&*bytes, b"test");
+        }
+        assert!(host.scope.port.try_recv()?.is_none());
         host.send(1).await?;
         passive.receive(1, SOURCE).await;
         active.receive(1, SOURCE).await;
@@ -341,8 +343,10 @@ async fn same_name_generation_reuse_and_epoch_retirement() {
         let (after, _) = new.sink();
         let a = Listener::start(&executor, &old, Some(before.clone())).await?;
         let b = Listener::start(&executor, &new, Some(after.clone())).await?;
-        assert_eq!(old.scope.egress.borrow().len(), 1);
-        assert_eq!(new.scope.egress.borrow().len(), 1);
+        for host in [&old, &new] {
+            assert!(host.scope.port.try_recv()?.is_some());
+            assert!(host.scope.port.try_recv()?.is_none());
+        }
         let old_interface = old.scope.interface.clone();
         let peer = peer(1).to_bytes();
         let ip = *SOURCE.ip();
@@ -554,25 +558,29 @@ async fn fanout_shares_recording_capacity() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn socket_task_cannot_extend_grants_after_owner_drop() {
-    // Model the socket task retaining its scope until the next poll.
-    // No interface or privileged socket operations are needed here.
-    let recorder = recorder();
-    let host = Host::new(EpochGuard::fixed(Epoch::zero()), recorder.clone()).unwrap();
-    let (sink, _) = host.sink();
-    let (topic, _) = host.grant();
-    let pending = host.scope.clone();
-    let proposal = peer(1).to_bytes();
-    submit(&sink, &proposal, *SOURCE.ip(), PORT).await.unwrap();
-    drop(host);
-    expect_failure(
-        submit(&sink, &proposal, *SOURCE.ip(), PORT).await,
-        CallFailureCode::TargetRevoked,
-    );
-    expect_failure(
-        publish(&topic, b"late").await,
-        CallFailureCode::TargetRevoked,
-    );
-    assert_eq!(recorder.attempts.get(), (0, 1));
-    assert_eq!(recorder.records.borrow().len(), 1);
-    assert!(pending.egress.borrow().is_empty());
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // Model the socket task retaining its scope until the next poll.
+            // No interface or privileged socket operations are needed here.
+            let recorder = recorder();
+            let host = Host::new(EpochGuard::fixed(Epoch::zero()), recorder.clone()).unwrap();
+            let (sink, _) = host.sink();
+            let (topic, _) = host.grant();
+            let pending = host.scope.clone();
+            let proposal = peer(1).to_bytes();
+            submit(&sink, &proposal, *SOURCE.ip(), PORT).await.unwrap();
+            drop(host);
+            expect_failure(
+                submit(&sink, &proposal, *SOURCE.ip(), PORT).await,
+                CallFailureCode::TargetRevoked,
+            );
+            expect_failure(
+                publish(&topic, b"late").await,
+                CallFailureCode::TargetRevoked,
+            );
+            assert_eq!(recorder.attempts.get(), (0, 1));
+            assert_eq!(recorder.records.borrow().len(), 1);
+            expect_failure(pending.port.check(), CallFailureCode::TargetRevoked);
+        })
+        .await;
 }

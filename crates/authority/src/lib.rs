@@ -29,6 +29,11 @@ pub mod http_capnp {
     include!(concat!(env!("OUT_DIR"), "/capnp/http_capnp.rs"));
 }
 
+#[allow(unused_parens, clippy::match_single_binding)]
+pub mod discovery_capnp {
+    include!(concat!(env!("OUT_DIR"), "/capnp/discovery_capnp.rs"));
+}
+
 #[allow(
     unused_parens,
     clippy::extra_unused_type_parameters,
