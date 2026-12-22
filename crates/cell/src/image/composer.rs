@@ -105,7 +105,7 @@ struct Composer<'a, S> {
     work: usize,
     capture_blocks: Option<HashMap<Cid, Vec<u8>>>,
     bounded_source_reads: bool,
-    selected_file: Option<Cid>,
+    selected_leaf: Option<Cid>,
 }
 
 pub(super) async fn compose(source: &impl BlockSource, layers: &[Cid]) -> Result<Composition> {
@@ -259,11 +259,52 @@ pub(super) async fn capture_file_path(
     root: Cid,
     path: &GuestTarget,
 ) -> Result<CaptureInspection> {
+    let selected = select_path(source, root, path.components())
+        .await?
+        .capture()
+        .await?;
+    ensure!(
+        selected.source.kind() == SourceKind::File,
+        CompositionError::SelectedDirectory
+    );
+    Ok(selected)
+}
+
+/// The selected edge still needs a verified target. Keep the traversal budget
+/// with it so reading the target cannot restart the byte or depth allowance.
+pub(super) struct SelectedPath<'a, S> {
+    pub cid: Cid,
+    pub expected_size: Option<u64>,
+    depth: usize,
+    inspector: Composer<'a, S>,
+}
+
+// codec::decode checked this sum for overflow before returning the directory.
+fn directory_size(dir: &Directory, block_len: u64) -> u64 {
+    block_len + dir.entries.values().map(|link| link.size).sum::<u64>()
+}
+
+pub(super) async fn select_path<'a, S: BlockSource>(
+    source: &'a S,
+    root: Cid,
+    components: &[String],
+) -> Result<SelectedPath<'a, S>> {
+    ensure!(
+        components.len() <= MAX_DEPTH,
+        CompositionError::ResourceLimit("path depth limit exceeded")
+    );
     let mut inspector = Composer::new(source, LIMITS);
     inspector.bounded_source_reads = true;
     let mut cid = root;
     let mut expected_size = None;
-    for name in path.components() {
+    for name in components {
+        tokio::task::yield_now().await;
+        ensure!(
+            cid.codec() == 0x70 && codec::is_sha256(&cid),
+            CompositionError::InvalidSource(
+                "expected a SHA-256 UnixFS directory in file path".into()
+            )
+        );
         let bytes = inspector
             .read_block(&cid, expected_size.unwrap_or(u64::MAX))
             .await?;
@@ -275,10 +316,8 @@ pub(super) async fn capture_file_path(
         };
         inspector.charge_work(dir.entries.len())?;
         if let Some(size) = expected_size {
-            // decode checked the sum of all link sizes for overflow.
-            let dag_size = block_len + dir.entries.values().map(|link| link.size).sum::<u64>();
             ensure!(
-                size == dag_size,
+                size == directory_size(&dir, block_len),
                 CompositionError::InvalidDag(format!("incorrect Tsize for {cid}"))
             );
         }
@@ -289,28 +328,36 @@ pub(super) async fn capture_file_path(
         expected_size = Some(link.size);
     }
     // Ancestor blocks were decoded and discarded before capture.
-    inspector.limits.max_nodes -= path.components().len();
-    inspector.selected_file = Some(cid);
-    inspector.capture_blocks = Some(HashMap::new());
-    let selected = inspector
-        .inspect(
-            cid,
-            path.components().len(),
-            false,
-            expected_size.unwrap_or(u64::MAX),
-        )
-        .await?;
-    ensure!(
-        expected_size.is_none_or(|size| size == selected.dag_size()),
-        CompositionError::InvalidDag(format!("incorrect Tsize for {cid}"))
-    );
-    Ok(CaptureInspection {
-        source: selected,
-        blocks: inspector
-            .capture_blocks
-            .take()
-            .expect("capture recording enabled"),
+    inspector.limits.max_nodes -= components.len();
+    Ok(SelectedPath {
+        cid,
+        expected_size,
+        inspector,
+        depth: components.len(),
     })
+}
+
+impl<S: BlockSource> SelectedPath<'_, S> {
+    pub(super) fn remaining_bytes(&self) -> usize {
+        self.inspector.limits.max_read_bytes - self.inspector.read_bytes
+    }
+
+    pub(super) async fn capture(mut self) -> Result<CaptureInspection> {
+        self.inspector.selected_leaf = Some(self.cid);
+        self.inspector.capture_blocks = Some(HashMap::new());
+        let source = self
+            .inspector
+            .inspect_selected(self.cid, self.depth, self.expected_size)
+            .await?;
+        Ok(CaptureInspection {
+            source,
+            blocks: self
+                .inspector
+                .capture_blocks
+                .take()
+                .expect("capture recording enabled"),
+        })
+    }
 }
 
 pub(super) async fn inspect_capture(
@@ -518,7 +565,7 @@ impl<S: BlockSource> Composer<'_, S> {
             work: 0,
             capture_blocks: None,
             bounded_source_reads: false,
-            selected_file: None,
+            selected_leaf: None,
         }
     }
 
@@ -876,7 +923,7 @@ impl<S: BlockSource> Composer<'_, S> {
                 CompositionError::ResourceLimit("Composer v1 directory depth limit exceeded")
             );
             ensure!(
-                cid.hash().code() == 0x12 && cid.hash().size() == 32,
+                codec::is_sha256(&cid),
                 CompositionError::UnsupportedProfile("Composer v1 requires SHA-256 CIDs".into())
             );
             if let Some(node) = self.nodes.get(&cid) {
@@ -976,15 +1023,22 @@ impl<S: BlockSource> Composer<'_, S> {
                     }
                 }
                 Node::Directory(directory) => {
-                    if let Some(selected) = self.selected_file {
-                        // A directory below a file is malformed, not a directory selection.
-                        ensure!(cid != selected, CompositionError::SelectedDirectory);
-                        return Err(CompositionError::InvalidDag(
-                            "selected file contains a directory".into(),
-                        )
-                        .into());
-                    }
                     self.charge_work(directory.entries.len())?;
+                    if let Some(selected) = self.selected_leaf {
+                        ensure!(
+                            cid == selected,
+                            CompositionError::InvalidDag(
+                                "selected file contains a directory".into(),
+                            )
+                        );
+                        // Verify this directory's Tsize without reading its descendants.
+                        let size = directory_size(&directory, block_size);
+                        return Ok(Cached {
+                            kind: CachedKind::Directory(Arc::new(directory)),
+                            size,
+                            height: 0,
+                        });
+                    }
                     let mut size = block_size;
                     let mut height = 0;
                     for link in directory.entries.values() {
