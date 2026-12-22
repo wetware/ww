@@ -3150,6 +3150,7 @@ name = "glia-shell"
 version = "0.1.0"
 dependencies = [
  "glia-frontend",
+ "libc",
 ]
 
 [[package]]

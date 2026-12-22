@@ -188,12 +188,24 @@ If checking fails, discard all tentative bindings and refinements, including
 changes to existing monomorphic type and effect variables. Return a source
 diagnostic. Preserve all refinements committed by prior successful phrases.
 
-**Recommendation for #871 implementation review.** Retain successful type and
-effect refinements once evaluation begins. Publish a new binding only after its
-value evaluates successfully. Preserve earlier bindings and effects that already
-occurred. More selective rollback requires a sound account of values that may
-have escaped during evaluation. #871 owns this runtime decision. The first
-command can proceed before #871 adjudicates it.
+**Admission and evaluation (#871).** The frontend's internal
+`Transaction::prepare` validates the batch once. It lends admission a
+read-only graph and the remaining work allowance. Admission must produce
+owned evidence on rejection and reserve the resources needed to publish
+on success. Rejection, abandonment or cancellation before start drops the
+transaction and restores the graph. Spent work stays charged.
+
+The session must keep the submission alive through admission and recheck
+its ticket and cancellation before consuming `Prepared::begin_evaluation`.
+This infallible transition commits shared type and effect refinements and
+returns the admitted output. Keep those refinements after interruption or
+evaluation failure because a value may have escaped. Never replay effects.
+Publish a new name and value together only on successful evaluation.
+Graph membership alone does not make a binding visible.
+
+The transaction boundary is internal. Persistent lexical lookup, phrase
+IR admission and session publication still require integration. Command
+checking continues to use `commit` with no additional admission work.
 
 In `later/session-partial.glia`, one phrase fixes a partial application at
 unit. The next phrase rejects its i32 use. In `later/session-check-failure.glia`,
