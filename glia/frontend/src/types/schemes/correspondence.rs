@@ -163,7 +163,7 @@ impl Bases {
     }
 }
 
-/// A read-only view over a committed instance and its cumulative work counter.
+/// A read-only view over an instance and its cumulative work counter.
 pub struct Correspondence<'g, 'w> {
     graph: &'g Graph,
     usage: &'g Use,
