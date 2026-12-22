@@ -79,8 +79,11 @@ this image. They do not authenticate a library or grant runtime authority.
 The checker and [checked IR](source-analysis.md#byte-command-ir) accept
 [byte echo](../../tests/glia/conformance/m1/echo-byte.glia) and
 [a greeting](../../glia/frontend/tests/fixtures/emission/greeting.glia).
-Both stop at `specialization Unsupported` before the scalar planner
-indexes bindings. Neither produces WAT or invokes the assembler.
+The [write planner](source-analysis.md#byte-write-specialization) can
+plan the greeting. Echo stops at the unsupported read operation.
+The command profile still reports `specialization Unsupported` for a
+completed byte plan before the scalar emitter can consume it. Neither
+program produces WAT or invokes the assembler.
 Digit operations and pair projections belong to separate checker profiles.
 
 Checking and `core_wat` share a [10 million unit work allowance](../../glia/frontend-cell/src/profile.rs).
