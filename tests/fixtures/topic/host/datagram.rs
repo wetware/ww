@@ -182,12 +182,16 @@ impl Host {
         self.scope.observe(packet).await
     }
 
-    fn grant(&self) -> (Topic, Rc<Revoker>) {
+    fn topic(&self) -> &DatagramTopic {
         match &self.topic {
-            Owner::Controlled(topic) => topic.combined(),
+            Owner::Controlled(topic) => topic,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Owner::Multicast(link) => link.topic().combined(),
+            Owner::Multicast(link) => link.topic(),
         }
+    }
+
+    fn grant(&self) -> (Topic, Rc<Revoker>) {
+        self.topic().combined()
     }
 
     fn sink(&self) -> (candidate_sink::Client, Rc<Sink>) {

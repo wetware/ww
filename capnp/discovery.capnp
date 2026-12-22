@@ -23,3 +23,21 @@ interface CandidateSink @0x903644046d2ae01c {
   # interface generation. No prior datagram is required. Success acknowledges
   # local admission only. A hint confers no identity, membership or execution rights.
 }
+
+using Topic = import "topic.capnp".Topic;
+
+struct Interface @0xf4320f697ef5b254 {
+  # Opaque correlation key within this view. A replacement gets a fresh key.
+  # Only the references confer authority. Both belong to the same generation.
+  generation @0 :UInt64;
+  topic @1 :Topic(Datagram);
+  sink @2 :CandidateSink;
+}
+
+interface Interfaces @0xc8affed2ac097d5a {
+  watch @0 (after :UInt64) -> (revision :UInt64, interfaces :List(Interface));
+  # Zero requests a complete initial snapshot, possibly empty. Older revisions
+  # return the latest snapshot. The current revision waits for a change.
+  # Future revisions fail. Use one outstanding call per view across aliases.
+  # Changes may coalesce. Retirement revokes grants independently of reads.
+}

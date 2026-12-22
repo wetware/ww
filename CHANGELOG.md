@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add `Interfaces.watch` and a bounded Host capability server for discovery
+  snapshots. Retiring a generation revokes its grants independently of
+  snapshot reads. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Add opt-in Linux and macOS interface observation for discovery generations.
   Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
 
