@@ -32,6 +32,8 @@ These five names make up the [first-command API](/docs/reference/api/). The prof
 
 [Lists](/docs/reference/api/#list) preserve playback order. [Maps](/docs/reference/api/#map) keep an inventory of available blocks. See [streams and text](/docs/reference/api/#streams-and-text) for the corresponding operations on incremental input. The R3 library extends the five-entry command profile. Example spellings for the wider inventory remain provisional.
 
+[Shared collections](/docs/reference/api/#shared-collections) let cells work from the same immutable version. See how [a shared map and a shared vector](/docs/explanation/sharing/) describe one recording.
+
 ## What works where
 
 | Environment | What a successful example establishes |
