@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Share exact component checks, process ownership and command I/O between
+  delegated Executors and the authenticated user session. Public `ww run`
+  admission remains unchanged ([#1152](https://github.com/wetware/ww/issues/1152)).
+
 - Use a shared user Terminal client for `ww auth check` and `ww stat`.
   Each invocation opens its own pinned session. Ctrl-C can now cancel the
   initial dial and protocol negotiation. Command admission remains unchanged

@@ -128,7 +128,7 @@ async fn verify_graft_before_stat_and_never_retry_on_retirement() {
             pin,
             ww::keys::to_libp2p(&key).unwrap(),
             std::future::pending(),
-            async move |session| operation.invoke(session).await,
+            async move |session, _| operation.invoke(session).await,
         )
     };
     for op in [Operation::Check, Operation::Stat] {
@@ -161,12 +161,12 @@ impl stat::Server for PendingStat {
 
 // Use a real two-party RPC connection. Track only the client's worker so
 // the assertion checks teardown before the test yields to the LocalSet.
-async fn exercise<T>(
+pub(crate) async fn exercise<T>(
     terminal: Terminal,
     pin: PeerId,
     key: Keypair,
     interrupt: impl Future<Output = std::io::Result<()>>,
-    operation: impl AsyncFnOnce(UserSession<'_>) -> Result<T>,
+    operation: impl AsyncFnOnce(UserSession<'_>, rpc::managed_rpc::ManagedRpcShutdown) -> Result<T>,
 ) -> Result<T> {
     use futures::FutureExt;
     use rpc::local_tasks::LocalTaskScope;
@@ -188,7 +188,10 @@ async fn exercise<T>(
             let scope = LocalTaskScope::enter();
             let vat = rpc::vat_dial::connect(client.compat());
             tokio::pin!(interrupt);
-            let result = run_session(vat, pin, key, interrupt, operation).await;
+            let result = run_session(vat, pin, key, interrupt, async |session| {
+                operation(session, server.shutdown_handle()).await
+            })
+            .await;
             scope.shutdown();
             assert!(scope.wait().now_or_never().is_some(), "unjoined RPC driver");
             timeout(SETUP_TIMEOUT, server)
@@ -239,7 +242,7 @@ async fn session_joins_rpc_before_returning_on_every_exit() {
             pin,
             ww::keys::to_libp2p(&identity).unwrap(),
             interrupt,
-            async move |session| op.invoke(session).await,
+            async move |session, _| op.invoke(session).await,
         )
         .await;
         match expected {
@@ -286,7 +289,7 @@ async fn cancellation_during_policy_lookup_and_denial_never_enter_the_operation(
             pin,
             key,
             interrupt,
-            async |_| panic!("operation ran without a grant"),
+            async |_, _| panic!("operation ran without a grant"),
         )
         .await;
         let expected = if cancel {
@@ -331,7 +334,7 @@ async fn setup_timeout_includes_graft_and_joins_the_driver() {
             pin,
             key,
             std::future::pending(),
-            async |_| panic!("operation ran before graft completed"),
+            async |_, _| panic!("operation ran before graft completed"),
         ),
     )
     .await
@@ -394,7 +397,7 @@ async fn session_outlives_setup_and_keeps_rpc_live_for_interrupted_cleanup() {
         pin,
         key,
         interrupt,
-        async |session| {
+        async |session, _| {
             assert_eq!(session.peer, pin);
             assert!(!session.grant.has_runtime());
             let stat = session.grant.get_stat()?;
