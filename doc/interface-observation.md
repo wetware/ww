@@ -65,3 +65,52 @@ identical replacement, address replacement and index reuse. The unaffected
 owner stays live. A duplicate local address blocks the ambiguous source
 until removal. Cancellation joins all owners and restores the initial
 descriptor count.
+
+## macOS
+
+The [Darwin observer](../src/host/interfaces/watch/darwin.rs) opens one
+nonblocking `PF_SYSTEM / SYSPROTO_EVENT` socket. It requests a 128 KiB
+receive buffer and reads into 8 KiB. It enumerates IPv4 assignments and
+link indices together with `getifaddrs`. The limits apply to records
+retained by the observer. The synchronous OS call can allocate a larger
+temporary result and must return before shutdown completes.
+
+Darwin assigns event IDs before applying socket filters. A gap on a
+link-only socket can represent another event class. Subscribe without a
+filter restriction and track IDs before decoding Apple network events.
+Discard unrelated payloads. Ignore multicast membership changes. Use the
+last accepted name-to-index mapping at detach because a live lookup may
+already fail. An IPv4 deletion invalidates the selected source even if the
+next enumeration reports the same address.
+
+Sample `SIOCGKEVID` after subscription and after draining to `WouldBlock`,
+including on periodic scans. This detects a missing tail even on an idle
+socket. Track at most 64 out-of-order IDs across 32-bit wraparound. If an
+ID is missing, withhold new assignments and drain again. Existing owners
+survive if the hole closes before confirmation. If the same hole persists
+after 100 ms, continuity is uncertain. Retire all owners and enumerate
+again. Exhausting reorder storage also retires all owners. Neither signal
+identifies the missing event's class.
+
+Run the deterministic tests and the optional passive comparison as an
+ordinary macOS user.
+
+```bash
+cargo test --locked -p ww --lib host::interfaces::
+cargo test --locked -p ww --lib host::interfaces::watch::darwin::tests::passive -- --ignored --nocapture
+```
+
+The comparison stalls a second reader with a 1 KiB receive buffer for
+130 seconds. It requires enough ambient events to overflow that buffer.
+It reports aggregate counts only. No test changes macOS network settings.
+The deterministic tests inject Darwin records for startup conflicts,
+identical replacement, detach, index reuse, filtering, delay and loss.
+These tests do not establish completeness on physical links.
+
+## Qualification limits
+
+Neither observer detects a network change that produces no observed
+discontinuity and leaves the same assignments. Wi-Fi roaming, suspend and
+resume ordering, controlled macOS link changes and overlapping physical
+macOS networks still require qualification. No platform-specific Wi-Fi or
+power observer runs here. Reconciliation imposes no generation lifetime.

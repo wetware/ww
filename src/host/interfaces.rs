@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 mod tests;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod watch;
 
 /// The Host selects one local address and its on-link prefix for this generation.

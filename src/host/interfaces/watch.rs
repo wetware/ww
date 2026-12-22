@@ -6,6 +6,10 @@ use tokio::io::unix::AsyncFd;
 use tokio::time::{sleep_until, Instant};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "macos")]
+mod darwin;
+#[cfg(target_os = "macos")]
+use darwin as platform;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

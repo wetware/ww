@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-- Add opt-in Linux interface observation for discovery generations.
+- Add opt-in Linux and macOS interface observation for discovery generations.
   Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
 
 - Add Host interface-generation management for injected observations.
