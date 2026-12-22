@@ -199,7 +199,7 @@ impl Graph {
         Ok(())
     }
 
-    /// Inspect one committed expression, charging the row and its distinct labels.
+    /// Inspect one row in a committed or prepared graph, charging its distinct labels.
     pub fn inspect(&self, id: Row, work: &mut u32) -> Result<RowExpr<'_>, Error> {
         self.check_inspection(id, work)?;
         Ok(self.expression(id))

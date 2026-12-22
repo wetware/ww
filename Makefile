@@ -346,6 +346,20 @@ test-glia-stdlib-installation: $(FHS_COMPONENTS) glia-stage-fixtures
 		--ignored --exact glia_installation::stdlib_installation::signed_sources_follow_the_running_generation \
 		--test-threads=1 --format pretty --color never --show-output
 
+# Disposable local qualification only. Build the ordinary Host separately from
+# the test executable so its dependency features match the native Host recipe.
+.PHONY: glia-dev-package
+glia-dev-package:
+	@test "$$(uname -sm)" = "Darwin arm64" || { echo "requires macOS ARM64" >&2; exit 1; }
+	@set -e; revision=$$(git rev-parse --verify HEAD); \
+		test -z "$$(git status --porcelain)" || { echo "requires a clean checkout" >&2; exit 1; }; \
+		export WW_BUILD_GIT_SHA="$$revision"; \
+		$(MAKE) -j1 host $(FHS_COMPONENTS) glia-stage-fixtures; \
+		test "$$(git rev-parse HEAD)" = "$$revision" && test -z "$$(git status --porcelain)" || exit 1; \
+		WW_GLIA_DEV_HOST="$(abspath $(or $(CARGO_TARGET_DIR),target))/release/ww" WW_TEST_REQUIRE_KUBO=1 \
+		cargo test --locked -p ww --test cli_image_update -- \
+		--ignored --exact glia_development::disposable_package --show-output
+
 .PHONY: test-glia-parser
 test-glia-parser:
 	$(P3_BUILD) --manifest tests/glia/parser/Cargo.toml --artifact glia-parser-probe \
