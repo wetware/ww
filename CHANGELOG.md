@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add opt-in Linux and macOS interface observation for discovery generations.
+  Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Add Host interface-generation management for injected observations.
+  Discontinuities retire affected owners even when addresses and indices
+  repeat. Healthy owners have no time limit. Stock
+  discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Select one complete FHS image for boot and image check. Use `--root-cid`
   or a Stem to select an alternative to the installed image. Apply Composer
   whiteouts through explicit overlays ([#1178](https://github.com/wetware/ww/issues/1178)).

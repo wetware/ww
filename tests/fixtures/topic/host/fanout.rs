@@ -1,4 +1,8 @@
 //! In-memory Topic tests with ordinary P3 Cells.
+mod interfaces_capnp {
+    include!(concat!(env!("OUT_DIR"), "/interfaces_capnp.rs"));
+}
+
 mod confinement;
 mod controls;
 mod datagram;
