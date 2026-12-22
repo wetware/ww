@@ -5,10 +5,11 @@ use anyhow::{ensure, Context, Result};
 use ed25519_dalek::{Signer, SigningKey};
 use release::{
     auth::TrustedKeys,
-    descriptor::{platform_path, Provenance, SOURCE_REPOSITORY},
+    descriptor::{platform_path, Descriptor, Provenance, SOURCE_REPOSITORY},
     package,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -24,7 +25,27 @@ const VALID: &[u8] = include_bytes!("conformance/m1/unit-main.glia");
 const ORIGINAL: &[u8] = b"old\0\xff";
 const ASSEMBLER: &str = "bin/glia/assembler.wasm";
 
-async fn install(home: &Path, kubo: &Kubo, omit_assembler: bool) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Package {
+    Owner,
+    Source,
+    MissingAssembler,
+}
+
+async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descriptor> {
+    let policy = match package {
+        Package::Owner => "target/owner-policy.wasm",
+        Package::Source | Package::MissingAssembler => {
+            let path = "target/glia/source-policy.wasm";
+            let hash = hex::encode(Sha256::digest(fs::read(path)?));
+            ensure!(
+                option_env!("WW_GLIA_SOURCE_POLICY_SHA256") == Some(hash.as_str()),
+                "build the Host with the matching development policy digest"
+            );
+            path
+        }
+    };
+    let omit_assembler = package == Package::MissingAssembler;
     let dir = tempfile::tempdir()?;
     let tree = dir.path().join("tree");
     let spool = dir.path().join("spool");
@@ -44,7 +65,7 @@ async fn install(home: &Path, kubo: &Kubo, omit_assembler: bool) -> Result<()> {
         .as_array_mut()
         .context("missing stock FHS")?;
     for (path, source) in [
-        ("boot/auth.wasm", "target/owner-policy.wasm"),
+        ("boot/auth.wasm", policy),
         ("bin/glia/driver.wasm", "target/glia/command-driver.wasm"),
         ("bin/glia/frontend.wasm", "target/glia/frontend.wasm"),
         (ASSEMBLER, "target/glia/assembler.wasm"),
@@ -106,12 +127,13 @@ async fn install(home: &Path, kubo: &Kubo, omit_assembler: bool) -> Result<()> {
     }
     ensure!(root.join("fhs").join(ASSEMBLER).try_exists()? != omit_assembler);
     eprintln!(
-        "installed {} descriptor {} assembler={}",
+        "{package:?} revision={} package={} descriptor={} Host sha256={}",
+        descriptor.source.revision,
         signed.root(),
         descriptor.cid()?,
-        !omit_assembler
+        hex::encode(descriptor.hosts[0].artifact.sha256)
     );
-    Ok(())
+    Ok(descriptor)
 }
 
 fn cli(home: &Path) -> Command {
@@ -124,16 +146,23 @@ fn cli(home: &Path) -> Command {
     cmd
 }
 
-async fn boot(home: &Path, kubo: &Kubo) -> Result<(Child, String)> {
+async fn boot(
+    home: &Path,
+    kubo: &Kubo,
+    descriptor: &Descriptor,
+    package: Package,
+) -> Result<(Child, String)> {
+    // Only the explicit positive test needs the default CLI port. Never
+    // connect to a pre-existing Host if the disposable Host cannot bind.
+    let listen = if package == Package::Source {
+        "/ip4/127.0.0.1/tcp/2025"
+    } else {
+        "/ip4/127.0.0.1/tcp/0"
+    };
     let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let mut host = cli(home)
         .env("IPFS_API", &kubo.url)
-        .args([
-            "boot",
-            "--listen",
-            "/ip4/127.0.0.1/tcp/0",
-            "--with-http-admin",
-        ])
+        .args(["boot", "--listen", listen, "--with-http-admin"])
         .arg(addr.to_string())
         .spawn()?;
     let http = reqwest::Client::builder().no_proxy().build()?;
@@ -164,6 +193,35 @@ async fn boot(home: &Path, kubo: &Kubo) -> Result<(Child, String)> {
         }
     })
     .await??;
+    ensure!(package != Package::Source || port == "2025");
+    let version: Value = http
+        .get(format!("http://{addr}/version"))
+        .timeout(LIMIT)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    ensure!(version["git_sha"] == descriptor.source.revision && version["kernel_epoch_seq"] == 0);
+    let root = version["kernel_effective_root"]
+        .as_str()
+        .context("effective root")?
+        .parse()?;
+    eprintln!("effective root={root}");
+    let client = ipfs::HttpClient::new(kubo.url.clone());
+    for artifact in descriptor.deployment.artifacts() {
+        let path = artifact
+            .path
+            .strip_prefix("fhs/")
+            .context("signed FHS path")?;
+        let bytes = cell::image::read_verified_path(&client, root, path).await?;
+        artifact.verify(&bytes)?;
+        eprintln!(
+            "{path} bytes={} sha256={}",
+            bytes.len(),
+            hex::encode(artifact.sha256)
+        );
+    }
     let check = timeout(
         LIMIT,
         cli(home).args(["auth", "check", "--port", &port]).output(),
@@ -179,11 +237,14 @@ async fn boot(home: &Path, kubo: &Kubo) -> Result<(Child, String)> {
 
 fn compile(home: &Path, port: &str) -> Command {
     let mut cmd = cli(home);
-    cmd.args(["glia", "compile", "--port", port]);
+    cmd.args(["glia", "compile"]);
+    if port != "2025" {
+        cmd.args(["--port", port]);
+    }
     cmd
 }
 
-fn preserved(home: &Path, result: &Output, reason: &str) -> Result<()> {
+fn preserved(home: &Path, result: &Output, reason: &str, expected: &[u8]) -> Result<()> {
     let message = String::from_utf8_lossy(&result.stderr);
     ensure!(
         result.status.code() == Some(1) && result.stdout.is_empty() && message.contains(reason),
@@ -192,7 +253,7 @@ fn preserved(home: &Path, result: &Output, reason: &str) -> Result<()> {
         result.stdout.len()
     );
     let work = home.join("work");
-    ensure!(fs::read(work.join("hello.wasm"))? == ORIGINAL);
+    ensure!(fs::read(work.join("hello.wasm"))? == expected);
     ensure!(fs::read_dir(work)?.count() == 2, "staging file survived");
     eprintln!("preserved destination on {reason}");
     Ok(())
@@ -208,7 +269,7 @@ async fn file(home: &Path, port: &str) -> Result<Output> {
     .await??)
 }
 
-async fn cancel_input(home: &Path, port: &str) -> Result<()> {
+async fn cancel_input(home: &Path, port: &str, expected: &[u8]) -> Result<()> {
     let (reader, _keep_open) = std::io::pipe()?;
     let mut child = compile(home, port)
         .args(["-o", "hello.wasm"])
@@ -240,66 +301,70 @@ async fn cancel_input(home: &Path, port: &str) -> Result<()> {
     ensure!(unsafe { libc::kill(pid as i32, libc::SIGINT) } == 0);
     let result = timeout(LIMIT, child.wait_with_output()).await??;
     ensure!(flags()? & libc::O_NONBLOCK == 0);
-    preserved(home, &result, "compiler input cancelled")
+    preserved(home, &result, "compiler input cancelled", expected)
 }
 
-async fn setup(omit_assembler: bool) -> Result<(tempfile::TempDir, Kubo)> {
+async fn setup(package: Package) -> Result<(tempfile::TempDir, Kubo, Child, String)> {
     let dir = tempfile::tempdir()?;
     let home = dir.path().canonicalize()?;
     let kubo = Kubo::start().context("set WW_TEST_REQUIRE_KUBO=1")?;
-    install(&home, &kubo, omit_assembler).await?;
+    let descriptor = install(&home, &kubo, package).await?;
     let work = home.join("work");
     fs::create_dir(&work)?;
     fs::write(work.join("hello.glia"), VALID)?;
     fs::write(work.join("hello.wasm"), ORIGINAL)?;
-    Ok((dir, kubo))
+    let (host, port) = boot(&home, &kubo, &descriptor, package).await?;
+    Ok((dir, kubo, host, port))
+}
+
+async fn withheld(package: Package) -> Result<()> {
+    let (dir, _kubo, mut host, port) = setup(package).await?;
+    let home = dir.path().canonicalize()?;
+    let denied = file(&home, &port).await?;
+    preserved(
+        &home,
+        &denied,
+        "session lacks installed source grant",
+        ORIGINAL,
+    )?;
+    ensure!(String::from_utf8_lossy(&denied.stderr).contains("cleanup NotDispatched"));
+    host.kill().await?;
+    preserved(
+        &home,
+        &file(&home, &port).await?,
+        "Host unavailable",
+        ORIGINAL,
+    )
 }
 
 #[tokio::test]
 #[ignore = "requires isolated Kubo, stock FHS, owner-policy and production compiler Cells"]
 async fn owner_without_source_grant() -> Result<()> {
-    // Both installations authenticate. The stock policy withholds the
-    // grant even for the complete package. This alone cannot establish
-    // that an issuing policy checks for a missing tool.
-    for missing in [false, true] {
-        let (dir, kubo) = setup(missing).await?;
-        let home = dir.path().canonicalize()?;
-        let (mut host, port) = boot(&home, &kubo).await?;
-        let denied = file(&home, &port).await?;
-        preserved(&home, &denied, "session lacks installed source grant")?;
-        ensure!(String::from_utf8_lossy(&denied.stderr).contains("cleanup NotDispatched"));
-        if !missing {
-            cancel_input(&home, &port).await?;
-        }
-        host.kill().await?;
-        preserved(&home, &file(&home, &port).await?, "Host unavailable")?;
-    }
-    Ok(())
+    withheld(Package::Owner).await
 }
 
 #[tokio::test]
-#[ignore = "requires a production policy issuing glia.source for this authenticated installation"]
+#[ignore = "requires the paired source policy and Host with a signed incomplete tool inventory"]
+async fn missing_assembler() -> Result<()> {
+    withheld(Package::MissingAssembler).await
+}
+
+#[tokio::test]
+#[ignore = "requires the paired source policy and Host, isolated Kubo and free loopback port 2025"]
 async fn authorized_source() -> Result<()> {
-    let (dir, kubo) = setup(false).await?;
+    let (dir, _kubo, mut host, port) = setup(Package::Source).await?;
     let home = dir.path().canonicalize()?;
-    let (mut host, port) = boot(&home, &kubo).await?;
     let work = home.join("work");
-    fs::write(work.join("hello.glia"), b"let main = (")?;
-    let invalid = file(&home, &port).await?;
-    preserved(&home, &invalid, "source compilation failed")?;
-    let message = String::from_utf8_lossy(&invalid.stderr);
-    ensure!(
-        message.contains("cleanup Confirmed")
-            && !message.contains("exit 0,")
-            && !message.contains("exit unknown,")
-    );
-    fs::write(work.join("hello.glia"), VALID)?;
     let mut old = fs::File::open(work.join("hello.wasm"))?;
+    eprintln!("ww glia compile hello.glia -o hello.wasm");
     let start = Instant::now();
     let result = file(&home, &port).await?;
+    let elapsed = start.elapsed();
     ensure!(
-        result.status.success() && result.stdout.is_empty(),
-        "{}",
+        result.status.success() && result.stdout.is_empty() && result.stderr.is_empty(),
+        "{} stdout={} stderr={}",
+        result.status,
+        result.stdout.len(),
         String::from_utf8_lossy(&result.stderr)
     );
     let bytes = fs::read(work.join("hello.wasm"))?;
@@ -310,16 +375,49 @@ async fn authorized_source() -> Result<()> {
     ensure!(
         bytes.len() <= cell::sched::MAX_COMPONENT_BYTES && wasmparser::Parser::is_component(&bytes)
     );
-    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
-        .validate_all(&bytes)?;
+    use wasmparser::WasmFeatures as Features;
+    let component = wasmparser::Validator::new_with_features(
+        Features::WASM3
+            | Features::COMPONENT_MODEL
+            | Features::CM_ASYNC
+            | Features::CM_ASYNC_STACKFUL
+            | Features::CM_THREADING,
+    )
+    .validate_all(&bytes)?;
+    ensure!(component
+        .component_item_for_export("wasi:cli/run@0.3.0")
+        .is_some());
     eprintln!(
-        "{} bytes {} in {:?}",
+        "installed compilation succeeded bytes={} cid={} sha256={} elapsed={elapsed:?}",
         bytes.len(),
         cell::routing_key::derive(&bytes),
-        start.elapsed()
+        hex::encode(Sha256::digest(&bytes))
     );
+    let warm = Instant::now();
     let stdout = timeout(LIMIT, compile(&home, &port).arg("hello.glia").output()).await??;
-    ensure!(stdout.status.success() && stdout.stdout == bytes);
+    ensure!(
+        stdout.status.success() && stdout.stdout == bytes && stdout.stderr.is_empty(),
+        "binary stdout mismatch: {}",
+        String::from_utf8_lossy(&stdout.stderr)
+    );
+    eprintln!("identical binary stdout elapsed={:?}", warm.elapsed());
+    fs::write(work.join("hello.glia"), b"let main () =")?;
+    let invalid = file(&home, &port).await?;
+    preserved(&home, &invalid, "frontend revision 1 parse Syntax", &bytes)?;
+    let message = String::from_utf8_lossy(&invalid.stderr);
+    ensure!(
+        message.contains("cleanup Confirmed")
+            && message.contains("source compilation failed")
+            && !message.contains("exit 0,")
+            && !message.contains("exit unknown,")
+    );
+    eprintln!("invalid source stderr={message}");
+    cancel_input(&home, &port, &bytes).await?;
     host.kill().await?;
-    Ok(())
+    preserved(
+        &home,
+        &file(&home, &port).await?,
+        "Host unavailable",
+        &bytes,
+    )
 }
