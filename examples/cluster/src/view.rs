@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use crate::table::{Entry, Lease, SecondaryKey, State};
+use crate::table::{Lease, SecondaryKey, State};
 use crate::{
     valid_metadata_key, Error, Member, MAX_HOST_BYTES, MAX_METADATA, MAX_PEER_BYTES,
     MAX_PREDICATES, MAX_ROWS, MAX_STAGES, MAX_VALUE_BYTES,
@@ -12,7 +12,7 @@ use crate::{
 /// peer byte order. Derived Views retain the same revision and consume a view slot.
 pub struct View {
     state: Arc<State>,
-    selected: Option<Vec<Arc<Entry>>>,
+    selected: Option<Vec<Arc<Member>>>,
     visibility: Visibility,
     lease: Lease,
 }
@@ -229,11 +229,11 @@ impl View {
     }
 
     pub fn lookup(&self, peer: &[u8]) -> Option<Row<'_>> {
-        let entry = match &self.selected {
-            Some(entries) => entries.iter().find(|entry| entry.member.peer == peer),
+        let member = match &self.selected {
+            Some(entries) => entries.iter().find(|member| member.peer == peer),
             None => self.state.get(peer),
         };
-        entry.map(|entry| self.row(entry))
+        member.map(|member| self.row(member))
     }
 
     pub fn first(&self) -> Option<Row<'_>> {
@@ -243,7 +243,7 @@ impl View {
     /// Iterate over the selected rows. Each View contains at most MAX_ROWS rows.
     /// Use Limit to select a smaller result.
     pub fn iter(&self) -> impl Iterator<Item = Row<'_>> {
-        self.entries().map(|entry| self.row(entry))
+        self.entries().map(|member| self.row(member))
     }
 
     pub fn derive(&self, operations: &[Operation]) -> Result<Self, Error> {
@@ -265,10 +265,10 @@ impl View {
         for operation in remaining {
             match operation {
                 Operation::Filter(predicates) => {
-                    entries.retain(|entry| predicates.iter().all(|p| p.matches(&entry.member)));
+                    entries.retain(|member| predicates.iter().all(|p| p.matches(member)));
                 }
                 Operation::OrderBy(attribute, direction) => entries.sort_by(|left, right| {
-                    match (attribute.read(&left.member), attribute.read(&right.member)) {
+                    match (attribute.read(left), attribute.read(right)) {
                         (Some(a), Some(b)) if *direction == Direction::Descending => b.cmp(&a),
                         (Some(a), Some(b)) => a.cmp(&b),
                         (a, b) => b.is_some().cmp(&a.is_some()),
@@ -310,7 +310,7 @@ impl View {
             .collect();
         let mut selected = self.selected.clone();
         if let Some(entries) = &mut selected {
-            entries.sort_unstable_by(|a, b| a.member.peer.cmp(&b.member.peer));
+            entries.sort_unstable_by(|a, b| a.peer.cmp(&b.peer));
         }
 
         Ok(Self {
@@ -324,14 +324,14 @@ impl View {
         })
     }
 
-    fn row<'a>(&'a self, entry: &'a Entry) -> Row<'a> {
+    fn row<'a>(&'a self, member: &'a Member) -> Row<'a> {
         Row {
-            member: &entry.member,
+            member,
             visibility: &self.visibility,
         }
     }
 
-    fn entries(&self) -> impl Iterator<Item = &Arc<Entry>> {
+    fn entries(&self) -> impl Iterator<Item = &Arc<Member>> {
         let base = self.selected.is_none().then(|| self.state.entries());
         self.selected
             .iter()
@@ -339,7 +339,7 @@ impl View {
             .chain(base.into_iter().flatten())
     }
 
-    fn candidates(&self, first: Option<&Operation>, limit: Option<usize>) -> Vec<Arc<Entry>> {
+    fn candidates(&self, first: Option<&Operation>, limit: Option<usize>) -> Vec<Arc<Member>> {
         let predicates = match first {
             Some(Operation::Filter(predicates)) => predicates.as_slice(),
             _ => &[],
@@ -384,14 +384,14 @@ impl View {
 }
 
 fn collect_candidates<'a>(
-    entries: impl Iterator<Item = &'a Arc<Entry>>,
+    entries: impl Iterator<Item = &'a Arc<Member>>,
     predicates: &[Predicate],
     limit: Option<usize>,
-) -> Vec<Arc<Entry>> {
+) -> Vec<Arc<Member>> {
     match limit {
         Some(limit) if predicates.is_empty() => entries.take(limit).cloned().collect(),
         Some(limit) => entries
-            .filter(|entry| predicates.iter().all(|p| p.matches(&entry.member)))
+            .filter(|member| predicates.iter().all(|p| p.matches(member)))
             .take(limit)
             .cloned()
             .collect(),
