@@ -1,0 +1,23 @@
+[package]
+name = "membership-qualification"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+allocator-metrics = []
+
+[dependencies]
+ww-cluster-membership = { path = ".." }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cell = { path = "../../../crates/cell" }
+cache = { package = "ww-cache", path = "../../../crates/cache" }
+tokio = { workspace = true, features = ["full"] }
+wasmtime.workspace = true

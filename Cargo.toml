@@ -19,6 +19,7 @@ members = [
     "examples/chess",
     "examples/discovery",
     "examples/cluster",
+    "examples/cluster/qualification",
 ]
 exclude = [
     "std/kernel",        # Default native WASI P3 pid0 guest

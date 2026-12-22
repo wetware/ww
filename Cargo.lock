@@ -4663,6 +4663,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4"
 
 [[package]]
+name = "membership-qualification"
+version = "0.1.0"
+dependencies = [
+ "cell",
+ "tokio",
+ "wasmtime",
+ "wit-bindgen 0.62.0",
+ "ww-cache",
+ "ww-cluster-membership",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
