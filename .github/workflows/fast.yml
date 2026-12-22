@@ -378,6 +378,10 @@ jobs:
         log="$RUNNER_TEMP/topic.log"
         cargo test --locked --manifest-path tests/fixtures/topic/Cargo.toml --lib -- --format pretty --color never | tee "$log"
         make -f Makefile -f tests/fixtures/topic/probe.mk topic-fanout | tee -a "$log"
+        # Select only unprivileged loopback. The veth driver is manual.
+        TOPIC_WASM="$P3_TARGET_DIR/wasm32-wasip3/release/topic_probe.wasm" \
+          cargo test --locked --manifest-path tests/fixtures/topic/host/Cargo.toml --test fanout -- \
+          --ignored --exact datagram::tests::multicast::loopback --format pretty --color never | tee -a "$log"
         for case_name in \
           tests::inherited_dispatch_and_streaming_callbacks \
           tests::method_capture_uses_declaring_interface \
@@ -389,7 +393,15 @@ jobs:
           pressure::lifecycle::lifecycle \
           production::fanout_and_overload \
           production::grants_and_recursive_attenuation \
-          production::lifecycle_and_capacity_recovery
+          production::lifecycle_and_capacity_recovery \
+          datagram::tests::independent_grants_and_source_metadata \
+          datagram::tests::bounded_fanout_and_independent_revocation \
+          datagram::tests::sink_grant_selects_the_generation_independently_of_reception \
+          datagram::tests::same_name_generation_reuse_and_epoch_retirement \
+          datagram::tests::address_eligibility_and_aggregate_limits \
+          datagram::tests::fanout_shares_recording_capacity \
+          datagram::tests::socket_task_cannot_extend_grants_after_owner_drop \
+          datagram::tests::multicast::loopback
         do
           grep -Fxq "test $case_name ... ok" "$log"
         done

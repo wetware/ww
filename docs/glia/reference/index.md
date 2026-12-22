@@ -2,7 +2,21 @@
 
 Look up a name, check what a call can do, or find out why a program was rejected. For a guided introduction, start with [Learn Glia](/docs/tutorials/).
 
+## Expressions
+
+- [Syntax and operators](/docs/reference/syntax/) · Check how an expression groups and when a space changes its meaning.
+- [Bindings and functions](/docs/reference/functions/) · Follow a name through its scope or supply arguments one at a time.
+- [Types and effects](/docs/reference/types/) · Find out what Glia infers and what a pure function may do.
+
+## Sessions and commands
+
+- [Shell](/docs/reference/shell/) · See what the shell remembers after a successful submission or a failed check.
+- [Commands and compiler](/docs/reference/commands/) · Run a source file, connect streams or build a reusable component.
+- [Diagnostics](/docs/reference/diagnostics/) · Tell a syntax error from a type error, an unsupported feature or a missing grant.
+
 ## Standard library
+
+- [API reference](/docs/reference/api/) · Look up byte conversions and I/O or explore the proposed list and map operations.
 
 | Name | Use |
 | --- | --- |
@@ -17,18 +31,6 @@ These five names make up the [first-command API](/docs/reference/api/). The prof
 ## Collections preview
 
 [Lists](/docs/reference/api/#list) preserve playback order. [Maps](/docs/reference/api/#map) keep an inventory of available blocks. These proposed APIs are outside the first-command profile.
-
-## Expressions
-
-- [Syntax and operators](/docs/reference/syntax/) covers identifiers, parentheses, pairs, precedence and integer limits.
-- [Bindings and functions](/docs/reference/functions/) covers scope, callbacks, partial application and evaluation order.
-- [Types and effects](/docs/reference/types/) covers inference, generalization, `perform`, `!pure` and authority.
-
-## Sessions and commands
-
-- [Commands and compiler](/docs/reference/commands/) covers `main`, streams, compilation and process status.
-- [Shell](/docs/reference/shell/) covers persistent bindings, failed phrases and the worker example.
-- [Diagnostics](/docs/reference/diagnostics/) distinguishes syntax errors, type errors, unsupported features and missing grants.
 
 ## What works where
 

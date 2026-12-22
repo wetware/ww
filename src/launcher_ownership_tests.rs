@@ -130,7 +130,8 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
     }
 
     struct LoginPolicy {
-        owner: UserId,
+        users: [(u8, UserId); 3],
+        staged: tokio::sync::Barrier,
         image: Option<Vec<u8>>,
     }
 
@@ -145,11 +146,14 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
             params: auth_policy::AuthorizeParams,
             mut results: auth_policy::AuthorizeResults,
         ) -> capnp::Result<()> {
-            let credential = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
-            assert_eq!(
-                params.get()?.get_verifying_key()?,
-                credential.verifying_key().as_bytes()
-            );
+            let key = params.get()?.get_verifying_key()?;
+            let Some((_, owner)) = self.users.iter().find(|(seed, _)| {
+                let credential = ed25519_dalek::SigningKey::from_bytes(&[*seed; 32]);
+                key == credential.verifying_key().as_bytes()
+            }) else {
+                results.get().init_decision().set_denied(());
+                return Ok(());
+            };
             let offer = params.get()?.get_execution()?;
             let session = match &self.image {
                 Some(image) => Session::Bound(request_image(&offer, image).await),
@@ -158,11 +162,10 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
                     Session::General(reply.get()?.get_runtime()?)
                 }
             };
+            // All three attempts must have live grants before any can commit.
+            self.staged.wait().await;
             let mut grant = results.get().init_decision().init_granted();
-            grant
-                .reborrow()
-                .init_user_id()
-                .set_bytes(&self.owner.to_bytes());
+            grant.reborrow().init_user_id().set_bytes(&owner.to_bytes());
             grant.set_session(capnp_rpc::new_client(session));
             Ok(())
         }
@@ -196,9 +199,12 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
             let (epoch, receiver) = tokio::sync::watch::channel(Epoch::zero());
             let host = host();
             let bytes = wat::parse_str(COMMAND).unwrap();
-            // The same credential signs in after replacement. Only the new
-            // policy's UserId can identify the next launch.
-            for (owner, image) in [(user(1), None), (user(2), Some(bytes.clone()))] {
+            let (alice, bob) = (user(1), user(2));
+            // Replacement rotates Alice's key 4 to 6 and reassigns key 3 to Bob.
+            for (users, image, denied) in [
+                ([(3, alice), (4, alice), (5, bob)], None, 6),
+                ([(3, bob), (6, alice), (5, bob)], Some(bytes.clone()), 4),
+            ] {
                 let guard = EpochGuard {
                     issued_seq: receiver.borrow().seq,
                     receiver: receiver.clone(),
@@ -223,40 +229,193 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
                 );
                 let general = image.is_none();
                 let registration = RegisteredPolicy {
-                    policy: capnp_rpc::new_client(LoginPolicy { owner, image }),
+                    policy: capnp_rpc::new_client(LoginPolicy {
+                        users,
+                        staged: tokio::sync::Barrier::new(users.len()),
+                        image,
+                    }),
                     issuer: Some(Rc::new(factory)),
+                };
+                let login = |seed| {
+                    let terminal: auth_capnp::terminal::Client<membrane::Owned> =
+                        capnp_rpc::new_client(
+                            TerminalServer::with_registered_policy(
+                                host,
+                                guard.clone(),
+                                registration.clone(),
+                            )
+                            .single_use(),
+                        );
+                    let mut request = terminal.login_request();
+                    let key = Keypair::ed25519_from_bytes([seed; 32]).unwrap();
+                    request
+                        .get()
+                        .set_signer(authority::user_terminal_signer(&host, key));
+                    request.send().promise
+                };
+                let rejected = login(denied).await?;
+                assert_eq!(
+                    rejected.get()?.get_status()?,
+                    auth_capnp::LoginStatus::Denied
+                );
+                assert!(!rejected.get()?.has_session());
+
+                let replies =
+                    futures::future::try_join_all(users.map(|(seed, _)| login(seed))).await?;
+                let mut views = Vec::new();
+                // The observer tracks one handoff at a time. Keep both
+                // original and delegated grants alive until retirement.
+                for (reply, (_, owner)) in replies.iter().zip(users) {
+                    let result = reply.get()?;
+                    assert_eq!(result.get_status()?, auth_capnp::LoginStatus::Granted);
+                    let session = result.get_session()?;
+                    let reply = session.graft_request().send().promise.await?;
+                    let grant = reply.get()?;
+                    assert_eq!(grant.has_runtime(), general);
+                    let executor = if general {
+                        load(&grant.get_runtime()?, &bytes).await
+                    } else {
+                        authority::get_extra(&grant.get_extras()?, "image")?
+                    };
+                    let delegated = super::compat_tests::connect(executor.client.clone());
+                    let view = derive(&delegated, Some(u64::MAX), None).await?;
+                    let claimed = if owner == alice { bob } else { alice };
+                    let (process, observed) = launch(&view, &guard, claimed).await;
+                    assert_eq!(observed.owner, Some(owner));
+                    assert_eq!(exit_code(process).await, 0);
+                    assert_eq!(
+                        observed.at_cleanup.await.unwrap(),
+                        (observed.instance_id, Some(owner), None)
+                    );
+                    views.extend([executor, view]);
+                }
+
+                epoch.send_modify(|e| e.seq += 1);
+                for view in views {
+                    let error = derive(&view, None, None).await.err().unwrap();
+                    assert_eq!(
+                        authority::call_failure_code(&error),
+                        Some(authority::CallFailureCode::StaleEpoch)
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await
+}
+
+// Observe the actual owner Cell's decisions inside the launcher. Neither
+// administrative ownership nor the offer is visible to the login client.
+#[tokio::test]
+#[ignore = "requires make owner-policy"]
+async fn owner_runtime_is_per_login_and_retires_with_the_epoch() -> capnp::Result<()> {
+    use authority::{auth_capnp, RegisteredPolicy, TerminalServer};
+    use libp2p::identity::Keypair;
+    use system_capnp::{auth_policy, membrane, stat};
+
+    struct Bootstrap(libp2p::PeerId);
+    impl stat::Server for Bootstrap {}
+    impl authority::GraftBuilder for Bootstrap {
+        fn build(
+            &self,
+            _: &EpochGuard,
+            mut result: membrane::graft_results::Builder<'_>,
+        ) -> capnp::Result<()> {
+            result.set_peer_id(&self.0.to_bytes());
+            result.set_stat(capnp_rpc::new_client(Bootstrap(self.0)));
+            Ok(())
+        }
+    }
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let key = Keypair::ed25519_from_bytes([1; 32]).unwrap();
+            let host = key.public().to_peer_id();
+            let (engine, _publisher) = runtime_engine().unwrap();
+            let (epoch, receiver) = tokio::sync::watch::channel(Epoch::zero());
+            let guard = EpochGuard {
+                issued_seq: 0,
+                receiver,
+            };
+            let root = create_runtime_client(
+                false,
+                guard.clone(),
+                engine.clone(),
+                None,
+                CachePolicy::Shared,
+                crate::services::test_filesystem_resources(),
+            );
+            let wasm = std::fs::read("target/owner-policy.wasm").expect("make owner-policy");
+            let executor = load(&root, &wasm).await;
+            let bootstrap = capnp_rpc::new_client(authority::MembraneServer::new(
+                guard.receiver.clone(),
+                Bootstrap(host),
+            ));
+            let process = spawn(&executor, &bootstrap, Policy::Omitted, false).await?;
+            let export = process.bootstrap_request().send().promise.await?;
+            let policy: auth_policy::Client = export.get()?.get_cap().get_as_capability()?;
+            let bytes = wat::parse_str(COMMAND).unwrap();
+            let mut sessions = Vec::new();
+
+            // Distinct ceilings expose accidental reuse of either login's Runtime.
+            for (lifetime, expected_exit) in [(None, 0), (Some(0), 1)] {
+                let issuer = ExecutionFactory::new(
+                    false,
+                    guard.clone(),
+                    engine.clone(),
+                    None,
+                    CachePolicy::Shared,
+                    crate::services::test_filesystem_resources(),
+                    None,
+                    OutboundRegistry::default(),
+                    ExecutionCeiling::general(FuelLimits {
+                        lifetime,
+                        ..Default::default()
+                    }),
+                );
+                let registration = RegisteredPolicy {
+                    policy: policy.clone(),
+                    issuer: Some(std::rc::Rc::new(issuer)),
                 };
                 let terminal: auth_capnp::terminal::Client<membrane::Owned> = capnp_rpc::new_client(
                     TerminalServer::with_registered_policy(host, guard.clone(), registration)
                         .single_use(),
                 );
                 let mut login = terminal.login_request();
-                let key = Keypair::ed25519_from_bytes([3; 32]).unwrap();
                 login
                     .get()
-                    .set_signer(authority::user_terminal_signer(&host, key));
+                    .set_signer(authority::user_terminal_signer(&host, key.clone()));
                 let reply = login.send().promise.await?;
-                let result = reply.get()?;
-                assert_eq!(result.get_status()?, auth_capnp::LoginStatus::Granted);
-                let session = result.get_session()?;
-                let reply = session.graft_request().send().promise.await?;
-                let grant = reply.get()?;
-                assert_eq!(grant.has_runtime(), general);
-                let executor = if general {
-                    load(&grant.get_runtime()?, &bytes).await
-                } else {
-                    authority::get_extra(&grant.get_extras()?, "image")?
-                };
-                let (process, observed) = launch(&executor, &guard, user(3)).await;
-                assert_eq!(observed.owner, Some(owner));
-                assert_eq!(exit_code(process).await, 0);
+                assert_eq!(reply.get()?.get_status()?, auth_capnp::LoginStatus::Granted);
+                sessions.push((reply.get()?.get_session()?, expected_exit));
+            }
 
-                epoch.send_modify(|e| e.seq += 1);
-                let error = derive(&executor, None, None).await.err().unwrap();
-                assert_eq!(
-                    authority::call_failure_code(&error),
-                    Some(authority::CallFailureCode::StaleEpoch)
-                );
+            // Graft after both logins so a shared mutable session would fail.
+            let mut retained = Vec::new();
+            for (session, expected_exit) in sessions {
+                let graft = session.graft_request().send().promise.await?;
+                let runtime = graft.get()?.get_runtime()?;
+                let loaded = load(&runtime, &bytes).await;
+                let limited = derive(&loaded, Some(1_000_000), None).await?;
+                let (child, observed) = launch(&limited, &guard, user(2)).await;
+                assert_eq!(observed.owner, Some(user(1)));
+                assert_eq!(exit_code(child).await, expected_exit);
+                retained.push((session, runtime, limited));
+            }
+            epoch.send_modify(|current| current.seq += 1);
+            for (session, runtime, executor) in retained {
+                let mut request = runtime.load_request();
+                request.get().set_wasm(&bytes);
+                for error in [
+                    session.graft_request().send().promise.await.err(),
+                    request.send().promise.await.err(),
+                    derive(&executor, None, None).await.err(),
+                ] {
+                    assert_eq!(
+                        authority::call_failure_code(&error.expect("grant survived retirement")),
+                        Some(authority::CallFailureCode::StaleEpoch)
+                    );
+                }
             }
             Ok(())
         })

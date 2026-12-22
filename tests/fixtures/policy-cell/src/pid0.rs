@@ -138,7 +138,8 @@ async fn install(root: membrane::Client) -> capnp::Result<Option<process::Client
     let mut args = spawn.get().init_args(3 + u32::from(image.is_some()));
     args.set(0, "policy");
     args.set(1, users.as_str());
-    args.set(2, mode);
+    // Keep the policy decision identical across the two general boots.
+    args.set(2, if mode == "limited" { "general" } else { mode });
     if let Some((_, bytes)) = image {
         args.set(3, bytes);
     }
@@ -148,8 +149,12 @@ async fn install(root: membrane::Client) -> capnp::Result<Option<process::Client
     let policy: policy_service::Client = bootstrap.get()?.get_cap().get_as_capability()?;
     let mut install = registrar.install_request();
     install.get().set_policy(policy.clone());
-    if mode == "general" {
-        install.get().init_execution().set_general(());
+    if matches!(mode, "general" | "limited" | "shared") {
+        let mut ceiling = install.get().init_execution();
+        ceiling.set_general(());
+        if mode == "limited" {
+            ceiling.init_lifetime().set_restrict_to(1);
+        }
     } else if let Some((cid, _)) = image {
         install.get().init_execution().init_images(1).set(0, cid);
     }

@@ -84,6 +84,8 @@ where
 #[cfg(target_arch = "wasm32")]
 mod access;
 #[cfg(target_arch = "wasm32")]
+mod datagram;
+#[cfg(target_arch = "wasm32")]
 mod fanout;
 #[cfg(target_arch = "wasm32")]
 mod lifecycle;
@@ -105,6 +107,7 @@ mod cell {
                 if let Some(role) = std::env::args().nth(1) {
                     match role.as_str() {
                         "publisher" | "payload" | "frame" => fanout::run(membrane, &role).await?,
+                        "datagram" => datagram::run(membrane).await?,
                         "lifecycle" => lifecycle::run(membrane).await?,
                         "pressure" => pressure::run(membrane).await?,
                         role if role.starts_with("prod-") => {

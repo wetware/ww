@@ -61,6 +61,15 @@ pub mod http_capnp {
     clippy::extra_unused_type_parameters,
     clippy::match_single_binding
 )]
+pub mod discovery_capnp {
+    include!(concat!(env!("OUT_DIR"), "/discovery_capnp.rs"));
+}
+
+#[allow(
+    dead_code,
+    clippy::extra_unused_type_parameters,
+    clippy::match_single_binding
+)]
 pub mod topic_capnp {
     include!(concat!(env!("OUT_DIR"), "/topic_capnp.rs"));
 }

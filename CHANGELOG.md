@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add a bounded in-memory `Topic(Datagram)` adapter with independent
+  ingress and egress limits. Only the Host supplies receive metadata.
+  Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Add shared native and guest bindings for IPv4 `SocketAddress`, `Datagram`
+  and `CandidateSink`. The P3 fixture uses the shared schema. Stock discovery
+  remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Propose `0.2.1` for fresh installations. Release descriptor schema 2 signs
   the FHS file inventory, including the bundled `welcome` command. The installer
   requires an independently pinned schema 2 verifier.
@@ -16,7 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The user Terminal binds staged Runtime and image-bound Executor grants
   to the policy's validated `UserId` only when login commits. Cancellation,
   disconnect, deadlines and generation retirement discard pending grants.
-  Stock PID0 omits the ceiling and keeps issuance disabled
+  Stock PID0 registers a general ceiling for each selected policy within
+  Host limits. Review replacement policies before explicit migration
   ([#925](https://github.com/wetware/ww/issues/925),
   [#926](https://github.com/wetware/ww/issues/926)).
 
@@ -27,7 +36,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Add a personal owner policy for explicit development mounts. Stock PID0
   can admit the Host principal through the user Terminal using the existing
-  identity. The session omits node signing, registration and execution.
+  identity. Each owner login receives a user-bound Runtime under stock
+  PID0. Node signing, registration and issuance remain private. Existing
+  installations require explicit migration ([#1151](https://github.com/wetware/ww/issues/1151)).
 
 - Require PID0 to register a policy before the Host reports readiness when
   the effective FHS contains `/boot/auth.wasm`. The Host then gates the
@@ -250,6 +261,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   deletions before merging the layer payload and produces a compact UnixFS
   root ([#1178](https://github.com/wetware/ww/issues/1178)).
 
+- Add regression tests for execution ownership across concurrent logins,
+  credential replacement and delegated Executors. The tests also check
+  fuel limits, login cancellation and policy generation replacement
+  ([#926](https://github.com/wetware/ww/issues/926)).
+
 - Add `ww auth check` and `ww stat` for the local user Terminal. Each command
   pins the Host from `~/.ww/identity` and authenticates once. `ww stat`
   requires the policy to grant `Stat`
@@ -303,6 +319,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add interface-bound IPv4 TCP dialing to the Host. Retiring a generation
   cancels pending attempts through connection admission. Ordinary dials
   to the same peer can use independent routes. Discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Qualify experimental `Topic(Datagram)` and `CandidateSink` grants with
+  ordinary Rust P3 Cells. The fixture tests IPv4 multicast on loopback and
+  overlapping Linux links. Stock discovery remains inactive
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 
 - Add `AuthPolicy.authorize` and a typed `UserId` to the Cap’n Proto schema.

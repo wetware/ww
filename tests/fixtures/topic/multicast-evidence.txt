@@ -1,0 +1,99 @@
+Checkpoint 2B | IPv4 multicast | ARM64
+Rust 1.99.1 | wasm-tools 1.258.0 | Docker Engine 29.8.2
+Cap'n Proto 1.1.0 (Linux) and 1.6.1 (macOS)
+Linux Host build in rust:1.99.1-bookworm, Debian 13 runtime with iproute2
+Peer observers in python:3.13-slim-trixie
+P3 component SHA-256 d9713b981a9e3157f8042b3e93dda81e1a44564599fd055a1beb34afd6164dc6
+
+Linux isolated veth runs | raw stdout SHA-256
+1 PASS  68089d7efc48fc1f218e3141b0cbe9ebca5210e164c27d5d40d297c7a110a7a9
+2 PASS  c35aaa58ca83dd5af867181c84640610a389c043bdf67b51cd7bb6875a3cbe8e
+3 PASS  4f8a55ba61d46f95d89818f458ed6991ff4017521b94ffdbd78cbd72e0cc9e8b
+
+Linux overlap run 1 | trailing whitespace removed
+Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64 GNU/Linux
+READY
+READY
+192.0.2.0/24 dev pathb scope link src 192.0.2.2 metric 10
+192.0.2.0/24 dev patha scope link src 192.0.2.1 metric 200
+
+running 1 test
+JOIN index=2 source=192.0.2.1:57143 group=228.8.8.8:8822 ttl=1
+JOIN index=3 source=192.0.2.2:44641 group=228.8.8.8:8822 ttl=1
+STEP initial
+MEMBERSHIP patha 228.8.8.8 True
+MEMBERSHIP pathb 228.8.8.8 True
+WIRE ('192.0.2.1', 57143) ('228.8.8.8', 8822) ifindex 2 ttl 1 b'test'
+WIRE ('192.0.2.1', 57143) ('228.8.8.8', 8822) ifindex 2 ttl 1 b'test'
+WIRE ('192.0.2.2', 44641) ('228.8.8.8', 8822) ifindex 2 ttl 1 b'test'
+RX index=None source=Some(192.0.2.22:49001) destination=None truncated=true admitted=false
+RX index=Some(2) source=Some(192.0.2.22:49001) destination=Some(228.8.8.8:8822) truncated=false admitted=true
+PASS independent listeners received other group, other port and same-port unicast
+RX index=Some(3) source=Some(192.0.2.22:49001) destination=Some(228.8.8.8:8822) truncated=false admitted=true
+PASS source metadata and independent nominations on A and B
+STEP two
+RX index=Some(2) source=Some(192.0.2.22:49001) destination=Some(228.8.8.8:8822) truncated=false admitted=true
+STEP three
+RX index=Some(2) source=Some(192.0.2.22:49001) destination=Some(228.8.8.8:8822) truncated=false admitted=true
+STEP four
+RX index=Some(2) source=Some(192.0.2.22:49001) destination=Some(228.8.8.8:8822) truncated=false admitted=true
+STEP five
+RX index=Some(2) source=Some(192.0.2.22:49001) destination=Some(228.8.8.8:8822) truncated=false admitted=true
+PASS slow=[1,3,4] fast=[1,2,3,4,5] sink revoked and slow cancelled
+CLOSED index=2 local=192.0.2.1
+STEP replace
+MEMBERSHIP patha 228.8.8.8 False
+MEMBERSHIP pathb 228.8.8.8 True
+JOIN index=2 source=192.0.2.3:51952 group=228.8.8.8:8822 ttl=1
+STEP replaced
+WIRE ('192.0.2.3', 51952) ('228.8.8.8', 8822) ifindex 2 ttl 1 b'test'
+RX index=Some(2) source=Some(192.0.2.22:49002) destination=Some(228.8.8.8:8822) truncated=false admitted=true
+STEP delete
+CLOSED index=2 local=192.0.2.3
+STEP reuse
+WIRE ('192.0.2.2', 44641) ('228.8.8.8', 8822) ifindex 2 ttl 1 b'survivor'
+READY
+JOIN index=2 source=192.0.2.3:44373 group=228.8.8.8:8822 ttl=1
+STEP fresh
+WIRE ('192.0.2.3', 44373) ('228.8.8.8', 8822) ifindex 2 ttl 1 b'test'
+RX index=Some(2) source=Some(192.0.2.22:49001) destination=Some(228.8.8.8:8822) truncated=false admitted=true
+PASS replacement and reuse index=2 records=3
+STEP epoch
+RX index=Some(2) source=Some(192.0.2.22:49001) destination=Some(228.8.8.8:8822) truncated=false admitted=true
+RX index=Some(3) source=Some(192.0.2.22:49001) destination=Some(228.8.8.8:8822) truncated=false admitted=true
+STEP queued
+RX index=Some(2) source=Some(192.0.2.22:49001) destination=Some(228.8.8.8:8822) truncated=false admitted=true
+RX index=Some(3) source=Some(192.0.2.22:49001) destination=Some(228.8.8.8:8822) truncated=false admitted=true
+CLOSED index=3 local=192.0.2.2
+CLOSED index=2 local=192.0.2.3
+PASS epoch retired two blocked callbacks and two queued messages
+STEP closed
+MEMBERSHIP patha 228.8.8.8 False
+MEMBERSHIP pathb 228.8.8.8 False
+CLEAN no UDP sockets in the hub namespace
+test datagram::tests::multicast::linux::overlap ... ok
+PASS isolated P3 multicast and socket cleanup
+
+Linux loopback
+running 1 test
+JOIN index=1 source=127.0.0.1:42488 group=239.1.2.3:44000 ttl=1
+RX index=Some(1) source=Some(127.0.0.1:42488) destination=Some(239.1.2.3:44000) truncated=false admitted=true
+RX index=Some(1) source=Some(127.0.0.1:42488) destination=Some(239.1.2.3:44000) truncated=false admitted=true
+CLOSED index=1 local=127.0.0.1
+JOIN index=1 source=127.0.0.1:48480 group=239.1.2.3:44000 ttl=1
+CLOSED index=1 local=127.0.0.1
+test datagram::tests::multicast::loopback ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 1.66s
+
+macOS 27.2.1 loopback
+running 1 test
+JOIN index=1 source=127.0.0.1:54829 group=239.1.2.3:44000 ttl=1
+RX index=Some(1) source=Some(127.0.0.1:54829) destination=Some(239.1.2.3:44000) truncated=false admitted=true
+RX index=Some(1) source=Some(127.0.0.1:54829) destination=Some(239.1.2.3:44000) truncated=false admitted=true
+CLOSED index=1 local=127.0.0.1
+JOIN index=1 source=127.0.0.1:50584 group=239.1.2.3:44000 ttl=1
+CLOSED index=1 local=127.0.0.1
+test datagram::tests::multicast::loopback ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.84s

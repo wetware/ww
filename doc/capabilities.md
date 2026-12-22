@@ -100,6 +100,47 @@ Each handle exposes only these operations on its own registration, even
 when the parent grant permits publication. The subscriber separately
 supplies a callback restricted to `Consumer.consume`.
 
+### Datagram delivery
+
+[`discovery.capnp`](../capnp/discovery.capnp) defines the receive type for
+`Topic(Datagram)`. A publisher supplies only bytes. The Host supplies the
+observed UDP source and payload to each consumer. `SocketAddress.ipv4`
+stores the first octet in the high byte. For example, `192.0.2.22` encodes
+as `0xc0000216`.
+
+[`rpc::topic::datagram::DatagramTopic`](../crates/rpc/src/topic/datagram.rs)
+runs on a Tokio `LocalSet`. A trusted owner fixes the destination and
+issues publish-only, subscribe-only or combined grants. Only the Host
+holds a `DatagramPort`. The Host must validate the interface, source,
+destination and truncation before calling `observe`.
+
+| Path | Admission and delivery |
+| --- | --- |
+| Host to Cell | A private `InMemoryTopic` publisher admits one frame per observation. Each registration charges six source bytes plus the payload. Overload evicts the oldest queued frames. |
+| Cell to Host | `publish` admits raw bytes to one FIFO shared by the scope's publishers. Reject excess bytes or messages without evicting accepted publications. The Host drains the FIFO with `recv` or `try_recv`. |
+
+`DatagramLimits` sets the raw payload limit in both directions. Each
+direction has its own fixed one-second admission window across all grants.
+A one-second interval crossing a boundary can admit twice the configured
+rate. A full outbox rejects calls before charging the rate. Empty
+publications still consume a slot. The adapter opens no sockets.
+
+Grant revocation ends that grant's subscriptions and rejects new calls.
+Accepted egress belongs to the scope. Owner release stops admission and
+requests cancellation. A tracked task discards pending egress on epoch
+retirement or executor shutdown and wakes waiting readers. Await
+`DatagramTopic::shutdown` to join that task and the delivery workers.
+The limits cover application queues and registrations. A dequeued
+publication belongs to the Host. RPC, allocator and Wasm memory are
+outside these limits.
+
+A separate `CandidateSink` grant accepts a binary PeerID and proposed TCP
+destination without requiring a previous datagram. The sink fixes the
+interface generation. Acknowledgement means local admission only. A
+nomination establishes no authenticated identity, membership or execution
+authority. Only the [experimental fixture](../tests/fixtures/topic/datagram.md)
+currently supplies these grants.
+
 ### Publication
 
 `Publisher.publish(msg :Data) -> ()` acknowledges admission only. A Topic
@@ -335,9 +376,9 @@ The [native factory](../src/launcher_issuance.rs) and
 execution grants. The [registrar](../src/kernel/registration.rs) accepts
 the optional ceiling in [registration.capnp](../src/kernel/registration.capnp).
 The Host currently permits the same images and default fuel limits as
-PID0's root Runtime. Stock PID0 omits the ceiling. The [test PID0 and Rust
-policy](../tests/fixtures/policy-cell/README.md#test-pid0-capability-graph)
-exercise both enabled modes through the reserved user Terminal.
+PID0's root Runtime. Stock PID0 registers `general` and inherits both Host
+fuel limits. The [test PID0 and Rust policy](../tests/fixtures/policy-cell/README.md#test-pid0-capability-graph)
+also exercise an image-only ceiling through the reserved user Terminal.
 
 Only the trusted policy receives the offer in [system.capnp](../capnp/system.capnp).
 Keep the offer private. A policy can retain or wrap issued capabilities.
@@ -448,10 +489,20 @@ compares it with the Host `peerId` supplied by PID0. Only a match yields
 the canonical `UserId` and an owner session. The client's ephemeral transport
 PeerID plays no role in the decision. No enrollment file is required.
 
-The session carries Host peer metadata, `Stat`, available networking and
-routing capabilities, and `Authority.guard`. The policy omits `Identity`,
-`Runtime` and all extras, including registration and execution capabilities.
-Keep the persistent identity outside the image and all mounts.
+Each successful authorization creates a fresh session with Host peer
+metadata, `Stat`, available networking and routing capabilities, and
+`Authority.guard`. After matching the owner, the policy awaits
+`ExecutionOffer.runtime` and adds the result to that session's `runtime`
+field. Terminal binds the Runtime to the owner's `UserId` at login commitment.
+Without an offer the session omits Runtime. A failed request fails login.
+The session omits `Identity` and all extras. Keep the persistent identity
+outside the image and all mounts.
+
+Existing installations require explicit migration. Before activating this
+kernel, review any selected `/boot/auth.wasm` for how it handles execution
+offers. Selecting the new owner policy with this kernel grants the Host
+principal general execution. Preserve operator policies and existing keys.
+Legacy command grants do not enroll users or authorize migration.
 
 #### Stock delegation
 
@@ -472,12 +523,12 @@ different grant.
 | `runtime` | Withheld. PID0 alone uses the root Runtime to load the policy. |
 | `extras` | Withheld, including `auth.register`. |
 
-PID0 retains its root `Membrane` and the policy `Process`. The policy receives
-no Executor. Only the configured command recipient can obtain the command
-Executor through its separate service. Stream and HTTP listeners require a
-separately supplied Executor. A custom PID0 can enable
-[user-bound execution grants](#native-execution-issuance-contract).
-The policy chooses which capabilities to expose in each session.
+PID0 retains its root `Membrane` and the policy `Process`. The policy bootstrap
+contains no Executor. At generation activation, a replacement `/boot/auth.wasm`
+inherits the same distribution ceiling. Only the selected policy receives the
+private [execution offer](#native-execution-issuance-contract) during verified
+authorization. The policy can withhold execution, request narrower grants or
+deny the Host principal. The command service retains independent admission.
 
 A holder of `Identity` can call `Identity.signer` for any nonempty domain,
 including Terminal challenges. A policy holding that capability could
@@ -668,6 +719,7 @@ Schema definitions live in `capnp/`:
 - **`auth.capnp`** — Terminal, Signer, Identity, Authority policy constructor
 - **`routing.capnp`** — independent Kademlia provider `Finder` and `Announcer`
 - **`http.capnp`** — HttpClient
+- **`discovery.capnp`** — SocketAddress, Datagram, CandidateSink
 - **`topic.capnp`** — Topic, Publisher, Subscriber, Consumer, Subscription, Payload
 
 Epoch lifecycle state is host-owned in `authority::Epoch`
