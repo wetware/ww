@@ -404,7 +404,12 @@ async fn cancellation_and_disconnect_discard_pending_issuance() {
     use system_capnp::execution_offer;
     use tokio::sync::{mpsc, oneshot};
 
-    type Staged = (oneshot::Receiver<authority::UserId>, Rc<Cell<bool>>);
+    #[derive(Default)]
+    struct Reply {
+        ready: Cell<bool>,
+        waker: Cell<Option<std::task::Waker>>,
+    }
+    type Staged = (oneshot::Receiver<authority::UserId>, Rc<Reply>);
     struct Issuer(EpochGuard, mpsc::UnboundedSender<Staged>);
     struct Offer(PendingExecution, mpsc::UnboundedSender<Staged>);
     impl ExecutionIssuer for Issuer {
@@ -424,12 +429,13 @@ async fn cancellation_and_disconnect_discard_pending_issuance() {
             self.0.stage(move |user| {
                 let _ = activate.send(user);
             })?;
-            let ready = Rc::new(Cell::new(false));
-            self.1.send((activated, ready.clone())).unwrap();
-            std::future::poll_fn(|_| {
-                if ready.get() {
+            let reply = Rc::new(Reply::default());
+            self.1.send((activated, reply.clone())).unwrap();
+            std::future::poll_fn(|cx| {
+                if reply.ready.get() {
                     Poll::Ready(Ok(()))
                 } else {
+                    reply.waker.set(Some(cx.waker().clone()));
                     Poll::Pending
                 }
             })
@@ -468,17 +474,20 @@ async fn cancellation_and_disconnect_discard_pending_issuance() {
             .unwrap();
             gate.kernel_ready().unwrap();
             let protocol = libp2p::StreamProtocol::new(crate::user_terminal::PROTOCOL);
-            let (mut driver, terminal) = open_terminal(&mut dial, peer, protocol).await;
-            for (disconnect, ready_on_cancel) in [(false, false), (false, true), (true, false)] {
+            let start = |terminal: &Terminal| {
                 let mut request = terminal.login_request();
                 request
                     .get()
                     .set_signer(authority::user_terminal_signer(&peer, credential.clone()));
-                let response = request.send().promise;
-                let (activated, ready) = attempts.recv().await.unwrap();
+                request.send().promise
+            };
+            let (mut driver, terminal) = open_terminal(&mut dial, peer, protocol.clone()).await;
+            for (disconnect, ready_on_cancel) in [(false, false), (false, true), (true, false)] {
+                let response = start(&terminal);
+                let (activated, reply) = attempts.recv().await.unwrap();
                 // Do not wake the policy. The incoming Finish schedules the
                 // next poll, which may find a ready policy and cancellation.
-                ready.set(ready_on_cancel);
+                reply.ready.set(ready_on_cancel);
                 if disconnect {
                     // Keep the response alive until the peer has disconnected.
                     let _ = driver.shutdown_and_join().await.unwrap();
@@ -492,6 +501,27 @@ async fn cancellation_and_disconnect_discard_pending_issuance() {
                     "activated on cancellation (ready = {ready_on_cancel})"
                 );
             }
+
+            // Finish for the first question must leave the second question
+            // eligible to commit on the same single-use Terminal.
+            let (mut driver, terminal) = open_terminal(&mut dial, peer, protocol).await;
+            let first = start(&terminal);
+            let (cancelled, first_reply) = attempts.recv().await.unwrap();
+            let second = start(&terminal);
+            let (committed, second_reply) = attempts.recv().await.unwrap();
+            first_reply.ready.set(true);
+            drop(first);
+            assert!(cancelled.await.is_err());
+            second_reply.ready.set(true);
+            second_reply.waker.take().unwrap().wake();
+            let response = second.await.unwrap();
+            assert_eq!(
+                response.get().unwrap().get_status().unwrap(),
+                auth_capnp::LoginStatus::Granted
+            );
+            assert!(response.get().unwrap().has_session());
+            committed.await.unwrap();
+            let _ = driver.shutdown_and_join().await.unwrap();
             owner.shutdown().await.unwrap();
             assert_eq!(network.vat_budget.active(), 0);
         }),

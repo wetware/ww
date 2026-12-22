@@ -110,7 +110,7 @@ async fn client_swarm(
     }
 }
 
-async fn exercise(address: Multiaddr, peer: PeerId, exit: bool) -> Result<()> {
+async fn exercise(address: Multiaddr, peer: PeerId, mode: &str) -> Result<()> {
     let mut swarm = client_swarm(address, peer).await?;
     let mut control = swarm.behaviour().new_control();
     let _driver = tokio::task::spawn_local(async move { while swarm.next().await.is_some() {} });
@@ -118,12 +118,33 @@ async fn exercise(address: Multiaddr, peer: PeerId, exit: bool) -> Result<()> {
     let session = login(&alice.bootstrap, peer, 3)
         .await
         .expect("Alice admitted");
+    if mode == "general" {
+        let response = session.graft_request().send().promise.await?;
+        let grant = response.get()?;
+        ensure!(grant.has_runtime() && grant.has_stat() && !grant.has_identity());
+        let extras = grant.get_extras()?;
+        ensure!(extras.len() == 1);
+        let _: fixture_capnp::service::Client = authority::get_extra(&extras, "service")?;
+        let wasm = required_artifact(STATUS_WASM_PATH);
+        let mut load = grant.get_runtime()?.load_request();
+        load.get().set_wasm(&wasm);
+        let executor = load.send().promise.await?.get()?.get_executor()?;
+        let cid = executor.bytecode_cid_request().send().promise.await?;
+        ensure!(cid.get()?.get_cid()?.to_str()? == ww::kernel::runtime_cid(&wasm).to_string());
+
+        // open checks that Bob receives only the service, without Runtime or other extras.
+        let bob = terminal(&mut control, peer).await?;
+        let session = login(&bob.bootstrap, peer, 5).await.expect("Bob admitted");
+        let reader = open(&session, false, &peer.to_bytes()).await?;
+        ensure!(read(&reader).await? == 7);
+        return Ok(());
+    }
     let writer = open(&session, true, &peer.to_bytes()).await?;
     ensure!(read(&writer).await? == 7);
     write(&writer, 41).await?;
 
     let bob = terminal(&mut control, peer).await?;
-    if exit {
+    if matches!(mode, "exit" | "exit-zero") {
         // Bob triggers policy exit. Keep Alice's RPC and grant alive until
         // PID0 retires, even if Bob saw the denial before disconnection.
         let mut request = bob.bootstrap.login_request();
@@ -192,10 +213,20 @@ async fn run(mode: &str) -> Result<()> {
     if let Some(http) = options.http_addr {
         assert_status_route(&client, http, &node).await;
     }
+    if mode == "general" {
+        // The Host's own key has no enrollment in this replacement policy.
+        cli(
+            home.path(),
+            listen.port(),
+            &["auth", "check"],
+            Some("authentication denied"),
+        )
+        .await?;
+    }
     let address = format!("/ip4/127.0.0.1/tcp/{}", listen.port()).parse()?;
     tokio::time::timeout(
         EXIT_TIMEOUT,
-        tokio::task::LocalSet::new().run_until(exercise(address, pin, exit)),
+        tokio::task::LocalSet::new().run_until(exercise(address, pin, mode)),
     )
     .await
     .context("Terminal RPC timeout")
@@ -224,6 +255,12 @@ async fn run(mode: &str) -> Result<()> {
 #[ignore = "requires make std policy-cell-probes and Kubo"]
 async fn rust_pid0_policy_grants_from_config_layer() -> Result<()> {
     run("normal").await
+}
+
+#[tokio::test]
+#[ignore = "requires make std policy-cell-probes and Kubo"]
+async fn rust_pid0_policy_replacement_selects_execution() -> Result<()> {
+    run("general").await
 }
 
 #[tokio::test]

@@ -148,7 +148,9 @@ enum Race {
     Disconnect,
     SupervisorExit,
     Retire,
+    Replace,
     Deadline,
+    PolicyDeadline,
     OtherLogin,
 }
 
@@ -160,10 +162,12 @@ async fn losing_attempts_cannot_activate_after_policy_returns() {
         Race::Disconnect,
         Race::SupervisorExit,
         Race::Retire,
+        Race::Replace,
         Race::Deadline,
+        Race::PolicyDeadline,
         Race::OtherLogin,
     ] {
-        let (_tx, rx) = watch::channel(test_epoch(1));
+        let (tx, rx) = watch::channel(test_epoch(1));
         let issuer = Issuer::new(&rx);
         let gate = Arc::new(KernelReadyGate::new(rx.clone()).for_generation(1, true));
         gate.bind_generation(1);
@@ -184,7 +188,11 @@ async fn losing_attempts_cannot_activate_after_policy_returns() {
         let closed = Rc::new(Cell::new(false));
         let disconnected = closed.clone();
         let (notify, mut granted) = oneshot::channel();
-        let duration = Duration::from_secs(1);
+        let duration = if matches!(race, Race::PolicyDeadline) {
+            DEFAULT_POLICY_TIMEOUT + Duration::from_secs(1)
+        } else {
+            Duration::from_secs(1)
+        };
         let terminal: Terminal = capnp_rpc::new_client(
             TerminalServer::with_registered_policy(host(), guard(&rx), slot.into_inner().unwrap())
                 .with_user_admission(
@@ -224,8 +232,45 @@ async fn losing_attempts_cannot_activate_after_policy_returns() {
                 gate.clear();
                 Some(LoginStatus::StaleEpoch)
             }
+            Race::Replace => {
+                // Commit a fresh login before the old policy can reply.
+                gate.clear();
+                tx.send_replace(test_epoch(2));
+                let next = Arc::new(gate.for_generation(2, true));
+                next.bind_generation(2);
+                next.begin_registration().unwrap();
+                let fresh = Issuer::new(&rx);
+                let slot = std::cell::OnceCell::new();
+                next.register_policy(&slot, fresh.registration(Reply::Granted))
+                    .unwrap();
+                next.kernel_ready().unwrap();
+                let (notify, mut installed) = oneshot::channel();
+                let replacement: Terminal = capnp_rpc::new_client(
+                    TerminalServer::with_registered_policy(
+                        host(),
+                        guard(&rx),
+                        slot.into_inner().unwrap(),
+                    )
+                    .with_user_admission(
+                        next,
+                        Instant::now() + duration,
+                        || false,
+                        notify,
+                    ),
+                );
+                login(&replacement, 3).await.unwrap();
+                installed.try_recv().unwrap();
+                fresh.assert_closed(1);
+                assert_eq!(*fresh.activated.borrow(), [(0, user(1))]);
+                Some(LoginStatus::StaleEpoch)
+            }
             Race::Deadline => {
                 tokio::time::advance(duration).await;
+                Some(LoginStatus::TimedOut)
+            }
+            Race::PolicyDeadline => {
+                // Resume the policy at its deadline while admission is still open.
+                tokio::time::advance(DEFAULT_POLICY_TIMEOUT).await;
                 Some(LoginStatus::TimedOut)
             }
             Race::OtherLogin => {

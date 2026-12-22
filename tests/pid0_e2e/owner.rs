@@ -44,8 +44,34 @@ impl signer::Server for WrongDomainSigner {
 
 enum Probe {
     Current,
+    Execute,
     LegacyProtocol,
     WrongDomain(SigningDomain),
+}
+
+async fn execute(runtime: authority::system_capnp::runtime::Client, pin: PeerId) -> Result<()> {
+    let wasm = wat::parse_str(include_str!("../fixtures/counted-start-component.wat"))?;
+    let mut load = runtime.load_request();
+    load.get().set_wasm(&wasm);
+    let executor = load.send().promise.await?.get()?.get_executor()?;
+    let mut limits = executor.with_limits_request();
+    limits.get().init_lifetime().set_restrict_to(1_000_000);
+    let restricted = limits.send().promise.await?.get()?.get_executor()?;
+    let cid = restricted.bytecode_cid_request().send().promise.await?;
+    ensure!(cid.get()?.get_cid()?.to_str()? == cell::routing_key::derive(&wasm).to_string());
+
+    // Give the child peer metadata only. Keep the owner session in the client.
+    let (_epoch, receiver) = watch::channel(authority::Epoch::zero());
+    let mut spawn = restricted.spawn_request();
+    spawn
+        .get()
+        .set_membrane(authority::membrane_client(receiver, pin.to_bytes()));
+    let child = spawn.send().promise.await?;
+    ensure!(rpc::CellInstanceId::from_spawn_result(child.get()?)?.is_some());
+    let process = child.get()?.get_process()?;
+    let exit = process.wait_request().send().promise.await?;
+    ensure!(exit.get()?.get_exit_code() == 0);
+    Ok(())
 }
 
 async fn probe(
@@ -70,8 +96,9 @@ async fn probe(
             terminal(&mut control, pin).await?
         };
         let mut request = vat.bootstrap.login_request();
+        let run_child = matches!(kind, Probe::Execute);
         let signer = match kind {
-            Probe::Current => authority::user_terminal_signer(&pin, key),
+            Probe::Current | Probe::Execute => authority::user_terminal_signer(&pin, key),
             Probe::LegacyProtocol => bail!("Host accepted the retired protocol"),
             Probe::WrongDomain(domain) => capnp_rpc::new_client(WrongDomainSigner {
                 key: Cell::new(Some(key)),
@@ -89,7 +116,7 @@ async fn probe(
             let graft = result.get_session()?.graft_request().send().promise.await?;
             let grant = graft.get()?;
             ensure!(grant.get_peer_id()? == pin.to_bytes());
-            ensure!(!grant.has_identity() && !grant.has_runtime());
+            ensure!(!grant.has_identity() && grant.has_runtime());
             ensure!(grant.get_extras()?.is_empty());
             ensure!(grant.has_authority() && grant.has_stat());
             let network = grant.get_network()?;
@@ -103,6 +130,9 @@ async fn probe(
             ensure!(routing.has_finder() && routing.has_announcer());
             let snapshot = grant.get_stat()?.snapshot_request().send().promise.await?;
             ensure!(!snapshot.get()?.get_stat()?.get_listen_addrs()?.is_empty());
+            if run_child {
+                execute(grant.get_runtime()?, pin).await?;
+            }
         }
         Ok(status)
     };
@@ -245,7 +275,7 @@ async fn exercise_owner(home: &Path, port: u16, case: Case) -> Result<()> {
             address.clone(),
             pin,
             &owner,
-            Probe::Current,
+            Probe::Execute,
             &mut presentations
         )
         .await?
