@@ -47,8 +47,8 @@ TCP. A listener can now absorb the entire measured burst even when no
 dequeue interleaves. A second listener can absorb an equal burst.
 
 Across three local [qualification trials](../../tests/fixtures/policy-cell/admission.md),
-the longest successful queue wait was 16.32 ms. The 250 ms deadline
-leaves more than 15 times that observed wait for listener scheduling.
+the longest successful queue wait was 16.32 ms. A subsequent staged TCP
+burst reached 52.05 ms. Neither measurement bounds listener scheduling delay.
 Measure queue time separately from the time to authenticate and use a
 grant. Only the former needs to fit the pending deadline.
 

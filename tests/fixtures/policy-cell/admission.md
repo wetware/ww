@@ -83,9 +83,9 @@ Terminal within the existing aggregate ceilings.
 
 Each TCP trial completed 48 staged and 48 established decisions. Established
 occupancy peaked at 47–48. A previous 16-slot variant lost 27 arrivals.
-Two bursts of 48 fit before any listener polls. The 250 ms deadline
-exceeds the longest observed successful wait by a factor of 15. Check
-expirations separately because the wait statistic excludes them.
+Two bursts of 48 fit before any listener polls. In the three trials,
+the 250 ms deadline exceeded the longest successful wait by a factor
+of 15. Check expirations separately because the wait statistic excludes them.
 
 All 12 fresh dials succeeded. With 48 fresh dials, 32 failed before stream
 negotiation in each trial. The Host recorded 32 matching connection-limit
@@ -93,6 +93,15 @@ events at the unchanged pending connection limit of 16. Every admitted
 client received the expected decision. In three synchronized memory
 trials after epoch replacement, each set of 48 clients received 47 grants
 and one denial for the removed credential. None timed out or disconnected.
+
+### Publication check
+
+After synchronization with master, a separate run at `cefbaf02` recorded
+a 52.05 ms maximum queue wait in the staged TCP burst. All 48 staged and
+48 established clients received a decision. Both services completed all
+25 TCP and 14 QUIC contention rounds. The Host had 96 pending streams
+before the probes in 20 TCP and 10 QUIC rounds. Cleanup left zero pending
+on each transport. These results are separate from the three trials above.
 
 ## QUIC memory tradeoffs
 
