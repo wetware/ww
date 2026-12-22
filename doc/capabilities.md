@@ -100,6 +100,21 @@ Each handle exposes only these operations on its own registration, even
 when the parent grant permits publication. The subscriber separately
 supplies a callback restricted to `Consumer.consume`.
 
+### Discovery bindings
+
+[`discovery.capnp`](../capnp/discovery.capnp) defines the receive type for
+`Topic(Datagram)`. A publisher supplies only bytes. The Host supplies the
+observed UDP source and payload to each consumer. `SocketAddress.ipv4`
+stores the first octet in the high byte. For example, `192.0.2.22` encodes
+as `0xc0000216`.
+
+A separate `CandidateSink` grant accepts a binary PeerID and proposed TCP
+destination without requiring a previous datagram. The sink fixes the
+interface generation. Acknowledgement means local admission only. A
+nomination establishes no authenticated identity, membership or execution
+authority. Only the [experimental fixture](../tests/fixtures/topic/datagram.md)
+currently supplies these grants.
+
 ### Publication
 
 `Publisher.publish(msg :Data) -> ()` acknowledges admission only. A Topic
@@ -678,6 +693,7 @@ Schema definitions live in `capnp/`:
 - **`auth.capnp`** — Terminal, Signer, Identity, Authority policy constructor
 - **`routing.capnp`** — independent Kademlia provider `Finder` and `Announcer`
 - **`http.capnp`** — HttpClient
+- **`discovery.capnp`** — SocketAddress, Datagram, CandidateSink
 - **`topic.capnp`** — Topic, Publisher, Subscriber, Consumer, Subscription, Payload
 
 Epoch lifecycle state is host-owned in `authority::Epoch`

@@ -364,3 +364,56 @@ async fn inherited_dispatch_acknowledgements_and_pipelined_cancel() -> capnp::Re
     )
     .await
 }
+
+#[tokio::test]
+async fn discovery_bindings_share_method_keys_and_datagram_layout() -> capnp::Result<()> {
+    use authority::discovery_capnp as host;
+    use system::discovery_capnp as cell;
+
+    let ids = [
+        0xf1ca_5a62_13a1_824c,
+        0xdaef_941c_acaf_24c9,
+        0x9036_4404_6d2a_e01c,
+    ];
+    assert_eq!(
+        [
+            host::socket_address::Reader::TYPE_ID,
+            host::datagram::Reader::TYPE_ID,
+            host::candidate_sink::Client::TYPE_ID
+        ],
+        ids
+    );
+    assert_eq!(
+        [
+            cell::socket_address::Reader::TYPE_ID,
+            cell::datagram::Reader::TYPE_ID,
+            cell::candidate_sink::Client::TYPE_ID
+        ],
+        ids
+    );
+    let submit = capture(host::candidate_sink::Client::submit_request);
+    assert_eq!(
+        submit,
+        capture(cell::candidate_sink::Client::submit_request)
+    );
+    let keys = methods::<host::datagram::Owned>();
+    assert_eq!(keys, methods::<native::payload::Owned>());
+    assert!(!keys.contains(&submit));
+
+    exercise::<host::datagram::Owned, cell::datagram::Owned>(
+        |mut msg| {
+            msg.set_data(b"announcement");
+            let mut source = msg.init_source();
+            source.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
+            source.set_port(49001);
+        },
+        |msg| {
+            assert_eq!(msg.get_data()?, b"announcement");
+            let source = msg.get_source()?;
+            assert_eq!(source.get_ipv4(), 0xc000_0216);
+            assert_eq!(source.get_port(), 49001);
+            Ok(())
+        },
+    )
+    .await
+}

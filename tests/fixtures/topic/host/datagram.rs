@@ -3,6 +3,7 @@
 mod tests;
 
 use authority::{
+    discovery_capnp::{candidate_sink, datagram},
     topic_capnp::{consumer, payload, publisher, subscriber, subscription, topic},
     EpochGuard,
 };
@@ -16,10 +17,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     rc::{Rc, Weak},
 };
-use topic_probe::{
-    confinement::key,
-    datagram_capnp::{candidate_sink, datagram},
-};
+use topic_probe::confinement::key;
 use ww::rpc::topic::{InMemoryTopic, Revoker, TopicLimits};
 
 const MAX_DATA: usize = 96;

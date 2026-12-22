@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add shared native and guest bindings for IPv4 `SocketAddress`, `Datagram`
+  and `CandidateSink`. The P3 fixture uses the shared schema. Stock discovery
+  remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Propose `0.2.1` for fresh installations. Release descriptor schema 2 signs
   the FHS file inventory, including the bundled `welcome` command. The installer
   requires an independently pinned schema 2 verifier.

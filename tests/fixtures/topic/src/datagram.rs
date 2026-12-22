@@ -1,13 +1,13 @@
 //! Ordinary test Cell. No discovery protocol or socket imports.
 use crate::{
     confinement::{denied, key},
-    datagram_capnp::{candidate_sink, datagram},
     lifecycle_capnp::{control, Command},
 };
 use capnp::capability::FromClientHook;
 use membrane::{membrane_with_guarded_handoff, MethodProfile};
 use std::rc::Rc;
 use system::{
+    discovery_capnp::{candidate_sink, datagram},
     system_capnp::membrane::Client as Membrane,
     topic_capnp::{consumer, publisher, subscriber, topic},
 };

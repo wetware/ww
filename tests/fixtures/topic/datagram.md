@@ -8,7 +8,11 @@ nomination establishes no peer identity, membership or execution authority.
 
 The trusted provisioner exports two independent references through
 `Membrane.extras`. Neither reference supplies a Router, a socket or a dial
-method. The [fixture schema](datagram.capnp) adds a value type and a sink.
+method. The Host and Cell now use separate bindings generated from the
+[shared discovery schema](../../../capnp/discovery.capnp). Checkpoints 2A
+and 2B used the [original fixture schema](https://github.com/wetware/ww/blob/ce4da462ecec175be7c6998c7d2dfa27605694ca/tests/fixtures/topic/datagram.capnp).
+The production identifiers differ. Rebuild the Cell and Host together.
+The adapter and recording sink remain experimental.
 The [production Topic API](../../../capnp/topic.capnp) stays unchanged.
 
 | Reference | What the Cell can do | What the Host determines |

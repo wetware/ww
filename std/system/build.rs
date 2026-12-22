@@ -14,6 +14,7 @@ fn main() {
         "auth.capnp",
         "http.capnp",
         "topic.capnp",
+        "discovery.capnp",
     ];
     let mut compiler = capnpc::CompilerCommand::new();
     compiler.src_prefix(&capnp_dir);
