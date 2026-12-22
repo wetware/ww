@@ -31,6 +31,7 @@ pub(super) struct Report<A> {
 /// The caller must await this operation through session teardown and commit.
 /// Only the explicit compile route has access to compiler stdin and output.
 pub(super) async fn source<A: AcceptedArtifact + Send + 'static>(
+    host: LocalHost,
     args: CompileArgs,
     compile: impl AsyncFnOnce(membrane::graft_results::Reader<'_>, Vec<u8>, Interrupt<'_>) -> Report<A>,
 ) -> Result<()> {
@@ -40,7 +41,7 @@ pub(super) async fn source<A: AcceptedArtifact + Send + 'static>(
         "an inherited command grant cannot authorize compilation"
     );
     let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c().fuse());
-    let report = LocalHost::default()
+    let report = host
         .with_session(interrupt.as_mut(), async |session| {
             invoke(&args, session, compile).await
         })

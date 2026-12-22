@@ -27,17 +27,34 @@ fn private_grammar_selects_one_input_mode_and_output() {
         (&["--from-wat", "-o", "hello.wasm"], None, true),
     ] {
         let args = parse(argv).unwrap();
-        assert_eq!(args.file, file.map(PathBuf::from));
+        assert_eq!(args.source.file, file.map(PathBuf::from));
         assert_eq!(args.from_wat, wat);
         assert!(
             matches!(args.destination(()), Destination::File(p) if p == std::path::Path::new("hello.wasm"))
         );
     }
     let args = parse(&[]).unwrap();
-    assert!(args.file.is_none());
+    assert!(args.source.file.is_none());
     assert!(!args.from_wat);
     assert!(matches!(args.destination(()), Destination::Stdout(_)));
-    assert!(crate::Cli::try_parse_from(["ww", "glia", "compile", "hello.glia"]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn registered_compile_accepts_only_source() {
+    let parse = |tail: &[&str]| {
+        crate::Cli::try_parse_from(
+            ["ww", "glia", "compile"]
+                .into_iter()
+                .chain(tail.iter().copied()),
+        )
+    };
+    assert!(parse(&["hello.glia", "-o", "hello.wasm"]).is_ok());
+    assert!(parse(&["--port", "2026"]).is_ok());
+    assert!(parse(&["--port", "0"]).is_err());
+    assert!(parse(&["--from-wat", "hello.wat"]).is_err());
+    assert!(parse(&["--core"]).is_err());
+    assert!(parse(&["one", "two"]).is_err());
 }
 
 #[test]
@@ -54,7 +71,7 @@ fn rejects_extra_operands_duplicate_flags_and_internal_modes() {
         assert!(parse(argv).is_err(), "{argv:?}");
     }
     let args = parse(&["--", "-source.glia"]).unwrap();
-    assert_eq!(args.file, Some("-source.glia".into()));
+    assert_eq!(args.source.file, Some("-source.glia".into()));
 }
 
 #[tokio::test]

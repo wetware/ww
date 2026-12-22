@@ -251,6 +251,13 @@ enum Commands {
     /// Show the local Host's listen addresses and connected peer count.
     Stat(auth_cmd::LocalHost),
 
+    /// Compile Glia programs with the installed toolchain.
+    #[cfg(unix)]
+    Glia {
+        #[command(subcommand)]
+        action: glia_cmd::Action,
+    },
+
     /// Run a command Cell using a provisioned Executor on a running Host.
     Run(run_cmd::RunArgs),
 
@@ -725,6 +732,8 @@ impl Commands {
             Commands::Auth {
                 action: auth_cmd::AuthAction::Check(host),
             } => host.invoke(auth_cmd::Operation::Check).await,
+            #[cfg(unix)]
+            Commands::Glia { action } => action.run().await,
             Commands::Stat(host) => host.invoke(auth_cmd::Operation::Stat).await,
             Commands::Run(_) => unreachable!("run uses the command client entrypoint"),
             Commands::Boot(BootArgs {
