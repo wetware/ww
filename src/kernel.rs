@@ -264,9 +264,22 @@ impl Bootstrap {
     }
 }
 
+// A trusted embedder may further restrict a registered policy for one
+// generation. No policy client or pending execution grant crosses threads.
+type PolicyClient = authority::system_capnp::auth_policy::Client;
+type PolicyBinding = dyn Fn(EpochGuard, PolicyClient) -> PolicyClient + Send + Sync;
+
+#[derive(Clone)]
+struct Binding {
+    guard: EpochGuard,
+    ceiling: crate::launcher::issuance::ExecutionCeiling,
+    bind: Arc<PolicyBinding>,
+}
+
 /// Runtime construction inputs shared by the kernel and its child Executors.
 #[derive(Clone)]
 pub struct RuntimeInputs {
+    binding: Option<Binding>,
     wasm_debug: bool,
     runtime_engine: cell::engine::RuntimeEngine,
     compile_tx: mpsc::Sender<CompileRequest>,
@@ -276,6 +289,22 @@ pub struct RuntimeInputs {
 }
 
 impl RuntimeInputs {
+    /// Compose an application policy only for this exact registration epoch.
+    /// The issuer intersects its ceiling with both PID0 and Host restrictions.
+    pub fn with_policy_binding(
+        mut self,
+        guard: EpochGuard,
+        ceiling: crate::launcher::issuance::ExecutionCeiling,
+        bind: impl Fn(EpochGuard, PolicyClient) -> PolicyClient + Send + Sync + 'static,
+    ) -> Self {
+        self.binding = Some(Binding {
+            guard,
+            ceiling,
+            bind: Arc::new(bind),
+        });
+        self
+    }
+
     pub fn new(
         wasm_debug: bool,
         runtime_engine: cell::engine::RuntimeEngine,
@@ -285,6 +314,7 @@ impl RuntimeInputs {
         filesystem_resources: Arc<cache::HostResources>,
     ) -> Self {
         Self {
+            binding: None,
             wasm_debug,
             runtime_engine,
             compile_tx,

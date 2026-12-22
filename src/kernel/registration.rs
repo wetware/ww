@@ -91,13 +91,24 @@ impl registrar::Server for Registrar {
         // PID0's initialize deadline bounds this round trip. No watch borrow
         // or gate lock crosses the await. A racing commit or retirement wins.
         policy.ready_request().send().promise.await?;
+        let mut policy = auth_policy::Client {
+            client: policy.client,
+        };
+        let mut ceiling = ceiling;
+        if let Some(binding) = &self.runtime.binding {
+            if binding.guard.issued_seq == self.guard.issued_seq
+                && binding.guard.receiver.same_channel(&self.guard.receiver)
+            {
+                binding.guard.check()?;
+                ceiling = ceiling.intersect(&binding.ceiling);
+                policy = (binding.bind)(self.guard.clone(), policy);
+            }
+        }
         self.gate
             .register_policy(
                 &self.policy,
                 RegisteredPolicy {
-                    policy: auth_policy::Client {
-                        client: policy.client,
-                    },
+                    policy,
                     issuer: (!ceiling.is_disabled()).then(|| self.issuer(ceiling)),
                 },
             )
