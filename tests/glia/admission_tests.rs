@@ -35,7 +35,7 @@ fn recipient() -> VerifyingKey {
     SigningKey::from_bytes(&[19; 32]).verifying_key()
 }
 
-fn grant(generation: &Generation, mode: Mode) -> Grant<'_> {
+pub(super) fn grant(generation: &Generation, mode: Mode) -> Grant<'_> {
     Grant {
         generation,
         recipient: recipient(),
@@ -207,14 +207,14 @@ pub(super) async fn mixed_overlay(
     .await
 }
 
-fn rejected<T>(result: Result<T>, reason: &str) {
+pub(super) fn rejected<T>(result: Result<T>, reason: &str) {
     let Err(error) = result else {
         panic!("expected rejection: {reason}")
     };
     assert!(error.to_string().contains(reason), "{error}");
 }
 
-async fn no_read(_: Cid, path: &'static str) -> Result<Vec<u8>> {
+pub(super) async fn no_read(_: Cid, path: &'static str) -> Result<Vec<u8>> {
     panic!("unauthorized lookup of {path}")
 }
 
@@ -226,7 +226,7 @@ fn component(tag: u8) -> Vec<u8> {
     bytes
 }
 
-fn signed(images: &[Vec<u8>; 3]) -> Result<AuthenticatedRelease> {
+pub(super) fn signed(images: &[Vec<u8>; 3]) -> Result<AuthenticatedRelease> {
     let host = file(platform_path(platform())?, b"host");
     let Fixture {
         key,
@@ -254,7 +254,7 @@ fn signed(images: &[Vec<u8>; 3]) -> Result<AuthenticatedRelease> {
     )
 }
 
-fn epoch() -> Epoch {
+pub(super) fn epoch() -> Epoch {
     Epoch {
         seq: 4,
         root: Some(cid(0x70, b"active")),
@@ -293,15 +293,8 @@ pub(super) async fn controls(pool: &Pool) -> Result<()> {
         .await
 }
 
-async fn authorize_before_lookup(
-    pool: &Pool,
-    release: &AuthenticatedRelease,
-    engine: &cell::engine::RuntimeEngine,
-) -> Result<()> {
-    let (compile, mut queue) = mpsc::channel(1);
-    let (tx, rx) = watch::channel(epoch());
-    let generation = Generation::bind(pool, rx, release.descriptor_cid(), engine.clone(), compile)?;
-    let source = grant(&generation, Mode::Source);
+pub(super) async fn denied_grants(generation: &Generation, release: &AuthenticatedRelease) {
+    let source = grant(generation, Mode::Source);
     for (key, mode) in [
         (
             SigningKey::from_bytes(&[20; 32]).verifying_key(),
@@ -331,7 +324,7 @@ async fn authorize_before_lookup(
             "tool grant denied",
         );
     }
-    let wat = grant(&generation, Mode::CoreWat);
+    let wat = grant(generation, Mode::CoreWat);
     rejected(
         wat.admit(recipient(), Mode::Source, release, no_read).await,
         "tool grant denied",
@@ -354,6 +347,18 @@ async fn authorize_before_lookup(
             .await,
         "tool grant denied",
     );
+}
+
+async fn authorize_before_lookup(
+    pool: &Pool,
+    release: &AuthenticatedRelease,
+    engine: &cell::engine::RuntimeEngine,
+) -> Result<()> {
+    let (compile, mut queue) = mpsc::channel(1);
+    let (tx, rx) = watch::channel(epoch());
+    let generation = Generation::bind(pool, rx, release.descriptor_cid(), engine.clone(), compile)?;
+    denied_grants(&generation, release).await;
+    let source = grant(&generation, Mode::Source);
     let swapped = async |root, path: &'static str| {
         let path = if path == Role::Frontend.path() {
             Role::Assembler.path()
@@ -585,6 +590,7 @@ pub(super) async fn controlled_launches(pool: &Pool) -> Result<()> {
     let (shutdown, stop) = watch::channel(());
     let service = tokio::task::spawn_blocking(move || CompilationService { request_rx }.run(stop));
     let exercise = async {
+        Generation::command_controls(pool, compile.clone()).await?;
         let bind = |pool: &Pool, rx| {
             Generation::bind(
                 pool,
@@ -594,7 +600,7 @@ pub(super) async fn controlled_launches(pool: &Pool) -> Result<()> {
                 compile.clone(),
             )
         };
-        Generation::acceptance_controls(pool, epoch(), &bind, grant, &release, read).await?;
+        Generation::acceptance_controls(pool, epoch(), &bind, &release, read, None).await?;
         let bind = |rx| bind(pool, rx);
         let (tx, rx) = watch::channel(epoch());
         let generation = bind(rx)?;

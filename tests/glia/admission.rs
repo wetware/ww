@@ -29,6 +29,12 @@ pub(super) enum Mode {
     Source,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DriverProfile {
+    Probe,
+    Command,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role {
     Driver,
@@ -59,15 +65,34 @@ struct Binding {
     guard: EpochGuard,
     root: Cid,
     descriptor: Cid,
+    profile: DriverProfile,
 }
 
 impl Generation {
     pub(super) fn bind(
         pool: &Pool,
+        receiver: watch::Receiver<Epoch>,
+        descriptor: Cid,
+        engine: RuntimeEngine,
+        compiler: mpsc::Sender<CompileRequest>,
+    ) -> Result<Self> {
+        Self::bind_profile(
+            pool,
+            receiver,
+            descriptor,
+            engine,
+            compiler,
+            DriverProfile::Probe,
+        )
+    }
+
+    fn bind_profile(
+        pool: &Pool,
         mut receiver: watch::Receiver<Epoch>,
         descriptor: Cid,
         engine: RuntimeEngine,
         compiler: mpsc::Sender<CompileRequest>,
+        profile: DriverProfile,
     ) -> Result<Self> {
         let (issued_seq, root) = {
             let epoch = receiver.borrow_and_update();
@@ -96,6 +121,7 @@ impl Generation {
                 guard,
                 root,
                 descriptor,
+                profile,
             }),
             runtime,
         };
@@ -144,6 +170,19 @@ impl Generation {
             .get()?
             .get_executor()?;
         self.verify_executor(&tool, expected).await?;
+        if self.binding.profile == DriverProfile::Command {
+            // Same per-process fuel ceiling as the command-driver stage suite.
+            // Derivation belongs to the provisioner, before any role is exported.
+            let mut limits = tool.with_limits_request();
+            limits.get().init_lifetime().set_restrict_to(10_000_000_000);
+            let bounded = self
+                .checked(|| limits.send().promise)
+                .await?
+                .get()?
+                .get_executor()?;
+            self.verify_executor(&bounded, expected).await?;
+            return Ok(bounded);
+        }
         Ok(tool)
     }
 
@@ -230,6 +269,10 @@ impl Grant<'_> {
             "unapproved release"
         );
         let baseline = &release.descriptor().deployment.files;
+        ensure!(
+            generation.binding.profile != DriverProfile::Command || self.overlay.is_none(),
+            "command fixture requires its signed inventory"
+        );
         let inventory = self.overlay.unwrap_or(baseline);
         // Preflight every role before the first read, then verify every
         // buffer before the first load. No process is spawned by admission.

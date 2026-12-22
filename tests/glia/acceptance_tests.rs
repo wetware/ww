@@ -1,10 +1,14 @@
 use super::super::Boundary;
 use super::*;
-use crate::glia_installation::admission::{capacity::Phase, Generation, Grant, Mode, Pool};
+use crate::glia_installation::admission::{capacity::Phase, Generation, Mode, Pool};
+use crate::glia_installation::admission_tests::grant;
 use cid::Cid;
 use release::descriptor::AuthenticatedRelease;
 use std::sync::Barrier;
 use std::thread;
+
+#[path = "production_driver.rs"]
+mod production_driver;
 
 const COMPONENT: &[u8] = include_bytes!("../fixtures/counted-start-component.wat");
 const CORE: &[u8] = include_bytes!("abi/alembic.wat");
@@ -14,9 +18,9 @@ impl Generation {
         pool: &Pool,
         epoch: Epoch,
         bind: impl Fn(&Pool, watch::Receiver<Epoch>) -> Result<Self>,
-        grant: impl Fn(&Self, Mode) -> Grant<'_>,
         release: &AuthenticatedRelease,
         read: impl AsyncFn(Cid, &'static str) -> Result<Vec<u8>>,
+        source_case: Option<(&[u8], &[u8])>,
     ) -> Result<()> {
         let mut exhausted = epoch.clone();
         exhausted.seq = u64::MAX;
@@ -24,19 +28,20 @@ impl Generation {
         let (owner, rx) = GenerationOwner::new(epoch.clone())?;
         let generation = bind(pool, rx)?;
         let expected = wat::parse_bytes(COMPONENT)?;
+        let (source, source_expected) = source_case.unwrap_or((COMPONENT, expected.as_ref()));
         for mode in [Mode::Source, Mode::CoreWat, Mode::ComponentWat] {
             let plan = grant(&generation, mode);
             let admitted = plan.admit(plan.recipient, mode, release, &read).await?;
-            let input = if mode == Mode::CoreWat {
-                CORE
-            } else {
-                COMPONENT
+            let input = match mode {
+                Mode::CoreWat => CORE,
+                Mode::Source => source,
+                Mode::ComponentWat => COMPONENT,
             };
             let bytes = owner.start(&admitted)?.compile(input).await?;
-            if mode != Mode::CoreWat {
-                assert_eq!(bytes, expected.as_ref());
-            } else {
-                assert!(bytes.starts_with(b"\0asm\x0d\0\x01\0"));
+            match mode {
+                Mode::Source => assert_eq!(bytes, source_expected),
+                Mode::ComponentWat => assert_eq!(bytes, expected.as_ref()),
+                Mode::CoreWat => assert!(bytes.starts_with(b"\0asm\x0d\0\x01\0")),
             }
         }
         let plan = grant(&generation, Mode::ComponentWat);
@@ -45,7 +50,7 @@ impl Generation {
             .await?;
         decisions(&owner, &admitted, &expected).await?;
         substitution(&owner, &admitted).await?;
-        late_spawn(&owner, &admitted).await?;
+        late_spawn(&owner, &admitted, Role::Assembler, COMPONENT).await?;
         late_completion(&owner, &admitted).await?;
         for race in [
             Retire,
@@ -90,10 +95,7 @@ impl Generation {
         let set = plan
             .admit(plan.recipient, plan.mode, release, &read)
             .await?;
-        assert_eq!(
-            new.start(&set)?.compile(COMPONENT).await?,
-            expected.as_ref()
-        );
+        assert_eq!(new.start(&set)?.compile(source).await?, source_expected);
         assert_eq!(faults.count(Role::Driver, Phase::WaitLost), 1);
         assert_eq!(faults.available(), 4);
         Ok(())
@@ -143,10 +145,14 @@ async fn decisions(owner: &GenerationOwner, set: &Admitted<'_>, expected: &[u8])
     assert!(after.take().is_none());
     assert_eq!(build.cause(), None);
 
+    handoff(owner, set, COMPONENT).await
+}
+
+async fn handoff(owner: &GenerationOwner, set: &Admitted<'_>, input: &[u8]) -> Result<()> {
     for commit in [false, true] {
         let mut request = owner.start(set)?;
         let graft = request.handle.driver_graft()?;
-        request.prepare(COMPONENT).await?;
+        request.prepare(input).await?;
         let build = request.owner.build.clone();
         if commit {
             assert!(request.publish());
@@ -329,14 +335,16 @@ async fn substitution(owner: &GenerationOwner, set: &Admitted<'_>) -> Result<()>
     Ok(())
 }
 
-async fn late_spawn(owner: &GenerationOwner, set: &Admitted<'_>) -> Result<()> {
+async fn late_spawn(
+    owner: &GenerationOwner,
+    set: &Admitted<'_>,
+    role: Role,
+    input: &[u8],
+) -> Result<()> {
     let mut request = owner.start(set)?;
-    let (entered, release) = request
-        .handle
-        .trace()
-        .hold(Role::Assembler, Boundary::BeforeReply);
+    let (entered, release) = request.handle.trace().hold(role, Boundary::BeforeReply);
     let build = request.owner.build.clone();
-    let mut task = Box::pin(request.prepare(COMPONENT));
+    let mut task = Box::pin(request.prepare(input));
     tokio::select! {
         result = &mut task => panic!("missing late reply: {result:?}"),
         ready = entered => ready?,
@@ -344,9 +352,9 @@ async fn late_spawn(owner: &GenerationOwner, set: &Admitted<'_>) -> Result<()> {
     build.stop(Cause::Cancelled);
     assert!(task.await.is_err());
     request.rejected(Cause::Cancelled);
-    let child = request.handle.trace().latest(Role::Assembler);
+    let child = request.handle.trace().latest(role);
     let pool = &set.grant.generation.pool;
-    assert_eq!(pool.count(Role::Assembler, Phase::ReplyPending), 1);
+    assert_eq!(pool.count(role, Phase::ReplyPending), 1);
     release.send(()).unwrap();
     child.assert_late().await;
     assert_eq!(request.handle.trace().exits().await?, [137, 137]);
