@@ -266,6 +266,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add an opt-in Composer profile for whiteout manifests. Composer applies
+  deletions before merging the layer payload and produces a compact UnixFS
+  root ([#1178](https://github.com/wetware/ww/issues/1178)).
+
 - Add regression tests for execution ownership across concurrent logins,
   credential replacement and delegated Executors. The tests also check
   fuel limits, login cancellation and policy generation replacement
