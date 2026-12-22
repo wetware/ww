@@ -278,11 +278,7 @@ async fn installed_source_terminal() -> Result<()> {
     result?
 }
 
-/// Inspect a real installed policy over the pinned loopback Terminal. The
-/// disposable owner identity comes from HOME, independently of the listener.
-#[tokio::test]
-#[ignore = "requires disposable owner HOME, WW_TEST_GLIA_PORT, WW_TEST_GLIA_ALLOWED and WW_TEST_GLIA_IMAGES"]
-async fn installed_owner_grant() -> Result<()> {
+fn installed_host() -> Result<crate::auth_cmd::LocalHost> {
     use clap::Parser;
 
     #[derive(Parser)]
@@ -291,13 +287,20 @@ async fn installed_owner_grant() -> Result<()> {
         host: crate::auth_cmd::LocalHost,
     }
     let port = std::env::var("WW_TEST_GLIA_PORT")?;
+    Ok(Args::try_parse_from(["check", "--port", &port])?.host)
+}
+
+/// Inspect a real installed policy over the pinned loopback Terminal. The
+/// disposable owner identity comes from HOME, independently of the listener.
+#[tokio::test]
+#[ignore = "requires disposable owner HOME, WW_TEST_GLIA_PORT, WW_TEST_GLIA_ALLOWED and WW_TEST_GLIA_IMAGES"]
+async fn installed_owner_grant() -> Result<()> {
     let allowed = match std::env::var("WW_TEST_GLIA_ALLOWED")?.as_str() {
         "0" => false,
         "1" => true,
         _ => anyhow::bail!("expected 0 or 1"),
     };
-    let args = Args::try_parse_from(["check", "--port", &port])?;
-    args.host
+    installed_host()?
         .with_session(std::future::pending(), async |session| {
             let grant = session.grant;
             assert!(grant.has_stat());
@@ -342,20 +345,11 @@ async fn installed_owner_grant() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires disposable owner HOME, WW_TEST_GLIA_PORT and WW_TEST_GLIA_ECHO"]
 async fn installed_echo() -> Result<()> {
-    use clap::Parser;
-
-    #[derive(Parser)]
-    struct Args {
-        #[command(flatten)]
-        host: crate::auth_cmd::LocalHost,
-    }
-    let port = std::env::var("WW_TEST_GLIA_PORT")?;
     let bytes = std::fs::read(std::env::var("WW_TEST_GLIA_ECHO")?)?;
     assert_eq!(bytes.len(), 2364);
     let selected = cell::routing_key::derive(&bytes);
     for input in [0x00, 0xff] {
-        let args = Args::try_parse_from(["check", "--port", &port])?;
-        args.host.with_session(std::future::pending(), async |session| {
+        installed_host()?.with_session(std::future::pending(), async |session| {
             let grant = session.grant;
             assert!(grant.has_stat() && !grant.has_runtime());
             let extras = grant.get_extras()?;
@@ -382,4 +376,60 @@ async fn installed_echo() -> Result<()> {
         }).await?;
     }
     Ok(())
+}
+
+/// Check the actual owner grant without implementing a shell client.
+/// The shell client owns the frame and interrupt protocol.
+#[tokio::test]
+#[ignore = "requires disposable owner HOME, WW_TEST_GLIA_PORT and WW_TEST_GLIA_SHELL"]
+async fn installed_shell() -> Result<()> {
+    let expected = std::env::var("WW_TEST_GLIA_SHELL")?;
+    installed_host()?
+        .with_session(std::future::pending(), async |session| {
+            let grant = session.grant;
+            assert!(grant.has_stat() && !grant.has_runtime());
+            let extras = grant.get_extras()?;
+            let shell = authority::get_extra::<executor::Client>(&extras, "glia.shell");
+            if expected == "denied" {
+                assert!(shell.is_err());
+                return Ok(());
+            }
+            let shell = shell?;
+            let reply = shell.bytecode_cid_request().send().promise.await?;
+            let id = reply.get()?;
+            assert!(id.get_supports_piped_stderr());
+            assert_eq!(id.get_cid()?.to_str()?, expected);
+            assert!(shell.with_limits_request().send().promise.await.is_err());
+            for case in 0..5 {
+                let mut denied = shell.spawn_request();
+                denied.get().set_pipe_stderr(true);
+                match case {
+                    0 => denied.get().set_pipe_stderr(false),
+                    1 => denied.get().init_args(1).set(0, "source"),
+                    2 => denied.get().init_env(1).set(0, "A=B"),
+                    3 => denied.get().init_fuel_policy().set_scheduled(()),
+                    _ => denied.get().set_membrane(authority::membrane_client(
+                        watch::channel(Epoch::zero()).1,
+                        session.peer.to_bytes(),
+                    )),
+                }
+                assert!(denied.send().promise.await.is_err(), "accepted case {case}");
+            }
+
+            let mut launch = shell.spawn_request();
+            launch.get().set_pipe_stderr(true);
+            let process = launch.send().promise.await?.get()?.get_process()?;
+            let wait = process.wait_request().send().promise;
+            let bootstrap = process.bootstrap_request().send().promise.await?;
+            let control: ww::system_capnp::byte_stream::Client =
+                bootstrap.get()?.get_cap().get_as_capability()?;
+            // No active ticket. An arbitrary interrupt cannot be acknowledged.
+            let mut write = control.write_request();
+            write.get().set_data(&[0; 16]);
+            assert!(write.send().promise.await.is_err());
+            process.kill_request().send().promise.await?;
+            assert_ne!(wait.await?.get()?.get_exit_code(), 0);
+            Ok(())
+        })
+        .await
 }
