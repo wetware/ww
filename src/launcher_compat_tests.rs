@@ -7,6 +7,9 @@ use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork, RpcSystem};
 use std::cell::Cell;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+#[path = "runtime_compat_tests.rs"]
+mod runtime;
+
 pub(super) fn connect<C: FromClientHook>(bootstrap: capnp::capability::Client) -> C {
     let (server, client) = tokio::io::duplex(4096);
     let network = |stream, side| {
@@ -88,33 +91,53 @@ fn accepted_fuel_schema_ids() {
     );
 }
 
+fn native_runtime(
+    content_client: Option<ipfs::HttpClient>,
+) -> (
+    system_capnp::runtime::Client,
+    system_capnp::membrane::Client,
+    cell::engine::EpochPublisher,
+    rpc::outbound::OutboundRegistry,
+) {
+    let (engine, publisher) = cell::engine::runtime_engine().unwrap();
+    let guard = authority::EpochGuard::fixed(authority::Epoch::zero());
+    let membrane = authority::membrane_client(guard.receiver.clone(), b"legacy");
+    let registry = rpc::outbound::OutboundRegistry::default();
+    let runtime = create_runtime_client_with_options(
+        false,
+        guard,
+        engine,
+        None,
+        CachePolicy::Isolated,
+        crate::services::test_filesystem_resources(),
+        RuntimeClientOptions {
+            content_client,
+            outbound_registry: registry.clone(),
+            ..RuntimeClientOptions::default()
+        },
+    );
+    (runtime, membrane, publisher, registry)
+}
+
+fn component() -> Vec<u8> {
+    wat::parse_str(include_str!(
+        "../tests/fixtures/counted-start-component.wat"
+    ))
+    .unwrap()
+}
+
 async fn native_executor() -> capnp::Result<(
     system_capnp::executor::Client,
     system_capnp::membrane::Client,
     cell::engine::EpochPublisher,
     rpc::outbound::OutboundRegistry,
 )> {
-    let (engine, publisher) = cell::engine::runtime_engine().unwrap();
-    let guard = authority::EpochGuard::fixed(authority::Epoch::zero());
-    let membrane = authority::membrane_client(guard.receiver.clone(), b"legacy");
-    let registry = rpc::outbound::OutboundRegistry::default();
-    let runtime = create_runtime_client_with_outbound_registry(
-        false,
-        guard,
-        engine,
-        None,
-        CachePolicy::Isolated,
-        None,
-        crate::services::test_filesystem_resources(),
-        registry.clone(),
-    );
+    let (runtime, membrane, publisher, registry) = native_runtime(None);
+    let bytes = component();
     let mut load = runtime.load_request();
-    let wasm = wat::parse_str(include_str!(
-        "../tests/fixtures/counted-start-component.wat"
-    ))
-    .unwrap();
-    load.get().set_wasm(&wasm);
-    let native = load.send().promise.await?.get()?.get_executor()?;
+    load.get().init_executable().set_bytecode(&bytes);
+    let response = load.send().promise.await?;
+    let native = cell::executable::loaded_bytecode(&bytes, response.get()?).unwrap();
     Ok((native, membrane, publisher, registry))
 }
 
