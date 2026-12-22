@@ -10,7 +10,9 @@ use cid::Cid;
 use futures::future::BoxFuture;
 
 use super::codec::{self, Directory, Link, Node};
-use super::operation::{CompositionError, FrozenMount, FrozenSource, GuestTarget, SourceKind};
+use super::operation::{
+    CompositionError, FrozenLayer, FrozenMount, FrozenSource, GuestTarget, SourceKind,
+};
 use super::whiteout;
 
 pub const PROFILE: &str = "wetware-composer-v1";
@@ -265,6 +267,7 @@ pub(super) struct InspectionBudget {
     nodes: usize,
     read_bytes: usize,
     work: usize,
+    whiteouts: WhiteoutBudget,
 }
 
 impl InspectionBudget {
@@ -276,6 +279,36 @@ impl InspectionBudget {
         self.work += 1;
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct WhiteoutBudget {
+    bytes: usize,
+    paths: usize,
+}
+
+/// Verify the descriptor and its link before asking Kubo to traverse the DAG.
+/// Composer validates the payload tree under the composition budget after pinning.
+pub(super) async fn inspect_whiteout(
+    source: &impl BlockSource,
+    cid: Cid,
+    budget: &mut InspectionBudget,
+) -> Result<()> {
+    let mut inspector = Composer::new(
+        source,
+        Limits {
+            max_nodes: MAX_NODES.saturating_sub(budget.nodes),
+            max_read_bytes: MAX_BYTES.saturating_sub(budget.read_bytes),
+            max_written_bytes: 0,
+            max_work: MAX_WORK.saturating_sub(budget.work),
+        },
+    );
+    inspector.bounded_source_reads = true;
+    inspector.read_whiteout(cid, &mut budget.whiteouts).await?;
+    budget.nodes += 1;
+    budget.read_bytes += inspector.read_bytes;
+    budget.work += inspector.work;
+    Ok(())
 }
 
 pub(super) struct CaptureInspection {
@@ -454,6 +487,20 @@ async fn compose_mounts_with_limits(
     .await
 }
 
+pub(super) async fn compose_layers(
+    source: &impl BlockSource,
+    initial_root: Option<Cid>,
+    layers: &[FrozenLayer],
+) -> Result<Composition> {
+    let root = GuestTarget::root();
+    let operations = initial_root
+        .into_iter()
+        .map(|cid| (cid, &root))
+        .chain(layers.iter().map(|layer| (layer.cid(), layer.target())));
+    let count = operations.clone().count();
+    compose_operations(source, operations, count, true, LIMITS).await
+}
+
 async fn compose_operations<'a>(
     source: &impl BlockSource,
     operations: impl Iterator<Item = (Cid, &'a GuestTarget)>,
@@ -470,38 +517,14 @@ async fn compose_operations<'a>(
     // Validate every source before applying any operation. The requested depth
     // includes the entire file sub-DAG, even when cached at a shallower path.
     let mut validated = Vec::with_capacity(count);
-    let mut manifest_bytes = 0;
-    let mut manifest_paths = 0;
+    let mut whiteout_budget = WhiteoutBudget::default();
     for (cid, target) in operations {
         let (payload, deletions) = if allow_whiteouts && cid.codec() == whiteout::CODEC {
             ensure!(
                 target.components().is_empty(),
                 CompositionError::InvalidTarget("whiteout layers require the root target".into())
             );
-            ensure!(
-                composer.nodes.len() < composer.limits.max_nodes,
-                CompositionError::ResourceLimit("Composer node limit exceeded by whiteout")
-            );
-            composer.limits.max_nodes -= 1;
-            let remaining = whiteout::MAX_BYTES - manifest_bytes;
-            let bytes = composer
-                .read_block_with_limit(&cid, remaining as u64, || {
-                    CompositionError::ResourceLimit(
-                        "composition exceeds 64 KiB of whiteout manifests",
-                    )
-                })
-                .await?;
-            manifest_bytes += bytes.len();
-            let (payload, deletions) = whiteout::decode(&cid, &bytes)?;
-            manifest_paths += deletions.len();
-            ensure!(
-                manifest_paths <= whiteout::MAX_PATHS,
-                CompositionError::ResourceLimit("composition exceeds 128 whiteout paths")
-            );
-            for path in &deletions {
-                composer.charge_work(path.components().len())?;
-            }
-            (payload, deletions)
+            composer.read_whiteout(cid, &mut whiteout_budget).await?
         } else {
             (Some(cid), Vec::new())
         };
@@ -584,6 +607,35 @@ fn invalid_dag(error: anyhow::Error) -> anyhow::Error {
 }
 
 impl<S: BlockSource> Composer<'_, S> {
+    async fn read_whiteout(
+        &mut self,
+        cid: Cid,
+        budget: &mut WhiteoutBudget,
+    ) -> Result<(Option<Cid>, Vec<GuestTarget>)> {
+        ensure!(
+            self.nodes.len() < self.limits.max_nodes,
+            CompositionError::ResourceLimit("Composer node limit exceeded by whiteout")
+        );
+        let remaining = whiteout::MAX_BYTES - budget.bytes;
+        let bytes = self
+            .read_block_with_limit(&cid, remaining as u64, || {
+                CompositionError::ResourceLimit("composition exceeds 64 KiB of whiteout manifests")
+            })
+            .await?;
+        self.limits.max_nodes -= 1;
+        budget.bytes += bytes.len();
+        let (payload, deletions) = whiteout::decode(&cid, &bytes)?;
+        budget.paths += deletions.len();
+        ensure!(
+            budget.paths <= whiteout::MAX_PATHS,
+            CompositionError::ResourceLimit("composition exceeds 128 whiteout paths")
+        );
+        for path in &deletions {
+            self.charge_work(path.components().len())?;
+        }
+        Ok((payload, deletions))
+    }
+
     fn new(source: &S, limits: Limits) -> Composer<'_, S> {
         Composer {
             source,

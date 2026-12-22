@@ -279,7 +279,11 @@ async fn exercise_booted_host() {
     let dir = root.path();
     let packaged = std::path::PathBuf::from(std::env::var_os("WW_PACKAGED_FHS").unwrap());
     let layer = dir.join("commands");
-    fs::create_dir_all(layer.join("bin")).unwrap();
+    for path in ["boot/kernel.wasm", "bin/status.wasm", "bin/welcome.wasm"] {
+        let destination = layer.join(path);
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::copy(packaged.join(path), destination).unwrap();
+    }
     let image = "/bin/welcome.wasm";
     let source = "./commands/bin/welcome.wasm";
     let bytes = fs::read(std::env::var_os("WW_COMMAND_FIXTURE").unwrap()).unwrap();
@@ -319,8 +323,6 @@ async fn exercise_booted_host() {
         .arg(admin.to_string())
         .arg("--identity")
         .arg(&host_identity)
-        .arg("--fhs-root")
-        .arg(&packaged)
         .arg("--ipns-stem")
         .arg(stem_key.public().to_peer_id().to_string())
         .arg("--ipns-routing-url")
@@ -334,6 +336,7 @@ async fn exercise_booted_host() {
         .env("RUST_LOG", "ww=info,ww::launcher=trace")
         .stderr(Stdio::from(fs::File::create(&log).unwrap()))
         .env("HOME", dir.canonicalize().unwrap())
+        .env_remove("WW_FHS_ROOT")
         .env_remove("WW_TTY")
         .env("WW_CWASM_DIR", dir.join("cache"))
         .stdin(Stdio::null())
@@ -419,8 +422,8 @@ async fn exercise_booted_host() {
 
     // The next effective FHS replaces welcome with the argv and I/O fixture.
     fs::write(layer.join("bin/welcome.wasm"), &bytes).unwrap();
-    let overlay = kubo.add_dir(&layer).await.unwrap();
-    records.send(binding(&stem_key, &overlay, 1)).unwrap();
+    let replacement = kubo.add_dir(&layer).await.unwrap();
+    records.send(binding(&stem_key, &replacement, 1)).unwrap();
     wait_epoch(&http, &base, &mut host, 1).await;
     for operand in ["welcome", source, &file_cid] {
         assert_launch(dir, &pinned, &identity, operand).await;

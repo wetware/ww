@@ -18,10 +18,11 @@ defines the remaining activation gates.
 ## Runtime deployment lifecycle
 
 The host-side `deployment` module owns runtime deployment transitions. A
-deployment combines a frozen installed FHS baseline, an optional authoritative
-Stem head, frozen namespace images, and ordered CLI `FrozenMount` operations.
-This order applies from lowest to highest priority to every guest path.
-Directory targets merge recursively; other collisions use the later source.
+deployment selects one root image from the installed FHS, an explicit immutable
+CID, or the current Atom or IPNS Stem head. A Stem binds a complete materialized
+UnixFS root. Explicit namespace overlays apply next, then frozen positional
+operations in argument order. Directory targets merge recursively. Other
+collisions use the later source.
 
 Before deployment starts, the CLI captures all local sources in one admitted
 batch, then publishes and verifies the snapshots. Source CIDs, targets, and
@@ -64,9 +65,9 @@ components, and oversize components are deterministic preparation failures.
 Unavailable content and transport failures retain bounded retry. Unexpected
 internal errors remain fatal. No failure selects embedded or previous bytes.
 
-A valid head without `/boot/kernel.wasm` can inherit the installed kernel through
-ordinary composition. Invalid or unavailable heads cannot become baseline-only
-deployments. Baseline inheritance has no automatic expiration.
+Kernel selection reads only the effective root. A missing kernel fails
+preparation. Boot captures the installed FHS only for the installed root mode.
+With an empty overlay list, composition preserves the selected root CID.
 
 Deployment drains queued Source updates after preparation and teardown. A
 newer update supersedes the prepared root. If the prepared root remains current,
@@ -215,12 +216,12 @@ replacing the Host. See [installation](installation.md) and
 owned baseline; it never restarts the Host or rewrites namespaces. Existing
 namespace configuration remains intact.
 
-An operator can explicitly configure the `ww` namespace with the Host's own
+An operator can configure `~/.ww/etc/ns/ww` with the Host's own
 IPNS name and an immutable bootstrap CID. On startup, the Host signs that
-configured target and selects the same immutable CID for the image layer.
+configured target. Include its configuration root with `--namespace-root` to
+apply the same CID as an overlay.
 A subsequent gateway response cannot change that selection. If initial
-publication has a temporary failure, the Host still uses the configured CID
-and retries publication in the background. Software installation does not grant
+publication has a temporary failure, the Host retries it in the background. Software installation does not grant
 this publication authority.
 
 The publisher stores its canonical raw record at
@@ -257,8 +258,8 @@ The packaged container FHS supplies the installed baseline:
 
 All three container recipes set `WW_FHS_ROOT=/usr/share/wetware/kernel` and
 default to `ww boot`. The baseline stays outside the writable HOME volume.
-Stem, namespace, and explicit CLI content can override baseline paths through
-the same composition rules. Explicit CLI operations remain highest across epochs.
+Explicit namespace and positional overlays apply above the selected root.
+Unset `WW_FHS_ROOT` to select an immutable CID or Stem instead.
 
 The Rust pid0 directly installs the image-owned `/status` composition.
 
