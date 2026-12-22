@@ -20,6 +20,19 @@ fn post_parse_faults_and_exact_retry() {
 }
 
 #[test]
+fn retained_callback_evidence_after_optional_allocation_failure() {
+    sweep(
+        "q h",
+        &[(
+            "let w () = perform emit 7 let h () = w () let p () f !pure = f ()
+         let q = p () let main () = q h",
+            true,
+            true,
+        )],
+    );
+}
+
+#[test]
 fn arithmetic_faults_and_exact_retry() {
     let cases = [
         (
@@ -135,6 +148,14 @@ fn sweep_with(label: &str, cases: &[(&str, bool, bool)], selection: Selection<'_
                         (_, Err(Error::WorkLimit)) if fail == 0 => assert_eq!(used, budget),
                         (Err(Error::Conflict(full)), Err(Error::Conflict(c))) if c.truncated => {
                             purity_tests::compare(full, &c);
+                            TRIAL.set(Some((0, 1)));
+                            let view = c.evidence();
+                            assert_eq!(view.steps, c.absence);
+                            assert_eq!(view.label, &full.label);
+                            assert_eq!(view.required, &full.required);
+                            assert_eq!(view.pin.unwrap().origin, full.pin().unwrap().origin);
+                            assert!(view.truncated);
+                            assert_eq!(TRIAL.take().unwrap().0, 0);
                             truncated += 1;
                         }
                         (_, other) => panic!("unexpected fault result {other:?}"),
