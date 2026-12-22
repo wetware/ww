@@ -20,7 +20,7 @@ impl executor::Server for Stage {
         };
         if !a.has_membrane()
             || a.has_fuel_policy()
-            || a.get_env()?.len() != 0
+            || !a.get_env()?.is_empty()
             || !a.get_pipe_stderr()
             || a.get_args()?.len() != 1
             || a.get_args()?.get(0)?.to_str()? != expected

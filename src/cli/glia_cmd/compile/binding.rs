@@ -222,7 +222,7 @@ impl executor::Server for Bound {
         let args = p.get()?;
         // Never graft caller authority or accept a caller-selected program.
         if args.has_membrane()
-            || args.get_env()?.len() != 0
+            || !args.get_env()?.is_empty()
             || !args.get_pipe_stderr()
             || args.has_fuel_policy()
             || args.get_args()?.len() != 2
