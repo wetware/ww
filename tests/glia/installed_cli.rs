@@ -441,6 +441,24 @@ async fn run_source(home: &Path, input: &[u8]) -> Result<Output> {
     Ok(timeout(LIMIT, child.wait_with_output()).await??)
 }
 
+async fn expect_run(home: &Path, input: &[u8], expected: &[u8]) -> Result<()> {
+    let work = home.join("work");
+    let result = run_source(home, input).await?;
+    ensure!(
+        result.status.success() && result.stdout == expected && result.stderr.is_empty(),
+        "ww run hello.glia: {} stdout={:02x?} stderr={}",
+        result.status,
+        result.stdout,
+        String::from_utf8_lossy(&result.stderr)
+    );
+    ensure!(fs::read(work.join("hello.wasm"))? == ORIGINAL && fs::read_dir(work)?.count() == 2);
+    eprintln!(
+        "ww run hello.glia input={input:02x?} stdout={:02x?} stderr empty exit 0",
+        result.stdout
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires signed source installation, pinned echo program and free loopback port 2025"]
 async fn authorized_program() -> Result<()> {
@@ -482,19 +500,7 @@ async fn authorized_program() -> Result<()> {
     ensure!(std::str::from_utf8(&stored)?.trim() == pin);
     fs::write(&artifact, ORIGINAL)?;
     for input in [&[0u8][..], &[0xff], &[]] {
-        let result = run_source(&home, input).await?;
-        ensure!(
-            result.status.success() && result.stdout == input && result.stderr.is_empty(),
-            "ww run hello.glia: {} stdout={:02x?} stderr={}",
-            result.status,
-            result.stdout,
-            String::from_utf8_lossy(&result.stderr)
-        );
-        ensure!(fs::read(&artifact)? == ORIGINAL && fs::read_dir(&work)?.count() == 2);
-        eprintln!(
-            "ww run hello.glia input={input:02x?} stdout={:02x?} stderr empty exit 0",
-            result.stdout
-        );
+        expect_run(&home, input, input).await?;
     }
 
     // Re-read the current source, even with an approved program still available.
@@ -517,4 +523,53 @@ async fn authorized_program() -> Result<()> {
     ensure!(String::from_utf8_lossy(&invalid.stderr).contains("cleanup Confirmed"));
     host.kill().await?;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires WW_GLIA_RUN_ACCEPTED=1 without a program pin and free loopback port 2025"]
+async fn accepted_program() -> Result<()> {
+    ensure!(
+        option_env!("WW_GLIA_RUN_ACCEPTED") == Some("1")
+            && option_env!("WW_GLIA_PROGRAM_CID").is_none(),
+        "build with single-result execution and no pinned program"
+    );
+    let _port = DEFAULT_PORT.lock().await;
+    let (dir, _kubo, mut host, port) = setup(Package::Source).await?;
+    let home = dir.path().canonicalize()?;
+    let source = home.join("work/hello.glia");
+    let echo = include_str!("conformance/m1/echo-byte.glia");
+    fs::write(&source, echo)?;
+    for input in [&[0u8][..], &[0xff], &[], b"Q"] {
+        expect_run(&home, input, input).await?;
+    }
+
+    // Only the source changes. No preceding compile, block import or Host restart.
+    let twice = echo.replace(
+        "perform IO::write_byte b",
+        "let _ = perform IO::write_byte b in perform IO::write_byte b",
+    );
+    ensure!(twice != echo);
+    fs::write(&source, twice)?;
+    expect_run(&home, b"Q", b"QQ").await?;
+
+    // A failed build cannot fall back to the last result or the adjacent file.
+    fs::write(&source, b"let main () =")?;
+    let invalid = run_source(&home, b"Q").await?;
+    preserved(
+        &home,
+        &invalid,
+        "frontend revision 1 parse Syntax",
+        ORIGINAL,
+    )?;
+    ensure!(String::from_utf8_lossy(&invalid.stderr).contains("cleanup Confirmed"));
+    fs::write(&source, echo)?;
+    expect_run(&home, b"Q", b"Q").await?;
+    cancel_input(&home, &port, ORIGINAL).await?;
+    host.kill().await?;
+    preserved(
+        &home,
+        &run_source(&home, &[]).await?,
+        "Host unavailable",
+        ORIGINAL,
+    )
 }
