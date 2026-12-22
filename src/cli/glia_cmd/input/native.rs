@@ -19,7 +19,7 @@ impl CompileArgs {
         stdin: &impl AsFd,
         interrupt: impl Future<Output = io::Result<()>>,
     ) -> Result<Vec<u8>> {
-        if self.file.is_some() {
+        if self.source.file.is_some() {
             return self.read(&mut tokio::io::empty(), interrupt).await;
         }
 

@@ -11,6 +11,10 @@ use ww::upgrade::storage as durable;
 
 use super::upgrade_cmd::{self, ReleaseArgs, Scope};
 
+mod proof;
+pub(super) mod startup;
+use proof::Baseline;
+
 const EXECUTABLE: &str = "bin/ww";
 
 #[cfg(test)]
@@ -350,6 +354,10 @@ fn migrate(root: &Path, state: &Receipt) -> Result<Receipt> {
 }
 
 pub(super) fn installed_fhs(root: &Path) -> Result<()> {
+    check_fhs(root, None).map(drop)
+}
+
+fn check_fhs(root: &Path, signed: Option<&ww::release::descriptor::Selection>) -> Result<Receipt> {
     let home = root.parent().context("installation HOME")?;
     parents(home, &root.join("installation.json"))?;
     ensure!(
@@ -357,6 +365,12 @@ pub(super) fn installed_fhs(root: &Path) -> Result<()> {
         "pending FHS update; run ww image upgrade to recover"
     );
     let state = Receipt::load(root)?;
+    if let Some(selection) = signed {
+        ensure!(
+            state.fhs_hashes().count() == selection.deployment().files.len(),
+            "installed FHS differs from signed inventory"
+        );
+    }
     for (name, hash) in state.fhs_hashes() {
         let path = root.join(name);
         parents(home, &path)?;
@@ -367,25 +381,28 @@ pub(super) fn installed_fhs(root: &Path) -> Result<()> {
             )
         })?;
         ensure!(*hash == digest(&bytes), "{}", incompatible(&path));
+        if let Some(selection) = signed {
+            selection
+                .deployment()
+                .artifacts()
+                .find(|file| file.path == name)
+                .context("missing installed file in signed FHS inventory")?
+                .verify(&bytes)?;
+        }
     }
-    Ok(())
+    Ok(state)
 }
 
-/// Exclude FHS writers until the local capture worker owns immutable bytes.
+struct StartupGuard {
+    lock: FhsGuard<'static>,
+    receipt: Option<Receipt>,
+}
+
 /// Check every local mount, including explicit overlays and ancestor directories.
-pub(super) fn startup_guard(
-    mounts: &[ww::cell::mount::Mount],
-) -> Result<Option<FhsGuard<'static>>> {
-    let Some(home) = dirs::home_dir() else {
-        return Ok(None);
-    };
-    startup_guard_at(&home, mounts)
-}
-
 fn startup_guard_at(
     home: &Path,
     mounts: &[ww::cell::mount::Mount],
-) -> Result<Option<FhsGuard<'static>>> {
+) -> Result<Option<StartupGuard>> {
     use ww::cell::mount::{classify_source, MountSource};
     let root = home.join(".ww");
     let managed = match root.join("fhs").canonicalize() {
@@ -410,12 +427,17 @@ fn startup_guard_at(
         managed == root.join("fhs").canonicalize()?,
         "managed FHS changed before capture; retry startup"
     );
-    if durable::exists(&root.join("installation.json"))?
+    let receipt = if durable::exists(&root.join("installation.json"))?
         || durable::exists(&root.join("image-update.json"))?
     {
-        installed_fhs(&root)?;
-    }
-    Ok(Some(guard))
+        Some(check_fhs(&root, None)?)
+    } else {
+        None
+    };
+    Ok(Some(StartupGuard {
+        lock: guard,
+        receipt,
+    }))
 }
 
 fn relative_files(files: BTreeMap<String, Vec<u8>>) -> Result<BTreeMap<String, Vec<u8>>> {
@@ -551,6 +573,11 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
     let state = Receipt::read(&root)?;
     let _fhs = lock.exclusive_fhs()?;
     ensure!(args.release.release.is_some() || args.payload.is_some() || state.is_some(), "automatic release discovery awaits trusted channel provisioning; use ww install --release <CID> or the authenticated shell bootstrap");
+    let baseline = Baseline::read(&root)?;
+    ensure!(
+        state.is_some() || baseline == Baseline::Unbound,
+        "orphaned FHS proof reference; preserve installation evidence"
+    );
     let current = std::env::current_exe()?.canonicalize()?;
     let native = if args.release.release.is_some() {
         selected
@@ -618,6 +645,11 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
     if let Some(selected) = &selected {
         selected.selection.verify_host(&native)?;
         selected.selection.verify_deployment(&files)?;
+    }
+    // A retry may finish a partially written installation, but may not
+    // relabel already bound bytes with another release.
+    if let Some(selection) = baseline.selection(&root, &args.release)? {
+        selection.verify_deployment(&files)?;
     }
     let files = relative_files(files)?;
     if let Some(payload) = &args.payload {
@@ -760,6 +792,14 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
             let path = root.join(name);
             if read_regular(&path)?.as_deref() != Some(payload.as_slice()) {
                 atomic_write(&path, payload, name == EXECUTABLE)?;
+            }
+        }
+        // Publish the binding before completing ownership. A crash here
+        // leaves startup closed until the exact package has been restored.
+        if baseline == Baseline::Unbound {
+            if let Some(selected) = &selected {
+                let proof = durable::retain_release_proof(&home, selected.native.generation())?;
+                Baseline::Signed(proof).publish(&root)?;
             }
         }
         next.complete = true;
@@ -1026,6 +1066,8 @@ struct ImageJournal {
     before: Vec<u8>,
     after: Vec<u8>,
     release: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proofs: Option<proof::Transition>,
 }
 
 fn image_store(root: &Path, hash: &str) -> Result<PathBuf> {
@@ -1039,25 +1081,32 @@ fn image_store(root: &Path, hash: &str) -> Result<PathBuf> {
     Ok(root.join(".fhs-recovery").join(hash))
 }
 
-fn image_generation<'a>(root: &Path, state: &'a Receipt) -> Result<BTreeMap<&'a str, Vec<u8>>> {
+fn image_generation(root: &Path, state: &Receipt) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut result = BTreeMap::new();
     for (name, hash) in state.fhs_hashes() {
         let path = image_store(root, hash)?;
         parents(root.parent().context("HOME")?, &path)?;
         let bytes = read_regular(&path)?.context("retained FHS artifact is missing")?;
         ensure!(digest(&bytes) == *hash, "retained FHS artifact is corrupt");
-        result.insert(name, bytes);
+        result.insert(name.to_owned(), bytes);
     }
     Ok(result)
 }
 
-fn recover_image(root: &Path, check: bool) -> Result<Option<ImageRecovery>> {
+fn recover_image(root: &Path, check: bool, args: &ReleaseArgs) -> Result<Option<ImageRecovery>> {
     let Some(bytes) = durable::read_record(&root.join("image-update.json"))? else {
         return Ok(None);
     };
     let journal: ImageJournal =
         serde_json::from_slice(&bytes).context("invalid FHS recovery journal")?;
-    ensure!(journal.version == 1, "unsupported FHS recovery journal");
+    match (journal.version, &journal.proofs) {
+        (1, None) => ensure!(
+            Baseline::read(root)? == Baseline::Unbound,
+            "legacy journal cannot replace a proof-bound FHS"
+        ),
+        (2, Some(proofs)) => proofs.validate(root, &journal.release)?,
+        _ => anyhow::bail!("unsupported FHS recovery journal"),
+    }
     let before = Receipt::decode(&journal.before)?;
     let after = Receipt::decode(&journal.after)?;
     ensure!(
@@ -1069,10 +1118,35 @@ fn recover_image(root: &Path, check: bool) -> Result<Option<ImageRecovery>> {
     );
     let current = Receipt::read(root)?.context("FHS recovery ownership receipt is missing")?;
     ensure!(current.encode()? == before.encode()? || current.encode()? == after.encode()?, "installation receipt changed outside the recorded FHS transaction; preserve recovery evidence");
-    let (state, payload, action, release) = match image_generation(root, &after) {
-        Ok(payload) => (&after, payload, "completed recorded FHS update", Some(journal.release.clone())),
-        Err(_) => (&before, image_generation(root, &before).context("neither recorded FHS generation is recoverable; preserve journal and restore retained artifacts")?, "restored previous FHS baseline", None),
+    let (prior, target) = match journal.proofs {
+        Some(proofs) => (proofs.before, Baseline::Signed(proofs.after)),
+        None => (Baseline::Unbound, Baseline::Unbound),
     };
+    let (state, binding, payload, action, release) = match image_generation(root, &after) {
+        Ok(payload) => (
+            &after,
+            target,
+            payload,
+            "completed recorded FHS update",
+            Some(journal.release),
+        ),
+        Err(error) => {
+            let payload = image_generation(root, &before).with_context(|| format!(
+                "neither recorded FHS generation is recoverable; preserve journal and restore retained artifacts (target: {error:#})"))?;
+            (
+                &before,
+                prior,
+                payload,
+                "restored previous FHS baseline",
+                None,
+            )
+        }
+    };
+    // Only missing or corrupt payloads select rollback. A missing proof
+    // or a trust failure must never downgrade a transaction to unbound.
+    if let Some(selection) = binding.selection(root, args)? {
+        selection.verify_deployment(&payload)?;
+    }
     let paths = transaction_paths(&before, &after);
     for &name in &paths {
         let path = root.join(name);
@@ -1097,6 +1171,7 @@ fn recover_image(root: &Path, check: bool) -> Result<Option<ImageRecovery>> {
                 None => durable::remove(&path)?,
             }
         }
+        binding.publish(root)?;
         durable::write_record(&root.join("installation.json"), &state.encode()?)?;
         durable::write_record(&root.join("image-update-retained.json"), &bytes)?;
         durable::remove(&root.join("image-update.json"))?;
@@ -1155,7 +1230,7 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
         !durable::exists(&root.join("host-upgrade.json"))?,
         "pending Host upgrade; recover it with ww upgrade first"
     );
-    if let Some(recovered) = recover_image(&root, args.check)? {
+    if let Some(recovered) = recover_image(&root, args.check, &args.release)? {
         return Report {
             version: 1,
             operation: if args.json { IMAGE_UPGRADE_OPERATION } else { "image upgrade" },
@@ -1173,8 +1248,8 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
         }.print(args.json);
     }
     lock.reject_pending()?;
-    installed_fhs(&root)?;
-    let before = Receipt::load(&root)?;
+    let prior = Baseline::read(&root)?;
+    let before = check_fhs(&root, prior.selection(&root, &args.release)?.as_ref())?;
     let installed = read_regular(&root.join(EXECUTABLE))?.context("installed Host is missing")?;
     ensure!(
         digest(&installed) == before.hashes[0],
@@ -1221,6 +1296,17 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
             ));
         }
     }
+    // A manifest-only installation can acquire its first descriptor even
+    // when an authenticated update has no payload changes. Verify the actual
+    // installed bytes before publishing the single new record. Never relabel
+    // an already bound generation on an equivalent update.
+    if !changed && prior == Baseline::Unbound {
+        check_fhs(&root, Some(&selected.selection))?;
+        if !args.check {
+            let proof = durable::retain_release_proof(&home, selected.native.generation())?;
+            Baseline::Signed(proof).publish(&root)?;
+        }
+    }
     if !args.check && changed {
         let _ = migrate(&root, &before)?;
         let store = root.join(".fhs-recovery");
@@ -1244,8 +1330,13 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
                 .context("missing signed FHS artifact")?;
             atomic_write(&image_store(&root, hash)?, bytes, false)?;
         }
+        let proof = durable::retain_release_proof(&home, selected.native.generation())?;
         let journal = ImageJournal {
-            version: 1,
+            version: 2,
+            proofs: Some(proof::Transition {
+                before: prior,
+                after: proof,
+            }),
             before: before.encode()?,
             after: after.encode()?,
             release: selected.root.to_string(),
@@ -1254,7 +1345,8 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
             &root.join("image-update.json"),
             &serde_json::to_vec(&journal)?,
         )?;
-        let recovered = recover_image(&root, false)?.context("missing FHS recovery journal")?;
+        let recovered =
+            recover_image(&root, false, &args.release)?.context("missing FHS recovery journal")?;
         ensure!(
             recovered.release.is_some(),
             "target FHS unavailable; restored previous FHS baseline"
@@ -1344,6 +1436,7 @@ fn uninstall_with(
         }
     }
     // Validate all metadata before changing lifecycle state or software.
+    Baseline::read(&root)?;
     for name in [
         "installation.json",
         "installed-release.json",
@@ -1364,6 +1457,7 @@ fn uninstall_with(
                 durable::remove(&path)?;
             }
         }
+        durable::remove(&root.join(proof::ACTIVE))?;
         durable::remove(&root.join("installed-release.json"))?;
         durable::remove(&root.join("installation.json"))?;
         // The tombstone above is usable ownership for a retry after metadata
@@ -1405,6 +1499,19 @@ fn archive_uninstalled_native_retention(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recover_image(root: &Path, check: bool) -> Result<Option<ImageRecovery>> {
+        super::recover_image(
+            root,
+            check,
+            &ReleaseArgs {
+                release: None,
+                ipfs_url: None,
+                ipns_routing_url: None,
+                trusted_release_keys: None,
+            },
+        )
+    }
 
     #[test]
     fn image_heading_uses_default_foreground_and_terminal_only_markers() {
@@ -1510,6 +1617,7 @@ mod tests {
         }
         let journal = ImageJournal {
             version: 1,
+            proofs: None,
             before: before.encode().unwrap(),
             after: after.encode().unwrap(),
             release: "authenticated-release-sentinel".into(),
@@ -1521,6 +1629,52 @@ mod tests {
         )
         .unwrap();
         (home, before, after)
+    }
+
+    #[test]
+    fn image_recovery_rejects_lost_or_foreign_proof_bindings_before_writing() {
+        let (home, before, _) = fixture();
+        let root = home.path().join(".ww");
+        let pending = root.join("image-update.json");
+        let mut journal: ImageJournal =
+            serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
+        let reference = |tag: u8| ww::upgrade::provenance::ProofReference {
+            root: cid::Cid::new_v1(
+                0x70,
+                cid::multihash::Multihash::wrap(0x12, &[tag; 32]).unwrap(),
+            )
+            .to_string(),
+            size: 1,
+            sha256: "00".repeat(32),
+        };
+        let reject = |journal: &ImageJournal, expected: &str| {
+            let bytes = serde_json::to_vec(journal).unwrap();
+            durable::write_record(&pending, &bytes).unwrap();
+            let error = recover_image(&root, false).err().unwrap();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            assert_eq!(std::fs::read(&pending).unwrap(), bytes);
+            assert_eq!(Receipt::load(&root).unwrap().hashes, before.hashes);
+            assert_eq!(
+                std::fs::read(root.join(KERNEL_PATH)).unwrap(),
+                b"old kernel"
+            );
+        };
+        let prior = Baseline::Signed(reference(1));
+        prior.publish(&root).unwrap();
+        reject(&journal, "legacy journal");
+        journal.version = 2;
+        reject(&journal, "unsupported FHS recovery journal");
+        journal.proofs = Some(proof::Transition {
+            before: prior,
+            after: reference(2),
+        });
+        reject(&journal, "proof differs from journal release");
+        journal.release = reference(2).root;
+        for binding in [Baseline::Unbound, Baseline::Signed(reference(3))] {
+            binding.publish(&root).unwrap();
+            reject(&journal, "proof changed outside");
+            assert_eq!(Baseline::read(&root).unwrap(), binding);
+        }
     }
 
     #[test]
@@ -1537,6 +1691,7 @@ mod tests {
         }
         let journal = ImageJournal {
             version: 1,
+            proofs: None,
             before: before.encode().unwrap(),
             after: after.encode().unwrap(),
             release: "test".into(),
@@ -1579,6 +1734,7 @@ mod tests {
                     .unwrap();
                 let journal = ImageJournal {
                     version: 1,
+                    proofs: None,
                     before: before.encode().unwrap(),
                     after: after.encode().unwrap(),
                     release: "test".into(),

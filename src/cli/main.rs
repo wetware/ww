@@ -251,6 +251,13 @@ enum Commands {
     /// Show the local Host's listen addresses and connected peer count.
     Stat(auth_cmd::LocalHost),
 
+    /// Compile Glia programs with the installed toolchain.
+    #[cfg(unix)]
+    Glia {
+        #[command(subcommand)]
+        action: glia_cmd::Action,
+    },
+
     /// Run a command Cell using a provisioned Executor on a running Host.
     Run(run_cmd::RunArgs),
 
@@ -725,6 +732,8 @@ impl Commands {
             Commands::Auth {
                 action: auth_cmd::AuthAction::Check(host),
             } => host.invoke(auth_cmd::Operation::Check).await,
+            #[cfg(unix)]
+            Commands::Glia { action } => action.run().await,
             Commands::Stat(host) => host.invoke(auth_cmd::Operation::Stat).await,
             Commands::Run(_) => unreachable!("run uses the command client entrypoint"),
             Commands::Boot(BootArgs {
@@ -1692,16 +1701,15 @@ system::export!({iface_name}Guest);
             &[&deployment_scope],
         )?;
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-        let baseline_guard = installation::startup_guard(&all_mounts)?;
-        let mut mount_resolution = Box::pin(image::resolve_frozen_mounts_with_cancel(
+        let mut mount_resolution = Box::pin(installation::startup::resolve(
             &all_mounts,
+            has_baseline,
             &boot_ipfs_client,
             &mount_transaction,
             authoritative_source,
             &mut cancel_rx,
-            baseline_guard,
         ));
-        let resolved_mounts = tokio::select! {
+        let (resolved_mounts, provenance) = tokio::select! {
             result = &mut mount_resolution => result?,
             service_exit = supervisor.next_service_exit() => {
                 let _ = cancel_tx.send(true);
@@ -1927,7 +1935,7 @@ system::export!({iface_name}Guest);
             filesystem_host: std::sync::Arc::clone(&filesystem_resources),
             filesystem_scope: deployment_scope.clone(),
         };
-        deployment_slot = Some(tokio::select! {
+        deployment_slot = Some((tokio::select! {
             result = ww::deployment::Deployment::bootstrap(
                 deployment_config,
                 epoch_tx,
@@ -1936,10 +1944,13 @@ system::export!({iface_name}Guest);
             service_exit = supervisor.next_service_exit() => {
                 return Err(service_exit_error(service_exit));
             }
-        });
-        let deployment = deployment_slot
+        }, provenance.map(|p| std::sync::Arc::new(installation::startup::Installed::new(p, epoch_rx.clone(), ipfs_client.clone())))));
+        let (deployment, provenance) = deployment_slot
             .as_mut()
             .expect("deployment was just installed");
+        if let Some(baseline) = provenance {
+            baseline.trace();
+        }
         let cid_tree = deployment.cid_tree();
         let rooted_epoch = deployment.current_epoch();
         let root_cid = rooted_epoch
@@ -1989,19 +2000,25 @@ system::export!({iface_name}Guest);
                 kernel_bootstrap, peer_id, &ipfs_client, *root_cid,
             ).await?;
         }
-        let kernel_launcher = ww::deployment::KernelLauncher::new(
-            executor_pool,
-            kernel_identity,
-            kernel_ready_gate,
-            kernel_bootstrap,
-            ww::kernel::RuntimeInputs::new(
+        let inputs = ww::kernel::RuntimeInputs::new(
                 wasm_debug,
                 executor_pool.runtime_engine(),
                 compile_tx,
                 cache_policy,
                 pinset_cache,
                 std::sync::Arc::clone(&filesystem_resources),
-            ),
+            );
+        #[cfg(unix)]
+        let inputs = glia_cmd::configure(inputs, provenance.as_ref(), authority::EpochGuard {
+            issued_seq: rooted_epoch.seq,
+            receiver: epoch_rx.clone(),
+        }, *root_cid, _verifying_key).await;
+        let kernel_launcher = ww::deployment::KernelLauncher::new(
+            executor_pool,
+            kernel_identity,
+            kernel_ready_gate,
+            kernel_bootstrap,
+            inputs,
             ww::kernel::Stdio::Host,
         );
 
@@ -2094,7 +2111,7 @@ system::export!({iface_name}Guest);
         .await;
 
         supervisor.close_filesystem_admission();
-        if let Some(mut deployment) = deployment_slot.take() {
+        if let Some((mut deployment, _provenance)) = deployment_slot.take() {
             deployment.shutdown().await;
         }
         if let Some(executor_pool) = executor_pool_slot.take() {
@@ -2226,6 +2243,8 @@ system::export!({iface_name}Guest);
 fn main() -> Result<std::process::ExitCode> {
     match Cli::parse().command {
         Commands::Run(args) => args.execute(),
+        #[cfg(unix)]
+        command @ Commands::Glia { .. } => Ok(glia_cmd::exit(host_cli(command))),
         command => host_cli(command).map(|()| std::process::ExitCode::SUCCESS),
     }
 }

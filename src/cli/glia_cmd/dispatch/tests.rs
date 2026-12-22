@@ -38,9 +38,11 @@ fn report(result: Result<Artifact>) -> Report<Artifact> {
 
 #[tokio::test]
 async fn source_never_reinterprets_wat() {
-    let error = source::<Artifact>(args(&["--from-wat"]), async |_, _, _| {
-        panic!("dispatched WAT")
-    })
+    let error = source::<Artifact>(
+        LocalHost::default(),
+        args(&["--from-wat"]),
+        async |_, _, _| panic!("dispatched WAT"),
+    )
     .await
     .unwrap_err();
     assert!(error.to_string().contains("WAT"));

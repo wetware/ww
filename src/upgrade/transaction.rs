@@ -373,13 +373,6 @@ fn proof_generation(paths: &Paths, record: &GenerationRecord) -> Result<Authenti
     );
     Ok(generation)
 }
-fn retain_proof(paths: &Paths, generation: &AuthenticatedGeneration) -> Result<()> {
-    paths.create_proof_directory()?;
-    storage::write_proof(
-        &paths.proof(&generation.record().proof)?,
-        generation.proof_bytes(),
-    )
-}
 fn verify_tuple(paths: &Paths, tuple: &NativeTuple) -> Result<()> {
     tuple.validate()?;
     proof_generation(paths, &tuple.generation)?;
@@ -639,7 +632,7 @@ impl UpgradeCoordinator {
         check_deadline(end)?;
         storage::rename(&stage, &self.paths.artifact(artifact))?;
         if let Replacement::Signed(candidate) = replacement {
-            retain_proof(&self.paths, candidate)?;
+            self.paths.retain_proof(candidate)?;
         }
         let after = NativeTuple {
             generation: generation.clone(),

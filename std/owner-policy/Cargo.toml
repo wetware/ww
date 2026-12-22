@@ -7,6 +7,10 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Signed opt-in profile. The matching issuer adds only a scoped source Executor.
+glia-source = []
+
 [dependencies]
 capnp = { workspace = true }
 capnp-rpc = { workspace = true }
