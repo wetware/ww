@@ -472,6 +472,16 @@ jobs:
         python3 tests/test_owner_policy.py
         cargo test --locked -p ww --bin ww auth_cmd::tests::
 
+    - name: Test Composer whiteout admission and retention
+      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      env:
+        WW_TEST_REQUIRE_KUBO: "1"
+      run: |
+        cargo test --locked -p cell --lib whiteout
+        cargo test --locked -p cell --test composer_kubo whiteout
+        cargo test --locked -p ww --lib deployment::tests::
+        cargo test --locked -p ww --test image_check
+
     - name: Test guest CID reads and cache retention with isolated Kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
       env:

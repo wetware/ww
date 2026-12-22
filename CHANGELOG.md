@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   repeat. Healthy owners have no time limit. Stock
   discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
 
+- Select one complete FHS image for boot and image check. Use `--root-cid`
+  or a Stem to select an alternative to the installed image. Apply Composer
+  whiteouts through explicit overlays ([#1178](https://github.com/wetware/ww/issues/1178)).
+
 - Retain an interrupted command spawn until its reply or deadline. Report
   unconfirmed cleanup when the caller cannot verify termination through
   the owning Process ([#1152](https://github.com/wetware/ww/issues/1152)).

@@ -54,7 +54,7 @@ impl super::BootArgs {
         let (baseline, mounts) = super::Commands::startup_mounts(
             &self.mounts,
             self.fhs_root,
-            &mut self.namespace_root,
+            self.root_cid,
             authoritative,
         )?;
         super::Commands::startup_namespaces(
@@ -96,7 +96,9 @@ impl super::BootArgs {
         } {
             pair("--listen", addr);
         }
-        if let Some(baseline) = baseline {
+        if let Some(cid) = self.root_cid {
+            pair("--root-cid", cid.to_string());
+        } else if let Some(baseline) = baseline {
             pair("--fhs-root", baseline.source);
         }
         for root in self.namespace_root {
