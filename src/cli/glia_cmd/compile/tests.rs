@@ -336,3 +336,50 @@ async fn installed_owner_grant() -> Result<()> {
         })
         .await
 }
+
+/// Exercise the installed Host with an independently authorized, immutable
+/// echo command. Never select a tool grant or request Runtime.load here.
+#[tokio::test]
+#[ignore = "requires disposable owner HOME, WW_TEST_GLIA_PORT and WW_TEST_GLIA_ECHO"]
+async fn installed_echo() -> Result<()> {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Args {
+        #[command(flatten)]
+        host: crate::auth_cmd::LocalHost,
+    }
+    let port = std::env::var("WW_TEST_GLIA_PORT")?;
+    let bytes = std::fs::read(std::env::var("WW_TEST_GLIA_ECHO")?)?;
+    assert_eq!(bytes.len(), 2364);
+    let selected = cell::routing_key::derive(&bytes);
+    for input in [0x00, 0xff] {
+        let args = Args::try_parse_from(["check", "--port", &port])?;
+        args.host.with_session(std::future::pending(), async |session| {
+            let grant = session.grant;
+            assert!(grant.has_stat() && !grant.has_runtime());
+            let extras = grant.get_extras()?;
+            let command: executor::Client = authority::get_extra(&extras, "command.executor")?;
+            let info = command.bytecode_cid_request().send().promise.await?;
+            let info = info.get()?;
+            assert_eq!(info.get_cid()?.to_str()?, selected.to_string());
+            assert!(info.get_supports_piped_stderr());
+            let (_, epoch) = watch::channel(Epoch::zero());
+            let mut spawn = command.spawn_request();
+            spawn.get().set_membrane(authority::membrane_client(epoch, session.peer.to_bytes()));
+            spawn.get().set_pipe_stderr(true);
+            spawn.get().init_args(1).set(0, "hello.wasm");
+            let reply = spawn.send().promise.await?;
+            let process = reply.get()?.get_process()?;
+            // No pipelined input. The first write is after owning Process handoff.
+            let mut stderr = Vec::new();
+            let (exit, stdout) = transfer(&process, &[input], &mut stderr).await?;
+            assert_eq!(exit, 0);
+            assert!(stderr.is_empty());
+            assert_eq!(stdout, [input]);
+            eprintln!("installed {selected} after spawn {input:02x} -> {input:02x}, stderr empty, wait {exit}");
+            Ok(())
+        }).await?;
+    }
+    Ok(())
+}
