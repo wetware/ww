@@ -1,0 +1,86 @@
+{
+  "conclusion": "success",
+  "headSha": "2f8953c827ac3ede39d5909ea1e3b770c5f50cbb",
+  "jobs": [
+    {
+      "name": "Solidity (Foundry)",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157491336411"
+    },
+    {
+      "name": "Test architecture map",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157491336941"
+    },
+    {
+      "name": "Check formatting",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157491337036"
+    },
+    {
+      "name": "Check committed Cargo lockfiles",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157491337061"
+    },
+    {
+      "name": "Detect changes",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157491338847"
+    },
+    {
+      "name": "Glia stages and signed installation",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157492348069"
+    },
+    {
+      "name": "Test standalone standard library",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157492348144"
+    },
+    {
+      "name": "Clippy",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157492348172"
+    },
+    {
+      "name": "Fuzz corpus regressions",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157492348176"
+    },
+    {
+      "name": "WASI P3 component tests",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157492348201"
+    },
+    {
+      "name": "Fast Rust tests",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157492348234"
+    },
+    {
+      "name": "Test",
+      "status": "completed",
+      "conclusion": "success",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157506197346"
+    },
+    {
+      "name": "pages",
+      "status": "completed",
+      "conclusion": "skipped",
+      "url": "https://github.com/wetware/ww/actions/runs/51012286659/job/157506492728"
+    }
+  ],
+  "status": "completed",
+  "url": "https://github.com/wetware/ww/actions/runs/51012286659"
+}

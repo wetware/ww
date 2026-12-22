@@ -1,0 +1,16 @@
+
+running 11 tests
+test negative_controls_distinguish_incorrect_observations ... ok
+test records::alias_resumes_lossless_records_after_early_stop ... ok
+test records::ascii_wc_control_distinguishes_posix_and_unicode_whitespace ... ok
+test records::full_payload_pending_cr_accounts_for_lookahead ... ok
+test records::stopping_and_cooperative_pause_keep_shared_suffix ... ok
+test records::oversize_stops_without_reading_to_delimiter ... ok
+test records::bounds_and_failures_preserve_complete_records ... ok
+test records::candidate_record_boundaries_and_original_spans ... ok
+6405 partition and terminal combinations
+test every_partition_preserves_output_positions_and_terminal_cause ... ok
+test all_leads_and_continuation_byte_values ... ok
+test carry_and_refills_stay_bounded ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s

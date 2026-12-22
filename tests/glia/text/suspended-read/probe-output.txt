@@ -1,0 +1,28 @@
+test_cancel_after_syscall_before_delivery (__main__.ActualSuspension.test_cancel_after_syscall_before_delivery) ... ok
+test_cancel_readiness_wait_confirms_zero (__main__.ActualSuspension.test_cancel_readiness_wait_confirms_zero) ... ok
+test_cancelled_lookahead_keeps_typed_faults_and_cursor (__main__.Suspend.test_cancelled_lookahead_keeps_typed_faults_and_cursor) ... ok
+test_completion_first_has_one_outcome (__main__.Suspend.test_completion_first_has_one_outcome) ... ok
+test_confirmed_bytes_pending_cr_both_projections (__main__.Suspend.test_confirmed_bytes_pending_cr_both_projections) ... ok
+test_confirmed_zero_partial_utf8_resumes_without_replay (__main__.Suspend.test_confirmed_zero_partial_utf8_resumes_without_replay) ... ok
+test_uncertain_reports_cannot_choose_safe_retry (__main__.Suspend.test_uncertain_reports_cannot_choose_safe_retry) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.008s
+
+OK
+async bytes: cancelled parked delivery after transfer; ledger preserved 3 bytes
+async zero: cancelled actual readiness wait; cleanup observed; caller pipe still usable
+lookahead: ('oversize', 0, 2), cursor=5, retained=b'z'
+lookahead: ('malformed', 3), cursor=5, retained=b'z'
+lookahead: ('upstream', 4, 'reset'), cursor=4, retained=b''
+lookahead: ('oversize', 0, 2), cursor=3, retained=b''
+lookahead: ('truncated', 3, 4), cursor=4, retained=b''
+bytes logical: staged [3,6); CRLF advanced to 4; z LF retained, then reset at 6
+bytes lossless: staged [3,6); CRLF advanced to 4; z LF retained, then reset at 6
+zero: carry e2 at cursor 2; cleanup alone busy; alias emitted a€ once
+uncertain: prefix=b'part', hidden advance=False, caller pipe still open
+uncertain: prefix=b'part', hidden advance=True, caller pipe still open
+uncertain: prefix=b'p\xe2', hidden advance=False, caller pipe still open
+uncertain: prefix=b'p\xe2', hidden advance=True, caller pipe still open
+uncertain: prefix=b'p\r', hidden advance=False, caller pipe still open
+uncertain: prefix=b'p\r', hidden advance=True, caller pipe still open
