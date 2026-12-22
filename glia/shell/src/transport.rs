@@ -23,6 +23,17 @@ use std::ops::Range;
 /// The frame limit excludes the 32-byte header. Paste and history may span
 /// multiple frames. Ordinary edits must fit in one frame including the range.
 pub const FRAME_BYTES: usize = wire::MAX;
+/// Maximum UTF-8 bytes in the display attached to a completed submission.
+pub const DISPLAY_BYTES: usize = 4096;
+
+/// One Cell-rendered result or diagnostic. Treat the text as untrusted
+/// terminal data. A display is never program output or a prompt redraw.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Display {
+    pub text: String,
+    pub truncated: bool,
+}
+
 pub const SOURCE_BYTES: usize = 1 << 20;
 #[cfg(feature = "session")]
 const _: () = assert!(SOURCE_BYTES == glia_frontend::SOURCE_BYTES);
