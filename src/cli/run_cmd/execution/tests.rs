@@ -42,6 +42,7 @@ enum Case {
     CompileFailed,
     CancelBeforeCompile,
     CancelCompile,
+    InterruptConsumed,
     EmptyDesignation,
     Image(Image),
 }
@@ -305,6 +306,11 @@ impl executor::Server for AdmissionProbe {
         calls.spawn_attempts.set(calls.spawn_attempts.get() + 1);
         let request = params.get()?;
         assert!(request.get_pipe_stderr());
+        let args = request.get_args()?;
+        assert_eq!(args.len(), 3);
+        assert_eq!(args.get(0)?.to_str()?, "hello.glia");
+        assert_eq!(args.get(1)?.to_str()?, "--flag");
+        assert_eq!(args.get(2)?.to_str()?, "two words");
         let reply = request
             .get_membrane()?
             .graft_request()
@@ -522,7 +528,9 @@ impl Case {
                         terminal: false,
                     };
                     let command = RunArgs {
-                        argv: vec!["hello.glia".into()],
+                        argv: ["hello.glia", "--flag", "two words"]
+                            .map(String::from)
+                            .into(),
                     };
                     let local = LocalOperand::classify(&command.argv[0])?;
                     if self == Self::CancelBeforeCompile {
@@ -557,6 +565,12 @@ impl Case {
                             }
                             if self == Self::CancelBeforeLoad {
                                 signals.cancel.notify_one();
+                            }
+                            // Completion can race a compiler that already
+                            // observed the shared signal while draining work.
+                            if self == Self::InterruptConsumed {
+                                signals.cancel.notify_one();
+                                interrupt.await?;
                             }
                             Ok(bytes)
                         })
@@ -605,6 +619,7 @@ impl Case {
                 Self::CompileOnly
                     | Self::Retire
                     | Self::CancelBeforeLoad
+                    | Self::InterruptConsumed
                     | Self::Image(_)
                     | Self::EmptyDesignation
             );
@@ -636,6 +651,7 @@ impl Case {
             Self::CompileFailed => "compiler refused source",
             Self::CancelBeforeCompile => "user Terminal request cancelled",
             Self::CancelCompile => "compiler cancelled after cleanup",
+            Self::InterruptConsumed => "compilation interrupted",
             Self::EmptyDesignation => "empty command.executor",
             Self::CompileOnly => "session lacks execution authority",
             Self::RefuseLoad => "policy refused load",
@@ -660,7 +676,8 @@ impl Case {
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains(expected), "{self:?}: {error}");
         let outcome = match self {
-            Self::CancelBeforeLoad
+            Self::InterruptConsumed
+            | Self::CancelBeforeLoad
             | Self::CancelLoad
             | Self::CancelInspect
             | Self::DisconnectLoad => "command not dispatched",
@@ -696,6 +713,7 @@ async fn exact_bytes_require_independent_live_execution() {
         Case::CompileFailed,
         Case::CancelBeforeCompile,
         Case::CancelCompile,
+        Case::InterruptConsumed,
         Case::EmptyDesignation,
         Case::Success,
         Case::CompileOnly,

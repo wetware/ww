@@ -3,6 +3,7 @@
 use super::{CommandIo, Execution, RunArgs};
 use crate::auth_cmd::{interruptible, Interrupt, LocalHost, UserSession};
 use anyhow::{ensure, Context, Result};
+use futures::{future::FusedFuture, FutureExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use ww::system_capnp::membrane;
@@ -49,7 +50,15 @@ impl LocalOperand {
                 // Once started, the compiler owns cancellation through cleanup.
                 // Do not race its future against a second Ctrl-C listener.
                 interruptible(session.interrupt.as_mut(), std::future::ready(Ok(()))).await?;
-                compile_local(session.grant, &path, session.interrupt.as_mut()).await?
+                let mut interrupt = std::pin::pin!(session.interrupt.as_mut().fuse());
+                let accepted = compile_local(session.grant, &path, interrupt.as_mut()).await?;
+                // A hook can observe interruption while completing its last
+                // wait. Never poll a consumed signal again or execute its output.
+                ensure!(
+                    !interrupt.is_terminated(),
+                    "command not dispatched: compilation interrupted"
+                );
+                accepted
             }
         };
         Execution::try_from(session)?
