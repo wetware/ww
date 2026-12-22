@@ -503,6 +503,32 @@ async fn address_eligibility_and_aggregate_limits() {
         }
         assert!(recorder.records.borrow().is_empty());
         recorder.second.set(2);
+        // IPv6, including a mapped IPv4 address, cannot select an IPv4 route.
+        for (bytes, expected) in [
+            (&[0; 15][..], capnp::ErrorKind::Failed),
+            (
+                &ip.to_ipv6_mapped().octets(),
+                capnp::ErrorKind::Unimplemented,
+            ),
+        ] {
+            let mut request = left.submit_request();
+            request.get().set_peer_id(&peer_id);
+            let mut dest = request.get().init_destination();
+            dest.set_ipv6(bytes);
+            dest.set_port(PORT);
+            assert_eq!(
+                request
+                    .send()
+                    .promise
+                    .await
+                    .err()
+                    .expect("IPv6 rejected")
+                    .kind,
+                expected
+            );
+        }
+        assert!(recorder.records.borrow().is_empty());
+        recorder.second.set(3);
         assert!(publish(&listener.topic, &[0; MAX_DATA + 1]).await.is_err());
         publish(&listener.topic, &[0; MAX_DATA]).await?;
         // Repeated nominations need no corresponding receive events. They

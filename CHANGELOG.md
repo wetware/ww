@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add explicit Host ownership of interface-bound IPv4 multicast Topics on
+  Linux and macOS. Each generation owns separate receive and transmit
+  sockets. Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Extend discovery `SocketAddress` with a validated IPv6 representation.
+  IPv4 wire compatibility holds in both directions. Rust callers must
+  replace `get_ipv4()` with `require_ipv4()?` or `ip()?`. Legacy readers
+  cannot distinguish IPv6 from IPv4. Discovery transport remains
+  IPv4-only ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Use a shared user Terminal client for `ww auth check` and `ww stat`.
   Each invocation opens its own pinned session. Ctrl-C can now cancel the
   initial dial and protocol negotiation. Command admission remains unchanged
