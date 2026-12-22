@@ -1,7 +1,7 @@
 //! Checked expressions before specialization. Only the builder reads syntax
 //! and analysis facts. The committed graph owns all types, rows and uses.
 use crate::analysis::ArithmeticOperator;
-use crate::types::{BindingId, Graph, Instance, JoinOperand, Judgment, Origin, Row};
+use crate::types::{BindingId, Graph, Instance, Join, JoinOperand, Judgment, Origin, Row};
 use crate::Span;
 
 #[cfg(test)]
@@ -13,6 +13,8 @@ pub mod command;
 mod family;
 #[cfg(test)]
 use crate::faults;
+#[cfg(test)]
+mod pair_tests;
 pub(crate) mod specialize;
 #[cfg(test)]
 mod tests;
@@ -26,6 +28,8 @@ pub(crate) struct Program<'a> {
     top_level: usize,
     nodes: Vec<Node<'a>>,
     steps: Vec<Step>,
+    // Let scalar commands reject even dormant products without a second scan.
+    first_pair: Option<&'a Origin>,
 }
 
 impl<'a> Program<'a> {
@@ -98,6 +102,13 @@ pub(crate) enum Op<'a> {
     Integer(i32),
     Reference(&'a Instance),
     Group(Id),
+    /// Evaluate left, then right, once each. The join records both immediate
+    /// effects and the result occurrence. Field types live on the child nodes.
+    Pair {
+        left: Id,
+        right: Id,
+        join: &'a Join,
+    },
     /// One precedence level or inside-out run of prefix signs.
     Arithmetic {
         first: Id,

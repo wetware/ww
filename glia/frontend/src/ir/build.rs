@@ -1,6 +1,6 @@
 use super::{Definition, Failure, Id, Initializer, Local, Node, Op, Program, Step};
 use crate::analysis::{Analysis, ArithmeticOperand, ArithmeticOperator, Binding, BindingKind};
-use crate::types::{BindingId, Judgment, Origin};
+use crate::types::{BindingId, JoinSource, Judgment, Origin};
 use crate::{Expr, Expression, Parameter, Span};
 
 fn reserve<T>(count: usize) -> Result<Vec<T>, Failure> {
@@ -9,6 +9,15 @@ fn reserve<T>(count: usize) -> Result<Vec<T>, Failure> {
         .try_reserve_exact(count)
         .map_err(|_| Failure::Allocation)?;
     Ok(table)
+}
+
+fn charge(work: &mut u32, cost: usize) -> Result<(), Failure> {
+    if cost > *work as usize {
+        *work = 0;
+        return Err(Failure::WorkLimit);
+    }
+    *work -= cost as u32;
+    Ok(())
 }
 
 impl<'a> Program<'a> {
@@ -35,18 +44,14 @@ impl<'a> Program<'a> {
         let expressions = analysis.file().expressions();
         // Prepay both linear passes, including the binding scan hidden by
         // definitions(). Each definition has a binding, parameters included
-        // in the upper bound. Arithmetic pays separately for its flat steps.
+        // in the upper bound. Pair edges and flat arithmetic steps pay separately.
         let bindings = analysis.bindings().len();
-        let cost = bindings + expressions.len();
-        if cost > *work as usize {
-            *work = 0;
-            return Err(Failure::WorkLimit);
-        }
-        *work -= cost as u32;
+        charge(work, bindings + expressions.len())?;
 
         let mut definitions = reserve(bindings)?;
         let mut nodes = reserve(expressions.len())?;
         let mut steps = Vec::new();
+        let mut first_pair = None;
         let revision = analysis.revision();
         let graph = analysis.graph();
         let require_source = |id, span: Span| {
@@ -88,6 +93,37 @@ impl<'a> Program<'a> {
                     Op::Reference(instance)
                 }
                 Expression::Group(child) => Op::Group(index(child)),
+                Expression::Pair(_, _) => {
+                    charge(work, 2)?;
+                    let pair = analysis.pair(expr).ok_or_else(inconsistent)?;
+                    let JoinSource::Join { index: slot, .. } = pair.effect.source() else {
+                        return Err(inconsistent());
+                    };
+                    // The slot locates a candidate. Compare the entire occurrence,
+                    // including its birth, even when both fields share a row.
+                    let join = graph.joins().get(slot as usize).ok_or_else(inconsistent)?;
+                    if join.result != pair.effect
+                        || join.origin.source != revision
+                        || join.origin.span != pair.span
+                        || join.result.row() != pair.judgment.evaluation
+                    {
+                        return Err(inconsistent());
+                    }
+                    for (field, operand) in [(pair.left, join.left), (pair.right, join.right)] {
+                        if field.expr.index() >= nodes.len()
+                            || field.effect != operand
+                            || field.judgment.evaluation != operand.row()
+                        {
+                            return Err(inconsistent());
+                        }
+                    }
+                    first_pair.get_or_insert(&join.origin);
+                    Op::Pair {
+                        left: index(pair.left.expr),
+                        right: index(pair.right.expr),
+                        join,
+                    }
+                }
                 Expression::Negate(_, first) | Expression::Infix(first, _) => {
                     arithmetic(analysis, expr, first, fact.judgment, &mut steps, work)?
                 }
@@ -131,6 +167,7 @@ impl<'a> Program<'a> {
             top_level,
             nodes,
             steps,
+            first_pair,
         })
     }
 }
@@ -156,11 +193,7 @@ fn arithmetic<'a>(
     // Charge each step once and all live entries on a potential move.
     // Amortized growth avoids copying the table for each small expression.
     let cost = if end > steps.capacity() { end } else { count };
-    if cost > *work as usize {
-        *work = 0;
-        return Err(Failure::WorkLimit);
-    }
-    *work -= cost as u32;
+    charge(work, cost)?;
     steps.try_reserve(count).map_err(|_| Failure::Allocation)?;
     let child = |x: Expr<'_>| analysis.file().owns(x) && x.index() < expr.index();
     for (i, step) in observed.enumerate() {
