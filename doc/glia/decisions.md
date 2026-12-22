@@ -90,6 +90,23 @@ first-command and installed compiler checkpoints unchanged.
 | Shell | [#871](https://github.com/wetware/ww/issues/871) separates prompt input and program input and qualifies persistent consumption. |
 | Library | [#1101](https://github.com/wetware/ww/issues/1101) selects the R3 core. [#1099](https://github.com/wetware/ww/issues/1099) shares copy, substring filter, word count and hex probes across profiles. These probes confer no release commitment on individual APIs. |
 
+### R3 text qualification
+
+Louis ratified versioned Unicode `White_Space` as the default for
+general-purpose whitespace splitting. Preserve explicit ASCII splitting and
+the five-byte `wc` qualification control. The [text contract](README.md#whitespace-splitting)
+records the policy. Selection of the Unicode compatibility version and the
+public API remains open.
+
+The [independently reviewed checkpoint](https://github.com/wetware/ww/commit/543c3c7a6f95b2108fc3418f4ac705d0181d46a0)
+and [qualification follow-up](https://github.com/wetware/ww/commit/4e6d3f4f6d25cb8588e7adbcb7eed73412f42414)
+supply native evidence for strict decoding, exact-limit CR lookahead, and
+alias resumption with lossless records. The record policy remains a candidate.
+Numeric limits, recovery and suffix handoff require architectural review.
+Qualify cancellation during refill with confirmed-zero, confirmed-byte and
+uncertain-progress outcomes before exposing reuse after cancellation. Preserve
+the [#1136 ownership and failure decision](https://github.com/wetware/ww/issues/1136#issuecomment-7856163302).
+
 ## Language design consolidation, December 21, 2026
 
 Use the [language design record](language-design.md) for the extended surface,

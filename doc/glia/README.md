@@ -177,12 +177,47 @@ incomplete sequences across short reads and reports malformed input and a
 truncated final sequence explicitly. Preserve a transport failure as such.
 Chunk boundaries alone must not change decoded values or record boundaries.
 
-The stream representation, encoding of latent effects and cursor state,
-byte construction, indexing units and bounds failures, read-ahead ownership details,
-buffer sizes, flush policy, record limits, line endings and word boundaries
-remain subject to experiments. Library names and illustrative programs
-remain provisional. The [decision log](decisions.md#pipelines-and-streams)
-records the qualification work.
+#### Whitespace splitting
+
+General-purpose whitespace splitting defaults to the Unicode
+`White_Space` property from the Unicode version pinned by the compatibility
+profile. Explicit ASCII splitting remains available. The separate `wc`
+qualification control uses HT, LF, FF, CR and SPACE. It treats VT (U+000B)
+as payload. The [POSIX-locale `space` class](https://man.archlinux.org/man/isspace.3.en)
+includes VT. The choice of compatibility version and the public names and
+signatures remain open. See the [versioned Unicode property data](https://www.unicode.org/Public/17.0.0/ucd/PropList.txt).
+
+#### Candidate record policy
+
+The reference model recognizes LF and CRLF, and keeps bare CR as payload.
+Each delimiter closes one record, including an empty one. Clean EOF closes a
+nonempty unterminated record. Empty input and a trailing delimiter add no extra
+record. A logical line exposes its payload. A lossless record retains its
+original terminator and byte span so a consumer can reproduce the accepted
+input. Output normalization requires an explicit request in this model.
+
+The candidate limit counts payload bytes. At a full payload, the model keeps CR
+pending until LF completes a delimiter, a valid non-LF scalar or clean EOF
+classifies CR as payload, or a decoding or upstream failure ends the record.
+Completed records remain visible. The model latches failure without draining.
+Scalar-first lookahead can consume a non-LF scalar before reporting oversize
+at the preceding CR. Malformed lookahead can consume the offending byte.
+The shared view retains unread bytes across early stop. After failure, the
+model retains the unread suffix without returning it through the failed view.
+
+#### Qualification and open decisions
+
+The [native fixtures](../../tests/glia/text/README.md) compare scalar and
+failure observations across chunkings, including valid output before failure.
+They check source byte positions, bounded model state, exact-limit lookahead
+and resumption through an alias. Command and shell parity, integrated memory
+bounds and cancellation during a suspended read still require qualification.
+
+Public helper names and signatures, diagnostic representations, numeric limits,
+recovery, disposition of consumed lookahead and raw-read handoff remain open.
+Stream representation, effect encoding, byte construction, indexing, buffer
+sizes and flush policy remain under their existing investigations. See the
+[decision log](decisions.md#pipelines-and-streams).
 
 ## Delivery profiles and non-goals
 
