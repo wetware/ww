@@ -66,7 +66,7 @@ async fn boundaries(front: &Frontend) {
     // M1 also runs with its own digit and projection profiles in the
     // checker suite. The production image deliberately selects neither.
     for (source, reason) in [
-        (m1!("echo-byte"), "IR Unsupported"),
+        (m1!("echo-byte"), "specialization Unsupported"),
         (m1!("map"), "check Unsupported"),
         (m1!("map-output"), "check Unsupported"),
         (m1!("reject-transitive-output"), "check Unsupported"),
@@ -81,11 +81,16 @@ async fn boundaries(front: &Frontend) {
         (m1!("reject-pure-partial"), "check Unresolved"),
         (m1!("wrap"), "check Unresolved"),
         (m1!("reject-syntax"), "parse Syntax"),
-        (fixture!("emission/greeting"), "IR Unsupported"),
+        (fixture!("emission/greeting"), "specialization Unsupported"),
         ("let main () = perform IO::write_byte 7", "check Mismatch"),
         ("let main () = perform IO::read_byte 2", "check Mismatch"),
-        ("let main () = let _ = perform IO::read_byte () in ()", "IR Unsupported"),
-        ("let unused = Byte::to_i32 let main () = ()", "IR Unsupported"),
+        ("let main () = let _ = perform IO::read_byte () in ()", "specialization Unsupported"),
+        ("let unused = Byte::to_i32 let main () = ()", "specialization Unsupported"),
+        (
+            "let fold = Option::fold let of = Byte::of_i32 let main () = \
+             fold () (func b -> perform IO::write_byte b) (of 256)",
+            "specialization Unsupported",
+        ),
         ("let main () !pure = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 256)", "check Conflict"),
         ("let main () =", "parse Syntax"),
         ("let x = 1", "check Entry"),
@@ -285,7 +290,7 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     boundaries(&p.frontend).await;
     for src in [m1!("echo-byte"), fixture!("emission/greeting")] {
         p.production
-            .reject("source", src.as_bytes(), "IR Unsupported")
+            .reject("source", src.as_bytes(), "specialization Unsupported")
             .await;
     }
     for (name, expr) in [

@@ -1,16 +1,23 @@
 //! Checked expressions before specialization. Only the builder reads syntax
 //! and analysis facts. The committed graph owns all types, rows and uses.
-use crate::analysis::ArithmeticOperator;
+use crate::analysis::{
+    Application, ArithmeticOperator, OperationUse, Ordinary, OrdinaryDeclaration, OrdinaryKind,
+    ParameterFact, Prelude,
+};
 use crate::types::{BindingId, Graph, Instance, Join, JoinOperand, Judgment, Origin, Row};
 use crate::Span;
 
 #[cfg(test)]
 mod arithmetic_tests;
 mod build;
+#[cfg(test)]
+mod byte_tests;
 pub mod command;
 #[cfg(test)]
 #[path = "../tests/fixtures/doubling.rs"]
 mod family;
+#[path = "../../byte_prelude.rs"]
+mod sites;
 #[cfg(test)]
 use crate::faults;
 #[cfg(test)]
@@ -28,6 +35,10 @@ pub(crate) struct Program<'a> {
     top_level: usize,
     nodes: Vec<Node<'a>>,
     steps: Vec<Step>,
+    // A flat call's stages need not be adjacent in the checker. Keep a
+    // side table only for saturated folds, without enlarging scalar calls.
+    folds: Vec<[Stage<'a>; 3]>,
+    first_byte: Option<Id>,
     // Let scalar commands reject even dormant products without a second scan.
     first_pair: Option<&'a Origin>,
 }
@@ -97,10 +108,47 @@ pub(crate) struct Step {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct Stage<'a> {
+    pub argument: Id,
+    pub call: &'a Application,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ByteOperation {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Op<'a> {
     Unit,
     Integer(i32),
     Reference(&'a Instance),
+    Ordinary {
+        instance: &'a Instance,
+        declaration: Ordinary<'a>,
+    },
+    Perform {
+        argument: Id,
+        occurrence: &'a OperationUse,
+        // OperationId lives on the occurrence. The signature retains the
+        // typed failure alternative and spans on the operation revision.
+        signature: &'a crate::Operation,
+        revision: u32,
+        operation: ByteOperation,
+    },
+    // Evaluating the literal produces a value. Its body judgment carries
+    // the latent effect, which does not run when the literal is evaluated.
+    Callback {
+        formal: &'a ParameterFact,
+        span: &'a Span,
+        body: Id,
+    },
+    Fold {
+        callee: Id,
+        declaration: BindingId,
+        stages: usize,
+    },
     Group(Id),
     /// Evaluate left, then right, once each. The join records both immediate
     /// effects and the result occurrence. Field types live on the child nodes.

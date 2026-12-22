@@ -76,10 +76,12 @@ uses the same selection. The Cell uses guarded capture planning and
 conservative join retention. These revisions identify sources within
 this image. They do not authenticate a library or grant runtime authority.
 
-The checker can accept [byte echo](../../tests/glia/conformance/m1/echo-byte.glia)
-and [a greeting](../../glia/frontend/tests/fixtures/emission/greeting.glia).
-Both still stop at `IR Unsupported` before emission. Digit operations and
-pair projections belong to separate checker profiles.
+The checker and [checked IR](source-analysis.md#byte-command-ir) accept
+[byte echo](../../tests/glia/conformance/m1/echo-byte.glia) and
+[a greeting](../../glia/frontend/tests/fixtures/emission/greeting.glia).
+Both stop at `specialization Unsupported` before the scalar planner
+indexes bindings. Neither produces WAT or invokes the assembler.
+Digit operations and pair projections belong to separate checker profiles.
 
 Checking and `core_wat` share a [10 million unit work allowance](../../glia/frontend-cell/src/profile.rs).
 Parser limits apply separately. The input reader uses fallible growth up
