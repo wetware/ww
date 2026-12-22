@@ -221,7 +221,7 @@ impl candidate_sink::Server for Sink {
         recorder.charge()?;
         let proposal = params.get()?;
         let destination = proposal.get_destination()?;
-        let ip = Ipv4Addr::from(destination.get_ipv4());
+        let ip = destination.require_ipv4()?;
         let port = destination.get_port();
         let peer = proposal.get_peer_id()?;
         if !scope.interface.eligible(ip) || !matches!(port, 43144 | 43145) || peer.len() > 64 {

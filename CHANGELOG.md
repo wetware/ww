@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Extend discovery `SocketAddress` with a validated IPv6 representation.
+  Existing IPv4 messages remain compatible in both directions. Discovery
+  transport remains IPv4-only ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Add a bounded in-memory `Topic(Datagram)` adapter with independent
   ingress and egress limits. Only the Host supplies receive metadata.
   Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
