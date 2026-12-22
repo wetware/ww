@@ -5,6 +5,7 @@ use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod controls;
+pub(super) use controls::generated;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Path {
@@ -16,7 +17,7 @@ use Path::*;
 const PIPE: usize = 65536;
 
 enum Probe {
-    Blocked,
+    Blocked(usize),
     FinalCount,
     // Input stream opens, transfers (including EOF), and completion reads.
     Counts(usize, usize, usize),
@@ -31,16 +32,18 @@ async fn instrumented(
 ) -> Vec<u8> {
     let wat = String::from_utf8(build(driver, assembler, "wrap", core).await.unwrap()).unwrap();
     let source = match probe {
-        Blocked => wat
+        Blocked(capacity) => wat
             .replace(
                 r#"(func (export "write")"#,
                 r#"(func $emit (export "write")"#,
             )
             .replace(
                 "local.get $len call $take",
-                "local.get $len i32.const 65536 i32.ne if unreachable end
+                &format!(
+                    "local.get $len i32.const {capacity} i32.ne if unreachable end
             local.get $len call $take local.tee $status i32.const -1 i32.eq
-            if i32.const 16 i32.const 1 call $emit if unreachable end end local.get $status",
+            if i32.const 16 i32.const 1 call $emit if unreachable end end local.get $status"
+                ),
             ),
         // Present the last four bytes and DROPPED in one status. The host
         // must actually observe end before its completion future can resolve.

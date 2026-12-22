@@ -219,7 +219,7 @@ pub(super) async fn test(
     assert_eq!(status, 0);
     assert!(err.is_empty() && out == data);
 
-    let blocked = instrumented(driver, assembler, pump, Blocked).await;
+    let blocked = instrumented(driver, assembler, pump, Blocked(65536)).await;
     open_pipe(engine, &blocked, true).await;
 
     let empty = read_only("i32.const 65536 i32.const 0 call $read");
@@ -283,4 +283,70 @@ pub(super) async fn test(
         check(engine, &bytes, &[], fail, Fault).await;
     }
     println!("stdin controls passed");
+}
+
+// Reuse the same host faults and cleanup checks on compiler output.
+pub(in crate::core_commands) async fn generated(
+    engine: &RuntimeEngine,
+    driver: &executor::Client,
+    assembler: &executor::Client,
+    core: &str,
+    echo: &[u8],
+    repeated: &[u8],
+    repeated_text: &str,
+) {
+    use super::super::{check_input, Inject::*, Outcome::*};
+    open_pipe(engine, echo, false).await;
+    let counted = instrumented(driver, assembler, repeated_text, Counts(1, 2, 1)).await;
+    for fail in [false, true] {
+        let outcome = if fail { Failure } else { Unit };
+        check(engine, &counted, &[0, 255], fail, outcome).await;
+    }
+    let blocked = instrumented(driver, assembler, core, Blocked(4096)).await;
+    open_pipe(engine, &blocked, true).await;
+    eprintln!("echo blocked read cancelled, pipes closed and filesystem cleanup complete");
+    for (image, data, fail, injection, outcome, output) in [
+        (echo, &[][..], true, Accept, Failure, &[][..]),
+        (echo, &[255][..], false, Write, Failure, &[][..]),
+        (echo, &[255][..], false, Flush, Failure, &[255][..]),
+        (
+            echo,
+            &[255][..],
+            false,
+            BlockCompletion(1),
+            Cancelled,
+            &[255][..],
+        ),
+        (echo, &[0, 255][..], true, Accept, Unit, &[0][..]),
+        (
+            repeated,
+            &[0, 255][..],
+            true,
+            Accept,
+            Failure,
+            &[0, 255][..],
+        ),
+        (repeated, &[0, 255][..], false, Accept, Unit, &[0, 255][..]),
+    ] {
+        let obs = check_input(
+            engine.clone(),
+            image,
+            outcome,
+            injection,
+            Source { bytes: data, fail },
+        )
+        .await;
+        assert_eq!(obs.bytes, output);
+        assert_eq!(
+            obs.attempts,
+            if injection == Write { 1 } else { output.len() }
+        );
+        let outcome = match outcome {
+            Unit => "success",
+            Failure => "WIT error",
+            Cancelled => "cancelled",
+            Fault => unreachable!(),
+        };
+        eprintln!("echo host input={data:02x?} fail_read={fail} output={injection:?} bytes={output:02x?} outcome={outcome} attempts={} flushes={}",obs.attempts,obs.flushes);
+    }
 }

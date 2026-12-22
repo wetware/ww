@@ -1,3 +1,5 @@
+#![cfg(feature = "session")]
+
 //! Observe handoffs at the checker boundary. No check or evaluation is
 //! implied by consuming a submission here.
 use glia_frontend::{DiagnosticKind, Expression, Phrase, SOURCE_BYTES, TOKEN_BUDGET};

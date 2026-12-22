@@ -1,0 +1,200 @@
+use super::*;
+use crate::{ir::sites, types::Planning};
+
+const ECHO: &str = include_str!("../../../../../../tests/glia/conformance/m1/echo-byte.glia");
+const HI: &str = include_str!("../../../../tests/fixtures/emission/greeting.glia");
+fn check<'a>(src: &'a str, planner: Planning, work: &mut u32) -> Analysis<'a> {
+    analyze_with_ordinary(
+        src,
+        1,
+        Some(sites::OPERATIONS),
+        &sites::declarations(),
+        work,
+        planner,
+        Retention::Conservative,
+    )
+    .unwrap()
+}
+
+fn nested(n: usize) -> String {
+    format!(
+        "let main () = {}perform IO::write_byte b{}",
+        "Option::fold () (func b -> ".repeat(n),
+        ") (Byte::of_i32 (69 + (2 + 1)))".repeat(n)
+    )
+}
+
+#[test]
+fn conditional_emission_is_atomic_and_retryable() {
+    for src in [HI, ECHO, &nested(4)] {
+        for planner in [Full, Guarded] {
+            let mut work = u32::MAX;
+            let a = check(src, planner, &mut work);
+            let ir = Program::build(&a, &mut work).unwrap();
+            let p = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
+            let need = requirements(&p, &mut 65536).unwrap();
+            assert!(need.write && need.entry_io);
+            assert_eq!(need.read, src == ECHO);
+            assert_eq!(need.machine, if need.read { 3 } else { 4 });
+            let before = work;
+            let text = emit(&p, &mut work, LIMITS).unwrap();
+            assert_eq!(
+                need.instructions,
+                text.lines().filter(|l| l.starts_with("    ")).count()
+            );
+            let cost = before - work;
+            let baseline = trial(&p, &text, cost, 0);
+            let count = baseline.2;
+            assert_eq!(baseline, (Ok(()), cost, count));
+            for n in 0..cost {
+                let (result, charged, _) = trial(&p, &text, n, 0);
+                assert_eq!((result, charged), (Err(WorkLimit), n));
+                assert_eq!(trial(&p, &text, cost, 0), baseline);
+            }
+            for n in 1..=count {
+                let (result, _, calls) = trial(&p, &text, cost, n);
+                assert_eq!((result, calls), (Err(Allocation), n));
+                assert_eq!(trial(&p, &text, cost, 0), baseline);
+            }
+            let exact = Limits {
+                functions: if need.read { 5 } else { 3 },
+                locals: ir.folds.len() + 1,
+                operations: p.ops.len(),
+                scratch_bytes: scratch_bytes(a.bindings())
+                    + need.folds * size_of::<Fold>()
+                    + need.suspended * size_of::<&Step>(),
+                output_bytes: text.len(),
+            };
+            for (limits, failure) in [
+                (
+                    Limits {
+                        functions: exact.functions - 1,
+                        ..exact
+                    },
+                    FunctionLimit,
+                ),
+                (
+                    Limits {
+                        locals: exact.locals - 1,
+                        ..exact
+                    },
+                    LocalLimit,
+                ),
+                (
+                    Limits {
+                        operations: exact.operations - 1,
+                        ..exact
+                    },
+                    OperationLimit,
+                ),
+                (
+                    Limits {
+                        scratch_bytes: exact.scratch_bytes - 1,
+                        ..exact
+                    },
+                    ScratchLimit,
+                ),
+                (
+                    Limits {
+                        output_bytes: exact.output_bytes - 1,
+                        ..exact
+                    },
+                    OutputLimit,
+                ),
+            ] {
+                assert_eq!(emit(&p, &mut { cost }, limits), Err(failure));
+                assert_eq!(emit(&p, &mut { cost }, exact).unwrap(), text);
+            }
+            // An exact output cap can change the final reserved capacity.
+            let mut total = u32::MAX - work;
+            let again = check(src, planner, &mut total);
+            assert_eq!(
+                core_wat(&again, &mut total, SpecializationLimits::default(), LIMITS).unwrap(),
+                text
+            );
+            assert_eq!(total, 0);
+            eprintln!(
+                "byte emit {planner:?} total={} emit={cost} requests={count} {need:?} {exact:?}",
+                u32::MAX - work
+            );
+        }
+    }
+}
+
+#[test]
+fn conditional_markers_require_their_original_fold_and_callback() {
+    use ByteAction::*;
+    let a = check(HI, Guarded, &mut 10000);
+    let ir = Program::build(&a, &mut 10000).unwrap();
+    let mut p = Plan::build(&ir, &mut 10000, SpecializationLimits::default()).unwrap();
+    let mut sites = Vec::new();
+    for &op in &p.ops {
+        if let Action::Byte(IfSome { fold, callback }) = op {
+            sites.push((fold, callback));
+        }
+    }
+    let (other, wrong) = sites[1];
+    let mut checked = 0;
+    for i in 0..p.ops.len() {
+        let original = p.ops[i];
+        let Action::Byte(op) = original else { continue };
+        let corrupt = match op {
+            Fallback(_) => Callback(other),
+            Callback(_) => Callback(other),
+            IfSome { fold, .. } => IfSome {
+                fold,
+                callback: wrong,
+            },
+            ReadOrFail(_) => unreachable!(),
+            WriteOrFail(_) => WriteOrFail(other),
+            End(_) => End(other),
+            OfI32 { declaration, .. } => OfI32 {
+                site: other,
+                declaration,
+            },
+        };
+        p.ops[i] = Action::Byte(corrupt);
+        assert!(matches!(
+            emit(&p, &mut 10000, LIMITS),
+            Err(InvalidPlan { .. })
+        ));
+        p.ops[i] = original;
+        checked += 1;
+        if checked == 6 {
+            break;
+        }
+    }
+    assert_eq!(checked, 6);
+    emit(&p, &mut 10000, LIMITS).unwrap();
+}
+
+#[test]
+fn deep_and_wide_writes_use_bounded_explicit_scratch() {
+    std::thread::Builder::new().stack_size(256*1024).spawn(||{
+        for n in [1,32,128,512]{
+            let wide=format!("let main () = {}()", "let _ = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 72) in ".repeat(n));
+            for (name,src,depth) in [("wide",wide,1),("deep",nested(n),n)]{
+                let mut expected=None;
+                for planner in [Full,Guarded]{
+                    let mut work=10_000_000;
+                    let a=check(&src,planner,&mut work);
+                    let ir=Program::build(&a,&mut work).unwrap();
+                    let p=Plan::build(&ir,&mut work,SpecializationLimits::default()).unwrap();
+                    let need=requirements(&p,&mut 100000).unwrap();
+                    assert_eq!(need.folds,depth);
+                    let before=work;
+                    DELTA.set(0);
+                    PEAK.set(0);
+                    TRIAL.set(Some((0,0)));
+                    let text=emit(&p,&mut work,LIMITS).unwrap();
+                    TRIAL.set(None);
+                    let peak=PEAK.get();
+                    assert_eq!(DELTA.get() as usize,text.capacity());
+                    assert_eq!(text.lines().filter(|l|l.starts_with("    ")).count(),need.instructions);
+                    assert_eq!(expected.get_or_insert_with(||text.clone()),&text);
+                    eprintln!("byte scale {name} {n} {planner:?} total={} emit={} peak={peak} wat={} {need:?}",10_000_000-work,before-work,text.len());
+                }
+            }
+        }
+    }).unwrap().join().unwrap();
+}
