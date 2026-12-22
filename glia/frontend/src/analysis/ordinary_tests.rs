@@ -491,6 +491,8 @@ fn byte_conversions_and_callback_restrictions() {
 
 #[test]
 fn original_m1_stages_entry_types_and_error_sites() {
+    use crate::diagnostic::{Class, Detail, Stage};
+    use crate::types::Constructor;
     for c in cases::m1() {
         let (items, n) = checks::inventory(c.profile);
         for p in [Planning::Full, Planning::Guarded] {
@@ -514,15 +516,61 @@ fn original_m1_stages_entry_types_and_error_sites() {
             if let Some(expected) = span {
                 let error = result.err().unwrap();
                 assert_eq!(checks::rejection(&error), c.expected);
-                let actual = match error {
-                    Failure::Parse { diagnostic, .. } => diagnostic.span,
-                    Failure::Conflict(c) => c.primary.span,
-                    Failure::Mismatch { site, .. }
-                    | Failure::NotCallable(site)
-                    | Failure::Unresolved(site) => site.span,
-                    _ => panic!(),
-                };
-                assert_eq!(actual, expected, "{}", c.id);
+                TRIAL.set(Some((0, 1)));
+                let observed = error.observation();
+                assert_eq!(TRIAL.take().unwrap().0, 0);
+                assert_eq!(observed.class, Class::SourceError);
+                assert_eq!(
+                    observed.primary,
+                    Some(Origin {
+                        source: 1,
+                        span: expected
+                    })
+                );
+                assert_eq!(
+                    observed.stage,
+                    if c.expected == "Parse" {
+                        Stage::Parse
+                    } else {
+                        Stage::Check
+                    }
+                );
+                match (c.id, observed.detail) {
+                    ("m1-reject-syntax", Detail::Parse(d)) => {
+                        assert_eq!(d.found.as_deref(), Some(")"));
+                        assert_eq!(
+                            d.expected,
+                            "an operand (name, integer or parenthesized expression)"
+                        );
+                        assert_eq!((d.line, d.column), (1, 42));
+                    }
+                    ("m1-reject-transitive-output", Detail::Conflict(e)) => {
+                        assert_eq!(e.label.name(), "output");
+                        assert_eq!(
+                            e.required,
+                            &Origin {
+                                source: 1,
+                                span: 153..176
+                            }
+                        );
+                        assert_eq!(e.pin.unwrap().origin.span, 196..201);
+                        assert!(!e.truncated);
+                        assert_eq!(e.steps.len(), 11);
+                        assert_eq!(e.steps[2].origin.span, 217..220);
+                        assert_eq!(e.steps[3].origin.span, 55..73);
+                        assert_eq!(e.steps[6].origin.span, 213..231);
+                    }
+                    (
+                        "m1-reject-pure-partial" | "m1-reject-generalization",
+                        Detail::Mismatch {
+                            expected: Constructor::Unit,
+                            actual: Constructor::I32,
+                        },
+                    )
+                    | ("m1-reject-application", Detail::NotCallable)
+                    | ("m1-reject-perform-function", Detail::Unresolved) => (),
+                    other => panic!("unexpected evidence {other:?}"),
+                }
             } else {
                 let a = result.unwrap();
                 assert_eq!(a.stage_count(), stages);

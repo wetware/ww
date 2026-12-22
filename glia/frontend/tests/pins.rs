@@ -224,6 +224,18 @@ fn check_use(
     let (proof, old_q) = retained.unwrap();
     assert_eq!(graph.instance(old_q), Err(Error::InvalidHandle));
     drop(graph);
+    let evidence = proof.evidence();
+    assert!(evidence.truncated);
+    assert_eq!(evidence.label.name(), "output");
+    assert_eq!(evidence.required, &operation);
+    assert_eq!(evidence.steps.len(), 1);
+    let latest = evidence.steps[0].replay.as_ref().unwrap();
+    let pin = evidence.pin.unwrap();
+    let earlier = pin.replay.as_ref().unwrap();
+    assert_eq!(earlier.instance, partial.id);
+    assert_eq!(earlier.usage, site(0, application));
+    assert_eq!(pin.origin, site(0, "!pure"));
+    assert_eq!(latest.instance != earlier.instance, wrapper);
     assert_eq!(proof.primary, site(source, call));
     assert_eq!(proof.required, operation);
     assert_eq!(
@@ -308,6 +320,9 @@ fn multiple_distinguishes_joint_pins_from_alternative_derivations() -> Result<()
                         let Err(Error::Conflict(proof)) = tx.probe() else {
                             panic!("missing conflict")
                         };
+                        let view = proof.evidence();
+                        assert_eq!(view.label.argument(), Some(payload.as_str()));
+                        assert_eq!(view.pin.unwrap().multiple, joint);
                         assert_eq!(proof.label.name(), "fail");
                         assert_eq!(proof.label.argument(), Some(payload.as_str()));
                         assert_eq!(proof.primary.span, 14..15);

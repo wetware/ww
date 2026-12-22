@@ -1,4 +1,4 @@
-# Source judgments (2d.1 through 2d.7)
+# Source judgments and diagnostic evidence (2d.1 through 2e.1)
 
 [`analysis::analyze`](../../glia/frontend/src/analysis.rs) checks one
 command file. Pass UTF-8 source, a caller-owned revision number and a
@@ -22,6 +22,56 @@ return `Failure::Unsupported`. The checker retains
 parser diagnostics and distinguishes unknown names, invalid entry points,
 non-callable values, type errors and exhausted resources. A limit gives
 no language verdict.
+
+## Observing a failure (2e.1)
+
+`analysis::Failure::observation()` and `command::Failure::observation()`
+return the same [borrowed view](../../glia/frontend/src/diagnostic.rs).
+Use `stage` and `class` together. The same unsupported name can stop
+checking when unselected or stop checked IR construction after selection.
+An unexplained missing fact instead indicates inconsistent analysis.
+
+| Stage | Available evidence |
+|---|---|
+| Parse | Source revision, range, line, column, expectation and optional token excerpt. Input, token and allocation limits are resource failures. |
+| Check | Source site when available, expected and actual type constructors on mismatch, or the selected effect proof. Invalid handles and global limits have no invented site. |
+| IR, specialization, emission | The failing stage's original error. An unsupported use differs from a resource failure, inconsistent analysis or invalid emission plan. An action index is not a byte offset. |
+
+`primary` copies at most one revision and half-open byte range.
+`detail` exposes the recorded facts without rechecking the program.
+Observation takes constant time, makes no allocation and needs no live
+graph. The caller must keep the failure alive. IDs in failed trials
+describe past occurrences. Never use them to query a new transaction.
+
+For `Detail::Conflict`, keep the primary constraint distinct from the
+requiring operation and selected explicit pin. `Conflict::evidence()`
+borrows the typed label, operation site, pin and at most `MAX_EVIDENCE`
+steps in proof order. The first step's replay and the pin's replay can
+identify different instances. Each replay keeps its original site,
+use, binding, declaration and optional derivation. A derived inclusion
+is not a written constraint. Equal spans do not establish equal identities.
+Keep `Pin::multiple` and `truncated` independent. A missing pin supplies
+no evidence of an explicit annotation.
+
+The [rollback controls](../../glia/frontend/tests/pins.rs) distinguish a
+failed use of a writer from a constraint installed by an earlier partial
+application. The [fault sweep](../../glia/frontend/src/analysis/retention_faults.rs)
+checks that loss of optional detail preserves mandatory evidence.
+Failure to reserve mandatory storage yields a resource failure.
+
+### Presentation boundary
+
+[Tooling #1077](https://github.com/wetware/ww/issues/1077) can consume
+the view synchronously before the failure is dropped. Match excerpts
+to the exact revision and validate byte ranges and UTF-8 boundaries.
+Report missing proof detail separately from display truncation.
+The Rust enums and transaction IDs do not specify stable report codes,
+severity, JSON encoding or process status. Text rendering, source scans
+and output limits remain separate from observation.
+
+The current mismatch has no prior-use site. `NotCallable` lacks the
+resolved constructor and `Unresolved` lacks the lookup namespace.
+Do not infer those facts from spelling or explanatory text.
 
 ## Reusing the result
 
