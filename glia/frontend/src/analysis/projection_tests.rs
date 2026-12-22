@@ -245,7 +245,7 @@ fn prepare(tx: &mut crate::types::Transaction<'_>, file: &File, src: &str) -> (B
         &mut (0..src.len()),
         check::Declarations {
             operations: Some((9, crate::parse_prelude(cases::PRELUDE).unwrap())),
-            projections: &declarations(),
+            selection: Selection::Projections(&declarations()),
         },
         Retention::Conservative,
     )

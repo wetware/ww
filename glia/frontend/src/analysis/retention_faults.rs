@@ -40,7 +40,7 @@ fn arithmetic_faults_and_exact_retry() {
 }
 
 fn sweep(label: &str, cases: &[(&str, bool, bool)]) {
-    sweep_with(label, cases, &[]);
+    sweep_with(label, cases, Selection::Empty);
 }
 
 #[test]
@@ -60,10 +60,14 @@ fn projection_faults_and_exact_retry() {
             true,
         ),
     ];
-    sweep_with("projections", &cases, &projection_tests::declarations());
+    sweep_with(
+        "projections",
+        &cases,
+        Selection::Projections(&projection_tests::declarations()),
+    );
 }
 
-fn sweep_with(label: &str, cases: &[(&str, bool, bool)], projections: &[ProjectionDeclaration]) {
+fn sweep_with(label: &str, cases: &[(&str, bool, bool)], selection: Selection<'_>) {
     let mut allocations = 0;
     let mut cutoffs = 0;
     let mut truncated = 0;
@@ -91,7 +95,7 @@ fn sweep_with(label: &str, cases: &[(&str, bool, bool)], projections: &[Projecti
                         &mut (0..source.len()),
                         check::Declarations {
                             operations: Some((2, ops)),
-                            projections,
+                            selection,
                         },
                         Retention::ClosedFirstOrder,
                     );
@@ -176,4 +180,14 @@ fn pair_faults_and_exact_retry() {
             ),
         ],
     );
+}
+
+#[test]
+fn ordinary_faults_and_exact_retry() {
+    let (inventory, _) = ordinary_tests::checks::inventory("All");
+    let cases = [
+        ("let main () !pure = let _ = Option::fold 0 Byte::to_i32 (Byte::of_i32 255) in ()", true, false),
+        ("let fold d k o !pure = Option::fold d k o let main () = fold () (func b -> perform emit 7) (Byte::of_i32 256)",true,true),
+    ];
+    sweep_with("ordinary", &cases, Selection::Ordinary(&inventory));
 }

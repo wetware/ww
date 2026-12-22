@@ -130,13 +130,15 @@ alias correspondence and use span. `Analysis::stages` remains authoritative
 for application effects. Selecting a function preserves its latent row
 without invoking the function.
 
-Source binding lookup rejects external identities. Resolve projection
-identity through `Analysis::projection`. An index alone cannot
-establish ownership. The [checked IR guard](../../glia/frontend/src/ir/build.rs)
-checks references and immediate alias targets against the graph origin.
-It rejects registered projections as `Unsupported` before source-local
-indexing, even for an unused `let pick = Pair::first` with no pair
-expressions. An unregistered missing source fact yields `InconsistentAnalysis`.
+Source binding lookup rejects external identities. `Analysis::ordinary`
+identifies all five bootstrap declarations. `Analysis::projection` also
+exposes the selected field for either projection. The
+[checked IR guard](../../glia/frontend/src/ir/build.rs) checks each
+reference and immediate alias target before source-local indexing.
+An external declaration requires an exact registered `BindingId` and
+matching graph origin. The guard returns `Unsupported` even for an unused
+`let pick = Pair::first`. A stale ID, mismatched origin or unexplained
+missing source fact yields `InconsistentAnalysis`.
 
 ## Checkpoint 2a qualification limits
 

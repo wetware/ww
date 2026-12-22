@@ -2,8 +2,9 @@
 //! supplies source bytes, including for rejected programs.
 use glia_frontend::{
     analysis::{
-        analyze, analyze_with_planning, analyze_with_prelude, analyze_with_prelude_and_planning,
-        analyze_with_projections, analyze_with_retention, Analysis, Failure, Prelude, Retention,
+        analyze, analyze_with_ordinary, analyze_with_planning, analyze_with_prelude,
+        analyze_with_prelude_and_planning, analyze_with_projections, analyze_with_retention,
+        Analysis, Failure, Prelude, Retention,
     },
     types::{Graph, Planning, RowExpr, SchemeStats, Shape, Ty},
     Expression,
@@ -15,6 +16,8 @@ mod arithmetic_checks;
 mod merged_call;
 #[path = "../../../../glia/frontend/tests/fixtures/operations.rs"]
 mod operations;
+#[path = "../../../../glia/frontend/tests/fixtures/ordinary_checks.rs"]
+mod ordinary_checks;
 #[path = "../../../../glia/frontend/tests/fixtures/pair_checks.rs"]
 mod pair_checks;
 #[path = "../../../../glia/frontend/tests/fixtures/projection_checks.rs"]
@@ -44,18 +47,29 @@ pub fn run(src: &str, mode: u8) -> Sample {
             source,
             revision: 9,
         };
-        if let Some(key) = name.strip_prefix("proj-") {
+        let planning = if full {
+            Planning::Full
+        } else {
+            Planning::Guarded
+        };
+        let retention = if matches!(mode, b'X' | b'Y') {
+            Retention::ClosedFirstOrder
+        } else {
+            Retention::Conservative
+        };
+        if let Some(key) = name.strip_prefix("ordinary-") {
+            let (items, n) = ordinary_checks::inventory(key.trim_end());
+            analyze_with_ordinary(
+                command,
+                1,
+                Some(prelude),
+                &items[..n],
+                &mut work,
+                planning,
+                retention,
+            )
+        } else if let Some(key) = name.strip_prefix("proj-") {
             let selected = projection_checks::inventory();
-            let planning = if full {
-                Planning::Full
-            } else {
-                Planning::Guarded
-            };
-            let retention = if matches!(mode, b'X' | b'Y') {
-                Retention::ClosedFirstOrder
-            } else {
-                Retention::Conservative
-            };
             analyze_with_projections(
                 command,
                 1,
@@ -65,20 +79,8 @@ pub fn run(src: &str, mode: u8) -> Sample {
                 planning,
                 retention,
             )
-        } else if matches!(mode, b'X' | b'Y') {
-            let planner = if full {
-                Planning::Full
-            } else {
-                Planning::Guarded
-            };
-            analyze_with_retention(
-                command,
-                1,
-                Some(prelude),
-                &mut work,
-                planner,
-                Retention::ClosedFirstOrder,
-            )
+        } else if retention == Retention::ClosedFirstOrder {
+            analyze_with_retention(command, 1, Some(prelude), &mut work, planning, retention)
         } else if full {
             analyze_with_prelude_and_planning(command, 1, prelude, &mut work, Planning::Full)
         } else {
@@ -96,6 +98,10 @@ pub fn run(src: &str, mode: u8) -> Sample {
     let verdict = match result {
         Ok(analysis) => {
             let verdict = match case {
+                Some(name) if name.starts_with("ordinary-") => {
+                    ordinary_checks::success(&analysis, name[9..].trim_end());
+                    "checked"
+                }
                 Some(name) if name.starts_with("proj-") => {
                     projection_checks::success(name[5..].trim_end(), &analysis, &mut work);
                     "checked"
@@ -126,6 +132,9 @@ pub fn run(src: &str, mode: u8) -> Sample {
             }
             stats = Some(planning);
             verdict
+        }
+        Err(failure) if case.is_some_and(|s| s.starts_with("ordinary-")) => {
+            ordinary_checks::rejection(&failure)
         }
         Err(failure) if case.is_some_and(|s| s.starts_with("proj-")) => {
             projection_checks::rejection(

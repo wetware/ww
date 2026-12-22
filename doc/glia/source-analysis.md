@@ -1,4 +1,4 @@
-# Source judgments (2d.1 through 2d.6b)
+# Source judgments (2d.1 through 2d.7)
 
 [`analysis::analyze`](../../glia/frontend/src/analysis.rs) checks one
 command file. Pass UTF-8 source, a caller-owned revision number and a
@@ -12,8 +12,8 @@ The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32 literals, wrapping arithmetic, grouping,
 binary products, function literals,
 grouped parameters, explicit `!pure` requirements, staged calls and
-operations from a selected prelude. Callers can also select the two
-ordinary pair projections independently.
+operations from a selected prelude. Callers can also select ordinary pair projections,
+byte conversions and option elimination independently.
 It checks every initializer, including unused ones.
 
 The command entry is `let main () = ...` with unit result. Multiple entry
@@ -56,27 +56,84 @@ no language verdict.
   `keep ()` remains monomorphic even when construction is pure.
   `let id x = keep () x` generalizes the eligible argument type.
 
+## Caller-selected bootstrap declarations (2d.7)
+
+Pass a slice of [ordinary declarations](../../glia/frontend/src/analysis/ordinary.rs)
+to `analyze_with_ordinary`. The caller selects zero to five declarations
+independently of the operation prelude. The existing `analyze_with_projections`
+adapter accepts up to two projections. All other entry points select none.
+Unqualified names use lexical scope. Qualified names require an exact
+selected module and member. Only operation signatures participate in
+`perform` lookup, even for an identical qualified spelling. Neither inventory
+grants runtime authority.
+
+| Qualified name | Ordinary scheme |
+|---|---|
+| `Pair::first` | `∀ a b. (a × b) → a` |
+| `Pair::second` | `∀ a b. (a × b) → b` |
+| `Byte::of_i32` | `i32 → Option Byte` |
+| `Byte::to_i32` | `Byte → i32` |
+| `Option::fold` | `∀ a b ε. b → (a →{ε} b) → Option a →{ε} b` |
+
+An unmarked arrow in this table has an inferred empty row. The installer
+never creates an explicit purity pin. It freezes each function before
+checking source definitions. Each use follows ordinary instantiation,
+unification and application. A direct alias inherits its target's scheme.
+A bound partial application stays monomorphic even when its evaluation is
+pure. Captured weak types and rows remain shared through closures.
+
+Each fold instance shares one input variable between the option element
+and callback domain. A separate variable ties the fallback to the callback
+result and final result. The callback and final arrow share one fresh
+effect row. If evaluating the fallback, constructing the callback and
+evaluating the option have effects D, K and V respectively, a direct call
+has these cumulative judgments.
+
+| Prefix | Type | Immediate effects |
+|---|---|---|
+| `Option::fold d` | `(a →{ε} b) → Option a →{ε} b` | D |
+| `Option::fold d k` | `Option a →{ε} b` | D ∪ K |
+| `Option::fold d k v` | `b` | D ∪ K ∪ V ∪ ε |
+
+The checker joins each argument before that stage's latent effect. The
+first stage also includes any callee evaluation. Only the final invocation
+exposes the callback body. Returning another function leaves its effects
+latent until a further call. A bound partial retains its initializer
+effects once. Calling the partial does not recheck its initializer.
+The checker retains distinct occurrences for equal labels. Only the
+direct first stage has the external reference's call identity.
+
+Every representable i32 argument has result type `Option Byte`.
+Producing `Some` for 0 through 255 and `None` otherwise requires execution.
+Static checking includes the fallback even for a known in-range argument
+and admits callback effects even for an out-of-range argument. It does
+not decide which option case occurs or execute the callback.
+
+These five schemes are a bootstrap boundary. The caller supplies and
+authenticates revision-qualified origins. The registry does not import
+modules, infer authenticity from names or choose a library generation.
+[Source-library ownership](https://github.com/wetware/ww/issues/1101),
+[authenticated packaging](https://github.com/wetware/ww/issues/1120)
+and [pinned resolution](https://github.com/wetware/ww/issues/1121) remain
+separate. A later source library must preserve these observable contracts.
+
+### Resource accounting
+
+An empty selection costs no registry allocation. A nonempty selection
+pays one bound check. For n valid slots, the checker prepays 2n units
+for validation and storage plus n(n−1)/2 comparisons, at most ten.
+Duplicate kinds, repeated sites in one revision, reversed spans and
+oversized inventories return `Failure::InvalidHandle`. Validation precedes
+scheme construction. One fallible reservation stores the entries.
+Graph construction, freezing and replay use their existing limits.
+Lookup charges each module check and each candidate visited, plus the
+length of each same-length source string compared, including misses.
+Failure never refunds work.
+
 ## Ordinary projections (2d.6b)
 
-Pass a slice of [projection declarations](../../glia/frontend/src/analysis/projections.rs)
-to `analyze_with_projections`. Existing entry points select none. These
-bootstrap declarations use the caller's revision-qualified `Origin`.
-The caller remains responsible for source selection and authentication.
-An oversized inventory, duplicate field, repeated site or reversed span
-returns `Failure::InvalidHandle`. Unqualified names still use lexical
-scope. Only the operation inventory participates in `perform` lookup.
-Selecting a projection grants no execution authority.
-
-| Qualified name | Scheme | Result handle |
-|---|---|---|
-| `Pair::first` | `∀ a b. (a × b) → a` | Left component |
-| `Pair::second` | `∀ a b. (a × b) → b` | Right component |
-
-The checker freezes each declaration before checking source definitions.
-It allocates two fresh variables and shares the selected one with the arrow
-result. Construction and invocation use the shared empty row without a
-purity pin. Each occurrence instantiates the scheme through ordinary lookup.
-A direct alias preserves the scheme. Binding a computed projection such
+For each projection the checker allocates two fresh variables and shares
+the selected one with the arrow result. Binding a computed projection such
 as `let g = Pair::first (id, id)` remains subject to the value restriction.
 
 The argument contributes both field evaluations in order. Discarding a
@@ -95,21 +152,28 @@ declaration. `Analysis::projection` returns the registered ID, selected field
 and borrowed origin on exact ID equality. A higher-order parameter call
 retains the parameter identity even when a projection supplied the value.
 
-Zero to two graph bindings precede the source table. `Analysis::binding`
+`Analysis::ordinary` checks the full registered ID and returns its kind
+and borrowed origin. Source aliases remain source-only, even for an
+external target. `Analysis::ordinaries` includes unused entries.
+Zero to five graph bindings precede the source table. `Analysis::binding`
 subtracts the prefix with checked arithmetic and compares the complete ID.
-`Analysis::projections` iterates the prefix in selection order, including
-unused entries. Neither lookup allocates. Numeric indices, spelling and
+`Analysis::projections` filters the complete prefix in selection order,
+including unused projections. A bounded pre-count preserves exact
+remaining length without allocation. Numeric indices, spelling and
 missing source facts cannot establish external ownership.
 
 The [checked IR builder](../../glia/frontend/src/ir/build.rs) validates
 each reference and immediate alias target, including unused aliases.
 It checks the graph handle and the source binder's revision and span.
-When no source binding matches, only a registered projection with the
+When no source binding matches, only a registered ordinary declaration with the
 same full ID and graph origin yields `Unsupported`. An unexplained gap,
 stale ID or origin mismatch yields `InconsistentAnalysis`.
 The [guard tests](../../glia/frontend/src/ir/external_tests.rs) cover
 both outcomes. The [frontend Cell](../../glia/frontend-cell/src/lib.rs)
-still selects an empty prelude.
+still selects an empty prelude. The provider uses `Analysis::ordinary`
+for all five kinds. The [command tests](../../glia/frontend/src/ir/command/tests.rs)
+check unused inventories of zero, two and five declarations against the
+same scalar output and exercise exact resource limits at each offset.
 
 ## Ordered products (2d.6a.2)
 
@@ -1072,3 +1136,88 @@ at `0fe9ea01` brought the frontend to 297,766 bytes with the same empty
 prelude. All 795 ordinary probe cases preserved outcomes, peak requested
 memory, pages and fuel lower bounds relative to `6794efc3`. These
 measurements do not qualify production execution of products or projections.
+
+## Ordinary declaration qualification (2d.7)
+
+Run `cargo test --locked -p glia-frontend -- --include-ignored --nocapture`.
+For the ordinary P3 replay, follow the [probe prerequisites](parser.md)
+and run `python3 tests/glia/measure.py` and
+`python3 tests/glia/measure_retention.py`. The source probes run inside
+the ordinary Cell tests. The scripts report graph and retention comparisons
+separately. Use the Cell test log for the source counters.
+
+The [focused matrix](../../glia/frontend/tests/fixtures/ordinary.tsv)
+has 41 accepted commands, 12 mismatches, 14 effect conflicts, three
+unsupported references, one unresolved operation and one literal error.
+The [original M1 sources](../../tests/glia/conformance/m1) have ten
+accepted commands, five semantic rejections and one syntax error.
+The byte echo also appears as E13 in the focused matrix. Both runs use
+the original bytes. Without fold, the checker still returns `Unsupported`
+at bytes 16..28.
+
+[Native tests](../../glia/frontend/src/analysis/ordinary_tests.rs) visit
+all 326 ordered subsets under each planner. They reject foreign and
+rolled-back IDs and inspect the registry under allocation refusal.
+The [replay oracle](../../glia/frontend/src/analysis/retention_tests.rs)
+compares all five replay policies, both planners and both retention
+policies with full conservative replay, including conflict evidence.
+Parse failures stop before replay. The post-parse fault sweep covered
+1,444 allocation positions and 25,779 work cutoffs. All 27,223 exact
+retries matched. Sixty allocation failures truncated optional evidence
+while preserving mandatory evidence. Parser hard OOM remains open.
+
+For E01, probes of the committed relation admit exactly the expected
+cumulative rows for the fallback, callback construction and final call.
+Removing each expected label in turn or adding a fresh label conflicts.
+E06 retains fallback effects in the partial initializer only. E07 retains
+the returned function's latent effect. Echo has three stages. The first
+two are immediately empty. The third includes input, output, suspension
+and both typed failures. Only output, suspension and `fail(WriteError)`
+come from its callback. These are static judgments.
+
+### Costs of unused declarations
+
+R06 is unit main. R13 has a source-local polymorphic alias. Both use an
+empty operation prelude and equal-sized envelopes within each control.
+The table reports full and guarded work, guarded native peak and retained
+requested bytes, and guarded ordinary Cell measurements. Retention is
+conservative. No inventory control triggered planner fallback.
+
+| Command | Selection | Work full / guarded | Native peak / retained | Cell peak | Pages | Fuel lower bound |
+|---|---|---:|---:|---:|---:|---:|
+| R06 | Empty | 27 / 28 | 3,828 / 2,596 | 10,815 | 17 | 130,411 |
+| R06 | Both projections | 131 / 84 | 5,060 / 3,780 | 12,082 | 18 | 153,975 |
+| R06 | Of and fold | 166 / 105 | 5,092 / 3,812 | 12,047 | 18 | 161,923 |
+| R06 | To and first | 114 / 77 | 5,060 / 3,780 | 12,082 | 18 | 151,580 |
+| R06 | All five | 447 / 188 | 7,452 / 6,172 | 14,135 | 18 | 190,986 |
+| R13 | Empty | 149 / 122 | 8,521 / 6,873 | 14,483 | 18 | 221,995 |
+| R13 | Both projections | 285 / 178 | 10,129 / 8,281 | 16,283 | 18 | 245,245 |
+| R13 | Of and fold | 334 / 199 | 9,945 / 8,313 | 15,843 | 18 | 254,122 |
+| R13 | To and first | 263 / 171 | 10,129 / 8,281 | 16,283 | 18 | 243,406 |
+| R13 | All five | 658 / 282 | 15,057 / 12,337 | 20,715 | 18 | 282,327 |
+
+Installing all five adds 22 type nodes and one flexible row, without
+adding equalities or joins. The checker pays for every selected scheme.
+Under both planners, five unused declarations added 360 requested bytes
+to the specialization plan and 120 bytes to emitter scratch for both
+R06 and R13. Planning and emission each used five additional work units.
+The [prefix test](../../glia/frontend/src/ir/command/tests.rs) checks
+identical WAT per source with zero, two and five registered declarations.
+It retries at the exact storage and work limits after testing each limit
+one unit short. Only the 512-slot stress control uses synthetic roots.
+
+The 72 focused cases, eight additional inventory controls and 16 original
+M1 files ran under both planners and both retention policies. All 384
+ordinary Cell verdicts and charged work totals matched native results.
+Guarded conservative echo used 438 units, 55 planning visits, one fallback,
+18,922 peak requested bytes, 18 pages and 395,420 lower-bound fuel units.
+
+Compared with the qualified 2d.6b implementation at `0fe9ea01`, all 795
+historical Cell cases preserved outcomes and peak requested bytes.
+The 98 graph and 56 retention comparisons preserved work and counters.
+Six historical cases used one additional page. Fuel lower bounds changed
+by −0.41% to +0.68%. The shared probe including tests grew from 479,602
+to 487,558 bytes. The empty-profile frontend Cell grew from 297,766 to
+301,634 bytes. Cross-build measurements include code layout and test
+changes. They do not isolate registry overhead or establish executable
+byte behavior, observable order or production resource qualification.

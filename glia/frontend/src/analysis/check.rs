@@ -74,7 +74,7 @@ struct Checker<'a, 'f, 'g> {
 #[derive(Default)]
 pub(super) struct Declarations<'a> {
     pub operations: Option<(u32, Vec<crate::Operation>)>,
-    pub projections: &'a [super::ProjectionDeclaration],
+    pub selection: super::Selection<'a>,
 }
 
 pub(super) fn command(
@@ -111,7 +111,7 @@ pub(super) fn command(
             span: 0..0,
         },
     )?;
-    let projections = super::projections::install(tx, empty, declarations.projections)?;
+    let ordinary = declarations.selection.install(tx, empty)?;
     let mut checker = Checker {
         tx,
         source,
@@ -122,7 +122,7 @@ pub(super) fn command(
         tasks: Vec::new(),
         tables: Tables {
             facts,
-            projections,
+            ordinary,
             retention_work,
             operations,
             ..Tables::default()
@@ -201,7 +201,7 @@ impl<'f> Checker<'_, 'f, '_> {
         top_level: bool,
         start: Allocation,
     ) -> Result<()> {
-        if id.index as usize != self.tables.projections.len() + self.tables.bindings.len() {
+        if id.index as usize != self.tables.ordinary.len() + self.tables.bindings.len() {
             return Err(Error::InvalidHandle.into());
         }
         let end = self.allocated();

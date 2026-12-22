@@ -9,11 +9,14 @@ use crate::{parse_file, DiagnosticKind, Expr, Expression, File, Span};
 mod arithmetic;
 mod check;
 mod operations;
-mod projections;
+mod ordinary;
+use ordinary::Selection;
 mod retention;
 pub use arithmetic::{ArithmeticOperand, ArithmeticOperator, ArithmeticStep, ArithmeticSteps};
 pub use operations::{OperationId, OperationUse, Prelude};
-pub use projections::{Projection, ProjectionDeclaration, ProjectionField};
+pub use ordinary::{
+    Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
+};
 
 /// Retain the parser diagnostic and the solver's owned conflict record.
 /// Resource failures give no language verdict.
@@ -207,7 +210,7 @@ pub enum Retention {
 
 #[derive(Default)]
 struct Tables {
-    projections: Vec<projections::Registered>,
+    ordinary: Vec<ordinary::Registered>,
     retention_work: u32,
     operations: Option<operations::Operations>,
     bindings: Vec<Binding>,
@@ -350,7 +353,7 @@ pub fn analyze<'s>(
         work,
         None,
         None,
-        &[],
+        Selection::Empty,
         Retention::Conservative,
     )
 }
@@ -368,7 +371,7 @@ pub fn analyze_with_planning<'s>(
         work,
         Some(planning),
         None,
-        &[],
+        Selection::Empty,
         Retention::Conservative,
     )
 }
@@ -386,7 +389,7 @@ pub fn analyze_with_prelude<'s>(
         work,
         None,
         Some(prelude),
-        &[],
+        Selection::Empty,
         Retention::Conservative,
     )
 }
@@ -405,7 +408,7 @@ pub fn analyze_with_prelude_and_planning<'s>(
         work,
         Some(planning),
         Some(prelude),
-        &[],
+        Selection::Empty,
         Retention::Conservative,
     )
 }
@@ -426,7 +429,7 @@ pub fn analyze_with_retention<'s>(
         work,
         Some(planning),
         prelude,
-        &[],
+        Selection::Empty,
         retention,
     )
 }
@@ -449,7 +452,30 @@ pub fn analyze_with_projections<'s>(
         work,
         Some(planning),
         prelude,
-        projections,
+        Selection::Projections(projections),
+        retention,
+    )
+}
+
+/// Select up to five ordinary bootstrap declarations independently of
+/// operations. No declarations are implicit. Duplicate kinds, duplicate
+/// sites and reversed spans return Failure::InvalidHandle.
+pub fn analyze_with_ordinary<'s>(
+    source: &'s str,
+    revision: u32,
+    prelude: Option<Prelude<'s>>,
+    ordinary: &[OrdinaryDeclaration],
+    work: &mut u32,
+    planning: Planning,
+    retention: Retention,
+) -> Result<Analysis<'s>, Failure> {
+    run(
+        source,
+        revision,
+        work,
+        Some(planning),
+        prelude,
+        Selection::Ordinary(ordinary),
         retention,
     )
 }
@@ -460,7 +486,7 @@ fn run<'s>(
     work: &mut u32,
     planning: Option<Planning>,
     prelude: Option<Prelude<'s>>,
-    projections: &[ProjectionDeclaration],
+    selection: Selection<'_>,
     retention: Retention,
 ) -> Result<Analysis<'s>, Failure> {
     let file = parse_file(source).map_err(|diagnostic| Failure::Parse {
@@ -492,7 +518,7 @@ fn run<'s>(
             &mut span,
             check::Declarations {
                 operations: declarations,
-                projections,
+                selection,
             },
             retention,
         )?;
@@ -523,6 +549,8 @@ mod arithmetic_tests;
 #[cfg(test)]
 #[path = "ir/external_tests.rs"]
 mod external_tests;
+#[cfg(test)]
+mod ordinary_tests;
 #[cfg(test)]
 mod pair_tests;
 #[cfg(test)]

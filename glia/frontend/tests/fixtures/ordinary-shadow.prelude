@@ -1,0 +1,2 @@
+operation Option::fold : unit -> unit !{}
+operation Fixture::ints : unit -> Option i32 !{}
