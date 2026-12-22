@@ -246,6 +246,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add an opt-in test for concurrent reauthentication after policy replacement.
+  Document how inbound stream drops and TCP connection limits affect recovery
+  ([#1113](https://github.com/wetware/ww/issues/1113)).
+
 - Add regression tests for execution ownership across concurrent logins,
   credential replacement and delegated Executors. The tests also check
   fuel limits, login cancellation and policy generation replacement
