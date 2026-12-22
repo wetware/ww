@@ -37,6 +37,7 @@ impl consumer::Server<datagram::Owned> for Receiver {
     ) -> capnp::Result<()> {
         let msg = params.get()?.get_msg()?;
         let source = msg.get_source()?;
+        let ip = u32::from(source.require_ipv4()?);
         let [seq, high, low, peer @ ..] = msg.get_data()? else {
             return Ok(());
         };
@@ -44,14 +45,12 @@ impl consumer::Server<datagram::Owned> for Receiver {
         // the barrier, independently of any proposed TCP destination.
         let mut entered = self.control.entered_request();
         entered.get().set_sequence(
-            (u64::from(source.get_ipv4()) << 24)
-                | (u64::from(source.get_port()) << 8)
-                | u64::from(*seq),
+            (u64::from(ip) << 24) | (u64::from(source.get_port()) << 8) | u64::from(*seq),
         );
         entered.send().promise.await?;
         if let Some(sink) = &self.sink {
             let port = u16::from_be_bytes([*high, *low]);
-            let accepted = nominate(sink, peer, source.get_ipv4(), port).await;
+            let accepted = nominate(sink, peer, ip, port).await;
             // A rejected hint does not fail the callback.
             let mut report = self.control.entered_request();
             report.get().set_sequence(u64::from(accepted));

@@ -42,17 +42,25 @@ pub(super) async fn login(
     host: libp2p::PeerId,
     seed: u8,
 ) -> Result<membrane::Client, LoginStatus> {
+    try_login(terminal, host, seed).await.unwrap()
+}
+
+pub(super) async fn try_login(
+    terminal: &Terminal,
+    host: libp2p::PeerId,
+    seed: u8,
+) -> Result<Result<membrane::Client, LoginStatus>> {
     let mut request = terminal.login_request();
     request.get().set_signer(signer(host, seed));
-    let response = request.send().promise.await.unwrap();
-    let result = response.get().unwrap();
-    let status = result.get_status().unwrap();
-    if status == LoginStatus::Granted {
-        Ok(result.get_session().unwrap())
+    let response = request.send().promise.await?;
+    let result = response.get()?;
+    let status = result.get_status()?;
+    anyhow::ensure!(result.has_session() == (status == LoginStatus::Granted));
+    Ok(if status == LoginStatus::Granted {
+        Ok(result.get_session()?)
     } else {
-        assert!(!result.has_session());
         Err(status)
-    }
+    })
 }
 
 pub(super) async fn open(
