@@ -63,9 +63,29 @@ async fn invoke(mut session: UserSession<'_>) -> Result<()> {
     let mut request = executor.spawn_request();
     request.get().set_pipe_stderr(true);
     let mut spawn = std::pin::pin!(request.send().promise);
-    let owner = tokio::select! {
-        reply = &mut spawn => reply.context("shell spawn failed")?.get()?.get_process()?,
-        _ = session.interrupt.as_mut() => {
+    // Raw mode routes Ctrl-C through the terminal even during spawn.
+    let mut buffer = [0; 4096];
+    let deadline = tokio::time::sleep(Duration::from_secs(30));
+    tokio::pin!(deadline);
+    let response = loop {
+        tokio::select! {
+            reply = &mut spawn => break Ok(reply),
+            _ = session.interrupt.as_mut() => break Err(anyhow!("interrupted during spawn")),
+            _ = &mut deadline => break Err(anyhow!("shell spawn timed out")),
+            read = tty.read(&mut buffer) => match read {
+                Err(e) => break Err(e.into()),
+                Ok(0) => break Err(anyhow!("terminal closed during spawn")),
+                Ok(n) => match keys.feed(&buffer[..n]) {
+                    Ok(0) => {}
+                    Ok(_) => break Err(anyhow!("interrupted during spawn")),
+                    Err(e) => break Err(e),
+                }
+            }
+        }
+    };
+    let owner = match response {
+        Ok(reply) => reply.context("shell spawn failed")?.get()?.get_process()?,
+        Err(reason) => {
             // Keep observing the original dispatch. A late Process still
             // needs independent termination, even with no prompt displayed.
             let restored = tty.restore();
@@ -74,7 +94,7 @@ async fn invoke(mut session: UserSession<'_>) -> Result<()> {
                 terminate(&owner, owner.wait_request().send().promise).await
             };
             let confirmed = matches!(timeout(CLEANUP, cleanup).await, Ok(Ok(_)));
-            return failed("interrupted during spawn", restored, confirmed);
+            return failed(&reason.to_string(), restored, confirmed);
         }
     };
     let mut wait = std::pin::pin!(owner.wait_request().send().promise);

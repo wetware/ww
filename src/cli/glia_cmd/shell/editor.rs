@@ -126,7 +126,11 @@ impl Editor {
             }
             Event::Discarded => {
                 *self = Self::default();
-                output.push_str("^C\r\n");
+                // Repeated Ctrl-C bypasses the normal one-action display
+                // backpressure. Retain at most one pending discard marker.
+                if !output.ends_with("^C\r\n") {
+                    output.push_str("^C\r\n");
+                }
             }
             Event::Error { span, message } => {
                 self.edit = None;

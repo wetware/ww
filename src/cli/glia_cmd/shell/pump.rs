@@ -77,7 +77,10 @@ pub(super) async fn run(
     let mut deadline = None;
     let mut bootstrap = Box::pin(async {
         let reply = owner.bootstrap_request().send().promise.await?;
-        Ok::<byte_stream::Client, capnp::Error>(reply.get()?.get_cap().get_as_capability()?)
+        reply
+            .get()?
+            .get_cap()
+            .get_as_capability::<byte_stream::Client>()
     })
     .fuse();
     let mut control: Option<byte_stream::Client> = None;

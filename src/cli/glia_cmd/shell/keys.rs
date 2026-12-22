@@ -104,6 +104,11 @@ impl Keys {
                 continue;
             }
             if !self.escape.is_empty() {
+                // A lone Escape must never consume the next paste opener.
+                if b == 27 {
+                    self.escape.truncate(1);
+                    continue;
+                }
                 ensure!(self.escape.len() < 32, "invalid terminal escape");
                 self.escape.push(b);
                 if self.escape == b"\x1b[" || self.escape == b"\x1bO" {
@@ -171,7 +176,10 @@ impl Keys {
                 4 => Key::Eof,
                 7 => Key::Submit,
                 10 => Key::Newline,
-                13 => Key::Enter,
+                // Framing confirmation cannot retroactively authorize a
+                // line break that arrived before the response.
+                13 if self.reliable => Key::Enter,
+                13 => Key::Newline,
                 8 | 127 => Key::Backspace,
                 21 => Key::Clear,
                 9 => Key::Insert("\t".into()),
@@ -202,11 +210,26 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_never_submits_earlier_input_or_a_split_paste() {
+        let input = b"21\r\x1b[?2004;1$y\x1b\x1b[200~42\r\x1b[201~\r";
+        for split in 0..=input.len() {
+            let mut k = Keys::default();
+            k.feed(&input[..split]).unwrap();
+            k.feed(&input[split..]).unwrap();
+            assert_eq!(k.pop(), Some(Key::Insert("21".into())));
+            assert_eq!(k.pop(), Some(Key::Newline));
+            assert_eq!(k.pop(), Some(Key::Paste("42\r".into())));
+            assert_eq!(k.pop(), Some(Key::Enter));
+            assert_eq!(k.pop(), None);
+        }
+    }
+
+    #[test]
     fn unframed_line_breaks_and_history_never_issue_explicit_submit() {
         let mut k = Keys::default();
         k.feed(b"x\r\n\x1b[A\x07").unwrap();
         assert_eq!(k.pop(), Some(Key::Insert("x".into())));
-        assert_eq!(k.pop(), Some(Key::Enter));
+        assert_eq!(k.pop(), Some(Key::Newline));
         assert_eq!(k.pop(), Some(Key::Newline));
         assert_eq!(k.pop(), Some(Key::Older));
         assert_eq!(k.pop(), Some(Key::Submit));
