@@ -82,7 +82,7 @@ impl Admitted<'_> {
         assert_eq!(status, 0);
         assert_eq!(out, wat::parse_bytes(WAT)?.as_ref());
         assert_eq!(trace.exits().await?, [0, 0, 0]);
-        assert!(trace.build.cause.get().is_none());
+        assert!(trace.build.cause().is_none());
         for entry in trace.observations.borrow().iter() {
             assert!(entry.handed_off.get());
             assert!(!entry.requested());
@@ -113,7 +113,7 @@ impl Admitted<'_> {
             _ = &mut call => panic!("missing stage barrier"),
         }
         drop(call);
-        assert_eq!(trace.build.cause.get(), Some(Cause::CallerLost));
+        assert_eq!(trace.build.cause(), Some(Cause::CallerLost));
         release.send(()).unwrap();
         trace.latest(Role::Frontend).assert_late().await;
         assert!(trace.children.borrow().is_empty());
@@ -138,7 +138,7 @@ impl Admitted<'_> {
         match cause {
             Cause::CallerLost => {
                 drop(caller);
-                assert_eq!(trace.build.cause.get(), Some(cause));
+                assert_eq!(trace.build.cause(), Some(cause));
                 let _ = release.send(());
             }
             Cause::Deadline => {
@@ -169,7 +169,7 @@ impl Admitted<'_> {
         };
         assert_eq!(exits.len(), prefix + usize::from(dispatched));
         assert_eq!(trace.children.borrow().len(), prefix.saturating_sub(1));
-        assert_eq!(trace.build.cause.get(), Some(cause));
+        assert_eq!(trace.build.cause(), Some(cause));
         Ok(())
     }
 
@@ -188,7 +188,7 @@ impl Admitted<'_> {
         assert_eq!(driver.cleanup().await, Cleanup::Confirmed(137));
         // Killing the driver can drop its pending RPC before its private
         // wait resolves. Preserve whichever signal arrived first.
-        let first = trace.build.cause.get();
+        let first = trace.build.cause();
         assert!(matches!(
             first,
             Some(Cause::CallerLost | Cause::DriverFailed)
@@ -197,7 +197,7 @@ impl Admitted<'_> {
         let _ = release.send(());
         child.assert_late().await;
         assert_eq!(trace.launches.borrow().len(), 2);
-        assert_eq!(trace.build.cause.get(), first);
+        assert_eq!(trace.build.cause(), first);
         Ok(())
     }
 
@@ -234,7 +234,7 @@ impl Admitted<'_> {
             let _ = release.send(());
         }
         assert!(caller.await.is_err());
-        assert_eq!(trace.build.cause.get(), Some(Cause::Retired));
+        assert_eq!(trace.build.cause(), Some(Cause::Retired));
         let exits = trace.exits().await?;
         assert_ne!(exits[0], 0);
         assert_eq!(exits[1..], [137]);
@@ -267,7 +267,7 @@ impl Admitted<'_> {
             drop(lose);
             assert_eq!(entry.cleanup().await, Cleanup::Unconfirmed);
         }
-        assert_eq!(trace.build.cause.get(), Some(Cause::Deadline));
+        assert_eq!(trace.build.cause(), Some(Cause::Deadline));
         assert!(!entry.requested() && !entry.handed_off.get());
         Ok(())
     }

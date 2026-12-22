@@ -65,7 +65,7 @@ impl Admitted<'_> {
         assert_eq!(pool.count(Role::Driver, Phase::Preparing), 1);
         assert_eq!(pool.count(Role::Assembler, Phase::Reserved), 1);
         assert!(a.trace().launches.borrow().is_empty());
-        assert!(a.trace().build.cause.get().is_none());
+        assert!(a.trace().build.cause().is_none());
         release.send(()).unwrap();
         assert_eq!(first.await?.0, 0);
         assert_eq!(a.trace().exits().await?, [0, 0]);
@@ -136,7 +136,7 @@ impl Admitted<'_> {
         assert!(saved.trace.launches.borrow().is_empty());
         assert_eq!(pool.count(Role::Driver, Phase::ReplyPending), 1);
         assert_eq!(pool.available(), free);
-        assert!(live.trace().build.cause.get().is_none());
+        assert!(live.trace().build.cause().is_none());
         release.send(()).unwrap();
         assert_eq!(caller.await?.0, 0);
         assert_eq!(live.trace().exits().await?, vec![0; next.grant.roles.len()]);
@@ -173,7 +173,7 @@ impl Admitted<'_> {
         }
         tx.send_modify(|e| e.seq += 1);
         assert!(old.invoke(COMPONENT, false).await.is_err());
-        assert_eq!(old.trace().build.cause.get(), Some(Cause::Retired));
+        assert_eq!(old.trace().build.cause(), Some(Cause::Retired));
         assert!(graft.graft_request().send().promise.await.is_err());
         assert_eq!(pool.available(), 2); // Only the unused driver returned.
         assert_eq!(pool.count(Role::Assembler, Phase::Preparing), 1);
@@ -188,7 +188,7 @@ impl Admitted<'_> {
             assert!(build.trace().launches.borrow().is_empty());
             assert!(build.trace().observations.borrow().is_empty());
         }
-        assert!(live.trace().build.cause.get().is_none());
+        assert!(live.trace().build.cause().is_none());
         assert_eq!(live.invoke(COMPONENT, false).await?.0, 0);
         assert_eq!(live.trace().exits().await?, [0, 0]);
         assert_eq!(pool.available(), 5);

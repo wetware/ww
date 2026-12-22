@@ -109,7 +109,7 @@ impl Admitted<'_> {
             anyhow::bail!("unconfirmed driver cleanup");
         };
         assert_ne!(status, 0);
-        assert_eq!(trace.build.cause.get(), Some(Cause::Retired));
+        assert_eq!(trace.build.cause(), Some(Cause::Retired));
         assert!(result.is_err());
         if !observation.handed_off.get() {
             denied(
@@ -136,7 +136,7 @@ impl Admitted<'_> {
             .before_tool
             .set(Some(Box::new(move || tx.send_modify(|e| e.root = None))));
         assert!(build.invoke(CORE, false).await.is_err());
-        assert_eq!(trace.build.cause.get(), Some(Cause::Retired));
+        assert_eq!(trace.build.cause(), Some(Cause::Retired));
         let [status] = trace.exits().await?[..] else {
             panic!("unexpected stage dispatch")
         };
@@ -260,7 +260,7 @@ impl Admitted<'_> {
                 client: child.client.clone(),
             });
             denied(handback.send().promise.await, PermissionDenied);
-            assert_eq!(trace.build.cause.get(), Some(Cause::OperationFailed));
+            assert_eq!(trace.build.cause(), Some(Cause::OperationFailed));
             let running = trace.latest(Role::Frontend);
             assert!(running.requested());
             assert_eq!(running.cleanup().await, Cleanup::Confirmed(137));
@@ -292,7 +292,7 @@ impl Admitted<'_> {
         // request cancellation and observe cleanup after retirement.
         let observation = trace.observations.borrow().last().unwrap().clone();
         trace.build.stopped().await;
-        assert_eq!(trace.build.cause.get(), Some(Cause::Retired));
+        assert_eq!(trace.build.cause(), Some(Cause::Retired));
         assert!(observation.requested());
         assert_eq!(observation.cleanup().await, Cleanup::Confirmed(137));
         drop(child);

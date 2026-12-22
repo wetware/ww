@@ -3,7 +3,7 @@ use ww::system_capnp::{byte_stream, process};
 
 // Match the 8 MiB stage transport ceiling for each Host drain. The
 // driver applies its smaller diagnostic retention limit before forwarding.
-const DRAIN_LIMIT: usize = 8 * 1024 * 1024;
+pub(super) const DRAIN_LIMIT: usize = 8 * 1024 * 1024;
 
 pub(super) async fn collect(stream: byte_stream::Client) -> capnp::Result<Vec<u8>> {
     let mut output = Vec::new();

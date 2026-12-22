@@ -123,14 +123,14 @@ async fn saturation() {
         .unwrap();
     a.stop(Cause::Cancelled);
     a.stop(Cause::Retired);
-    assert_eq!(a.cause.get(), Some(Cause::Cancelled));
+    assert_eq!(a.cause(), Some(Cause::Cancelled));
     tokio::try_join!(&mut driver.killed, &mut frontend.killed).unwrap();
     assert_eq!(pool.available(), 0);
     assembler.reply.take().unwrap().send(()).unwrap();
     assembler.killed.await.unwrap();
     assert!(!assembler.entry.handed_off.get());
     assert_eq!(pool.available(), 0);
-    assert_eq!(b.cause.get(), None);
+    assert_eq!(b.cause(), None);
 
     // All three acknowledgements are still blocked. Report the deadline
     // first, then reconcile independent exit evidence one worker at a time.
@@ -169,8 +169,8 @@ async fn saturation() {
     assert_eq!(assembler.entry.cleanup().await, Cleanup::Unconfirmed);
     assert_eq!(assembler.entry.termination.get(), Termination::Acknowledged);
     assert_eq!(pool.count(Role::Assembler, Phase::WaitLost), 1);
-    assert_eq!(a.cause.get(), Some(Cause::Cancelled));
-    assert_eq!(b.cause.get(), None);
+    assert_eq!(a.cause(), Some(Cause::Cancelled));
+    assert_eq!(b.cause(), None);
     drop((next, owners, b));
     assert_eq!(pool.available(), 4);
 }
@@ -199,7 +199,7 @@ async fn lost_proof() {
                 assert_eq!(launch.entry.cleanup().await, Cleanup::Unconfirmed);
             }
         }
-        assert_eq!(build.cause.get(), Some(Cause::Retired));
+        assert_eq!(build.cause(), Some(Cause::Retired));
     }
     assert_eq!(pool.available(), 0);
     assert!(pool.reserve(2, WAT).is_err());
@@ -214,7 +214,7 @@ async fn owner_races() {
         let mut launch = Launch::pending(&build, Role::Driver);
         let owner = launch.deliver().await;
         build.close();
-        assert_eq!(build.cause.get(), None);
+        assert_eq!(build.cause(), None);
         assert!(!launch.entry.requested());
         if release_first {
             drop(owner);
@@ -246,7 +246,7 @@ async fn failed_wait_first() {
     drop(launch.exit);
     launch.killed.await.unwrap();
     assert_eq!(launch.entry.cleanup().await, Cleanup::Unconfirmed);
-    assert_eq!(build.cause.get(), Some(Cause::WaitLost));
+    assert_eq!(build.cause(), Some(Cause::WaitLost));
     assert_eq!(pool.count(Role::Driver, Phase::WaitLost), 1);
     drop(owner);
 }
