@@ -93,9 +93,6 @@ async fn run_host(listen: &'static str, contention: bool) -> Result<()> {
         tasks.wait().await;
         shutdown.send(())?;
         service.await??;
-        if contention {
-            return Ok(());
-        }
         // The Host flushes the last deltas at shutdown. Every failed dial must
         // have a matching connection-limit event in this isolated fixture.
         let mut limited = 0;
@@ -113,6 +110,25 @@ async fn run_host(listen: &'static str, contention: bool) -> Result<()> {
         }
         println!("dial_errors={dial_errors} host_connection_limited={limited}");
         ensure!(limited == dial_errors as u64);
+        // Include all periodic samples and the final flush. An eviction must
+        // be reported once, even if its listener or connection later closes.
+        let totals = host.control.inbound_stats();
+        ensure!(totals.pending == 0 && totals.evicted > 0);
+        ensure!(totals.accepted == totals.delivered + totals.expired + totals.closed + totals.evicted);
+        for (code, count) in [
+            (116, totals.registration_full),
+            (117, totals.aggregate_full),
+            (118, totals.expired),
+            (119, totals.closed),
+            (120, totals.stale),
+            (122, totals.evicted),
+        ] {
+            ensure!(discarded.get(&code).copied().unwrap_or(0) == count,
+                "event {code} disagrees with Host counters: {discarded:?} {totals:?}");
+        }
+        if contention {
+            return Ok(());
+        }
         let share = 2 * ww::host::PENDING_PER_REGISTRATION as u64 / 3;
         ensure!(discarded == [(116, 1), (117, 1), (118, share), (119, 2 * share), (122, share)].into(), "{discarded:?}");
         Ok(())

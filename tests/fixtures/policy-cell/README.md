@@ -30,6 +30,9 @@ workload, recovery schedules and resource measurements.
 
 ## Inbound admission
 
+See [qualification results](admission.md) for the contention schedules,
+eviction accounting, QUIC memory measurements and remaining admission limit.
+
 The [memory tests](../../inbound_admission.rs) run without Wasm probes.
 The [TCP and QUIC tests](../../policy_cell/tcp.rs) require the probes above. Use
 the default connection, proof and login limits for qualification.
@@ -61,7 +64,8 @@ listeners stalled, offers a full burst to each before every pair of probes
 and checks a raw reply and a fresh signed login with a grant read. The
 probes use established connections. Each trial spans multiple queue
 deadlines. The test requires repeated saturation, eviction, expiration and
-zero remaining pending charges after listener teardown. The reported
+zero remaining pending charges after listener teardown. Both loopback tests
+compare the Host's accumulated discard events with its final counters. The reported
 `pair_us` includes the slower of the two probes and RPC shutdown.
 
 The memory recovery command separately exercises two generations and

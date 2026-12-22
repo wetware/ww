@@ -46,7 +46,7 @@ lost 45 of 48 streams. A 16-slot variant still lost 27 on shared-executor
 TCP. A listener can now absorb the entire measured burst even when no
 dequeue interleaves. A second listener can absorb an equal burst.
 
-Across three local trials of the [admission tests](../../tests/fixtures/policy-cell/README.md#inbound-admission),
+Across three local [qualification trials](../../tests/fixtures/policy-cell/admission.md),
 the longest successful queue wait was 16.32 ms. The 250 ms deadline
 leaves more than 15 times that observed wait for listener scheduling.
 Measure queue time separately from the time to authenticate and use a
@@ -125,6 +125,7 @@ payloads. Zero pending streams does not imply zero transport allocations.
 
 Changing the QUIC stream receive window also affects active transfers
 and all other protocols on both inbound and outbound connections.
+See the [QUIC memory measurements](../../tests/fixtures/policy-cell/admission.md#quic-memory-tradeoffs).
 Measure long-path throughput before selecting a different transport limit.
 
 ## Maintenance

@@ -152,14 +152,18 @@ async fn stalled_services_hit_independent_then_aggregate_limits() {
             (4, 4, 1, 1)
         );
         assert!(!matches!(tail.read(&mut [0]).await, Ok(1)));
+        // Dequeue C and refill B before polling B or closing either listener.
+        // This requires both the aggregate slot and B's evicted charge.
+        live.next().await.unwrap();
+        let _refill = pair.burst(&b, 1).await;
+        let s = pair.server.inbound_stats();
+        assert_eq!((s.pending, s.evicted, s.closed, s.accepted), (4, 1, 0, 7));
         let (_, mut survivor) = slow.next().await.unwrap();
         survivor.write_all(b"X").await.unwrap();
         survivor.flush().await.unwrap();
         let mut byte = [0];
         oldest.read_exact(&mut byte).await.unwrap();
         assert_eq!(&byte, b"X");
-        live.next().await.unwrap();
-        let _refill = pair.burst(&b, 1).await;
         drop(stalled);
         let s = pair.server.inbound_stats();
         assert_eq!((s.pending, s.closed), (1, 2));
@@ -174,6 +178,7 @@ async fn stalled_services_hit_independent_then_aggregate_limits() {
         assert!(replacement.next().await.is_none());
         let s = pair.server.inbound_stats();
         assert_eq!((s.pending, s.closed, s.delivered, s.accepted), (0, 3, 4, 8));
+        assert_eq!((s.expired, s.evicted), (0, 1));
     })
     .await;
 }
