@@ -7,7 +7,7 @@ use std::time::Duration;
 
 #[path = "../support/isolated_kubo.rs"]
 mod isolated_kubo;
-use isolated_kubo::Kubo;
+pub(super) use isolated_kubo::Kubo;
 
 #[path = "admission.rs"]
 mod admission;
