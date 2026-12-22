@@ -11,6 +11,7 @@ use futures::future::BoxFuture;
 
 use super::codec::{self, Directory, Link, Node};
 use super::operation::{CompositionError, FrozenMount, FrozenSource, GuestTarget, SourceKind};
+use super::whiteout;
 
 pub const PROFILE: &str = "wetware-composer-v1";
 const MAX_LAYERS: usize = 128;
@@ -116,11 +117,28 @@ async fn compose_with_limits(
     layers: &[Cid],
     limits: Limits,
 ) -> Result<Composition> {
+    compose_root_layers(source, layers, false, limits).await
+}
+
+pub(super) async fn compose_whiteout_layers(
+    source: &impl BlockSource,
+    layers: &[Cid],
+) -> Result<Composition> {
+    compose_root_layers(source, layers, true, LIMITS).await
+}
+
+async fn compose_root_layers(
+    source: &impl BlockSource,
+    layers: &[Cid],
+    allow_whiteouts: bool,
+    limits: Limits,
+) -> Result<Composition> {
     let root = GuestTarget::root();
     compose_operations(
         source,
         layers.iter().map(|cid| (*cid, &root)),
         layers.len(),
+        allow_whiteouts,
         limits,
     )
     .await
@@ -353,6 +371,7 @@ async fn compose_mounts_with_limits(
         mounts
             .len()
             .saturating_add(usize::from(initial_root.is_some())),
+        false,
         limits,
     )
     .await
@@ -362,6 +381,7 @@ async fn compose_operations<'a>(
     source: &impl BlockSource,
     operations: impl Iterator<Item = (Cid, &'a GuestTarget)>,
     count: usize,
+    allow_whiteouts: bool,
     limits: Limits,
 ) -> Result<Composition> {
     ensure!(count > 0, CompositionError::EmptyOperations);
@@ -373,34 +393,82 @@ async fn compose_operations<'a>(
     // Validate every source before applying any operation. The requested depth
     // includes the entire file sub-DAG, even when cached at a shallower path.
     let mut validated = Vec::with_capacity(count);
+    let mut manifest_bytes = 0;
+    let mut manifest_paths = 0;
     for (cid, target) in operations {
-        let inspected = composer
-            .inspect(
-                cid,
-                target.components().len(),
+        let (payload, deletions) = if allow_whiteouts && cid.codec() == whiteout::CODEC {
+            ensure!(
                 target.components().is_empty(),
-                u64::MAX,
-            )
-            .await?;
-        validated.push((
-            Link {
+                CompositionError::InvalidTarget("whiteout layers require the root target".into())
+            );
+            ensure!(
+                composer.nodes.len() < composer.limits.max_nodes,
+                CompositionError::ResourceLimit("Composer node limit exceeded by whiteout")
+            );
+            composer.limits.max_nodes -= 1;
+            let remaining = whiteout::MAX_BYTES - manifest_bytes;
+            let bytes = composer
+                .read_block_with_limit(&cid, remaining as u64, || {
+                    CompositionError::ResourceLimit(
+                        "composition exceeds 64 KiB of whiteout manifests",
+                    )
+                })
+                .await?;
+            manifest_bytes += bytes.len();
+            let (payload, deletions) = whiteout::decode(&cid, &bytes)?;
+            manifest_paths += deletions.len();
+            ensure!(
+                manifest_paths <= whiteout::MAX_PATHS,
+                CompositionError::ResourceLimit("composition exceeds 128 whiteout paths")
+            );
+            for path in &deletions {
+                composer.charge_work(path.components().len())?;
+            }
+            (payload, deletions)
+        } else {
+            (Some(cid), Vec::new())
+        };
+        let link = if let Some(cid) = payload {
+            let inspected = composer
+                .inspect(
+                    cid,
+                    target.components().len(),
+                    target.components().is_empty(),
+                    u64::MAX,
+                )
+                .await?;
+            Some(Link {
                 cid,
                 size: inspected.dag_size(),
-            },
-            target,
-        ));
+            })
+        } else {
+            None
+        };
+        validated.push((link, target, deletions));
     }
-    let mut operations = validated.into_iter();
-    let (first, target) = operations.next().expect("nonempty checked above");
-    let mut root = if target.components().is_empty() {
-        first.cid
-    } else {
-        let empty = composer.empty_directory(0)?;
-        composer.apply_at(empty, target, &first, 0).await?
+    let mut root = None;
+    for (payload, target, deletions) in validated {
+        if let Some(mut current) = root {
+            for path in &deletions {
+                current = composer.remove_at(current, path, 0).await?;
+            }
+            root = Some(current);
+        }
+        if let Some(link) = payload {
+            root = Some(match root {
+                Some(current) => composer.apply_at(current, target, &link, 0).await?,
+                None if target.components().is_empty() => link.cid,
+                None => {
+                    let empty = composer.empty_directory(0)?;
+                    composer.apply_at(empty, target, &link, 0).await?
+                }
+            });
+        }
+    }
+    let root = match root {
+        Some(root) => root,
+        None => composer.empty_directory(0)?,
     };
-    for (source_link, target) in operations {
-        root = composer.apply_at(root, target, &source_link, 0).await?;
-    }
 
     // Intermediate layer results are implementation details. Persist only
     // generated directories reachable from the final root.
@@ -591,6 +659,51 @@ impl<S: BlockSource> Composer<'_, S> {
         })
     }
 
+    fn remove_at<'a>(
+        &'a mut self,
+        current: Cid,
+        target: &'a GuestTarget,
+        depth: usize,
+    ) -> BoxFuture<'a, Result<Cid>> {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            self.charge_work(1)?;
+            let CachedKind::Directory(directory) = &self.nodes[&current].kind else {
+                return Err(CompositionError::TargetObstruction {
+                    target: target.clone(),
+                    ancestor: target.prefix(depth),
+                }
+                .into());
+            };
+            let name = &target.components()[depth];
+            let Some(link) = directory.entries.get(name) else {
+                return Ok(current);
+            };
+            let directory = directory.clone();
+            let replacement = if depth + 1 == target.components().len() {
+                None
+            } else {
+                let previous = link.cid;
+                let cid = self.remove_at(previous, target, depth + 1).await?;
+                if cid == previous {
+                    return Ok(current);
+                }
+                Some(Link {
+                    cid,
+                    size: self.nodes[&cid].size,
+                })
+            };
+            self.charge_work(directory.entries.len())?;
+            let mut directory = (*directory).clone();
+            if let Some(link) = replacement {
+                directory.entries.insert(name.clone(), link);
+            } else {
+                directory.entries.remove(name);
+            }
+            self.intern_directory(directory, depth)
+        })
+    }
+
     fn intern_directory(&mut self, directory: Directory, depth: usize) -> Result<Cid> {
         let height = directory
             .entries
@@ -649,6 +762,18 @@ impl<S: BlockSource> Composer<'_, S> {
     }
 
     async fn read_block(&mut self, cid: &Cid, max_wire_bytes: u64) -> Result<Vec<u8>> {
+        self.read_block_with_limit(cid, max_wire_bytes, || {
+            CompositionError::InvalidDag(format!("incorrect Tsize for {cid}"))
+        })
+        .await
+    }
+
+    async fn read_block_with_limit(
+        &mut self,
+        cid: &Cid,
+        max_wire_bytes: u64,
+        wire_limit_error: impl Fn() -> CompositionError + Send,
+    ) -> Result<Vec<u8>> {
         let remaining = self.limits.max_read_bytes.saturating_sub(self.read_bytes);
         let wire_limit = usize::try_from(max_wire_bytes).unwrap_or(usize::MAX);
         let allowance = codec::MAX_BLOCK_BYTES.min(wire_limit).min(remaining);
@@ -666,7 +791,7 @@ impl<S: BlockSource> Composer<'_, S> {
         };
         let limit_error = || {
             if wire_limit < codec::MAX_BLOCK_BYTES && wire_limit < remaining {
-                CompositionError::InvalidDag(format!("incorrect Tsize for {cid}"))
+                wire_limit_error()
             } else if bounded {
                 CompositionError::ResourceLimit(
                     "capture verification block exceeds remaining byte allowance",
