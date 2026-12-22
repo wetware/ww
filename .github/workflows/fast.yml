@@ -2,9 +2,9 @@ name: Fast CI
 
 on:
   push:
-    branches: [ "master", "staging" ]
+    branches: [ "master", "staging", "glia/first-command" ]
   pull_request:
-    branches: [ "master", "staging" ]
+    branches: [ "master", "staging", "glia/first-command" ]
   workflow_call:
 
 permissions:
@@ -409,7 +409,7 @@ jobs:
         done
 
     - uses: ./.github/actions/setup-kubo
-      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      if: github.event_name != 'workflow_dispatch'
 
     - name: Test owner admission and native CLI grants through stock PID0
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
@@ -464,16 +464,53 @@ jobs:
           --exact "$case_name" --format pretty --color never | tee "$RUNNER_TEMP/http-stream.log"
         grep -Fxq "test $case_name ... ok" "$RUNNER_TEMP/http-stream.log"
 
+  fast-glia:
+    name: Glia stages and signed installation
+    needs: lockfiles
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      P3_TARGET_DIR: ${{ github.workspace }}/target/p3
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      if: github.event_name != 'workflow_dispatch'
+      with:
+        submodules: recursive
+
+    - uses: ./.github/actions/setup-wasi-p3
+      if: github.event_name != 'workflow_dispatch'
+
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      if: github.event_name != 'workflow_dispatch'
+      with:
+        key: fast-glia
+
+    - uses: ./.github/actions/setup-kubo
+      if: github.event_name != 'workflow_dispatch'
+
+    - name: Test Glia stages and signed installation with isolated Kubo
+      if: github.event_name != 'workflow_dispatch'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Share the stage fixtures and finish each Host build before the next test.
+        make -j1 test-glia-stage test-glia-installation | tee "$RUNNER_TEMP/glia.log"
+        for case_name in real_cell_stage glia_installation::signed_tools_follow_the_running_host_root; do
+          test "$(grep -Fxc "test $case_name ... ok" "$RUNNER_TEMP/glia.log")" -eq 1
+        done
+
   test:
     name: Test
-    needs: [lockfiles, fmt, clippy, solidity, fast-rust, fast-p3, fuzz-corpus, test-stdlib, test-architecture-map]
+    needs: [lockfiles, fmt, clippy, solidity, fast-rust, fast-p3, fast-glia, fuzz-corpus, test-stdlib, test-architecture-map]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
     - name: Require all fast checks
       env:
         RESULTS: ${{ toJSON(needs) }}
-      run: jq -e 'length == 9 and all(.[]; .result == "success")' <<< "$RESULTS"
+      run: jq -e 'length == 10 and all(.[]; .result == "success")' <<< "$RESULTS"
 
   pages:
     if: github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.changes.outputs.architecture_map == 'true'

@@ -1,0 +1,53 @@
+  (import "wasi:cli/types@0.3.0" (instance $types
+    (type $error (enum "io" "illegal-byte-sequence" "pipe"))
+    (export "error-code" (type (eq $error)))))
+  (alias export $types "error-code" (type $error))
+{stdin_interface}{stdout_interface}  (type $bytes (stream u8))
+  (type $completion (future (result (error $error))))
+
+  ;; Modules 0 and 1 are the input and command. One memory per command.
+  (core module (memory (export "memory") {pages}))
+  (core instance $buffer (instantiate 2))
+  (alias core export $buffer "memory" (core memory $mem))
+{stdin_canon}{stdout_canon}  (core func $read (canon future.read $completion async (memory $mem)))
+  (core func $release (canon future.drop-readable $completion))
+
+  (core func $set (canon waitable-set.new))
+  (core func $join (canon waitable.join))
+  (core func $wait (canon waitable-set.wait (memory $mem)))
+  (core func $end (canon waitable-set.drop))
+
+  (core module
+    (import "" "set" (func $set (result i32)))
+    (import "" "join" (func $join (param i32 i32)))
+    (import "" "wait" (func $wait (param i32 i32) (result i32)))
+    (import "" "end" (func $end (param i32)))
+    (import "" "memory" (memory 1))
+{stdin_imports}{stdout_imports}    (import "" "read" (func $read (param i32 i32) (result i32)))
+    (import "" "release" (func $release (param i32)))
+
+    ;; On BLOCKED, suspend run with only this handle in the waitable set.
+    ;; The event payload at [4,12) contains the handle and transfer status.
+    (func $complete (param $status i32) (param $handle i32) (result i32)
+      (local $s i32)
+      local.get $status i32.const -1 i32.ne if local.get $status return end
+      local.get $handle call $set local.tee $s call $join
+      local.get $s i32.const 4 call $wait drop
+      local.get $handle i32.const 0 call $join
+      local.get $s call $end
+      i32.const 8 i32.load)
+
+    (func $range (param $ptr i32) (param $len i32)
+      ;; Validate even empty ranges. Widen before addition and page conversion.
+      local.get $ptr i32.const 16 i32.lt_u if unreachable end
+      local.get $ptr i64.extend_i32_u local.get $len i64.extend_i32_u i64.add
+      memory.size i64.extend_i32_u i64.const 16 i64.shl
+      i64.gt_u if unreachable end)
+{read_body}{write_body}  )
+  (core instance $io (instantiate 3 (with "" (instance
+    (export "memory" (memory $mem))
+    (export "set" (func $set)) (export "join" (func $join))
+    (export "wait" (func $wait)) (export "end" (func $end))
+{stdin_exports}{stdout_exports}    (export "read" (func $read)) (export "release" (func $release))))))
+  (core instance $app (instantiate 0 (with "glia.command.v2" (instance $io))
+    (with "glia.data.v2" (instance $buffer))))

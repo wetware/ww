@@ -1,0 +1,13 @@
+[package]
+name = "glia-stdio"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+# Qualification images only.
+measure = []
+
+[dependencies]
+capnp.workspace = true
+wit-bindgen.workspace = true

@@ -204,7 +204,7 @@ print(f'PASS: producer artifact contract and {len(mutations)} mutation controls'
 PYGUARD
 
 # Execute the workflow's actual join gate, including failure and partial reruns.
-python3 - "$WORKFLOW" "$FAST_WORKFLOW" <<'PYQUALIFICATION'
+python3 - "$WORKFLOW" "$FAST_WORKFLOW" "$ROOT_DIR/Makefile" <<'PYQUALIFICATION'
 import json
 from itertools import product
 from pathlib import Path
@@ -212,6 +212,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 def require(condition, message):
     if not condition:
@@ -248,19 +249,107 @@ jobs, fast_jobs = jobs_of(text), jobs_of(fast)
 
 require(events(text) == {'workflow_dispatch'}, 'the producer must require a manual dispatch')
 require(events(fast) == {'push', 'pull_request', 'workflow_call'}, 'fast checks must run for PRs, pushes and producer calls')
-require(fast.count('branches: [ "master", "staging" ]') == 2, 'both fast triggers must cover master and staging')
+require(fast.count('branches: [ "master", "staging", "glia/first-command" ]') == 2, 'both fast triggers must cover master, staging and glia/first-command')
 for job, name in {'fmt': 'Check formatting', 'clippy': 'Clippy', 'solidity': 'Solidity (Foundry)'}.items():
     require(f'    name: {name}\n' in fast_jobs[job], 'required PR check renamed: ' + name)
 require('\npermissions:\n  contents: read\n\n' in fast, 'shared checks must default to read-only')
 for job, body in fast_jobs.items():
     if job != 'pages':
         require('pages: write' not in body and 'id-token: write' not in body, 'publishing permissions on ' + job)
-checks = 'lockfiles fmt clippy solidity fast-rust fast-p3 fuzz-corpus test-stdlib test-architecture-map'
+checks = 'lockfiles fmt clippy solidity fast-rust fast-p3 fast-glia fuzz-corpus test-stdlib test-architecture-map'
 verify_needs(fast_jobs, 'test', checks)
 require(set(fast_jobs) == set(checks.split()) | {'test', 'changes', 'pages'}, 'unexpected job in fast tier')
 for check in checks.split():
     require('\n    if:' not in fast_jobs[check], f'fast check may be skipped: {check}')
-verify_needs(fast_jobs, 'fast-p3', 'lockfiles')
+# Both jobs start from lockfiles and provision their own runner. Dispatch
+# retains its existing P3 producer targets and skips the fast steps.
+non_dispatch = "github.event_name != 'workflow_dispatch'"
+def runner_steps(job):
+    verify_needs(fast_jobs, job, 'lockfiles')
+    body = fast_jobs[job]
+    require('continue-on-error:' not in body, f'{job} must propagate failures')
+    steps = re.split(r'^    - ', body, flags=re.M)[1:]
+    setup = [step for step in steps if step.startswith('uses: ')]
+    require([step.splitlines()[0].split('@')[0] for step in setup] == [
+        'uses: actions/checkout', 'uses: ./.github/actions/setup-wasi-p3',
+        'uses: Swatinem/rust-cache', 'uses: ./.github/actions/setup-kubo',
+    ], f'{job} requires checkout, WASI P3, cache and Kubo in order')
+    require('submodules: recursive' in setup[0] and f'key: {job}\n' in setup[2],
+            f'{job} requires recursive checkout and a separate cache')
+    for step in setup:
+        require(re.findall(r'^      if: (.+)$', step, re.M) == [non_dispatch],
+                f'incorrect {job} step condition')
+
+    return steps
+
+glia = runner_steps('fast-glia')
+require(len(glia) == 5 and glia[-1].startswith('name: ') and 'shell: bash' in glia[-1],
+        'Glia must run after its prerequisites in one Bash step')
+require(re.findall(r'^      if: (.+)$', glia[-1], re.M) == [non_dispatch], 'incorrect Glia test condition')
+command = 'make -j1 test-glia-stage test-glia-installation'
+require(command in glia[-1] and fast.count('test-glia-stage') == fast.count('test-glia-installation') == 1,
+        'run both Glia targets together exactly once')
+require('test-glia-' not in jobs['build-wasm'], 'manual producer coverage changed')
+p3 = runner_steps('fast-p3')
+review = "github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')"
+for case in ('attenuated_runtime_recursively_denies_returned_executor_through_real_wasm',
+             'explicit_guest_reads_bound_cache_retention_across_host_restart',
+             'verified_read::explicit_guest_reads_verify_chunked_files_and_retry',
+             'recipient_revocation_rejects_spawn_prepared_before_revoke_through_real_wasm',
+             'wasm_guest_reads_first_http_chunk_before_upstream_finishes'):
+    matches = [step for step in p3 if case in step]
+    require(len(matches) == 1 and re.findall(r'^      if: (.+)$', matches[0], re.M) == [review],
+            'missing or incorrectly gated P3 coverage for ' + case)
+    if 'explicit_guest_reads' in case:
+        require('WW_TEST_REQUIRE_KUBO: "1"' in matches[0] and
+                any('setup-kubo' in step for step in p3[:p3.index(matches[0])]),
+                'guest cache checks require Kubo setup')
+
+stage = 'real_cell_stage'
+signed = 'glia_installation::signed_tools_follow_the_running_host_root'
+makefile = Path(sys.argv[3]).read_text()
+# real_cell_stage is ignored by default. The two core_commands::emission
+# tests are ordinary tests. A filter can drop them while the stage marker
+# still passes, so check the entire rule, including any continuation lines.
+def full_stage_suite(source):
+    rules = re.findall(r'^test-glia-stage[ \t]*:.*(?:\n\t.*)*', source, re.M)
+    return rules == ['test-glia-stage: glia-stage-fixtures\n'
+                     '\tcargo test --locked -p ww --test glia_stage -- --include-ignored']
+
+require(full_stage_suite(makefile), 'test-glia-stage must run the full unfiltered glia_stage suite')
+for flags in ('--ignored', '--include-ignored --exact real_cell_stage',
+              '--include-ignored --skip core_commands::emission'):
+    filtered = makefile.replace('--test glia_stage -- --include-ignored', '--test glia_stage -- ' + flags)
+    require(not full_stage_suite(filtered), 'accepted filtered glia_stage recipe: ' + flags)
+
+installation = makefile.split('\ntest-glia-installation: ', 1)[1].split('\n\n', 1)[0]
+for required in ('$(FHS_COMPONENTS) glia-stage-fixtures', 'WW_TEST_REQUIRE_KUBO=1 cargo test',
+                 '--test cli_image_update', '--ignored --exact ' + signed, '--test-threads=1'):
+    require(required in installation, 'signed installation target requires ' + required)
+
+# Exercise the real workflow shell with deterministic Make output. A failed
+# pipeline must fail even when both result lines were already printed.
+script = run_block(glia[-1])
+require('set -euo pipefail' in script, 'Glia must propagate pipeline failures')
+stub = """make() {
+    [[ "$*" == "-j1 test-glia-stage test-glia-installation" ]] || return 2
+    printf '%s\\n' "$OUTPUT"
+    return "$MAKE_STATUS"
+}
+"""
+with tempfile.TemporaryDirectory() as temp:
+    def qualifies(lines, status=0):
+        return run_script(stub + script, RUNNER_TEMP=temp, OUTPUT='\n'.join(lines), MAKE_STATUS=str(status))
+
+    passed = [f'test {case} ... ok' for case in (stage, signed)]
+    require(qualifies(passed), 'Glia rejected both passing cases')
+    require(not qualifies(passed, 1), 'Glia ignored a Make failure')
+    require(not qualifies(['running 0 tests']), 'Glia accepted zero tests')
+    for case, other in (passed, passed[::-1]):
+        for invalid in ([], [case, case], [case.replace('... ok', '... ignored')], ['echo ' + case]):
+            require(not qualifies([other, *invalid]), 'Glia accepted invalid evidence for ' + case)
+print('PASS: independent Glia prerequisites and exact stage and installation execution')
+
 # The dispatch caller executes both suites in the required WASM producer.
 # On PRs and pushes the fast job must execute both in order, on one runner.
 p3_commands = ['make test-p3-fixture', 'make test-guest-session-cancel']
@@ -336,6 +425,8 @@ for check in all_pass:
         results = {**all_pass, check: {'result': status}}
         require(run_script(run_block(fast_gate), RESULTS=json.dumps(results)) == (status == 'success'),
                 f'fast Test admitted incorrect result for {check}={status!r}')
+extra = {**all_pass, 'unexpected': {'result': 'success'}}
+require(not run_script(run_block(fast_gate), RESULTS=json.dumps(extra)), 'fast Test admitted an extra check')
 require(not run_script(run_block(fast_gate), RESULTS='{}'), 'fast Test admitted an empty result set')
 for check in all_pass:
     results = {key: value for key, value in all_pass.items() if key != check}

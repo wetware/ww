@@ -1,0 +1,17 @@
+[package]
+name = "glia-frontend-cell"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Qualification only. Production builds never emit telemetry.
+measure = ["glia-stdio/measure"]
+
+[dependencies]
+glia-frontend = { path = "../frontend" }
+glia-stdio = { path = "../stdio" }
+wit-bindgen.workspace = true

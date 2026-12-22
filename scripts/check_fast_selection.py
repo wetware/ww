@@ -10,6 +10,8 @@ import sys
 # For the other packages, enumerate the reviewed targets so additions require
 # a tier decision. Qualify the target name with its Cargo kind.
 DEFERRED_TARGETS = {
+    # The parser resource probe runs only via make test-glia-parser.
+    "glia-parser-probe": {"bin:glia-parser-probe"},
     # Chain integration uses Anvil; the library shares its dependency graph.
     "atom": {
         "lib:atom", "test:integration", "test:membrane_integration", "test:reorg_naive",
@@ -19,16 +21,17 @@ DEFERRED_TARGETS = {
     "cell": {"lib:cell", "test:composer_kubo"},
     # Native chess tests link the Host. Full also checks the proof transcript.
     "chess": {"cdylib,rlib:chess", "test:authority_proof"},
-    # All of these link the Host. Fast P3 also runs the scoped TCP loopback
-    # tests from lib:ww. Full supplies fixtures, Kubo and the FHS. Measurement
-    # probes and the Linux veth qualification require explicit invocation.
+    # All of these link the Host. Fast P3 runs scoped TCP loopback tests
+    # from lib:ww. Fast Glia runs glia_stage and the signed installation
+    # case in cli_image_update. Full supplies fixtures, Kubo and the FHS.
+    # Measurement probes and Linux veth qualification require explicit invocation.
     "ww": {
         "lib:ww", "bin:ww",
         *("test:" + name for name in """
             canonical_package child_authority_confinement cli_daemon_integration
             cli_image_contract cli_image_update cli_lifecycle_contract cli_run
             discovery_integration executor_liveness executor_overhead finite_wagi_output
-            fuel_overhead gate2b_cell_sessions image_check installation_mutation
+            fuel_overhead gate2b_cell_sessions glia_parser glia_stage image_check installation_mutation
             ipfs_integration ipns_kubo_interop kad_integration kernel_preparation
             lifecycle_observed lifecycle_overhead lifecycle_service logging_contract
             logging_output logging_volume metrics_http observability_incident pid0_e2e policy_cell remote_executor

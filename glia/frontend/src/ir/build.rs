@@ -1,0 +1,359 @@
+mod bytes;
+
+use super::{Definition, Failure, Id, Initializer, Local, Node, Op, Program, Step};
+use crate::analysis::{
+    Analysis, ArithmeticOperand, ArithmeticOperator, Binding, BindingKind, Ordinary,
+};
+use crate::types::{BindingId, JoinSource, Judgment, Origin};
+use crate::{Expr, Expression, Parameter, Span};
+
+fn reserve<T>(count: usize) -> Result<Vec<T>, Failure> {
+    let mut table = Vec::new();
+    table
+        .try_reserve_exact(count)
+        .map_err(|_| Failure::Allocation)?;
+    Ok(table)
+}
+
+fn charge(work: &mut u32, cost: usize) -> Result<(), Failure> {
+    if cost > *work as usize {
+        *work = 0;
+        return Err(Failure::WorkLimit);
+    }
+    *work -= cost as u32;
+    Ok(())
+}
+
+impl<'a> Program<'a> {
+    pub fn build(analysis: &'a Analysis<'_>, work: &mut u32) -> Result<Self, Failure> {
+        Self::build_with(analysis, work, |id| {
+            analysis.ordinary(id).map(|d| (d.id, d.origin))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_with_external(
+        analysis: &'a Analysis<'_>,
+        work: &mut u32,
+        declaration: (BindingId, &Origin),
+    ) -> Result<Self, Failure> {
+        Self::build_with(analysis, work, |_| Some(declaration))
+    }
+
+    fn build_with<'d>(
+        analysis: &'a Analysis<'_>,
+        work: &mut u32,
+        external: impl Fn(BindingId) -> Option<(BindingId, &'d Origin)>,
+    ) -> Result<Self, Failure> {
+        let expressions = analysis.file().expressions();
+        // Prepay both linear passes, including the binding scan hidden by
+        // definitions(). Each definition has a binding, parameters included
+        // in the upper bound. Pair edges, arithmetic steps, fold stages,
+        // scratch growth and the operation profile comparison pay separately.
+        let bindings = analysis.bindings().len();
+        charge(work, bindings + expressions.len())?;
+
+        let mut definitions = reserve(bindings)?;
+        let mut nodes = reserve(expressions.len())?;
+        let mut steps = Vec::new();
+        let mut first_pair = None;
+        let mut first_byte = None;
+        let mut folds = Vec::new();
+        let mut operations = None;
+        let mut callbacks = Vec::new();
+        let revision = analysis.revision();
+        let graph = analysis.graph();
+        let binding_at = |id, span: Span| {
+            let site = Origin {
+                source: revision,
+                span,
+            };
+            let Ok((_, origin, _)) = graph.initializer(id) else {
+                return Err(Failure::InconsistentAnalysis(site));
+            };
+            // Absence from the source table is not proof of external ownership.
+            match analysis.binding(id) {
+                Some(b) if origin.source == revision && origin.span == b.span => Ok(None),
+                None if external(id) == Some((id, origin)) => bytes::ordinary(analysis, id)
+                    .map(Some)
+                    .ok_or(Failure::Unsupported(site)),
+                _ => Err(Failure::InconsistentAnalysis(site)),
+            }
+        };
+        for (def, binding) in analysis.definitions() {
+            definitions.push(definition(analysis, def, binding, &binding_at)?);
+        }
+        let top_level = definitions.len();
+        for expr in expressions {
+            let site = || Origin {
+                source: revision,
+                span: expr.span(),
+            };
+            let inconsistent = || Failure::InconsistentAnalysis(site());
+            let fact = analysis.fact(expr).ok_or_else(inconsistent)?;
+            let op = match expr.kind() {
+                Expression::Unit => Op::Unit,
+                Expression::Integer(i) => Op::Integer(i),
+                Expression::Name(name) => {
+                    let id = fact.reference.ok_or_else(inconsistent)?;
+                    let instance = graph.instance(id).map_err(|_| inconsistent())?;
+                    match binding_at(instance.binding, expr.span())? {
+                        Some(declaration) => {
+                            if instance.origin != site() || instance.ty != fact.judgment.ty {
+                                return Err(inconsistent());
+                            }
+                            first_byte.get_or_insert(index(expr));
+                            Op::Ordinary {
+                                instance,
+                                declaration,
+                            }
+                        }
+                        None if name.module.is_some() => return Err(Failure::Unsupported(site())),
+                        None => Op::Reference(instance),
+                    }
+                }
+                Expression::Group(child) => Op::Group(index(child)),
+                Expression::Pair(_, _) => {
+                    charge(work, 2)?;
+                    let pair = analysis.pair(expr).ok_or_else(inconsistent)?;
+                    let JoinSource::Join { index: slot, .. } = pair.effect.source() else {
+                        return Err(inconsistent());
+                    };
+                    // The slot locates a candidate. Compare the entire occurrence,
+                    // including its birth, even when both fields share a row.
+                    let join = graph.joins().get(slot as usize).ok_or_else(inconsistent)?;
+                    if join.result != pair.effect
+                        || join.origin.source != revision
+                        || join.origin.span != pair.span
+                        || join.result.row() != pair.judgment.evaluation
+                    {
+                        return Err(inconsistent());
+                    }
+                    for (field, operand) in [(pair.left, join.left), (pair.right, join.right)] {
+                        if field.expr.index() >= nodes.len()
+                            || field.effect != operand
+                            || field.judgment.evaluation != operand.row()
+                        {
+                            return Err(inconsistent());
+                        }
+                    }
+                    first_pair.get_or_insert(&join.origin);
+                    Op::Pair {
+                        left: index(pair.left.expr),
+                        right: index(pair.right.expr),
+                        join,
+                    }
+                }
+                Expression::Negate(_, first) | Expression::Infix(first, _) => {
+                    arithmetic(analysis, expr, first, fact.judgment, &mut steps, work)?
+                }
+                Expression::Let(def, tail) => {
+                    let binding = fact
+                        .binding
+                        .and_then(|id| analysis.binding(id))
+                        .ok_or_else(inconsistent)?;
+                    let local = Local(definitions.len());
+                    definitions.push(definition(analysis, def, binding, &binding_at)?);
+                    Op::Let(local, index(tail))
+                }
+                Expression::Perform(name, argument) => {
+                    first_byte.get_or_insert(index(expr));
+                    let selected = match &operations {
+                        Some(ids) => ids,
+                        None => {
+                            operations.insert(bytes::Operations::select(analysis, site(), work)?)
+                        }
+                    };
+                    selected.perform(analysis, expr, name, argument, fact.judgment)?
+                }
+                Expression::Func(params, body) => {
+                    let op = bytes::callback(analysis, expr, params, body)?;
+                    bytes::append(&mut callbacks, index(expr), work)?;
+                    op
+                }
+                Expression::Apply(callee, _) => {
+                    let mut stages = analysis.stages(expr).ok_or_else(inconsistent)?;
+                    match stages.len() {
+                        0 => return Err(inconsistent()),
+                        1 => {
+                            let (argument, stage) = stages.next().ok_or_else(inconsistent)?;
+                            Op::Apply {
+                                callee: index(callee),
+                                argument: index(argument),
+                                latent: &stage.latent,
+                                effect: &stage.effect,
+                            }
+                        }
+                        3 => {
+                            let (declaration, calls) =
+                                bytes::fold(analysis, expr, callee, &nodes, stages, work)?;
+                            // Postorder closes any folds in the option before this
+                            // one. Each literal belongs to exactly one argument.
+                            let callback = bytes::ungroup(&nodes, calls[1].argument, work)?;
+                            if Some(callback) != callbacks.pop() {
+                                return Err(Failure::Unsupported(site()));
+                            }
+                            let stages = folds.len();
+                            bytes::append(&mut folds, calls, work)?;
+                            Op::Fold {
+                                callee: index(callee),
+                                declaration,
+                                stages,
+                            }
+                        }
+                        _ => return Err(Failure::Unsupported(site())),
+                    }
+                }
+            };
+            nodes.push(Node {
+                span: expr.span(),
+                scope: fact.scope,
+                judgment: fact.judgment,
+                op,
+            });
+        }
+        if let Some(id) = callbacks.first() {
+            return Err(Failure::Unsupported(Origin {
+                source: revision,
+                span: nodes[id.0].span.clone(),
+            }));
+        }
+        Ok(Self {
+            folds,
+            first_byte,
+            source: analysis.source(),
+            revision,
+            graph,
+            entry: analysis.entry(),
+            definitions,
+            top_level,
+            nodes,
+            steps,
+            first_pair,
+        })
+    }
+}
+
+fn arithmetic<'a>(
+    analysis: &'a Analysis<'_>,
+    expr: Expr<'_>,
+    first: Expr<'_>,
+    judgment: Judgment,
+    steps: &mut Vec<Step>,
+    work: &mut u32,
+) -> Result<Op<'a>, Failure> {
+    let inconsistent = || {
+        Failure::InconsistentAnalysis(Origin {
+            source: analysis.revision(),
+            span: expr.span(),
+        })
+    };
+    let observed = analysis.arithmetic(expr).ok_or_else(inconsistent)?;
+    let start = steps.len();
+    let count = observed.len();
+    let end = start.checked_add(count).ok_or(Failure::Allocation)?;
+    // Charge each step once and all live entries on a potential move.
+    // Amortized growth avoids copying the table for each small expression.
+    let cost = if end > steps.capacity() { end } else { count };
+    charge(work, cost)?;
+    steps.try_reserve(count).map_err(|_| Failure::Allocation)?;
+    let child = |x: Expr<'_>| analysis.file().owns(x) && x.index() < expr.index();
+    for (i, step) in observed.enumerate() {
+        match step.operand {
+            ArithmeticOperand::Expression(x)
+                if i == 0 && child(x) && x.index() == first.index() => {}
+            ArithmeticOperand::Previous(j) if i.checked_sub(1) == Some(j) => {}
+            _ => return Err(inconsistent()),
+        }
+        match (step.operator, step.right) {
+            (ArithmeticOperator::Negate, None) => {}
+            (ArithmeticOperator::Infix(_), Some(rhs)) if child(rhs) => {}
+            _ => return Err(inconsistent()),
+        }
+        if i >= count
+            || step.result.ty != judgment.ty
+            || step.result.evaluation != step.effect.row()
+        {
+            return Err(inconsistent());
+        }
+        steps.push(Step {
+            owner: index(expr),
+            operator: step.operator,
+            operator_span: step.operator_span,
+            span: step.span,
+            right: step.right.map(index),
+            result: step.result,
+            effect: step.effect,
+        });
+    }
+    if count == 0 || steps.len() != end || steps[end - 1].result != judgment {
+        return Err(inconsistent());
+    }
+    Ok(Op::Arithmetic {
+        first: index(first),
+        start,
+        end,
+    })
+}
+
+fn index(expr: Expr<'_>) -> Id {
+    Id(expr.index())
+}
+
+fn definition<'a>(
+    analysis: &'a Analysis<'_>,
+    def: crate::Definition<'_>,
+    binding: &Binding,
+    binding_at: &impl Fn(BindingId, Span) -> Result<Option<Ordinary<'a>>, Failure>,
+) -> Result<Definition, Failure> {
+    let site = || Origin {
+        source: analysis.revision(),
+        span: def.span.clone(),
+    };
+    if def.pure.is_some() || def.parameters.len() > 1 {
+        return Err(Failure::Unsupported(site()));
+    }
+    let kind = match (binding.kind, def.parameters) {
+        (BindingKind::Function { .. }, [param]) => {
+            let Some([formal]) = analysis.parameters(binding.id) else {
+                return Err(Failure::InconsistentAnalysis(site()));
+            };
+            let span = match (param, formal.binding) {
+                (Parameter::Unit(span), None) => span,
+                (Parameter::Bind(binder), Some(_)) => &binder.span,
+                _ => return Err(Failure::InconsistentAnalysis(site())),
+            };
+            Initializer::Function {
+                parameter: formal.binding,
+                span: span.clone(),
+            }
+        }
+        // Direct literals generalize like explicit functions. Groups
+        // preserve the literal facts even with no written formals here.
+        (BindingKind::Function { .. }, []) if analysis.literal_parameters(def.body).is_some() => {
+            return Err(Failure::Unsupported(site()));
+        }
+        (BindingKind::Alias(target), []) => {
+            // Check every immediate edge once, even in unused definitions.
+            // Specialization can inspect the target without evaluating the RHS.
+            binding_at(target, def.body.span())?;
+            if !matches!(analysis.graph().initializer(binding.id), Ok((_, _, Some(id))) if id == target)
+            {
+                return Err(Failure::InconsistentAnalysis(Origin {
+                    source: analysis.revision(),
+                    span: def.body.span(),
+                }));
+            }
+            Initializer::Alias(target)
+        }
+        (BindingKind::Value, []) => Initializer::Value,
+        _ => return Err(Failure::InconsistentAnalysis(site())),
+    };
+    Ok(Definition {
+        binding: binding.id,
+        span: def.span,
+        discard: def.binder.value.is_none(),
+        kind,
+        body: index(def.body),
+    })
+}

@@ -1,0 +1,592 @@
+//! Finite first-command types. A transaction refines a shared graph.
+//! Commit checks all pending effects before publishing either kind of refinement.
+mod effects;
+#[cfg(test)]
+mod preparation_tests;
+mod schemes;
+pub(crate) use effects::charge;
+use effects::EffectRow;
+pub use effects::{
+    Conflict, Label, Labels, Origin, Pin, Reason, RowExpr, Step, MAX_EQUALITIES, MAX_EVIDENCE,
+    MAX_LABELS, MAX_LABEL_BYTES, MAX_ROWS,
+};
+pub use schemes::{
+    BindingId, Correspondence, Declaration, Derivation, Endpoint, EndpointOperand, Identity,
+    Initializer, Instance, InstanceId, Join, JoinOperand, JoinSource, Mapping, Obligation,
+    ReplayEvidence, SchemeStats, Slot,
+};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Implementation budget for the graph, independent of source nesting.
+pub const MAX_NODES: usize = 1 << 17;
+
+/// Stable across commits. Equality compares handles, not resolved types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ty {
+    index: u32,
+    birth: u32,
+}
+
+/// Identity in the checker's row table. No identity denotes purity by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Row {
+    index: u32,
+    birth: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Judgment {
+    pub ty: Ty,
+    pub evaluation: Row,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Variable,
+    Unit,
+    I32,
+    Byte,
+    Option(Ty),
+    /// Ordered components. Reusing the same handle expresses sharing.
+    Pair(Ty, Ty),
+    Arrow {
+        argument: Ty,
+        latent: Row,
+        result: Ty,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Constructor {
+    Unit,
+    I32,
+    Byte,
+    Option,
+    Pair,
+    Function,
+}
+
+impl Shape {
+    pub(crate) fn constructor(self) -> Constructor {
+        match self {
+            Self::Variable => unreachable!("variable handled before decomposition"),
+            Self::Unit => Constructor::Unit,
+            Self::I32 => Constructor::I32,
+            Self::Byte => Constructor::Byte,
+            Self::Option(_) => Constructor::Option,
+            Self::Pair(..) => Constructor::Pair,
+            Self::Arrow { .. } => Constructor::Function,
+        }
+    }
+}
+
+/// Attach the checker's source span at the call site. Errors never own a graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Conflict(Conflict),
+    RowLimit,
+    EqualityLimit,
+    LabelLimit,
+    LabelSizeLimit,
+    Mismatch {
+        expected: Constructor,
+        actual: Constructor,
+    },
+    InfiniteType,
+    NodeLimit,
+    SchemeLimit,
+    WorkLimit,
+    Allocation,
+    IdentityLimit,
+    InvalidHandle,
+}
+
+/// Retained exact equality. Provenance does not affect solving.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RowEquality {
+    pub left: Row,
+    pub right: Row,
+    pub origin: Origin,
+}
+
+#[derive(Clone, Copy)]
+struct Node {
+    parent: Ty,
+    rank: u8,
+    shape: Shape,
+    birth: u32,
+    // Traversal scratch only. Even values mark active nodes, odd finished.
+    visit: u64,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReplayPolicy {
+    Full,
+    Factoring,
+    Projection,
+    Covering,
+    #[default]
+    Endpoints,
+}
+
+/// Capture discovery is independent of the graph's replay policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Planning {
+    /// Resolve every older type after checking each function.
+    Full,
+    /// Use declaration-local scratch when the mutation trail proves closure.
+    Guarded,
+}
+
+/// A graph keeps one replay policy for its lifetime. The default factors
+/// independent components, projects eligible connected witnesses and
+/// tries ordered covering prefixes, then certified pinned endpoints.
+#[derive(Default)]
+pub struct Graph {
+    replay: ReplayPolicy,
+    nodes: Vec<Node>,
+    constraints: Vec<RowEquality>,
+    pins: Vec<u64>,
+    rows: Vec<EffectRow>,
+    labels: Vec<Label>,
+    epoch: u64,
+    schemes: schemes::Store,
+}
+
+impl Graph {
+    /// Full ordered replay. Use Transaction::union for unsimplified construction.
+    pub fn reference() -> Self {
+        Self {
+            replay: ReplayPolicy::Full,
+            ..Self::default()
+        }
+    }
+
+    /// Factor independent private components without connected projection.
+    pub fn factoring() -> Self {
+        Self {
+            replay: ReplayPolicy::Factoring,
+            ..Self::default()
+        }
+    }
+
+    /// Factor and project without trying ordered covering prefixes.
+    pub fn summarizing() -> Self {
+        Self {
+            replay: ReplayPolicy::Projection,
+            ..Self::default()
+        }
+    }
+
+    /// Stop after ordered covering prefixes, without trying pinned endpoints.
+    pub fn covering() -> Self {
+        Self {
+            replay: ReplayPolicy::Covering,
+            ..Self::default()
+        }
+    }
+
+    /// Explicitly select the default policy, including certified pinned endpoints.
+    pub fn endpoints() -> Self {
+        Self {
+            replay: ReplayPolicy::Endpoints,
+            ..Self::default()
+        }
+    }
+
+    fn node(&self, id: Ty) -> Result<Node, Error> {
+        self.nodes
+            .get(id.index as usize)
+            .copied()
+            .filter(|node| node.birth == id.birth)
+            .ok_or(Error::InvalidHandle)
+    }
+
+    // Rank bounds the path without path compression. Guarded planning
+    // relies on solve logging every change to an existing parent or shape.
+    // See doc/glia/schemes.md#guarded-planning.
+    fn find(&self, mut id: Ty, work: &mut u32) -> Result<(Ty, Node), Error> {
+        loop {
+            effects::charge(work, 1)?;
+            let node = self.node(id)?;
+            if node.parent == id {
+                return Ok((id, node));
+            }
+            id = node.parent;
+        }
+    }
+
+    /// Inspect a type through a committed or prepared graph.
+    pub fn resolve(&self, ty: Ty, work: &mut u32) -> Result<(Ty, Shape), Error> {
+        self.find(ty, work).map(|(root, node)| (root, node.shape))
+    }
+
+    pub fn constraints(&self) -> &[RowEquality] {
+        &self.constraints
+    }
+
+    /// Use guarded planning with one cumulative work allowance for the batch.
+    /// Dropping the transaction without committing restores the graph.
+    pub fn begin<'a>(&'a mut self, work: &'a mut u32) -> Result<Transaction<'a>, Error> {
+        self.begin_with_planning(work, Planning::Guarded)
+    }
+
+    /// Select capture discovery for this batch, including nested declarations.
+    pub fn begin_with_planning<'a>(
+        &'a mut self,
+        work: &'a mut u32,
+        planning: Planning,
+    ) -> Result<Transaction<'a>, Error> {
+        // Never recycle a handle from a failed transaction, even if its slot
+        // is reused. One stamp per batch, shared across graph instances.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let birth = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::IdentityLimit)?;
+        Ok(Transaction {
+            birth,
+            work,
+            start: self.nodes.len(),
+            equalities: self.constraints.len(),
+            rows: self.rows.len(),
+            labels: self.labels.len(),
+            schemes: self.schemes.mark(),
+            planning,
+            stats: SchemeStats::default(),
+            depth: 0,
+            graph: self,
+            trail: Vec::new(),
+            equations: Vec::new(),
+            visits: Vec::new(),
+            failure: None,
+        })
+    }
+}
+
+struct Undo {
+    child: Ty,
+    root: Ty,
+    rank: u8,
+    shape: Shape,
+}
+
+pub struct Transaction<'a> {
+    graph: &'a mut Graph,
+    start: usize,
+    equalities: usize,
+    rows: usize,
+    labels: usize,
+    birth: u32,
+    work: &'a mut u32,
+    failure: Option<Error>,
+    schemes: schemes::Mark,
+    planning: Planning,
+    stats: SchemeStats,
+    depth: usize,
+    trail: Vec<Undo>,
+    equations: Vec<(Ty, Ty)>,
+    visits: Vec<(Ty, bool)>,
+}
+
+/// Keeps the graph exclusively borrowed and rollback armed until start.
+/// Admission output cannot borrow the tentative graph or its work counter.
+#[must_use = "dropping preparation rolls back the transaction"]
+pub(crate) struct Prepared<'a, T> {
+    tx: Transaction<'a>,
+    admitted: T,
+}
+
+impl<T> Prepared<'_, T> {
+    /// Call after the final cancellation check and all fallible reservations.
+    /// A later evaluation failure cannot undo shared refinements. Publishing
+    /// a name with its value is a separate step after successful evaluation.
+    pub(crate) fn begin_evaluation(mut self) -> T {
+        let tx = &mut self.tx;
+        tx.trail.clear();
+        tx.start = tx.graph.nodes.len();
+        tx.equalities = tx.graph.constraints.len();
+        tx.rows = tx.graph.rows.len();
+        tx.labels = tx.graph.labels.len();
+        tx.schemes = tx.graph.schemes.mark();
+        self.admitted
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        for undo in self.trail.drain(..).rev() {
+            self.graph.nodes[undo.child.index as usize].parent = undo.child;
+            let root = &mut self.graph.nodes[undo.root.index as usize];
+            root.rank = undo.rank;
+            root.shape = undo.shape;
+        }
+        self.graph.nodes.truncate(self.start);
+        self.graph.constraints.truncate(self.equalities);
+        self.graph.pins.truncate(self.equalities.div_ceil(64));
+        self.graph.rows.truncate(self.rows);
+        self.graph.labels.truncate(self.labels);
+        self.graph.schemes.restore(self.schemes);
+    }
+}
+
+pub(crate) fn push<T>(v: &mut Vec<T>, item: T) -> Result<(), Error> {
+    v.try_reserve(1).map_err(|_| Error::Allocation)?;
+    v.push(item);
+    Ok(())
+}
+
+impl<'a> Transaction<'a> {
+    /// Stamp declaration identities created by the source checker.
+    pub(crate) fn birth(&self) -> u32 {
+        self.birth
+    }
+
+    pub fn remaining(&self) -> u32 {
+        *self.work
+    }
+
+    pub fn constraints(&self) -> &[RowEquality] {
+        &self.graph.constraints[self.equalities..]
+    }
+
+    /// Check the same obligations as commit, then discard the refinements.
+    pub fn probe(self) -> Result<(), Error> {
+        self.prepare(|_, _| Ok(())).map(drop)
+    }
+
+    /// Validate once before bounded, read-only admission. An error from
+    /// either phase drops the transaction without refunding spent work.
+    pub(crate) fn prepare<T, E: From<Error>>(
+        mut self,
+        admit: impl FnOnce(&Graph, &mut u32) -> Result<T, E>,
+    ) -> Result<Prepared<'a, T>, E> {
+        self.validate()?;
+        let admitted = admit(self.graph, self.work)?;
+        Ok(Prepared { tx: self, admitted })
+    }
+
+    fn validate(&mut self) -> Result<(), Error> {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        if self.depth != 0 {
+            return Err(Error::InvalidHandle);
+        }
+        // Fresh rows only define expressions over older rows. Only an
+        // equality can restrict a previously consistent system.
+        if self.graph.constraints.len() != self.equalities {
+            self.check_effects()?;
+        }
+        Ok(())
+    }
+
+    /// An ignored failure still aborts the whole batch.
+    pub fn commit(self) -> Result<(), Error> {
+        self.prepare(|_, _| Ok(())).map(Prepared::begin_evaluation)
+    }
+
+    fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let result = f(self);
+        self.failure = result.as_ref().err().cloned();
+        result
+    }
+
+    fn step(&mut self) -> Result<(), Error> {
+        *self.work = self.work.checked_sub(1).ok_or(Error::WorkLimit)?;
+        Ok(())
+    }
+
+    fn node(&self, id: Ty) -> Result<Node, Error> {
+        self.graph.node(id)
+    }
+
+    pub(crate) fn charge(&mut self, units: usize) -> Result<(), Error> {
+        self.attempt(|tx| effects::charge(tx.work, units))
+    }
+
+    pub(crate) fn node_count(&self) -> usize {
+        self.graph.nodes.len()
+    }
+
+    pub fn alloc(&mut self, shape: Shape) -> Result<Ty, Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            match shape {
+                Shape::Option(t) => {
+                    tx.node(t)?;
+                }
+                Shape::Pair(left, right) => {
+                    tx.node(left)?;
+                    tx.node(right)?;
+                }
+                Shape::Arrow {
+                    argument,
+                    result,
+                    latent,
+                } => {
+                    tx.row(latent)?;
+                    tx.node(argument)?;
+                    tx.node(result)?;
+                }
+                _ => {}
+            }
+            if tx.graph.nodes.len() == MAX_NODES {
+                return Err(Error::NodeLimit);
+            }
+            let id = Ty {
+                index: tx.graph.nodes.len() as u32,
+                birth: tx.birth,
+            };
+            push(
+                &mut tx.graph.nodes,
+                Node {
+                    parent: id,
+                    rank: 0,
+                    shape,
+                    birth: tx.birth,
+                    visit: 0,
+                },
+            )?;
+            Ok(id)
+        })
+    }
+
+    pub fn resolve(&mut self, ty: Ty) -> Result<(Ty, Shape), Error> {
+        self.attempt(|tx| tx.find(ty).map(|(root, node)| (root, node.shape)))
+    }
+
+    fn find(&mut self, id: Ty) -> Result<(Ty, Node), Error> {
+        self.graph.find(id, self.work)
+    }
+
+    /// Unify the value types. Preserve every nontrivial latent row equation
+    /// at the supplied source span. Never compare expression evaluation rows.
+    pub fn unify(
+        &mut self,
+        expected: Ty,
+        actual: Ty,
+        origin: impl Into<Origin>,
+    ) -> Result<(), Error> {
+        self.attempt(|tx| tx.solve(expected, actual, origin.into()))
+    }
+
+    fn solve(&mut self, expected: Ty, actual: Ty, origin: Origin) -> Result<(), Error> {
+        use Shape::*;
+        push(&mut self.equations, (expected, actual))?;
+        let before = self.trail.len();
+        while let Some((a, b)) = self.equations.pop() {
+            let (a, left) = self.find(a)?;
+            let (b, right) = self.find(b)?;
+            if a == b {
+                continue;
+            }
+            match (left.shape, right.shape) {
+                (Variable, _) | (_, Variable) | (Unit, Unit) | (I32, I32) | (Byte, Byte) => {}
+                (Option(x), Option(y)) => push(&mut self.equations, (x, y))?,
+                (Pair(x, y), Pair(u, v)) => {
+                    // LIFO: match corresponding left fields first.
+                    push(&mut self.equations, (y, v))?;
+                    push(&mut self.equations, (x, u))?;
+                }
+                (
+                    Arrow {
+                        argument: x,
+                        latent: l,
+                        result: r,
+                    },
+                    Arrow {
+                        argument: y,
+                        latent: m,
+                        result: s,
+                    },
+                ) => {
+                    self.record_equality(l, m, origin.clone(), false)?;
+                    push(&mut self.equations, (r, s))?;
+                    push(&mut self.equations, (x, y))?;
+                }
+                (x, y) => {
+                    return Err(Error::Mismatch {
+                        expected: x.constructor(),
+                        actual: y.constructor(),
+                    })
+                }
+            }
+
+            // Merge before visiting children. Each distinct merge removes
+            // one root, even for a shared graph or a tentative cycle.
+            let (root, winner, child, loser) = if left.rank >= right.rank {
+                (a, left, b, right)
+            } else {
+                (b, right, a, left)
+            };
+            // Log each merge before either write. Guarded planning checks
+            // both the loser and the winner's *previous* shape, including
+            // child merges. A nonvariable winner must keep its shape.
+            push(
+                &mut self.trail,
+                Undo {
+                    child,
+                    root,
+                    rank: winner.rank,
+                    shape: winner.shape,
+                },
+            )?;
+            self.graph.nodes[child.index as usize].parent = root;
+            let node = &mut self.graph.nodes[root.index as usize];
+            node.rank += u8::from(winner.rank == loser.rank);
+            if node.shape == Variable {
+                node.shape = loser.shape;
+            }
+        }
+        if self.trail.len() != before {
+            self.check_finite(expected)?;
+        }
+        Ok(())
+    }
+
+    // After decomposition both sides have the same children modulo find.
+    // Every changed class is reachable from the original equation. Any
+    // newly created cycle must pass through one of these classes.
+    fn check_finite(&mut self, root: Ty) -> Result<(), Error> {
+        let active = self
+            .graph
+            .epoch
+            .checked_add(2)
+            .ok_or(Error::IdentityLimit)?;
+        self.graph.epoch = active;
+        push(&mut self.visits, (root, false))?;
+        while let Some((id, leaving)) = self.visits.pop() {
+            if leaving {
+                self.step()?;
+                self.graph.nodes[id.index as usize].visit = active + 1;
+                continue;
+            }
+            let (id, node) = self.find(id)?;
+            if node.visit == active {
+                return Err(Error::InfiniteType);
+            }
+            if node.visit == active + 1 {
+                continue;
+            }
+            self.graph.nodes[id.index as usize].visit = active;
+            push(&mut self.visits, (id, true))?;
+            match node.shape {
+                Shape::Option(t) => push(&mut self.visits, (t, false))?,
+                Shape::Pair(left, right)
+                | Shape::Arrow {
+                    argument: left,
+                    result: right,
+                    ..
+                } => {
+                    push(&mut self.visits, (right, false))?;
+                    push(&mut self.visits, (left, false))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}

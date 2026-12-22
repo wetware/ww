@@ -1,0 +1,50 @@
+use crate::{Effect, Identifier, Name, Operation, Span, Spanned, Type};
+use crate::parser::{self, Failure, Token};
+
+grammar<'input>;
+
+extern {
+    type Location = usize;
+    type Error = Failure;
+    enum Token<'input> {
+        "identifier" => Token::Identifier(<&'input str>),
+        "Option" => Token::Symbol("Option"),
+        "operation" => Token::Symbol("operation"),
+        "::" => Token::Symbol("::"),
+        ":" => Token::Symbol(":"),
+        "->" => Token::Symbol("->"),
+        "!" => Token::Symbol("!"),
+        "{" => Token::Symbol("{"),
+        "}" => Token::Symbol("}"),
+        "(" => Token::Symbol("("),
+        ")" => Token::Symbol(")"),
+        "," => Token::Symbol(","),
+    }
+}
+
+pub Prelude: Vec<Operation> = {
+    => Vec::new(),
+    <ops:Prelude> <at:@L> <op:Declaration> =>? parser::append(ops, op, at),
+};
+Declaration: Operation =
+    <l:@L> "operation" <name:Qualified> ":" <input:Ty> "->" <output:Ty> <effects:Row> <r:@R> =>
+    Operation { span: l..r, name, input, output, effects };
+
+Qualified: Name = <first:Id> <member:("::" <Id>)?> => parser::name(first, member);
+Id: Identifier = {
+    Plain,
+    <span:OptionKeyword> =>? parser::identifier(span, "Option"),
+};
+Plain: Identifier = <l:@L> <text:"identifier"> <r:@R> =>? parser::identifier(l..r, text);
+OptionKeyword: Span = <l:@L> "Option" <r:@R> => l..r;
+Ty: Type = <option:OptionKeyword?> <name:Plain> => Type { option, name };
+
+Row: Spanned<Vec<Effect>> =
+    <l:@L> "!" "{" <effects:Effects?> "}" <r:@R> =>
+    Spanned { span: l..r, value: effects.unwrap_or_default() };
+Effects: Vec<Effect> = {
+    <at:@L> <x:Entry> =>? parser::append(Vec::new(), x, at),
+    <xs:Effects> "," <at:@L> <x:Entry> =>? parser::append(xs, x, at),
+};
+Entry: Effect = <l:@L> <name:Id> <argument:("(" <Id> ")")?> <r:@R> =>
+    Effect { span: l..r, name, argument };

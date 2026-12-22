@@ -1,0 +1,186 @@
+//! Checked expressions before specialization. Only the builder reads syntax
+//! and analysis facts. The committed graph owns all types, rows and uses.
+use crate::analysis::{
+    Application, ArithmeticOperator, OperationUse, Ordinary, OrdinaryDeclaration, OrdinaryKind,
+    ParameterFact, Prelude,
+};
+use crate::types::{BindingId, Graph, Instance, Join, JoinOperand, Judgment, Origin, Row};
+use crate::Span;
+
+#[cfg(test)]
+mod arithmetic_tests;
+mod build;
+#[cfg(test)]
+mod byte_tests;
+pub mod command;
+#[cfg(test)]
+#[path = "../tests/fixtures/doubling.rs"]
+mod family;
+#[path = "../../byte_prelude.rs"]
+mod sites;
+#[cfg(test)]
+use crate::faults;
+#[cfg(test)]
+mod pair_tests;
+pub(crate) mod specialize;
+#[cfg(test)]
+mod tests;
+
+pub(crate) struct Program<'a> {
+    pub source: &'a str,
+    pub revision: u32,
+    pub graph: &'a Graph,
+    pub entry: BindingId,
+    definitions: Vec<Definition>,
+    top_level: usize,
+    nodes: Vec<Node<'a>>,
+    steps: Vec<Step>,
+    // A flat call's stages need not be adjacent in the checker. Keep a
+    // side table only for saturated folds, without enlarging scalar calls.
+    folds: Vec<[Stage<'a>; 3]>,
+    first_byte: Option<Id>,
+    // Let scalar commands reject even dormant products without a second scan.
+    first_pair: Option<&'a Origin>,
+}
+
+impl<'a> Program<'a> {
+    /// Initialize these in order, then invoke entry once.
+    pub fn roots(&self) -> &[Definition] {
+        &self.definitions[..self.top_level]
+    }
+
+    pub fn local(&self, id: Local) -> &Definition {
+        &self.definitions[id.0]
+    }
+
+    pub fn node(&self, id: Id) -> &Node<'a> {
+        &self.nodes[id.0]
+    }
+}
+
+// Indices are local to a program. Storage order has no execution semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Id(usize);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Local(usize);
+
+pub(crate) struct Definition {
+    /// Graph::initializer supplies the binder span and declaration judgment.
+    pub binding: BindingId,
+    pub span: Span,
+    pub discard: bool,
+    pub kind: Initializer,
+    pub body: Id,
+}
+
+pub(crate) enum Initializer {
+    /// Delay the body. None denotes the unit pattern. A discarded
+    /// parameter still has a binding identity.
+    Function {
+        parameter: Option<BindingId>,
+        span: Span,
+    },
+    /// Share the target's scheme or weak type. Keep the RHS occurrence too.
+    Alias(BindingId),
+    /// Evaluate once, even for an unused or discarded binding.
+    Value,
+}
+
+pub(crate) struct Node<'a> {
+    pub span: Span,
+    pub scope: Option<BindingId>,
+    pub judgment: Judgment,
+    pub op: Op<'a>,
+}
+
+/// One wrapping i32 operation. The first step consumes the original operand.
+/// Each later step consumes its immediate predecessor in the owner's range.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Step {
+    owner: Id,
+    operator: ArithmeticOperator,
+    operator_span: Span,
+    span: Span,
+    right: Option<Id>,
+    result: Judgment,
+    effect: JoinOperand,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stage<'a> {
+    pub argument: Id,
+    pub call: &'a Application,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ByteOperation {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Op<'a> {
+    Unit,
+    Integer(i32),
+    Reference(&'a Instance),
+    Ordinary {
+        instance: &'a Instance,
+        declaration: Ordinary<'a>,
+    },
+    Perform {
+        argument: Id,
+        occurrence: &'a OperationUse,
+        // OperationId lives on the occurrence. The signature retains the
+        // typed failure alternative and spans on the operation revision.
+        signature: &'a crate::Operation,
+        revision: u32,
+        operation: ByteOperation,
+    },
+    // Evaluating the literal produces a value. Its body judgment carries
+    // the latent effect, which does not run when the literal is evaluated.
+    Callback {
+        formal: &'a ParameterFact,
+        span: &'a Span,
+        body: Id,
+    },
+    Fold {
+        callee: Id,
+        declaration: BindingId,
+        stages: usize,
+    },
+    Group(Id),
+    /// Evaluate left, then right, once each. The join records both immediate
+    /// effects and the result occurrence. Field types live on the child nodes.
+    Pair {
+        left: Id,
+        right: Id,
+        join: &'a Join,
+    },
+    /// One precedence level or inside-out run of prefix signs.
+    Arithmetic {
+        first: Id,
+        start: usize,
+        end: usize,
+    },
+    /// Initialize the binding before evaluating the continuation.
+    Let(Local, Id),
+    /// Evaluate callee, evaluate argument, invoke. Preserve the checker's
+    /// latent operand even when a different arrow won a type merge.
+    Apply {
+        callee: Id,
+        argument: Id,
+        // Borrow both from the same committed stage. Equal evaluation
+        // rows can have distinct JoinSource::Join occurrences.
+        latent: &'a Row,
+        effect: &'a JoinOperand,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    Unsupported(Origin),
+    InconsistentAnalysis(Origin),
+    WorkLimit,
+    Allocation,
+}

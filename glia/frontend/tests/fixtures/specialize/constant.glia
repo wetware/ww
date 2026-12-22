@@ -1,0 +1,2 @@
+let one _ = 1
+let main () = let _ = one () in let _ = one 2 in ()

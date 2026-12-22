@@ -1,0 +1,3 @@
+let keep ignored x = x
+let id = keep ()
+let main () = let _ = id 42 in id ()

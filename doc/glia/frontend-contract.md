@@ -83,15 +83,113 @@ The fixture expects `1234`. Existing `m1/map-output.glia` sequences callback
 calls with bindings, and `m1/partial.glia` already requires once-only argument
 evaluation and repeated body effects. Both keep their original observations.
 
+## Stdin lowering
+
+[#866](https://github.com/wetware/ww/issues/866) must lower `IO::read_byte`
+through the [shared input reader](command-contract.md#shared-input-reader).
+[#1012](https://github.com/wetware/ww/issues/1012) owns the source range API
+and lowering evidence. All helpers and library calls must use the same
+cursor for the command. Keep the bounded refill area separate from live
+application payloads and adapter scratch. Preserve the cursor and unread
+bytes across suspension. Keep decoding and parser lookahead in the caller.
+
+When the buffer is empty, a byte read refills once through
+[ABI v2 `read(ptr, len)`](core-abi.md#stdin) with positive capacity.
+Return successive `Some b` values from the confirmed prefix. Map 0 to
+`None` and −1 to a catchable `ReadError` at the requesting source operation.
+Preserve handler boundaries. A nonempty range with no buffered suffix can
+read directly into a linear destination. Return short reads immediately.
+
+A WasmGC array has no linear address. Root the destination across suspension,
+reserve bounded linear staging and copy only the confirmed prefix into the
+array. Account for the live array, staging space and copy cost. Handwritten
+core fixtures exercise the ABI. Frontend and standard library acceptance
+still require generated code and source-level checks.
+
+## Stdout lowering
+
+The frontend and standard library must expose explicit contiguous output
+operations. Lower a contiguous linear byte range to one
+[ABI v2 `write(ptr, len)`](core-abi.md#stdout). The caller supplies any text
+encoding. [#1012](https://github.com/wetware/ww/issues/1012) owns the source
+API and lowering evidence, including staging for values without a linear
+address. Names, signatures and buffer representation remain open.
+
+Evaluate each `IO::write_byte` argument once. Store its octet in application
+memory and issue one length-one write. Prove the `Byte` invariant or check
+the range before narrowing. Keep the payload stable through suspension.
+Each call can raise `WriteError` at its own source location. Preserve
+evaluation order and handler boundaries. Never combine independent writes
+or retry a failed write implicitly.
+
+The [Cell experiment](../../tests/glia/bulk/README.md) counted 4,096 streams
+for 4,096 length-one calls, with timing close to scalar v1. One explicit
+4,096-byte write used one stream. A byte loop therefore does not satisfy
+the contiguous output requirement.
+
+## Interactive submission
+
+For the extended shell and browser, submit one expression (including a
+local binding) or a nonempty sequence of declarations. Use the
+[extended syntax](language-design.md#declarations-and-arrow-effects).
+Consume and check the whole buffer tentatively before any evaluation.
+Never run just a valid prefix, split on newlines or invoke `main` merely
+because the buffer defines it.
+No source terminator is required. The first-command `phrase` production
+above remains unchanged.
+
+Show the current editing mode and how to submit. Where the client can
+distinguish paste from typing, start each draft in single-line mode.
+
+| Action | Behavior |
+|---|---|
+| Enter on a complete single line | Submit once. To extend a complete prefix, use Newline first. |
+| Enter on incomplete single-line input | Insert a newline and enter multiline mode. |
+| Enter on invalid single-line input | Keep the draft and report the first definite error. |
+| Explicit Newline | Enter multiline mode even at a complete prefix. |
+| Enter in multiline mode | Insert a newline, even after edits leave one complete line. |
+| Paste or recall history | Insert editable text without dispatch and enter multiline mode. |
+| Explicit Submit | Submit the entire draft. Keep invalid or incomplete text editable. Blank or comment-only input has no effect. |
+| Cancel while editing | Discard the draft and keep the session alive. |
+| EOF | Never submit residual input. Distinguish deletion in a draft, EOF at an empty prompt and transport closure. |
+
+An open delimiter, unfinished literal, missing operand, incomplete arm or
+signature awaiting a definition can require continuation. Prefer an earlier
+incompatible token over an incomplete suffix. Reconsider an unfinished
+brace when `case`, a same-depth `with` or the matching close settles its role.
+Recovery can improve diagnostics but cannot initiate evaluation.
+
+Without reliable paste framing, require explicit submission from the outset
+and after each reset. Read sizes and delays cannot identify paste. Keep
+history and prompt input separate from program streams. Qualify terminal
+mode restoration, interrupt handling and bracketed paste in the client.
+Do not assume terminals distinguish modified Enter keys. Separate actions
+such as Escape then `n` or `s` are candidate bindings. In a browser, expose
+explicit actions and suppress repeated or composition-related submission.
+
 ## Persistent typed environment (#866/#871)
 
-The frontend accepts a phrase plus a session's current typed environment.
-On success it returns checked IR, the inferred type and effects, and proposed
-changes to bindings and constraints. The IR identifies resolved bindings,
-captured variables, calls and declared operations, with source spans for
-diagnostics. An environment entry distinguishes quantified variables from
-shared monomorphic type and effect variables. Freshen only quantified variables
-at use. The next prompt must see constraints fixed by prior successful phrases.
+The [source checker](../../glia/frontend/src/analysis/session.rs) accepts one
+parsed definition or expression per submission. It lends inferred types,
+effects and binding identities to the admission callback. A future checked IR
+consumer must retain resolved bindings, captures, calls, declared operations
+and revision-qualified source sites before returning.
+
+Keep one `glia_frontend::analysis::session::Session<V>` per shell session.
+Use `Session::default()` and pass the same submission's `parsed()` and
+`ticket().revision()` to `prepare`, followed by the remaining work allowance
+and admission callback. Keep the immutable source with the submission.
+The checker borrows the parsed owner, including its arena, without parsing
+again. The caller must enforce ticket ownership. Revision numbers increase
+within that session and remain consumed after rejection or cancellation.
+An exact-budget retry needs a fresh revision.
+
+The command and phrase paths share declaration checking, expression tasks
+and scheme replay. A phrase needs no entry point. Its `main` is ordinary.
+The initial session profile selects no external declarations or operations.
+The graph retains all binary joins because later prompts can add constraints.
+Only quantified type and effect variables freshen at use. A partial application
+keeps its weak identities through aliases and captured references.
 
 The session owns evaluated values, closure environments and live capability or
 process handles. Checked IR refers to bindings by identity. A successful
@@ -104,12 +202,50 @@ If checking fails, discard all tentative bindings and refinements, including
 changes to existing monomorphic type and effect variables. Return a source
 diagnostic. Preserve all refinements committed by prior successful phrases.
 
-**Recommendation for #871 implementation review.** Retain successful type and
-effect refinements once evaluation begins. Publish a new binding only after its
-value evaluates successfully. Preserve earlier bindings and effects that already
-occurred. More selective rollback requires a sound account of values that may
-have escaped during evaluation. #871 owns this runtime decision. The first
-command can proceed before #871 adjudicates it.
+**Admission and evaluation (#871).** The frontend's internal
+`Transaction::prepare` validates the batch once. It lends admission a
+read-only graph and the remaining work allowance. Admission must produce
+owned evidence on rejection and reserve the resources needed to publish
+on success. Rejection, abandonment or cancellation before start drops the
+transaction and restores the graph. Spent work stays charged.
+
+The session must keep the submission alive through admission and recheck
+its ticket and cancellation before consuming `Prepared::begin_evaluation`.
+This infallible transition commits shared type and effect refinements and
+returns the admitted output. Keep those refinements after interruption or
+evaluation failure because a value may have escaped. Never replay effects.
+Publish a new name and value together only on successful evaluation.
+Graph membership alone does not make a binding visible.
+
+**Observation and publication.** The callback receives `&Checked<V>` and
+the remaining work counter. `binding` and `fact` describe this submission.
+`published` checks the full ID of an earlier binding and returns its name,
+formal identities and opaque value handle. `Graph::initializer` supplies the
+original judgment, binder origin and immediate alias target. Use the
+instance ID on each reference to inspect the specific use. The callback
+must copy data needed after admission. Neither the syntax nor temporary
+fact tables become session storage.
+
+`Rejected::Check` carries a checker failure, including resource exhaustion.
+`Rejected::Admission` carries the consumer's rejection. On success
+`begin_evaluation` returns the admitted output and an exclusive
+`Evaluation`. Call `publish(value)` only when a named initializer succeeds.
+It installs both reserved slots without allocation. Drop the evaluation on
+failure or interruption. Expressions and discarded definitions publish
+nothing. A forgotten guard blocks further preparation in that session.
+
+**Bounds.** Each lexical link and equal-length spelling comparison uses
+the checking budget. Lookup can visit every earlier published name.
+The directory keeps shadowed entries for earlier uses. Its aggregate
+spelling limit is `MAX_NAME_BYTES` (one source buffer). Graph limits bound
+the number of definitions and formal parameters. The caller budgets
+runtime payloads, IR and source history separately. Graph allocations can
+grow after expression checks and failed evaluations. Rollback restores
+logical contents and can leave reusable vector capacity. Closing the
+session releases these allocations.
+
+The command frontend still uses `commit` with no additional admission work.
+Installed execution and the production phrase IR adapter remain separate.
 
 In `later/session-partial.glia`, one phrase fixes a partial application at
 unit. The next phrase rejects its i32 use. In `later/session-check-failure.glia`,

@@ -1,0 +1,184 @@
+# Glia parser qualification
+
+Use the generated parser for the [first-command grammar](frontend-contract.md).
+This recommendation covers one parse at a time under the profile below.
+The frontend Cell still needs a budget for the complete compiler.
+
+[Cargo](../../glia/frontend/Cargo.toml) pins LALRPOP and lalrpop-util to
+0.23.2 without default features. Only the build host generates tables.
+Conflicts fail the build. The guest depends only on lalrpop-util and the
+standard library. Keep the existing lexer and parse-local arena.
+
+- [File and phrase](../../glia/frontend/src/grammar.lalrpop) share a start
+  symbol and a synthetic mode token. The [prelude](../../glia/frontend/src/prelude.lalrpop)
+  has separate tables so the large operation syntax stays off the expression stack.
+- The grammar checks decimal range while the decimal is still in lookahead.
+  Reading the same token again preserves the first error in `2147483648 @`.
+  Only a bare decimal can absorb the innermost minus. In `-2147483648 x`,
+  application binds first, so the positive literal is out of range.
+- [The parser](../../glia/frontend/src/parser.rs) maps expected terminals to
+  Glia expectations. Recovery is off. File and phrase views borrow their
+  owner. Traverse children iteratively. Dropping partial and complete trees
+  releases flat tables, independent of syntax depth.
+
+## Operating envelope
+
+The [encoded component limit](../../crates/cell/src/sched.rs) and
+[stage transfer limit](../../glia/stdio/src/lib.rs) are each 8 MiB.
+The [driver](../../glia/driver/src/lib.rs) retains 16 KiB of diagnostics.
+The [Engine](../../crates/cell/src/engine.rs) and
+[Store](../../crates/cell/src/proc.rs) provide no guaranteed guest heap.
+Memory32 addressing and virtual reservations do not establish available RAM.
+
+The qualification guest starts with 17 pages and caps its single linear
+memory at 2,048 pages (128 MiB). The host test checks the encoded maximum.
+This is a proposed deployment profile, local to the probe. Allocate up to
+64 MiB for parser requests including input, leave 32 MiB for allocator
+overhead, fragmentation and guest support, and reserve 32 MiB for later
+work. These are planning allowances. Only the whole-memory maximum and
+input limits are enforced. Qualify retained syntax, simultaneous inputs
+and cumulative allocations again when integrating the checker and driver.
+
+The pinned Rust guest uses a 1 MiB data stack inside linear memory.
+The pinned Wasmtime fork (`07f22883`, `crates/wasmtime/src/config.rs`)
+defaults to a separate 512 KiB Wasm execution stack within a 2 MiB async
+stack. LR shifts and reductions loop on heap vectors. The grammar has no
+recursive actions. Deep runs exercise the configured stacks without
+measuring their peak usage.
+
+## Per-input limits
+
+Charge 4 MiB for source and lexemes. This permits 1,048,576 source bytes,
+a second copy of all identifier bytes, and two more source-sized buffers
+for ingress and growth. The library borrows a validated UTF-8 string.
+The probe reads an exact length with one extra byte for boundary tests.
+A future streaming caller must bound buffering before decoding. Reading
+the entire 8 MiB stage first would require a new calculation.
+
+Reserve at most 131,072 entries per LR stack. For T parser tokens the
+initial state plus at most T shifts and T+1 empty reductions require at
+most 2T+2 states and 2T+1 symbols. Reserve one mode token even for preludes.
+This gives **65,534 source tokens**. The next doubling would put the
+conservative prelude estimate above the 64 MiB parser allowance.
+Both limits admit the medium and mixed controls. Neither counts nesting.
+
+The [table regression test](../../glia/frontend/tests/lr_bound.rs) checks
+all actions, including EOF, against the unmodified generator's simulated
+reductions. Popping k symbols and pushing one changes length by 1−k.
+Every zero-pop reduction must shift the same lookahead immediately or
+accept at EOF. The main table has 76 states and 19 terminals, with 15
+such actions. The prelude has 32 states and 12 terminals, with two.
+The test rejects recovery, unknown table forms and nonconstant gotos for
+these actions. Only tests read private output. On upgrades recheck that
+simulation and actual reductions use the same production lengths, the
+runtime shifts once per token, and the sizes and growth rules below hold.
+
+### Requested storage
+
+For arithmetic round N up to 65,536 tokens. Sizes come from the pinned
+`wasm32-wasip3` build. Rust's pinned `alloc/src/raw_vec/mod.rs` doubles
+capacity on single pushes after the minimum allocation. A table with n
+entries needs at most 3n+4 slots including old and new storage during
+growth. For many small lists use 4n slots total, including the first
+growth from one slot to four. LR vectors reach a power-of-two capacity
+of at most 131,072 and can overlap their previous half-size allocation.
+
+| Allocation | Bound including transient growth | MiB, rounded up |
+|---|---|---:|
+| Source, buffering and identifier text | 4 × 1 MiB | 4 |
+| LR states and one diagnostic simulation copy | 196,608 one-byte states plus 3 × 131,072 bytes | 0.57 |
+| Diagnostic text and headers | At most 32 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
+| File/phrase LR triples | 196,608 × 36 bytes | 6.75 |
+| Expressions | (6N+4) × 28 bytes | 10.51 |
+| Names | (3N+4) × 40 bytes | 7.51 |
+| Definitions | (N+4) × 56 bytes | 3.51 |
+| Parameters, arguments, signs, infix terms and roots | 4N × 20 bytes | 5 |
+| Prelude LR triples | 196,608 × 140 bytes | 26.25 |
+| Operations | (3N/9 rounded up + 4) × 132 bytes | 2.76 |
+| Effects | 4N × 48 bytes | 12 |
+
+The first three rows apply to either parser. Files and phrases request
+under 38 MiB. Preludes request under 46 MiB. The two tables never run
+together. These bounds cover requested payloads, excluding allocator
+metadata and inaccessible free space.
+
+Charge each expression to its opening token, operator or keyword, plus
+at most one application node per argument's first token. A definition
+uses at least `let`, its binder and `=`. A name consumes at least one
+identifier. Each list item has a distinct parameter, argument, sign,
+binary operator or top-level `let` token. An operation needs nine tokens
+and each effect needs an identifier. This accounting includes unfinished
+lists and unreachable nodes after a failed reduction.
+
+On syntax error the pinned runtime simulates each expected terminal in
+sequence. Each copy of the state stack can grow by one entry before a
+shift or acceptance. A copy can therefore overlap one doubled allocation.
+The parser returns `SourceLimit` at the first scalar crossing the byte
+boundary and `TokenLimit` at the first excess token requested. Earlier
+syntax errors can win before that token. Syntax tables, lists and strings
+use fallible reservations. A failed reservation returns `AllocationFailure`
+at the relevant position without allocating an excerpt. LALRPOP's own
+stack growth, expected-token simulation and diagnostic text still use
+infallible allocation. Hard OOM, cancellation and fuel interruption can
+terminate a Cell without a Glia diagnostic.
+
+## Ordinary Cell measurements
+
+The [opt-in guest](../../tests/glia/parser) measured 150,648 encoded bytes
+on macOS ARM64 with the repository release profile. The
+[host test](../../tests/glia_parser.rs) runs it in a fresh ordinary Cell
+per case. All 32 cases passed. Each checks that requested live allocation
+bytes return to the pre-parse count, parses all three entry points again
+and waits for filesystem cleanup. The guest reports pages before reuse
+and peak requested bytes through the first parse, including input and
+overlapping buffers. Its allocator forwards to System and uses the default
+allocate-copy-free reallocation. Actual in-place growth can cost less.
+
+Fuel figures are lower bounds for the whole probe, including I/O and reuse.
+The test grants 2 billion units with a 10 million per-epoch ceiling.
+The [scheduler](../designs/fuel-scheduling.md) defaults to a 1 million
+quantum. Executor limits can differ. This trial sets no production fuel
+policy and establishes no worst-case fuel guarantee.
+
+| Input | Fuel lower bound | Pages | Peak requested bytes |
+|---|---:|---:|---:|
+| M1 map | 338,985 | 17 | 14,156 |
+| 119,700-byte medium file | 93,957,545 | 43 | 1,398,549 |
+| 1,200 mixed helpers | 101,341,031 | 56 | 2,170,720 |
+| 32,765 groups | 143,324,649 | 90 | 3,874,820 |
+| 21,844 lambdas | 157,554,821 | 106 | 4,486,606 |
+| File application at token limit | 246,913,776 | 139 | 5,677,359 |
+| Phrase at both limits | 335,847,818 | 167 | 7,512,222 |
+| 65,534 open groups at EOF | 59,992,543 | 90 | 3,678,206 |
+| Unfinished nested initializers | 119,751,590 | 164 | 7,408,288 |
+| Malformed definition after nested locals | 148,231,340 | 84 | 3,698,009 |
+
+For comparison, the December 16 research candidate used the same metering
+guest, cap and seven common inputs, without the original synthetic scope
+walk. Its component measured 147,560 bytes. Median fuel lower bounds over
+three runs increased 2.84% for medium and 3.25% for mixed. The largest
+increase was 3.67% for lambdas. Inlining empty lists avoided retaining a
+vector per open group. Reserving one initial slot per list kept lambda
+peak requests equal to the candidate. Full compilation performance remains
+with [#912](https://github.com/wetware/ww/issues/912).
+
+## Replay
+
+From the repository root use Rust 1.99.1, nightly-2026-08-30 with rust-src,
+WASI SDK 34.0 and wasm-tools 1.258.0. Set `WASI_SDK_PATH` and `WASM_TOOLS`
+as for `make test-glia-stage`.
+
+```sh
+python3 tests/glia/conformance/validate.py
+cargo fmt --all -- --check
+cargo clippy --locked -p glia-frontend -p glia-parser-probe --all-targets -- -D warnings
+cargo clippy --locked -p ww --test glia_parser -- -D warnings
+cargo test --locked -p glia-frontend -- --include-ignored
+cargo +nightly-2026-08-30 build --locked -p glia-frontend --lib --target wasm32-wasip3 -Zbuild-std=std,panic_abort
+make test-glia-parser
+```
+
+For layout review replace `build` in the nightly command with `rustc` and
+append `-- -Zprint-type-sizes`. Inspect the two `__Symbol` layouts including
+the enclosing location triples. Recheck the memory calculation on any
+grammar, representation, generator, allocator or toolchain change.

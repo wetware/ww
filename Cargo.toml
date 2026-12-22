@@ -16,6 +16,15 @@ members = [
     "crates/guest/auth",
     "crates/guest/routing-key",
     "std/system",
+    "glia/assembler",
+    "glia/driver",
+    "glia/driver-cell",
+    "glia/frontend",
+    "glia/frontend-cell",
+    "glia/shell",
+    "glia/stdio",
+    "tests/glia/parser",
+    "tests/glia/stage",
     "examples/chess",
     "examples/discovery",
 ]
@@ -123,6 +132,8 @@ name = "ww"
 path = "src/cli/main.rs"
 
 [dev-dependencies]
+glia-frontend = { path = "glia/frontend" }
+release = { path = "crates/release", features = ["package"] }
 authority = { package = "wetware-authority", path = "crates/authority", features = ["test-support"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

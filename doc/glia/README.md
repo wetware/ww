@@ -2,9 +2,9 @@
 
 Glia programs use ML-family source syntax to express typed computations that run in Wetware Cells. This specification defines observable language behavior for the Rust seed and its Glia-written successor. The first command profile covers a subset. The full language also admits programs that require closures, recursive data, scoped handlers, or service bindings.
 
-**Status.** The maintainer ratified the first-command contracts on December 3, 2026. A requirement here describes what a conforming implementation must do. The repository does not yet ship the ML frontend. The [decision log](decisions.md) records the evidence, unresolved decisions and owners. The [conformance corpus](../../tests/glia/conformance/README.md) records the checks. The [Banjul evidence](evidence/README.md) records what actually ran.
+**Status.** The maintainer ratified the first-command contracts on December 3, 2026 and the revised stdin and stdout ABI on December 16. A requirement here describes what a conforming implementation must do. See the [language design record](language-design.md) for target syntax, proposed clarifications and research boundaries. The [roadmap](https://github.com/wetware/ww/issues/864) tracks partial implementation and qualification. The [decision log](decisions.md) records the evidence, unresolved decisions and owners. The [conformance corpus](../../tests/glia/conformance/README.md) records the checks. The [Banjul evidence](evidence/README.md) records what actually ran.
 
-The [first command contract](command-contract.md), [core ABI v1](core-abi.md) and [frontend contract](frontend-contract.md) specify the common implementation target for #865 and #866.
+The [first command contract](command-contract.md), [core ABI v2](core-abi.md) and [frontend contract](frontend-contract.md) specify the common implementation target for #865 and #866.
 
 ## Source, values and evaluation
 
@@ -21,7 +21,7 @@ let main () =
   write ()
 ```
 
-The ML examples use the corpus notation. Operation names in examples denote declared fixture operations. The frontend contract defines the first-profile grammar. Later examples use illustrative syntax for features outside that grammar.
+The ML examples use the corpus notation. Operation names in examples denote declared fixture operations. The frontend contract defines the first-profile grammar. Later fixtures preserve historical spellings for features outside that grammar. Follow the [target surface](language-design.md#ratified-surface) for new examples.
 
 | Expression | Evaluation rule |
 |---|---|
@@ -33,7 +33,7 @@ The ML examples use the corpus notation. Operation names in examples denote decl
 
 In particular, a function body can return another function. Evaluating that body and invoking the returned function are separate events. Bounded specialization may eliminate an allocation or inline a call only if these evaluation rules still hold.
 
-The intended language admits recursive algebraic data types (ADTs), constructor patterns and ordinary recursion. For example, matching `Cons (x, xs)` can bind `x` and `xs` and recurse on `xs`. A function may return a closure over a runtime argument. Modules have value members and use `Module::name` qualification. First-class modules are deferred.
+The intended language admits recursive algebraic data types (ADTs), constructor patterns and ordinary recursion. Require exhaustive matches and irrefutable `let` patterns. For example, `let (x, y) = p` can bind both components of a pair. `let Some x = lookup k` would leave absence unhandled. Matching `Cons (x, xs)` can bind `x` and `xs` and recurse on `xs`. A function may return a closure over a runtime argument. Modules have value members and use `Module::name` qualification. First-class modules are deferred.
 
 ## Types and effects
 
@@ -45,10 +45,10 @@ Write `Γ ⊢ e : T ! ε` for an expression of type `T` whose evaluation can per
 - If `f : A →{ε} B ! φ` and `a : A ! α`, then `f a : B ! (φ ∪ α ∪ ε)`. Here the call invokes that arrow's body. Staged applications account for the effects of each stage separately.
 - If `Γ ⊢ e : A ! α` and `Γ, x:scheme(A) ⊢ b : B ! β`, then `let x = e in b : B ! (α ∪ β)`. The value restriction determines the scheme.
 
-A higher-order helper inherits the effects of each callback it invokes. Passing a function as a value does not itself invoke the callback. For example, a user-defined `map` that applies a callback to both elements of a homogeneous pair has the following schematic signature (curried form):
+A higher-order helper inherits the effects of each callback it invokes. Passing a function as a value does not itself invoke the callback. For example, a user-defined `map` that applies the same callback to both elements constrains those elements to one input type. In general a pair has two independent component types. In curried form the example has this schematic signature.
 
 ```text
-∀ a b ε. (a →{ε} b) →{∅} (Pair a →{ε} Pair b)
+∀ a b ε. (a →{ε} b) →{∅} ((a × a) →{ε} (b × b))
 ```
 
 Mapping a pure increment has an empty effect row. Mapping a callback that writes to stdout adds output to the caller's row. The call to `map` and the callback calls both use ordinary application. Renaming `map` preserves the judgment. `perform` invokes a declared primitive or library operation and contributes the operation's declared effects. A call to an ordinary function that uses `perform` needs no marker.
@@ -59,7 +59,7 @@ A pinned `!pure` signature requires an empty residual effect row, including effe
 
 Failure alternatives are typed and visible through composition. If a computation of type `A` can fail with `F`, `attempt` returns a `Result` with a success value of type `A` or an error value of type `F`. It removes the handled failure from the row. Output, private state, RPC, suspension and other unrelated effects propagate. A private state write completed before a caught failure persists. Catching the failure does not roll back that write. Recovery code can inspect the error and choose a fallback. This rule also applies when failure arrives after suspension.
 
-A scoped handler interprets a declared operation within the handled computation. A resumption continues the suspended computation at the operation site and may run at most once. A wholly local handler can discharge the handled effect. Operations the handler performs externally still contribute to the surrounding effect row. For example, a mock clock that returns a fixed value may permit `!pure`. A handler that writes the sample to stdout contributes output. The language does not require a particular stack layout or static encoding for resumption ownership.
+The nearest active scoped handler interprets a declared operation within the handled computation. A suspended request keeps its handler context even when another request enters the same object. A resumption continues the suspended computation at the operation site and may run at most once. A wholly local handler can discharge the handled effect. Operations the handler performs externally still contribute to the surrounding effect row. For example, a mock clock that returns a fixed value may permit `!pure`. A handler that writes the sample to stdout contributes output. The language does not require a particular stack layout or static encoding for resumption ownership.
 
 | Signed i32 operation | Observable result |
 |---|---|
@@ -81,25 +81,155 @@ Execution and network operations require explicitly granted object capabilities.
 
 ## Maps and lifetime
 
+See [persistent collections](language-design.md#persistent-collections) for equality and traversal and the [R3 library](language-design.md#r3-library) for callback semantics.
+
 A resident immutable `Map` supports pure lookup. A lookup in a `SharedMap` may resolve shared blocks using explicit authority. A missing key and an unavailable block are distinct outcomes. Materialization can fail while obtaining data. Successful materialization produces a resident value whose subsequent lookups require no resolver reads.
 
 A CID identifies content. Retention during handoff, remote availability, and release of references require explicit protocols or agreements. A local heap layout, an external calling convention, and a canonical encoding of stored blocks serve different consumers. The language does not identify them. The one-machine shared-map experiment provides no cross-host retention guarantee.
 
 ## Interactive phrases
 
+The [submission rules](frontend-contract.md#interactive-submission) distinguish editing from evaluation.
+
 A shell session keeps the environment from each successful phrase. An effectful binding executes once. With a granted worker, `let p = spawn worker` followed by `wait p` observes the process created by that binding. A failed or unauthorized phrase reports a diagnostic and preserves earlier successful bindings. This makes no promise to undo external work that occurred before failure. Each session owns its bindings and handles. Closing the session releases its owned resources through the ordinary capability lifecycle. Interpretation, compilation, and caching must preserve these observations.
+
+## Pipelines and incremental I/O
+
+This section defines behavior for profiles that support these facilities.
+The [first-command grammar](frontend-contract.md) and its
+[five bootstrap entries](command-contract.md#source-operations) remain
+unchanged. The same source rules apply at a prompt and in a compiled file.
+A named transformation can move between them under the same module snapshot,
+profile and grants. These decisions make no claim of installed support.
+
+### Forward application
+
+`input | transform` evaluates `input` once, then `transform` once, then
+invokes the resulting function on the input value. An escaping failure
+skips all remaining steps. Ordinary application still evaluates its callee
+first. Rewriting the pipe as `transform input` would reverse the two
+operand evaluations.
+
+The single bar associates to the left. A double bar denotes short-circuit Boolean disjunction. Application, arithmetic and comparisons
+bind more tightly where supported. The pipe belongs inside a binding's
+right-hand side. Thus `x | f a | g` first evaluates `x`, then evaluates
+`f a` by ordinary staged application, applies that result to the value of
+`x`, then evaluates and applies `g`. A partial application supplied as a
+stage follows the existing value restriction. No intermediate value gains
+a polymorphic scheme through the pipe.
+
+For `input : A ! α` and `transform : (A →{ε} B) ! β`, the result is
+`B ! (α ∪ β ∪ ε)`. Retain both operand spans, the pipe location, each
+intermediate judgment and ordered effect occurrences. Equal effect sets do
+not determine evaluation order. Report a type mismatch at the incompatible
+stage using the preceding result and expected input. Internal temporaries
+must stay out of source diagnostics.
+
+### Library and authority
+
+Prefer configuration, callbacks and destinations first, with the data
+being transformed or consumed last. This convention supports ordinary
+partial application. It introduces no argument reordering rule.
+
+Ship reusable algorithms as inspectable Glia source wherever expressible.
+Keep representation operations, language semantics and provider adapters
+at their existing boundaries. The compiler and shell select one authenticated
+library snapshot per compilation or session. Importing a module grants no
+authority. Do not silently rebind live values to an updated library.
+
+In profiles with explicit stream handles, the environment may prebind
+`stdin` and `stdout` as values for the supplied input and output capabilities.
+The library supplies their interfaces. The command profile retains its
+existing byte operation syntax. The shell owns command-entry input separately.
+A program receives only its supplied input. Sharing a terminal requires an
+explicit handoff with defined return and cancellation behavior.
+
+### Demand, effects and lifetime
+
+Constructing a deferred transformation evaluates its arguments normally,
+including any effects of constructing a callback. Construction alone does
+not pull input or invoke the callback on elements. Consumption accounts for
+source effects, observable cursor changes, invoked callback effects and sink
+effects, including suspension and typed failures. A consumer that can read
+a live input cannot become pure by wrapping it in a transformation.
+
+Process incrementally with bounded buffering and downstream backpressure.
+Allow bounded read-ahead. Stop demanding upstream work when the consumer
+finishes. Never run callbacks for elements beyond the requested logical
+prefix. Preserve the unread suffix according to the reader's ownership
+contract. A retained live cursor continues from its current state across
+phrases. Aliasing a handle cannot reopen or replay the underlying input.
+An immutable collection can independently supply fresh traversals.
+
+Release owned buffers and pending operations on termination or cancellation.
+Respect caller ownership of supplied handles. A failed phrase cannot undo
+effects already observed. Session teardown releases session-owned resources.
+The [command I/O contract](command-contract.md) still governs the shared
+cursor, short reads, sticky EOF, buffered bytes before terminal failure,
+and transfer completion. Preserve each explicit byte write and failure
+boundary. Use explicit contiguous operations for bulk output. Never retry
+a failed write implicitly, even after partial visibility.
+
+### Text and open questions
+
+Bytes are arbitrary octets. Text is valid UTF-8. Strict decoding retains
+incomplete sequences across short reads and reports malformed input and a
+truncated final sequence explicitly. Preserve a transport failure as such.
+Chunk boundaries alone must not change decoded values or record boundaries.
+
+#### Whitespace splitting
+
+General-purpose whitespace splitting defaults to the Unicode
+`White_Space` property from the Unicode version pinned by the compatibility
+profile. Explicit ASCII splitting remains available. The separate `wc`
+qualification control uses HT, LF, FF, CR and SPACE. It treats VT (U+000B)
+as payload. The [POSIX-locale `space` class](https://man.archlinux.org/man/isspace.3.en)
+includes VT. The choice of compatibility version and the public names and
+signatures remain open. See the [versioned Unicode property data](https://www.unicode.org/Public/17.0.0/ucd/PropList.txt).
+
+#### Candidate record policy
+
+The reference model recognizes LF and CRLF, and keeps bare CR as payload.
+Each delimiter closes one record, including an empty one. Clean EOF closes a
+nonempty unterminated record. Empty input and a trailing delimiter add no extra
+record. A logical line exposes its payload. A lossless record retains its
+original terminator and byte span so a consumer can reproduce the accepted
+input. Output normalization requires an explicit request in this model.
+
+The candidate limit counts payload bytes. At a full payload, the model keeps CR
+pending until LF completes a delimiter, a valid non-LF scalar or clean EOF
+classifies CR as payload, or a decoding or upstream failure ends the record.
+Completed records remain visible. The model latches failure without draining.
+Scalar-first lookahead can consume a non-LF scalar before reporting oversize
+at the preceding CR. Malformed lookahead can consume the offending byte.
+The shared view retains unread bytes across early stop. After failure, the
+model retains the unread suffix without returning it through the failed view.
+
+#### Qualification and open decisions
+
+The [native fixtures](../../tests/glia/text/README.md) compare scalar and
+failure observations across chunkings, including valid output before failure.
+They check source byte positions, bounded model state, exact-limit lookahead
+and resumption through an alias. Command and shell parity, integrated memory
+bounds and cancellation during a suspended read still require qualification.
+
+Public helper names and signatures, diagnostic representations, numeric limits,
+recovery, disposition of consumed lookahead and raw-read handoff remain open.
+Stream representation, effect encoding, byte construction, indexing, buffer
+sizes and flush policy remain under their existing investigations. See the
+[decision log](decisions.md#pipelines-and-streams).
 
 ## Delivery profiles and non-goals
 
 | Profile | Required boundary |
 |---|---|
 | First command, #865/#866 | Editable ML source, immutable bindings, functions, ordinary application, i32 arithmetic, explicit command I/O, HM and transitive effect inference, a user-defined higher-order helper, partial application and pinned purity. Compile once, run the same bytes on two distinct post-spawn inputs, and reject invalid source with a useful diagnostic. Include checked operations and their edge cases as each operation enters the subset. |
-| Subsequent M1 work, #869–#871 | Qualify heap and frame representations. Support escaping closures, recursive ADTs, pattern matching, recursion and parser libraries. Exercise typed failure composition. Deliver persistent shell phrases after the command path. |
+| Subsequent language and shell work, #869–#871 | Qualify heap and frame representations. Support escaping closures, recursive ADTs, pattern matching, recursion and parser libraries. Exercise typed failure composition. Deliver persistent shell phrases after the command path. |
 | Services and data | #872/#873 cover real bindings, pipelined calls, scoped handlers, state and one-shot asynchronous execution. #698 tracks shared collection and retention research. The first command needs neither. |
 | Verification and downstream users | #874 reuses the source corpus for self-hosting. #875–#877 exercise independent programs and distributed protocols. Executable tests are required. Optional proof tooling under #878 can address additional obligations for a small reasoning core. |
 
 The first compiler may specialize a bounded set of statically known calls and pairs. It must diagnose a valid program beyond its supported lowering subset as unsupported. A compiler cannot silently change call timing, infer purity from specialization alone, or classify general closures as invalid Glia. WasmGC, heap representation, closure and suspended-frame layouts, HAMT details, distributed garbage collection and proof backends remain separate decisions.
 
-The #865 driver accepts compatible core WAT through the shared builder or complete component WAT directly. The assembler produces a validated portable command. #866 emits checked core WAT against #865's versioned ABI and shared handwritten fixture. Explicit source reads and writes must survive lowering. A returned core integer does not implicitly print or set the command's exit code. #865 must show the mapping to the async `wasi:cli/run@0.3.0` result, validate imports, and diagnose incompatible signatures and modules. The language does not prescribe the scalar ABI used at Banjul.
+The #865 driver accepts compatible core WAT through the shared builder or complete component WAT directly. The assembler produces a validated portable command. #866 must emit checked core WAT against [ABI v2](core-abi.md) and route byte and range reads through [one caller-managed reader](frontend-contract.md#stdin-lowering). Explicit source reads and writes must survive lowering. A returned core integer does not implicitly print or set the command's exit code. #865 must show the mapping to the async `wasi:cli/run@0.3.0` result, validate imports, and diagnose incompatible signatures and modules. The language does not prescribe the scalar ABI used at Banjul.
 
 Checkpoint A uses separately authorized compiler, assembler and execution steps. Checkpoint B adds signed FHS packaging and the installed CLI under #867/#868. Accepting this specification does not begin either checkpoint. The [roadmap](https://github.com/wetware/ww/issues/864) retains the explicit sprint handoff.

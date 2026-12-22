@@ -60,7 +60,8 @@ test: test-deps
 std: kernel status
 
 # Every consumer receives these exact validated bytes, not a home-directory copy.
-fhs: $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
+FHS_COMPONENTS := $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
+fhs: $(FHS_COMPONENTS)
 	cargo run --locked --example stage_fhs -- stage "$(FHS_SOURCES)" "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
 # Explicit development mount only. Keep the installed FHS inventory unchanged.
@@ -303,6 +304,68 @@ authority-probe:
 		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
 		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_FILESYSTEM) \
 		$(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) $(P3_RANDOM) $(P3_TRANSPORT)
+
+.PHONY: glia-stage-fixtures test-glia-stage
+GLIA_P3_IMPORTS = $(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+	$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) \
+	$(P3_INSECURE_SEED)
+GLIA_FIXTURE = $(P3_BUILD) --manifest tests/glia/stage/Cargo.toml \
+	--artifact glia_stage_fixture --target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT)
+
+GLIA_FRONTEND = $(P3_BUILD) --manifest glia/frontend-cell/Cargo.toml --artifact glia_frontend_cell \
+	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS)
+
+GLIA_COMMAND_DRIVER = $(P3_BUILD) --manifest glia/driver-cell/Cargo.toml --artifact glia_driver_cell \
+	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT)
+GLIA_ASSEMBLER = $(P3_BUILD) --manifest glia/assembler/Cargo.toml --artifact glia_assembler \
+	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS)
+
+glia-stage-fixtures:
+	$(GLIA_COMMAND_DRIVER) --name command-driver --output target/glia/command-driver.wasm
+	$(GLIA_COMMAND_DRIVER) --features measure --name command-driver-meter --output target/glia/command-driver-meter.wasm
+	$(GLIA_FRONTEND) --name frontend --output target/glia/frontend.wasm
+	$(GLIA_FRONTEND) --features measure --name frontend-meter --output target/glia/frontend-meter.wasm
+	$(GLIA_ASSEMBLER) --name assembler --output target/glia/assembler.wasm
+	$(GLIA_ASSEMBLER) --features measure --name assembler-meter --output target/glia/assembler-meter.wasm
+	$(GLIA_FIXTURE) --name driver --output target/glia/driver.wasm
+	$(GLIA_FIXTURE) --name tool --features tool --output target/glia/tool.wasm
+
+test-glia-stage: glia-stage-fixtures
+	cargo test --locked -p ww --test glia_stage -- --include-ignored
+
+.PHONY: test-glia-installation
+# The test stages its own signed inventories from these component outputs.
+test-glia-installation: $(FHS_COMPONENTS) glia-stage-fixtures
+	WW_TEST_REQUIRE_KUBO=1 cargo test --locked -p ww --test cli_image_update -- \
+		--ignored --exact glia_installation::signed_tools_follow_the_running_host_root \
+		--test-threads=1 --format pretty --color never
+
+.PHONY: test-glia-stdlib-installation
+test-glia-stdlib-installation: $(FHS_COMPONENTS) glia-stage-fixtures
+	WW_TEST_REQUIRE_KUBO=1 cargo test --locked -p ww --test cli_image_update -- \
+		--ignored --exact glia_installation::stdlib_installation::signed_sources_follow_the_running_generation \
+		--test-threads=1 --format pretty --color never --show-output
+
+# Disposable local qualification only. Build the ordinary Host separately from
+# the test executable so its dependency features match the native Host recipe.
+.PHONY: glia-dev-package
+glia-dev-package:
+	@test "$$(uname -sm)" = "Darwin arm64" || { echo "requires macOS ARM64" >&2; exit 1; }
+	@set -e; revision=$$(git rev-parse --verify HEAD); \
+		test -z "$$(git status --porcelain)" || { echo "requires a clean checkout" >&2; exit 1; }; \
+		export WW_BUILD_GIT_SHA="$$revision"; \
+		$(MAKE) -j1 host $(FHS_COMPONENTS) glia-stage-fixtures; \
+		test "$$(git rev-parse HEAD)" = "$$revision" && test -z "$$(git status --porcelain)" || exit 1; \
+		WW_GLIA_DEV_HOST="$(abspath $(or $(CARGO_TARGET_DIR),target))/release/ww" WW_TEST_REQUIRE_KUBO=1 \
+		cargo test --locked -p ww --test cli_image_update -- \
+		--ignored --exact glia_development::disposable_package --show-output
+
+.PHONY: test-glia-parser
+test-glia-parser:
+	$(P3_BUILD) --manifest tests/glia/parser/Cargo.toml --artifact glia-parser-probe \
+		--target-dir $(P3_TARGET_DIR) --name glia-parser-probe --output target/glia/parser.wasm \
+		$(GLIA_P3_IMPORTS)
+	cargo test --locked -p ww --test glia_parser -- --ignored --nocapture
 
 gate2b-root-probe:
 	bash tests/fixtures/gate2b-root/build.sh

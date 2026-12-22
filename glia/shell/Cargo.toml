@@ -1,0 +1,15 @@
+[package]
+name = "glia-shell"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["session"]
+session = ["dep:glia-frontend"]
+
+[dependencies]
+glia-frontend = { path = "../frontend", optional = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2.177"

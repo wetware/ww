@@ -1,0 +1,13 @@
+[package]
+name = "glia-driver"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+capnp.workspace = true
+futures.workspace = true
+glia-stdio = { path = "../stdio" }
+system = { path = "../../std/system" }
+wasmparser = { version = "=0.254.2", default-features = false, features = ["std", "validate", "features", "simd"] }
+wast = { version = "258", default-features = false, features = ["wasm-module"] }

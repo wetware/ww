@@ -1,0 +1,3 @@
+let id x = x
+let consume _ = ()
+let main () = consume (id 2147483647)

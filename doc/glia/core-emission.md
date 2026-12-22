@@ -1,0 +1,195 @@
+# Glia command emission
+
+The [frontend](../../glia/frontend/src/ir/command.rs) exposes
+`glia_frontend::command::core_wat`. Give it a committed command
+`&Analysis`, the remaining `&mut u32` work allowance, `SpecializationLimits`
+and emission `Limits`. Success returns one owned `String` containing
+[ABI v2](core-abi.md) core WAT. The text can outlive the source and analysis.
+The checked IR and specialization plan borrow command data and stay private.
+
+## What executes
+
+The emitter walks the [plan](../../glia/frontend/src/ir/specialize.rs)
+without revisiting syntax or inferring types. It emits one private function
+per reachable specialization in first-discovery order. A call uses its
+planned numeric target. Two calls to the same identity function execute
+twice, even if both arguments are 10.
+
+The sole export, `glia_main_v2`, evaluates the ordered initializer prefix
+on each invocation. It includes unused bindings, discards and definitions
+after `main`. Successful initialization calls the selected entry once.
+Success returns zero. Scalar commands remain import-free with no memory.
+No command has a start section.
+
+An i32 argument occupies local zero. Each named i32 binding has its own
+local. A discard consumes an i32 with `drop`. Unit has a logical value
+and no machine payload. Erasing unit preserves the call that produced it.
+Static aliases and function declarations require no runtime storage.
+
+## Byte output
+
+The [write emitter](../../glia/frontend/src/ir/command/write.rs) uses one
+i32 for a byte or an optional byte. An unsigned comparison against 256
+accepts exactly 0 through 255. All other i32 inputs select the private
+`None` value 256. The emitter consumes the unit fallback before the closed
+literal and option. A present byte enters one conditional block and binds
+the original formal. Nested blocks restore the outer scope. Both paths
+yield unit. Conversion and folding alone need no imports.
+
+A planned write adds function import zero, `glia.command.v2.write`, and
+one page of imported `glia.data.v2.memory`. Internal calls account for
+the extra function. Each operation stores its byte at offset 16 and
+calls `write(16, 1)` once. The [adapter](core-abi.md#memory-and-suspension)
+owns bytes 0 through 15. It completes the transfer and checks the future
+before the application can reuse byte 16. A failure immediately returns
+tag 1 from the initializer wrapper or writing entry. The wrapper forwards
+the entry status. Even failure on the last completion can leave all bytes
+visible. No subsequent operation runs after failure.
+
+## Bounds and failures
+
+The three lowering phases debit one work counter. The emitter charges the
+definition scan, binding table initialization, each function, both passes
+over actions, formatted output bytes and possible buffer copies. The first
+pass declares locals. The second installs bindings at their stores. An
+owner index distinguishes activations in a single scratch table.
+
+For arithmetic and byte plans a charged scan counts instructions and peak
+logical and machine operands, including conversion temporaries. Scratch
+includes suspended operands and a stack of fold records. Each record checks
+the fold identity, stage order and operand depth at the conditional join.
+The emitter reserves one temporary local per function that converts or
+writes and one local per callback formal.
+
+Emission limits count functions including the wrapper and imports, slots per
+function including arguments, planned actions, scratch bytes and text bytes.
+Text is capped at 8 MiB. Growth can temporarily require both the old and
+new buffers. The scratch allowance excludes those buffers, the retained
+analysis, checked IR and plan. The builder bounds wrapped text separately.
+The assembler independently bounds encoded component bytes.
+
+`Failure` identifies the phase. Source checking precedes this API.
+Unsupported checked forms retain their lowering error. Exhausted work,
+capacity limits, allocation failure and invalid internal plans have
+distinct errors. Failure drops private buffers and returns no text.
+A caller can retry from the same analysis with a fresh allowance.
+
+## Comparison for [#1096](https://github.com/wetware/ww/issues/1096)
+
+For San Antonio's pure scalar command comparison, reuse `core_wat` before the
+[builder](../../glia/driver/src/builder.rs). Encode the returned text and
+invoke the core export in a fresh instance with no imports. This boundary
+needs a WAT encoder, but no WASI command wrapper, driver or Executor.
+The installed command path can instead wrap and assemble the same text.
+Measure encoding, instantiation and execution separately. A doubling family
+has linear static call counts and exponential dynamic calls. Compiler limits
+cannot replace execution limits.
+
+For a persistent phrase such as a later use of an earlier binding, a
+checked IR evaluator could retain a value without replaying initialization.
+Reinvoking this command repeats the entire initializer prefix.
+The completion tag carries no phrase value. Compare retention and
+exactly-once effects before choosing a phrase boundary. Persistent ownership,
+captures, dynamic callbacks and browser hosting remain
+outside this command API.
+
+## Frontend Cell
+
+The [ordinary WASI P3 command](../../glia/frontend-cell/src/lib.rs) reads
+one UTF-8 source file from stdin. It waits for successful stream completion,
+then checks revision 1 with the [command prelude](../../glia/frontend-cell/src/prelude.rs).
+The compiler image supplies the byte operation signatures at revision 2
+and the ordinary declaration sites at revision 3. Native qualification
+uses the same selection. The Cell uses guarded capture planning and
+conservative join retention. These revisions identify sources within
+this image. They do not authenticate a library or grant runtime authority.
+
+The checker and [checked IR](source-analysis.md#byte-command-ir) accept
+[byte echo](../../tests/glia/conformance/m1/echo-byte.glia) and
+[a greeting](../../glia/frontend/tests/fixtures/emission/greeting.glia).
+The [write planner](source-analysis.md#byte-write-specialization) and
+emitter support the greeting. Echo reports `specialization Unsupported`
+at the read operation before assembly.
+Digit operations and pair projections belong to separate checker profiles.
+
+Checking and `core_wat` share a [10 million unit work allowance](../../glia/frontend-cell/src/profile.rs).
+Parser limits apply separately. The input reader uses fallible growth up
+to 1 MiB and a 16 KiB read buffer. The component declares a 128 MiB
+linear memory maximum.
+
+The frontend drops the source and analysis before transferring the owned
+WAT on stdout. Compiler rejection produces no stdout and sends a diagnostic
+of at most 1 KiB on stderr when available. Discard all bytes on a failed
+transfer, cancellation, unsuccessful exit or unconfirmed cleanup. A failed
+final flush can leave a complete module in the receiver's buffer.
+
+The frontend needs no tool grants. The [reference harness](../../tests/glia/emission/qualification.rs)
+can still pass its output to the driver fixture and assembler for comparison.
+
+## Driver Cell
+
+The [driver](../../glia/driver-cell/src/lib.rs) reads one mode argument
+and one bounded stdin stream. The provisioner selects the mode and supplies
+the exact named Executors in the bootstrap graft.
+
+| Argument | Input | Grants | Stages |
+|---|---|---|---|
+| `source` | Glia, at most 1 MiB | `glia.frontend`, `glia.assembler` | Frontend → `build_command` → assembler |
+| `core` | ABI v2 core WAT, at most 8 MiB | `glia.assembler` | `build_command` → assembler |
+| `component` | Component WAT, at most 8 MiB | `glia.assembler` | Assembler |
+
+The driver resolves all roles before dispatch and supplies a fresh empty
+membrane to each child. The [stage runner](../../glia/driver/src/lib.rs)
+pumps input and drains both output pipes concurrently with the process wait.
+Each stage must finish all transfers, exit successfully and produce nonempty
+output before the next stage starts. Core WAT, wrapped WAT and the binary
+each have an 8 MiB limit. The driver relays up to 16 KiB of stderr per
+stage with a truncation marker. More than 8 MiB of diagnostics fails a stage.
+
+The [assembler](../../glia/assembler/src/lib.rs) validates the encoded
+component, import profile and command export on every route. The driver
+forwards those exact bytes on stdout and marks completion only after a
+successful transfer. Treat the bytes as a candidate. The provisioner owns
+tool identity, outstanding launches, cancellation, private waits, cleanup
+and the final live-generation check at acceptance. Retirement can invalidate
+a candidate even after driver success. Execution requires independent
+authorization. The driver receives neither a loader nor an Executor for
+the generated command.
+
+## Verification
+
+`cargo test --locked -p glia-frontend --lib ir::command` checks limits,
+failure injection, retries and scaling. `make test-glia-stage` runs the
+[fixture matrix](../../tests/glia/emission/mod.rs) through the existing
+builder, assembler and Cells. The [oracle](../../tests/glia/emission/oracle.rs)
+checks actual arguments, results and event order in a separate test copy.
+The production artifact contains no probes. Native compilation supplies
+the byte comparison. The [test provisioner](../../tests/glia/command_driver.rs)
+uses fixed-epoch, method-restricted grants. The harness compares the three
+routes byte for byte and separately loads the source-mode result for execution.
+
+The [write tests](../../tests/glia/emission/write.rs) capture the source,
+core WAT, component WAT, binaries, stdout, stderr and status under
+`target/glia/greeting.*`. They compare the unmodified component with a
+source edit and inject transfer and completion failures at each write.
+A separate [core replay](../../tests/glia/emission/write/oracle.rs)
+records actual ABI calls and injects each failure tag. Only a test copy
+imports probes to expose operands and intermediate results.
+
+After building the fixtures, run
+`cargo test --locked -p ww --test glia_stage -- --include-ignored --nocapture`
+to see per-stage timings and fuel. The `exact` column distinguishes settled
+fuel totals from lower bounds. A separate `measure` build reports linear
+memory pages, peak simultaneously requested heap bytes and compiler work
+on stderr. The harness compares its WAT with the same native reference
+and excludes this replay from production timings.
+
+The `driver` rows record the case, mode, iteration, elapsed microseconds,
+settled fuel across the finite-lifetime Cells and child stream calls.
+The `replay` rows come from separate measurement images. The `stage` rows
+give the child name, input bytes, output bytes and elapsed microseconds
+through wait. The `heap` rows give the Cell name, pages, peak and cumulative
+requested heap bytes, then stdin and stdout microseconds. The frontend
+includes the same counters in its `meter` row. Pipe timings include waiting
+and completion. Do not add them to stage latency or sum separate heap peaks
+as a simultaneous measurement.

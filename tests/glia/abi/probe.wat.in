@@ -1,20 +1,27 @@
-;; Fixture-only component. Bind the core under test to deterministic byte I/O.
+;; Deterministic link and tag probe. Real P3 I/O runs in glia_stage.
 (component
   (core module $io
+    (memory (export "memory") 1)
     (global $writes (export "writes") (mut i32) (i32.const 0))
-    (func (export "read_byte") (result i32) i32.const @READ@)
-    (func (export "write_byte") (param $byte i32) (result i32)
-      local.get $byte i32.const @READ@ i32.ne if unreachable end
+    (func (export "read") (param $ptr i32) (param $len i32) (result i32)
+      local.get $len i32.const 1 i32.ne if unreachable end
+      i32.const @COUNT@ i32.const 1 i32.eq if
+        local.get $ptr i32.const @BYTE@ i32.store8
+      end
+      i32.const @COUNT@)
+    (func (export "write") (param $ptr i32) (param $len i32) (result i32)
+      local.get $len i32.const 1 i32.ne if unreachable end
+      local.get $ptr i32.load8_u i32.const @BYTE@ i32.ne if unreachable end
       global.get $writes i32.const 1 i32.add global.set $writes
       i32.const @WRITE_STATUS@))
   (core instance $io (instantiate $io))
   @CORE@
-  (core instance $app (instantiate $subject (with "glia.command.v1" (instance
-    (export "read_byte" (func $io "read_byte"))
-    (export "write_byte" (func $io "write_byte"))))))
+  (core instance $app (instantiate $subject
+    (with "glia.command.v2" (instance $io))
+    (with "glia.data.v2" (instance $io))))
   (core func $done (canon task.return (result (result))))
   (core module $entry
-    (import "" "glia_main_v1" (func $main (result i32)))
+    (import "" "glia_main_v2" (func $main (result i32)))
     (import "" "done" (func $done (param i32)))
     (import "" "writes" (global $writes (mut i32)))
     (func (export "run")
@@ -22,7 +29,7 @@
       global.get $writes i32.const @EXPECTED_WRITES@ i32.ne if unreachable end
       call $done))
   (core instance $command (instantiate $entry (with "" (instance
-    (export "glia_main_v1" (func $app "glia_main_v1"))
+    (export "glia_main_v2" (func $app "glia_main_v2"))
     (export "writes" (global $io "writes"))
     (export "done" (func $done))))))
   (func $run async (result (result)) (canon lift (core func $command "run") async))

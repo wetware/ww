@@ -1,0 +1,581 @@
+//! Check a source revision once. Syntax and immutable facts live as long as
+//! the result. Solver scratch and tentative refinements never escape.
+use crate::types::{
+    BindingId, Conflict, Constructor, Error, Graph, InstanceId, JoinOperand, Judgment, Origin,
+    Planning, Row, SchemeStats,
+};
+use crate::{parse_file, DiagnosticKind, Expr, Expression, File, Span};
+
+mod arithmetic;
+mod check;
+mod operations;
+mod ordinary;
+use ordinary::Selection;
+mod retention;
+pub mod session;
+pub use arithmetic::{ArithmeticOperand, ArithmeticOperator, ArithmeticStep, ArithmeticSteps};
+pub use operations::{OperationId, OperationUse, Prelude};
+pub use ordinary::{
+    Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
+};
+
+/// Retain the parser diagnostic and the solver's owned conflict record.
+/// Resource failures give no language verdict.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    Parse {
+        revision: u32,
+        diagnostic: crate::Diagnostic,
+    },
+    Entry(Origin),
+    DuplicateOperation(Origin),
+    Unresolved(Origin),
+    /// The callee prefix and its resolved outer constructor at the failed stage.
+    NotCallable {
+        site: Origin,
+        actual: Constructor,
+    },
+    Unsupported(Origin),
+    Mismatch {
+        site: Origin,
+        expected: Constructor,
+        actual: Constructor,
+    },
+    InfiniteType(Origin),
+    Conflict(Conflict),
+    Resource(Error),
+    InvalidHandle,
+}
+
+impl Failure {
+    pub fn is_resource(&self) -> bool {
+        match self {
+            Self::Parse { diagnostic, .. } => matches!(
+                diagnostic.kind,
+                DiagnosticKind::SourceLimit
+                    | DiagnosticKind::TokenLimit
+                    | DiagnosticKind::AllocationFailure
+            ),
+            Self::Resource(_) => true,
+            _ => false,
+        }
+    }
+}
+
+enum Problem {
+    Entry,
+    DuplicateOperation(Origin),
+    UnsupportedType(Origin),
+    Unresolved,
+    NotCallable(Constructor),
+    Unsupported,
+    Solver(Error),
+}
+
+impl From<Error> for Problem {
+    fn from(error: Error) -> Self {
+        Self::Solver(error)
+    }
+}
+
+impl Problem {
+    fn at(self, site: Origin) -> Failure {
+        match self {
+            Self::DuplicateOperation(origin) => Failure::DuplicateOperation(origin),
+            Self::UnsupportedType(origin) => Failure::Unsupported(origin),
+            Self::Entry => Failure::Entry(site),
+            Self::Unresolved => Failure::Unresolved(site),
+            Self::NotCallable(actual) => Failure::NotCallable { site, actual },
+            Self::Unsupported => Failure::Unsupported(site),
+            Self::Solver(Error::Mismatch { expected, actual }) => Failure::Mismatch {
+                site,
+                expected,
+                actual,
+            },
+            Self::Solver(Error::InfiniteType) => Failure::InfiniteType(site),
+            Self::Solver(Error::Conflict(proof)) => Failure::Conflict(proof),
+            Self::Solver(Error::InvalidHandle) => Failure::InvalidHandle,
+            Self::Solver(error) => Failure::Resource(error),
+        }
+    }
+}
+
+/// Physical graph allocations during checking, including nested declarations.
+/// Overlapping intervals must not be summed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Allocation {
+    pub types: usize,
+    pub rows: usize,
+    pub equalities: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parameters {
+    start: usize,
+    len: usize,
+}
+
+impl Parameters {
+    fn range(self) -> std::ops::Range<usize> {
+        self.start..self.start + self.len
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParameterFact {
+    pub ty: crate::types::Ty,
+    /// Unit patterns have no binder. A discard has an ID but is invisible.
+    pub binding: Option<BindingId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingKind {
+    Parameter,
+    Function { parameters: Parameters },
+    Value,
+    Alias(BindingId),
+}
+
+#[derive(Debug)]
+pub struct Binding {
+    pub id: BindingId,
+    /// Binder site, including the underscore for a discard.
+    pub span: Span,
+    /// The preceding visible binding. Discards never extend a scope.
+    pub parent: Option<BindingId>,
+    pub kind: BindingKind,
+    pub allocation: Allocation,
+    top_level: bool,
+}
+
+/// One invocation, including the prefix ending at this argument.
+#[derive(Debug)]
+pub struct Application {
+    pub span: Span,
+    pub callee: Judgment,
+    pub argument: Judgment,
+    pub latent: Row,
+    /// Evaluation includes all earlier stages, this argument and this call.
+    pub result: Judgment,
+    pub effect: JoinOperand,
+}
+
+/// One field as checked, before resolving any later type refinements.
+#[derive(Clone, Copy)]
+pub struct PairField<'a> {
+    pub expr: Expr<'a>,
+    pub judgment: Judgment,
+    pub effect: JoinOperand,
+}
+
+/// Ordered construction of a product. The result occurrence identifies the
+/// logical join even when its physical row is shared with one or both fields.
+pub struct PairConstruction<'a> {
+    pub expr: Expr<'a>,
+    pub span: Span,
+    pub left: PairField<'a>,
+    pub right: PairField<'a>,
+    pub judgment: Judgment,
+    pub effect: JoinOperand,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Fact {
+    pub scope: Option<BindingId>,
+    pub judgment: Judgment,
+    /// Resolve a name occurrence through Graph::instance.
+    pub reference: Option<InstanceId>,
+    // Every argument occurrence belongs to exactly one application stage.
+    stage: Option<usize>,
+    detail: Detail,
+    /// Binding introduced by this local let, even when discarded.
+    pub binding: Option<BindingId>,
+    effect: JoinOperand,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Detail {
+    Ordinary,
+    Atom,
+    NonexpansiveProduct,
+    Literal(Parameters),
+    Perform(usize),
+    Infix(usize),
+}
+
+/// Join construction is independent of capture planning and scheme replay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Retention {
+    /// Keep every binary join when the file contains a purity annotation.
+    #[default]
+    Conservative,
+    /// Also fold shared empty operands in certified closed first-order groups.
+    ClosedFirstOrder,
+}
+
+#[derive(Default)]
+struct Tables {
+    first_binding: usize,
+    ordinary: Vec<ordinary::Registered>,
+    retention_work: u32,
+    operations: Option<operations::Operations>,
+    bindings: Vec<Binding>,
+    facts: Vec<Option<Fact>>,
+    parameters: Vec<ParameterFact>,
+    stages: Vec<Application>,
+    // One index into Graph::joins per binary operator, grouped by expression.
+    infix: Vec<u32>,
+}
+
+pub struct Analysis<'s> {
+    source: &'s str,
+    revision: u32,
+    prelude: Option<Prelude<'s>>,
+    file: File,
+    graph: Graph,
+    entry: BindingId,
+    tables: Tables,
+    stats: SchemeStats,
+}
+
+impl<'s> Analysis<'s> {
+    pub fn source(&self) -> &'s str {
+        self.source
+    }
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+    pub fn entry(&self) -> BindingId {
+        self.entry
+    }
+    pub fn stats(&self) -> SchemeStats {
+        self.stats
+    }
+    /// Work spent classifying definitions, including groups that declined.
+    pub fn retention_work(&self) -> u32 {
+        self.tables.retention_work
+    }
+    pub fn bindings(&self) -> &[Binding] {
+        &self.tables.bindings
+    }
+
+    /// Source-order definitions paired with their exact binding identities.
+    pub fn definitions(&self) -> impl Iterator<Item = (crate::Definition<'_>, &Binding)> {
+        self.file
+            .definitions()
+            .zip(self.tables.bindings.iter().filter(|b| b.top_level))
+    }
+
+    pub fn binding(&self, id: BindingId) -> Option<&Binding> {
+        self.tables.binding(id)
+    }
+
+    /// Formal parameters in source order for an explicit definition or bound literal.
+    pub fn parameters(&self, id: BindingId) -> Option<&[ParameterFact]> {
+        let BindingKind::Function { parameters } = self.binding(id)?.kind else {
+            return None;
+        };
+        Some(&self.tables.parameters[parameters.range()])
+    }
+
+    pub fn literal_parameters(&self, expr: Expr<'_>) -> Option<&[ParameterFact]> {
+        let Detail::Literal(parameters) = self.fact(expr)?.detail else {
+            return None;
+        };
+        Some(&self.tables.parameters[parameters.range()])
+    }
+
+    /// Pair each argument occurrence with its stage. Nested calls can append
+    /// stages between two arguments of this expression.
+    pub fn stages<'a>(
+        &'a self,
+        expr: Expr<'a>,
+    ) -> Option<impl ExactSizeIterator<Item = (Expr<'a>, &'a Application)> + DoubleEndedIterator>
+    {
+        self.fact(expr)?;
+        self.tables.stages(expr)
+    }
+
+    pub fn stage_count(&self) -> usize {
+        self.tables.stages.len()
+    }
+
+    /// Constant-time, allocation-free access to a pair in this analysis.
+    /// A surrounding group has no construction of its own.
+    pub fn pair<'a>(&'a self, expr: Expr<'a>) -> Option<PairConstruction<'a>> {
+        self.tables.pair(expr, self.fact(expr)?)
+    }
+
+    /// Reject expressions borrowed from another parse, even at identical spans.
+    pub fn fact(&self, expr: Expr<'_>) -> Option<&Fact> {
+        if !self.file.owns(expr) {
+            return None;
+        }
+        self.tables.facts[expr.index()].as_ref()
+    }
+}
+
+// Called only after checking ownership of the parent expression.
+impl Tables {
+    fn stages<'a>(
+        &'a self,
+        expr: Expr<'a>,
+    ) -> Option<impl ExactSizeIterator<Item = (Expr<'a>, &'a Application)> + DoubleEndedIterator>
+    {
+        let Expression::Apply(_, args) = expr.kind() else {
+            return None;
+        };
+        Some(args.iter().map(move |arg| {
+            let index = self.facts[arg.index()].as_ref().unwrap().stage.unwrap();
+            (arg, &self.stages[index])
+        }))
+    }
+
+    fn pair<'a>(&self, expr: Expr<'a>, parent: &Fact) -> Option<PairConstruction<'a>> {
+        let Expression::Pair(left, right) = expr.kind() else {
+            return None;
+        };
+        let field = |expr: Expr<'a>| {
+            let fact = self.facts[expr.index()]?;
+            Some(PairField {
+                expr,
+                judgment: fact.judgment,
+                effect: fact.effect,
+            })
+        };
+        Some(PairConstruction {
+            expr,
+            span: expr.span(),
+            left: field(left)?,
+            right: field(right)?,
+            judgment: parent.judgment,
+            effect: parent.effect,
+        })
+    }
+}
+
+/// Check a command using the default graph and planner. Parsing has its own
+/// byte and token limits. The caller supplies one allowance for all inference.
+pub fn analyze<'s>(
+    source: &'s str,
+    revision: u32,
+    work: &mut u32,
+) -> Result<Analysis<'s>, Failure> {
+    run(
+        source,
+        revision,
+        work,
+        None,
+        None,
+        Selection::Empty,
+        Retention::Conservative,
+    )
+}
+
+/// Use the same source checker with an explicitly selected capture planner.
+pub fn analyze_with_planning<'s>(
+    source: &'s str,
+    revision: u32,
+    work: &mut u32,
+    planning: Planning,
+) -> Result<Analysis<'s>, Failure> {
+    run(
+        source,
+        revision,
+        work,
+        Some(planning),
+        None,
+        Selection::Empty,
+        Retention::Conservative,
+    )
+}
+
+/// Check against caller-selected operation signatures using the default planner.
+pub fn analyze_with_prelude<'s>(
+    source: &'s str,
+    revision: u32,
+    prelude: Prelude<'s>,
+    work: &mut u32,
+) -> Result<Analysis<'s>, Failure> {
+    run(
+        source,
+        revision,
+        work,
+        None,
+        Some(prelude),
+        Selection::Empty,
+        Retention::Conservative,
+    )
+}
+
+/// Use the same prelude and checker with an explicit planner.
+pub fn analyze_with_prelude_and_planning<'s>(
+    source: &'s str,
+    revision: u32,
+    prelude: Prelude<'s>,
+    work: &mut u32,
+    planning: Planning,
+) -> Result<Analysis<'s>, Failure> {
+    run(
+        source,
+        revision,
+        work,
+        Some(planning),
+        Some(prelude),
+        Selection::Empty,
+        Retention::Conservative,
+    )
+}
+
+/// Check one complete command with explicit join construction and capture planning.
+/// The optional prelude supplies operation signatures only.
+pub fn analyze_with_retention<'s>(
+    source: &'s str,
+    revision: u32,
+    prelude: Option<Prelude<'s>>,
+    work: &mut u32,
+    planning: Planning,
+    retention: Retention,
+) -> Result<Analysis<'s>, Failure> {
+    run(
+        source,
+        revision,
+        work,
+        Some(planning),
+        prelude,
+        Selection::Empty,
+        retention,
+    )
+}
+
+/// Select up to two ordinary Pair projections, independently of operation
+/// signatures. Repeated fields, duplicate declaration sites and reversed
+/// spans are invalid caller input and return `Failure::InvalidHandle`.
+pub fn analyze_with_projections<'s>(
+    source: &'s str,
+    revision: u32,
+    prelude: Option<Prelude<'s>>,
+    projections: &[ProjectionDeclaration],
+    work: &mut u32,
+    planning: Planning,
+    retention: Retention,
+) -> Result<Analysis<'s>, Failure> {
+    run(
+        source,
+        revision,
+        work,
+        Some(planning),
+        prelude,
+        Selection::Projections(projections),
+        retention,
+    )
+}
+
+/// Select up to five ordinary bootstrap declarations independently of
+/// operations. No declarations are implicit. Duplicate kinds, duplicate
+/// sites and reversed spans return Failure::InvalidHandle.
+pub fn analyze_with_ordinary<'s>(
+    source: &'s str,
+    revision: u32,
+    prelude: Option<Prelude<'s>>,
+    ordinary: &[OrdinaryDeclaration],
+    work: &mut u32,
+    planning: Planning,
+    retention: Retention,
+) -> Result<Analysis<'s>, Failure> {
+    run(
+        source,
+        revision,
+        work,
+        Some(planning),
+        prelude,
+        Selection::Ordinary(ordinary),
+        retention,
+    )
+}
+
+fn run<'s>(
+    source: &'s str,
+    revision: u32,
+    work: &mut u32,
+    planning: Option<Planning>,
+    prelude: Option<Prelude<'s>>,
+    selection: Selection<'_>,
+    retention: Retention,
+) -> Result<Analysis<'s>, Failure> {
+    let file = parse_file(source).map_err(|diagnostic| Failure::Parse {
+        revision,
+        diagnostic,
+    })?;
+    let declarations = prelude
+        .map(|p| {
+            crate::parse_prelude(p.source)
+                .map(|ops| (p.revision, ops))
+                .map_err(|diagnostic| Failure::Parse {
+                    revision: p.revision,
+                    diagnostic,
+                })
+        })
+        .transpose()?;
+    let mut graph = Graph::default();
+    let mut span = 0..source.len();
+    let checked = (|| {
+        let mut tx = match planning {
+            Some(policy) => graph.begin_with_planning(work, policy)?,
+            None => graph.begin(work)?,
+        };
+        let result = check::command(
+            &mut tx,
+            &file,
+            source,
+            revision,
+            &mut span,
+            check::Declarations {
+                operations: declarations,
+                selection,
+            },
+            retention,
+        )?;
+        let stats = tx.scheme_stats();
+        tx.commit()?;
+        Ok((result, stats))
+    })();
+    let ((entry, tables), stats) = checked.map_err(|problem: Problem| {
+        problem.at(Origin {
+            source: revision,
+            span,
+        })
+    })?;
+    Ok(Analysis {
+        source,
+        revision,
+        prelude,
+        file,
+        graph,
+        entry,
+        tables,
+        stats,
+    })
+}
+
+#[cfg(test)]
+mod arithmetic_tests;
+#[cfg(test)]
+#[path = "ir/external_tests.rs"]
+mod external_tests;
+#[cfg(test)]
+mod ordinary_tests;
+#[cfg(test)]
+mod pair_tests;
+#[cfg(test)]
+mod projection_tests;
+#[cfg(test)]
+mod purity_tests;
+#[cfg(test)]
+mod retention_faults;
