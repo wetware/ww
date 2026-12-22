@@ -14,6 +14,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   repeat. Healthy owners have no time limit. Stock
   discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
 
+- Retain an interrupted command spawn until its reply or deadline. Report
+  unconfirmed cleanup when the caller cannot verify termination through
+  the owning Process ([#1152](https://github.com/wetware/ww/issues/1152)).
+
+- Share exact component checks, process ownership and command I/O between
+  delegated Executors and the authenticated user session. Public `ww run`
+  admission remains unchanged ([#1152](https://github.com/wetware/ww/issues/1152)).
+
 - Add explicit Host ownership of interface-bound IPv4 multicast Topics on
   Linux and macOS. Each generation owns separate receive and transmit
   sockets. Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
