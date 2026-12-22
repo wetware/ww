@@ -78,6 +78,20 @@ owner-policy:
 		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) \
 		$(P3_SYSTEM_CLOCK) $(P3_INSECURE_SEED) $(P3_TRANSPORT)
 
+# Pair only this opt-in owner policy with the source issuer.
+.PHONY: glia-source-policy
+glia-source-policy:
+	$(P3_BUILD) \
+		--name glia-source-policy \
+		--manifest std/owner-policy/Cargo.toml \
+		--package owner-policy --features glia-source \
+		--artifact owner_policy \
+		--target-dir $(P3_TARGET_DIR) \
+		--output target/glia/source-policy.wasm \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) \
+		$(P3_SYSTEM_CLOCK) $(P3_INSECURE_SEED) $(P3_TRANSPORT)
+
 kernel:
 	$(P3_BUILD) \
 		--name kernel \
