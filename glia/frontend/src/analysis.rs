@@ -12,6 +12,7 @@ mod operations;
 mod ordinary;
 use ordinary::Selection;
 mod retention;
+pub mod session;
 pub use arithmetic::{ArithmeticOperand, ArithmeticOperator, ArithmeticStep, ArithmeticSteps};
 pub use operations::{OperationId, OperationUse, Prelude};
 pub use ordinary::{
@@ -214,6 +215,7 @@ pub enum Retention {
 
 #[derive(Default)]
 struct Tables {
+    first_binding: usize,
     ordinary: Vec<ordinary::Registered>,
     retention_work: u32,
     operations: Option<operations::Operations>,
@@ -297,13 +299,7 @@ impl<'s> Analysis<'s> {
     ) -> Option<impl ExactSizeIterator<Item = (Expr<'a>, &'a Application)> + DoubleEndedIterator>
     {
         self.fact(expr)?;
-        let Expression::Apply(_, args) = expr.kind() else {
-            return None;
-        };
-        Some(args.iter().map(move |arg| {
-            let index = self.fact(arg).unwrap().stage.unwrap();
-            (arg, &self.tables.stages[index])
-        }))
+        self.tables.stages(expr)
     }
 
     pub fn stage_count(&self) -> usize {
@@ -313,12 +309,40 @@ impl<'s> Analysis<'s> {
     /// Constant-time, allocation-free access to a pair in this analysis.
     /// A surrounding group has no construction of its own.
     pub fn pair<'a>(&'a self, expr: Expr<'a>) -> Option<PairConstruction<'a>> {
-        let parent = self.fact(expr)?;
+        self.tables.pair(expr, self.fact(expr)?)
+    }
+
+    /// Reject expressions borrowed from another parse, even at identical spans.
+    pub fn fact(&self, expr: Expr<'_>) -> Option<&Fact> {
+        if !self.file.owns(expr) {
+            return None;
+        }
+        self.tables.facts[expr.index()].as_ref()
+    }
+}
+
+// Called only after checking ownership of the parent expression.
+impl Tables {
+    fn stages<'a>(
+        &'a self,
+        expr: Expr<'a>,
+    ) -> Option<impl ExactSizeIterator<Item = (Expr<'a>, &'a Application)> + DoubleEndedIterator>
+    {
+        let Expression::Apply(_, args) = expr.kind() else {
+            return None;
+        };
+        Some(args.iter().map(move |arg| {
+            let index = self.facts[arg.index()].as_ref().unwrap().stage.unwrap();
+            (arg, &self.stages[index])
+        }))
+    }
+
+    fn pair<'a>(&self, expr: Expr<'a>, parent: &Fact) -> Option<PairConstruction<'a>> {
         let Expression::Pair(left, right) = expr.kind() else {
             return None;
         };
-        let field = |expr| {
-            let fact = self.fact(expr)?;
+        let field = |expr: Expr<'a>| {
+            let fact = self.facts[expr.index()]?;
             Some(PairField {
                 expr,
                 judgment: fact.judgment,
@@ -333,14 +357,6 @@ impl<'s> Analysis<'s> {
             judgment: parent.judgment,
             effect: parent.effect,
         })
-    }
-
-    /// Reject expressions borrowed from another parse, even at identical spans.
-    pub fn fact(&self, expr: Expr<'_>) -> Option<&Fact> {
-        if !self.file.owns(expr) {
-            return None;
-        }
-        self.tables.facts[expr.index()].as_ref()
     }
 }
 

@@ -1,6 +1,7 @@
 use super::{compile, faults, profile::*};
 
-const SOURCES: [&[u8]; 2] = [
+const SOURCES: [&[u8]; 3] = [
+    ECHO.as_bytes(),
     include_bytes!("../../frontend/tests/fixtures/specialize/initialize.glia"),
     include_bytes!("../../frontend/tests/fixtures/emission/arithmetic.glia"),
 ];
@@ -118,7 +119,6 @@ fn diagnostics_keep_command_and_prelude_revisions_separate() {
             "let main () = let _ = Pair::first (1, 2) in ()",
             "check Unsupported 22..33",
         ),
-        (ECHO, "specialization Unsupported 16..28"),
     ] {
         let diagnostic = compile(src.as_bytes(), &mut { WORK }, PLAN, EMIT).unwrap_err();
         assert_eq!(

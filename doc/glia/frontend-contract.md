@@ -169,13 +169,27 @@ explicit actions and suppress repeated or composition-related submission.
 
 ## Persistent typed environment (#866/#871)
 
-The frontend accepts a phrase plus a session's current typed environment.
-On success it returns checked IR, the inferred type and effects, and proposed
-changes to bindings and constraints. The IR identifies resolved bindings,
-captured variables, calls and declared operations, with source spans for
-diagnostics. An environment entry distinguishes quantified variables from
-shared monomorphic type and effect variables. Freshen only quantified variables
-at use. The next prompt must see constraints fixed by prior successful phrases.
+The [source checker](../../glia/frontend/src/analysis/session.rs) accepts one
+parsed definition or expression per submission. It lends inferred types,
+effects and binding identities to the admission callback. A future checked IR
+consumer must retain resolved bindings, captures, calls, declared operations
+and revision-qualified source sites before returning.
+
+Keep one `glia_frontend::analysis::session::Session<V>` per shell session.
+Use `Session::default()` and pass the same submission's `parsed()` and
+`ticket().revision()` to `prepare`, followed by the remaining work allowance
+and admission callback. Keep the immutable source with the submission.
+The checker borrows the parsed owner, including its arena, without parsing
+again. The caller must enforce ticket ownership. Revision numbers increase
+within that session and remain consumed after rejection or cancellation.
+An exact-budget retry needs a fresh revision.
+
+The command and phrase paths share declaration checking, expression tasks
+and scheme replay. A phrase needs no entry point. Its `main` is ordinary.
+The initial session profile selects no external declarations or operations.
+The graph retains all binary joins because later prompts can add constraints.
+Only quantified type and effect variables freshen at use. A partial application
+keeps its weak identities through aliases and captured references.
 
 The session owns evaluated values, closure environments and live capability or
 process handles. Checked IR refers to bindings by identity. A successful
@@ -203,9 +217,73 @@ evaluation failure because a value may have escaped. Never replay effects.
 Publish a new name and value together only on successful evaluation.
 Graph membership alone does not make a binding visible.
 
-The transaction boundary is internal. Persistent lexical lookup, phrase
-IR admission and session publication still require integration. Command
-checking continues to use `commit` with no additional admission work.
+**Observation and publication.** The callback receives `&Checked<V>` and
+the remaining work counter. `binding` and `fact` describe this submission.
+`published` checks the full ID of an earlier binding and returns its name,
+formal identities and opaque value handle. `Graph::initializer` supplies the
+original judgment, binder origin and immediate alias target. Use the
+instance ID on each reference to inspect the specific use. The callback
+must copy data needed after admission. Neither the syntax nor temporary
+fact tables become session storage.
+
+`Rejected::Check` carries a checker failure, including resource exhaustion.
+`Rejected::Admission` carries the consumer's rejection. On success
+`begin_evaluation` returns the admitted output and an exclusive
+`Evaluation`. Call `publish(value)` only when a named initializer succeeds.
+It installs both reserved slots without allocation. Drop the evaluation on
+failure or interruption. Expressions and discarded definitions publish
+nothing. A forgotten guard blocks further preparation in that session.
+
+**Current names.** Resolve parameters and local definitions before entering
+the published scope. Verify its head by full binding ID. Try the newest
+publication first. The session keeps up to 64 directory positions sorted
+by spelling length and then by exact bytes. Each position points to the
+latest publication of one of the first 64 distinct spellings. Directory
+positions skip locals and failed evaluations. Read the full graph ID
+from the selected entry.
+
+A new spelling fills a free slot. A shadow replaces the position for
+an indexed spelling, even when full. No spelling is evicted. Before
+saturation, a miss proves absence. At saturation, a miss resumes the
+reverse lexical walk after the newest entry. Repeated fallback can still
+cost quadratic cumulative work. Earlier closures, aliases and published
+value lookups continue to use their original full IDs.
+
+**Charging and rollback.** Charge one unit per visited lexical link, one
+per index search, one per probe and the spelling length for each equal-length
+comparison. Plan the update before admission. Charge 64 units to initialize
+the first publication, one per shifted position and one for the final
+position write. These charges survive rejection or cancellation. The
+exclusive guard keeps the plan valid. Only successful value publication
+applies it. The inline index needs no heap allocation.
+
+**Bounds.** The directory keeps shadowed entries for earlier uses. Its aggregate
+spelling limit is `MAX_NAME_BYTES` (one source buffer). Graph limits bound
+the number of definitions and formal parameters. The caller budgets
+runtime payloads, IR and source history separately. Graph allocations can
+grow after expression checks and failed evaluations. Rollback restores
+logical contents and can leave reusable vector capacity. Closing the
+session releases these allocations.
+
+**Native session measurements ([#1226](https://github.com/wetware/ww/issues/1226)).**
+Checking and publishing `let x = 21` and `let double x = x * 2`, then checking
+`double x`, cost 185 work units with the index and 114 with the reverse walk.
+After those two definitions, 2,046 submissions of `let x = double x` cost
+112,527 units with the index and 2,190,240 with the walk. Publishing 2,046
+distinct ascending names instead cost 148,423 and 36,828 units respectively.
+The index added 272 inline bytes to `Session<u32>` on arm64 macOS.
+
+The native scalar evaluator at `5ff9afeb` reached the same limits with both
+lookup strategies. After the two definitions, 4,094 short expressions or
+fuel failures fit before the start limit. Retained code filled after 2,046
+additional small definitions. Expressions with six nested calls reached
+`RowLimit` after 3,449 successes. The session remained usable after 4,096
+rejections or pre-start cancellations. These limits depend on the workload.
+Graph reclamation remains deferred. Even a failed evaluation can leave
+committed refinements reachable from an earlier binding.
+
+The command frontend still uses `commit` with no additional admission work.
+Installed execution and the production phrase IR adapter remain separate.
 
 In `later/session-partial.glia`, one phrase fixes a partial application at
 unit. The next phrase rejects its i32 use. In `later/session-check-failure.glia`,

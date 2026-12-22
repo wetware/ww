@@ -58,9 +58,18 @@ enum Task<'f> {
     },
 }
 
+enum Context<'a, 'f> {
+    Command(&'a str),
+    Phrase {
+        previous: super::session::History<'a>,
+        // Borrow spellings from the parsed binders. Never slice a different revision.
+        names: Vec<&'f str>,
+    },
+}
+
 struct Checker<'a, 'f, 'g> {
     tx: &'a mut Transaction<'g>,
-    source: &'a str,
+    context: Context<'a, 'f>,
     revision: u32,
     span: &'a mut Span,
     empty: Row,
@@ -97,7 +106,40 @@ pub(super) fn command(
         Vec::new()
     };
     let retention_work = before - tx.remaining();
-    let count = file.expression_count();
+    let mut checker = start(
+        tx,
+        Context::Command(source),
+        file.expression_count(),
+        revision,
+        span,
+        declarations.selection,
+    )?;
+    checker.tables.operations = operations;
+    checker.tables.retention_work = retention_work;
+    for (index, def) in file.definitions().enumerate() {
+        // Drain the entire RHS, including nested tasks, under one decision.
+        checker.joins = if !file.arena.has_pure {
+            Joins::Ordinary
+        } else if def.pure.is_none() && closed.get(index) == Some(&true) {
+            Joins::SharedEmpty
+        } else {
+            Joins::Binary
+        };
+        checker.define(def, checker.top, None)?;
+        checker.drain()?;
+    }
+    *checker.span = source.len()..source.len();
+    Ok((checker.entry.ok_or(Problem::Entry)?, checker.tables))
+}
+
+fn start<'a, 'f, 'g>(
+    tx: &'a mut Transaction<'g>,
+    context: Context<'a, 'f>,
+    count: usize,
+    revision: u32,
+    span: &'a mut Span,
+    selection: super::Selection<'_>,
+) -> Result<Checker<'a, 'f, 'g>> {
     tx.charge(count)?;
     let mut facts = Vec::new();
     facts
@@ -111,10 +153,15 @@ pub(super) fn command(
             span: 0..0,
         },
     )?;
-    let ordinary = declarations.selection.install(tx, empty)?;
-    let mut checker = Checker {
+    let ordinary = selection.install(tx, empty)?;
+    let first_binding = tx.binding_count();
+    let top = match &context {
+        Context::Command(_) => None,
+        Context::Phrase { previous, .. } => previous.head(),
+    };
+    Ok(Checker {
         tx,
-        source,
+        context,
         revision,
         span,
         empty,
@@ -122,31 +169,43 @@ pub(super) fn command(
         tasks: Vec::new(),
         tables: Tables {
             facts,
+            first_binding,
             ordinary,
-            retention_work,
-            operations,
             ..Tables::default()
         },
-        top: None,
+        top,
         entry: None,
-    };
-    for (index, def) in file.definitions().enumerate() {
-        // Drain the entire RHS, including nested tasks, under one decision.
-        checker.joins = if !file.arena.has_pure {
-            Joins::Ordinary
-        } else if def.pure.is_none() && closed.get(index) == Some(&true) {
-            Joins::SharedEmpty
-        } else {
-            Joins::Binary
-        };
-        checker.define(def, checker.top, None)?;
-        while let Some(task) = checker.tasks.pop() {
-            checker.tx.charge(1)?;
-            checker.step(task)?;
-        }
+    })
+}
+
+pub(super) fn phrase(
+    tx: &mut Transaction<'_>,
+    parsed: &crate::ParsedPhrase,
+    revision: u32,
+    span: &mut Span,
+    previous: super::session::History<'_>,
+) -> Result<Tables> {
+    // A later submission can introduce a pin. Keep binary joins from the start.
+    let mut checker = start(
+        tx,
+        Context::Phrase {
+            previous,
+            names: Vec::new(),
+        },
+        parsed.expression_count(),
+        revision,
+        span,
+        super::Selection::Empty,
+    )?;
+    match parsed.root() {
+        crate::Phrase::Definition(def) => checker.define(def, checker.top, None)?,
+        crate::Phrase::Expression(expr) => push(
+            &mut checker.tasks,
+            Task::Eval(expr, checker.top, Position::Ordinary),
+        )?,
     }
-    *checker.span = source.len()..source.len();
-    Ok((checker.entry.ok_or(Problem::Entry)?, checker.tables))
+    checker.drain()?;
+    Ok(checker.tables)
 }
 
 impl Fact {
@@ -177,6 +236,14 @@ impl Fact {
 }
 
 impl<'f> Checker<'_, 'f, '_> {
+    fn drain(&mut self) -> Result<()> {
+        while let Some(task) = self.tasks.pop() {
+            self.tx.charge(1)?;
+            self.step(task)?;
+        }
+        Ok(())
+    }
+
     fn origin(&self, span: Span) -> Origin {
         Origin {
             source: self.revision,
@@ -195,14 +262,18 @@ impl<'f> Checker<'_, 'f, '_> {
     fn record(
         &mut self,
         id: BindingId,
-        span: Span,
+        binder: &'f crate::Binder,
         parent: Scope,
         kind: BindingKind,
         top_level: bool,
         start: Allocation,
     ) -> Result<()> {
-        if id.index as usize != self.tables.ordinary.len() + self.tables.bindings.len() {
+        if id.index as usize != self.tables.first_binding + self.tables.bindings.len() {
             return Err(Error::InvalidHandle.into());
+        }
+        if let Context::Phrase { names, .. } = &mut self.context {
+            self.tx.charge(1)?;
+            push(names, binder.value.as_deref().unwrap_or_default())?;
         }
         let end = self.allocated();
         let allocation = Allocation {
@@ -214,7 +285,7 @@ impl<'f> Checker<'_, 'f, '_> {
             &mut self.tables.bindings,
             Binding {
                 id,
-                span,
+                span: binder.span.clone(),
                 parent,
                 kind,
                 top_level,
@@ -226,8 +297,20 @@ impl<'f> Checker<'_, 'f, '_> {
 
     fn lookup(&mut self, mut scope: Scope, name: &str) -> Result<BindingId> {
         while let Some(id) = scope {
-            let b = self.tables.binding(id).ok_or(Error::InvalidHandle)?;
-            let candidate = &self.source[b.span.clone()];
+            let Some(binding) = self.tables.binding(id) else {
+                let Context::Phrase { previous, .. } = &self.context else {
+                    return Err(Error::InvalidHandle.into());
+                };
+                return previous
+                    .lookup(self.tx, id, name)?
+                    .ok_or(Problem::Unresolved);
+            };
+            let candidate = match &self.context {
+                Context::Command(source) => &source[binding.span.clone()],
+                Context::Phrase { names, .. } => {
+                    names[id.index as usize - self.tables.first_binding]
+                }
+            };
             // Charge the link even on a length mismatch, then bound byte comparisons.
             self.tx.charge(1)?;
             if candidate.len() == name.len() {
@@ -236,12 +319,12 @@ impl<'f> Checker<'_, 'f, '_> {
                     return Ok(id);
                 }
             }
-            scope = b.parent;
+            scope = binding.parent;
         }
         Err(Problem::Unresolved)
     }
 
-    fn parameters(&mut self, params: &[Parameter], scope: &mut Scope) -> Result<Parameters> {
+    fn parameters(&mut self, params: &'f [Parameter], scope: &mut Scope) -> Result<Parameters> {
         let start = self.tables.parameters.len();
         for param in params {
             // The enclosing mark includes every parameter. Each parameter
@@ -264,14 +347,7 @@ impl<'f> Checker<'_, 'f, '_> {
                         },
                         self.origin(binder.span.clone()),
                     )?;
-                    self.record(
-                        id,
-                        binder.span.clone(),
-                        *scope,
-                        BindingKind::Parameter,
-                        false,
-                        before,
-                    )?;
+                    self.record(id, binder, *scope, BindingKind::Parameter, false, before)?;
                     if binder.value.is_some() {
                         *scope = Some(id);
                     }
@@ -315,7 +391,10 @@ impl<'f> Checker<'_, 'f, '_> {
     ) -> Result<()> {
         *self.span = def.binder.span.clone();
         let start = self.allocated();
-        if local.is_none() && def.binder.value.as_deref() == Some("main") {
+        if matches!(self.context, Context::Command(_))
+            && local.is_none()
+            && def.binder.value.as_deref() == Some("main")
+        {
             if self.entry.is_some() {
                 return Err(Problem::Unsupported);
             }
@@ -373,7 +452,9 @@ impl<'f> Checker<'_, 'f, '_> {
         local: Option<(Expr<'f>, Expr<'f>)>,
     ) -> Result<()> {
         let body = self.fact(def.body);
-        let entry = local.is_none() && def.binder.value.as_deref() == Some("main");
+        let entry = matches!(self.context, Context::Command(_))
+            && local.is_none()
+            && def.binder.value.as_deref() == Some("main");
         let site = self.origin(def.binder.span.clone());
         *self.span = def.body.span();
         let (id, kind, effect) = match rhs {
@@ -420,14 +501,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 (id, BindingKind::Alias(target), body.effect)
             }
         };
-        self.record(
-            id,
-            def.binder.span.clone(),
-            scope,
-            kind,
-            local.is_none(),
-            start,
-        )?;
+        self.record(id, def.binder, scope, kind, local.is_none(), start)?;
         let next = if def.binder.value.is_some() {
             Some(id)
         } else {

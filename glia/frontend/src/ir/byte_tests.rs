@@ -380,23 +380,28 @@ fn profiles_are_distinct_even_with_identical_source_spelling() {
                 Err(Failure::Unsupported(_))
             ));
         }
-        // A registered reference in a dormant body or unused alias must
-        // still stop the scalar planner before it can index an external ID.
-        for src in [
-            ECHO,
-            GREETING,
-            "let f = (Option::fold) let g = f let main () = ()",
-            "let unused b = perform IO::write_byte b let main () = ()",
-            "let main () = let _ = perform IO::read_byte () in ()",
-        ] {
+        // A dormant read requires no executable body or input authority.
+        let dormant = "let unused () = perform IO::read_byte () let main () = ()";
+        let a = check(dormant, planner, &mut 4096);
+        let ir = Program::build(&a, &mut 4096).unwrap();
+        specialize::Plan::build(&ir, &mut 4096, specialize::Limits::default()).unwrap();
+
+        // Reverse conversion remains unsupported even through an unused alias.
+        {
+            let src = "let f = Byte::to_i32 let g = f let main () = ()";
+            let rejected = "Byte::to_i32";
             let a = check(src, planner, &mut 4096);
             let ir = Program::build(&a, &mut 4096).unwrap();
-            let site = ir.node(ir.first_byte.unwrap()).span.clone();
+            let build = |mut work| {
+                specialize::Plan::build(&ir, &mut work, specialize::Limits::default()).err()
+            };
+            assert_eq!(build(0), Some(specialize::Failure::WorkLimit));
+            let start = src.find(rejected).unwrap();
             assert_eq!(
-                specialize::Plan::build(&ir, &mut 0, specialize::Limits::default()).err(),
+                build(4096),
                 Some(specialize::Failure::Unsupported(Origin {
                     source: 1,
-                    span: site
+                    span: start..start + rejected.len(),
                 }))
             );
         }

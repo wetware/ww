@@ -87,6 +87,7 @@ fn events(plan: &Plan<'_>) -> Vec<Event> {
     plan.ops
         .iter()
         .map(|&action| match action {
+            Action::Byte(_) => panic!("unexpected byte action"),
             Action::Declare(def) => Event::Declare(def.span.start),
             Action::Bind(def, repr) => Event::Bind(def.span.start, repr),
             Action::Value(node, repr) => Event::Value(node.span.start, repr),
@@ -200,6 +201,7 @@ fn execute(
     };
     for i in range {
         match plan.ops[i] {
+            Action::Byte(_) => panic!("unexpected byte action"),
             Action::Declare(_) => {}
             Action::SaveLeft(node) => {
                 let left = top.take().ok_or("missing left")?.scalar();
