@@ -160,6 +160,35 @@ The caller must retire the generation on interface or address replacement.
 See [qualification and lifecycle](../tests/fixtures/topic/multicast.md).
 Stock PID0 does not open a membership.
 
+### Interface generations
+
+[`InterfaceManager`](../src/host/interfaces.rs) accepts injected observations
+on one executor `LocalSet`. The [platform observer](interface-observation.md)
+can drive it explicitly. Stock discovery remains inactive.
+Use one manager per epoch. Keep the `Observer` handle for the lifetime of
+the subscription. Subscribe before starting a scan. Drain pending changes
+before submitting a complete snapshot. A concurrent change, a newer scan
+or a superseded observer makes the earlier result stale.
+
+Supply every IPv4 assignment, including addresses on ineligible links.
+Distinct local addresses can share a prefix. Conflicting assignments of
+the same local address make that source unavailable. The manager preserves
+a healthy binding indefinitely. Otherwise it selects the lowest eligible
+address per index and admits new owners in index order up to capacity.
+
+Report a known discontinuity immediately, even when a replacement has the
+same index and address. A rescan alone preserves existing owners. Confirmed
+loss of continuity, observer failure or snapshot overflow retires all owners.
+The platform observer must distinguish a request to rescan from actual loss.
+
+Each owner future must check liveness before exposing resources, respond to
+cancellation and join its work before returning. Use a generation child
+token for a pending [scoped TCP attempt](scoped-tcp.md). Cancellation never
+targets admitted connections. Poll `next_exit` alongside observations and
+rescan after a worker exits. The manager charges starting and retiring
+workers against the same limit until joined. Dropping the manager requests
+cancellation. Await `shutdown` for deterministic cleanup.
+
 ### Publication
 
 `Publisher.publish(msg :Data) -> ()` acknowledges admission only. A Topic
@@ -399,6 +428,12 @@ PID0's root Runtime. Stock PID0 registers `general` and inherits both Host
 fuel limits. The [test PID0 and Rust policy](../tests/fixtures/policy-cell/README.md#test-pid0-capability-graph)
 also exercise an image-only ceiling through the reserved user Terminal.
 
+A general Runtime permits all three [load inputs](api/wasm-guest.md#runtime)
+through one method grant. The stock Host supplies its Kubo client to PID0
+and to each general Runtime. Holders can cause bounded retrieval of known
+immutable content outside the deployment. Use an image-bound Executor when
+a user must run only one approved image. Withhold Runtime from that user.
+
 Only the trusted policy receives the offer in [system.capnp](../capnp/system.capnp).
 Keep the offer private. A policy can retain or wrap issued capabilities.
 The Host activates all staged grants for the winning decision and cannot
@@ -633,7 +668,7 @@ See the [Executor wire contract](api/wasm-guest.md#executor).
 Cells do not receive an explicit filesystem capability over the membrane.
 Filesystem substrate is fixed by the trusted execution context:
 
-- an Executor created from `Runtime.load(wasm bytes)` has a private empty
+- an Executor created from `Runtime.load(executable)` has a private empty
   read-only root because those bytes have no associated FHS image;
 - an image-backed cell retains its actual `CidTree`-rooted read-only image;
 - each process has a separate writable `/tmp`, removed with that process and

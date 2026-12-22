@@ -344,6 +344,41 @@ jobs:
       if: github.event_name != 'workflow_dispatch'
       run: make test-guest-session-cancel
 
+    - name: Test Runtime wire contract and pipelined execution
+      if: github.event_name != 'workflow_dispatch'
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$RUNNER_TEMP/runtime-abi.log"
+        cargo test --locked -p ww --lib -- launcher::compat_tests::runtime:: \
+          launcher::content_tests:: launcher::ownership_tests::content:: \
+          --test-threads=2 --format pretty --color never | tee "$log"
+        cargo test --locked -p cell --lib image::selection::tests::executable_ -- \
+          --test-threads=2 --format pretty --color never | tee -a "$log"
+        for case_name in \
+          guest_pipelines_spawn_for_all_inputs \
+          only_verified_absence_is_missing \
+          standalone_runtime_rejects_bad_bytecode_and_unprovisioned_retrieval \
+          native_and_guest_agree_on_runtime_id \
+          method_guards_follow_executors \
+          rejects_malformed_inputs_before_retrieval \
+          rejects_inconsistent_or_uninitialized_outcomes
+        do
+          grep -Fxq "test launcher::compat_tests::runtime::$case_name ... ok" "$log"
+        done
+        for case_name in \
+          launcher::content_tests::verified_content_preserves_identity_and_pipeline_outcomes \
+          launcher::ownership_tests::content::concurrent_loads_share_code_but_keep_owner_and_fuel \
+          launcher::ownership_tests::content::overlapping_cold_loads_publish_one_executor_per_shared_grant \
+          launcher::ownership_tests::content::retirement_cancels_compilation_wait_and_breaks_pipeline \
+          launcher::ownership_tests::content::cancellation_and_retirement_release_retrieval_permits \
+          image::selection::tests::executable_directory_and_absence_require_verified_edges \
+          image::selection::tests::executable_raw_supports_exact_component_limit_and_canonical_identity \
+          image::selection::tests::executable_assembles_only_verified_chunks_under_component_limit
+        do
+          grep -Fxq "test $case_name ... ok" "$log"
+        done
+
     - name: Test recursive attenuation through real Wasm
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
       shell: bash
@@ -358,14 +393,15 @@ jobs:
           --exact "$case_name" --format pretty --color never | tee "$log"
         grep -Fxq "test $case_name ... ok" "$log"
 
-    - name: Test scoped TCP and ordinary dialing on loopback
+    - name: Test interface generations, scoped TCP and ordinary dialing
       if: github.event_name != 'workflow_dispatch'
       shell: bash
       run: |
         set -euo pipefail
         log="$RUNNER_TEMP/scoped-tcp.log"
-        cargo test --locked -p ww --lib host::scoped_tcp:: -- \
+        cargo test --locked -p ww --lib -- host::interfaces:: host::scoped_tcp:: \
           --test-threads=2 --format pretty --color never | tee "$log"
+        grep -Fxq 'test host::interfaces::tests::loss_and_overflow_discard_continuity_even_for_equal_snapshots ... ok' "$log"
         grep -Fxq 'test host::scoped_tcp::tests::scoped_failure_does_not_drain_an_ordinary_stream_to_the_same_peer ... ok' "$log"
 
     - name: Test production and experimental Topic bindings and ordinary Cells
@@ -396,6 +432,9 @@ jobs:
           production::fanout_and_overload \
           production::grants_and_recursive_attenuation \
           production::lifecycle_and_capacity_recovery \
+          datagram::tests::interfaces::revisions_cancellation_and_terminal_wakeups \
+          datagram::tests::interfaces::one_discovery_cell_tracks_replacements_through_pid0 \
+          datagram::tests::interfaces::custom_pid0_filters_the_same_view \
           datagram::tests::independent_grants_and_source_metadata \
           datagram::tests::bounded_fanout_and_independent_revocation \
           datagram::tests::sink_grant_selects_the_generation_independently_of_reception \
@@ -411,6 +450,19 @@ jobs:
     - uses: ./.github/actions/setup-kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
 
+    - name: Test Runtime against isolated Kubo peers
+      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      env:
+        WW_TEST_REQUIRE_KUBO: "1"
+      shell: bash
+      run: |
+        set -euo pipefail
+        case_name=launcher::content_tests::kubo_peer_cold_warm_and_unavailable
+        log="$RUNNER_TEMP/runtime-kubo.log"
+        cargo test --locked -p ww --lib -- --ignored --exact "$case_name" \
+          --format pretty --color never | tee "$log"
+        grep -Fxq "test $case_name ... ok" "$log"
+
     - name: Test owner admission and native CLI grants through stock PID0
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
       env:
@@ -419,6 +471,16 @@ jobs:
       run: |
         python3 tests/test_owner_policy.py
         cargo test --locked -p ww --bin ww auth_cmd::tests::
+
+    - name: Test Composer whiteout admission and retention
+      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      env:
+        WW_TEST_REQUIRE_KUBO: "1"
+      run: |
+        cargo test --locked -p cell --lib whiteout
+        cargo test --locked -p cell --test composer_kubo whiteout
+        cargo test --locked -p ww --lib deployment::tests::
+        cargo test --locked -p ww --test image_check
 
     - name: Test guest CID reads and cache retention with isolated Kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')

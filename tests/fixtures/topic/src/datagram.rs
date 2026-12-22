@@ -20,7 +20,12 @@ struct Receiver {
     sink: Option<candidate_sink::Client>,
 }
 
-async fn nominate(sink: &candidate_sink::Client, peer: &[u8], ip: u32, port: u16) -> bool {
+pub(super) async fn nominate(
+    sink: &candidate_sink::Client,
+    peer: &[u8],
+    ip: u32,
+    port: u16,
+) -> bool {
     let mut request = sink.submit_request();
     request.get().set_peer_id(peer);
     let mut destination = request.get().init_destination();

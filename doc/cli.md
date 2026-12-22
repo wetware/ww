@@ -256,16 +256,23 @@ complete bare CID or `/ipfs/<CID>[/subpath]` for immutable content. An
 `/ipns/<name>[/subpath]` mount resolves once during startup. Use `./name`
 to select a local name. Bare `ww boot` uses the
 installed FHS at `~/.ww/fhs`, independently of CWD. `--fhs-root` or `WW_FHS_ROOT`
-selects a different baseline directory. The Host never imports the private
-`~/.ww` directory as its baseline. Without a usable installation, explicit
-sources must supply a complete bootable FHS.
+selects another root directory. Use `--root-cid <CID>` for a complete immutable
+UnixFS image. Select only one of `--fhs-root` (including `WW_FHS_ROOT`),
+`--root-cid`, `--stem`, and `--ipns-stem`. The installed image is captured only
+when selected. The Host never imports private `~/.ww` as its root.
 
-Every epoch composes installed baseline, authoritative Stem head, frozen namespace
-images, and frozen CLI operations in that order. PID0 comes exclusively from
-`/boot/kernel.wasm` in the resulting root. A valid head without that path can
-inherit the installed kernel through ordinary directory composition. Invalid or
-unavailable heads cannot become baseline-only deployments. Invalid selected
-kernels fail without falling back to installed, embedded, or previous bytes.
+Each epoch applies namespace overlays from explicit `--namespace-root` paths,
+then positional overlays in argument order. A Stem head must select a
+materialized image. With no overlays, the effective root retains the exact
+selected CID. PID0 comes from `/boot/kernel.wasm` in the effective tree. Missing
+or invalid kernels fail preparation.
+
+To migrate a deployment that relied on installed files below a Stem, materialize
+a complete image before updating the Stem. Move a positional CID that designated
+the full image to `--root-cid`. Move a complete local directory to
+`--fhs-root`. Add `--namespace-root "$HOME/.ww"` when you intend to mount those
+namespace images. Host-owned publisher configuration remains independent of
+namespace overlay selection.
 
 Stock PID0 activates a [trusted policy Cell](capabilities.md#stock-policy-cell)
 when the effective FHS contains `/boot/auth.wasm`. The policy can read its
@@ -294,7 +301,8 @@ See [local snapshots](local-snapshots.md) for exclusions, limits, and failure be
 | `--http-listen <ADDR>` | none | Enable WAGI HTTP server (e.g. `127.0.0.1:2080`) |
 | `--http-dial <GRANT>` | none | Grant outbound HTTP to a DNS name, IP address, CIDR, `*.example.com`, or `*`. Repeat for additional grants. Each grant accepts an optional port. |
 | `--with-http-admin <ADDR>` | `127.0.0.1:2026` | Local HTTP admin endpoint (`/healthz`, `/readyz`, `/version`, `/metrics`, `/host/id`, `/host/addrs`); set `off` to disable (case-insensitive). Also reads `WW_HTTP_ADMIN`. A non-loopback address exposes unauthenticated host diagnostics. |
-| `--fhs-root <PATH>` | `~/.ww/fhs` | Installed baseline directory, captured once below Stem, namespace, and CLI content. Requires an absolute path or `~/path`. Also reads `WW_FHS_ROOT`. |
+| `--fhs-root <PATH>` | `~/.ww/fhs` | Installed root directory, captured once when selected. Requires an absolute path or `~/path`. Also reads `WW_FHS_ROOT`. |
+| `--root-cid <CID>` | none | Select a complete immutable UnixFS image. |
 | `--wasm-debug` | off | Enable WASM debug info for guest processes |
 | `--executor-threads <N>` | `0` | Executor worker threads (0 = auto-detect, one per CPU core) |
 | `--runtime-cache-policy` | `shared` | `shared`: same WASM bytes share Executor. `isolated`: always fresh. |
@@ -354,8 +362,8 @@ lifetime of the WAGI listener.
 # Installed state, independent of current directory
 ww boot
 
-# Dev mode (current directory)
-ww boot .
+# Dev mode (current directory as the root)
+ww boot --fhs-root "$PWD"
 
 # HTTP endpoint with outbound access
 ww boot . --http-listen 0.0.0.0:2080 --http-dial api.example.com
@@ -367,7 +375,7 @@ ww boot . --with-http-admin 127.0.0.1:3030
 ww boot --identity ~/.ww/identity ./images/app /ipfs/QmDataLayer
 
 # Run from IPFS
-ww boot /ipfs/QmHash...
+ww boot --root-cid <CID>
 
 # Targeted local file and directory snapshots
 ww boot ./kernel.wasm:/boot/kernel.wasm ./config:/etc/myapp
@@ -495,16 +503,16 @@ ww image check [OPTIONS] [SOURCE[:TARGET] ...]
 ```
 
 The command uses the `ww boot` mount parser, source capture, composition, and
-kernel preparation. Precedence is installed baseline, authoritative Stem head,
-frozen namespace images, then positional CLI mounts. Arguments retain their
-order. Bare `ww image check` uses installed/configured startup state without
-implicitly mounting CWD. Explicit local paths and immutable `/ipfs/<CID>`
-sources follow the same path, symlink, target, and resource rules as `ww boot`.
+kernel preparation and exclusive root selection. The selected root is followed
+by explicit namespace overlays and ordered positional mounts. Bare
+`ww image check` checks the installed image without implicitly mounting CWD.
+Local paths and immutable overlay inputs follow the same rules as `ww boot`.
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--fhs-root <PATH>` | `~/.ww/fhs` | Installed baseline directory; also reads `WW_FHS_ROOT`. |
-| `--namespace-root <PATH>` | startup defaults | Host-only root containing `etc/ns` configuration; repeatable. |
+| `--root-cid <CID>` | none | Select a complete immutable UnixFS image. |
+| `--namespace-root <PATH>` | none | Host-only root containing `etc/ns` configuration; repeatable. |
 | `--identity <PATH>` | `~/.ww/identity` | Identify a host-owned `ww` namespace; also reads `WW_IDENTITY`. Read only when publisher ownership must be determined. |
 | `--stem <ADDR>` | none | Read one finalized Atom head; conflicts with `--ipns-stem`. |
 | `--ipns-stem <NAME>` | none | Read one verified IPNS head; conflicts with `--stem`. |

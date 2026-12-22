@@ -10,7 +10,9 @@ use cid::Cid;
 use futures::future::BoxFuture;
 
 use super::codec::{self, Directory, Link, Node};
-use super::operation::{CompositionError, FrozenMount, FrozenSource, GuestTarget, SourceKind};
+use super::operation::{
+    CompositionError, FrozenLayer, FrozenMount, FrozenSource, GuestTarget, SourceKind,
+};
 use super::whiteout;
 
 pub const PROFILE: &str = "wetware-composer-v1";
@@ -105,7 +107,7 @@ struct Composer<'a, S> {
     work: usize,
     capture_blocks: Option<HashMap<Cid, Vec<u8>>>,
     bounded_source_reads: bool,
-    selected_file: Option<Cid>,
+    selected_leaf: Option<Cid>,
 }
 
 pub(super) async fn compose(source: &impl BlockSource, layers: &[Cid]) -> Result<Composition> {
@@ -235,6 +237,7 @@ pub(super) struct InspectionBudget {
     nodes: usize,
     read_bytes: usize,
     work: usize,
+    whiteouts: WhiteoutBudget,
 }
 
 impl InspectionBudget {
@@ -248,6 +251,36 @@ impl InspectionBudget {
     }
 }
 
+#[derive(Default)]
+struct WhiteoutBudget {
+    bytes: usize,
+    paths: usize,
+}
+
+/// Verify the descriptor and its link before asking Kubo to traverse the DAG.
+/// Composer validates the payload tree under the composition budget after pinning.
+pub(super) async fn inspect_whiteout(
+    source: &impl BlockSource,
+    cid: Cid,
+    budget: &mut InspectionBudget,
+) -> Result<()> {
+    let mut inspector = Composer::new(
+        source,
+        Limits {
+            max_nodes: MAX_NODES.saturating_sub(budget.nodes),
+            max_read_bytes: MAX_BYTES.saturating_sub(budget.read_bytes),
+            max_written_bytes: 0,
+            max_work: MAX_WORK.saturating_sub(budget.work),
+        },
+    );
+    inspector.bounded_source_reads = true;
+    inspector.read_whiteout(cid, &mut budget.whiteouts).await?;
+    budget.nodes += 1;
+    budget.read_bytes += inspector.read_bytes;
+    budget.work += inspector.work;
+    Ok(())
+}
+
 pub(super) struct CaptureInspection {
     pub source: FrozenSource,
     pub blocks: HashMap<Cid, Vec<u8>>,
@@ -259,11 +292,52 @@ pub(super) async fn capture_file_path(
     root: Cid,
     path: &GuestTarget,
 ) -> Result<CaptureInspection> {
+    let selected = select_path(source, root, path.components())
+        .await?
+        .capture()
+        .await?;
+    ensure!(
+        selected.source.kind() == SourceKind::File,
+        CompositionError::SelectedDirectory
+    );
+    Ok(selected)
+}
+
+/// The selected edge still needs a verified target. Keep the traversal budget
+/// with it so reading the target cannot restart the byte or depth allowance.
+pub(super) struct SelectedPath<'a, S> {
+    pub cid: Cid,
+    pub expected_size: Option<u64>,
+    depth: usize,
+    inspector: Composer<'a, S>,
+}
+
+// codec::decode checked this sum for overflow before returning the directory.
+fn directory_size(dir: &Directory, block_len: u64) -> u64 {
+    block_len + dir.entries.values().map(|link| link.size).sum::<u64>()
+}
+
+pub(super) async fn select_path<'a, S: BlockSource>(
+    source: &'a S,
+    root: Cid,
+    components: &[String],
+) -> Result<SelectedPath<'a, S>> {
+    ensure!(
+        components.len() <= MAX_DEPTH,
+        CompositionError::ResourceLimit("path depth limit exceeded")
+    );
     let mut inspector = Composer::new(source, LIMITS);
     inspector.bounded_source_reads = true;
     let mut cid = root;
     let mut expected_size = None;
-    for name in path.components() {
+    for name in components {
+        tokio::task::yield_now().await;
+        ensure!(
+            cid.codec() == 0x70 && codec::is_sha256(&cid),
+            CompositionError::InvalidSource(
+                "expected a SHA-256 UnixFS directory in file path".into()
+            )
+        );
         let bytes = inspector
             .read_block(&cid, expected_size.unwrap_or(u64::MAX))
             .await?;
@@ -275,10 +349,8 @@ pub(super) async fn capture_file_path(
         };
         inspector.charge_work(dir.entries.len())?;
         if let Some(size) = expected_size {
-            // decode checked the sum of all link sizes for overflow.
-            let dag_size = block_len + dir.entries.values().map(|link| link.size).sum::<u64>();
             ensure!(
-                size == dag_size,
+                size == directory_size(&dir, block_len),
                 CompositionError::InvalidDag(format!("incorrect Tsize for {cid}"))
             );
         }
@@ -289,28 +361,36 @@ pub(super) async fn capture_file_path(
         expected_size = Some(link.size);
     }
     // Ancestor blocks were decoded and discarded before capture.
-    inspector.limits.max_nodes -= path.components().len();
-    inspector.selected_file = Some(cid);
-    inspector.capture_blocks = Some(HashMap::new());
-    let selected = inspector
-        .inspect(
-            cid,
-            path.components().len(),
-            false,
-            expected_size.unwrap_or(u64::MAX),
-        )
-        .await?;
-    ensure!(
-        expected_size.is_none_or(|size| size == selected.dag_size()),
-        CompositionError::InvalidDag(format!("incorrect Tsize for {cid}"))
-    );
-    Ok(CaptureInspection {
-        source: selected,
-        blocks: inspector
-            .capture_blocks
-            .take()
-            .expect("capture recording enabled"),
+    inspector.limits.max_nodes -= components.len();
+    Ok(SelectedPath {
+        cid,
+        expected_size,
+        inspector,
+        depth: components.len(),
     })
+}
+
+impl<S: BlockSource> SelectedPath<'_, S> {
+    pub(super) fn remaining_bytes(&self) -> usize {
+        self.inspector.limits.max_read_bytes - self.inspector.read_bytes
+    }
+
+    pub(super) async fn capture(mut self) -> Result<CaptureInspection> {
+        self.inspector.selected_leaf = Some(self.cid);
+        self.inspector.capture_blocks = Some(HashMap::new());
+        let source = self
+            .inspector
+            .inspect_selected(self.cid, self.depth, self.expected_size)
+            .await?;
+        Ok(CaptureInspection {
+            source,
+            blocks: self
+                .inspector
+                .capture_blocks
+                .take()
+                .expect("capture recording enabled"),
+        })
+    }
 }
 
 pub(super) async fn inspect_capture(
@@ -377,6 +457,20 @@ async fn compose_mounts_with_limits(
     .await
 }
 
+pub(super) async fn compose_layers(
+    source: &impl BlockSource,
+    initial_root: Option<Cid>,
+    layers: &[FrozenLayer],
+) -> Result<Composition> {
+    let root = GuestTarget::root();
+    let operations = initial_root
+        .into_iter()
+        .map(|cid| (cid, &root))
+        .chain(layers.iter().map(|layer| (layer.cid(), layer.target())));
+    let count = operations.clone().count();
+    compose_operations(source, operations, count, true, LIMITS).await
+}
+
 async fn compose_operations<'a>(
     source: &impl BlockSource,
     operations: impl Iterator<Item = (Cid, &'a GuestTarget)>,
@@ -393,38 +487,14 @@ async fn compose_operations<'a>(
     // Validate every source before applying any operation. The requested depth
     // includes the entire file sub-DAG, even when cached at a shallower path.
     let mut validated = Vec::with_capacity(count);
-    let mut manifest_bytes = 0;
-    let mut manifest_paths = 0;
+    let mut whiteout_budget = WhiteoutBudget::default();
     for (cid, target) in operations {
         let (payload, deletions) = if allow_whiteouts && cid.codec() == whiteout::CODEC {
             ensure!(
                 target.components().is_empty(),
                 CompositionError::InvalidTarget("whiteout layers require the root target".into())
             );
-            ensure!(
-                composer.nodes.len() < composer.limits.max_nodes,
-                CompositionError::ResourceLimit("Composer node limit exceeded by whiteout")
-            );
-            composer.limits.max_nodes -= 1;
-            let remaining = whiteout::MAX_BYTES - manifest_bytes;
-            let bytes = composer
-                .read_block_with_limit(&cid, remaining as u64, || {
-                    CompositionError::ResourceLimit(
-                        "composition exceeds 64 KiB of whiteout manifests",
-                    )
-                })
-                .await?;
-            manifest_bytes += bytes.len();
-            let (payload, deletions) = whiteout::decode(&cid, &bytes)?;
-            manifest_paths += deletions.len();
-            ensure!(
-                manifest_paths <= whiteout::MAX_PATHS,
-                CompositionError::ResourceLimit("composition exceeds 128 whiteout paths")
-            );
-            for path in &deletions {
-                composer.charge_work(path.components().len())?;
-            }
-            (payload, deletions)
+            composer.read_whiteout(cid, &mut whiteout_budget).await?
         } else {
             (Some(cid), Vec::new())
         };
@@ -507,6 +577,35 @@ fn invalid_dag(error: anyhow::Error) -> anyhow::Error {
 }
 
 impl<S: BlockSource> Composer<'_, S> {
+    async fn read_whiteout(
+        &mut self,
+        cid: Cid,
+        budget: &mut WhiteoutBudget,
+    ) -> Result<(Option<Cid>, Vec<GuestTarget>)> {
+        ensure!(
+            self.nodes.len() < self.limits.max_nodes,
+            CompositionError::ResourceLimit("Composer node limit exceeded by whiteout")
+        );
+        let remaining = whiteout::MAX_BYTES - budget.bytes;
+        let bytes = self
+            .read_block_with_limit(&cid, remaining as u64, || {
+                CompositionError::ResourceLimit("composition exceeds 64 KiB of whiteout manifests")
+            })
+            .await?;
+        self.limits.max_nodes -= 1;
+        budget.bytes += bytes.len();
+        let (payload, deletions) = whiteout::decode(&cid, &bytes)?;
+        budget.paths += deletions.len();
+        ensure!(
+            budget.paths <= whiteout::MAX_PATHS,
+            CompositionError::ResourceLimit("composition exceeds 128 whiteout paths")
+        );
+        for path in &deletions {
+            self.charge_work(path.components().len())?;
+        }
+        Ok((payload, deletions))
+    }
+
     fn new(source: &S, limits: Limits) -> Composer<'_, S> {
         Composer {
             source,
@@ -518,7 +617,7 @@ impl<S: BlockSource> Composer<'_, S> {
             work: 0,
             capture_blocks: None,
             bounded_source_reads: false,
-            selected_file: None,
+            selected_leaf: None,
         }
     }
 
@@ -876,7 +975,7 @@ impl<S: BlockSource> Composer<'_, S> {
                 CompositionError::ResourceLimit("Composer v1 directory depth limit exceeded")
             );
             ensure!(
-                cid.hash().code() == 0x12 && cid.hash().size() == 32,
+                codec::is_sha256(&cid),
                 CompositionError::UnsupportedProfile("Composer v1 requires SHA-256 CIDs".into())
             );
             if let Some(node) = self.nodes.get(&cid) {
@@ -976,15 +1075,22 @@ impl<S: BlockSource> Composer<'_, S> {
                     }
                 }
                 Node::Directory(directory) => {
-                    if let Some(selected) = self.selected_file {
-                        // A directory below a file is malformed, not a directory selection.
-                        ensure!(cid != selected, CompositionError::SelectedDirectory);
-                        return Err(CompositionError::InvalidDag(
-                            "selected file contains a directory".into(),
-                        )
-                        .into());
-                    }
                     self.charge_work(directory.entries.len())?;
+                    if let Some(selected) = self.selected_leaf {
+                        ensure!(
+                            cid == selected,
+                            CompositionError::InvalidDag(
+                                "selected file contains a directory".into(),
+                            )
+                        );
+                        // Verify this directory's Tsize without reading its descendants.
+                        let size = directory_size(&directory, block_size);
+                        return Ok(Cached {
+                            kind: CachedKind::Directory(Arc::new(directory)),
+                            size,
+                            height: 0,
+                        });
+                    }
                     let mut size = block_size;
                     let mut height = 0;
                     for link in directory.entries.values() {

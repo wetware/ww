@@ -44,9 +44,9 @@ chunk links, must fit the existing depth bound. Path traversal, directory
 copying, and encoding consume the same work, node, and byte budgets.
 
 `dag_merge_cids` remains the root-only adapter. Public CLI mounts support targeted
-files and directories. Deployment uses the installed baseline as the lowest
-layer, then the authoritative head, frozen namespace images, and frozen CLI
-operations. Baseline and head each count toward the operation bound. Kernel
+files and directories. Deployment supplies one selected UnixFS image root,
+followed by explicitly configured namespace images and frozen CLI operations.
+The image root counts toward the operation bound. Kernel
 selection reads `/boot/kernel.wasm` from the composed effective root; Composer
 has no kernel-specific precedence rule.
 
@@ -73,8 +73,8 @@ Directory/directory collisions merge child entries recursively and take the
 overlay directory's metadata wholesale. There is no per-field inheritance:
 if the overlay omits `mode` or `mtime`, the result omits that field too.
 This applies at the root and in nested directories, even when no child changes.
-File/directory conflicts use the later entry. There are no whiteouts or deletion
-markers.
+File/directory conflicts use the later entry. Ordinary layers treat every
+allowed name as an entry. Deletion operations use the opt-in profile below.
 
 Unchanged directories retain their input CID, including single-layer roots.
 Wholesale replacements retain the overlay CID. Reuse selection occurs after
@@ -180,9 +180,9 @@ normalization is applied; issue #687 owns that policy.
 
 ## Storage and cancellation
 
-Production `Deployment::bootstrap` recursively pins frozen layers.
-`prepare_root` pins the current head before composition. Those existing owners
-retain input DAGs. Direct `dag_merge` callers must likewise make input DAGs
+Startup mount resolution recursively pins frozen layers before
+`Deployment::bootstrap`. `prepare_root` pins the current head before
+composition. Those owners retain input DAGs. Direct `dag_merge` callers must make input DAGs
 locally available and retain them for the operation. The composer does not add
 or remove input pins.
 
@@ -320,9 +320,9 @@ References: [DAG-PB specification](https://ipld.io/specs/codecs/dag-pb/spec/),
 `cell::image::dag_merge_whiteout_layers` explicitly selects
 `wetware-composer-whiteout-v1` for an ordered sequence of root layers. Each
 layer is either an ordinary Composer v1 directory CID or a whiteout descriptor
-CID. Existing Composer v1 entry points retain their interpretation and reject
-descriptor CIDs. Boot, Stem and local mount admission continue to use their
-existing entry points.
+CID. Existing Composer v1 composition entry points retain their interpretation
+and reject descriptor CIDs. Boot and `ww image check` share
+`image::compose_layers` for one materialized UnixFS root and frozen overlays.
 
 `cell::image::encode_whiteout_layer` produces one canonical DAG-CBOR block.
 Its CID is CIDv1, DAG-CBOR (`0x71`), SHA-256 with a 32-byte digest. The block
@@ -355,11 +355,26 @@ node and byte limits before final reachability removes them.
 
 The caller retains descriptor and payload DAGs until the materialized root has
 a recursive pin acknowledgement. The output is one ordinary UnixFS tree.
+Overlay admission verifies the bounded descriptor block and payload CID
+before requesting a network recursive pin. A header-only CAR import confirms
+the exact descriptor pin. The descriptor's IPLD link retains the payload DAG
+under that pin. Composer then validates the payload tree under the composition
+budget. Frozen mounts protect their descriptor pins across epochs. Deployment
+tracks acknowledged Stem image pins under its existing attempt and active pin sets. Cleanup protects roots that the active or frozen inputs still need.
+Kubo shares one pin per CID. An external process that pins the same CID
+does not acquire an independent claim in deployment's pin sets.
+Speculative replacement waits for the bounded source-pin acknowledgement so
+cleanup can account for the pin. An interrupted or failed acknowledgement can
+leave residual blocks or pins.
+
 The composition CAR supplies the new blocks to a Kubo repository
 that already holds the surviving input blocks. Portable export traverses the
 full effective root, including reused blocks. The Kubo regression exports that
 single root, compares every CAR record with its UnixFS closure and imports into
 an empty offline blockstore. Consumers that want the exact image must select the
-effective CID as their sole root. Deployment ownership of rollback roots and
-integration with Stem, local authoring and boot belong to later checkpoints.
+effective CID with `--root-cid` and omit overlays. Stem publishers must select the
+materialized root CID. Local descriptor authoring and durable rollback retention
+belong to later checkpoints.
 Whiteout descriptors are composition inputs outside authenticated release inventories.
+Consumers that use an authenticated inventory must verify the required artifacts
+on the effective root for the selected epoch.

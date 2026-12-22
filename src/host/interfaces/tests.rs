@@ -1,0 +1,391 @@
+use super::*;
+use authority::Epoch;
+use std::{cell::Cell, rc::Rc, time::Duration};
+use tokio::{
+    sync::{oneshot, watch},
+    task::LocalSet,
+};
+
+fn row(index: u32, last: u8) -> Assignment {
+    Assignment {
+        interface: Interface {
+            index: index.try_into().unwrap(),
+            local: Ipv4Addr::new(192, 0, 2, last),
+            prefix_len: 24,
+        },
+        eligible: true,
+    }
+}
+
+fn manager(epoch: EpochGuard) -> InterfaceManager {
+    InterfaceManager::new(epoch, 8.try_into().unwrap(), 2.try_into().unwrap())
+}
+
+async fn check(test: impl Future<Output = ()>) {
+    tokio::time::timeout(Duration::from_secs(5), LocalSet::new().run_until(test))
+        .await
+        .expect("interface owner stalled");
+}
+
+fn setup() -> (InterfaceManager, Observer) {
+    let mut m = manager(EpochGuard::fixed(Epoch::zero()));
+    let obs = m.subscribed();
+    (m, obs)
+}
+
+async fn idle(g: Arc<Generation>) {
+    g.cancelled().await;
+}
+
+fn apply(m: &mut InterfaceManager, obs: &Observer, rows: &[Assignment]) -> Reconciled {
+    let scan = m.begin_scan(obs).unwrap();
+    m.reconcile(scan, rows, idle)
+}
+
+fn current(m: &InterfaceManager, row: Assignment) -> Arc<Generation> {
+    let g = m.slots[&row.interface.index].generation.clone();
+    assert_eq!(g.interface(), row.interface);
+    assert!(g.is_live());
+    g
+}
+
+async fn joined(m: &mut InterfaceManager, row: Assignment) {
+    let (index, result) = m.next_exit().await;
+    result.unwrap();
+    assert_eq!(index, row.interface.index);
+}
+
+#[tokio::test]
+async fn stale_startup_scans_and_superseded_observers_cannot_install_owners() {
+    check(async {
+        let (mut m, obs) = setup();
+        let a = row(41, 1);
+        let b = row(42, 2);
+        let mixed = m.begin_scan(&obs).unwrap();
+        m.observe(&obs, Change::Link(a.interface.index));
+        assert_eq!(m.reconcile(mixed, &[a], idle), Reconciled::Stale);
+        assert!(m.slots.is_empty());
+        let stale = m.begin_scan(&obs).unwrap();
+        let newer = m.begin_scan(&obs).unwrap();
+        assert_eq!(m.reconcile(stale, &[a], idle), Reconciled::Stale);
+        assert_eq!(m.reconcile(newer, &[b], idle), Reconciled::Current);
+        let original = current(&m, b);
+        let ahead = m.begin_scan(&obs).unwrap();
+        m.observe(&obs, Change::Rescan);
+        assert_eq!(m.reconcile(ahead, &[], idle), Reconciled::Stale);
+        assert!(original.is_live());
+        let pending = m.begin_scan(&obs).unwrap();
+        m.observe(&obs, Change::Failed);
+        assert!(!original.is_live());
+        assert!(m.begin_scan(&obs).is_none());
+        joined(&mut m, b).await;
+        let fresh = m.subscribed();
+        assert_eq!(m.reconcile(pending, &[a], idle), Reconciled::Stale);
+        apply(&mut m, &fresh, &[b]);
+        let next = current(&m, b);
+        m.observe(&obs, Change::Lost);
+        drop(obs);
+        assert!(next.is_live());
+        let pending = m.begin_scan(&fresh).unwrap();
+        drop(fresh);
+        assert!(!next.is_live());
+        assert_eq!(m.reconcile(pending, &[a], idle), Reconciled::Stale);
+        m.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn identical_replacement_and_index_reuse_preserve_the_other_link_indefinitely() {
+    LocalSet::new()
+        .run_until(async {
+            let (mut m, obs) = setup();
+            let (a, b) = (row(41, 5), row(42, 6));
+            assert_eq!(apply(&mut m, &obs, &[b, a]), Reconciled::Current);
+            let survivor = current(&m, b);
+            let mut old = current(&m, a);
+            let attempt = old.child_token();
+            attempt.cancel();
+            assert!(old.is_live());
+            for event in [
+                Change::Address(a.interface.local),
+                Change::Link(a.interface.index),
+            ] {
+                let child = old.child_token();
+                m.observe(&obs, event);
+                assert!(child.is_cancelled());
+                assert!(!old.is_live());
+                assert!(survivor.is_live());
+                joined(&mut m, a).await;
+                apply(&mut m, &obs, &[a, b]);
+                let next = current(&m, a);
+                assert!(!Arc::ptr_eq(&next, &old));
+                assert!(old.child_token().is_cancelled());
+                old = next;
+            }
+            // No periodic replacement. New aliases and order cannot dislodge a
+            // still-eligible source, even after long idle intervals.
+            for _ in 0..50 {
+                tokio::time::advance(Duration::from_secs(86400)).await;
+                m.observe(&obs, Change::Rescan);
+                assert_eq!(
+                    apply(&mut m, &obs, &[row(41, 1), b, a, a]),
+                    Reconciled::Current
+                );
+                assert!(Arc::ptr_eq(&current(&m, a), &old));
+                assert!(Arc::ptr_eq(&current(&m, b), &survivor));
+            }
+            let mut replacement = a;
+            replacement.interface.prefix_len = 25;
+            assert_eq!(
+                apply(&mut m, &obs, &[replacement, b]),
+                Reconciled::AtCapacity
+            );
+            assert!(!old.is_live());
+            joined(&mut m, a).await;
+            apply(&mut m, &obs, &[replacement, b]);
+            let changed = current(&m, replacement);
+            apply(&mut m, &obs, &[b]);
+            assert!(!changed.is_live());
+            assert!(survivor.is_live());
+            m.shutdown().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn overlap_is_eligible_but_ambiguous_sources_are_withheld_across_all_rows() {
+    check(async {
+        let (mut m, obs) = setup();
+        let (a, b, c) = (row(41, 1), row(42, 2), row(43, 1));
+        apply(&mut m, &obs, &[b, a]);
+        let old = current(&m, a);
+        let healthy = current(&m, b);
+        m.observe(&obs, Change::Address(c.interface.local));
+        assert!(!old.is_live());
+        joined(&mut m, a).await;
+        for eligible in [true, false] {
+            apply(&mut m, &obs, &[a, b, Assignment { eligible, ..c }]);
+            assert_eq!(m.slots.len(), 1);
+            assert!(healthy.is_live());
+        }
+        // The entire snapshot must be checked before applying owner limits.
+        apply(&mut m, &obs, &[b, row(41, 9), a, row(41, 7), c]);
+        let alternate = current(&m, row(41, 7));
+        apply(&mut m, &obs, &[b, row(41, 7), row(55, 7)]);
+        assert!(!alternate.is_live());
+        joined(&mut m, a).await;
+        let mut invalid = row(41, 3);
+        invalid.interface.prefix_len = 33;
+        let mut lo = row(1, 1);
+        lo.interface.local = Ipv4Addr::LOCALHOST;
+        apply(
+            &mut m,
+            &obs,
+            &[
+                b,
+                lo,
+                invalid,
+                row(41, 0),
+                row(41, 255),
+                Assignment {
+                    eligible: false,
+                    ..a
+                },
+            ],
+        );
+        assert_eq!(m.slots.len(), 1);
+        assert!(healthy.is_live());
+        m.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn loss_and_overflow_discard_continuity_even_for_equal_snapshots() {
+    check(async {
+        let (mut m, obs) = setup();
+        let (a, b) = (row(41, 1), row(42, 2));
+        for overflow in [false, true] {
+            apply(&mut m, &obs, &[a, b]);
+            let owners = [current(&m, a), current(&m, b)];
+            let scan = m.begin_scan(&obs).unwrap();
+            if overflow {
+                assert_eq!(m.reconcile(scan, &[a; 9], idle), Reconciled::Overflow);
+            } else {
+                m.observe(&obs, Change::Lost);
+                assert_eq!(m.reconcile(scan, &[a, b], idle), Reconciled::Stale);
+            }
+            assert!(owners.iter().all(|g| !g.is_live()));
+            for _ in 0..2 {
+                m.next_exit().await.1.unwrap();
+            }
+            apply(&mut m, &obs, &[a, b]);
+            assert!(!Arc::ptr_eq(&owners[0], &current(&m, a)));
+            assert!(!Arc::ptr_eq(&owners[1], &current(&m, b)));
+        }
+        m.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn late_setup_and_blocked_cleanup_cannot_reuse_capacity() {
+    check(async {
+        let (mut m, obs) = setup();
+        let (a, b, c) = (row(41, 1), row(42, 2), row(43, 3));
+        let (ready, entered) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        let mut barriers = Some((ready, gate));
+        let published = Rc::new(Cell::new(false));
+        let scan = m.begin_scan(&obs).unwrap();
+        m.reconcile(scan, &[a], |g| {
+            let (ready, gate) = barriers.take().unwrap();
+            let published = published.clone();
+            async move {
+                ready.send(()).unwrap();
+                gate.await.unwrap();
+                if g.is_live() {
+                    published.set(true);
+                }
+            }
+        });
+        entered.await.unwrap();
+        m.observe(&obs, Change::Link(a.interface.index));
+        for _ in 0..16 {
+            assert_eq!(apply(&mut m, &obs, &[c, b, a]), Reconciled::AtCapacity);
+            assert_eq!(m.slots.len(), 2);
+            assert!(futures::poll!(std::pin::pin!(m.next_exit())).is_pending());
+        }
+        let healthy = current(&m, b);
+        release.send(()).unwrap();
+        joined(&mut m, a).await;
+        assert!(!published.get());
+        assert_eq!(apply(&mut m, &obs, &[c, b, a]), Reconciled::AtCapacity);
+        assert!(current(&m, a).is_live());
+        assert!(healthy.is_live());
+        assert!(!m.slots.contains_key(&c.interface.index));
+        m.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn epoch_retirement_wakes_idle_owners_and_rejects_late_scans() {
+    check(async {
+        let (tx, receiver) = watch::channel(Epoch::zero());
+        let mut m = manager(EpochGuard {
+            issued_seq: 0,
+            receiver,
+        });
+        let obs = m.subscribed();
+        let a = row(41, 1);
+        let (ready, entered) = oneshot::channel();
+        let mut ready = Some(ready);
+        let scan = m.begin_scan(&obs).unwrap();
+        m.reconcile(scan, &[a], |g| {
+            let ready = ready.take().unwrap();
+            async move {
+                ready.send(()).unwrap();
+                g.cancelled().await;
+            }
+        });
+        entered.await.unwrap();
+        let old = current(&m, a);
+        let pending = old.child_token();
+        let scan = m.begin_scan(&obs).unwrap();
+        tx.send_modify(|e| e.seq += 1);
+        assert!(!old.is_live());
+        assert_eq!(m.reconcile(scan, &[a], idle), Reconciled::Stale);
+        joined(&mut m, a).await;
+        assert!(pending.is_cancelled());
+        assert!(m.begin_scan(&obs).is_none());
+        m.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn executor_shutdown_and_manager_drop_release_unpolled_owners() {
+    check(async {
+        for drop_owner in [true, false] {
+            let scope = local_tasks::LocalTaskScope::enter();
+            let (mut m, obs) = setup();
+            let a = row(41, 1);
+            let scan = m.begin_scan(&obs).unwrap();
+            m.reconcile(scan, &[a], |_| async { panic!("started after retirement") });
+            let retained = current(&m, a);
+            if drop_owner {
+                drop(m);
+            } else {
+                scope.shutdown();
+                m.shutdown().await.unwrap();
+            }
+            assert!(retained.child_token().is_cancelled());
+            scope.shutdown();
+            scope.wait().await;
+            assert_eq!(Arc::strong_count(&retained), 1);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unexpected_exit_cancels_descendants_and_requires_a_fresh_scan() {
+    check(async {
+        let (mut m, obs) = setup();
+        let (a, b) = (row(41, 1), row(42, 2));
+        let scan = m.begin_scan(&obs).unwrap();
+        m.reconcile(scan, &[a, b], |g| async move {
+            if g.interface() == b.interface {
+                g.cancelled().await;
+            }
+            // Simulate A exiting during setup.
+        });
+        let old = current(&m, a);
+        let pending = old.child_token();
+        let survivor = current(&m, b);
+        let stale = m.begin_scan(&obs).unwrap();
+        joined(&mut m, a).await;
+        assert!(pending.is_cancelled());
+        assert_eq!(m.reconcile(stale, &[a], idle), Reconciled::Stale);
+        apply(&mut m, &obs, &[a, b]);
+        assert!(!Arc::ptr_eq(&old, &current(&m, a)));
+        assert!(Arc::ptr_eq(&survivor, &current(&m, b)));
+        m.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_explicit_owner_cleanup() {
+    check(async {
+        let (mut m, obs) = setup();
+        let a = row(41, 1);
+        let (ready, entered) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        let (closing, retiring) = oneshot::channel();
+        let mut barriers = Some((ready, closing, gate));
+        let scan = m.begin_scan(&obs).unwrap();
+        m.reconcile(scan, &[a], |g| {
+            let (ready, closing, gate) = barriers.take().unwrap();
+            async move {
+                ready.send(()).unwrap();
+                g.cancelled().await;
+                closing.send(()).unwrap();
+                gate.await.unwrap();
+            }
+        });
+        entered.await.unwrap();
+        let old = current(&m, a);
+        let mut shutdown = std::pin::pin!(m.shutdown());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        assert!(!old.is_live());
+        retiring.await.unwrap();
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        release.send(()).unwrap();
+        shutdown.await.unwrap();
+        assert_eq!(Arc::strong_count(&old), 1);
+    })
+    .await;
+}

@@ -75,9 +75,10 @@ async fn test_stdin_close_exits_echo_cell() {
 
             // Load echo WASM via runtime.load() → Executor, then spawn.
             let mut load_req = runtime.load_request();
-            load_req.get().set_wasm(&wasm);
+            load_req.get().init_executable().set_bytecode(&wasm);
             let load_resp = load_req.send().promise.await.expect("runtime.load failed");
-            let executor = load_resp.get().unwrap().get_executor().unwrap();
+            let executor =
+                cell::executable::loaded_bytecode(&wasm, load_resp.get().unwrap()).unwrap();
 
             let mut spawn_req = executor.spawn_request();
             spawn_req.get().set_membrane(minimal_membrane());

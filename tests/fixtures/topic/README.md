@@ -20,6 +20,9 @@ test source metadata, separate candidate grants and bounded admission.
 The [opt-in multicast tests](multicast.md) use real IPv4 sockets on
 loopback and isolated Linux veth links.
 
+The [Interfaces fixture](interfaces.md) exercises one discovery Cell across
+interface changes with direct and filtered PID0 delegation.
+
 ## Production integration
 
 The [Host harness](host/production.rs) creates the production

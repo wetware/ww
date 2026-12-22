@@ -461,6 +461,7 @@ fn is_lan_ip(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod delayed_dial_tests;
+pub mod interfaces;
 #[cfg(test)]
 mod listener_tests;
 
