@@ -1,8 +1,10 @@
-# Checkpoint 2B — Experimental IPv4 multicast through ordinary P3 Cells
+# IPv4 multicast through ordinary P3 Cells
 
-The [opt-in adapter](host/datagram/tests/multicast.rs) attaches real UDP
-sockets to the [2A fixture](datagram.md). The same ordinary Rust Cell uses
-the production Topic bindings, `Membrane.extras` and P3 transport.
+Checkpoint 2C.3 runs the [opt-in harness](host/datagram/tests/multicast.rs)
+against the [Host multicast owner](../../../src/host/multicast.rs) and
+the [bounded adapter](../../../crates/rpc/src/topic/datagram.rs).
+The ordinary Rust Cell uses the production Topic bindings, `Membrane.extras`
+and P3 transport. Stock discovery remains inactive.
 The [recording sink](host/datagram.rs) accepts bounded hints only. It never
 dials, updates PeerStore or grants authority.
 
@@ -10,10 +12,10 @@ dials, updates PeerStore or grants authority.
 
 One interface generation owns one receiver, one sender and one local I/O
 task. Both sockets bind to the interface index. The receiver binds to the
-group and port, joins on the local IPv4 address and requests `IP_PKTINFO`.
-Linux disables `IP_MULTICAST_ALL`. The Host checks the ingress index,
-destination and source before putting bytes and the UDP source socket
-address into the bounded Topic. It discards truncated datagrams.
+group and port and requests `IP_PKTINFO`. Linux joins by interface index
+and disables `IP_MULTICAST_ALL`. macOS joins using the local IPv4 address.
+The Host discards truncated datagrams and packets without source or
+interface metadata.
 
 The sender binds to the local unicast IP and an ephemeral UDP port. The
 Host fixes the outgoing interface, destination and TTL 1. This split
@@ -21,15 +23,26 @@ allows an unrelated unicast socket to use the multicast port. A single
 group-bound socket could transmit on Linux. On macOS that send failed
 with `EADDRNOTAVAIL`. A separate sender worked on both platforms.
 
-A publication acknowledges admission to the two-message outbox. The task
+In this fixture, publication acknowledges admission to a two-message outbox. The task
 drains it without waiting for subscribers or retrying failed sends. The
 production `InMemoryTopic` gives each subscription two queued frames and
 one outstanding callback. The fixture retains the [2A limits](datagram.md#provisional-budgets)
-and manual candidate budget clock. The outbox now drains to the network.
+and manual candidate budget clock.
 The limits exclude kernel buffers, RPC transport and Wasm allocations.
 
-Explicit retirement stops new admissions, signals the socket task, shuts
-down the Topic and joins both delivery and socket work. Epoch changes wake
+The Host supplies a nonzero index, local IPv4 address and prefix length.
+The receiver rejects off-prefix, multicast, unspecified, broadcast and
+self sources. Loopback allows the local source for qualification.
+The destination port comes from the bound socket. The packet must carry
+the configured group and ingress index. The test uses cumulative admission
+and truncation counts to sequence events without logging packet contents.
+
+Call `MulticastTopic::shutdown` before replacing a generation. It stops
+admission and joins both delivery and socket work. `wait` joins work
+after retirement or a terminal I/O error. A full nonblocking sender drops
+the publication on `WouldBlock`. Other I/O errors retire the generation
+and surface through the join. Dropping the owner requests cancellation.
+Keep polling the LocalSet until tracked tasks exit. Epoch changes wake
 the socket task and Topic workers independently. Closing the sockets
 releases membership. The test driver supplies retirement notifications.
 It does not measure OS watcher latency or guarantee isolation before the
@@ -86,6 +99,13 @@ deadline detects stalls. Success ends with
 `PASS isolated P3 multicast and socket cleanup`.
 
 ## Observations
+
+The 2C.3 rerun exercised the production owner on Linux and macOS
+loopback and overlapping Linux links. Both loopback tests first observed
+a real publication, then released the owner or shut down the executor
+with no further traffic. Retained grants failed. Both socket addresses
+could be rebound after cleanup. The Linux overlap driver now waits for
+the Host's per-generation admission counts before epoch retirement.
 
 See the [qualification traces](multicast-evidence.txt) from checkpoint
 `151daa02`. Ephemeral ports, interface indices, event order and binary

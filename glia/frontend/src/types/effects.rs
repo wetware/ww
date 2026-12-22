@@ -199,7 +199,7 @@ impl Graph {
         Ok(())
     }
 
-    /// Inspect one committed expression, charging the row and its distinct labels.
+    /// Inspect one row in a committed or prepared graph, charging its distinct labels.
     pub fn inspect(&self, id: Row, work: &mut u32) -> Result<RowExpr<'_>, Error> {
         self.check_inspection(id, work)?;
         Ok(self.expression(id))
@@ -404,7 +404,7 @@ impl Transaction<'_> {
     }
 }
 
-pub(super) fn charge(work: &mut u32, units: usize) -> Result<(), Error> {
+pub(crate) fn charge(work: &mut u32, units: usize) -> Result<(), Error> {
     let units = u32::try_from(units).map_err(|_| Error::WorkLimit)?;
     if *work < units {
         *work = 0;

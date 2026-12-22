@@ -1,0 +1,37 @@
+//! Fixed declaration sites in this compiler image. Selection supplies checker
+//! facts only. Neither command input nor runtime grants select declarations.
+use glia_frontend::{
+    analysis::{
+        analyze_with_ordinary, Analysis, Failure, OrdinaryDeclaration, OrdinaryKind, Prelude,
+        Retention,
+    },
+    types::{Origin, Planning},
+};
+
+#[path = "../../byte_prelude.rs"]
+mod sites;
+use sites::{OPERATIONS, ORDINARY_REVISION};
+
+#[allow(
+    clippy::result_large_err,
+    reason = "Forward the checker failure without allocating on resource exhaustion"
+)]
+pub(super) fn analyze<'s>(
+    source: &'s str,
+    revision: u32,
+    work: &mut u32,
+    planning: Planning,
+) -> Result<Analysis<'s>, Failure> {
+    if revision == OPERATIONS.revision || revision == ORDINARY_REVISION {
+        return Err(Failure::InvalidHandle);
+    }
+    analyze_with_ordinary(
+        source,
+        revision,
+        Some(OPERATIONS),
+        &sites::declarations(),
+        work,
+        planning,
+        Retention::Conservative,
+    )
+}

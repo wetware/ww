@@ -15,7 +15,7 @@ const PAIR: &str = "let mark x = x let main () =
 
 // Compare the original occurrences, including the exact borrowed call node.
 // Use no heap storage inside the allocation trial.
-fn same_plan(a: &Plan<'_>, b: &Plan<'_>) {
+pub(super) fn same_plan(a: &Plan<'_>, b: &Plan<'_>) {
     use std::ptr::eq;
     assert!(eq(a.program, b.program));
     assert_eq!((&a.init, a.entry), (&b.init, b.entry));
@@ -28,6 +28,7 @@ fn same_plan(a: &Plan<'_>, b: &Plan<'_>) {
     for (&x, &y) in a.ops.iter().zip(&b.ops) {
         use Action::*;
         assert!(match (x, y) {
+            (Byte(x), Byte(y)) => x == y,
             (Declare(d), Declare(e)) => eq(d, e),
             (Bind(d, s), Bind(e, t)) => eq(d, e) && s == t,
             (Value(n, s), Value(m, t)) => eq(n, m) && s == t,
@@ -53,7 +54,11 @@ fn same_plan(a: &Plan<'_>, b: &Plan<'_>) {
 
 // Count live allocation requests only during the attempt. Drop even a
 // successful plan inside the window. No inference or formatting in the trial.
-fn trial(expected: &Plan<'_>, allowance: u32, fail: usize) -> (Result<usize>, usize, u32) {
+pub(super) fn trial(
+    expected: &Plan<'_>,
+    allowance: u32,
+    fail: usize,
+) -> (Result<usize>, usize, u32) {
     let mut work = allowance;
     DELTA.set(0);
     TRIAL.set(Some((0, fail)));

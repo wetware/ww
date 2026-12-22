@@ -106,7 +106,17 @@ supplies a callback restricted to `Consumer.consume`.
 `Topic(Datagram)`. A publisher supplies only bytes. The Host supplies the
 observed UDP source and payload to each consumer. `SocketAddress.ipv4`
 stores the first octet in the high byte. For example, `192.0.2.22` encodes
-as `0xc0000216`.
+as `0xc0000216`. The `ipv6` arm requires exactly 16 network-order
+octets. Use `SocketAddress`'s Rust reader method `ip()` to validate the
+union tag and length. Use `require_ipv4()` at IPv4-only boundaries. The
+current Datagram adapter and recording sink support only IPv4. Interface
+scope comes from the grant, including for future link-local IPv6 use.
+An address carries no zone identifier.
+
+IPv4 retains its original field ordinals and uses union tag zero in the
+old padding. Older readers ignore the tag and can mistake IPv6 for IPv4.
+Only send IPv6 to readers known to support the union. Unchanged type IDs
+do not establish support. Rebuild Rust callers that used `get_ipv4()`.
 
 [`rpc::topic::datagram::DatagramTopic`](../crates/rpc/src/topic/datagram.rs)
 runs on a Tokio `LocalSet`. A trusted owner fixes the destination and
@@ -138,8 +148,17 @@ A separate `CandidateSink` grant accepts a binary PeerID and proposed TCP
 destination without requiring a previous datagram. The sink fixes the
 interface generation. Acknowledgement means local admission only. A
 nomination establishes no authenticated identity, membership or execution
-authority. Only the [experimental fixture](../tests/fixtures/topic/datagram.md)
+authority. Only the [fixture](../tests/fixtures/topic/datagram.md)
 currently supplies these grants.
+
+On Linux and macOS, the Host can explicitly open a
+[`MulticastTopic`](../src/host/multicast.rs) for one IPv4 interface generation.
+It owns the adapter, two interface-bound sockets and one tracked local I/O
+task. The sender fixes the group, port and TTL 1. The receiver verifies
+packet metadata and admits only eligible sources on the selected link.
+The caller must retire the generation on interface or address replacement.
+See [qualification and lifecycle](../tests/fixtures/topic/multicast.md).
+Stock PID0 does not open a membership.
 
 ### Publication
 

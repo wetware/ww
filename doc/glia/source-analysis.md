@@ -229,15 +229,78 @@ missing source facts cannot establish external ownership.
 The [checked IR builder](../../glia/frontend/src/ir/build.rs) validates
 each reference and immediate alias target, including unused aliases.
 It checks the graph handle and the source binder's revision and span.
-When no source binding matches, only a registered ordinary declaration with the
-same full ID and graph origin yields `Unsupported`. An unexplained gap,
+When no source binding matches, the builder requires positive registration
+with the same full ID and graph origin. Projections and ordinary sites
+outside the command profile yield `Unsupported`. An unexplained gap,
 stale ID or origin mismatch yields `InconsistentAnalysis`.
 The [guard tests](../../glia/frontend/src/ir/external_tests.rs) cover
-both outcomes. The [frontend Cell](../../glia/frontend-cell/src/lib.rs)
-still selects an empty prelude. The provider uses `Analysis::ordinary`
+both outcomes. The [command profile](../../glia/frontend-cell/src/prelude.rs)
+selects `IO::read_byte`, `IO::write_byte`, `Byte::of_i32`, `Byte::to_i32`
+and `Option::fold` via `analyze_with_ordinary`. Other checker callers keep
+their own selections. The provider uses `Analysis::ordinary`
 for all five kinds. The [command tests](../../glia/frontend/src/ir/command/tests.rs)
 check unused inventories of zero, two and five declarations against the
 same scalar output and exercise exact resource limits at each offset.
+
+### Byte command IR
+
+The Cell and [IR builder](../../glia/frontend/src/ir/build/bytes.rs)
+share [one declaration inventory](../../glia/byte_prelude.rs).
+Ordinary references retain the exact instance and registered declaration.
+The builder checks each direct alias edge against the graph. The first
+`perform` verifies the operation revision and complete prelude text.
+Each use retains its selected ID, declaration, original argument and
+ordered effect occurrence. The signature distinguishes `fail(ReadError)`
+from `fail(WriteError)`. No declaration grants access to a stream.
+
+For a three-stage call, the builder follows the checked instance
+correspondence to the original `Option::fold`. It keeps the callee and
+three ordered argument indices with their borrowed `Application` records.
+Nested calls can interleave these records in the checker. A group can wrap
+the inline unary callback. The callback keeps its formal and body, including
+the original body judgment even if the arrow loses a type merge. Creating
+the callback does not execute its body. The final stage retains the
+checker-recorded latent row and its equality evidence in the graph.
+
+Construction charges the fixed profile comparison once, each stage and
+group traversed, and growth of the fold table and temporary callback stack.
+Only a completed program escapes. The command borrows its analysis for
+the entire IR lifetime. No session values or executable byte operations
+are created.
+
+### Byte write specialization
+
+The [specializer](../../glia/frontend/src/ir/specialize/write.rs) admits
+the write path in initializers and the command entry. Static aliases
+retain their registered ordinary declaration. The planner checks each
+instance against its original declaration. Unsupported reads and
+`Byte::to_i32` still stop planning even in dormant definitions.
+`Byte` and `Option Byte` are local logical values. Neither changes the
+four scalar function signatures.
+
+The plan evaluates a unit fallback, a closed unary callback literal and
+the option expression in order. `Byte::of_i32` gives `None` outside
+0 through 255. `IfSome` consumes the option. Only a present byte enters
+the callback region and binds its formal. `End` joins the two paths at
+unit. The builder restores the enclosing callback after each nested
+region. A reference to runtime data from another activation or callback
+is unsupported. `WriteOrFail` identifies one original operation. Success
+leaves unit. A typed write failure exits immediately without retry.
+
+Each fold keeps its three stage records in checked IR. The planner
+requires the final latent row to equal the callback body row directly
+or through a recorded equality. A temporary sorted index of equality
+slots narrows lookup to a revision and span. The two exact row handles
+establish the link. The planner charges index construction, sorting,
+lookup and each candidate inspection against the shared work allowance.
+The storage budget includes the index and all vector growth. Each fold
+charges three calls and one potential callback, even for an absent
+value. Conversions and writes each charge another call. The action and
+pending limits also apply inside conditional regions.
+
+The [plan tests](../../glia/frontend/src/ir/specialize/write_tests.rs)
+model successful and failed writes. The [command emitter](core-emission.md#byte-output)
+uses the ABI v2 stdout adapter for reachable writes.
 
 ## Ordered products (2d.6a.2)
 

@@ -33,9 +33,28 @@ enum Parsed {
 
 type Error<'a> = ParseError<usize, Token<'a>, Failure>;
 
+/// Keep the parser's end-of-input observation separate from rendering.
+/// Other failures can also have an empty span and no offending text.
+#[derive(Debug)]
+pub struct ParseFailure {
+    pub diagnostic: Diagnostic,
+    pub unexpected_eof: bool,
+}
+
+impl ParseFailure {
+    fn from_parser(source: &str, phrase: bool, error: Error<'_>) -> Self {
+        Self {
+            unexpected_eof: matches!(error, ParseError::UnrecognizedEof { .. }),
+            diagnostic: report(source, error, |expected, prefix| {
+                source_hint(expected, phrase.then_some(prefix))
+            }),
+        }
+    }
+}
+
 /// Parse zero or more definitions. Entry-point checks belong to the checker.
 pub fn parse_file(source: &str) -> Result<File, Diagnostic> {
-    let (arena, Parsed::File(roots)) = parse(source, Token::File)? else {
+    let (arena, Parsed::File(roots)) = parse(source, Token::File).map_err(|e| e.diagnostic)? else {
         unreachable!()
     };
     Ok(File { arena, roots })
@@ -43,23 +62,29 @@ pub fn parse_file(source: &str) -> Result<File, Diagnostic> {
 
 /// Parse exactly one definition or expression.
 pub fn parse_phrase(source: &str) -> Result<ParsedPhrase, Diagnostic> {
+    parse_phrase_with_status(source).map_err(|e| e.diagnostic)
+}
+
+/// Parse the same single root as [`parse_phrase`], distinguishing unexpected
+/// end of input for interactive continuation.
+pub fn parse_phrase_with_status(source: &str) -> Result<ParsedPhrase, ParseFailure> {
     let (arena, Parsed::Phrase(root)) = parse(source, Token::Phrase)? else {
         unreachable!()
     };
     Ok(ParsedPhrase { arena, root })
 }
 
-fn parse(source: &str, mode: Token<'static>) -> Result<(Arena, Parsed), Diagnostic> {
+fn parse(source: &str, mode: Token<'static>) -> Result<(Arena, Parsed), ParseFailure> {
     let mut arena = Arena::default();
     let phrase = matches!(mode, Token::Phrase);
-    let input = std::iter::once(Ok((0, mode, 0))).chain(tokens(source, false)?);
+    let tokens = tokens(source, false).map_err(|diagnostic| ParseFailure {
+        diagnostic,
+        unexpected_eof: false,
+    })?;
+    let input = std::iter::once(Ok((0, mode, 0))).chain(tokens);
     let parsed = grammar::InputParser::new()
         .parse(source, &mut arena, input)
-        .map_err(|error| {
-            report(source, error, |expected, prefix| {
-                source_hint(expected, phrase.then_some(prefix))
-            })
-        })?;
+        .map_err(|error| ParseFailure::from_parser(source, phrase, error))?;
     Ok((arena, parsed))
 }
 
@@ -337,4 +362,42 @@ fn prelude_hint(expected: &[String]) -> &'static str {
         return "an identifier";
     }
     "a type argument after `Option`"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_error_spans_do_not_identify_eof() {
+        for error in [
+            ParseError::InvalidToken { location: 1 },
+            ParseError::User {
+                error: Failure::Allocation(1),
+            },
+        ] {
+            let failure = ParseFailure::from_parser("x", true, error);
+            assert_eq!(failure.diagnostic.span, 1..1);
+            assert_eq!(failure.diagnostic.found, None);
+            assert!(!failure.unexpected_eof);
+        }
+    }
+
+    #[test]
+    fn interactive_status_preserves_the_phrase_diagnostic() {
+        for (src, eof) in [
+            ("let x = ", true),
+            ("(1 + 2", true),
+            ("x +\n  ", true),
+            ("1 ) +", false),
+            ("1 ⚗", false),
+            ("2147483648", false),
+            (&" ".repeat(SOURCE_BYTES + 1), false),
+            (&"-".repeat(TOKEN_BUDGET + 1), false),
+        ] {
+            let failure = parse_phrase_with_status(src).unwrap_err();
+            assert_eq!(failure.unexpected_eof, eof);
+            assert_eq!(failure.diagnostic, parse_phrase(src).unwrap_err());
+        }
+    }
 }
