@@ -4,6 +4,7 @@ use super::{RunArgs, SETUP_TIMEOUT};
 use crate::auth_cmd::{interruptible, Interrupt, UserSession};
 use anyhow::{ensure, Context, Result};
 use libp2p::PeerId;
+use std::future::Future;
 use std::process::ExitCode;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
@@ -76,18 +77,17 @@ impl<'a> Execution<'a> {
         let mut interrupt = self.interrupt;
         let executor = match self.grant {
             Grant::Image(executor) => executor,
-            Grant::Bytes(runtime) => {
-                interruptible(interrupt.as_mut(), async {
-                    let mut load = runtime.load_request();
-                    load.get().set_wasm(bytes);
-                    let response = timeout(SETUP_TIMEOUT, load.send().promise)
-                        .await
-                        .context("Host timed out loading command component")?
-                        .context("Host refused to load command component")?;
-                    Ok(response.get()?.get_executor()?)
-                })
-                .await?
-            }
+            Grant::Bytes(runtime) => interruptible(interrupt.as_mut(), async {
+                let mut load = runtime.load_request();
+                load.get().set_wasm(bytes);
+                let response = timeout(SETUP_TIMEOUT, load.send().promise)
+                    .await
+                    .context("Host timed out loading command component")?
+                    .context("Host refused to load command component")?;
+                Ok(response.get()?.get_executor()?)
+            })
+            .await
+            .context("command not dispatched")?,
         };
         run_selected(self.peer, executor, selected, command, io, interrupt).await
     }
@@ -101,35 +101,48 @@ pub(super) async fn run_selected(
     io: CommandIo<'_>,
     mut interrupt: Interrupt<'_>,
 ) -> Result<ExitCode> {
-    let (granted, piped_stderr) =
-        interruptible(interrupt.as_mut(), executor_info(&executor)).await?;
+    let (granted, piped_stderr) = interruptible(interrupt.as_mut(), executor_info(&executor))
+        .await
+        .context("command not dispatched")?;
     ensure!(
         granted == selected.to_string(),
         "launch denied: granted Executor does not match the selected component ({selected})"
     );
     ensure!(piped_stderr, "Host Executor lacks command stderr support");
 
-    let process = interruptible(
-        interrupt.as_mut(),
-        spawn(peer, &executor, command, io.terminal),
-    )
-    .await?;
+    let process = spawn(peer, &executor, command, io.terminal, interrupt.as_mut()).await?;
     // The Process owns execution. Keep it through both output drains and wait.
-    let result = interruptible(interrupt, stream_command(&process, io)).await;
-    if let Err(error) = result {
-        // A kill reply only acknowledges the request. If the connection or
-        // epoch was lost, the Host remains responsible for backend cleanup.
-        let cleanup = timeout(SETUP_TIMEOUT, async {
-            process.kill_request().send().promise.await?;
-            process.wait_request().send().promise.await
-        })
-        .await;
-        return match cleanup {
-            Ok(Ok(_)) => Err(error),
-            _ => Err(error.context("command cleanup unconfirmed")),
-        };
+    match interruptible(interrupt, stream_command(&process, io)).await {
+        Ok(code) => Ok(code),
+        Err(error) => Err(terminate(error, std::future::ready(Ok(process))).await),
     }
-    result
+}
+
+// A reply can still transfer the owning Process after interruption. Bound
+// the whole drain, kill and wait together. Only wait certifies termination.
+async fn terminate(
+    error: anyhow::Error,
+    process: impl Future<Output = Result<process::Client>>,
+) -> anyhow::Error {
+    let cleanup = timeout(SETUP_TIMEOUT, async {
+        let process = process.await?;
+        // A lost kill acknowledgement does not invalidate a live wait.
+        // Keep both requests alive, even when the acknowledgement stalls.
+        let kill = process.kill_request().send().promise;
+        let mut wait = process.wait_request().send().promise;
+        tokio::select! {
+            biased;
+            _ = kill => wait.await,
+            status = &mut wait => status,
+        }?
+        .get()?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    match cleanup {
+        Ok(Ok(())) => error.context("command termination confirmed"),
+        _ => error.context("command cleanup unconfirmed"),
+    }
 }
 
 async fn spawn(
@@ -137,6 +150,7 @@ async fn spawn(
     executor: &executor::Client,
     command: RunArgs,
     terminal: bool,
+    mut interrupt: Interrupt<'_>,
 ) -> Result<process::Client> {
     // The child receives only peer metadata. Never pass the caller's graft.
     let (_, epoch) = tokio::sync::watch::channel(authority::Epoch::zero());
@@ -158,14 +172,22 @@ async fn spawn(
     for (index, arg) in command.argv.into_iter().enumerate() {
         args.set(index as u32, arg);
     }
-    // The spawn response commits admission. Pipelining stdin here violates
-    // the child initialization boundary.
-    let response = timeout(SETUP_TIMEOUT, spawn.send().promise)
+    // Check interruption before send. After send, even a lost reply cannot
+    // prove the Host did not start a child. Do not pipeline program input.
+    let pending = interruptible(interrupt.as_mut(), async { Ok(spawn.send().promise) })
         .await
-        .context("Host timed out admitting command Cell")?
-        .context("Host refused to spawn command Cell")?;
-    let process = response.get()?.get_process()?;
-    Ok(process)
+        .context("command not dispatched")?;
+    let mut reply = std::pin::pin!(async {
+        let response = timeout(SETUP_TIMEOUT, pending)
+            .await
+            .context("Host timed out admitting command Cell")?
+            .context("Host refused to spawn command Cell")?;
+        Ok(response.get()?.get_process()?)
+    });
+    match interruptible(interrupt, async { Ok(reply.as_mut().await) }).await {
+        Ok(result) => result.context("command cleanup unconfirmed"),
+        Err(error) => Err(terminate(error, reply).await),
+    }
 }
 
 pub(super) async fn executor_info(executor: &executor::Client) -> Result<(String, bool)> {
