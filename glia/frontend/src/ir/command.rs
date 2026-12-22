@@ -1,5 +1,5 @@
 //! Import-free ABI v2 commands. Only complete core text crosses this boundary.
-use super::specialize::{Action, Plan, Scalar};
+use super::specialize::{Action, Plan, Scalar, ValueKind};
 use super::{ArithmeticOperator, Initializer, Op, Program, Step};
 use crate::analysis::Analysis;
 use crate::types::BindingId;
@@ -117,8 +117,14 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
         // operand, so the allocated action slice bounds all three counts.
         let (current, instructions) = match action {
             Action::Declare(_) => (None, 0),
-            Action::Value(_, repr) => (Some(repr), usize::from(repr == I32)),
-            Action::Bind(_, repr) => (None, usize::from(repr == I32)),
+            Action::Value(_, ValueKind::Scalar(repr)) => (Some(repr), usize::from(repr == I32)),
+            Action::Bind(_, ValueKind::Scalar(repr)) => (None, usize::from(repr == I32)),
+            // core_wat rejects products before planning. Also fail closed
+            // if a private logical plan reaches this scalar-only emitter.
+            Action::Value(_, ValueKind::Pair(_))
+            | Action::Bind(_, ValueKind::Pair(_))
+            | Action::SaveLeft(_)
+            | Action::FinishPair(..) => return Err(invalid),
             Action::Call { target, .. } => {
                 (Some(plan.bodies.get(target).ok_or(invalid)?.key.result), 1)
             }
@@ -337,7 +343,7 @@ impl Emitter<'_> {
         }
         let mut index = slots;
         for action in actions {
-            if matches!(action, Action::Bind(d, I32) if !d.discard) {
+            if matches!(action, Action::Bind(d, ValueKind::Scalar(I32)) if !d.discard) {
                 if slots as usize >= self.limits.locals {
                     return Err(LocalLimit);
                 }
@@ -378,7 +384,7 @@ impl Emitter<'_> {
                     }
                     _ => return Err(invalid()),
                 },
-                Action::Value(node, repr) if top.is_none() => {
+                Action::Value(node, ValueKind::Scalar(repr)) if top.is_none() => {
                     match node.op {
                         Op::Integer(n) if repr == I32 => {
                             self.instruction("    i32.const ", n.into())?
@@ -402,7 +408,7 @@ impl Emitter<'_> {
                     }
                     top = Some(repr);
                 }
-                Action::Bind(def, repr)
+                Action::Bind(def, ValueKind::Scalar(repr))
                     if top == Some(repr) && !matches!(def.kind, Initializer::Function { .. }) =>
                 {
                     top = None;
