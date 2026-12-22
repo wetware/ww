@@ -1,5 +1,15 @@
 //! Evidence for the managed bottom layer only. Composition, live generation
 //! checks and operator approval of overrides are separate decisions.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "installed grants await explicit policy integration"
+    )
+)]
+pub(crate) mod selection;
+pub(crate) use selection::Installed;
+
 use super::{digest, proof, startup_guard_at, upgrade_cmd, Baseline, Receipt};
 use anyhow::{ensure, Context, Result};
 use cid::Cid;

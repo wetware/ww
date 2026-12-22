@@ -1935,7 +1935,7 @@ system::export!({iface_name}Guest);
             service_exit = supervisor.next_service_exit() => {
                 return Err(service_exit_error(service_exit));
             }
-        }, provenance));
+        }, provenance.map(|p| installation::startup::Installed::new(p, epoch_rx.clone(), ipfs_client.clone()))));
         let (deployment, provenance) = deployment_slot
             .as_mut()
             .expect("deployment was just installed");
