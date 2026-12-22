@@ -1,5 +1,5 @@
-//! Only this test installs a policy. Terminal verifies the challenge and
-//! activates the three user-bound images in a single authorization.
+//! The in-process Terminal controls the retirement watch. The installed
+//! owner test inspects the actual policy over a pinned loopback connection.
 use super::super::output::AcceptedArtifact;
 use super::*;
 use crate::{
@@ -276,4 +276,63 @@ async fn installed_source_terminal() -> Result<()> {
     drop(pool);
     fs.shutdown().await?;
     result?
+}
+
+/// Inspect a real installed policy over the pinned loopback Terminal. The
+/// disposable owner identity comes from HOME, independently of the listener.
+#[tokio::test]
+#[ignore = "requires disposable owner HOME, WW_TEST_GLIA_PORT, WW_TEST_GLIA_ALLOWED and WW_TEST_GLIA_IMAGES"]
+async fn installed_owner_grant() -> Result<()> {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Args {
+        #[command(flatten)]
+        host: crate::auth_cmd::LocalHost,
+    }
+    let port = std::env::var("WW_TEST_GLIA_PORT")?;
+    let allowed = match std::env::var("WW_TEST_GLIA_ALLOWED")?.as_str() {
+        "0" => false,
+        "1" => true,
+        _ => anyhow::bail!("expected 0 or 1"),
+    };
+    let args = Args::try_parse_from(["check", "--port", &port])?;
+    args.host
+        .with_session(std::future::pending(), async |session| {
+            let grant = session.grant;
+            assert!(grant.has_stat());
+            assert!(!grant.has_runtime() && !grant.has_identity() && !grant.has_authority());
+            assert!(!grant.has_network() && !grant.has_routing());
+            let extras = grant.get_extras()?;
+            assert_eq!(extras.len(), u32::from(allowed));
+            assert!(authority::get_extra::<executor::Client>(&extras, "command.executor").is_err());
+            if !allowed {
+                return Ok(());
+            }
+            let bound: executor::Client = authority::get_extra(&extras, GRANT)?;
+            let identity = bound.bytecode_cid_request().send().promise.await?;
+            let expected = std::env::var("WW_TEST_GLIA_IMAGES")?;
+            assert_eq!(
+                identity.get()?.get_cid()?.to_str()?,
+                expected.split(',').next().unwrap()
+            );
+            let spawn = || {
+                let mut request = bound.spawn_request();
+                request.get().set_pipe_stderr(true);
+                let mut argv = request.get().init_args(2);
+                argv.set(0, "command-driver");
+                argv.set(1, "source");
+                request
+            };
+            let mut wrong = spawn();
+            wrong.get().get_args()?.set(1, "core");
+            assert!(wrong.send().promise.await.is_err());
+            let blocked = spawn().send().promise.await?.get()?.get_process()?;
+            assert!(spawn().send().promise.await.is_err());
+            let wait = blocked.wait_request().send().promise;
+            blocked.kill_request().send().promise.await?;
+            assert_ne!(wait.await?.get()?.get_exit_code(), 0);
+            Ok(())
+        })
+        .await
 }
