@@ -29,7 +29,11 @@ pub enum Failure {
     Entry(Origin),
     DuplicateOperation(Origin),
     Unresolved(Origin),
-    NotCallable(Origin),
+    /// The callee prefix and its resolved outer constructor at the failed stage.
+    NotCallable {
+        site: Origin,
+        actual: Constructor,
+    },
     Unsupported(Origin),
     Mismatch {
         site: Origin,
@@ -62,7 +66,7 @@ enum Problem {
     DuplicateOperation(Origin),
     UnsupportedType(Origin),
     Unresolved,
-    NotCallable,
+    NotCallable(Constructor),
     Unsupported,
     Solver(Error),
 }
@@ -80,7 +84,7 @@ impl Problem {
             Self::UnsupportedType(origin) => Failure::Unsupported(origin),
             Self::Entry => Failure::Entry(site),
             Self::Unresolved => Failure::Unresolved(site),
-            Self::NotCallable => Failure::NotCallable(site),
+            Self::NotCallable(actual) => Failure::NotCallable { site, actual },
             Self::Unsupported => Failure::Unsupported(site),
             Self::Solver(Error::Mismatch { expected, actual }) => Failure::Mismatch {
                 site,

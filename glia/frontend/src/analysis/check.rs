@@ -799,7 +799,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 self.tx.unify(root, arrow, self.origin(span.clone()))?;
                 (latent, result)
             }
-            _ => return Err(Problem::NotCallable),
+            other => return Err(Problem::NotCallable(other.constructor())),
         };
         *self.span = span.clone();
         let site = self.origin(span.clone());

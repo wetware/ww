@@ -5,6 +5,77 @@ const EMIT: &str = "operation emit : i32 -> unit !{output}";
 const CHAIN: &str = "let id x = x let wrap x = id x ";
 
 #[test]
+fn not_callable_survives_rollback_and_exact_retry() {
+    let source = "let pair x !pure = (x, ()) let main () = pair 7 ()";
+    let file = parse_file(source).unwrap();
+    let start = source.find("pair 7").unwrap();
+    let expected = Failure::NotCallable {
+        site: Origin {
+            source: 19,
+            span: start..start + "pair 7".len(),
+        },
+        actual: Constructor::Pair,
+    };
+    let mut allocations = 0;
+    let mut cutoffs = 0;
+    for planner in [Planning::Full, Planning::Guarded] {
+        for retention in [Retention::Conservative, Retention::ClosedFirstOrder] {
+            for policy in [
+                Graph::reference,
+                Graph::factoring,
+                Graph::summarizing,
+                Graph::covering,
+                Graph::endpoints,
+            ] {
+                let run = |graph: &mut Graph, fail, budget| {
+                    let mut work = budget;
+                    let mut tx = graph.begin_with_planning(&mut work, planner).unwrap();
+                    let mut span = 0..source.len();
+                    TRIAL.set(Some((0, fail)));
+                    let problem = check::command(
+                        &mut tx,
+                        &file,
+                        source,
+                        19,
+                        &mut span,
+                        check::Declarations::default(),
+                        retention,
+                    )
+                    .err()
+                    .unwrap();
+                    drop(tx);
+                    let failure = problem.at(Origin { source: 19, span });
+                    let requests = TRIAL.take().unwrap().0;
+                    assert!(graph.joins().is_empty() && graph.constraints().is_empty());
+                    (failure, requests, budget - work)
+                };
+                let (original, requests, cost) = run(&mut policy(), 0, 1 << 21);
+                assert_eq!(original, expected);
+                allocations += requests;
+                cutoffs += cost;
+                for (fail, budget) in (1..=requests)
+                    .map(|i| (i, cost))
+                    .chain((0..cost).map(|w| (0, w)))
+                {
+                    let mut graph = policy();
+                    let (failure, _, used) = run(&mut graph, fail, budget);
+                    if fail == 0 {
+                        assert_eq!(failure, Failure::Resource(Error::WorkLimit));
+                        assert_eq!(used, budget);
+                    } else {
+                        assert_eq!(failure, Failure::Resource(Error::Allocation));
+                    }
+                    let (retry, _, used) = run(&mut graph, 0, cost);
+                    assert_eq!(used, cost);
+                    assert_eq!(retry, original);
+                }
+            }
+        }
+    }
+    println!("not callable allocations={allocations} cutoffs={cutoffs}");
+}
+
+#[test]
 fn post_parse_faults_and_exact_retry() {
     let cases = [
         ("let main () !pure = wrap ()", true, false),

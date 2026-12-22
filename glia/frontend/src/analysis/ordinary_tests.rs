@@ -567,7 +567,12 @@ fn original_m1_stages_entry_types_and_error_sites() {
                             actual: Constructor::I32,
                         },
                     )
-                    | ("m1-reject-application", Detail::NotCallable)
+                    | (
+                        "m1-reject-application",
+                        Detail::NotCallable {
+                            actual: Constructor::I32,
+                        },
+                    )
                     | ("m1-reject-perform-function", Detail::Unresolved) => (),
                     other => panic!("unexpected evidence {other:?}"),
                 }
@@ -591,6 +596,78 @@ fn original_m1_stages_entry_types_and_error_sites() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn not_callable_reports_the_resolved_constructor_and_exact_callee() {
+    use crate::diagnostic::{Class, Detail, Stage};
+    use Constructor::*;
+
+    let (items, _) = checks::inventory("All");
+    for (source, callee, actual) in [
+        ("let main () = (1 + 2) ()", "(1 + 2)", I32),
+        ("let f () = () let main () = f () 1 missing", "f ()", Unit),
+        (
+            "let n x = x let main () = let n = ((), 1) in n ()",
+            "n",
+            Pair,
+        ),
+        ("let main () = Byte::of_i32 7 ()", "Byte::of_i32 7", Option),
+        (
+            "let main () = (perform get ()) ()",
+            "(perform get ())",
+            Byte,
+        ),
+        // The fresh integer wins against x. The alias still names x.
+        (
+            "let f x = let alias = x in let _ = x + 1 in alias () let main () = ()",
+            "alias",
+            I32,
+        ),
+        // Unifying y with x first gives their variable root higher rank.
+        (
+            "let f x = let _ = (func y -> y) x in let _ = x + 1 in x () let main () = ()",
+            "x",
+            I32,
+        ),
+    ] {
+        for planner in [Planning::Guarded, Planning::Full] {
+            let failure = analyze_with_ordinary(
+                source,
+                19,
+                Some(Prelude {
+                    source: "operation get : unit -> Byte !{input}",
+                    revision: 91,
+                }),
+                &items,
+                &mut (1 << 21),
+                planner,
+                Retention::Conservative,
+            )
+            .err()
+            .unwrap();
+            let start = source.rfind(callee).unwrap();
+            let site = Origin {
+                source: 19,
+                span: start..start + callee.len(),
+            };
+            assert_eq!(
+                failure,
+                Failure::NotCallable {
+                    site: site.clone(),
+                    actual
+                },
+                "{source}"
+            );
+            TRIAL.set(Some((0, 1)));
+            let view = failure.observation();
+            assert_eq!(TRIAL.take().unwrap().0, 0);
+            assert_eq!(view.stage, Stage::Check);
+            assert_eq!(view.class, Class::SourceError);
+            assert_eq!(view.primary, Some(site));
+            assert_eq!(view.detail, Detail::NotCallable { actual });
         }
     }
 }

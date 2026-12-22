@@ -485,7 +485,7 @@ fn unsupported_targets_are_distinct_from_ir_and_source_failures() {
         let analyze = |src: &'static str| analyze_with_planning(src, 19, &mut 4096, planner);
         assert!(matches!(
             analyze(fixture!("bad-source")),
-            Err(CheckFailure::NotCallable(_))
+            Err(CheckFailure::NotCallable { .. })
         ));
         assert!(matches!(
             analyze(fixture!("weak-error")),
