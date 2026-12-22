@@ -8,7 +8,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
-use tokio::sync::{oneshot, Semaphore, SemaphorePermit};
+use tokio::sync::{oneshot, watch, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use ww::system_capnp::{byte_stream, executor, membrane, process};
 
@@ -22,7 +22,7 @@ const ASSEMBLER: usize = 2;
 const NAMES: [&str; 2] = ["glia.frontend", "glia.assembler"];
 // Admit one complete source pipeline per process. A lost lifecycle result
 // consumes its slot until an operator reconciles the backend offline.
-static LAUNCHES: Semaphore = Semaphore::const_new(3);
+pub(super) static LAUNCHES: Semaphore = Semaphore::const_new(3);
 type Slot = SemaphorePermit<'static>;
 
 struct Charge(Option<Slot>);
@@ -39,12 +39,27 @@ struct Build {
     unused: RefCell<[Option<Slot>; 3]>,
     observers: RefCell<Vec<CleanupObserver>>,
     stop: CancellationToken,
+    cancelled: watch::Receiver<bool>,
     transfers: [Transfer; 2],
     validated: RefCell<Vec<u8>>,
 }
 
+// Own the reservation from preflight through handoff. Retained role
+// capabilities cannot keep unused slots after the requester disappears.
+struct Scope(Rc<Build>);
+impl Drop for Scope {
+    fn drop(&mut self) {
+        self.0.close();
+        self.0.stop.cancel();
+    }
+}
+
 impl Build {
-    fn reserve(tools: Rc<Tools>, pool: &'static Semaphore) -> Result<Rc<Self>> {
+    fn reserve(
+        tools: Rc<Tools>,
+        pool: &'static Semaphore,
+        cancelled: watch::Receiver<bool>,
+    ) -> Result<Rc<Self>> {
         let mut budget = pool
             .try_acquire_many(3)
             .context("launch capacity exhausted")?;
@@ -53,6 +68,7 @@ impl Build {
             unused: RefCell::new(std::array::from_fn(|_| budget.split(1))),
             observers: RefCell::new(Vec::new()),
             stop: CancellationToken::new(),
+            cancelled,
             transfers: Default::default(),
             validated: Default::default(),
         }))
@@ -60,6 +76,10 @@ impl Build {
 
     fn generation(&self) -> &Generation {
         &self.tools.generation
+    }
+
+    fn active(&self) -> bool {
+        !self.stop.is_cancelled() && !*self.cancelled.borrow()
     }
 
     fn close(&self) {
@@ -87,7 +107,7 @@ impl Build {
         let (send, recv) = oneshot::channel();
         {
             let _live = self.generation().live()?;
-            ensure!(!self.stop.is_cancelled(), "launch cancelled");
+            ensure!(self.active(), "launch cancelled");
             ensure!(
                 role != ASSEMBLER || self.transfers[0].complete(),
                 "frontend incomplete"
@@ -143,10 +163,17 @@ impl Build {
                 }
             });
         }
-        let owner=self.generation().until_retired(async {
-            tokio::select!{ biased; _=self.stop.cancelled()=>anyhow::bail!("launch stopped"), reply=recv=>Ok(reply?) }
-        }).await?;
-        ensure!(!self.stop.is_cancelled(), "launch stopped");
+        let owner = self
+            .generation()
+            .until_retired(async {
+                tokio::select! {
+                    biased;
+                    _ = self.stop.cancelled() => anyhow::bail!("launch stopped"),
+                    reply = recv => Ok(reply?),
+                }
+            })
+            .await?;
+        ensure!(self.active(), "launch stopped");
         Ok(owner)
     }
 
@@ -222,7 +249,7 @@ impl executor::Server for Bound {
         let args = p.get()?;
         // Never graft caller authority or accept a caller-selected program.
         if args.has_membrane()
-            || args.get_env()?.len() != 0
+            || !args.get_env()?.is_empty()
             || !args.get_pipe_stderr()
             || args.has_fuel_policy()
             || args.get_args()?.len() != 2
@@ -231,9 +258,10 @@ impl executor::Server for Bound {
         {
             return Err(denied());
         }
-        let build = Build::reserve(self.0.clone(), &LAUNCHES)
+        let (kill, cancelled) = watch::channel(false);
+        let build = Build::reserve(self.0.clone(), &LAUNCHES, cancelled)
             .map_err(|_| capnp::Error::overloaded("launch capacity exhausted".into()))?;
-        let cancel = build.stop.clone().drop_guard();
+        let scope = Scope(build.clone());
         self.0.verify().await.map_err(|_| denied())?;
         let roles = Roles(
             [FRONTEND, ASSEMBLER].map(|role| capnp_rpc::new_client(Stage(build.clone(), role))),
@@ -244,8 +272,7 @@ impl executor::Server for Bound {
             .map_err(|_| denied())?;
         let _live = self.0.generation.live().map_err(|_| denied())?;
         r.get().init_instance_id().set_bytes(id.as_bytes());
-        r.get()
-            .set_process(delivery::project(build, driver, cancel));
+        r.get().set_process(delivery::project(scope, driver, kill));
         Ok(())
     }
 }

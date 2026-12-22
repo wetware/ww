@@ -15,6 +15,18 @@ use ww::{
     services::{CompilationService, Service},
 };
 
+// Match deployment::Retirement. Epoch invalidation takes the write lock
+// before the final sender can disappear, including on early test failure.
+struct EpochOwner(watch::Sender<Epoch>);
+impl Drop for EpochOwner {
+    fn drop(&mut self) {
+        self.0.send_modify(|epoch| {
+            epoch.seq += 1;
+            epoch.root = None;
+        });
+    }
+}
+
 struct Policy(SourcePolicy, PeerId);
 struct Session(PeerId, executor::Client);
 
@@ -24,22 +36,19 @@ impl auth_policy::Server for Policy {
         p: auth_policy::AuthorizeParams,
         mut r: auth_policy::AuthorizeResults,
     ) -> capnp::Result<()> {
-        let tools = self
+        let bound = self
             .0
-            .stage(p.get()?)
+            .bind(p.get()?)
             .await
             .map_err(|e| capnp::Error::failed(format!("{e:#}")))?;
         assert!(
-            tools.verify().await.is_err(),
+            bound.bytecode_cid_request().send().promise.await.is_err(),
             "grant active before commitment"
         );
         let user = UserId::from_public_key(&self.0.recipient).unwrap();
         let mut grant = r.get().init_decision().init_granted();
         grant.reborrow().init_user_id().set_bytes(&user.to_bytes());
-        grant.set_session(capnp_rpc::new_client(Session(
-            self.1,
-            capnp_rpc::new_client(binding::Bound(Rc::new(tools))),
-        )));
+        grant.set_session(capnp_rpc::new_client(Session(self.1, bound)));
         Ok(())
     }
 }
@@ -60,6 +69,8 @@ impl membrane::Server for Session {
 
 #[tokio::test]
 async fn no_compilation_from_ambient_or_program_authority() -> Result<()> {
+    // Check the CLI registration expression without opening a session.
+    let _registration = |args| super::super::dispatch::source(args, source);
     use capnp::traits::ImbueMut;
     let mut table = Vec::new();
     let mut msg = capnp::message::Builder::new_default();
@@ -113,6 +124,7 @@ async fn installed_source_terminal() -> Result<()> {
         root: Some(root),
         head: vec![],
     });
+    let epochs = EpochOwner(epochs);
     let installed = Installed::new(
         evidence.context("no signed capture")?,
         receiver.clone(),
@@ -216,7 +228,37 @@ async fn installed_source_terminal() -> Result<()> {
                     );
                     assert!(bad.result.is_err() && !bad.diagnostics.is_empty());
                     assert_eq!(bad.cleanup, Cleanup::Confirmed);
-                    epochs.send_modify(|e| e.seq += 1);
+                    let cancelled = source(
+                        session.grant,
+                        input.to_vec(),
+                        std::pin::pin!(std::future::ready(Ok(()))),
+                    )
+                    .await;
+                    assert!(cancelled.result.is_err());
+                    assert_eq!(cancelled.cleanup, Cleanup::NotDispatched);
+                    let bound: executor::Client =
+                        authority::get_extra(&session.grant.get_extras()?, GRANT)?;
+                    let launch = || {
+                        let mut q = bound.spawn_request();
+                        q.get().set_pipe_stderr(true);
+                        let mut argv = q.get().init_args(2);
+                        argv.set(0, "command-driver");
+                        argv.set(1, "source");
+                        q
+                    };
+                    let mut wrong = launch();
+                    wrong.get().get_args()?.set(1, "core");
+                    assert!(wrong.send().promise.await.is_err());
+                    // Hold stdin open. Cleanup must not require input or a free slot.
+                    let stalled = launch().send().promise.await?.get()?.get_process()?;
+                    assert!(launch().send().promise.await.is_err());
+                    let wait = stalled.wait_request().send().promise;
+                    stalled.kill_request().send().promise.await?;
+                    assert_ne!(wait.await?.get()?.get_exit_code(), 0);
+                    assert_eq!(binding::LAUNCHES.available_permits(), 3);
+                    eprintln!("blocked input cancelled, wait confirmed, capacity restored");
+                    let _pending = launch().send().promise.await?.get()?.get_process()?;
+                    drop(epochs);
                     let stale =
                         source(session.grant, input.to_vec(), session.interrupt.as_mut()).await;
                     assert!(stale.result.is_err());
@@ -228,6 +270,7 @@ async fn installed_source_terminal() -> Result<()> {
     let (result, closed) = host.run_until(async { tokio::join!(task, server) }).await;
     closed??;
     host.await;
+    assert_eq!(binding::LAUNCHES.available_permits(), 3);
     drop(stop);
     worker.await??;
     drop(pool);
