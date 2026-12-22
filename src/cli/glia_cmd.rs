@@ -28,6 +28,7 @@ mod output;
 )]
 mod input;
 
+#[cfg(unix)]
 #[allow(
     dead_code,
     reason = "private until a policy exports the supervised source Executor"

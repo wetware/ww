@@ -1,0 +1,236 @@
+//! Only this test installs a policy. Terminal verifies the challenge and
+//! activates the three user-bound images in a single authorization.
+use super::super::output::AcceptedArtifact;
+use super::*;
+use crate::{
+    auth_cmd::tests::{exercise_client, serve},
+    installation::startup,
+};
+use authority::{Epoch, RegisteredPolicy, TerminalServer, UserId};
+use libp2p::PeerId;
+use tokio::sync::watch;
+use ww::{
+    cell::{image::GuestTarget, mount::Mount},
+    launcher::issuance::{ExecutionCeiling, ExecutionFactory},
+    services::{CompilationService, Service},
+};
+
+struct Policy(SourcePolicy, PeerId);
+struct Session(PeerId, executor::Client);
+
+impl auth_policy::Server for Policy {
+    async fn authorize(
+        self: Rc<Self>,
+        p: auth_policy::AuthorizeParams,
+        mut r: auth_policy::AuthorizeResults,
+    ) -> capnp::Result<()> {
+        let tools = self
+            .0
+            .stage(p.get()?)
+            .await
+            .map_err(|e| capnp::Error::failed(format!("{e:#}")))?;
+        assert!(
+            tools.verify().await.is_err(),
+            "grant active before commitment"
+        );
+        let user = UserId::from_public_key(&self.0.recipient).unwrap();
+        let mut grant = r.get().init_decision().init_granted();
+        grant.reborrow().init_user_id().set_bytes(&user.to_bytes());
+        grant.set_session(capnp_rpc::new_client(Session(
+            self.1,
+            capnp_rpc::new_client(binding::Bound(Rc::new(tools))),
+        )));
+        Ok(())
+    }
+}
+impl membrane::Server for Session {
+    async fn graft(
+        self: Rc<Self>,
+        _: membrane::GraftParams,
+        mut r: membrane::GraftResults,
+    ) -> capnp::Result<()> {
+        r.get().set_peer_id(&self.0.to_bytes());
+        let mut item = r.get().init_extras(1).get(0);
+        item.set_name(GRANT);
+        item.init_cap()
+            .set_as_capability(self.1.client.clone().hook);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn no_compilation_from_ambient_or_program_authority() -> Result<()> {
+    use capnp::traits::ImbueMut;
+    let mut table = Vec::new();
+    let mut msg = capnp::message::Builder::new_default();
+    let mut grant = msg.init_root::<membrane::graft_results::Builder>();
+    grant.imbue_mut(&mut table);
+    struct Unused;
+    impl ww::system_capnp::runtime::Server for Unused {}
+    grant.set_runtime(capnp_rpc::new_client(Unused));
+    grant
+        .reborrow()
+        .init_extras(1)
+        .get(0)
+        .set_name("command.executor");
+    let report = source(
+        grant.into_reader(),
+        vec![],
+        std::pin::pin!(std::future::pending()),
+    )
+    .await;
+    assert!(report.result.is_err());
+    assert_eq!(report.cleanup, Cleanup::NotDispatched);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable signed installation, independent keyring, expected descriptor and isolated Kubo"]
+async fn installed_source_terminal() -> Result<()> {
+    let descriptor = std::env::var("WW_TEST_GLIA_DESCRIPTOR")?.parse()?;
+    let client = ipfs::HttpClient::new(std::env::var("IPFS_API")?);
+    let home = dirs::home_dir().unwrap();
+    let mount = Mount {
+        source: home.join(".ww/fhs").to_string_lossy().into_owned(),
+        target: GuestTarget::root(),
+    };
+    let (fs, resources) = cache::HostFsOwner::start(
+        tokio::runtime::Handle::current(),
+        cache::HostLimits::default(),
+    )?;
+    let (scope, owner, finalizer, _) = resources.try_filesystem_scope()?;
+    let tx = resources.try_foreground_transaction(resources.try_logical_io()?, &[&scope])?;
+    let (_keep, mut cancel) = watch::channel(false);
+    let boot = ipfs::BootClient::one_attempt(client.clone(), Duration::from_secs(30));
+    let (resolved, evidence) =
+        startup::resolve(&[mount], true, &boot, &tx, false, &mut cancel).await?;
+    let root =
+        ww::image::compose_root(None, resolved.mounts.first(), &[], &boot, &mut cancel).await?;
+    drop((tx, scope, owner));
+    finalizer.run().await?;
+    let (epochs, receiver) = watch::channel(Epoch {
+        seq: 0,
+        root: Some(root),
+        head: vec![],
+    });
+    let installed = Installed::new(
+        evidence.context("no signed capture")?,
+        receiver.clone(),
+        client,
+    );
+    let guard = EpochGuard {
+        issued_seq: 0,
+        receiver,
+    };
+    let key = ww::keys::generate()?;
+    let recipient = key.verifying_key();
+    let key = ww::keys::to_libp2p(&key)?;
+    let peer = key.public().to_peer_id();
+    let (stop, shutdown) = watch::channel(());
+    let pool = ww::services::ExecutorPool::new(1, shutdown.clone(), resources.clone());
+    let (compiler, request_rx) = tokio::sync::mpsc::channel(4);
+    let worker =
+        tokio::task::spawn_blocking(move || CompilationService { request_rx }.run(shutdown));
+    let allowed = std::env::var("WW_TEST_GLIA_IMAGES")?
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<Vec<Cid>, _>>()?;
+    assert_eq!(allowed.len(), 3);
+    let issuer = ExecutionFactory::new(
+        false,
+        guard.clone(),
+        pool.runtime_engine(),
+        Some(compiler),
+        rpc::CachePolicy::Isolated,
+        resources.clone(),
+        None,
+        Default::default(),
+        ExecutionCeiling::images(allowed, Default::default()),
+    );
+    let policy = SourcePolicy {
+        installed: Rc::new(installed),
+        guard: guard.clone(),
+        descriptor,
+        root,
+        recipient,
+    };
+    let registration = RegisteredPolicy {
+        policy: capnp_rpc::new_client(Policy(policy, peer)),
+        issuer: Some(Rc::new(issuer)),
+    };
+    let terminal = TerminalServer::with_registered_policy(peer, guard, registration).single_use();
+    let (client, stream) = tokio::io::duplex(8192);
+    let host = tokio::task::LocalSet::new();
+    let server = {
+        let _enter = host.enter();
+        serve(capnp_rpc::new_client(terminal), stream)
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(tokio::task::LocalSet::new().run_until(
+            exercise_client(
+                client,
+                peer,
+                key,
+                std::future::pending(),
+                async |mut session| {
+                    assert!(!session.grant.has_runtime());
+                    assert_eq!(session.grant.get_extras()?.len(), 1);
+                    let input =
+                        include_bytes!("../../../../tests/glia/conformance/m1/unit-main.glia");
+                    let report =
+                        source(session.grant, input.to_vec(), session.interrupt.as_mut()).await;
+                    eprintln!(
+                        "source exit={:?} cleanup={:?} diagnostic bytes={}",
+                        report.exit,
+                        report.cleanup,
+                        report.diagnostics.len()
+                    );
+                    let bytes = report.result?.into_bytes();
+                    assert_eq!((report.exit, report.cleanup), (Some(0), Cleanup::Confirmed));
+                    assert!(wasmparser::Parser::is_component(&bytes));
+                    use wasmparser::WasmFeatures as Features;
+                    wasmparser::Validator::new_with_features(
+                        Features::WASM3
+                            | Features::COMPONENT_MODEL
+                            | Features::CM_ASYNC
+                            | Features::CM_ASYNC_STACKFUL
+                            | Features::CM_THREADING,
+                    )
+                    .validate_all(&bytes)?;
+                    eprintln!(
+                        "accepted {} bytes {}",
+                        bytes.len(),
+                        cell::routing_key::derive(&bytes)
+                    );
+                    let bad = source(
+                        session.grant,
+                        b"let main = (".to_vec(),
+                        session.interrupt.as_mut(),
+                    )
+                    .await;
+                    eprintln!(
+                        "negative exit={:?} cleanup={:?} diagnostic bytes={}",
+                        bad.exit,
+                        bad.cleanup,
+                        bad.diagnostics.len()
+                    );
+                    assert!(bad.result.is_err() && !bad.diagnostics.is_empty());
+                    assert_eq!(bad.cleanup, Cleanup::Confirmed);
+                    epochs.send_modify(|e| e.seq += 1);
+                    let stale =
+                        source(session.grant, input.to_vec(), session.interrupt.as_mut()).await;
+                    assert!(stale.result.is_err());
+                    Ok(())
+                },
+            ),
+        ))
+    });
+    let (result, closed) = host.run_until(async { tokio::join!(task, server) }).await;
+    closed??;
+    host.await;
+    drop(stop);
+    worker.await??;
+    drop(pool);
+    fs.shutdown().await?;
+    result?
+}

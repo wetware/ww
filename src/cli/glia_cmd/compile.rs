@@ -179,3 +179,104 @@ async fn transfer(
     )?;
     Ok((code, bytes))
 }
+
+use super::dispatch::Cleanup;
+use crate::auth_cmd::Interrupt;
+use std::time::Duration;
+use ww::system_capnp::{membrane, process};
+
+const GRANT: &str = "glia.source";
+pub(super) struct Accepted(Vec<u8>);
+impl super::output::AcceptedArtifact for Accepted {
+    fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+type Report = super::dispatch::Report<Accepted>;
+
+pub(super) async fn source(
+    grant: membrane::graft_results::Reader<'_>,
+    input: Vec<u8>,
+    interrupt: Interrupt<'_>,
+) -> Report {
+    let mut report = Report {
+        result: Err(anyhow::anyhow!("source compilation denied")),
+        diagnostics: Vec::new(),
+        truncated: false,
+        stage: "driver",
+        exit: None,
+        cleanup: Cleanup::NotDispatched,
+    };
+    report.result = invoke(grant, input, interrupt, &mut report).await;
+    report.truncated = report.diagnostics.len() > DIAGNOSTICS;
+    report.diagnostics.truncate(DIAGNOSTICS);
+    report
+}
+
+async fn invoke(
+    grant: membrane::graft_results::Reader<'_>,
+    input: Vec<u8>,
+    mut interrupt: Interrupt<'_>,
+    report: &mut Report,
+) -> Result<Accepted> {
+    ensure!(input.len() <= SOURCE_LIMIT, "source exceeds 1 MiB");
+    let extras = grant.get_extras()?;
+    let mut found = None;
+    for entry in extras.iter() {
+        if entry.get_name()?.to_str()? == GRANT {
+            ensure!(found.is_none(), "ambiguous installed source grant");
+            found = Some(entry.get_cap().get_as_capability::<executor::Client>()?);
+        }
+    }
+    let executor = found.context("session lacks installed source grant")?;
+    let mut request = executor.spawn_request();
+    request.get().set_pipe_stderr(true);
+    let mut args = request.get().init_args(2);
+    args.set(0, "command-driver");
+    args.set(1, "source");
+    if futures::FutureExt::now_or_never(interrupt.as_mut()).is_some() {
+        anyhow::bail!("compilation interrupted");
+    }
+    report.cleanup = Cleanup::Unconfirmed;
+    let sent = request.send().promise;
+    let reply = async move { Ok(sent.await?.get()?.get_process()?) };
+    tokio::pin!(reply);
+    let owner = tokio::select! {
+        biased;
+        _=interrupt.as_mut()=>return interrupt_build(reply,report).await,
+        result=&mut reply=>result?,
+    };
+    let result = tokio::select! {
+        biased;
+        _=interrupt.as_mut()=>None,
+        result=transfer(&owner,&input,&mut report.diagnostics)=>Some(result),
+    };
+    let Some(Ok((code, bytes))) = result else {
+        return interrupt_build(std::future::ready(Ok(owner)), report).await;
+    };
+    report.exit = Some(code);
+    report.cleanup = Cleanup::Confirmed;
+    ensure!(code == 0 && !bytes.is_empty(), "source compilation failed");
+    Ok(Accepted(bytes))
+}
+
+async fn interrupt_build(
+    owner: impl std::future::Future<Output = Result<process::Client>>,
+    report: &mut Report,
+) -> Result<Accepted> {
+    let cleanup = async {
+        let owner = owner.await?;
+        let kill = owner.kill_request().send().promise;
+        let mut wait = owner.wait_request().send().promise;
+        let response = tokio::select! {_=kill=>wait.await, response=&mut wait=>response}?;
+        Result::<_>::Ok(response.get()?.get_exit_code())
+    };
+    if let Ok(Ok(code)) = tokio::time::timeout(Duration::from_secs(5), cleanup).await {
+        report.exit = Some(code);
+        report.cleanup = Cleanup::Confirmed;
+    }
+    anyhow::bail!("source compilation interrupted or transfer failed")
+}
+
+#[cfg(test)]
+mod tests;
