@@ -43,6 +43,24 @@ struct Tools {
     assembler: Tool,
 }
 
+// Stage under the login's existing aggregate grant, byte and fuel ceilings.
+// The issuer binds these pending Executors to the committed user.
+async fn stage_image(
+    generation: &Generation,
+    offer: &ww::system_capnp::execution_offer::Client,
+    bytes: Vec<u8>,
+) -> Result<Tool> {
+    let expected = cell::routing_key::derive(&bytes);
+    let mut request = offer.executor_request();
+    request.get().set_wasm(&bytes);
+    request.get().init_lifetime().set_restrict_to(FUEL);
+    drop(bytes);
+    let client = generation
+        .until_retired(async { Ok(request.send().promise.await?.get()?.get_executor()?) })
+        .await?;
+    Ok(Tool { client, expected })
+}
+
 impl SourcePolicy {
     // Expose only the constrained composition to the granting policy.
     async fn bind(
@@ -78,17 +96,7 @@ impl SourcePolicy {
             )
             .await?;
         let generation = selected.generation;
-        let stage = async |bytes: Vec<u8>| -> Result<Tool> {
-            let expected = cell::routing_key::derive(&bytes);
-            let mut request = offer.executor_request();
-            request.get().set_wasm(&bytes);
-            request.get().init_lifetime().set_restrict_to(FUEL);
-            drop(bytes);
-            let client = generation
-                .until_retired(async { Ok(request.send().promise.await?.get()?.get_executor()?) })
-                .await?;
-            Ok(Tool { client, expected })
-        };
+        let stage = async |bytes| stage_image(&generation, &offer, bytes).await;
         let [driver, frontend, assembler] = selected.images;
         let driver = stage(driver).await?;
         let frontend = stage(frontend).await?;
