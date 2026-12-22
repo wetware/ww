@@ -1,4 +1,4 @@
-# Import-free Glia command emission
+# Glia command emission
 
 The [frontend](../../glia/frontend/src/ir/command.rs) exposes
 `glia_frontend::command::core_wat`. Give it a committed command
@@ -17,13 +17,34 @@ twice, even if both arguments are 10.
 
 The sole export, `glia_main_v2`, evaluates the ordered initializer prefix
 on each invocation. It includes unused bindings, discards and definitions
-after `main`. It calls the selected entry once and returns zero. The module
-has no imports, start section, memory or output operations.
+after `main`. Successful initialization calls the selected entry once.
+Success returns zero. Scalar commands remain import-free with no memory.
+No command has a start section.
 
 An i32 argument occupies local zero. Each named i32 binding has its own
 local. A discard consumes an i32 with `drop`. Unit has a logical value
 and no machine payload. Erasing unit preserves the call that produced it.
 Static aliases and function declarations require no runtime storage.
+
+## Byte output
+
+The [write emitter](../../glia/frontend/src/ir/command/write.rs) uses one
+i32 for a byte or an optional byte. An unsigned comparison against 256
+accepts exactly 0 through 255. All other i32 inputs select the private
+`None` value 256. The emitter consumes the unit fallback before the closed
+literal and option. A present byte enters one conditional block and binds
+the original formal. Nested blocks restore the outer scope. Both paths
+yield unit. Conversion and folding alone need no imports.
+
+A planned write adds function import zero, `glia.command.v2.write`, and
+one page of imported `glia.data.v2.memory`. Internal calls account for
+the extra function. Each operation stores its byte at offset 16 and
+calls `write(16, 1)` once. The [adapter](core-abi.md#memory-and-suspension)
+owns bytes 0 through 15. It completes the transfer and checks the future
+before the application can reuse byte 16. A failure immediately returns
+tag 1 from the initializer wrapper or writing entry. The wrapper forwards
+the entry status. Even failure on the last completion can leave all bytes
+visible. No subsequent operation runs after failure.
 
 ## Bounds and failures
 
@@ -33,7 +54,14 @@ over actions, formatted output bytes and possible buffer copies. The first
 pass declares locals. The second installs bindings at their stores. An
 owner index distinguishes activations in a single scratch table.
 
-Emission limits count functions including the wrapper, machine slots per
+For arithmetic and byte plans a charged scan counts instructions and peak
+logical and machine operands, including conversion temporaries. Scratch
+includes suspended operands and a stack of fold records. Each record checks
+the fold identity, stage order and operand depth at the conditional join.
+The emitter reserves one temporary local per function that converts or
+writes and one local per callback formal.
+
+Emission limits count functions including the wrapper and imports, slots per
 function including arguments, planned actions, scratch bytes and text bytes.
 Text is capped at 8 MiB. Growth can temporarily require both the old and
 new buffers. The scratch allowance excludes those buffers, the retained
@@ -48,7 +76,7 @@ A caller can retry from the same analysis with a fresh allowance.
 
 ## Comparison for [#1096](https://github.com/wetware/ww/issues/1096)
 
-For San Antonio's command comparison, reuse `core_wat` before the
+For San Antonio's pure scalar command comparison, reuse `core_wat` before the
 [builder](../../glia/driver/src/builder.rs). Encode the returned text and
 invoke the core export in a fresh instance with no imports. This boundary
 needs a WAT encoder, but no WASI command wrapper, driver or Executor.
@@ -62,7 +90,7 @@ checked IR evaluator could retain a value without replaying initialization.
 Reinvoking this command repeats the entire initializer prefix.
 The completion tag carries no phrase value. Compare retention and
 exactly-once effects before choosing a phrase boundary. Persistent ownership,
-captures, dynamic callbacks, operation imports and browser hosting remain
+captures, dynamic callbacks and browser hosting remain
 outside this command API.
 
 ## Frontend Cell
@@ -79,11 +107,9 @@ this image. They do not authenticate a library or grant runtime authority.
 The checker and [checked IR](source-analysis.md#byte-command-ir) accept
 [byte echo](../../tests/glia/conformance/m1/echo-byte.glia) and
 [a greeting](../../glia/frontend/tests/fixtures/emission/greeting.glia).
-The [write planner](source-analysis.md#byte-write-specialization) can
-plan the greeting. Echo stops at the unsupported read operation.
-The command profile still reports `specialization Unsupported` for a
-completed byte plan before the scalar emitter can consume it. Neither
-program produces WAT or invokes the assembler.
+The [write planner](source-analysis.md#byte-write-specialization) and
+emitter support the greeting. Echo reports `specialization Unsupported`
+at the read operation before assembly.
 Digit operations and pair projections belong to separate checker profiles.
 
 Checking and `core_wat` share a [10 million unit work allowance](../../glia/frontend-cell/src/profile.rs).
@@ -141,6 +167,14 @@ The production artifact contains no probes. Native compilation supplies
 the byte comparison. The [test provisioner](../../tests/glia/command_driver.rs)
 uses fixed-epoch, method-restricted grants. The harness compares the three
 routes byte for byte and separately loads the source-mode result for execution.
+
+The [write tests](../../tests/glia/emission/write.rs) capture the source,
+core WAT, component WAT, binaries, stdout, stderr and status under
+`target/glia/greeting.*`. They compare the unmodified component with a
+source edit and inject transfer and completion failures at each write.
+A separate [core replay](../../tests/glia/emission/write/oracle.rs)
+records actual ABI calls and injects each failure tag. Only a test copy
+imports probes to expose operands and intermediate results.
 
 After building the fixtures, run
 `cargo test --locked -p ww --test glia_stage -- --include-ignored --nocapture`

@@ -20,7 +20,7 @@ The builder rejects other imports, mixed ABI versions and core start sections.
 A start function could perform work before command invocation.
 Other exports stay private to the component. The entry name identifies the
 version even for a pure command. The [core emitter](core-emission.md) currently
-targets the import-free scalar subset. For an incompatible interface, diagnose the
+supports scalar commands and byte output. For an incompatible interface, diagnose the
 ABI version, offending item and expected signature where applicable.
 
 ## Memory and suspension

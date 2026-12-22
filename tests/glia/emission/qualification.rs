@@ -81,16 +81,13 @@ async fn boundaries(front: &Frontend) {
         (m1!("reject-pure-partial"), "check Unresolved"),
         (m1!("wrap"), "check Unresolved"),
         (m1!("reject-syntax"), "parse Syntax"),
-        (fixture!("emission/greeting"), "specialization Unsupported"),
         ("let main () = perform IO::write_byte 7", "check Mismatch"),
         ("let main () = perform IO::read_byte 2", "check Mismatch"),
         ("let main () = let _ = perform IO::read_byte () in ()", "specialization Unsupported"),
         ("let unused = Byte::to_i32 let main () = ()", "specialization Unsupported"),
-        (
-            "let fold = Option::fold let of = Byte::of_i32 let main () = \
-             fold () (func b -> perform IO::write_byte b) (of 256)",
-            "specialization Unsupported",
-        ),
+        // A fold inside arithmetic lacks a fixed empty row even with a unit callback.
+        ("let main () = let _ = 64 + (let _ = Option::fold () (func b -> ()) (Byte::of_i32 65) in 2) in ()", "specialization Unsupported"),
+        ("let main () = let _ = 64 + (let _ = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 65) in 2) in ()", "specialization Unsupported"),
         ("let main () !pure = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 256)", "check Conflict"),
         ("let main () =", "parse Syntax"),
         ("let x = 1", "check Entry"),
@@ -288,11 +285,13 @@ pub(super) async fn test(p: &Pipeline<'_>) {
         measure(p, &meter, case, src, true).await;
     }
     boundaries(&p.frontend).await;
-    for src in [m1!("echo-byte"), fixture!("emission/greeting")] {
-        p.production
-            .reject("source", src.as_bytes(), "specialization Unsupported")
-            .await;
-    }
+    p.production
+        .reject(
+            "source",
+            m1!("echo-byte").as_bytes(),
+            "specialization Unsupported",
+        )
+        .await;
     for (name, expr) in [
         ("sum4096", "0".to_owned() + &" + 1".repeat(4096)),
         ("neg4096", "-".repeat(4096) + "(1)"),
