@@ -5,7 +5,7 @@ use super::Role;
 use crate::glia_installation::pipes::DRAIN_LIMIT;
 use anyhow::{ensure, Context, Result};
 use cid::Cid;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 pub(in super::super) enum Event<'a> {
     Lookup(Boundary),
@@ -13,7 +13,7 @@ pub(in super::super) enum Event<'a> {
     Writing(Boundary),
     Waiting,
     Read(Boundary, &'a [u8]),
-    Written,
+    Written(&'a [u8]),
     Closed,
     Waited(i32),
 }
@@ -49,19 +49,52 @@ struct Evidence {
     assembler: Vec<u8>,
 }
 
+// Opt in only for the two small source replays. These observations supply
+// inputs for independent WAT builds and never participate in the seal.
+#[derive(Default)]
+pub(super) struct Replay {
+    pub(super) core: Vec<u8>,
+    pub(super) component: Vec<u8>,
+}
+
+impl Replay {
+    fn observe(&mut self, role: Role, event: Event<'_>) {
+        let (out, chunk) = match (role, event) {
+            (Role::Frontend, Event::Read(Boundary::Stdout, bytes)) => (&mut self.core, bytes),
+            (Role::Assembler, Event::Written(bytes)) => (&mut self.component, bytes),
+            _ => return,
+        };
+        assert!(chunk.len() <= DRAIN_LIMIT - out.len());
+        out.extend_from_slice(chunk);
+    }
+}
+
 pub(super) struct Transfers {
     evidence: RefCell<Option<Evidence>>,
+    pub(super) replay: OnceCell<RefCell<Replay>>,
     pub(super) sealed: tokio::sync::Notify,
 }
 
 impl Transfers {
     pub(super) fn new(roles: &[Role]) -> Self {
         Self {
+            replay: OnceCell::new(),
             evidence: RefCell::new(Some(Evidence {
                 roles: roles.iter().map(|&r| (r, Transfer::default())).collect(),
                 assembler: Vec::new(),
             })),
             sealed: Default::default(),
+        }
+    }
+
+    pub(super) fn assert_frontend_complete(&self) {
+        let slot = self.evidence.borrow();
+        let evidence = slot.as_ref().unwrap();
+        if let Some((_, frontend)) = evidence.roles.iter().find(|(r, _)| *r == Role::Frontend) {
+            assert!(
+                frontend.complete(),
+                "assembler dispatched before public frontend completion"
+            );
         }
     }
 
@@ -89,7 +122,7 @@ impl Transfers {
                 }
                 (pipe, Pending, if chunk.is_empty() { Done } else { Ready })
             }
-            Event::Written => (Stdin, Pending, Ready),
+            Event::Written(_) => (Stdin, Pending, Ready),
             Event::Closed => (Stdin, Pending, Done),
             Event::Waited(0) => (Wait, Pending, Done),
             _ => return false,
@@ -103,6 +136,9 @@ impl Transfers {
         };
         if *state != from {
             return false;
+        }
+        if let Some(replay) = self.replay.get() {
+            replay.borrow_mut().observe(role, event);
         }
         *state = to;
         true

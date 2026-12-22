@@ -244,7 +244,8 @@ impl byte_stream::Server for Stream {
         self.build
             .operation(self.role, Boundary::Write, || request.send().promise)
             .await?;
-        self.build.record(self.role, Event::Written)
+        self.build
+            .record(self.role, Event::Written(params.get()?.get_data()?))
     }
 
     async fn close(
