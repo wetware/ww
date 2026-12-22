@@ -397,16 +397,19 @@ async fn restarted_host_checks_namespace_and_cli_ipns_history() {
         .route(
             "/api/v0/pin/add",
             post(move |uri: axum::http::Uri| {
-                let query = uri.query().unwrap().to_string();
-                if query == format!("arg={root}") {
-                    return (StatusCode::OK, "fixture image root retained");
+                let requests = Arc::clone(&requests);
+                async move {
+                    let query = uri.query().unwrap().to_string();
+                    if query == format!("arg={root}") {
+                        return (StatusCode::OK, "fixture image root retained");
+                    }
+                    requests.lock().unwrap().push(query);
+                    // Stop the Host at the first content access for the selected overlay.
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "fixture stopped at selected overlay",
+                    )
                 }
-                requests.lock().unwrap().push(query);
-                // Stop the Host at the first content access for the selected overlay.
-                (
-                    StatusCode::BAD_REQUEST,
-                    "fixture stopped at selected overlay",
-                )
             }),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
