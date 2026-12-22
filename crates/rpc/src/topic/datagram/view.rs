@@ -2,7 +2,7 @@
 //! owner and explicitly withdraws grants before asynchronous teardown.
 use super::{datagram, topic, DatagramTopic, EpochGuard, Error, Revoker};
 use authority::discovery_capnp::{candidate_sink, interfaces};
-use membrane::{membrane_with_guarded_handoff, GuardedPolicy, MethodProfile, RevocationGuard};
+use membrane::{membrane_with_guarded_handoff, CallGuard, GuardedPolicy, MethodProfile};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -15,13 +15,44 @@ struct Entry {
     topic: topic::Client<datagram::Owned>,
     revoke_topic: Rc<Revoker>,
     sink: candidate_sink::Client,
-    revoke_sink: Rc<RevocationGuard>,
+    revoke_sink: Rc<Revoker>,
+    // Only the entry owns the native target. Retained replies hold a weak proxy.
+    _sink_owner: Rc<dyn std::any::Any>,
 }
 
 impl Drop for Entry {
     fn drop(&mut self) {
         self.revoke_sink.revoke();
         self.revoke_topic.revoke();
+    }
+}
+
+// The membrane checks at send time. Retirement can still precede dispatch
+// or interrupt a suspended submission. Poll the native server directly so
+// cancellation drops its future without another queued RPC.
+struct ScopedSink<S> {
+    target: Weak<S>,
+    epoch: EpochGuard,
+    revoke: Rc<Revoker>,
+}
+
+impl<S: candidate_sink::Server> candidate_sink::Server for ScopedSink<S> {
+    async fn submit(
+        self: Rc<Self>,
+        params: candidate_sink::SubmitParams,
+        results: candidate_sink::SubmitResults,
+    ) -> capnp::Result<()> {
+        self.epoch.check()?;
+        self.revoke.check()?;
+        let target = self.target.upgrade().ok_or_else(closed)?;
+        let mut epochs = self.epoch.receiver.clone();
+        tokio::select! {
+            biased;
+            _ = self.revoke.0.cancelled() => Err(membrane::revoked_error("interface retired")),
+            Ok(_) = epochs.wait_for(|epoch| epoch.seq != self.epoch.issued_seq) =>
+                Err(membrane::stale_epoch_error("interface epoch retired")),
+            result = target.submit(params, results) => result,
+        }
     }
 }
 
@@ -80,11 +111,13 @@ impl InterfaceView {
     /// Issue a fresh pair, optionally replacing a specific generation in
     /// one revision. The Host must supply a sink scoped to this interface.
     /// The returned number correlates snapshots only within this view.
-    pub fn publish(
+    /// The native sink must commit synchronously and tolerate cancellation
+    /// before admission. Revocation cannot undo a completed admission.
+    pub fn publish<S: candidate_sink::Server>(
         &self,
         replace: Option<u64>,
         topic: &DatagramTopic,
-        sink: candidate_sink::Client,
+        target: Rc<S>,
     ) -> capnp::Result<u64> {
         let next = self.next()?;
         topic.port().check()?;
@@ -103,7 +136,7 @@ impl InterfaceView {
         } else if entries.len() >= usize::from(self.limit.get()) {
             return Err(Error::overloaded("interface limit".into()));
         }
-        let revoke_sink = RevocationGuard::new();
+        let revoke_sink = Rc::new(Revoker(tokio_util::sync::CancellationToken::new()));
         let methods = MethodProfile::new()
             .allow_method(candidate_sink::Client::submit_request)
             .expect("generated CandidateSink.submit")
@@ -111,6 +144,11 @@ impl InterfaceView {
         let policy = GuardedPolicy::new(Box::new(methods))
             .with_guard(Rc::new(self.epoch.clone()))
             .with_guard(revoke_sink.clone());
+        let sink = capnp_rpc::new_client(ScopedSink {
+            target: Rc::downgrade(&target),
+            epoch: self.epoch.clone(),
+            revoke: revoke_sink.clone(),
+        });
         let sink = membrane_with_guarded_handoff(sink, Rc::new(policy));
         let (topic, revoke_topic) = topic.combined();
         if let Some(id) = replace {
@@ -123,6 +161,7 @@ impl InterfaceView {
                 revoke_topic,
                 sink,
                 revoke_sink,
+                _sink_owner: target,
             },
         );
         self.revision.send_replace(next);
@@ -212,25 +251,72 @@ mod tests {
         }
     }
 
+    struct Blocked(Rc<tokio::sync::Notify>);
+
+    impl candidate_sink::Server for Blocked {
+        async fn submit(
+            self: Rc<Self>,
+            _: candidate_sink::SubmitParams,
+            _: candidate_sink::SubmitResults,
+        ) -> capnp::Result<()> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn retirement_drops_pending_submission_despite_retained_snapshot() {
+        use membrane::{call_failure_code, CallFailureCode};
+        run(async {
+            let topic = owner()?;
+            let view = InterfaceView::new(topic.endpoint.epoch.clone(), NonZeroU16::MIN);
+            let started = Rc::new(tokio::sync::Notify::new());
+            let target = Rc::new(Blocked(started.clone()));
+            let weak = Rc::downgrade(&target);
+            let id = view.publish(None, &topic, target)?;
+            let response = view.client().watch_request().send().promise.await?;
+            let retained = response.get()?.get_interfaces()?.get(0).get_sink()?;
+            let (result, ()) = tokio::join!(retained.submit_request().send().promise, async {
+                started.notified().await;
+                view.withdraw(id).unwrap();
+            });
+            assert_eq!(
+                call_failure_code(&result.err().unwrap()),
+                Some(CallFailureCode::TargetRevoked)
+            );
+            assert!(weak.upgrade().is_none());
+            assert!(retained.submit_request().send().promise.await.is_err());
+            topic.shutdown().await;
+            Ok(())
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn replacement_is_atomic_and_exhaustion_fails_closed() {
         run(async {
             let topic = owner()?;
             let unrelated = owner()?;
             let view = InterfaceView::new(topic.endpoint.epoch.clone(), NonZeroU16::MIN);
-            let sink: candidate_sink::Client = capnp_rpc::new_client(Sink);
+            let sink = Rc::new(Sink);
             let mut id = view.publish(None, &topic, sink.clone())?;
             // Equal epoch numbers from independent channels do not share retirement.
             assert!(view.publish(Some(id), &unrelated, sink.clone()).is_err());
             let retained = view.entries.borrow()[&id].sink.clone();
             retained.submit_request().send().promise.await?;
+            let queued = retained.submit_request().send();
             for _ in 0..128 {
                 let old = Rc::downgrade(&view.entries.borrow()[&id].revoke_topic);
                 id = view.publish(Some(id), &topic, sink.clone())?;
                 assert!(old.upgrade().is_none());
             }
+            assert!(
+                queued.promise.await.is_err(),
+                "retired sink dispatched a queued call"
+            );
             assert!(retained.submit_request().send().promise.await.is_err());
-            sink.submit_request().send().promise.await?;
+            let independent: candidate_sink::Client = capnp_rpc::new_client_from_rc(sink.clone());
+            independent.submit_request().send().promise.await?;
             view.revision.send_replace(u64::MAX);
             view.withdraw(id - 1)?;
             assert!(view.withdraw(id).is_err());

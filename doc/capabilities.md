@@ -199,7 +199,7 @@ one supervised discovery Cell through the child's bootstrap extras.
 The [P3 fixture](../tests/fixtures/topic/interfaces.md) exercises this path.
 Stock PID0 does not launch discovery.
 
-Publish a ready Datagram owner with a Host-supplied `CandidateSink` scoped
+Publish a ready Datagram owner with a native `CandidateSink` server scoped
 to the same generation. The view checks the Datagram epoch channel and
 guards both grants. The Host remains responsible for matching the sink.
 On discontinuity, call `withdraw` before asynchronous teardown. Use `clear`
@@ -207,6 +207,12 @@ on observation failure. Replacing an entry revokes its grants in the same
 turn. Other entries keep their references and subscriptions. Dropping
 the view disconnects watchers and revokes remaining grants. The Host still
 owns worker shutdown. Epoch retirement invalidates reads and grants.
+
+The sink proxy rechecks the grant at dispatch. Retirement wakes suspended
+submissions and drops their futures. Retained grants hold a weak reference
+to the sink. The native server must tolerate cancellation, enforce its own
+admission budgets and commit without yielding. Revocation cannot retract a
+hint already admitted.
 
 Call `watch(0)` for a complete inventory, then pass the last revision to
 wait for a change. Reconcile by generation within that view. Intervening

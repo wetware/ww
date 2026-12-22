@@ -10,7 +10,7 @@ fn view_for(epoch: EpochGuard) -> Rc<InterfaceView> {
 }
 
 fn install(view: &InterfaceView, replace: Option<u64>, host: &Host) -> capnp::Result<u64> {
-    view.publish(replace, host.topic(), host.sink().0)
+    view.publish(replace, host.topic(), host.native_sink())
 }
 
 // Local harness barrier only. The Cell issues exactly one watch and parks.
@@ -122,13 +122,12 @@ async fn revisions_cancellation_and_terminal_wakeups() {
 
             // With no consumer, superseded entries must not accumulate.
             let churn = view_for(epoch.clone());
-            let (sink, mut owner) = host.sink();
-            let mut generation = churn.publish(None, host.topic(), sink)?;
+            let mut owner = host.native_sink();
+            let mut generation = churn.publish(None, host.topic(), owner.clone())?;
             for _ in 0..128 {
                 let previous = Rc::downgrade(&owner);
-                let (sink, next) = host.sink();
-                owner = next;
-                generation = churn.publish(Some(generation), host.topic(), sink)?;
+                owner = host.native_sink();
+                generation = churn.publish(Some(generation), host.topic(), owner.clone())?;
                 assert!(previous.upgrade().is_none());
             }
             drop(owner);

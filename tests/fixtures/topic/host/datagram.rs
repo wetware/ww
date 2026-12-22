@@ -194,11 +194,15 @@ impl Host {
         self.topic().combined()
     }
 
-    fn sink(&self) -> (candidate_sink::Client, Rc<Sink>) {
-        let sink = Rc::new(Sink {
+    fn native_sink(&self) -> Rc<Sink> {
+        Rc::new(Sink {
             scope: Rc::downgrade(&self.scope),
             revoked: Cell::new(false),
-        });
+        })
+    }
+
+    fn sink(&self) -> (candidate_sink::Client, Rc<Sink>) {
+        let sink = self.native_sink();
         let policy = MethodProfile::new()
             .allow_method(candidate_sink::Client::submit_request)
             .unwrap()
