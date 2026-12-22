@@ -267,9 +267,20 @@ handles and latent arrow effects. Construction charges two additional
 edges per product and requires no separate product table.
 The scalar command path rejects the first product in arena order as
 `IR Unsupported` before specialization, including in an unused body.
-Static occurrences establish checker order. Product lowering must separately
-demonstrate once-only evaluation, observable order and suppression of the
-right field after an escaping failure.
+
+The private [specializer](../../glia/frontend/src/ir/specialize.rs) can
+plan a flat pair within one activation. Each field resolves independently
+to unit or i32. The function cache still admits only scalar arguments and
+results. A saved left field and its pending completion refer to the same
+checked node, including when the left field is unit. A right field can
+construct and discard another pair before returning its scalar result.
+Bindings store the entire logical value once. Reads retain their own
+reference occurrences. No physical product layout is selected.
+
+The [plan tests](../../glia/frontend/src/ir/specialize/tests/pairs.rs)
+observe field order, calls and binding reuse. An interrupted left call
+stops the test interpreter before the right field. Generated product
+execution and escaping failure behavior still require separate qualification.
 
 ## Staged calls
 

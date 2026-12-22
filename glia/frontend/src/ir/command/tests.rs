@@ -1,5 +1,8 @@
 use super::*;
-use crate::analysis::{analyze_with_planning, Binding, Failure as Check};
+use crate::analysis::{
+    analyze_with_ordinary, analyze_with_planning, Binding, Failure as Check, OrdinaryDeclaration,
+    Retention,
+};
 use crate::ir::family;
 use crate::ir::faults::{DELTA, PEAK, TRIAL};
 use crate::types::Planning::{Full, Guarded};
@@ -130,11 +133,8 @@ fn scratch_bytes(bindings: &[Binding]) -> usize {
     (last as usize + 1) * size_of::<Option<Local>>()
 }
 
-#[test]
-fn unused_prefix_costs_scratch_and_work_without_changing_code() {
-    use crate::analysis::{
-        analyze_with_ordinary, OrdinaryDeclaration, OrdinaryKind::*, ProjectionField::*, Retention,
-    };
+fn inventory() -> [OrdinaryDeclaration; 5] {
+    use crate::analysis::{OrdinaryKind::*, ProjectionField::*};
     let inventory = [
         Projection(Second),
         Projection(First),
@@ -142,13 +142,18 @@ fn unused_prefix_costs_scratch_and_work_without_changing_code() {
         OptionFold,
         ByteToI32,
     ];
-    let inventory = std::array::from_fn::<_, 5, _>(|i| OrdinaryDeclaration {
+    std::array::from_fn(|i| OrdinaryDeclaration {
         kind: inventory[i],
         origin: crate::types::Origin {
             source: 89,
             span: i..i + 1,
         },
-    });
+    })
+}
+
+#[test]
+fn unused_prefix_costs_scratch_and_work_without_changing_code() {
+    let inventory = inventory();
     for source in [
         UNIT,
         "let id x = x let alias = id let _ = alias 42 let main () = alias ()",
@@ -552,7 +557,7 @@ fn arithmetic_rejects_malformed_suspensions_and_unit_operands() {
     let unit = *p
         .ops
         .iter()
-        .find(|op| matches!(op, Action::Value(_, Unit)))
+        .find(|op| matches!(op, Action::Value(_, ValueKind::Scalar(Unit))))
         .unwrap();
     let Action::BeginRhs(outer) = p.ops[first] else {
         panic!()
@@ -593,7 +598,7 @@ fn arithmetic_rejects_malformed_suspensions_and_unit_operands() {
     let boundary = p
         .ops
         .iter()
-        .position(|a| matches!(a, Action::Value(_, Unit)))
+        .position(|a| matches!(a, Action::Value(_, ValueKind::Scalar(Unit))))
         .unwrap()
         + 1;
     p.bodies[0].ops.end = boundary;
@@ -722,6 +727,47 @@ fn measure_arithmetic() {
                 Err(ScratchLimit)
             );
             println!("{name} {planner:?} ops={} {need:?} scratch={scratch} wat={} work={} peak={peak} requests={requests}",p.ops.len(),text.len(),before-work);
+        }
+    }
+}
+
+#[test]
+fn logical_pair_plans_cannot_reach_scalar_output() {
+    let source = "let main () = let p = ((), 1) in let q = p in let _ = q in ()";
+    let declarations = inventory();
+    let mut baseline = None;
+    for planner in [Full, Guarded] {
+        for prefix in [0, 2, 5] {
+            let a = analyze_with_ordinary(
+                source,
+                1,
+                None,
+                &declarations[..prefix],
+                &mut 4096,
+                planner,
+                Retention::Conservative,
+            )
+            .unwrap();
+            let ir = Program::build(&a, &mut 4096).unwrap();
+            let mut work = 4096;
+            let p = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
+            // The dense table alone pays one extra work unit per unused declaration.
+            let counts = (
+                p.ops.len(),
+                p.usage.peak_pending,
+                4096 - work - prefix as u32,
+            );
+            assert_eq!(*baseline.get_or_insert(counts), counts);
+            let action = p
+                .ops
+                .iter()
+                .position(|op| matches!(op, Action::SaveLeft(_)))
+                .unwrap();
+            assert_eq!(emit(&p, &mut 4096, LIMITS), Err(InvalidPlan { action }));
+            assert!(matches!(
+                core_wat(&a, &mut 4096, SpecializationLimits::default(), LIMITS),
+                Err(Failure::Ir(IrFailure::Unsupported(_)))
+            ));
         }
     }
 }
