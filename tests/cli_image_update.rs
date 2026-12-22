@@ -718,6 +718,9 @@ impl Server {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "glia/development_package.rs"]
+mod glia_development;
 #[path = "glia/installation.rs"]
 mod glia_installation;
 mod support;
