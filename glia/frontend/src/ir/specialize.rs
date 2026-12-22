@@ -345,7 +345,7 @@ impl<'p> Builder<'p, '_> {
         let body = self.program.node(def.body);
         if self.program.first_byte.is_some() && key.declaration == self.program.entry {
             // Validate the entry by its actual ordered actions. Only the
-            // closed callback regions and explicit writes may add effects.
+            // closed callback regions and explicit byte operations may add effects.
             if latent != body.judgment.evaluation {
                 return Err(self.unsupported(&body.span));
             }
@@ -508,11 +508,11 @@ impl<'p> Builder<'p, '_> {
 
     fn eval(&mut self, id: Id) -> Result<()> {
         let node = self.program.node(id);
-        // In the write subset, groups and lets sequence their children.
+        // In the byte subset, groups and lets sequence their children.
         // Applications still need a pure target or a verified fold.
-        if self.write_scope() {
+        if self.io_scope() {
             match node.op {
-                Op::Perform { .. } => return self.write(id, node),
+                Op::Perform { .. } => return self.perform(id, node),
                 Op::Fold { .. } => return self.fold(id, node),
                 Op::Group(_) | Op::Let(..) | Op::Apply { .. } => {}
                 _ => self.pure(node.judgment.evaluation, &node.span)?,
@@ -586,7 +586,7 @@ impl<'p> Builder<'p, '_> {
                 latent,
                 ..
             } => {
-                if self.write_scope() {
+                if self.io_scope() {
                     if let Some((_, d)) = self.ordinary(callee)? {
                         return self.convert(id, d, argument, *latent);
                     }

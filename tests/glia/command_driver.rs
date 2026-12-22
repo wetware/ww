@@ -163,6 +163,12 @@ impl Run {
             "expected {expected}: {}",
             self.diagnostic
         );
+        if self.diagnostic.len() <= 256 {
+            eprintln!(
+                "driver rejected status={} artifact_bytes=0 diagnostic={:?}",
+                self.code, self.diagnostic
+            );
+        }
         self.diagnostic
     }
 }

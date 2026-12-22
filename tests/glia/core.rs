@@ -454,6 +454,16 @@ async fn check(
     expected: Outcome,
     injection: Inject,
 ) -> Observed {
+    check_input(engine, bytes, expected, injection, tokio::io::empty()).await
+}
+
+async fn check_input(
+    engine: RuntimeEngine,
+    bytes: &[u8],
+    expected: Outcome,
+    injection: Inject,
+    input: impl tokio::io::AsyncRead + Send + Sync + Unpin + 'static,
+) -> Observed {
     let observed = Arc::new(Mutex::new(Observed::default()));
     let blocked = Arc::new(Notify::new());
     let stdout = Writer {
@@ -463,7 +473,7 @@ async fn check(
     };
     let (builder, _handles) = Builder::ordinary(
         Program::Bytes(bytes.to_vec()),
-        tokio::io::empty(),
+        input,
         stdout,
         tokio::io::sink(),
         crate::support::filesystem_ownership(),

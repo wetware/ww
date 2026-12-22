@@ -53,6 +53,12 @@ impl Endpoint {
         self.closed
     }
 
+    /// Borrow the live editor for ticket checks. Do not retain this borrow
+    /// while polling input or waiting for the consumer.
+    pub(crate) fn editor(&self) -> Option<&Session> {
+        self.session.as_ref()
+    }
+
     /// Take the single request for the active consumer. Receipt does not
     /// authorize another phrase. The consumer must acknowledge cessation.
     pub fn cancellation(&mut self) -> Option<Ticket> {
@@ -344,7 +350,7 @@ impl Endpoint {
 
     pub fn eof(&mut self) -> Result<(), Fault> {
         if self.closed {
-            return self.session.as_ref().map(|_| ()).ok_or(Fault::Disconnected);
+            return self.editor().map(|_| ()).ok_or(Fault::Disconnected);
         }
         let partial = self.paste.is_some();
         self.disconnect();

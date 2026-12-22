@@ -4,6 +4,7 @@ use crate::ir::sites;
 use crate::types::Planning;
 use ByteAction::*;
 
+const ECHO: &str = include_str!("../../../../../tests/glia/conformance/m1/echo-byte.glia");
 const GREETING: &str = include_str!("../../../tests/fixtures/emission/greeting.glia");
 const PLANNERS: [Planning; 2] = [Planning::Guarded, Planning::Full];
 
@@ -34,6 +35,8 @@ enum Event {
     Literal,
     Convert(i32, Option<u8>),
     Enter(u8),
+    Read(Option<u8>),
+    ReadError(Span),
     Write(u8),
     WriteError(Span),
     Return,
@@ -44,6 +47,12 @@ use Event::*;
 // Test model only. Follow action boundaries, not source syntax. Failure
 // stops at the attempted write even if an earlier byte already succeeded.
 fn trace(plan: &Plan<'_>, fail: usize) -> Vec<Event> {
+    with_input(plan, fail, Ok(None))
+}
+
+type ResultInput = std::result::Result<Option<u8>, ()>;
+
+fn with_input(plan: &Plan<'_>, fail: usize, input: ResultInput) -> Vec<Event> {
     let ir = plan.program;
     let mut values = Vec::new();
     let mut events = Vec::new();
@@ -110,6 +119,15 @@ fn trace(plan: &Plan<'_>, fail: usize) -> Vec<Event> {
                 } else {
                     skip = Some(fold);
                 }
+            }
+            Action::Byte(ReadOrFail(site)) => {
+                assert_eq!(top.take(), Some(Value::Unit));
+                let Ok(byte) = input else {
+                    events.push(ReadError(ir.node(site).span.clone()));
+                    return events;
+                };
+                events.push(Read(byte));
+                top = Some(Value::OptionByte(byte));
             }
             Action::Byte(WriteOrFail(site)) => {
                 let Some(Value::Byte(byte)) = top.take() else {
@@ -364,7 +382,7 @@ fn nested(n: usize) -> String {
 #[test]
 fn every_failure_leaves_the_program_reusable_at_exact_limits() {
     use controls::{same_plan, trial};
-    for src in [GREETING, &nested(6)] {
+    for src in [GREETING, ECHO, &nested(6)] {
         for planner in PLANNERS {
             let mut work = u32::MAX;
             let a = check(src, planner, &mut work);
@@ -555,4 +573,35 @@ fn static_and_dormant_references_do_not_use_external_slots_as_locals() {
             assert_eq!(p.bodies.len(), 1);
         });
     }
+}
+
+#[test]
+fn echo_distinguishes_eof_and_each_typed_failure_site() {
+    verify(ECHO, |p| {
+        assert_eq!(p.usage.calls, 6);
+        for b in [0, 255] {
+            let byte = Some(b);
+            assert_eq!(
+                with_input(p, 0, Ok(byte)),
+                [Default, Literal, Read(byte), Enter(b), Write(b), Return]
+            );
+            let start = ECHO.find("perform IO::write_byte b").unwrap();
+            assert_eq!(
+                with_input(p, 1, Ok(byte)),
+                [
+                    Default,
+                    Literal,
+                    Read(byte),
+                    Enter(b),
+                    Write(b),
+                    WriteError(start..start + "perform IO::write_byte b".len())
+                ]
+            );
+        }
+        assert_eq!(with_input(p, 0, Ok(None)), [Default, Literal, Read(None)]);
+        assert_eq!(
+            with_input(p, 0, Err(())),
+            [Default, Literal, ReadError(70..94)]
+        );
+    });
 }

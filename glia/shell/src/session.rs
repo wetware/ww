@@ -5,6 +5,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use glia_frontend::{parse_phrase_with_status, Diagnostic, ParsedPhrase, SOURCE_BYTES};
 
+// Private until the shell Cell has a checked-body consumer.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod scalar;
+
 impl PasteFraming {
     fn initial_mode(self) -> Mode {
         match self {

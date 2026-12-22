@@ -3,8 +3,9 @@
 use super::*;
 use crate::ir::ByteOperation;
 
-pub(super) const IMPORTS: &str = r#"  (import "glia.command.v2" "write" (func (param i32 i32) (result i32)))
-  (import "glia.data.v2" "memory" (memory 1))
+pub(super) const WRITE: &str = r#"  (import "glia.command.v2" "write" (func (param i32 i32) (result i32)))
+"#;
+pub(super) const MEMORY: &str = r#"  (import "glia.data.v2" "memory" (memory 1))
 "#;
 
 #[derive(PartialEq)]
@@ -128,6 +129,23 @@ impl Emitter<'_> {
                 self.put("    end\n")?;
                 *scope = frame.outer;
                 unit
+            }
+            ReadOrFail(id)
+                if *top == unit
+                    && matches!(
+                        node(id)?,
+                        Op::Perform {
+                            operation: ByteOperation::Read,
+                            ..
+                        }
+                    ) =>
+            {
+                // -1 is an uncaught ReadError here, never a missing byte.
+                self.put("    call $byte\n")?;
+                self.instruction("    local.tee ", temp.into())?;
+                self.put("    i32.const -1\n    i32.eq\n    if\n      i32.const 1\n      return\n    end\n")?;
+                self.instruction("    local.get ", temp.into())?;
+                Some(OptionByte)
             }
             WriteOrFail(id)
                 if *top == Some(Byte)
