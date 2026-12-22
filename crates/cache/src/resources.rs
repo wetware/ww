@@ -303,6 +303,17 @@ impl HostResources {
         })
     }
 
+    /// The reaper publishes completion before returning the root permit.
+    /// Single-root tests can await that release without retrying admission.
+    #[cfg(feature = "test-support")]
+    pub async fn wait_for_cleanup_capacity(&self) {
+        let _permit = self
+            .cleanup_roots
+            .acquire()
+            .await
+            .expect("filesystem admission closed before recovery");
+    }
+
     pub fn try_filesystem_scope(
         self: &Arc<Self>,
     ) -> Result<(FsScope, FsOwner, FsFinalizer, FsCompletion), AdmissionError> {
