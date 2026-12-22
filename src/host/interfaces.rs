@@ -1,6 +1,6 @@
 //! One interface owner per selected IPv4 binding on an executor LocalSet.
 //! The observer supplies complete snapshots and explicit discontinuities.
-//! No clock, platform notifications or automatic discovery activation here.
+//! The optional platform driver supplies observations. No stock activation.
 
 use authority::EpochGuard;
 use rpc::local_tasks;
@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "linux")]
+mod watch;
 
 /// The Host selects one local address and its on-link prefix for this generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

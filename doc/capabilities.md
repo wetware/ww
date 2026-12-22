@@ -163,7 +163,8 @@ Stock PID0 does not open a membership.
 ### Interface generations
 
 [`InterfaceManager`](../src/host/interfaces.rs) accepts injected observations
-on one executor `LocalSet`. No OS observer or stock service drives it yet.
+on one executor `LocalSet`. The [platform observer](interface-observation.md)
+can drive it explicitly. Stock discovery remains inactive.
 Use one manager per epoch. Keep the `Observer` handle for the lifetime of
 the subscription. Subscribe before starting a scan. Drain pending changes
 before submitting a complete snapshot. A concurrent change, a newer scan

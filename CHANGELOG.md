@@ -6,10 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add opt-in Linux interface observation for discovery generations.
+  Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Add Host interface-generation management for injected observations.
   Discontinuities retire affected owners even when addresses and indices
-  repeat. Healthy owners have no time limit. Platform observation and stock
-  discovery remain inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+  repeat. Healthy owners have no time limit. Stock
+  discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
 
 - Add explicit Host ownership of interface-bound IPv4 multicast Topics on
   Linux and macOS. Each generation owns separate receive and transmit
