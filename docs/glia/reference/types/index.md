@@ -31,7 +31,7 @@ count : ('a -> bool !e) -> list<'a> -> i32 !e
 
 Applying `count` to a test produces a function waiting for a list. Supplying the list runs the traversal. An effect on the last arrow belongs to that invocation. Evaluating the arguments can have effects of its own.
 
-A repeated variable expresses a relationship. It doesn’t name a specific effect. See [why callbacks matter](/docs/explanation/#why-does-a-callback-change-the-effects).
+A repeated variable expresses a relationship. It doesn’t name a specific effect. See [why callbacks matter](/docs/explanation/types-and-effects/#why-does-a-callback-change-the-effects).
 
 ## Inference
 
@@ -114,7 +114,7 @@ Assume `lookup` returns an optional value and can raise a typed failure. The exa
 
 In either expression, a successful lookup that finds nothing is an ordinary absence. The second expression preserves the distinction between that answer and a failed request at each position. It does not retry the request.
 
-See [missing blocks and failures](/docs/explanation/#is-a-missing-block-a-failure).
+See [missing blocks and failures](/docs/explanation/absence/#is-a-missing-block-a-failure).
 
 ## Absence, failure and a value
 
