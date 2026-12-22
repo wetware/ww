@@ -6,6 +6,7 @@
 )]
 
 mod body;
+mod display;
 mod evaluate;
 mod shell;
 pub use shell::{EvalError, Report, Scalar, Shell};

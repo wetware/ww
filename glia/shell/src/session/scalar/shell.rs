@@ -1,5 +1,4 @@
-//! Cell-side consumer. The wire acknowledges disposition only. The Cell
-//! receives typed results and owned diagnostics separately, once per ticket.
+//! One typed report per ticket. Send a bounded display with its disposition.
 use super::evaluate::{Stack, Value};
 use super::{Failure, Scalars};
 use crate::transport::{Endpoint, Fault, FinishError};
@@ -46,11 +45,25 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(connection: NonZeroU64) -> Self {
+        Self::with_endpoint(Endpoint::new(connection))
+    }
+
+    /// A new Process receives its launch ID in the first Hello frame.
+    pub fn accepting() -> Self {
+        Self::with_endpoint(Endpoint::accepting())
+    }
+
+    fn with_endpoint(endpoint: Endpoint) -> Self {
         Self {
-            endpoint: Endpoint::new(connection),
+            endpoint,
             state: None,
             pending: None,
         }
+    }
+
+    /// Exact bytes accepted by the guest bootstrap for the pending action.
+    pub fn interrupt_key(&self) -> Option<[u8; 16]> {
+        self.endpoint.interrupt_key()
     }
 
     /// Consume one frame. A ticket authorizes evaluation only in this owner.
@@ -131,9 +144,10 @@ impl Shell {
         let result = state
             .run(&mut shell.endpoint, &input, &mut work, fuel, &mut service)
             .await?;
+        let display = super::display::render(&result)?;
         shell
             .endpoint
-            .finish(input, result.outcome)
+            .complete(input, result.outcome, Some(display))
             .map_err(|error| match error {
                 FinishError::Disconnected(fault) => fault,
                 FinishError::Refused(_) => Fault::Protocol,
