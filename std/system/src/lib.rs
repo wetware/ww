@@ -65,6 +65,10 @@ pub mod discovery_capnp {
     include!(concat!(env!("OUT_DIR"), "/discovery_capnp.rs"));
 }
 
+// Apply the same validation to both independently generated bindings.
+#[path = "../../../capnp/socket_address.rs"]
+mod socket_address;
+
 #[allow(
     dead_code,
     clippy::extra_unused_type_parameters,

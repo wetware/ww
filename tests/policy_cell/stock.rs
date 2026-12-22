@@ -1,5 +1,7 @@
 //! Exercise the Host generation with test PID0 and a verified effective FHS.
 use super::*;
+#[path = "recovery.rs"]
+mod recovery;
 use authority::system_capnp::executor;
 use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork};
 use futures::{AsyncReadExt, StreamExt};
@@ -180,32 +182,47 @@ async fn execute_command(
     Ok((executor, id))
 }
 
-async fn exercise_logins(
-    mut server: Swarm<libp2p_stream::Behaviour>,
-    mode: &str,
-    epoch: &watch::Sender<Epoch>,
-) -> Result<()> {
-    let peer = *server.local_peer_id();
+async fn listen(server: &mut Swarm<libp2p_stream::Behaviour>) -> Result<libp2p::Multiaddr> {
     server.listen_on("/memory/0".parse()?)?;
     let address = loop {
         if let SwarmEvent::NewListenAddr { address, .. } = server.select_next_some().await {
             break address;
         }
     };
+    Ok(address)
+}
+
+async fn dial(
+    peer: libp2p::PeerId,
+    address: libp2p::Multiaddr,
+    drivers: &mut tokio::task::JoinSet<()>,
+) -> Result<libp2p_stream::Control> {
     let mut client = swarm();
-    let mut control = client.behaviour().new_control();
+    let control = client.behaviour().new_control();
     client.dial(
         libp2p::swarm::dial_opts::DialOpts::peer_id(peer)
             .addresses(vec![address])
             .build(),
     )?;
-    let mut drivers = tokio::task::JoinSet::new();
-    drivers.spawn_local(async move { while server.next().await.is_some() {} });
     while !matches!(
         client.select_next_some().await,
         SwarmEvent::ConnectionEstablished { peer_id, .. } if peer_id == peer
     ) {}
     drivers.spawn_local(async move { while client.next().await.is_some() {} });
+
+    Ok(control)
+}
+
+async fn exercise_logins(
+    mut server: Swarm<libp2p_stream::Behaviour>,
+    mode: &str,
+    epoch: &watch::Sender<Epoch>,
+) -> Result<()> {
+    let peer = *server.local_peer_id();
+    let address = listen(&mut server).await?;
+    let mut drivers = tokio::task::JoinSet::new();
+    drivers.spawn_local(async move { while server.next().await.is_some() {} });
+    let mut control = dial(peer, address, &mut drivers).await?;
 
     if matches!(mode, "general" | "images" | "limited" | "shared") {
         exercise_execution(&mut control, peer, mode, epoch).await?;
@@ -260,88 +277,134 @@ async fn exercise_logins(
     Ok(())
 }
 
+struct Host {
+    epoch: watch::Sender<Epoch>,
+    gate: Arc<KernelReadyGate>,
+    identity: kernel::IdentityState,
+    network: rpc::NetworkState,
+    control: libp2p_stream::Control,
+}
+
+struct Running {
+    terminate: watch::Sender<()>,
+    worker: JoinHandle<Result<Outcome>>,
+}
+
+impl Host {
+    fn new(server: &Swarm<libp2p_stream::Behaviour>, image: &image::Image) -> Self {
+        let (epoch, receiver) = watch::channel(Epoch {
+            seq: 1,
+            head: vec![],
+            root: Some(image.root),
+        });
+        let gate = Arc::new(KernelReadyGate::new(receiver.clone()));
+        Self {
+            epoch,
+            gate,
+            identity: kernel::IdentityState::pending(receiver),
+            network: rpc::NetworkState::from_peer_id(server.local_peer_id().to_bytes()),
+            control: server.behaviour().new_control(),
+        }
+    }
+
+    async fn start(
+        &self,
+        image: &image::Image,
+        ticked: &ticked_executor::TickedExecutor,
+        compiler: mpsc::Sender<CompileRequest>,
+    ) -> Result<Running> {
+        let engine = ticked.runtime_engine();
+        let boot = ipfs::BootClient::one_attempt(image.backend.clone(), Duration::from_secs(10));
+        let (_cancel, mut cancel_rx) = watch::channel(false);
+        let file = cell::image::select_kernel_file(image.root, &boot, &mut cancel_rx).await?;
+        let prepared =
+            kernel::PreparedKernel::prepare(file, &kernel::Compilation::default(), engine.clone())
+                .await?;
+        let resources = support::filesystem_resources();
+        let ownership = support::filesystem_ownership();
+        let tree = Arc::new(cell::vfs::CidTree::new(
+            image.root,
+            image.backend.clone(),
+            image.staging.path().to_owned(),
+            resources.clone(),
+            ownership.test_scope().clone(),
+        ));
+        let cache = cache::PinsetCache::new(
+            Arc::new(ww::deployment::RetainedPinner::new(image.backend.clone())),
+            1024,
+            resources.clone(),
+        )
+        .await?;
+        let (terminate, terminate_rx) = watch::channel(());
+        let (constructed, construction) = oneshot::channel();
+        let (admit, admitted) = oneshot::channel();
+        let generation = kernel::Generation::new(
+            prepared,
+            kernel::Root::new(image.root, tree),
+            EpochGuard {
+                issued_seq: self.epoch.borrow().seq,
+                receiver: self.epoch.subscribe(),
+            },
+            self.identity.clone(),
+            self.gate.clone(),
+            kernel::Bootstrap::new(
+                self.network.clone(),
+                mpsc::channel(1).0,
+                Arc::new(ed25519_dalek::SigningKey::from_bytes(&[7; 32])),
+                self.control.clone(),
+                Vec::new(),
+            ),
+            kernel::RuntimeInputs::new(
+                false,
+                engine,
+                compiler,
+                rpc::CachePolicy::Shared,
+                Arc::new(cache),
+                resources,
+            ),
+            kernel::Stdio::Closed,
+            terminate_rx,
+            kernel::LaunchAdmission {
+                constructed,
+                admitted,
+            },
+        )?;
+        let worker = tokio::task::spawn_local(generation.run());
+        construction.await?;
+        let _ = admit.send(());
+        Ok(Running { terminate, worker })
+    }
+}
+
+async fn wait_ready(gate: &KernelReadyGate) {
+    while !gate.is_ready() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 async fn exercise(
     mode: &str,
     ticked: &ticked_executor::TickedExecutor,
     compiler: mpsc::Sender<CompileRequest>,
 ) -> Result<()> {
     let image = image::Image::new(mode).await?;
-    let engine = ticked.runtime_engine();
-    let boot = ipfs::BootClient::one_attempt(image.backend.clone(), Duration::from_secs(10));
-    let (_cancel, mut cancel_rx) = watch::channel(false);
-    let file = cell::image::select_kernel_file(image.root, &boot, &mut cancel_rx).await?;
-    let prepared =
-        kernel::PreparedKernel::prepare(file, &kernel::Compilation::default(), engine.clone())
-            .await?;
-    let resources = support::filesystem_resources();
-    let ownership = support::filesystem_ownership();
-    let tree = Arc::new(cell::vfs::CidTree::new(
-        image.root,
-        image.backend.clone(),
-        image.staging.path().to_owned(),
-        resources.clone(),
-        ownership.test_scope().clone(),
-    ));
-    let cache = cache::PinsetCache::new(
-        Arc::new(ww::deployment::RetainedPinner::new(image.backend.clone())),
-        1024,
-        resources.clone(),
-    )
-    .await?;
-    let (epoch, receiver) = watch::channel(Epoch {
-        seq: 1,
-        head: vec![],
-        root: Some(image.root),
-    });
-    let gate = Arc::new(KernelReadyGate::new(receiver.clone()));
-    let (terminate, terminate_rx) = watch::channel(());
-    let (constructed, construction) = oneshot::channel();
-    let (admit, admitted) = oneshot::channel();
     let server = swarm();
-    let mut control = server.behaviour().new_control();
-    let generation = kernel::Generation::new(
-        prepared,
-        kernel::Root::new(image.root, tree),
-        EpochGuard {
-            issued_seq: 1,
-            receiver: receiver.clone(),
-        },
-        kernel::IdentityState::pending(receiver),
-        gate.clone(),
-        kernel::Bootstrap::new(
-            rpc::NetworkState::from_peer_id(server.local_peer_id().to_bytes()),
-            mpsc::channel(1).0,
-            Arc::new(ed25519_dalek::SigningKey::from_bytes(&[7; 32])),
-            control.clone(),
-            Vec::new(),
-        ),
-        kernel::RuntimeInputs::new(
-            false,
-            engine,
-            compiler,
-            rpc::CachePolicy::Shared,
-            Arc::new(cache),
-            resources,
-        ),
-        kernel::Stdio::Closed,
-        terminate_rx,
-        kernel::LaunchAdmission {
-            constructed,
-            admitted,
-        },
-    )?;
+    let host = Host::new(&server, &image);
     let tasks = LocalTaskScope::enter();
-    let mut worker = tokio::task::spawn_local(generation.run());
-    construction.await?;
-    let _ = admit.send(());
+    let Running {
+        terminate,
+        mut worker,
+    } = host.start(&image, ticked, compiler).await?;
+    let Host {
+        epoch,
+        gate,
+        mut control,
+        ..
+    } = host;
     let protocol = libp2p::StreamProtocol::new(rpc::user_terminal::PROTOCOL);
     let outcome = tokio::select! {
         result = &mut worker => result??,
-        _ = async {
-            while !gate.is_ready() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        } => {
+        _ = wait_ready(&gate) => {
             ensure!(matches!(mode, "absent" | "exit" | "general" | "images" | "limited" | "shared"), "unexpected PID0 readiness");
             // Only a Host with a registered policy can own this protocol.
             ensure!(control.accept(protocol.clone()).is_err() == (mode != "absent"),
@@ -401,6 +464,20 @@ async fn login_commits_only_policy_selected_execution() -> Result<()> {
 }
 
 async fn exercise_modes(modes: &[&'static str]) -> Result<()> {
+    with_compiler(async |ticked, compile_tx| {
+        for &mode in modes {
+            exercise(mode, ticked, compile_tx.clone())
+                .await
+                .context(mode)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn with_compiler(
+    run: impl AsyncFnOnce(&ticked_executor::TickedExecutor, mpsc::Sender<CompileRequest>) -> Result<()>,
+) -> Result<()> {
     timeout(
         Duration::from_secs(120),
         LocalSet::new().run_until(async {
@@ -410,11 +487,7 @@ async fn exercise_modes(modes: &[&'static str]) -> Result<()> {
             let compiler = tokio::task::spawn_blocking(move || {
                 CompilationService { request_rx }.run(shutdown_rx)
             });
-            for &mode in modes {
-                exercise(mode, &ticked, compile_tx.clone())
-                    .await
-                    .context(mode)?;
-            }
+            run(&ticked, compile_tx).await?;
             drop(shutdown);
             compiler.await?
         }),
