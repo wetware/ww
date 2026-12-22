@@ -410,10 +410,82 @@ async fn discovery_bindings_share_method_keys_and_datagram_layout() -> capnp::Re
         |msg| {
             assert_eq!(msg.get_data()?, b"announcement");
             let source = msg.get_source()?;
-            assert_eq!(source.get_ipv4(), 0xc000_0216);
+            assert_eq!(u32::from(source.require_ipv4()?), 0xc000_0216);
             assert_eq!(source.get_port(), 49001);
             Ok(())
         },
     )
     .await
+}
+
+#[test]
+fn discovery_ipv4_legacy_wire_layout_and_unknown_tag() -> capnp::Result<()> {
+    use authority::discovery_capnp::socket_address as host;
+    use capnp::{message, serialize};
+    use system::discovery_capnp::socket_address as cell;
+
+    // Frozen output of capnp encode with the pre-union SocketAddress.
+    let mut legacy = [
+        0, 0, 0, 0, 2, 0, 0, 0, // one segment, two words
+        0, 0, 0, 0, 1, 0, 0, 0, // one data word, no pointers
+        22, 2, 0, 192, 0x69, 0xbf, 0, 0, // IPv4, port, padding
+    ];
+    let read = |bytes: &[u8]| serialize::read_message(bytes, message::ReaderOptions::new());
+    let old = read(&legacy)?;
+    let source = old.get_root::<cell::Reader>()?;
+    let ip = std::net::Ipv4Addr::new(192, 0, 2, 22);
+    assert_eq!(source.require_ipv4()?, ip);
+    assert_eq!(source.get_port(), 49001);
+
+    let mut msg = message::Builder::new_default();
+    let mut dest = msg.init_root::<host::Builder>();
+    dest.set_ip(ip.into());
+    dest.set_port(49001);
+    let bytes = serialize::write_message_to_words(&msg);
+    // The old reader ignores the additional pointer. Its data word is unchanged.
+    assert_eq!(&bytes[16..24], &legacy[16..24]);
+    legacy[22] = 2;
+    let unknown = read(&legacy)?;
+    assert!(unknown.get_root::<host::Reader>()?.ip().is_err());
+    assert!(unknown.get_root::<cell::Reader>()?.require_ipv4().is_err());
+    Ok(())
+}
+
+#[test]
+fn discovery_ipv6_validates_network_octets_in_both_bindings() -> capnp::Result<()> {
+    use authority::discovery_capnp::socket_address as host;
+    use capnp::message;
+    use system::discovery_capnp::socket_address as cell;
+    let ip = "fe80::1234:abcd".parse::<std::net::Ipv6Addr>().unwrap();
+    let mut msg = message::Builder::new_default();
+    let mut source = msg.init_root::<cell::Builder>();
+    source.set_ip(ip.into());
+    source.set_port(49001);
+    let decoded = msg.get_root_as_reader::<host::Reader>()?;
+    assert_eq!(decoded.ip()?, std::net::IpAddr::V6(ip));
+    assert_eq!(decoded.get_port(), 49001);
+    assert!(decoded.require_ipv4().is_err());
+    let host::Ipv6(bytes) = decoded.which()? else {
+        panic!("wrong family")
+    };
+    assert_eq!(bytes?, &ip.octets());
+    // Neither an ordinary IPv6 address nor a mapped IPv4 address can
+    // pass an IPv4-only reader, including the Cell callback's reader.
+    for v6 in [ip, std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()] {
+        msg.init_root::<host::Builder>().set_ip(v6.into());
+        assert_eq!(
+            msg.get_root_as_reader::<cell::Reader>()?
+                .require_ipv4()
+                .unwrap_err()
+                .kind,
+            capnp::ErrorKind::Unimplemented
+        );
+    }
+    for length in [0, 1, 15, 17, 32] {
+        msg.init_root::<host::Builder>()
+            .set_ipv6(&[0; 32][..length]);
+        assert!(msg.get_root_as_reader::<cell::Reader>()?.ip().is_err());
+        assert!(msg.get_root_as_reader::<host::Reader>()?.ip().is_err());
+    }
+    Ok(())
 }

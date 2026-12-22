@@ -1,6 +1,6 @@
 //! Read checked arithmetic in evaluation order. The syntax owns operand and
 //! operator spans. The graph owns each ordered join, including identity folds.
-use super::{Analysis, Detail, Fact};
+use super::{Analysis, Detail, Fact, Tables};
 use crate::types::{Join, JoinOperand, Judgment};
 use crate::{Expr, Expression, Operator, Span};
 
@@ -44,12 +44,23 @@ impl Analysis<'_> {
     /// Returns None for unrelated syntax and expressions from another parse.
     /// A sign absorbed by a decimal belongs to the integer literal.
     pub fn arithmetic<'a>(&'a self, expr: Expr<'a>) -> Option<ArithmeticSteps<'a>> {
-        let fact = self.fact(expr)?;
+        self.tables
+            .arithmetic(expr, self.fact(expr)?, self.graph.joins())
+    }
+}
+
+impl Tables {
+    pub(super) fn arithmetic<'a>(
+        &'a self,
+        expr: Expr<'a>,
+        fact: &'a Fact,
+        joins: &'a [Join],
+    ) -> Option<ArithmeticSteps<'a>> {
         let (count, indices) = match (expr.kind(), fact.detail) {
             (Expression::Negate(signs, _), _) => (signs.len(), &[][..]),
             (Expression::Infix(_, terms), Detail::Infix(start)) => {
                 let n = terms.iter().len();
-                (n, &self.tables.infix[start..start + n])
+                (n, &self.infix[start..start + n])
             }
             _ => return None,
         };
@@ -57,7 +68,7 @@ impl Analysis<'_> {
             expr,
             fact,
             indices,
-            joins: self.graph.joins(),
+            joins,
             remaining: 0..count,
         })
     }

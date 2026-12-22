@@ -72,6 +72,14 @@ pub struct ParsedPhrase {
 }
 
 impl ParsedPhrase {
+    pub(crate) fn expression_count(&self) -> usize {
+        self.arena.expressions.len()
+    }
+
+    pub(crate) fn owns(&self, expr: Expr<'_>) -> bool {
+        std::ptr::eq(expr.arena, &self.arena)
+    }
+
     pub fn root(&self) -> Phrase<'_> {
         match self.root {
             Root::Definition(id) => Phrase::Definition(self.arena.definition(id)),

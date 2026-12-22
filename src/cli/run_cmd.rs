@@ -1,4 +1,5 @@
-//! Native client for an explicitly delegated, image-bound command Executor.
+//! Native command resolution and execution. Authority never comes from the operand.
+mod execution;
 mod transport;
 
 #[cfg(unix)]
@@ -7,9 +8,9 @@ use std::process::ExitCode;
 
 use crate::client_transport::SETUP_TIMEOUT;
 use anyhow::{ensure, Context, Result};
-use ww::system_capnp::{byte_stream, executor, membrane, process};
+use ww::system_capnp::{executor, membrane};
 
-const CHUNK: usize = 16 * 1024;
+use execution::{executor_info, CommandIo, Execution};
 
 #[derive(clap::Args)]
 #[command(override_usage = "ww run <SOURCE> [ARG]...")]
@@ -79,11 +80,18 @@ impl RunArgs {
             peer_id == expected_host.to_bytes(),
             "launch denied: grant Host peer ID differs from the configured Host peer ID"
         );
-        let (_, epoch) = tokio::sync::watch::channel(authority::Epoch::zero());
-        let child = authority::membrane_client(epoch, peer_id);
+        // A delegated command keeps its original Executor and native signal
+        // handling. It never consults a user session, even on failure.
+        let mut pending = std::pin::pin!(std::future::pending());
+        let io = CommandIo {
+            stdin: &mut tokio::io::stdin(),
+            stdout: &mut tokio::io::stdout(),
+            stderr: &mut tokio::io::stderr(),
+            terminal: io::stdout().is_terminal(),
+        };
 
         let source = self.argv.first_mut().context("missing command source")?;
-        let selected = if is_command_name(source) {
+        if is_command_name(source) {
             // Resolve only within this authenticated graft. Never spawn through
             // the named capability or fall back to a file in the caller's CWD.
             let path = format!("/bin/{source}.wasm");
@@ -92,7 +100,17 @@ impl RunArgs {
                     |_| anyhow::anyhow!("launch denied: command {path} not found in Host grant"),
                 )?;
             let (cid, _) = executor_info(&named).await?;
-            ipfs::cid_identity::parse_cid(&cid).context("invalid named command bytecode CID")?
+            let selected = ipfs::cid_identity::parse_cid(&cid)
+                .context("invalid named command bytecode CID")?;
+            execution::run_selected(
+                expected_host,
+                executor,
+                selected,
+                self,
+                io,
+                pending.as_mut(),
+            )
+            .await
         } else {
             let url = std::env::var("IPFS_API").unwrap_or_else(|_| "http://localhost:5001".into());
             let kubo = ipfs::BootClient::one_attempt(ipfs::HttpClient::new(url), SETUP_TIMEOUT);
@@ -100,40 +118,10 @@ impl RunArgs {
                 .await
                 .with_context(|| format!("resolve command source {source:?}"))?;
             *source = resolved.argv0;
-            cell::routing_key::derive(&resolved.bytes)
-        };
-        let (granted, piped_stderr) = executor_info(&executor).await?;
-        ensure!(
-            granted == selected.to_string(),
-            "launch denied: granted Executor does not match the selected component ({selected})"
-        );
-        ensure!(piped_stderr, "Host Executor lacks command stderr support");
-
-        let mut spawn = executor.spawn_request();
-        let mut params = spawn.get();
-        params.set_membrane(child);
-        params.set_pipe_stderr(true);
-        // Only the client sees the final output stream. The Cell writes to a pipe.
-        if io::stdout().is_terminal() {
-            let no_color = !super::color_allowed();
-            let mut env = params.reborrow().init_env(1 + u32::from(no_color));
-            env.set(0, "WW_STDOUT_TTY=1");
-            if no_color {
-                env.set(1, "NO_COLOR=1");
-            }
+            Execution::delegated(expected_host, executor, pending.as_mut())
+                .run_exact(&resolved.bytes, self, io)
+                .await
         }
-        let mut args = params.init_args(u32::try_from(self.argv.len())?);
-        for (index, arg) in self.argv.into_iter().enumerate() {
-            args.set(index as u32, arg);
-        }
-        // The spawn response commits admission. Pipelining stdin here violates
-        // the child initialization boundary.
-        let response = tokio::time::timeout(SETUP_TIMEOUT, spawn.send().promise)
-            .await
-            .context("Host timed out admitting command Cell")?
-            .context("Host refused to spawn command Cell")?;
-        let process = response.get()?.get_process()?;
-        stream_command(&process).await
     }
 }
 
@@ -144,21 +132,6 @@ fn is_command_name(source: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         && ipfs::cid_identity::parse_cid(source).is_err()
-}
-
-async fn executor_info(executor: &executor::Client) -> Result<(String, bool)> {
-    let response = tokio::time::timeout(
-        SETUP_TIMEOUT,
-        executor.bytecode_cid_request().send().promise,
-    )
-    .await
-    .context("Host timed out during Executor lookup")?
-    .context("cannot inspect granted Executor")?;
-    let info = response.get()?;
-    Ok((
-        info.get_cid()?.to_str()?.to_owned(),
-        info.get_supports_piped_stderr(),
-    ))
 }
 
 #[cfg(unix)]
@@ -217,87 +190,6 @@ unsafe fn command_socket(fd: i32) -> Result<std::os::unix::net::UnixStream> {
     let socket = UnixStream::from(owned);
     socket.set_nonblocking(true)?;
     Ok(socket)
-}
-
-async fn stream_command(process: &process::Client) -> Result<ExitCode> {
-    let (stdin, stdout, stderr) = tokio::time::timeout(SETUP_TIMEOUT, async {
-        tokio::try_join!(
-            process.stdin_request().send().promise,
-            process.stdout_request().send().promise,
-            process.stderr_request().send().promise,
-        )
-    })
-    .await
-    .context("Host timed out opening command streams")?
-    .context("open command streams")?;
-    let input = send_input(stdin.get()?.get_stream()?);
-    let stdout = copy_output(stdout.get()?.get_stream()?, tokio::io::stdout());
-    let stderr = copy_output(stderr.get()?.get_stream()?, tokio::io::stderr());
-    let wait = async {
-        let wait = process.wait_request().send().promise;
-        tokio::pin!(wait);
-        let response = tokio::select! {
-            biased;
-            status = &mut wait => status,
-            result = input => {
-                result?;
-                wait.await
-            }
-        }
-        .context("lost Host while waiting for command Cell")?;
-        u8::try_from(response.get()?.get_exit_code())
-            .context("Host returned an invalid native exit status")
-    };
-    let (code, (), ()) = tokio::try_join!(wait, stdout, stderr)?;
-    Ok(ExitCode::from(code))
-}
-
-async fn send_input(stream: byte_stream::Client) -> Result<()> {
-    use tokio::io::AsyncReadExt;
-    let mut stdin = tokio::io::stdin();
-    let mut buf = [0; CHUNK];
-    loop {
-        let n = stdin.read(&mut buf).await.context("read native stdin")?;
-        if n == 0 {
-            stream
-                .close_request()
-                .send()
-                .promise
-                .await
-                .context("close Cell stdin")?;
-            return Ok(());
-        }
-        let mut write = stream.write_request();
-        write.get().set_data(&buf[..n]);
-        // A guest can exit without reading all input. Process.wait and the two
-        // output streams observe transport loss independently.
-        if let Err(error) = write.send().promise.await {
-            if error.kind == capnp::ErrorKind::Disconnected {
-                return Ok(());
-            }
-            return Err(error).context("write Cell stdin");
-        }
-    }
-}
-
-async fn copy_output(
-    stream: byte_stream::Client,
-    mut dest: impl tokio::io::AsyncWrite + Unpin,
-) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
-    loop {
-        let mut read = stream.read_request();
-        read.get().set_max_bytes(CHUNK as u32);
-        let response = read.send().promise.await.context("read command output")?;
-        let bytes = response.get()?.get_data()?;
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        dest.write_all(bytes)
-            .await
-            .context("write command output")?;
-        dest.flush().await.context("flush command output")?;
-    }
 }
 
 #[cfg(all(test, unix))]

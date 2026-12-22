@@ -1,10 +1,14 @@
-# Interface-scoped IPv4 discovery. The Host delegates Topic(Datagram)
+# Interface-scoped discovery. The Host delegates Topic(Datagram)
 # and CandidateSink independently. Neither grant authorizes a dial.
 
 @0xacab3f1064b59511;
 
 struct SocketAddress @0xf1ca5a6213a1824c {
-  ipv4 @0 :UInt32;  # First octet is the high byte, e.g. 192.0.2.22 = 0xc0000216.
+  # The grant selects the interface, even for link-local addresses.
+  union {
+    ipv4 @0 :UInt32;  # First octet is the high byte.
+    ipv6 @2 :Data;    # Exactly 16 network-order bytes, no zone identifier.
+  }
   port @1 :UInt16;
 }
 

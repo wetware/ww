@@ -175,10 +175,10 @@ impl Analysis<'_> {
 }
 
 impl Tables {
-    // All selected declarations occupy graph slots, including unused ones.
+    // Skip the complete ordinary prefix or every older session slot.
     // Always check the full handle, including its birth.
     pub(super) fn binding(&self, id: BindingId) -> Option<&Binding> {
-        let index = (id.index as usize).checked_sub(self.ordinary.len())?;
+        let index = (id.index as usize).checked_sub(self.first_binding)?;
         self.bindings.get(index).filter(|b| b.id == id)
     }
 
