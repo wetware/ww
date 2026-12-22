@@ -70,7 +70,7 @@ impl membrane::Server for Session {
 #[tokio::test]
 async fn no_compilation_from_ambient_or_program_authority() -> Result<()> {
     // Check the CLI registration expression without opening a session.
-    let _registration = |args| super::super::dispatch::source(args, source);
+    let _registration = |host, args| super::super::dispatch::source(host, args, source);
     use capnp::traits::ImbueMut;
     let mut table = Vec::new();
     let mut msg = capnp::message::Builder::new_default();
