@@ -77,8 +77,16 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn open(name: &'static str, running: &Running) -> Result<Self> {
-        let (master, slave) = terminal::open_pty();
+    fn open(name: &'static str, running: &Running, confirm_paste: bool) -> Result<Self> {
+        let (mut master, mut slave) = terminal::open_pty();
+        // Darwin adds 0x10000 to F_GETFL on the first write to a fresh
+        // PTY slave. Prime and drain one byte before taking the baseline
+        // so we can compare every flag without masking any changes.
+        slave.write_all(b".")?;
+        ensure!(poll(&master, libc::POLLIN, 1000)?, "PTY setup timed out");
+        let mut probe = [0];
+        master.read_exact(&mut probe)?;
+        ensure!(probe == *b".", "unexpected PTY setup output");
         let nonblocking = flags(&master)? | libc::O_NONBLOCK;
         // SAFETY: master is a live descriptor for this private PTY.
         if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, nonblocking) } < 0 {
@@ -116,7 +124,11 @@ impl Session {
         };
         session.expect("\x1b[?2004h")?;
         session.expect("\x1b[?2004$p")?;
-        session.send(b"\x1b[?2004;1$y")?;
+        if confirm_paste {
+            session.send(b"\x1b[?2004;1$y")?;
+        } else {
+            session.expect("Paste framing unavailable. Use Ctrl-G to submit.")?;
+        }
         session.expect(PROMPT)?;
         ensure!(attributes(&session.slave)?.c_lflag & (libc::ICANON | libc::ECHO) == 0);
         eprintln!(
@@ -232,17 +244,15 @@ impl Session {
         let _ = poll(&self.slave, libc::POLLIN, 0)?;
         let after = attributes(&self.slave)?;
         let saved = &self.saved;
-        ensure!(
-            saved.c_iflag == after.c_iflag
-                && saved.c_oflag == after.c_oflag
-                && saved.c_cflag == after.c_cflag
-                && saved.c_lflag == after.c_lflag
-                && saved.c_cc == after.c_cc
-                && saved.c_ispeed == after.c_ispeed
-                && saved.c_ospeed == after.c_ospeed
-                && flags(&self.slave)? == self.flags,
-            "terminal settings changed across ww glia shell"
-        );
+        let name = self.name;
+        assert_eq!(saved.c_iflag, after.c_iflag, "{name} input flags");
+        assert_eq!(saved.c_oflag, after.c_oflag, "{name} output flags");
+        assert_eq!(saved.c_cflag, after.c_cflag, "{name} control flags");
+        assert_eq!(saved.c_lflag, after.c_lflag, "{name} local flags");
+        assert_eq!(saved.c_cc, after.c_cc, "{name} control characters");
+        assert_eq!(saved.c_ispeed, after.c_ispeed, "{name} input speed");
+        assert_eq!(saved.c_ospeed, after.c_ospeed, "{name} output speed");
+        assert_eq!(self.flags, flags(&self.slave)?, "{name} descriptor flags");
         eprintln!(
             "{} Ctrl-D exit 0, termios and descriptor flags restored, paste disabled",
             self.name
@@ -252,7 +262,7 @@ impl Session {
 }
 
 fn transcript(running: &Running) -> Result<()> {
-    let mut a = Session::open("A", running)?;
+    let mut a = Session::open("A", running, true)?;
     a.phrase("let x = 21", "- : i32 = 21")?;
     a.phrase("let double x = x * 2", FUNCTION)?;
     a.phrase("double x", ANSWER)?;
@@ -264,7 +274,7 @@ fn transcript(running: &Running) -> Result<()> {
     a.phrase("\x7f\x7fx", ANSWER)?;
     eprintln!("INSTALLED SESSION PASSED: 42, rejection, 42 after correcting double () to double x");
 
-    let mut b = Session::open("B", running)?;
+    let mut b = Session::open("B", running, true)?;
     b.phrase("x", "revision 1, bytes 0..1: unbound name")?;
     b.discard()?;
     b.phrase("let x = 7", "- : i32 = 7")?;
@@ -275,7 +285,21 @@ fn transcript(running: &Running) -> Result<()> {
     a.interrupt()?;
     a.close()?;
     b.phrase("x", "- : i32 = 7")?;
-    b.close()
+    b.close()?;
+
+    // A terminal without a mode report cannot authorize Enter, even after
+    // resetting the draft. Observe the actual newline before explicit Submit.
+    let mut c = Session::open("C", running, false)?;
+    c.send(b"let x = 7\r")?;
+    c.expect("  let x = 7\\n")?;
+    c.discard()?;
+    c.send(b"6 * 7\r")?;
+    c.expect("  6 * 7\\n")?;
+    c.send(b"\x07")?;
+    c.expect(&format!("\r\n{ANSWER}\r\n"))?;
+    c.expect(PROMPT)?;
+    eprintln!("C unconfirmed paste mode, Enter edited after reset, Ctrl-G submitted 42");
+    c.close()
 }
 
 #[tokio::test]
