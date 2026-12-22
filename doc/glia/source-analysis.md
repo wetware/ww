@@ -233,8 +233,10 @@ When no source binding matches, only a registered ordinary declaration with the
 same full ID and graph origin yields `Unsupported`. An unexplained gap,
 stale ID or origin mismatch yields `InconsistentAnalysis`.
 The [guard tests](../../glia/frontend/src/ir/external_tests.rs) cover
-both outcomes. The [frontend Cell](../../glia/frontend-cell/src/lib.rs)
-still selects an empty prelude. The provider uses `Analysis::ordinary`
+both outcomes. The [command profile](../../glia/frontend-cell/src/prelude.rs)
+selects `IO::read_byte`, `IO::write_byte`, `Byte::of_i32`, `Byte::to_i32`
+and `Option::fold` via `analyze_with_ordinary`. Other checker callers keep
+their own selections. The provider uses `Analysis::ordinary`
 for all five kinds. The [command tests](../../glia/frontend/src/ir/command/tests.rs)
 check unused inventories of zero, two and five declarations against the
 same scalar output and exercise exact resource limits at each offset.
