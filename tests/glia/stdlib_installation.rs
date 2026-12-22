@@ -5,6 +5,8 @@ use anyhow::ensure;
 use release::descriptor::AuthenticatedRelease;
 use serde::{Deserialize, Serialize};
 
+#[path = "stdlib_declaration.rs"]
+mod declaration;
 #[path = "stdlib_resolver.rs"]
 mod resolver;
 use resolver::{AdmissionError, Budget, LookupError, Resolver, Usage};
@@ -372,6 +374,7 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
     let resolver_a = budget.open(snapshot_a, PROFILE).unwrap();
     let (leaf_a, comparisons) = resolver_a.lookup("Leaf");
     let leaf_a = leaf_a.unwrap();
+    let declaration_a = declaration::observe(&leaf_a)?;
     assert_eq!(comparisons, 1);
     assert_eq!(leaf_a.bytes, LEAVES[0]);
     assert_eq!(leaf_a.identity.root, active_a);
@@ -487,6 +490,8 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
     let resolver_b = budget.open(verified_b, PROFILE).unwrap();
     let (leaf_b, comparisons) = resolver_b.lookup("Leaf");
     let leaf_b = leaf_b.unwrap();
+    let declaration_b = declaration::observe(&leaf_b)?;
+    declaration::replacement_controls(&leaf_a, &leaf_b, &declaration_a, &declaration_b)?;
     assert_eq!(comparisons, 1);
     assert_eq!(leaf_b.bytes, LEAVES[1]);
     assert_eq!(leaf_b.identity.root, active_b);
@@ -511,12 +516,17 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
     compare_snapshot(&resolver_b, snapshot(&client, active_b, &b).await?);
 
     // Interleave accesses through the two retained handles while the overlay is live.
-    for (handle, expected) in [
-        (&resolver_a, &leaf_a),
-        (&resolver_b, &leaf_b),
-        (&resolver_a, &leaf_a),
+    for (handle, expected_leaf, expected_declaration) in [
+        (&resolver_a, &leaf_a, &declaration_a),
+        (&resolver_b, &leaf_b, &declaration_b),
+        (&resolver_a, &leaf_a, &declaration_a),
     ] {
-        assert_eq!(&handle.lookup("Leaf").0.unwrap(), expected);
+        let leaf = handle.lookup("Leaf").0.unwrap();
+        assert_eq!(&leaf, expected_leaf);
+        assert_eq!(
+            expected_declaration.check(&declaration::observe(&leaf)?),
+            Ok(())
+        );
     }
     assert_eq!(budget.usage(), used_both);
 
@@ -557,8 +567,17 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
     // The test consumer needs only its retained handles after provisioning.
     drop(client);
     drop(kubo);
-    assert_eq!(&resolver_b.lookup("Leaf").0.unwrap(), &leaf_b);
-    assert_eq!(&resolver_a.lookup("Leaf").0.unwrap(), &leaf_a);
+    for (handle, expected_leaf, expected_declaration) in [
+        (&resolver_b, &leaf_b, &declaration_b),
+        (&resolver_a, &leaf_a, &declaration_a),
+    ] {
+        let leaf = handle.lookup("Leaf").0.unwrap();
+        assert_eq!(&leaf, expected_leaf);
+        assert_eq!(
+            expected_declaration.check(&declaration::observe(&leaf)?),
+            Ok(())
+        );
+    }
     drop(resolver_b);
     assert_eq!(budget.usage(), used_a);
     let reopened_a = budget.open(recovered_a, PROFILE).unwrap();
