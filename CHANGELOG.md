@@ -257,6 +257,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add an opt-in Composer profile for whiteout manifests. Composer applies
+  deletions before merging the layer payload and produces a compact UnixFS
+  root ([#1178](https://github.com/wetware/ww/issues/1178)).
+
 - Add an opt-in test for concurrent reauthentication after policy replacement.
   Document how inbound stream drops and TCP connection limits affect recovery
   ([#1113](https://github.com/wetware/ww/issues/1113)).
