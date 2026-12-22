@@ -1,6 +1,7 @@
 use super::*;
 use crate::{ir::sites, types::Planning};
 
+const ECHO: &str = include_str!("../../../../../../tests/glia/conformance/m1/echo-byte.glia");
 const HI: &str = include_str!("../../../../tests/fixtures/emission/greeting.glia");
 fn check<'a>(src: &'a str, planner: Planning, work: &mut u32) -> Analysis<'a> {
     analyze_with_ordinary(
@@ -25,17 +26,22 @@ fn nested(n: usize) -> String {
 
 #[test]
 fn conditional_emission_is_atomic_and_retryable() {
-    for src in [HI, &nested(4)] {
+    for src in [HI, ECHO, &nested(4)] {
         for planner in [Full, Guarded] {
             let mut work = u32::MAX;
             let a = check(src, planner, &mut work);
             let ir = Program::build(&a, &mut work).unwrap();
             let p = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
             let need = requirements(&p, &mut 65536).unwrap();
-            assert!(need.write && need.entry_writes);
-            assert_eq!(need.machine, 4);
+            assert!(need.write && need.entry_io);
+            assert_eq!(need.read, src == ECHO);
+            assert_eq!(need.machine, if need.read { 3 } else { 4 });
             let before = work;
             let text = emit(&p, &mut work, LIMITS).unwrap();
+            assert_eq!(
+                need.instructions,
+                text.lines().filter(|l| l.starts_with("    ")).count()
+            );
             let cost = before - work;
             let baseline = trial(&p, &text, cost, 0);
             let count = baseline.2;
@@ -51,7 +57,7 @@ fn conditional_emission_is_atomic_and_retryable() {
                 assert_eq!(trial(&p, &text, cost, 0), baseline);
             }
             let exact = Limits {
-                functions: 3,
+                functions: if need.read { 5 } else { 3 },
                 locals: ir.folds.len() + 1,
                 operations: p.ops.len(),
                 scratch_bytes: scratch_bytes(a.bindings())
@@ -62,7 +68,7 @@ fn conditional_emission_is_atomic_and_retryable() {
             for (limits, failure) in [
                 (
                     Limits {
-                        functions: 2,
+                        functions: exact.functions - 1,
                         ..exact
                     },
                     FunctionLimit,
@@ -139,6 +145,7 @@ fn conditional_markers_require_their_original_fold_and_callback() {
                 fold,
                 callback: wrong,
             },
+            ReadOrFail(_) => unreachable!(),
             WriteOrFail(_) => WriteOrFail(other),
             End(_) => End(other),
             OfI32 { declaration, .. } => OfI32 {

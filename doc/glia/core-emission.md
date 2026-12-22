@@ -46,6 +46,26 @@ tag 1 from the initializer wrapper or writing entry. The wrapper forwards
 the entry status. Even failure on the last completion can leave all bytes
 visible. No subsequent operation runs after failure.
 
+## Byte input
+
+The [reader](../../glia/frontend/src/ir/command/read.rs) adds one
+`glia.command.v2.read` import and one private helper to a command with
+a reachable read. Input and output use the same memory. A read-only
+command needs no stdout import. The wrapper resets the two cursor globals
+before root initialization. Initializers and the entry share one 4 KiB
+refill area at `[32,4128)`. The adapter owns offsets 0 through 15.
+Writes use offset 16 and leave prefetched input intact.
+
+The caller consumes the confirmed prefix before requesting another
+transfer. On an empty buffer it asks for up to 4,096 bytes once. Any
+positive count supplies a byte immediately. The helper loads unsigned
+bytes and maps EOF to the same private 256 used by `Byte::of_i32`.
+A result of −1 propagates to the requesting `ReadOrFail` site.
+The supported subset has no handler, so that operation returns command
+failure before any subsequent action. The [ABI adapter](core-abi.md#stdin)
+owns terminal status, stream completion and cleanup. Future source range
+reads must drain this same cursor before a direct transfer.
+
 ## Bounds and failures
 
 The three lowering phases debit one work counter. The emitter charges the
@@ -58,7 +78,7 @@ For arithmetic and byte plans a charged scan counts instructions and peak
 logical and machine operands, including conversion temporaries. Scratch
 includes suspended operands and a stack of fold records. Each record checks
 the fold identity, stage order and operand depth at the conditional join.
-The emitter reserves one temporary local per function that converts or
+The emitter reserves one temporary local per function that converts, reads or
 writes and one local per callback formal.
 
 Emission limits count functions including the wrapper and imports, slots per
@@ -107,9 +127,9 @@ this image. They do not authenticate a library or grant runtime authority.
 The checker and [checked IR](source-analysis.md#byte-command-ir) accept
 [byte echo](../../tests/glia/conformance/m1/echo-byte.glia) and
 [a greeting](../../glia/frontend/tests/fixtures/emission/greeting.glia).
-The [write planner](source-analysis.md#byte-write-specialization) and
-emitter support the greeting. Echo reports `specialization Unsupported`
-at the read operation before assembly.
+The [byte planner](source-analysis.md#byte-write-specialization) and
+emitter support both commands. Reverse conversion, general callbacks
+and effectful named helpers remain outside the executable subset.
 Digit operations and pair projections belong to separate checker profiles.
 
 Checking and `core_wat` share a [10 million unit work allowance](../../glia/frontend-cell/src/profile.rs).
@@ -175,6 +195,17 @@ source edit and inject transfer and completion failures at each write.
 A separate [core replay](../../tests/glia/emission/write/oracle.rs)
 records actual ABI calls and injects each failure tag. Only a test copy
 imports probes to expose operands and intermediate results.
+
+The [echo tests](../../tests/glia/emission/echo.rs) compile the unmodified
+M1 source once through the production driver. The Host separately loads
+the exact same component for each run. Input arrives after the spawn reply.
+Read `target/glia/echo-byte.{glia,core.wat,wat,wasm}` and the
+`echo-byte-{00,ff,eof}.{stdout,stderr,exit}` observations. The core text
+is a native reference checked against the embedded module. The separate
+measurement image cannot supply the executable. The [core oracle](../../tests/glia/emission/echo/oracle.rs)
+checks actual bulk requests, returned counts and writes. The
+[Cell controls](../../tests/glia/stdin/controls.rs) exercise early return,
+failed input completion, failed output and cancellation.
 
 After building the fixtures, run
 `cargo test --locked -p ww --test glia_stage -- --include-ignored --nocapture`

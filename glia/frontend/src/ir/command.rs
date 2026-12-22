@@ -1,4 +1,4 @@
-//! ABI v2 scalar and write-only commands. Only complete core text crosses this boundary.
+//! ABI v2 scalar and byte commands. Only complete core text crosses this boundary.
 use super::specialize::{Action, ByteAction, Plan, Scalar, ValueKind};
 use super::{ArithmeticOperator, Id, Initializer, Op, Program, Step};
 use crate::analysis::Analysis;
@@ -9,6 +9,7 @@ use std::io::Write;
 pub use super::specialize::{Failure as SpecializationFailure, Limits as SpecializationLimits};
 pub use super::Failure as IrFailure;
 
+mod read;
 mod write;
 use write::{Fold, Phase};
 
@@ -104,13 +105,21 @@ struct Requirements {
     machine: usize,
     instructions: usize,
     folds: usize,
+    read: bool,
     write: bool,
-    entry_writes: bool,
+    entry_io: bool,
+}
+
+impl Requirements {
+    // All function imports precede the private reader and planned bodies.
+    fn first_body(&self) -> usize {
+        usize::from(self.write) + 2 * usize::from(self.read)
+    }
 }
 
 fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
     charge(work, plan.ops.len())?;
-    // One entry call and one success tag. A writing entry supplies that
+    // One entry call and one success tag. An effectful entry supplies that
     // tag itself so the wrapper can forward failure unchanged.
     let mut need = Requirements {
         instructions: 2,
@@ -154,15 +163,20 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
                     regions = regions.checked_sub(1).ok_or(invalid)?;
                     (Some(ValueKind::Scalar(Unit)), 1)
                 }
-                ByteAction::WriteOrFail(_) => {
-                    need.write = true;
+                ByteAction::ReadOrFail(_) | ByteAction::WriteOrFail(_) => {
                     if entry.ops.contains(&i) {
-                        need.entry_writes = true;
+                        need.entry_io = true;
                     } else if !plan.init.contains(&i) {
                         return Err(invalid);
                     }
                     need.machine = need.machine.max(depth + 2);
-                    (Some(ValueKind::Scalar(Unit)), 11)
+                    if matches!(op, ByteAction::ReadOrFail(_)) {
+                        need.read = true;
+                        (Some(ValueKind::OptionByte), 9)
+                    } else {
+                        need.write = true;
+                        (Some(ValueKind::Scalar(Unit)), 11)
+                    }
                 }
             },
             Action::Call { target, .. } => (
@@ -202,6 +216,15 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
             action: plan.ops.len(),
         });
     }
+    if need.read {
+        // One refill helper and one cursor reset per command, regardless
+        // of the number of source operations. The helper has its own stack.
+        need.instructions = need
+            .instructions
+            .checked_add(read::INSTRUCTIONS)
+            .ok_or(OperationLimit)?;
+        need.machine = need.machine.max(3);
+    }
     Ok(need)
 }
 
@@ -235,7 +258,10 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
     let mut need = Requirements::default();
     if !plan.program.steps.is_empty() || plan.program.first_byte.is_some() {
         need = requirements(plan, work)?;
-        if need.write && (count + 1 >= limits.functions || count + 1 >= u32::MAX as usize) {
+        let functions = count
+            .checked_add(1 + need.first_body())
+            .ok_or(FunctionLimit)?;
+        if functions > limits.functions || functions > u32::MAX as usize {
             return Err(FunctionLimit);
         }
         let remaining = remaining
@@ -274,7 +300,17 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
     };
     e.put("(module\n")?;
     if need.write {
-        e.put(write::IMPORTS)?;
+        e.put(write::WRITE)?;
+    }
+    if need.read {
+        e.put(read::IMPORT)?;
+    }
+    if need.read || need.write {
+        e.put(write::MEMORY)?;
+    }
+    if need.read {
+        charge(e.work, 1)?;
+        e.put(read::READER)?;
     }
     let mut next = plan.init.end;
     if plan.init.start != 0
@@ -398,7 +434,7 @@ impl Emitter<'_> {
             if let Some(id) = parameter {
                 self.bind(owner, id, ValueKind::Scalar(b.key.argument), 0, range.start)?;
             }
-            if b.key.result == I32 || (need.entry_writes && owner == plan.entry) {
+            if b.key.result == I32 || (need.entry_io && owner == plan.entry) {
                 self.put(" (result i32)")?;
             }
         } else {
@@ -414,9 +450,11 @@ impl Emitter<'_> {
         let mut index = slots;
         for action in actions {
             let reserve = match action {
-                Action::Byte(ByteAction::OfI32 { .. } | ByteAction::WriteOrFail(_))
-                    if !temporary =>
-                {
+                Action::Byte(
+                    ByteAction::OfI32 { .. }
+                    | ByteAction::WriteOrFail(_)
+                    | ByteAction::ReadOrFail(_),
+                ) if !temporary => {
                     temporary = true;
                     true
                 }
@@ -433,11 +471,15 @@ impl Emitter<'_> {
             }
         }
         // All declared machine locals have the same type. Use the first
-        // after any formal as the scratch register for conversion and stores.
+        // after any formal for conversion, read status and stores.
         let temp = index;
         index += u32::from(temporary);
         let mut scope = owner;
         self.put("\n")?;
+        if body.is_none() && need.read {
+            self.put(read::RESET)?;
+        }
+        let offset = need.first_body() as i64;
         // None is an empty current slot, distinct from logical unit. Saved
         // left operands stay below it on the Wasm stack, even across calls.
         let mut top = None;
@@ -535,11 +577,11 @@ impl Emitter<'_> {
                 Action::Call { target, .. } => {
                     let callee = plan.bodies.get(target).ok_or_else(invalid)?;
                     if top != Some(ValueKind::Scalar(callee.key.argument))
-                        || (target == plan.entry && need.entry_writes)
+                        || (target == plan.entry && need.entry_io)
                     {
                         return Err(invalid());
                     }
-                    self.instruction("    call ", target as i64 + i64::from(need.write))?;
+                    self.instruction("    call ", target as i64 + offset)?;
                     top = Some(ValueKind::Scalar(callee.key.result));
                 }
                 _ => return Err(invalid()),
@@ -554,11 +596,11 @@ impl Emitter<'_> {
             return Err(InvalidPlan { action: range.end });
         }
         if body.is_none() {
-            self.instruction("    call ", plan.entry as i64 + i64::from(need.write))?;
+            self.instruction("    call ", plan.entry as i64 + offset)?;
         }
-        // The entry returns its own status only when it can write. The
-        // wrapper forwards that tag unchanged, including a failed last write.
-        if (body.is_none() && !need.entry_writes) || (owner == plan.entry && need.entry_writes) {
+        // For an effectful entry, forward the status without overwriting
+        // an uncaught ReadError or WriteError with success.
+        if (body.is_none() && !need.entry_io) || (owner == plan.entry && need.entry_io) {
             self.put("    i32.const 0\n")?;
         }
         self.put("  )\n")
