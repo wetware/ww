@@ -66,6 +66,39 @@ async fn load(runtime: &runtime_v2::Client, input: Executable<'_>) -> capnp::Res
     Ok(outcome)
 }
 
+fn provider(
+    client: ipfs::HttpClient,
+) -> (
+    runtime_v2::Client,
+    cell::engine::EpochPublisher,
+    tokio::sync::watch::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let (engine, publisher) = cell::engine::runtime_engine().unwrap();
+    let (tx, request_rx) = mpsc::channel(4);
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(());
+    let compiler =
+        tokio::task::spawn_blocking(move || CompilationService { request_rx }.run(shutdown_rx));
+    let factory = ExecutionFactory::new(
+        false,
+        EpochGuard::fixed(authority::Epoch::zero()),
+        engine,
+        Some(tx),
+        CachePolicy::Shared,
+        crate::services::test_filesystem_resources(),
+        None,
+        OutboundRegistry::default(),
+        ExecutionCeiling::general(FuelLimits::default()),
+    );
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let owner = UserId::from_public_key(&key.verifying_key()).unwrap();
+    let grant = factory
+        .runtime_v2(owner, FuelLimits::default(), client)
+        .unwrap();
+    let runtime: runtime_v2::Client = compat_tests::connect(grant.client);
+    (runtime, publisher, shutdown, compiler)
+}
+
 #[tokio::test]
 async fn verified_content_preserves_identity_and_pipeline_outcomes() {
     tokio::task::LocalSet::new()
@@ -102,29 +135,7 @@ async fn verified_content_preserves_identity_and_pipeline_outcomes() {
                 ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-            let (engine, _publisher) = cell::engine::runtime_engine().unwrap();
-            let (tx, request_rx) = mpsc::channel(4);
-            let (shutdown, shutdown_rx) = tokio::sync::watch::channel(());
-            let compiler = tokio::task::spawn_blocking(move || {
-                CompilationService { request_rx }.run(shutdown_rx)
-            });
-            let factory = ExecutionFactory::new(
-                false,
-                EpochGuard::fixed(authority::Epoch::zero()),
-                engine,
-                Some(tx),
-                CachePolicy::Shared,
-                crate::services::test_filesystem_resources(),
-                None,
-                OutboundRegistry::default(),
-                ExecutionCeiling::general(FuelLimits::default()),
-            );
-            let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-            let owner = UserId::from_public_key(&key.verifying_key()).unwrap();
-            let grant = factory
-                .runtime_v2(owner, FuelLimits::default(), client)
-                .unwrap();
-            let runtime: runtime_v2::Client = compat_tests::connect(grant.client);
+            let (runtime, _publisher, shutdown, compiler) = provider(client);
             let path = |name: &str| Executable::Unixfs {
                 root,
                 components: vec![name.into()],
@@ -178,6 +189,119 @@ async fn verified_content_preserves_identity_and_pipeline_outcomes() {
             shutdown.send(()).unwrap();
             compiler.await.unwrap().unwrap();
             server.abort();
+        })
+        .await;
+}
+
+#[path = "../tests/support/isolated_kubo.rs"]
+mod isolated_kubo;
+
+use isolated_kubo::Kubo;
+
+fn output(node: &Kubo, args: &[&str]) -> String {
+    String::from_utf8(node.bytes(args))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn local(node: &Kubo, cid: Cid) -> bool {
+    // Kubo indexes local blocks by multihash and can print another codec.
+    output(node, &["refs", "local"])
+        .lines()
+        .any(|line| line.parse::<Cid>().unwrap().hash() == cid.hash())
+}
+
+#[tokio::test]
+#[ignore = "requires two loopback peers and an offline Kubo 0.33.0 repository"]
+async fn kubo_peer_cold_warm_and_unavailable() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let start = || Kubo::start_with_swarm(true).expect("set WW_TEST_REQUIRE_KUBO=1");
+            let source = start();
+            let receiver = start();
+            let package = tempfile::tempdir().unwrap();
+            let bin = package.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let app = bin.join("app");
+            let bytes = wat::parse_str(fuel_tests::COMMAND).unwrap();
+            let expected = cell::routing_key::derive(&bytes);
+            std::fs::write(&app, &bytes).unwrap();
+            let add = |node: &Kubo, flags: &[&str], path: &std::path::Path| -> Cid {
+                let mut args = vec!["add", "-Q", "--pin=false", "--cid-version=1"];
+                args.extend_from_slice(flags);
+                args.push(path.to_str().unwrap());
+                output(node, &args).parse().unwrap()
+            };
+            let raw = add(&source, &["--raw-leaves=true"], &app);
+            let inline = add(&source, &["--raw-leaves=false"], &app);
+            let chunked = add(&source, &["--raw-leaves=true", "--chunker=size-64"], &app);
+            let tree = |node: &Kubo| add(node, &["-r", "--raw-leaves=false"], package.path());
+            let root = tree(&source);
+            assert_eq!(raw.codec(), 0x55);
+            assert_eq!(inline.codec(), 0x70);
+            assert!(output(&source, &["refs", &inline.to_string()]).is_empty());
+            assert!(!output(&source, &["refs", &chunked.to_string()]).is_empty());
+            let path = |name: &str| Executable::Unixfs {
+                root,
+                components: vec!["bin".into(), name.into()],
+            };
+            for cid in [root, raw, inline, chunked] {
+                assert!(!local(&receiver, cid));
+            }
+            let addr = output(&source, &["id", "-f", "<addrs>"])
+                .lines()
+                .find(|a| a.starts_with("/ip4/127.0.0.1/tcp/"))
+                .unwrap()
+                .to_owned();
+            receiver.bytes(&["swarm", "connect", &addr]);
+            let (runtime, _publisher, shutdown, compiler) =
+                provider(ipfs::HttpClient::new(receiver.url.clone()));
+            let check = || async {
+                for (input, file) in [
+                    (path("app"), inline),
+                    (Executable::Cid(raw), raw),
+                    (Executable::Cid(inline), inline),
+                    (Executable::Cid(chunked), chunked),
+                ] {
+                    let LoadOutcome::Loaded {
+                        bytecode_cid,
+                        source_file,
+                        ..
+                    } = load(&runtime, input).await.unwrap()
+                    else {
+                        panic!("expected executable")
+                    };
+                    assert_eq!(bytecode_cid, expected);
+                    assert_eq!(source_file, Some(file));
+                    assert_ne!(file, expected);
+                    assert_ne!(root, expected);
+                }
+            };
+            check().await;
+            drop(source);
+            for cid in [root, raw, inline, chunked] {
+                assert!(local(&receiver, cid));
+            }
+            check().await;
+            shutdown.send(()).unwrap();
+            compiler.await.unwrap().unwrap();
+
+            // Offline mode makes a missing target fail immediately. The parent
+            // directory still authenticates both the link and its absent sibling.
+            let offline = Kubo::start().unwrap();
+            assert_eq!(tree(&offline), root);
+            offline.bytes(&["block", "rm", &inline.to_string()]);
+            assert!(!local(&offline, inline));
+            let (runtime, _publisher, shutdown, compiler) =
+                provider(ipfs::HttpClient::new(offline.url.clone()));
+            assert!(matches!(
+                load(&runtime, path("absent")).await.unwrap(),
+                LoadOutcome::Missing
+            ));
+            assert!(load(&runtime, path("app")).await.is_err());
+            shutdown.send(()).unwrap();
+            compiler.await.unwrap().unwrap();
         })
         .await;
 }

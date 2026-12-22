@@ -442,6 +442,19 @@ jobs:
     - uses: ./.github/actions/setup-kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
 
+    - name: Test RuntimeV2 against isolated Kubo peers
+      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      env:
+        WW_TEST_REQUIRE_KUBO: "1"
+      shell: bash
+      run: |
+        set -euo pipefail
+        case_name=launcher::content_tests::kubo_peer_cold_warm_and_unavailable
+        log="$RUNNER_TEMP/runtime-kubo.log"
+        cargo test --locked -p ww --lib -- --ignored --exact "$case_name" \
+          --format pretty --color never | tee "$log"
+        grep -Fxq "test $case_name ... ok" "$log"
+
     - name: Test owner admission and native CLI grants through stock PID0
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
       env:
