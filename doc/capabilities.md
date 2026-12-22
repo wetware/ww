@@ -376,9 +376,9 @@ The [native factory](../src/launcher_issuance.rs) and
 execution grants. The [registrar](../src/kernel/registration.rs) accepts
 the optional ceiling in [registration.capnp](../src/kernel/registration.capnp).
 The Host currently permits the same images and default fuel limits as
-PID0's root Runtime. Stock PID0 omits the ceiling. The [test PID0 and Rust
-policy](../tests/fixtures/policy-cell/README.md#test-pid0-capability-graph)
-exercise both enabled modes through the reserved user Terminal.
+PID0's root Runtime. Stock PID0 registers `general` and inherits both Host
+fuel limits. The [test PID0 and Rust policy](../tests/fixtures/policy-cell/README.md#test-pid0-capability-graph)
+also exercise an image-only ceiling through the reserved user Terminal.
 
 Only the trusted policy receives the offer in [system.capnp](../capnp/system.capnp).
 Keep the offer private. A policy can retain or wrap issued capabilities.
@@ -489,10 +489,20 @@ compares it with the Host `peerId` supplied by PID0. Only a match yields
 the canonical `UserId` and an owner session. The client's ephemeral transport
 PeerID plays no role in the decision. No enrollment file is required.
 
-The session carries Host peer metadata, `Stat`, available networking and
-routing capabilities, and `Authority.guard`. The policy omits `Identity`,
-`Runtime` and all extras, including registration and execution capabilities.
-Keep the persistent identity outside the image and all mounts.
+Each successful authorization creates a fresh session with Host peer
+metadata, `Stat`, available networking and routing capabilities, and
+`Authority.guard`. After matching the owner, the policy awaits
+`ExecutionOffer.runtime` and adds the result to that session's `runtime`
+field. Terminal binds the Runtime to the owner's `UserId` at login commitment.
+Without an offer the session omits Runtime. A failed request fails login.
+The session omits `Identity` and all extras. Keep the persistent identity
+outside the image and all mounts.
+
+Existing installations require explicit migration. Before activating this
+kernel, review any selected `/boot/auth.wasm` for how it handles execution
+offers. Selecting the new owner policy with this kernel grants the Host
+principal general execution. Preserve operator policies and existing keys.
+Legacy command grants do not enroll users or authorize migration.
 
 #### Stock delegation
 
@@ -513,12 +523,12 @@ different grant.
 | `runtime` | Withheld. PID0 alone uses the root Runtime to load the policy. |
 | `extras` | Withheld, including `auth.register`. |
 
-PID0 retains its root `Membrane` and the policy `Process`. The policy receives
-no Executor. Only the configured command recipient can obtain the command
-Executor through its separate service. Stream and HTTP listeners require a
-separately supplied Executor. A custom PID0 can enable
-[user-bound execution grants](#native-execution-issuance-contract).
-The policy chooses which capabilities to expose in each session.
+PID0 retains its root `Membrane` and the policy `Process`. The policy bootstrap
+contains no Executor. At generation activation, a replacement `/boot/auth.wasm`
+inherits the same distribution ceiling. Only the selected policy receives the
+private [execution offer](#native-execution-issuance-contract) during verified
+authorization. The policy can withhold execution, request narrower grants or
+deny the Host principal. The command service retains independent admission.
 
 A holder of `Identity` can call `Identity.signer` for any nonempty domain,
 including Terminal challenges. A policy holding that capability could

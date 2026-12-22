@@ -126,6 +126,9 @@ pub(super) async fn activate(
             bootstrap.await?.get()?.get_cap().get_as_capability()?;
         let mut request = registrar.install_request();
         request.get().set_policy(export);
+        // Every selected policy may distribute execution within Host limits.
+        // Terminal supplies the offer only during verified authorization.
+        request.get().init_execution().set_general(());
         request.send().promise.await?;
         capnp::Result::Ok(())
     };

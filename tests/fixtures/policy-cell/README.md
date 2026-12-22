@@ -31,7 +31,7 @@ Fast CI runs `python3 tests/test_owner_policy.py` on pull requests and
 pushes to master. The script builds stock PID0, the owner policy and the
 fixture components. It checks ceiling registration, native owner attribution
 and login issuance through test PID0. It then starts an isolated offline Kubo
-and checks all four stock cases.
+and checks five stock cases.
 Run it from the repository root with `ipfs` on PATH.
 
 The [stock boot tests](../../pid0_e2e/auth.rs) use a disposable Kubo daemon.
@@ -45,7 +45,8 @@ cargo test --locked -p ww --test pid0_e2e -- rust_pid0_policy rust_pid0_requires
 The [owner tests](../../pid0_e2e/owner.rs) use a disposable HOME and a
 loopback port. The client derives the Host pin from the same persistent
 identity that signs the login. Its transport uses a fresh key. The tests
-check an owner Stat call, denial of an unrelated key, zero signer
+check an owner Stat call, Runtime loading, an attenuated Executor and
+successful child completion, denial of an unrelated key, zero signer
 presentations on a pin mismatch and no Terminal when the policy is absent.
 The Host refuses the retired protocol before signer presentation. On the
 current protocol it rejects valid signatures for another Host, another
@@ -59,7 +60,7 @@ credential and once with an unenrolled credential. Bob can authenticate
 but lacks `Stat`. The policy denies the unenrolled credential at login.
 
 Run `python3 tests/test_owner_policy.py --cold-release` under the CPU limit
-being qualified. This runs the same four cases with a release Host and an
+being qualified. This runs the same five cases with a release Host and an
 empty compilation cache for each boot, independently of Fast CI's shared cache.
 
 The fixture tests boot the packaged kernel with the policy mounted at
@@ -76,8 +77,10 @@ resolves the promised export after validating the grant. The normal case
 enables the HTTP listener and checks `/status`. PID0 drains more than one
 pipe buffer of policy output during setup.
 Alice receives Stat and a writable Leaf. Bob can read Alice's value, but
-`Leaf.write` returns `PermissionDenied`. Neither user gets execution authority.
-An unknown key receives no session.
+`Leaf.write` returns `PermissionDenied`. In normal mode the policy receives
+the offer and withholds execution from both users. In general mode the same
+policy grants Runtime to Alice, withholds it from Bob and denies the Host
+principal. An unknown key receives no session.
 
 Invalid Wasm, missing configuration, failed policy setup and the wrong
 bootstrap interface all fail before readiness. Other cases trigger policy exit with status 42 or 0
@@ -99,6 +102,7 @@ policy → Terminal    session Membrane on success, paired with a UserId
 Terminal → Alice     session → Stat and Service → Leaf.read and Leaf.write
                      optional Runtime or image-bound Executor
 Terminal → Bob       session → Service → Leaf.read
+                     Runtime only in the shared execution test
 harness → delegate   Bob's session as the entire child Membrane
 delegate → harness   Delegate.check → Bob's restricted Leaf
 ```
@@ -126,7 +130,7 @@ The registrar calls `PolicyService.ready` on the same export that implements
 `AuthPolicy`. A successful cast alone cannot satisfy the handshake.
 
 Terminal sends the verified public key to `AuthPolicy.authorize`.
-Only the two issuance cases enable a private `ExecutionOffer` on this call.
+Only the execution tests enable a private `ExecutionOffer` on this call.
 The policy selects an identity and a live session. The Host checks the
 [canonical ID](../../../doc/capabilities.md#portable-user-identity) and
 applies recursive epoch checks. The login client receives no identity
@@ -148,7 +152,7 @@ define no production configuration format.
   session. The Host closes all three streams while both swarms are live.
   The test checks the retained Stat and Leaf, verifies readiness is clear
   and reacquires the protocol before executor teardown.
-- `stock::login_commits_only_policy_selected_execution` boots the Host twice.
+- `stock::login_commits_only_policy_selected_execution` boots the Host four times.
   Test PID0 registers a general ceiling on the first boot. On the second
   boot it registers only the CID of the [test command](../counted-start-component.wat)
   and passes the command bytes to the policy. The policy checks that the
@@ -157,9 +161,15 @@ define no production configuration format.
   it returns Alice's decision. Alice loads the command through Runtime or
   receives the image-bound Executor as the `command` export. The client
   checks the CID, spawns the command and verifies its instance ID length
-  and zero exit status. Bob receives no execution authority. An unknown
-  key receives no session. Advancing the epoch invalidates Alice's
-  retained Executor and session while both swarms remain live.
+  and zero exit status. On the third boot PID0 registers a general ceiling
+  with one lifetime fuel unit. The same policy grants Runtime. The client
+  requests `u64::MAX` through `withLimits`. The test checks exit status 1
+  and observes lifetime fuel exhaustion. Bob receives no execution
+  authority on those three boots. On the fourth boot both of Alice’s credentials
+  and Bob log in concurrently. Each session loads the same command through
+  Runtime. Bob still lacks Stat. The three spawns return distinct instance
+  IDs. On each boot an unknown key receives no session. Advancing the epoch
+  invalidates all retained Executors and sessions while both swarms remain live.
 - Two keys resolve to Alice. A separate boot with the replacement key
   preserves Alice's ID and denies the removed key. Unknown credentials
   and malformed IDs produce no session.
