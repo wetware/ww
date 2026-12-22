@@ -64,6 +64,20 @@ FHS_COMPONENTS := $(shell python3 -c 'import json,sys; print(" ".join(f["build"]
 fhs: $(FHS_COMPONENTS)
 	cargo run --locked --example stage_fhs -- stage "$(FHS_SOURCES)" "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
+# Explicit development mount only. Keep the installed FHS inventory unchanged.
+.PHONY: owner-policy
+owner-policy:
+	$(P3_BUILD) \
+		--name owner-policy \
+		--manifest std/owner-policy/Cargo.toml \
+		--package owner-policy \
+		--artifact owner_policy \
+		--target-dir $(P3_TARGET_DIR) \
+		--output target/owner-policy.wasm \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) \
+		$(P3_SYSTEM_CLOCK) $(P3_INSECURE_SEED) $(P3_TRANSPORT)
+
 kernel:
 	$(P3_BUILD) \
 		--name kernel \
@@ -385,3 +399,70 @@ verify-fhs:
 
 package-check: fhs
 	cargo test --locked --test canonical_package -- --include-ignored
+
+# --- Authenticated remote Executor checkpoint fixtures ----------------------
+
+.PHONY: remote-executor-probes
+remote-executor-probes: echo
+	$(P3_BUILD) \
+		--name remote-executor-cell \
+		--manifest tests/fixtures/remote-executor/Cargo.toml \
+		--artifact remote_executor_probe \
+		--target-dir $(P3_TARGET_DIR) \
+		--output target/remote-executor/probe.wasm \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_FILESYSTEM) \
+		$(P3_INSECURE_SEED) $(P3_TRANSPORT)
+	$(P3_BUILD) \
+		--name remote-executor-pid0 \
+		--manifest tests/fixtures/remote-executor/Cargo.toml \
+		--features pid0 \
+		--artifact remote_executor_probe \
+		--target-dir $(P3_TARGET_DIR) \
+		--output target/remote-executor/kernel.wasm \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_FILESYSTEM) \
+		$(P3_MONOTONIC_CLOCK) $(P3_INSECURE_SEED) $(P3_TRANSPORT)
+	$(P3_BUILD) \
+		--name remote-executor-worker \
+		--manifest tests/fixtures/remote-executor/Cargo.toml \
+		--features worker \
+		--artifact remote_executor_probe \
+		--target-dir $(P3_TARGET_DIR) \
+		--output target/remote-executor/worker.wasm \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK)
+	$(P3_BUILD) \
+		--name remote-executor-callback-worker \
+		--manifest tests/fixtures/remote-executor/Cargo.toml \
+		--features callback-worker \
+		--artifact remote_executor_probe \
+		--target-dir $(P3_TARGET_DIR) \
+		--output target/remote-executor/callback-worker.wasm \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) \
+		$(P3_INSECURE_SEED) $(P3_TRANSPORT)
+	$(P3_BUILD) \
+		--name remote-executor-lifetime-worker \
+		--manifest tests/fixtures/remote-executor/Cargo.toml \
+		--features lifetime-worker \
+		--artifact remote_executor_probe \
+		--target-dir $(P3_TARGET_DIR) \
+		--output target/remote-executor/lifetime-worker.wasm \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK)
+
+# Isolated PID0 and ordinary policy and delegate Cells for the opt-in proof.
+POLICY_PROBE := $(P3_BUILD) --artifact policy_cell_probe \
+	--manifest tests/fixtures/policy-cell/Cargo.toml --target-dir $(P3_TARGET_DIR) \
+	$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+	$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) \
+	$(P3_INSECURE_SEED) $(P3_TRANSPORT)
+
+.PHONY: policy-cell-only policy-cell-probes
+policy-cell-only:
+	$(POLICY_PROBE) --name policy-cell --output target/policy-cell/policy.wasm $(P3_FILESYSTEM)
+
+policy-cell-probes: policy-cell-only
+	$(POLICY_PROBE) --name policy-cell-pid0 --features pid0 --output target/policy-cell/kernel.wasm $(P3_FILESYSTEM)
+	$(POLICY_PROBE) --name policy-cell-delegate --features delegate --output target/policy-cell/delegate.wasm $(P3_SYSTEM_CLOCK)

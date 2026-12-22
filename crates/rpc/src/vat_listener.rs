@@ -8,7 +8,7 @@
 //! `serveRaw` is the explicit unauthenticated escape hatch. In both modes the
 //! protocol name is a locator only; it never authorizes a recipient.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use crate::managed_rpc::ManagedRpcSystem as RpcSystem;
 use auth::SigningDomain;
@@ -64,6 +64,7 @@ pub struct VatListenerImpl {
     guard: EpochGuard,
     budget: ConnectionBudget,
     login_timeout: Duration,
+    command_gate: Option<Arc<authority::KernelReadyGate>>,
 }
 
 impl crate::NetworkState {
@@ -91,7 +92,16 @@ impl VatListenerImpl {
             guard,
             budget,
             login_timeout: terminal_login_timeout(),
+            command_gate: None,
         }
+    }
+
+    pub(crate) fn with_command_gate(
+        mut self,
+        gate: Option<Arc<authority::KernelReadyGate>>,
+    ) -> Self {
+        self.command_gate = gate;
+        self
     }
 
     pub fn with_budget(mut self, budget: ConnectionBudget) -> Self {
@@ -122,6 +132,7 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
             .to_str()
             .map_err(|e| capnp::Error::failed(e.to_string())));
         let protocol_name = protocol.to_string();
+        let command_gate = self.command_gate.clone().filter(|_| protocol == "command");
         let stream_protocol = pry!(super::vat_protocol(&protocol_name));
 
         let mut control = self.stream_control.clone();
@@ -152,6 +163,11 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                             tracing::warn!(event_code = EventCode::RpcListenerStopped as u16, "vat accept loop ended unexpectedly");
                             break;
                         };
+                        // PID0 publishes during initialize. A selected policy must
+                        // be ready before a command recipient can connect.
+                        if command_gate.as_ref().is_some_and(|gate| !gate.is_ready()) {
+                            continue;
+                        }
                         let connection_id = crate::observability::next_connection_id();
                         let _accept_span = tracing::info_span!(
                             "vat.accept",
@@ -225,6 +241,7 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
             .to_str()
             .map_err(|e| capnp::Error::failed(e.to_string())));
         let protocol_name = protocol.to_string();
+        let command_gate = self.command_gate.clone().filter(|_| protocol == "command");
         let stream_protocol = pry!(super::vat_protocol(&protocol_name));
         let policy = pry!(params.get_policy());
         let authorization = pry!(KeyMethodAuthorization::from_policy(
@@ -264,6 +281,11 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                             tracing::warn!(event_code = EventCode::RpcListenerStopped as u16, "authenticated vat accept loop ended unexpectedly");
                             break;
                         };
+                        // PID0 publishes during initialize. A selected policy must
+                        // be ready before a command recipient can connect.
+                        if command_gate.as_ref().is_some_and(|gate| !gate.is_ready()) {
+                            continue;
+                        }
                         let connection_id = crate::observability::next_connection_id();
                         let _accept_span = tracing::info_span!(
                             "vat.authenticated.accept",
@@ -299,11 +321,12 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                         tokio::task::spawn_local(async move {
                             match handle_authenticated_vat_connection(
                                 terminal.client,
-                                stream,
+                                server_network(stream),
                                 &protocol,
                                 granted_rx,
-                                login_timeout,
+                                tokio::time::sleep(login_timeout),
                                 permit,
+                                std::future::pending(),
                             )
                             .await
                             {
@@ -343,38 +366,54 @@ pub enum AuthenticatedConnectionOutcome {
     LoginTimedOut,
 }
 
-async fn handle_authenticated_vat_connection(
-    bootstrap_cap: capnp::capability::Client,
+pub(crate) fn server_network(
     stream: impl AsyncRead + AsyncWrite + 'static,
-    protocol: &str,
-    granted_rx: tokio::sync::oneshot::Receiver<()>,
-    login_timeout: Duration,
-    permit: crate::ConnectionPermit,
-) -> AuthenticatedConnectionOutcome {
+) -> Box<dyn capnp_rpc::VatNetwork<Side>> {
     let (reader, writer) = Box::pin(stream).split();
-    let network = VatNetwork::new(reader, writer, Side::Server, Default::default());
-    let rpc_system = RpcSystem::new(Box::new(network), Some(bootstrap_cap));
+    Box::new(VatNetwork::new(
+        reader,
+        writer,
+        Side::Server,
+        Default::default(),
+    ))
+}
+
+pub(crate) async fn handle_authenticated_vat_connection(
+    bootstrap_cap: capnp::capability::Client,
+    network: Box<dyn capnp_rpc::VatNetwork<Side>>,
+    protocol: &str,
+    mut granted_rx: tokio::sync::oneshot::Receiver<()>,
+    deadline: tokio::time::Sleep,
+    permit: crate::ConnectionPermit,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> AuthenticatedConnectionOutcome {
+    let rpc_system = RpcSystem::new(network, Some(bootstrap_cap));
     let mut rpc_system =
         crate::managed_rpc::ManagedRpc::spawn_with_permit(rpc_system, Some(permit));
-    let deadline = tokio::time::sleep(login_timeout);
-    tokio::pin!(deadline);
+    tokio::pin!(deadline, shutdown);
 
-    let outcome = tokio::select! {
-        biased;
-        result = granted_rx => {
-            if result.is_ok() {
-                let _ = (&mut rpc_system).await;
-                return AuthenticatedConnectionOutcome::Authenticated;
-            } else {
-                AuthenticatedConnectionOutcome::ConnectionClosed
+    let mut granted = false;
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break AuthenticatedConnectionOutcome::ConnectionClosed,
+            result = &mut granted_rx, if !granted => {
+                if result.is_err() {
+                    break AuthenticatedConnectionOutcome::ConnectionClosed;
+                }
+                granted = true;
+            }
+            _ = &mut deadline, if !granted => break AuthenticatedConnectionOutcome::LoginTimedOut,
+            _ = &mut rpc_system => {
+                if granted {
+                    return AuthenticatedConnectionOutcome::Authenticated;
+                }
+                tracing::debug!(protocol, "authenticated vat peer disconnected before login");
+                return AuthenticatedConnectionOutcome::ConnectionClosed;
             }
         }
-        _ = &mut deadline => AuthenticatedConnectionOutcome::LoginTimedOut,
-        _ = &mut rpc_system => {
-            tracing::debug!(protocol, "authenticated vat peer disconnected before login");
-            return AuthenticatedConnectionOutcome::ConnectionClosed;
-        }
     };
+    granted_rx.close();
     let _ = rpc_system.shutdown_and_join().await;
     outcome
 }
@@ -482,11 +521,12 @@ mod tests {
 
                 let outcome = handle_authenticated_vat_connection(
                     bootstrap.client,
-                    server_stream.compat(),
+                    server_network(server_stream.compat()),
                     "deadline-tie",
                     granted_rx,
-                    Duration::ZERO,
+                    tokio::time::sleep(Duration::ZERO),
                     ConnectionBudget::new(1).unwrap().try_acquire().unwrap(),
+                    std::future::pending(),
                 )
                 .await;
 

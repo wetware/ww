@@ -54,6 +54,57 @@ export WASM_TOOLS=/path/to/wasm-tools
 `rustup target add wasm32-wasip3`. The build compiles the Tier 3 standard
 library from `rust-src`.
 
+## ww auth check
+
+Authenticate to the local [user Terminal](capabilities.md#user-terminal-login).
+The command calls `Membrane.graft` and checks that the returned `peerId`
+matches the pinned Host. Success prints the authenticated Host PeerID.
+
+```sh
+ww auth check
+ww auth check --port 3025
+```
+
+Both `ww auth check` and `ww stat` connect to `127.0.0.1` on TCP port
+`2025` by default. Use `--port` for another local libp2p TCP listener.
+Changing the port leaves the expected Host PeerID unchanged.
+The CLI derives the Host pin from `~/.ww/identity` and uses the same
+principal for login. Each invocation creates a fresh transport identity,
+verifies the Host before presenting a signer and closes the session on exit.
+Ctrl-C cancels a pending RPC and closes the session without retrying.
+The commands ignore command grants and require no HTTP admin endpoint.
+
+The effective FHS must select a policy at `/boot/auth.wasm`. The installer
+does not enable the [personal owner policy](capabilities.md#personal-owner-policy).
+For a development Host with an existing identity and installed FHS, build
+and mount the policy from the repository root.
+
+```sh
+make owner-policy
+ww boot ./target/owner-policy.wasm:/boot/auth.wasm --listen /ip4/127.0.0.1/tcp/2025
+```
+
+Run the client commands in a second terminal. Keep `~/.ww/identity` outside
+all mounts. If the Host identity differs, check the selected port and
+the identity used at boot. If the Host denies login, check the active
+policy's credential mapping. A stale epoch requires a new invocation.
+
+## ww stat
+
+```sh
+ww stat
+ww stat --port 3025
+```
+
+After the same login and graft checks, `ww stat` calls `Stat.snapshot` once.
+It prints the verified Host PeerID, connected peer count and listening
+multiaddrs. The count can include the current CLI connection.
+
+A policy can admit a user without granting `Stat`. In that case
+`ww auth check` succeeds and `ww stat` exits with an error. Ask the Host
+operator to grant `Stat` with permission to call `snapshot`. Neither command
+grants execution authority.
+
 ## ww run
 
 ```sh
@@ -62,15 +113,17 @@ ww run SOURCE [ARG...]
 
 On Unix, run one WASI P3 command Cell on an already-running Host. The stock kernel
 can serve an image-bound `Executor` to one provisioned recipient per boot.
-Ordinary `ww boot` leaves the command service disabled.
+A fresh preview install with the bundled welcome Cell and no saved Host pin
+provides a [local welcome grant](installation.md). Run `ww boot` and then
+`ww run welcome` in another terminal. Without a grant the service stays disabled.
 
-**Provision a recipient.** On the invoking machine, create a separate recipient key for this Host
-outside every FHS mount. Send the printed **Verifying key** to the Host
-operator through a trusted channel. Keep the key file private.
+The following steps configure an explicit grant. Setting either grant variable
+disables the default. Supply both variables together.
 
-```sh
-ww keygen --output "$HOME/.ww/command-recipient"
-```
+**Identify the caller.** The preview installer creates a separate caller key
+and prints its public **Caller verifying key**. To see the public key again,
+run `ww install --check` on the invoking machine. Send only the public key
+to the Host operator through a trusted channel. Keep the key file private.
 
 **Start the Host.** Set `WW_COMMAND_RECIPIENT` to the 64 hex digits from
 the recipient. Set `WW_COMMAND_IMAGE` to an absolute file path in the final
@@ -90,20 +143,20 @@ restart the Host with the new configuration.
 
 **Invoke the command.** Obtain the Host PeerID from trusted operator
 configuration, such as the PeerID recorded when the Host identity was created.
-Use a reachable address for that Host. Save the default Host and the absolute
-path to the existing recipient key once. The example uses a loopback listener.
+Use a reachable address for that Host. Save the default Host once. The installer
+already saved the caller key path. This example uses a loopback listener.
 
 ```sh
 umask 077
 printf '%s\n' "/ip4/127.0.0.1/tcp/2025/p2p/$trusted_host_peer_id" > "$HOME/.ww/command-host"
-printf '%s\n' "$HOME/.ww/command-recipient" > "$HOME/.ww/command-identity"
 ```
 
-Each file contains one line of UTF-8 text. Store only the key path in
-`command-identity`. These settings grant no access to a Cell. The operator
+Both `command-host` and `command-identity` contain one line of UTF-8 text.
+`command-identity` stores only the key path. These settings grant no access to a Cell. The operator
 must provision the recipient and image on the Host. For a single invocation,
 `WW_COMMAND_HOST` and `WW_COMMAND_IDENTITY` each override the corresponding
-file. An invalid override fails without falling back to the file.
+file. The CLI uses the installer pin only if both `WW_COMMAND_HOST` and
+`~/.ww/command-host` are absent. An invalid setting fails without fallback.
 
 ```sh
 printf 'input' | ww run ./program.wasm --verbose
@@ -130,10 +183,14 @@ A missing name, an ungranted name or an older kernel without the named
 export fails lookup. The CLI never searches other directories or falls back
 to a local file. See [Run the bundled welcome Cell](tutorials/run-command.md#run-the-bundled-welcome-cell).
 
-For explicit sources, use a local regular file, a bare file CID,
+For explicit sources, use a local regular file, a bare CID,
 `/ipfs/CID[/path]`, or `/ipns/NAME[/path]`. Use `./` to select a local
-CID-shaped filename. For a directory, specify the path to one component.
-The CLI reads at most 8 MiB of component data.
+CID-shaped filename. A UnixFS directory selects its immediate `main.wasm`.
+An explicit `main.wasm` file uses ordinary file resolution and command grants.
+For example, `ww run /ipfs/CID --namespace lab` and
+`ww run /ipfs/CID/main.wasm --namespace lab` select the same executable and
+pass `--namespace` and `lab` to the Cell. A missing entry or a directory at
+that entry path fails resolution. The CLI reads at most 8 MiB of component data.
 
 The CLI trusts the configured Kubo (`IPFS_API`, default
 `http://localhost:5001`) for IPNS resolution and UnixFS path and file
@@ -142,12 +199,15 @@ subpath to the resulting immutable path. It checks the raw BLAKE3 CID of
 the returned bytes against `Executor.bytecodeCid()` before spawn. This
 check binds the invocation to the granted executable. Independent verification
 of the mapping from a network locator to those bytes is outside this mode.
+The resolver retains the original immutable root CID, relative executable path
+and UnixFS file CID. A directory operand uses the same `command.executor`
+checks and child `Membrane` as an explicit file.
 
 **Delegate a session on Unix.** A trusted parent that already authenticated
 the Host can instead pass a fresh connected Unix stream socket in
 `WW_EXECUTOR_FD` (descriptor 3 or higher). The parent serves the scoped
 session as a two-party Cap’n Proto `Membrane` bootstrap. The CLI still checks
-the Host pin from `WW_COMMAND_HOST` or `~/.ww/command-host`. It skips the
+the Host pin. It skips the
 recipient key lookup. The parent closes its copy of the client
 endpoint after spawning the CLI. The CLI takes ownership of the inherited
 descriptor. Host authentication for this handoff depends on the parent. A
@@ -160,9 +220,11 @@ the parent controls the environment and both socket endpoints at handoff.
 neither setting. The CLI does not copy the caller's environment. These hints
 describe the caller's output stream. The Cell still writes to a pipe.
 
-**Run and wait.** The CLI passes SOURCE as `argv[0]` and preserves the order
-of the remaining arguments. It requests piped stderr, waits for successful
-spawn and initialization, then pumps stdin, stdout and stderr concurrently.
+**Run and wait.** The CLI passes SOURCE as `argv[0]`. For a UnixFS directory,
+it passes the corresponding explicit `main.wasm` path. Arguments after SOURCE
+pass to the Cell verbatim, including flag-like arguments. The CLI requests
+piped stderr, waits for successful spawn and initialization, then pumps stdin,
+stdout and stderr concurrently.
 Native stdin EOF closes child stdin. The CLI retains the owning `Process`
 through completion and output EOF, then returns the WASI exit status. Closing
 the connection releases the command’s ownership when the Host detects the
@@ -204,6 +266,13 @@ images, and frozen CLI operations in that order. PID0 comes exclusively from
 inherit the installed kernel through ordinary directory composition. Invalid or
 unavailable heads cannot become baseline-only deployments. Invalid selected
 kernels fail without falling back to installed, embedded, or previous bytes.
+
+Stock PID0 activates a [trusted policy Cell](capabilities.md#stock-policy-cell)
+when the effective FHS contains `/boot/auth.wasm`. The policy can read its
+own configuration from other layers. Review the [delegated capabilities](capabilities.md#stock-delegation)
+before mounting a policy. Stock PID0 shares the public `peerId` and keeps node
+signing private. An absent policy leaves the user Terminal disabled.
+A failed policy blocks startup or retires the running generation.
 
 Targets must be absolute and canonical: no trailing slash, repeated slash, `.`,
 `..`, or control characters. Root mounts require directories. Files require an
@@ -604,7 +673,7 @@ Exit 0 if all required checks pass.
 
 ## ww install
 
-Install the Host, baseline FHS, and identity without service registration or
+Install the Host, baseline FHS and separate Host and caller identities without service registration or
 name publication. Existing installations permit only the same recorded artifact.
 Use `ww upgrade` to replace the Host binary and `ww image upgrade` to change the FHS.
 

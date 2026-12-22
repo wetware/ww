@@ -85,7 +85,16 @@ pub fn rejection(f: &Failure) -> &'static str {
                 "Conflict",
             )
         }
-        Failure::NotCallable(o) => (Stage::Check, Class::SourceError, o.clone(), "NotCallable"),
+        Failure::NotCallable { site, actual } => {
+            assert_eq!(*actual, glia_frontend::types::Constructor::I32);
+            assert_eq!(view.detail, Detail::NotCallable { actual: *actual });
+            (
+                Stage::Check,
+                Class::SourceError,
+                site.clone(),
+                "NotCallable",
+            )
+        }
         Failure::Parse {
             revision,
             diagnostic,

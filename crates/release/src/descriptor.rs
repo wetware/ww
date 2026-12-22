@@ -830,6 +830,53 @@ pub fn verify_transport_root(root: Cid, bytes: &[u8], descriptor: Cid) -> Result
     Ok(())
 }
 
+/// Keep the bootstrap transport checks independent of descriptor authentication.
+/// Use the linked size as the descriptor transfer ceiling before decoding it.
+pub fn bootstrap_descriptor_size(
+    root: Cid,
+    bytes: &[u8],
+    manifest: &[u8],
+    descriptor: Cid,
+) -> Result<usize> {
+    let node = directory(root, bytes)?;
+    ensure!(node.links.len() <= 1024, "too many bootstrap links");
+    let mut previous = String::new();
+    let mut found = false;
+    let mut size = None;
+    for link in node.links {
+        let name = link.name.context("unnamed bootstrap link")?;
+        ensure!(
+            name > previous
+                && name != "."
+                && name != ".."
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+            "invalid bootstrap link name or order"
+        );
+        sha256_cid(link.cid, &[0x55, 0x70, 0x71])?;
+        let n = link.size.context("bootstrap link without Tsize")?;
+        if name == "CHECKSUMS.txt" {
+            ensure!(
+                link.cid.codec() == 0x55
+                    && link.cid.hash().digest() == Sha256::digest(manifest).as_slice()
+                    && n == manifest.len() as u64,
+                "bootstrap manifest link mismatch"
+            );
+            found = true;
+        } else if name == DESCRIPTOR_LINK_NAME {
+            ensure!(
+                link.cid == descriptor && n > 0 && n <= ipfs::map::MAX_BLOCK_BYTES as u64,
+                "bootstrap descriptor link mismatch"
+            );
+            size = Some(n as usize);
+        }
+        previous = name;
+    }
+    ensure!(found, "missing bootstrap manifest link");
+    size.context("missing bootstrap descriptor link")
+}
+
 pub fn verify_fhs_link(root: Cid, bytes: &[u8], fhs: Cid) -> Result<()> {
     let mut links = directory(root, bytes)?
         .links

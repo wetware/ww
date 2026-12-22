@@ -1,0 +1,20 @@
+[package]
+name = "owner-policy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+capnp = { workspace = true }
+capnp-rpc = { workspace = true }
+ed25519-dalek = { workspace = true }
+futures = { workspace = true }
+libp2p-identity = { workspace = true, features = ["ed25519", "peerid"] }
+system = { path = "../system" }
+user-id = { package = "wetware-user-id", path = "../../crates/user-id" }
+
+[build-dependencies]
+capnpc = { workspace = true }

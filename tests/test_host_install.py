@@ -45,6 +45,87 @@ class HostInstall(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.home / '.ww/identity').read_bytes(), identity)
 
+    def test_caller_is_private_separate_and_stable(self):
+        root = self.home / '.ww'
+        caller = root / 'command-recipient'
+        setting = root / 'command-identity'
+        check = self.install('--check', '--json')
+        self.assertEqual(check.returncode, 0, check.stderr)
+        plan = json.loads(check.stdout)
+        self.assertNotIn('caller_verifying_key', plan)
+        for path in (caller, setting, root / "welcome-grant.json"):
+            self.assertIn(str(path), plan['changed_paths'])
+            self.assertFalse(path.exists())
+        first = self.install('--json', umask=0)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        public = json.loads(first.stdout)['caller_verifying_key']
+        self.assertRegex(public, r'^[0-9a-f]{64}$')
+        self.assertNotEqual(caller.read_bytes(), (root / 'identity').read_bytes())
+        self.assertEqual(setting.read_text(), str(caller) + '\n')
+        self.assertFalse((root / 'command-host').exists())
+        grant = json.loads((root / 'welcome-grant.json').read_text())
+        receipt = json.loads((root / 'installation.json').read_text())
+        self.assertEqual(grant['recipient'], public)
+        self.assertEqual(grant['kernel_blake3'], receipt['fhs']['kernel'])
+        self.assertEqual(grant['welcome_blake3'], receipt['fhs']['welcome'])
+        for path in (caller, setting, root / "welcome-grant.json"):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        before = self.snapshot()
+        second = self.install()
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn('Caller verifying key: ' + public, second.stderr)
+        self.assertEqual(self.snapshot(), before)
+        for path in (caller, root / 'identity'):
+            for result in (first, second):
+                self.assertNotIn(path.read_text().strip(), result.stdout + result.stderr)
+
+    def test_existing_default_caller_without_setting_is_reused(self):
+        root = self.home / '.ww'
+        self.assertEqual(self.install().returncode, 0)
+        before = self.snapshot()
+        (root / 'command-identity').unlink()
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_existing_custom_caller_is_preserved(self):
+        caller = self.home / 'my caller'
+        generated = subprocess.run([str(self.binary), 'keygen', '--output', str(caller)],
+                                   env=self.env, check=True, capture_output=True, text=True)
+        public = generated.stderr.split('Verifying key:')[1].strip()
+        root = self.home / '.ww'
+        root.mkdir()
+        (root / 'command-identity').write_text(str(caller) + '\n')
+        (root / 'command-host').write_text('saved pin')
+        before = self.snapshot()
+        result = self.install('--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['caller_verifying_key'], public)
+        self.assertFalse((root / 'command-recipient').exists())
+        self.assertFalse((root / 'welcome-grant.json').exists())
+        for name, data in before.items():
+            self.assertEqual((self.home / name).read_bytes(), data)
+
+    def test_invalid_or_missing_caller_is_never_replaced(self):
+        self.assertEqual(self.install().returncode, 0)
+        root = self.home / '.ww'
+        caller = root / 'command-recipient'
+        original = caller.read_bytes()
+        for case in ('missing', 'malformed', 'host', 'readable', 'symlink'):
+            with self.subTest(case=case):
+                caller.unlink(missing_ok=True)
+                if case == 'symlink':
+                    caller.symlink_to(root / 'identity')
+                elif case != 'missing':
+                    caller.write_bytes({'malformed': b'bad', 'host': (root / 'identity').read_bytes(),
+                                        'readable': original}[case])
+                    caller.chmod(0o644 if case == 'readable' else 0o600)
+                before = self.snapshot()
+                result = self.install()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(caller.is_symlink(), case == 'symlink')
+
     def test_welcome_ownership_and_repair(self):
         welcome = self.home / '.ww/fhs/bin/welcome.wasm'
         welcome.parent.mkdir(parents=True)
@@ -72,6 +153,7 @@ class HostInstall(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         receipt = json.loads((self.home / '.ww/installation.json').read_text())
         self.assertNotIn('welcome', receipt['fhs'])
+        self.assertFalse((self.home / '.ww/welcome-grant.json').exists())
         self.assertEqual(welcome.read_bytes(), b'operator data')
 
     def test_existing_group_writable_directory_is_preserved_and_refused(self):

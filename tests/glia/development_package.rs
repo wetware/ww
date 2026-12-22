@@ -1,5 +1,5 @@
 //! Local signed packages for installed development. No Host activation or grants.
-use super::{glia_installation::Kubo, keyring, platform, run};
+use super::{isolated_kubo::Kubo, keyring, platform, run};
 use anyhow::{ensure, Context, Result};
 use ed25519_dalek::{Signer, SigningKey};
 use release::{

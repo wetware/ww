@@ -496,6 +496,9 @@ impl Pending<'_> {
                 .current()
                 .inspect_err(|_| trace.build.stop(Cause::Retired))?;
             trace.build.check()?;
+            if role == Role::Assembler {
+                trace.build.assert_frontend_complete();
+            }
             // Reserve before send. Install the join handle before any suspension.
             trace.observations.borrow_mut().push(observation.clone());
             trace.record(binding, role, cid);

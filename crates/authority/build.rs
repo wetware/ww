@@ -11,11 +11,13 @@ fn main() {
         .file(capnp_dir.join("routing.capnp"))
         .file(capnp_dir.join("auth.capnp"))
         .file(capnp_dir.join("http.capnp"))
+        .file(capnp_dir.join("topic.capnp"))
+        .file(capnp_dir.join("discovery.capnp"))
         .file("test_session.capnp")
         .run()
         .expect("capnp compile schemas");
 
-    for schema in &["system", "routing", "auth", "http"] {
+    for schema in &["system", "routing", "auth", "http", "topic", "discovery"] {
         println!(
             "cargo:rerun-if-changed={}",
             capnp_dir.join(format!("{schema}.capnp")).display()

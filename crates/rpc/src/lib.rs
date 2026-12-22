@@ -2,6 +2,7 @@
 //! duplex streams.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod cell_instance_id;
 pub mod connection_budget;
 pub mod dispatch;
 pub mod graft;
@@ -16,6 +17,8 @@ pub mod outbound;
 pub mod routing;
 pub mod stream_dialer;
 pub mod stream_listener;
+pub mod topic;
+pub mod user_terminal;
 pub mod vat_client;
 pub mod vat_dial;
 pub mod vat_listener;
@@ -26,6 +29,7 @@ mod tracing_tests;
 #[cfg(test)]
 mod vat_client_reproduction;
 
+pub use cell_instance_id::{CellInstanceId, InvalidCellInstanceId};
 pub use connection_budget::{
     inbound_connection_budget, parse_inbound_connection_limit, parse_terminal_login_timeout,
     terminal_login_timeout, ConnectionBudget, ConnectionLimitReached, ConnectionPermit,
@@ -249,9 +253,14 @@ impl NetworkState {
         }
     }
 
-    pub async fn remove_listen_addr(&self, addr: &[u8]) {
+    /// Returns true when the address was present and removed.
+    pub async fn remove_listen_addr(&self, addr: &[u8]) -> bool {
         let mut guard = self.inner.write().await;
-        guard.listen_addrs.retain(|a| a != addr);
+        let Some(index) = guard.listen_addrs.iter().position(|a| a == addr) else {
+            return false;
+        };
+        guard.listen_addrs.remove(index);
+        true
     }
 
     pub async fn set_connected_peer_count(&self, count: usize) {
@@ -904,7 +913,8 @@ mod tests {
         assert_eq!(snap.listen_addrs.len(), 2);
 
         // Remove
-        state.remove_listen_addr(&[10, 20]).await;
+        assert!(state.remove_listen_addr(&[10, 20]).await);
+        assert!(!state.remove_listen_addr(&[10, 20]).await);
         let snap = state.snapshot().await;
         assert_eq!(snap.listen_addrs.len(), 1);
         assert_eq!(snap.listen_addrs[0], vec![30, 40]);
