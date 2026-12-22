@@ -6660,6 +6660,7 @@ version = "0.1.0"
 dependencies = [
  "capnp",
  "capnp-rpc",
+ "capnpc",
  "futures",
  "libp2p-identity",
  "nix",
