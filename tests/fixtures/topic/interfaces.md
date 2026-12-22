@@ -19,9 +19,11 @@ network or routing grants.
 The direct path forwards the same `Interfaces` capability. The custom
 PID0 implements `Interfaces` itself and omits the first generation from
 each result. It forwards the Host revision, so hidden changes can wake
-the child and reveal that the inventory changed. This filter demonstrates
-grant selection. Hiding change timing would require separate revision
-management.
+the child. At revision 2 the filtered list is still empty. The wakeup
+discloses change timing, and revision differences reveal how many Host
+updates occurred. A custom kernel can keep its own revision counter,
+advance it only on visible changes and use view-local generation IDs.
+This is optional. The fixture forwards Host revisions.
 
 The view authorizes retrieval of current and future grants. The Host
 issues a pair of existing `Topic(Datagram)` and `CandidateSink` references
@@ -49,14 +51,19 @@ synchronous turn. A pending call holds a channel receiver and an epoch
 guard. It holds no strong reference to the view. Dropping the call drops
 the receiver and frees the slot.
 
-One view stores at most two entries, one revision and one pending read.
+The provisional qualification limit is two entries per view. Each view
+stores one revision and permits one pending read across all aliases.
 Updates revoke removed grants before publishing the new revision. Unchanged
 entries reuse both clients. The child retains one subscription per live
 generation. The native test checks that 128 replacements without a reader
-release superseded recording sinks and keep one current entry. The bound
-covers view state. It excludes caller-retained snapshots, transport buffers,
-runtime allocations and the harness trace. It does not impose a request
-rate limit. The [Datagram budgets](datagram.md) still apply.
+release both the superseded recording sink and the Topic revoker and
+keep one current entry. Retained replies can keep revoked references alive.
+They cannot restore either right. Revoking a grant does not join the
+underlying Datagram workers. The harness separately retires each owner
+after the child exits. The two-entry limit applies to the view. It excludes
+separately owned resources, teardown, caller-retained snapshots, transport
+buffers, runtime allocations and the harness trace. It does not impose a
+request rate limit. The [Datagram budgets](datagram.md) still apply.
 
 ## Reproduction and coverage
 

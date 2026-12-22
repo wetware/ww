@@ -163,8 +163,10 @@ async fn rejected(topic: &Topic, sink: &candidate_sink::Client, code: CallFailur
 
 #[tokio::test]
 async fn revisions_cancellation_and_terminal_wakeups() {
-    tokio::task::LocalSet::new()
-        .run_until(async {
+    let local = tokio::task::LocalSet::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        local.run_until(async {
             let (epochs, receiver) = watch::channel(Epoch::zero());
             let epoch = EpochGuard {
                 issued_seq: 0,
@@ -230,9 +232,14 @@ async fn revisions_cancellation_and_terminal_wakeups() {
             let churn = View::new(epoch.clone());
             let mut generation = churn.change(None, Some(&host))?;
             for _ in 0..128 {
-                let retired = Rc::downgrade(&churn.entries.borrow()[&generation].owner);
+                let (retired, revoker) = {
+                    let entries = churn.entries.borrow();
+                    let entry = &entries[&generation];
+                    (Rc::downgrade(&entry.owner), Rc::downgrade(&entry.revoke))
+                };
                 generation = churn.change(Some(generation), Some(&host))?;
                 assert!(retired.upgrade().is_none());
+                assert!(revoker.upgrade().is_none());
                 assert_eq!(churn.entries.borrow().len(), 1);
             }
             let last = read(&churn.client(), 1).await?;
@@ -260,9 +267,11 @@ async fn revisions_cancellation_and_terminal_wakeups() {
             assert_eq!(replacement.revision.receiver_count(), 0);
             host.retire().await;
             Ok::<_, Error>(())
-        })
-        .await
-        .unwrap();
+        }),
+    )
+    .await
+    .expect("interface lifecycle stalled")
+    .unwrap();
 }
 
 async fn applied(control: &Control, pid0: &process::Client, revision: u64, starts: u64, live: u64) {
