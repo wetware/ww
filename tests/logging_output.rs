@@ -1096,16 +1096,12 @@ async fn child_lifecycle_probe() {
         (&spinning, false, 0, 1),
     ] {
         let mut load = runtime.load_request();
-        load.get().set_wasm(bytes);
-        let executor = load
-            .send()
-            .promise
-            .await
-            .unwrap()
-            .get()
-            .unwrap()
-            .get_executor()
-            .unwrap();
+        load.get().init_executable().set_bytecode(bytes);
+        let executor = cell::executable::loaded_bytecode(
+            bytes,
+            load.send().promise.await.unwrap().get().unwrap(),
+        )
+        .unwrap();
         let mut spawn = executor.spawn_request();
         spawn
             .get()

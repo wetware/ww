@@ -30,7 +30,7 @@ typed fields. Application-defined named capabilities occupy `extras`.
 | One typed bootstrap surface; no legacy child-bootstrap interface | Passing T5 regression |
 
 T6 deliberately leaves any richer association between arbitrary
-`Runtime.load(wasm bytes)` input and an FHS image undefined. Byte-loaded
+`Runtime.load(Executable.bytecode)` input and an FHS image undefined. Byte-loaded
 Executors receive the private empty root; image selection remains a trusted
 image-backed construction path.
 

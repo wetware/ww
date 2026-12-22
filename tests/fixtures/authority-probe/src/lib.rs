@@ -32,6 +32,8 @@ mod gate2b_root_runtime {
 
 type Membrane = system_capnp::membrane::Client;
 
+const EMPTY_COMPONENT: &[u8] = b"\0asm\x0d\0\x01\0";
+
 fn random_u64() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
@@ -243,7 +245,7 @@ impl system_capnp::vat_listener::Server for ReentrantListener {
 
         Promise::from_future(async move {
             let mut load = callback.load_request();
-            load.get().set_wasm(&[]);
+            load.get().init_executable().set_bytecode(EMPTY_COMPONENT);
             load.send().promise.await?;
             Ok(())
         })
@@ -590,9 +592,7 @@ async fn invoke_named(membrane: Membrane, requested: String) -> Value {
                     return Err(capnp::Error::failed("runtime is withheld".into()));
                 }
                 let runtime = graft.get_runtime()?;
-                let mut load = runtime.load_request();
-                load.get().set_wasm(&[]);
-                let executor = load.send().promise.await?.get()?.get_executor()?;
+                let executor = system::load_bytecode(&runtime, EMPTY_COMPONENT).await?;
                 let bytecode_cid = executor
                     .bytecode_cid_request()
                     .send()
@@ -803,9 +803,7 @@ async fn invoke_named(membrane: Membrane, requested: String) -> Value {
             }
             other => {
                 let runtime: system_capnp::runtime::Client = find_cap(&extras, other)?;
-                let mut load = runtime.load_request();
-                load.get().set_wasm(&[]);
-                let executor = load.send().promise.await?.get()?.get_executor()?;
+                let executor = system::load_bytecode(&runtime, EMPTY_COMPONENT).await?;
                 let bytecode_cid = executor
                     .bytecode_cid_request()
                     .send()
@@ -881,9 +879,7 @@ async fn run_alias_redelivery() -> Result<(), capnp::Error> {
             for (delivery, caps) in deliveries.iter().enumerate() {
                 for name in ["alias-a", "alias-b"] {
                     let runtime: system_capnp::runtime::Client = find_cap(caps, name)?;
-                    let mut load = runtime.load_request();
-                    load.get().set_wasm(&[]);
-                    let executor = load.send().promise.await?.get()?.get_executor()?;
+                    let executor = system::load_bytecode(&runtime, EMPTY_COMPONENT).await?;
                     let response = executor.bytecode_cid_request().send().promise.await?;
                     observed.push(json!({
                         "delivery": delivery + 1,
@@ -915,9 +911,7 @@ async fn run_attenuated() -> Result<(), capnp::Error> {
                 return Err(capnp::Error::failed("runtime is withheld".into()));
             }
             let runtime = graft.get_runtime()?;
-            let mut load = runtime.load_request();
-            load.get().set_wasm(&[]);
-            let executor = load.send().promise.await?.get()?.get_executor()?;
+            let executor = system::load_bytecode(&runtime, EMPTY_COMPONENT).await?;
             let bytecode_cid_denied = match executor.bytecode_cid_request().send().promise.await {
                 Ok(_) => {
                     return Err(capnp::Error::failed(
@@ -943,9 +937,6 @@ async fn run_attenuated() -> Result<(), capnp::Error> {
 }
 
 async fn run_trusted_lattice() -> Result<(), capnp::Error> {
-    let image = std::env::var("WW_PROBE_IMAGE")
-        .unwrap_or_else(|_| "runtime-selected-image".to_owned())
-        .into_bytes();
     system::run(|membrane: Membrane| async move {
         let result: Result<Value, capnp::Error> = async {
             let response = membrane.graft_request().send().promise.await?;
@@ -957,9 +948,7 @@ async fn run_trusted_lattice() -> Result<(), capnp::Error> {
             let runtime = graft.get_runtime()?;
             let bound: system_capnp::executor::Client = find_cap(&caps, "bound-executor")?;
 
-            let mut load = runtime.load_request();
-            load.get().set_wasm(&image);
-            let selected = load.send().promise.await?.get()?.get_executor()?;
+            let selected = system::load_bytecode(&runtime, EMPTY_COMPONENT).await?;
             let selected_bytecode_cid = selected
                 .bytecode_cid_request()
                 .send()
@@ -1067,9 +1056,7 @@ async fn run_late_delegation() -> Result<(), capnp::Error> {
                 .get_cap()
                 .get_as_capability::<AnyClient>()?;
             let delegated = system_capnp::runtime::Client::new(delegated.hook);
-            let mut load = delegated.load_request();
-            load.get().set_wasm(&[]);
-            let executor = load.send().promise.await?.get()?.get_executor()?;
+            let executor = system::load_bytecode(&delegated, EMPTY_COMPONENT).await?;
             let bytecode_cid = executor
                 .bytecode_cid_request()
                 .send()
@@ -1346,7 +1333,7 @@ async fn run_descendant() -> Result<(), capnp::Error> {
 async fn run_raw_runtime() -> Result<(), capnp::Error> {
     system::run(|runtime: system_capnp::runtime::Client| async move {
         let mut load = runtime.load_request();
-        load.get().set_wasm(&[]);
+        load.get().init_executable().set_bytecode(EMPTY_COMPONENT);
         let result = load.send().promise.await;
         emit(match result {
             Ok(_) => json!({"mode": "raw-runtime", "ok": true}),
@@ -1537,7 +1524,7 @@ async fn run_recipient_revoked_spawn() -> Result<(), capnp::Error> {
             second.get().set_membrane(extras_membrane(Vec::new()));
 
             let mut ready = gate.load_request();
-            ready.get().set_wasm(&[]);
+            ready.get().init_executable().set_bytecode(EMPTY_COMPONENT);
             ready.send().promise.await?;
 
             let second = second.send().promise.await;
@@ -1547,7 +1534,10 @@ async fn run_recipient_revoked_spawn() -> Result<(), capnp::Error> {
             };
 
             let mut observed = gate.load_request();
-            observed.get().set_wasm(&[]);
+            observed
+                .get()
+                .init_executable()
+                .set_bytecode(EMPTY_COMPONENT);
             observed.send().promise.await?;
 
             drop(first_process);
@@ -1578,7 +1568,10 @@ async fn run_recipient_held_child() -> Result<(), capnp::Error> {
         let caps = read_extras(&membrane).await?;
         let gate: system_capnp::runtime::Client = find_cap(&caps, "child-gate")?;
         let mut started = gate.load_request();
-        started.get().set_wasm(&[]);
+        started
+            .get()
+            .init_executable()
+            .set_bytecode(EMPTY_COMPONENT);
         started.send().promise.await?;
         Ok(())
     })

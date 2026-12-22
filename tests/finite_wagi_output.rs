@@ -334,16 +334,17 @@ async fn run_system_wagi(wasm: Vec<u8>, env: Vec<String>, graft: OracleGraft) ->
         capnp_rpc::new_client(authority::MembraneServer::new(epoch_rx, graft));
 
     let mut load = runtime.load_request();
-    load.get().set_wasm(&wasm);
-    let executor = load
-        .send()
-        .promise
-        .await
-        .expect("runtime load")
-        .get()
-        .expect("load response")
-        .get_executor()
-        .expect("executor");
+    load.get().init_executable().set_bytecode(&wasm);
+    let executor = cell::executable::loaded_bytecode(
+        &wasm,
+        load.send()
+            .promise
+            .await
+            .expect("runtime load")
+            .get()
+            .expect("load response"),
+    )
+    .expect("executor");
 
     let mut spawn = executor.spawn_request();
     {

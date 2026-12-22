@@ -67,7 +67,7 @@ Prefer pre-bound sibling `Executor` capabilities when the operator knows
 the component set. Each `Executor` permits spawns of one loaded component.
 Grant `Runtime` explicitly when the supervisor needs to select and load
 components itself. `Runtime.load` accepts arbitrary compatible component bytes
-available to its holder. The supervisor can delegate a bound `Executor` without
+or immutable content through the provider’s configured retrieval facilities. The supervisor can delegate a bound `Executor` without
 delegating `Runtime`. Package-bound admission does not confine filesystem
 access. The existing filesystem policy governs reads of available known CIDs.
 

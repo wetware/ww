@@ -79,12 +79,12 @@ impl<'a> Execution<'a> {
             Grant::Image(executor) => executor,
             Grant::Bytes(runtime) => interruptible(interrupt.as_mut(), async {
                 let mut load = runtime.load_request();
-                load.get().set_wasm(bytes);
+                load.get().init_executable().set_bytecode(bytes);
                 let response = timeout(SETUP_TIMEOUT, load.send().promise)
                     .await
                     .context("Host timed out loading command component")?
                     .context("Host refused to load command component")?;
-                Ok(response.get()?.get_executor()?)
+                cell::executable::loaded_bytecode(bytes, response.get()?)
             })
             .await
             .context("command not dispatched")?,

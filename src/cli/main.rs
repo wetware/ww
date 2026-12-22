@@ -2036,7 +2036,7 @@ system::export!({iface_name}Guest);
                 cache_policy,
                 pinset_cache,
                 std::sync::Arc::clone(&filesystem_resources),
-            ),
+            ).with_content_client(ipfs_client.clone()),
             ww::kernel::Stdio::Host,
         );
 
