@@ -115,3 +115,67 @@ impl Tools {
         Ok(())
     }
 }
+
+mod binding;
+
+const SOURCE_LIMIT: usize = 1 << 20;
+const DIAGNOSTICS: usize = 16 * 1024;
+const CHUNK: usize = 16 * 1024;
+
+async fn transfer(
+    owner: &ww::system_capnp::process::Client,
+    input: &[u8],
+    diagnostics: &mut Vec<u8>,
+) -> Result<(i32, Vec<u8>)> {
+    async fn drain(
+        stream: ww::system_capnp::byte_stream::Client,
+        bytes: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<()> {
+        let mut total = 0;
+        loop {
+            let mut request = stream.read_request();
+            request.get().set_max_bytes(CHUNK as u32);
+            let reply = request.send().promise.await?;
+            let data = reply.get()?.get_data()?;
+            if data.is_empty() {
+                return Ok(());
+            }
+            total += data.len();
+            ensure!(
+                data.len() <= CHUNK && total <= cell::sched::MAX_COMPONENT_BYTES,
+                "invalid stage output length"
+            );
+            bytes.extend_from_slice(&data[..data.len().min(limit - bytes.len())]);
+        }
+    }
+    let stdin = owner.stdin_request().send().pipeline.get_stream();
+    let stdout = owner.stdout_request().send().pipeline.get_stream();
+    let stderr = owner.stderr_request().send().pipeline.get_stream();
+    let mut bytes = Vec::new();
+    let write = async {
+        for part in input.chunks(CHUNK) {
+            let mut request = stdin.write_request();
+            request.get().set_data(part);
+            request.send().promise.await?;
+        }
+        stdin.close_request().send().promise.await?;
+        Result::<()>::Ok(())
+    };
+    let wait = async {
+        Ok(owner
+            .wait_request()
+            .send()
+            .promise
+            .await?
+            .get()?
+            .get_exit_code())
+    };
+    let ((), (), (), code) = tokio::try_join!(
+        write,
+        drain(stdout, &mut bytes, cell::sched::MAX_COMPONENT_BYTES),
+        drain(stderr, diagnostics, DIAGNOSTICS + 1),
+        wait
+    )?;
+    Ok((code, bytes))
+}
