@@ -40,6 +40,7 @@ fn build(
     host: &Path,
     signer: &SigningKey,
     channel: &str,
+    source: Provenance,
     image: Image,
     kubo: &Kubo,
 ) -> Result<Generation> {
@@ -47,15 +48,6 @@ fn build(
     let temp = tempfile::tempdir()?;
     let tree = temp.path().join("tree");
     let spool = temp.path().join("spool");
-    let source = Provenance {
-        repository: SOURCE_REPOSITORY.into(),
-        revision: env!("WW_BUILD_GIT_SHA").into(),
-        builder: match image {
-            Image::Personal => "glia-personal-package",
-            _ => "glia-dev-package",
-        }
-        .into(),
-    };
     let native = tree.join(platform_path(platform())?);
     fs::create_dir_all(native.parent().unwrap())?;
     fs::copy(host, native)?;
@@ -232,13 +224,30 @@ fn build_pair(
     let signer = SigningKey::from_bytes(&rand::random());
     let trust = keyring(&signer);
     fs::write(out.join("release-keys"), &trust)?;
+    let source = Provenance {
+        repository: SOURCE_REPOSITORY.into(),
+        revision: env!("WW_BUILD_GIT_SHA").into(),
+        builder: match after {
+            Image::Personal => "glia-personal-package",
+            _ => "glia-dev-package",
+        }
+        .into(),
+    };
     let package = |image| {
         let name = match image {
             Image::Stock => "stock",
             Image::Glia => "glia",
             Image::Personal => "personal",
         };
-        build(&out.join(name), host, &signer, &channel, image, kubo)
+        build(
+            &out.join(name),
+            host,
+            &signer,
+            &channel,
+            source.clone(),
+            image,
+            kubo,
+        )
     };
     Ok((package(before)?, package(after)?, trust))
 }

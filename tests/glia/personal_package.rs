@@ -24,6 +24,7 @@ fn installed_cli(home: &Path) -> Command {
 }
 
 struct Running {
+    installation: std::path::PathBuf,
     child: tokio::process::Child,
     admin: String,
     port: u16,
@@ -81,6 +82,7 @@ impl Running {
             let pin = ww::keys::to_libp2p(&owner)?.public().to_peer_id();
             let root = running_root(&admin).await?;
             Ok(Self {
+                installation: home.to_owned(),
                 child,
                 admin,
                 port,
@@ -95,7 +97,9 @@ impl Running {
     async fn check(&self, home: &Path, args: &[&str], refusal: Option<&str>) -> Result<()> {
         let output = timeout(
             client_transport::SETUP_TIMEOUT,
-            installed_cli(home)
+            installed_cli(&self.installation)
+                .env("HOME", home)
+                .current_dir(home)
                 .args(args)
                 .arg("--port")
                 .arg(self.port.to_string())
