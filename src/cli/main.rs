@@ -13,6 +13,7 @@ mod auth_cmd;
 mod client_transport;
 mod daemon_cmd;
 mod doctor_cmd;
+mod glia_cmd;
 mod image_cmd;
 mod installation;
 mod ns_cmd;
