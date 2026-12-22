@@ -17,6 +17,11 @@ pub mod lifecycle_capnp {
     include!(concat!(env!("OUT_DIR"), "/lifecycle_capnp.rs"));
 }
 
+#[cfg(target_arch = "wasm32")]
+mod interfaces_capnp {
+    include!(concat!(env!("OUT_DIR"), "/interfaces_capnp.rs"));
+}
+
 pub mod confinement;
 
 use capnp::capability::{FromClientHook, FromTypelessPipeline};
@@ -88,6 +93,8 @@ mod datagram;
 #[cfg(target_arch = "wasm32")]
 mod fanout;
 #[cfg(target_arch = "wasm32")]
+mod interfaces;
+#[cfg(target_arch = "wasm32")]
 mod lifecycle;
 #[cfg(target_arch = "wasm32")]
 mod pressure;
@@ -108,6 +115,10 @@ mod cell {
                     match role.as_str() {
                         "publisher" | "payload" | "frame" => fanout::run(membrane, &role).await?,
                         "datagram" => datagram::run(membrane).await?,
+                        "pid0" | "filtered-pid0" => {
+                            interfaces::pid0(membrane, role == "filtered-pid0").await?
+                        }
+                        "discovery" => interfaces::discovery(membrane).await?,
                         "lifecycle" => lifecycle::run(membrane).await?,
                         "pressure" => pressure::run(membrane).await?,
                         role if role.starts_with("prod-") => {
