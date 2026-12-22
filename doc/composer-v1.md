@@ -362,6 +362,8 @@ under that pin. Composer then validates the payload tree under the composition
 budget. Frozen mounts protect their descriptor pins across epochs. Deployment
 tracks an acknowledged Stem descriptor under its existing attempt and active
 pin sets. Cleanup protects roots that the active or frozen inputs still need.
+Kubo shares one pin per CID. An external process that pins the same CID
+does not acquire an independent claim in deployment's pin sets.
 Speculative replacement waits for the bounded source-pin acknowledgement so
 cleanup can account for the pin. An interrupted or failed acknowledgement can
 leave residual blocks or pins.

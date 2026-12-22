@@ -805,6 +805,17 @@ async fn signed_ipns_whiteout_head_matches_local_overlay_and_retains_payload() {
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         assert!(diagnostic.contains("whiteout"), "{diagnostic}");
     }
+
+    let mask_kernel = put_whiteout(&kubo, None, &["/boot/kernel.wasm"]);
+    let output = run(command(&home, &kubo.url, Some(&baseline)).arg(mask_kernel.to_string())).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains("selecting /boot/kernel.wasm"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("MissingPath"), "{diagnostic}");
 }
 
 #[tokio::test]

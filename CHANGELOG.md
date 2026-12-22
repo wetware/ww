@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Accept Composer whiteout descriptors as Stem heads and whole-root overlays
+  in boot and `ww image check`. A recursive descriptor pin retains its
+  optional UnixFS payload ([#1178](https://github.com/wetware/ww/issues/1178)).
+
 - Add a bounded in-memory `Topic(Datagram)` adapter with independent
   ingress and egress limits. Only the Host supplies receive metadata.
   Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
