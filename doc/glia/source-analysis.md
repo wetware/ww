@@ -1198,8 +1198,13 @@ conservative. No inventory control triggered planner fallback.
 
 Installing all five adds 22 type nodes and one flexible row, without
 adding equalities or joins. The checker pays for every selected scheme.
-The downstream costs of shifted binding indices require separate
-qualification with the generalized provider.
+Under both planners, five unused declarations added 360 requested bytes
+to the specialization plan and 120 bytes to emitter scratch for both
+R06 and R13. Planning and emission each used five additional work units.
+The [prefix test](../../glia/frontend/src/ir/command/tests.rs) checks
+identical WAT per source with zero, two and five registered declarations.
+It retries at the exact storage and work limits after testing each limit
+one unit short. Only the 512-slot stress control uses synthetic roots.
 
 The 72 focused cases, eight additional inventory controls and 16 original
 M1 files ran under both planners and both retention policies. All 384
