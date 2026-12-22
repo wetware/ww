@@ -830,7 +830,9 @@ async fn assert_spawn_limit_shapes(
 ) {
     // Classify the Store after both capability and legacy intersections.
     let mut load = runtime.load_request();
-    load.get().set_wasm(&lifecycle_command("", 0));
+    load.get()
+        .init_executable()
+        .set_bytecode(&lifecycle_command("", 0));
     let root = load.send().pipeline.get_executor();
     for (shape, lifetime, epoch) in [
         ("none", None, None),
@@ -930,18 +932,13 @@ async fn fuel_http_runtime_spawn_uses_pool_collector_across_child_and_pool_teard
                 support::filesystem_resources(),
             );
             let mut load = runtime.load_request();
-            load.get().set_wasm(
-                &wat::parse_str(include_str!("fixtures/spinning-component.wat")).unwrap(),
-            );
-            let executor = load
-                .send()
-                .promise
-                .await
-                .unwrap()
-                .get()
-                .unwrap()
-                .get_executor()
-                .unwrap();
+            let wasm = wat::parse_str(include_str!("fixtures/spinning-component.wat")).unwrap();
+            load.get().init_executable().set_bytecode(&wasm);
+            let executor = cell::executable::loaded_bytecode(
+                &wasm,
+                load.send().promise.await.unwrap().get().unwrap(),
+            )
+            .unwrap();
             for budget in [1, 0] {
                 let before = scrape(&client, &admin).await;
                 let mut spawn = executor.spawn_request();

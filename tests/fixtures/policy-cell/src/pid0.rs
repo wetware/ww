@@ -125,9 +125,11 @@ async fn install(root: membrane::Client) -> capnp::Result<Option<process::Client
     } else {
         None
     };
-    let mut load = grant.get_runtime()?.load_request();
-    load.get().set_wasm(&fs::read(path.join("boot/auth.wasm"))?);
-    let executor = load.send().promise.await?.get()?.get_executor()?;
+    let executor = system::load_bytecode(
+        &grant.get_runtime()?,
+        &fs::read(path.join("boot/auth.wasm"))?,
+    )
+    .await?;
     let mut spawn = executor.spawn_request();
     spawn.get().set_membrane(capnp_rpc::new_client(PolicyGrant {
         peer_id: grant.get_peer_id()?.to_vec(),

@@ -127,8 +127,8 @@ async fn exercise(address: Multiaddr, peer: PeerId, mode: &str) -> Result<()> {
         let _: fixture_capnp::service::Client = authority::get_extra(&extras, "service")?;
         let wasm = required_artifact(STATUS_WASM_PATH);
         let mut load = grant.get_runtime()?.load_request();
-        load.get().set_wasm(&wasm);
-        let executor = load.send().promise.await?.get()?.get_executor()?;
+        load.get().init_executable().set_bytecode(&wasm);
+        let executor = cell::executable::loaded_bytecode(&wasm, load.send().promise.await?.get()?)?;
         let cid = executor.bytecode_cid_request().send().promise.await?;
         ensure!(cid.get()?.get_cid()?.to_str()? == ww::kernel::runtime_cid(&wasm).to_string());
 

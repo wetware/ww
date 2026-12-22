@@ -31,7 +31,8 @@ pub use operation::{CompositionError, FrozenMount, FrozenSource, GuestTarget, So
 pub use resolution::{resolve_frozen_mounts_with_cancel, MountResolutionFailure, ResolvedMounts};
 pub(crate) use selection::read_verified_file;
 pub use selection::{
-    read_verified_path, select_kernel_file, KernelFileError, KernelFileFailure, VerifiedKernelFile,
+    read_verified_path, select_executable, select_kernel_file, ExecutableSelection,
+    KernelFileError, KernelFileFailure, VerifiedKernelFile,
 };
 pub use snapshot::{PublishedSources, SnapshotPublicationFailure};
 pub use whiteout::{encode_whiteout_layer, WHITEOUT_PROFILE};

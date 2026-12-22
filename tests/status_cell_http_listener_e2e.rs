@@ -138,13 +138,11 @@ async fn status_cell_via_http_listener_with_narrow_membrane_returns_status() {
             // Load the status WASM, get an executor.
             let wasm = std::fs::read(STATUS_WASM_PATH).expect("read status.wasm");
             let mut load_req = runtime.load_request();
-            load_req.get().set_wasm(&wasm);
+            load_req.get().init_executable().set_bytecode(&wasm);
             let load_resp = load_req.send().promise.await.expect("runtime.load");
-            let executor = load_resp
-                .get()
-                .expect("load resp")
-                .get_executor()
-                .expect("get executor");
+            let executor =
+                cell::executable::loaded_bytecode(&wasm, load_resp.get().expect("load resp"))
+                    .expect("get executor");
 
             // Construct an HttpListener client backed by an in-process registry.
             let route_registry = new_registry();

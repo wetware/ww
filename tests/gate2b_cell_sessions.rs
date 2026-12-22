@@ -657,18 +657,21 @@ async fn executor(
         None,
         support::filesystem_resources(),
         registry,
+        None,
     );
     let mut request = runtime.load_request();
-    request.get().set_wasm(&wasm);
-    let executor = request
-        .send()
-        .promise
-        .await
-        .expect("Runtime.load native P3")
-        .get()
-        .unwrap()
-        .get_executor()
-        .unwrap();
+    request.get().init_executable().set_bytecode(&wasm);
+    let executor = cell::executable::loaded_bytecode(
+        &wasm,
+        request
+            .send()
+            .promise
+            .await
+            .expect("Runtime.load native P3")
+            .get()
+            .unwrap(),
+    )
+    .unwrap();
     (executor, ticked)
 }
 

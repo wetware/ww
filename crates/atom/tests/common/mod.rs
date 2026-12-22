@@ -34,6 +34,16 @@ impl system_capnp::runtime::Server for StubRuntime {
         mut results: system_capnp::runtime::LoadResults,
     ) -> Promise<(), capnp::Error> {
         pry!(self.guard.check());
+        // CIDv1/raw/BLAKE3-256 of the test's empty Wasm component.
+        let cid =
+            hex::decode("01551e2048d3a2e8a9b0cde6293ba7f68824a97d069d096f44335a9e86aee55238dcdcb8")
+                .unwrap();
+        results
+            .get()
+            .init_outcome()
+            .init_loaded()
+            .init_bytecode_cid()
+            .set_bytes(&cid);
         results
             .get()
             .set_executor(capnp_rpc::new_client(StubExecutor));
