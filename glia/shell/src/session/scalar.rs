@@ -6,6 +6,9 @@
 )]
 
 mod body;
+mod evaluate;
+mod shell;
+pub use shell::{EvalError, Report, Scalar, Shell};
 #[cfg(test)]
 mod tests;
 
@@ -21,7 +24,7 @@ const MAX_STARTS: usize = 4096;
 const MAX_RECORDS: usize = 8192;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Failure {
+pub enum Failure {
     Unsupported(Origin),
     Limit,
     Graph(Error),
