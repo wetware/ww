@@ -351,7 +351,10 @@ fn lowering_classifies_rejection_before_emission() {
                 )))
             };
         }
-        assert!(matches!(case!("bad-source"), Err(Check::NotCallable(_))));
+        assert!(matches!(
+            case!("bad-source"),
+            Err(Check::NotCallable { .. })
+        ));
         assert!(matches!(case!("weak-error"), Err(Check::Mismatch { .. })));
         assert!(matches!(
             case!("staged"),

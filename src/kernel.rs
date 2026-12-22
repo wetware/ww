@@ -17,6 +17,7 @@ use crate::services::CompileRequest;
 mod compilation;
 pub use compilation::Compilation;
 mod preparation;
+mod registration;
 #[cfg(test)]
 pub(crate) use preparation::test_support;
 pub use preparation::PreparedKernel;
@@ -210,6 +211,14 @@ pub struct Bootstrap {
     stream_control: libp2p_stream::Control,
     route_registry: Option<crate::dispatcher::server::RouteRegistry>,
     http_dial: rpc::http_client::HttpDialGrants,
+    welcome: Option<Welcome>,
+}
+
+#[derive(Clone)]
+struct Welcome {
+    root: Cid,
+    kernel_blake3: String,
+    recipient: ed25519_dalek::VerifyingKey,
 }
 
 impl Bootstrap {
@@ -227,7 +236,23 @@ impl Bootstrap {
             stream_control,
             route_registry: None,
             http_dial: http_dial.into(),
+            welcome: None,
         }
+    }
+
+    /// Bind the installer grant to the verified image root and packaged PID0.
+    pub fn with_welcome(
+        mut self,
+        root: Cid,
+        kernel_blake3: String,
+        recipient: ed25519_dalek::VerifyingKey,
+    ) -> Self {
+        self.welcome = Some(Welcome {
+            root,
+            kernel_blake3,
+            recipient,
+        });
+        self
     }
 
     pub fn with_route_registry(
@@ -365,13 +390,25 @@ impl Drop for RootRpcOwner {
 }
 
 impl UnboundRootRpc {
-    fn bind(mut self, driver: rpc::managed_rpc::ManagedRpc) -> RootRpcOwner {
+    fn bind(
+        mut self,
+        driver: rpc::managed_rpc::ManagedRpc,
+        terminal: Option<rpc::user_terminal::UserTerminal>,
+    ) -> RootRpcOwner {
         let publication = self.0.take().expect("root RPC completion binds once");
         let owner = RootRpcOwner(driver.shutdown_handle());
         tokio::task::spawn_local(rpc::local_tasks::track(async move {
             // Outer Ok proves terminalization even when the protocol failed.
             // Losing this actual join task drops the publisher to Lost.
-            if driver.await.is_ok() {
+            let joined = driver.await;
+            // Deployment waits for this proof even if the generation future
+            // was cancelled. A successor must be able to bind immediately.
+            if let Some(terminal) = terminal {
+                if terminal.shutdown().await.is_err() {
+                    return;
+                }
+            }
+            if joined.is_ok() {
                 publication.cleaned(0);
             }
         }));
@@ -386,7 +423,9 @@ struct KernelExecution {
 }
 
 impl KernelExecution {
-    async fn run(mut self) -> Result<()> {
+    async fn run(mut self, _retirement: Option<crate::deployment::Retirement>) -> Result<()> {
+        // Retire when PID0 returns, traps or is cancelled, before the
+        // generation waits for filesystem, RPC and outbound cleanup.
         self.proc.run_borrowed().await
     }
 }
@@ -456,6 +495,13 @@ impl Generation {
     /// Instantiate and run the kernel Cell, its privileged RPC system, and
     /// its generation-scoped registration lifetime.
     pub async fn run(self) -> Result<Outcome> {
+        self.run_with_retirement(None).await
+    }
+
+    pub(crate) async fn run_with_retirement(
+        self,
+        retirement: Option<crate::deployment::Retirement>,
+    ) -> Result<Outcome> {
         let Self {
             prepared,
             root,
@@ -499,7 +545,18 @@ impl Generation {
             bytes = identity.size,
             "Loaded selected kernel artifact"
         );
-        let guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
+        let mut guest_env = prepare_guest_env(&root.path, &prepared.runtime_cid())?;
+        if let Some(grant) = &bootstrap.welcome {
+            if grant.root == root.cid && grant.kernel_blake3 == identity.wasm_blake3 {
+                guest_env.push(format!(
+                    "WW_COMMAND_RECIPIENT={}",
+                    hex::encode(grant.recipient.as_bytes())
+                ));
+                guest_env.push("WW_COMMAND_IMAGE=/bin/welcome.wasm".into());
+            }
+        }
+        let readiness_gate =
+            Arc::new(readiness_gate.for_generation(guard.issued_seq, prepared.auth_required()));
         let stdin = kernel_stdin(stdio);
         let (mut builder, mut handles) = Builder::kernel(
             Program::ValidatedKernel(prepared.validated()),
@@ -583,6 +640,29 @@ impl Generation {
             return Ok(Outcome::Terminated);
         };
 
+        let registration_scope = RegistrationScope::new();
+        // Reserve the Host protocol before PID0 can initialize. The listener
+        // admits no streams until the same generation commits readiness.
+        let (extras, user_terminal) = if prepared.auth_required() {
+            let policy = std::rc::Rc::new(std::cell::OnceCell::new());
+            let extras = registration::root_export(
+                readiness_gate.clone(),
+                policy.clone(),
+                effects.origin(),
+                guard.clone(),
+                runtime_inputs.clone(),
+                outbound_registry.clone(),
+            )?;
+            let listener = bootstrap.network_state.bind_user_terminal(
+                bootstrap.stream_control.clone(),
+                guard.clone(),
+                readiness_gate.clone(),
+                policy,
+            )?;
+            (extras, Some(listener))
+        } else {
+            (rpc::NamedCapabilities::default(), None)
+        };
         let runtime_client = crate::launcher::create_runtime_client_with_outbound_registry(
             runtime_inputs.wasm_debug,
             guard.clone(),
@@ -593,7 +673,6 @@ impl Generation {
             runtime_inputs.filesystem_resources,
             outbound_registry.clone(),
         );
-        let registration_scope = RegistrationScope::new();
         let rpc_system = rpc::graft::build_kernel_membrane_rpc_owned(
             reader,
             writer,
@@ -605,7 +684,7 @@ impl Generation {
             bootstrap.stream_control,
             bootstrap.route_registry,
             runtime_client,
-            rpc::NamedCapabilities::default(),
+            extras,
             bootstrap.http_dial,
             guard.issued_seq,
             registration_scope.receiver(),
@@ -613,11 +692,11 @@ impl Generation {
             effects.origin(),
         );
 
-        let mut proc_task = tokio::spawn(execution.run().in_current_span());
+        let mut proc_task = tokio::spawn(execution.run(retirement).in_current_span());
         let mut cleanup = GenerationCleanup {
             effects,
             proc_abort: proc_task.abort_handle(),
-            rpc: rpc_publication.bind(rpc_system),
+            rpc: rpc_publication.bind(rpc_system, user_terminal),
             readiness_gate: readiness_gate.clone(),
             identity: Some(identity_guard),
         };
@@ -625,6 +704,7 @@ impl Generation {
             joined = &mut proc_task => map_join_outcome(joined),
             changed = terminate_rx.changed() => {
                 if changed.is_ok() {
+                    readiness_gate.clear();
                     cleanup.effects.close();
                     proc_task.abort();
                     let _ = (&mut proc_task).await;
@@ -831,7 +911,7 @@ mod tests {
                 )),
                 None,
             ));
-            UnboundRootRpc(Some(publication)).bind(rpc)
+            UnboundRootRpc(Some(publication)).bind(rpc, None)
         };
         assert_eq!(bound.state(), rpc::CleanupState::Running);
         drop(local);
@@ -860,7 +940,21 @@ mod tests {
                 let identity = identity_state
                     .publish(test_identity(), 1, root, &terminate_rx)
                     .unwrap();
-                let ready = Arc::new(authority::KernelReadyGate::new(epoch_rx));
+                let ready = Arc::new(authority::KernelReadyGate::new(epoch_rx.clone()));
+                let mut control = libp2p_stream::Behaviour::new().new_control();
+                let protocol = libp2p::StreamProtocol::new(rpc::user_terminal::PROTOCOL);
+                let terminal = rpc::NetworkState::new()
+                    .bind_user_terminal(
+                        control.clone(),
+                        EpochGuard {
+                            issued_seq: 1,
+                            receiver: epoch_rx,
+                        },
+                        ready.clone(),
+                        Default::default(),
+                    )
+                    .unwrap();
+                assert!(control.accept(protocol.clone()).is_err());
                 ready.bind_generation(1);
                 ready.kernel_ready().unwrap();
                 let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
@@ -888,7 +982,8 @@ mod tests {
                         .register()
                         .unwrap(),
                     proc_abort: proc.abort_handle(),
-                    rpc: UnboundRootRpc(Some(rpc_publication)).bind(ManagedRpc::spawn(rpc)),
+                    rpc: UnboundRootRpc(Some(rpc_publication))
+                        .bind(ManagedRpc::spawn(rpc), Some(terminal)),
                     readiness_gate: ready.clone(),
                     identity: Some(identity),
                 };
@@ -904,6 +999,7 @@ mod tests {
                 );
                 assert!(retained.graft_request().send().promise.await.is_err());
                 assert_eq!(rpc_completion.wait().await, Ok(0));
+                assert!(control.accept(protocol).is_ok());
             })
             .await;
     }
@@ -935,20 +1031,8 @@ mod tests {
         admit_tx: tokio::sync::oneshot::Sender<()>,
     }
 
-    async fn test_generation(staging_dir: PathBuf) -> TestGeneration {
-        let root_cid = test_support::ROOT.parse().unwrap();
-        let (epoch_tx, epoch_rx) = watch::channel(test_epoch(1, Some(root_cid)));
-        let identity_state = IdentityState::pending(epoch_rx.clone());
-        let readiness_gate = Arc::new(authority::KernelReadyGate::new(epoch_rx.clone()));
-        let client = crate::ipfs::HttpClient::new("http://127.0.0.1:1".into());
+    pub(super) async fn test_runtime_inputs(client: crate::ipfs::HttpClient) -> RuntimeInputs {
         let resources = crate::services::test_filesystem_resources();
-        let tree = Arc::new(cell::vfs::CidTree::new(
-            root_cid,
-            client.clone(),
-            staging_dir,
-            resources.clone(),
-            crate::services::test_filesystem_scope(),
-        ));
         let pinset_cache = Arc::new(
             cache::PinsetCache::new(
                 Arc::new(crate::deployment::RetainedPinner::new(client)),
@@ -958,8 +1042,31 @@ mod tests {
             .await
             .unwrap(),
         );
-        let runtime_engine = test_support::runtime();
         let (compile_tx, _compile_rx) = mpsc::channel(1);
+        RuntimeInputs::new(
+            false,
+            test_support::runtime(),
+            compile_tx,
+            rpc::CachePolicy::Shared,
+            pinset_cache,
+            resources,
+        )
+    }
+
+    async fn test_generation(staging_dir: PathBuf) -> TestGeneration {
+        let root_cid = test_support::ROOT.parse().unwrap();
+        let (epoch_tx, epoch_rx) = watch::channel(test_epoch(1, Some(root_cid)));
+        let identity_state = IdentityState::pending(epoch_rx.clone());
+        let readiness_gate = Arc::new(authority::KernelReadyGate::new(epoch_rx.clone()));
+        let client = crate::ipfs::HttpClient::new("http://127.0.0.1:1".into());
+        let runtime_inputs = test_runtime_inputs(client.clone()).await;
+        let tree = Arc::new(cell::vfs::CidTree::new(
+            root_cid,
+            client,
+            staging_dir,
+            runtime_inputs.filesystem_resources.clone(),
+            crate::services::test_filesystem_scope(),
+        ));
         let (swarm_cmd_tx, _swarm_cmd_rx) = mpsc::channel(1);
         let (terminate_tx, terminate_rx) = watch::channel(());
         let (constructed_tx, constructed_rx) = tokio::sync::oneshot::channel();
@@ -980,14 +1087,7 @@ mod tests {
                 libp2p_stream::Behaviour::new().new_control(),
                 Vec::new(),
             ),
-            RuntimeInputs::new(
-                false,
-                runtime_engine,
-                compile_tx,
-                rpc::CachePolicy::Shared,
-                pinset_cache,
-                resources,
-            ),
+            runtime_inputs,
             Stdio::Closed,
             terminate_rx,
             LaunchAdmission {

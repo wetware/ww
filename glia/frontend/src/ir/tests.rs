@@ -437,7 +437,7 @@ fn invalid_unused_initializers_stop_before_ir() {
     for planner in PLANNERS {
         assert!(matches!(
             analyze_with_planning("let unused = 42 () let main () = ()", 7, &mut 4096, planner),
-            Err(CheckFailure::NotCallable(_))
+            Err(CheckFailure::NotCallable { .. })
         ));
         assert!(matches!(
             analyze_with_planning("let main () = let _ = 1 + () in ()", 7, &mut 4096, planner),

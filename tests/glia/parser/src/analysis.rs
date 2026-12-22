@@ -168,7 +168,7 @@ pub fn run(src: &str, mode: u8) -> Sample {
                 "conflict"
             }
             Failure::Unresolved(_) => "unresolved",
-            Failure::NotCallable(_) => "not_callable",
+            Failure::NotCallable { .. } => "not_callable",
             Failure::Mismatch { .. } => "mismatch",
             Failure::InfiniteType(_) => "infinite",
             Failure::Unsupported(_) => "unsupported",

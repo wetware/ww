@@ -5,6 +5,7 @@ pub mod analysis;
 #[cfg(test)]
 #[path = "../tests/fixtures/arithmetic_cases.rs"]
 mod arithmetic_cases;
+pub mod diagnostic;
 #[cfg(test)]
 #[path = "../tests/fixtures/faults.rs"]
 mod faults;

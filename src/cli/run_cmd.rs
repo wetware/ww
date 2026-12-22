@@ -4,18 +4,17 @@ mod transport;
 #[cfg(unix)]
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
-use std::time::Duration;
 
+use crate::client_transport::SETUP_TIMEOUT;
 use anyhow::{ensure, Context, Result};
 use ww::system_capnp::{byte_stream, executor, membrane, process};
 
 const CHUNK: usize = 16 * 1024;
-const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(clap::Args)]
 #[command(override_usage = "ww run <SOURCE> [ARG]...")]
 pub(super) struct RunArgs {
-    /// Host command name, component path or CID, followed by arguments passed verbatim to the Cell.
+    /// Host command name, local file, or UnixFS path or CID, followed by Cell arguments.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_name = "SOURCE [ARG]...")]
     pub argv: Vec<String>,
 }
@@ -63,7 +62,7 @@ impl RunArgs {
     }
 
     async fn spawn_and_wait(
-        self,
+        mut self,
         grant: &membrane::Client,
         expected_host: libp2p::PeerId,
     ) -> Result<ExitCode> {
@@ -83,7 +82,7 @@ impl RunArgs {
         let (_, epoch) = tokio::sync::watch::channel(authority::Epoch::zero());
         let child = authority::membrane_client(epoch, peer_id);
 
-        let source = self.argv.first().context("missing command source")?;
+        let source = self.argv.first_mut().context("missing command source")?;
         let selected = if is_command_name(source) {
             // Resolve only within this authenticated graft. Never spawn through
             // the named capability or fall back to a file in the caller's CWD.
@@ -97,10 +96,11 @@ impl RunArgs {
         } else {
             let url = std::env::var("IPFS_API").unwrap_or_else(|_| "http://localhost:5001".into());
             let kubo = ipfs::BootClient::one_attempt(ipfs::HttpClient::new(url), SETUP_TIMEOUT);
-            let bytes = cell::resource::read_component(source, &kubo)
+            let resolved = cell::resource::resolve_component(source, &kubo)
                 .await
                 .with_context(|| format!("resolve command source {source:?}"))?;
-            cell::routing_key::derive(&bytes)
+            *source = resolved.argv0;
+            cell::routing_key::derive(&resolved.bytes)
         };
         let (granted, piped_stderr) = executor_info(&executor).await?;
         ensure!(

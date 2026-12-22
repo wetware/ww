@@ -64,7 +64,7 @@ pub enum Constructor {
 }
 
 impl Shape {
-    fn constructor(self) -> Constructor {
+    pub(crate) fn constructor(self) -> Constructor {
         match self {
             Self::Variable => unreachable!("variable handled before decomposition"),
             Self::Unit => Constructor::Unit,

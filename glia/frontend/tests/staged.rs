@@ -1,6 +1,6 @@
 use glia_frontend::{
     analysis::{analyze_with_planning, Failure},
-    types::{Planning, RowExpr, Shape},
+    types::{Constructor, Planning, RowExpr, Shape},
     Expression,
 };
 
@@ -145,7 +145,9 @@ fn stage_errors_stop_before_later_arguments() {
                 .unwrap()
         };
         let src = "let k () = () let main () = k () 1 missing";
-        assert!(matches!(reject(src), Failure::NotCallable(at) if &src[at.span.clone()] == "k ()"));
+        assert!(
+            matches!(reject(src), Failure::NotCallable { site, actual: Constructor::Unit } if &src[site.span.clone()] == "k ()")
+        );
         let src = "let k () x = x let main () = k 1 missing";
         assert!(
             matches!(reject(src), Failure::Mismatch { site, .. } if &src[site.span.clone()] == "1")

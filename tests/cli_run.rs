@@ -359,6 +359,10 @@ async fn command_streams_and_lifecycle() {
             let path = dir.path().join("program.wasm");
             std::fs::write(&path, &wasm).unwrap();
             std::fs::write(dir.path().join("other.wasm"), b"wrong component").unwrap();
+            std::fs::create_dir_all(dir.path().join("apps/demo")).unwrap();
+            std::fs::write(dir.path().join("apps/demo/main.wasm"), &wasm).unwrap();
+            std::fs::create_dir(dir.path().join("invalid")).unwrap();
+            std::fs::write(dir.path().join("invalid/main.wasm"), b"wrong component").unwrap();
             let kubo = ww::ipfs::HttpClient::new(std::env::var("IPFS_API").unwrap());
             let cid = kubo.add_bytes(&wasm).await.unwrap();
             let root = kubo.add_dir(dir.path()).await.unwrap();
@@ -378,16 +382,21 @@ async fn command_streams_and_lifecycle() {
             let runtime = host_runtime(&pool, resources.clone());
             let executor = load(&runtime, &wasm).await;
 
+            let directory = format!("/ipfs/{root}/apps/demo");
+            let entry = format!("{directory}/main.wasm");
             for source in [
                 "./program.wasm".to_string(),
                 path.to_str().unwrap().to_string(),
                 cid,
                 format!("/ipfs/{root}/program.wasm"),
+                directory.clone(),
+                entry.clone(),
             ] {
+                let argv0 = if source == directory { &entry } else { &source };
                 let output = invoke(
                     dir.path(),
                     &source,
-                    &["--flag", "two words", &source],
+                    &["--flag", "two words", argv0],
                     Some(executor.clone()),
                     &input,
                 )
@@ -403,6 +412,36 @@ async fn command_streams_and_lifecycle() {
                 assert_eq!(output.stderr.len(), stderr.len());
                 assert!(output.stderr == stderr, "{source}: corrupted stderr");
             }
+            let mismatched = load(&runtime, b"wrong component").await;
+            for source in [&directory, &entry] {
+                assert_refused(
+                    invoke(dir.path(), source, &[], None, b"").await,
+                    "lacks command.executor",
+                );
+                assert_refused(
+                    invoke(dir.path(), source, &[], Some(mismatched.clone()), b"").await,
+                    "does not match the selected component",
+                );
+            }
+            for suffix in ["invalid", "invalid/main.wasm"] {
+                let source = format!("/ipfs/{root}/{suffix}");
+                assert_refused(
+                    invoke(dir.path(), &source, &[], Some(mismatched.clone()), b"").await,
+                    "Host refused to spawn command Cell",
+                );
+            }
+            let absent = cell::routing_key::derive(b"absent from the offline Kubo fixture");
+            assert_refused(
+                invoke(
+                    dir.path(),
+                    &format!("/ipfs/{absent}"),
+                    &[],
+                    Some(executor.clone()),
+                    b"",
+                )
+                .await,
+                "inspect UnixFS source",
+            );
             assert_refused(
                 invoke(dir.path(), &root, &[], Some(executor.clone()), b"").await,
                 "directory",
