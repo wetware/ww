@@ -29,7 +29,7 @@ pub(super) struct CompileArgs {
 }
 
 impl CompileArgs {
-    pub(super) fn destination<'a>(&'a self, stdout: &'a mut dyn io::Write) -> Destination<'a> {
+    pub(super) fn destination<W>(&self, stdout: W) -> Destination<'_, W> {
         match &self.output {
             Some(path) => Destination::File(path),
             None => Destination::Stdout(stdout),
