@@ -262,6 +262,20 @@ Startup holds a shared `~/.ww-fhs.lock` guard through local baseline capture.
 FHS writers acquire `MutationLock` before the exclusive FHS guard. A running Host
 keeps its previously captured baseline without holding either lock.
 
+Startup and `ww image check` authenticate the managed baseline under the
+shared guard. They use `~/.ww/release-keys` if present and otherwise use
+`/etc/wetware/release-keys`. An install-time `--trusted-release-keys` path
+does not persist. The Host checks the captured file set, sizes and digests
+against the signed inventory and local receipt before releasing the guard.
+It retains the descriptor identity and inventory with the frozen baseline
+only after verifying the published capture. The signed release root, frozen
+baseline root and effective root can differ.
+
+Missing or invalid proof or trust leaves the baseline without authenticated
+provenance. Ordinary startup still checks local ownership and refuses pending
+updates. A successful image check alone does not establish signed provenance.
+An overlay requires separate authorization for use as a trusted replacement.
+
 After interruption, repeat `ww image upgrade` with the independent keyring.
 Recovery selects the recorded target unless its retained payload is missing
 or corrupt. In that case recovery selects the previous baseline. Before

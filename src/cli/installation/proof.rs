@@ -47,17 +47,27 @@ impl Baseline {
         let Self::Signed(reference) = self else {
             return Ok(None);
         };
-        let home = root.parent().context("installation HOME")?;
-        let proof = durable::release_proof(home, reference).context("read retained FHS proof")?;
-        let trust = IndependentTrustSource::from_path(&args.keyring_path()?)?;
-        let keys = TrustedKeys::from_bytes(trust.keyring())?;
-        let release = proof
-            .authenticate(&keys)
-            .context("authenticate retained FHS proof")?;
-        Ok(Some(
-            release.select(upgrade_cmd::platform()?, COMPATIBILITY_PROFILE)?,
-        ))
+        let (_, selection) = authenticate(root, reference, &args.keyring_path()?)?;
+        Ok(Some(selection))
     }
+}
+
+pub(super) fn authenticate(
+    root: &Path,
+    reference: &ProofReference,
+    keyring: &Path,
+) -> Result<(cid::Cid, Selection)> {
+    let home = root.parent().context("installation HOME")?;
+    let proof = durable::release_proof(home, reference).context("read retained FHS proof")?;
+    let trust = IndependentTrustSource::from_path(keyring)?;
+    let keys = TrustedKeys::from_bytes(trust.keyring())?;
+    let release = proof
+        .authenticate(&keys)
+        .context("authenticate retained FHS proof")?;
+    Ok((
+        release.descriptor_cid(),
+        release.select(upgrade_cmd::platform()?, COMPATIBILITY_PROFILE)?,
+    ))
 }
 
 #[derive(Deserialize, Serialize)]

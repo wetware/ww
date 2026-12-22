@@ -1673,16 +1673,15 @@ system::export!({iface_name}Guest);
             &[&deployment_scope],
         )?;
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-        let baseline_guard = installation::startup_guard(&all_mounts)?;
-        let mut mount_resolution = Box::pin(image::resolve_frozen_mounts_with_cancel(
+        let mut mount_resolution = Box::pin(installation::startup::resolve(
             &all_mounts,
+            has_baseline,
             &boot_ipfs_client,
             &mount_transaction,
             authoritative_source,
             &mut cancel_rx,
-            baseline_guard,
         ));
-        let resolved_mounts = tokio::select! {
+        let (resolved_mounts, provenance) = tokio::select! {
             result = &mut mount_resolution => result?,
             service_exit = supervisor.next_service_exit() => {
                 let _ = cancel_tx.send(true);
@@ -1908,7 +1907,7 @@ system::export!({iface_name}Guest);
             filesystem_host: std::sync::Arc::clone(&filesystem_resources),
             filesystem_scope: deployment_scope.clone(),
         };
-        deployment_slot = Some(tokio::select! {
+        deployment_slot = Some((tokio::select! {
             result = ww::deployment::Deployment::bootstrap(
                 deployment_config,
                 epoch_tx,
@@ -1917,10 +1916,13 @@ system::export!({iface_name}Guest);
             service_exit = supervisor.next_service_exit() => {
                 return Err(service_exit_error(service_exit));
             }
-        });
-        let deployment = deployment_slot
+        }, provenance));
+        let (deployment, provenance) = deployment_slot
             .as_mut()
             .expect("deployment was just installed");
+        if let Some(baseline) = provenance {
+            baseline.trace();
+        }
         let cid_tree = deployment.cid_tree();
         let rooted_epoch = deployment.current_epoch();
         let root_cid = rooted_epoch
@@ -2069,7 +2071,7 @@ system::export!({iface_name}Guest);
         .await;
 
         supervisor.close_filesystem_admission();
-        if let Some(mut deployment) = deployment_slot.take() {
+        if let Some((mut deployment, _provenance)) = deployment_slot.take() {
             deployment.shutdown().await;
         }
         if let Some(executor_pool) = executor_pool_slot.take() {

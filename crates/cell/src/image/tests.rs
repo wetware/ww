@@ -658,16 +658,22 @@ async fn local_capture_releases_guard_before_network_and_keeps_captured_bytes() 
         file: file.clone(),
         requests: Arc::clone(&kubo.requests),
     };
-    let resolved = resolve_frozen_mounts_with_cancel(
+    let at_check = file.clone();
+    let (resolved, checked) = resolve_frozen_mounts_checked(
         &mounts,
         &kubo.client,
         &transaction,
         false,
         &mut cancel,
         guard,
+        move |sources| {
+            assert_eq!(std::fs::read(at_check)?, original);
+            Ok(sources[0].digests()[""])
+        },
     )
     .await
     .unwrap();
+    assert_eq!(checked.unwrap(), <[u8; 32]>::from(Sha256::digest(original)));
     assert_eq!(resolved.mounts[0].source().cid(), root);
     assert_eq!(std::fs::read(file).unwrap(), b"replacement bytes");
     let request = kubo

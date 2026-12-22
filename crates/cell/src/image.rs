@@ -27,7 +27,10 @@ pub use capture::{
     CaptureBatch, CaptureCancellation, CaptureRequest, CaptureStats, CapturedSource,
 };
 pub use operation::{CompositionError, FrozenMount, FrozenSource, GuestTarget, SourceKind};
-pub use resolution::{resolve_frozen_mounts_with_cancel, MountResolutionFailure, ResolvedMounts};
+pub use resolution::{
+    resolve_frozen_mounts_checked, resolve_frozen_mounts_with_cancel, MountResolutionFailure,
+    ResolvedMounts,
+};
 pub(crate) use selection::read_verified_file;
 pub use selection::{
     read_verified_path, select_kernel_file, KernelFileError, KernelFileFailure, VerifiedKernelFile,

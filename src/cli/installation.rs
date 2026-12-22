@@ -12,6 +12,7 @@ use ww::upgrade::storage as durable;
 use super::upgrade_cmd::{self, ReleaseArgs, Scope};
 
 mod proof;
+pub(super) mod startup;
 use proof::Baseline;
 
 const EXECUTABLE: &str = "bin/ww";
@@ -274,10 +275,10 @@ fn migrate(root: &Path, state: &Receipt) -> Result<Receipt> {
 }
 
 pub(super) fn installed_fhs(root: &Path) -> Result<()> {
-    check_fhs(root, None)
+    check_fhs(root, None).map(drop)
 }
 
-fn check_fhs(root: &Path, signed: Option<&ww::release::descriptor::Selection>) -> Result<()> {
+fn check_fhs(root: &Path, signed: Option<&ww::release::descriptor::Selection>) -> Result<Receipt> {
     let home = root.parent().context("installation HOME")?;
     parents(home, &root.join("installation.json"))?;
     ensure!(
@@ -310,24 +311,19 @@ fn check_fhs(root: &Path, signed: Option<&ww::release::descriptor::Selection>) -
                 .verify(&bytes)?;
         }
     }
-    Ok(())
+    Ok(state)
 }
 
-/// Exclude FHS writers until the local capture worker owns immutable bytes.
+struct StartupGuard {
+    lock: FhsGuard<'static>,
+    receipt: Option<Receipt>,
+}
+
 /// Check every local mount, including explicit overlays and ancestor directories.
-pub(super) fn startup_guard(
-    mounts: &[ww::cell::mount::Mount],
-) -> Result<Option<FhsGuard<'static>>> {
-    let Some(home) = dirs::home_dir() else {
-        return Ok(None);
-    };
-    startup_guard_at(&home, mounts)
-}
-
 fn startup_guard_at(
     home: &Path,
     mounts: &[ww::cell::mount::Mount],
-) -> Result<Option<FhsGuard<'static>>> {
+) -> Result<Option<StartupGuard>> {
     use ww::cell::mount::{classify_source, MountSource};
     let root = home.join(".ww");
     let managed = match root.join("fhs").canonicalize() {
@@ -352,12 +348,17 @@ fn startup_guard_at(
         managed == root.join("fhs").canonicalize()?,
         "managed FHS changed before capture; retry startup"
     );
-    if durable::exists(&root.join("installation.json"))?
+    let receipt = if durable::exists(&root.join("installation.json"))?
         || durable::exists(&root.join("image-update.json"))?
     {
-        installed_fhs(&root)?;
-    }
-    Ok(Some(guard))
+        Some(check_fhs(&root, None)?)
+    } else {
+        None
+    };
+    Ok(Some(StartupGuard {
+        lock: guard,
+        receipt,
+    }))
 }
 
 fn relative_files(files: BTreeMap<String, Vec<u8>>) -> Result<BTreeMap<String, Vec<u8>>> {
@@ -860,8 +861,7 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
     }
     lock.reject_pending()?;
     let prior = Baseline::read(&root)?;
-    check_fhs(&root, prior.selection(&root, &args.release)?.as_ref())?;
-    let before = Receipt::load(&root)?;
+    let before = check_fhs(&root, prior.selection(&root, &args.release)?.as_ref())?;
     let installed = read_regular(&root.join(EXECUTABLE))?.context("installed Host is missing")?;
     ensure!(
         digest(&installed) == before.hashes[0],
