@@ -6,9 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-- Accept Composer whiteout descriptors as Stem heads and whole-root overlays
-  in boot and `ww image check`. A recursive descriptor pin retains its
-  optional UnixFS payload ([#1178](https://github.com/wetware/ww/issues/1178)).
+- Select one complete FHS image for boot and image check. Use `--root-cid`
+  or a Stem to select an alternative to the installed image. Apply Composer
+  whiteouts through explicit overlays ([#1178](https://github.com/wetware/ww/issues/1178)).
 
 - Use a shared user Terminal client for `ww auth check` and `ww stat`.
   Each invocation opens its own pinned session. Ctrl-C can now cancel the

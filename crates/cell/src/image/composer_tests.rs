@@ -1829,7 +1829,7 @@ async fn whiteout_path_limit_is_inclusive_across_layers() {
 }
 
 #[tokio::test]
-async fn stem_and_frozen_whiteouts_share_one_budget_with_targeted_mounts() {
+async fn frozen_whiteouts_share_one_budget_with_targeted_mounts() {
     let mut memory = Memory::default();
     let files = memory.dir(&[("old", raw(b"old"))]);
     let other_paths = (0..64).map(|i| format!("/a{i}")).collect::<Vec<_>>();
@@ -1845,8 +1845,11 @@ async fn stem_and_frozen_whiteouts_share_one_budget_with_targeted_mounts() {
     let result = compose_layers(
         &memory,
         Some(files.cid),
-        Some(descriptor),
-        &[mounted, FrozenLayer::whiteout(descriptor)],
+        &[
+            FrozenLayer::whiteout(descriptor),
+            mounted,
+            FrozenLayer::whiteout(descriptor),
+        ],
     )
     .await
     .unwrap();
@@ -1863,8 +1866,10 @@ async fn stem_and_frozen_whiteouts_share_one_budget_with_targeted_mounts() {
     let error = compose_layers(
         &memory,
         Some(files.cid),
-        Some(descriptor),
-        &[FrozenLayer::whiteout(extra)],
+        &[
+            FrozenLayer::whiteout(descriptor),
+            FrozenLayer::whiteout(extra),
+        ],
     )
     .await
     .unwrap_err();

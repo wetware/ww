@@ -512,9 +512,7 @@ fn service_argv_preserves_custom_boot_options_and_absolute_sources() {
     let home = tempfile::tempdir().unwrap();
     let identity = home.path().join("custom identity");
     ww::keys::save(&ww::keys::generate().unwrap(), &identity).unwrap();
-    let fhs = home.path().join("fhs");
     let image = home.path().join("image");
-    std::fs::create_dir(&fhs).unwrap();
     std::fs::create_dir(&image).unwrap();
     let cli = super::super::Cli::try_parse_from([
         "ww",
@@ -522,8 +520,6 @@ fn service_argv_preserves_custom_boot_options_and_absolute_sources() {
         "install",
         "--identity",
         identity.to_str().unwrap(),
-        "--fhs-root",
-        fhs.to_str().unwrap(),
         "--listen",
         "/ip4/127.0.0.1/tcp/23025",
         "--http-listen",
@@ -564,7 +560,6 @@ fn service_argv_preserves_custom_boot_options_and_absolute_sources() {
     assert_eq!(args[0], "boot");
     for pair in [
         ["--identity", identity.to_str().unwrap()],
-        ["--fhs-root", fhs.to_str().unwrap()],
         ["--listen", "/ip4/127.0.0.1/tcp/23025"],
         ["--http-listen", "127.0.0.1:2089"],
         ["--http-dial", "example.com"],

@@ -186,6 +186,8 @@ async fn installed_local_cid_and_targeted_inputs_match_boot_preparation_and_pres
     let baseline_mount = frozen(&kubo, baseline_cid, "/").await;
 
     // Default discovery must select HOME/.ww/fhs, without explicit mounts.
+    // Namespace configuration contributes an overlay only when selected explicitly.
+    write(&home, ".ww/etc/ns/ignored", b"bootstrap=not-a-cid\n");
     let installed = report(&run(&mut command(&home, &kubo.url, None)).await);
     compare_preparation(&kubo, &installed, Some(&baseline_mount), &[], &bytes).await;
 
@@ -271,6 +273,43 @@ async fn installed_local_cid_and_targeted_inputs_match_boot_preparation_and_pres
 }
 
 #[tokio::test]
+async fn explicit_root_preserves_identity_without_inspecting_the_installed_image() {
+    let Some(kubo) = Kubo::start() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let home = real_path(&home);
+    write(&home, ".ww/fhs", b"invalid installed FHS");
+    let image = home.join("image");
+    write(&image, "boot/kernel.wasm", &kernel());
+    let cid = kubo.add(&image).await;
+
+    let checked =
+        report(&run(command(&home, &kubo.url, None).args(["--root-cid", &cid.to_string()])).await);
+    assert_eq!(checked["effective_root"], cid.to_string());
+    assert_eq!(
+        checked["retained_roots"],
+        serde_json::json!([cid.to_string()])
+    );
+
+    let output = run(command(&home, &kubo.url, None).args([
+        "--root-cid",
+        &cid.to_string(),
+        "--fhs-root",
+        image.to_str().unwrap(),
+    ]))
+    .await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+
+    let descriptor = put_whiteout(&kubo, Some(cid), &["/unused"]);
+    let output =
+        run(command(&home, &kubo.url, None).args(["--root-cid", &descriptor.to_string()])).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("materialized UnixFS"), "{diagnostic}");
+}
+
+#[tokio::test]
 async fn frozen_namespace_is_below_positional_override() {
     let Some(kubo) = Kubo::start() else { return };
     let home = tempfile::tempdir().unwrap();
@@ -318,7 +357,7 @@ async fn static_check_does_not_execute_trapping_guest_start() {
     );
     let bytes = wat::parse_str(wat).unwrap();
     write(&image, "boot/kernel.wasm", &bytes);
-    let checked = report(&run(command(&home, &kubo.url, None).arg(&image)).await);
+    let checked = report(&run(&mut command(&home, &kubo.url, Some(&image))).await);
     assert_eq!(
         checked["kernel_runtime"],
         ww::kernel::runtime_cid(&bytes).to_string()
@@ -347,7 +386,7 @@ async fn invalid_images_fail_without_success_output() {
             }
             _ => unreachable!(),
         }
-        let output = run(command(&home, &kubo.url, None).arg(&image)).await;
+        let output = run(&mut command(&home, &kubo.url, Some(&image))).await;
         assert!(!output.status.success(), "{case} unexpectedly passed");
         assert!(output.stdout.is_empty(), "{case} printed success output");
         let diagnostic = String::from_utf8_lossy(&output.stderr);
@@ -358,7 +397,8 @@ async fn invalid_images_fail_without_success_output() {
         // Freeze the same invalid filesystem once, then compare immutable
         // CLI input with the actual boot preparation seam.
         let cid = kubo.add(&image).await;
-        let immutable = run(command(&home, &kubo.url, None).arg(format!("/ipfs/{cid}"))).await;
+        let immutable =
+            run(command(&home, &kubo.url, None).args(["--root-cid", &cid.to_string()])).await;
         assert!(
             !immutable.status.success(),
             "immutable {case} unexpectedly passed"
@@ -389,7 +429,7 @@ async fn invalid_authoritative_ipns_head_never_falls_back_to_valid_baseline() {
     let Some(kubo) = Kubo::start() else { return };
     let home = tempfile::tempdir().unwrap();
     let home = real_path(&home);
-    let baseline = home.join("baseline");
+    let baseline = home.join(".ww/fhs");
     write(&baseline, "boot/kernel.wasm", &kernel());
     let key = libp2p::identity::Keypair::generate_ed25519();
     let name = key.public().to_peer_id();
@@ -405,7 +445,7 @@ async fn invalid_authoritative_ipns_head_never_falls_back_to_valid_baseline() {
     .unwrap();
     let watermark = ww::ipns::RecordStore::follower(&home.join(".ww"), name);
     watermark.persist(&raw).unwrap();
-    let output = run(command(&home, &kubo.url, Some(&baseline)).args([
+    let output = run(command(&home, &kubo.url, None).args([
         "--ipns-stem",
         &name.to_string(),
         "--ipns-routing-url",
@@ -440,8 +480,7 @@ async fn sigint_cancels_stalled_source_import_without_success_output() {
         arrived.send(()).unwrap();
         std::future::pending::<()>().await;
     });
-    let child = command(&home, &url, None)
-        .arg(&image)
+    let child = command(&home, &url, Some(&image))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -600,20 +639,21 @@ async fn finalized_atom_head_matches_preparation_and_invalid_head_cannot_fall_ba
     let Some(kubo) = Kubo::start() else { return };
     let home = tempfile::tempdir().unwrap();
     let home = real_path(&home);
-    let baseline = home.join("baseline");
+    let baseline = home.join(".ww/fhs");
     let bytes = kernel();
     write(&baseline, "boot/kernel.wasm", &bytes);
     write(&baseline, "etc/inherited", b"baseline");
-    let baseline_cid = kubo.add(&baseline).await;
-    let baseline = frozen(&kubo, baseline_cid, "/").await;
     let head = home.join("head");
     write(&head, "etc/selected", b"finalized Atom head");
+    let incomplete = kubo.add(&head).await;
+    write(&head, "boot/kernel.wasm", &bytes);
     let head_cid = kubo.add(&head).await;
     let whiteout = put_whiteout(&kubo, Some(head_cid), &["/etc/inherited"]);
-    for (selected, expected_head) in [
-        (head_cid.to_bytes(), Some(head_cid)),
-        (whiteout.to_bytes(), Some(whiteout)),
-        (b"not-a-cid".to_vec(), None),
+    for (selected, expected_error) in [
+        (head_cid.to_bytes(), None),
+        (incomplete.to_bytes(), Some("MissingPath")),
+        (whiteout.to_bytes(), Some("materialized UnixFS")),
+        (b"not-a-cid".to_vec(), Some("invalid authoritative head")),
     ] {
         let mut encoded = vec![0_u8; 96 + selected.len().div_ceil(32) * 32];
         encoded[31] = 9; // Atom revision.
@@ -653,16 +693,14 @@ async fn finalized_atom_head_matches_preparation_and_invalid_head_cannot_fall_ba
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rpc = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let output = run(
-            command(&home, &kubo.url, Some(&home.join("baseline"))).args([
-                "--stem",
-                "0x1111111111111111111111111111111111111111",
-                "--chain-id",
-                "1",
-                "--rpc-url",
-                &rpc,
-            ]),
-        )
+        let output = run(command(&home, &kubo.url, None).args([
+            "--stem",
+            "0x1111111111111111111111111111111111111111",
+            "--chain-id",
+            "1",
+            "--rpc-url",
+            &rpc,
+        ]))
         .await;
         server.abort();
         assert_eq!(
@@ -670,50 +708,27 @@ async fn finalized_atom_head_matches_preparation_and_invalid_head_cannot_fall_ba
             3,
             "check must resolve only one finalized head"
         );
-        if let Some(expected_head) = expected_head {
+        if let Some(expected_error) = expected_error {
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(diagnostic.contains(expected_error), "{diagnostic}");
+        } else {
             let checked = report(&output);
-            assert_eq!(
-                checked["composer_profile"],
-                if expected_head == whiteout {
-                    cell::image::WHITEOUT_PROFILE
-                } else {
-                    cell::image::COMPOSER_PROFILE
-                }
-            );
-            let (_sender, mut cancel) = tokio::sync::watch::channel(false);
-            let expected = ww::image::compose_root(
-                Some(expected_head),
-                Some(&baseline),
-                &[],
-                &kubo.client(),
-                &mut cancel,
-            )
-            .await
-            .unwrap();
-            assert_eq!(checked["effective_root"], expected.to_string());
+            assert_eq!(checked["composer_profile"], cell::image::COMPOSER_PROFILE);
+            assert_eq!(checked["effective_root"], head_cid.to_string());
             assert_eq!(
                 checked["kernel_runtime"],
                 ww::kernel::runtime_cid(&bytes).to_string()
             );
-            assert_eq!(
-                kubo.bytes(&["cat", &format!("/ipfs/{expected}/etc/selected")]),
-                b"finalized Atom head"
-            );
-            let listing = kubo.bytes(&["ls", &format!("/ipfs/{expected}/etc")]);
-            assert_eq!(
-                String::from_utf8(listing).unwrap().contains("inherited"),
-                expected_head == head_cid
-            );
-        } else {
-            assert!(!output.status.success());
-            assert!(output.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&output.stderr).contains("invalid authoritative head"));
+            let listing = kubo.bytes(&["ls", &format!("/ipfs/{head_cid}/etc")]);
+            assert!(!String::from_utf8(listing).unwrap().contains("inherited"));
         }
     }
 }
 
 #[tokio::test]
-async fn signed_ipns_whiteout_head_matches_local_overlay_and_retains_payload() {
+async fn local_whiteout_overlay_retains_payload_and_masks_kernel() {
     let Some(kubo) = Kubo::start() else { return };
     let home = tempfile::tempdir().unwrap();
     let home = real_path(&home);
@@ -726,51 +741,10 @@ async fn signed_ipns_whiteout_head_matches_local_overlay_and_retains_payload() {
     let descriptor = put_whiteout(&kubo, Some(payload), &["/etc/service"]);
     kubo.bytes(&["pin", "rm", &payload.to_string()]);
 
-    let key = libp2p::identity::Keypair::generate_ed25519();
-    let name = ww::ipns::canonical_name(key.public().to_peer_id());
     let selected = format!("/ipfs/{descriptor}");
-    let record = rust_ipns::Record::new(
-        &key,
-        selected.as_bytes(),
-        chrono::Utc::now() + chrono::Duration::hours(1),
-        1,
-        ww::ipns::RECORD_TTL,
-    )
-    .unwrap()
-    .encode()
-    .unwrap();
-    let app = axum::Router::new()
-        .route(
-            "/routing/v1/ipns/not-an-ipns-name",
-            axum::routing::get(|| async { axum::http::StatusCode::BAD_REQUEST }),
-        )
-        .route(
-            &format!("/routing/v1/ipns/{name}"),
-            axum::routing::get(move || async move {
-                (
-                    [(
-                        axum::http::header::CONTENT_TYPE,
-                        ww::ipns::IPNS_RECORD_MEDIA_TYPE,
-                    )],
-                    record,
-                )
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let routing = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let signed = report(
-        &run(command(&home, &kubo.url, Some(&baseline)).args([
-            "--ipns-stem",
-            &name,
-            "--ipns-routing-url",
-            &routing,
-        ]))
-        .await,
-    );
-    server.abort();
-    assert!(!home.join(".ww/ipns").exists());
-    let root = signed["effective_root"].as_str().unwrap();
+    let local = report(&run(command(&home, &kubo.url, Some(&baseline)).arg(&selected)).await);
+    assert_eq!(local["composer_profile"], cell::image::WHITEOUT_PROFILE);
+    let root = local["effective_root"].as_str().unwrap();
     for cid in [descriptor.to_string(), root.to_owned()] {
         kubo.bytes(&["pin", "ls", "--type=recursive", &cid]);
     }
@@ -784,12 +758,6 @@ async fn signed_ipns_whiteout_head_matches_local_overlay_and_retains_payload() {
     let listing = String::from_utf8(listing).unwrap();
     assert_eq!(listing.lines().count(), 1);
     assert_eq!(listing.split_whitespace().last(), Some("new"));
-
-    let local = report(&run(command(&home, &kubo.url, Some(&baseline)).arg(&selected)).await);
-    assert_eq!(local["composer_profile"], cell::image::WHITEOUT_PROFILE);
-    assert_eq!(signed["composer_profile"], cell::image::WHITEOUT_PROFILE);
-    assert_eq!(local["effective_root"], signed["effective_root"]);
-    assert_eq!(local["retained_roots"], signed["retained_roots"]);
 
     let withdrawn = report(&run(&mut command(&home, &kubo.url, Some(&baseline))).await);
     let original = withdrawn["effective_root"].as_str().unwrap();
@@ -816,6 +784,79 @@ async fn signed_ipns_whiteout_head_matches_local_overlay_and_retains_payload() {
         "{diagnostic}"
     );
     assert!(diagnostic.contains("MissingPath"), "{diagnostic}");
+}
+
+#[tokio::test]
+async fn signed_ipns_selects_complete_images_and_rejects_descriptor_heads() {
+    let Some(kubo) = Kubo::start() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let home = real_path(&home);
+    let baseline = home.join(".ww/fhs");
+    write(&baseline, "boot/kernel.wasm", &kernel());
+
+    let image = home.join("image");
+    write(&image, "boot/kernel.wasm", &kernel());
+    write(&image, "etc/generation", b"first");
+    let first = kubo.add(&image).await;
+    write(&image, "etc/generation", b"second");
+    let second = kubo.add(&image).await;
+    let descriptor = put_whiteout(&kubo, Some(second), &["/etc/generation"]);
+    let key = libp2p::identity::Keypair::generate_ed25519();
+    let name = ww::ipns::canonical_name(key.public().to_peer_id());
+
+    for (sequence, cid) in [first, second, descriptor].into_iter().enumerate() {
+        let selected = format!("/ipfs/{cid}");
+        let record = rust_ipns::Record::new(
+            &key,
+            selected.as_bytes(),
+            chrono::Utc::now() + chrono::Duration::hours(1),
+            sequence as u64,
+            ww::ipns::RECORD_TTL,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/routing/v1/ipns/not-an-ipns-name",
+                axum::routing::get(|| async { axum::http::StatusCode::BAD_REQUEST }),
+            )
+            .route(
+                &format!("/routing/v1/ipns/{name}"),
+                axum::routing::get(move || async move {
+                    (
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            ww::ipns::IPNS_RECORD_MEDIA_TYPE,
+                        )],
+                        record,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let routing = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let output = run(command(&home, &kubo.url, None).args([
+            "--ipns-stem",
+            &name,
+            "--ipns-routing-url",
+            &routing,
+        ]))
+        .await;
+        server.abort();
+
+        if cid == descriptor {
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(diagnostic.contains("materialized UnixFS"), "{diagnostic}");
+        } else {
+            let checked = report(&output);
+            assert_eq!(checked["effective_root"], cid.to_string());
+            assert_eq!(checked["composer_profile"], cell::image::COMPOSER_PROFILE);
+        }
+    }
+    assert!(!home.join(".ww/ipns").exists());
 }
 
 #[tokio::test]
@@ -893,7 +934,7 @@ async fn uncertain_pin_and_car_acknowledgements_retain_real_pins_without_unpin_r
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let output = run(command(&home, &url, None).arg(format!("/ipfs/{root}"))).await;
+        let output = run(command(&home, &url, None).args(["--root-cid", &root.to_string()])).await;
         server.abort();
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
@@ -949,7 +990,7 @@ async fn sigint_cancels_stalled_head_and_namespace_resolution() {
             arrived.send(()).unwrap();
             std::future::pending::<()>().await;
         });
-        let mut check = command(&home, &url, Some(&baseline));
+        let mut check = command(&home, &url, (stage == "namespace").then_some(&baseline));
         if stage == "head" {
             check.args([
                 "--stem",

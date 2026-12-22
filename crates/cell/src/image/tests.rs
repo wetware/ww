@@ -883,7 +883,7 @@ async fn resolution_lost_retention_acknowledgement_is_uncertain_without_success(
 }
 
 #[tokio::test]
-async fn whiteout_admission_rejects_bad_descriptors_before_pin_for_head_and_mount() {
+async fn whiteout_admission_rejects_head_codec_and_invalid_mount_descriptor() {
     let (_, valid) = encode_whiteout_layer(None, &["/inherited"]).unwrap();
     let mut unknown = valid.clone();
     unknown[2 + 1] = b'x';
@@ -899,22 +899,26 @@ async fn whiteout_admission_rejects_bad_descriptors_before_pin_for_head_and_moun
         let kubo = FakeKubo::new(HashMap::from([(cid, bytes)]), cid, mode).await;
         let mounts = crate::mount::parse_args(&[cid.to_string()]).unwrap();
         let (_tx, mut cancel) = tokio::sync::watch::channel(false);
-        let head_error = retain_head_layer(cid, &kubo.client, &mut cancel)
+        let head_error = retain_head_image(cid, &kubo.client, &mut cancel)
             .await
             .unwrap_err();
         let local_error = resolve_fixture(&kubo, &mounts, false).await.unwrap_err();
-        for error in [&head_error, &local_error] {
-            assert_eq!(
-                error.chain().any(|cause| cause.is::<CompositionError>()),
-                permanent
-            );
-        }
+        assert!(matches!(
+            head_error.downcast_ref::<CompositionError>(),
+            Some(CompositionError::UnsupportedProfile(_))
+        ));
+        assert_eq!(
+            local_error
+                .chain()
+                .any(|cause| cause.is::<CompositionError>()),
+            permanent
+        );
         let failure = local_error
             .downcast_ref::<MountResolutionFailure>()
             .unwrap();
         assert!(failure.retained_roots.is_empty());
         assert!(!failure.uncertain_publication);
-        assert_eq!(kubo.requests().len(), 2);
+        assert_eq!(kubo.requests().len(), 1);
         assert!(kubo
             .requests()
             .iter()

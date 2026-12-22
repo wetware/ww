@@ -25,6 +25,9 @@ pub struct Check {
     /// Installed FHS directory (default: $HOME/.ww/fhs).
     #[arg(long, env = "WW_FHS_ROOT", value_name = "PATH")]
     fhs_root: Option<PathBuf>,
+    /// Select a complete immutable UnixFS image as the root.
+    #[arg(long, value_name = "CID")]
+    root_cid: Option<cid::Cid>,
     /// Host configuration roots containing etc/ns.
     #[arg(long, value_name = "PATH")]
     namespace_root: Vec<PathBuf>,
@@ -223,7 +226,7 @@ impl Check {
         let (baseline, mounts) = super::Commands::startup_mounts(
             &self.mounts,
             self.fhs_root.take(),
-            &mut self.namespace_root,
+            self.root_cid,
             authoritative,
         )
         .context("source configuration")?;
@@ -323,7 +326,7 @@ impl Check {
             let baseline = has_baseline.then(|| frozen.remove(0));
             if let Some(head) = head {
                 let mut head_cancel = cancel.clone();
-                cancellable(cancel, ww::image::retain_head_layer(head, &boot, &mut head_cancel))
+                cancellable(cancel, ww::image::retain_head_image(head, &boot, &mut head_cancel))
                     .await
                     .with_context(|| format!(
                         "authoritative head retention {head}; interrupted acknowledgement may leave a shared pin"
@@ -351,7 +354,7 @@ impl Check {
             Ok(Report::new(
                 &kernel,
                 &retained,
-                image::composition_profile(head, &frozen),
+                image::composition_profile(&frozen),
             ))
         }
         .await;

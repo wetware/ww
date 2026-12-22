@@ -62,24 +62,38 @@ pub(crate) async fn bounded<T>(
 }
 
 /// Admit the selected Stem CID under the same deadline in deployment and preflight.
-pub async fn retain_head_layer(
+pub async fn retain_head_image(
     cid: Cid,
     client: &BootClient,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     bounded(
-        "head layer admission",
-        cell::image::retain_head_layer(cid, client, cancel),
+        "head image admission",
+        cell::image::retain_head_image(cid, client, cancel),
     )
     .await
     .with_context(|| format!("admitting authoritative head {cid}"))
 }
 
-/// Compose retained inputs in boot order: installed baseline, authoritative
-/// head, then frozen namespace and positional operations.
-///
-/// An invalid or unavailable head fails even if a baseline exists. Missing
-/// files in a valid head can inherit baseline files under Composer's policy.
+pub(crate) fn selected_root(
+    head: Option<Cid>,
+    installed_baseline: Option<&FrozenLayer>,
+) -> Result<Cid> {
+    let root = match (head, installed_baseline) {
+        (Some(root), None) => root,
+        (None, Some(root)) => root.cid(),
+        _ => {
+            return Err(PermanentPreparationError(
+                "deployment requires exactly one image root".to_owned(),
+            )
+            .into())
+        }
+    };
+    cell::image::validate_image_root_cid(root)?;
+    Ok(root)
+}
+
+/// Compose one retained image root followed by frozen namespace and CLI overlays.
 pub async fn compose_root(
     head: Option<Cid>,
     installed_baseline: Option<&FrozenLayer>,
@@ -90,21 +104,10 @@ pub async fn compose_root(
     if *cancel.borrow() {
         anyhow::bail!("deployment preparation cancelled");
     }
-    if head.is_none() && installed_baseline.is_none() && frozen_mounts.is_empty() {
-        return Err(PermanentPreparationError(
-            "deployment has neither a Stem head nor configured root layers".to_owned(),
-        )
-        .into());
-    }
+    let root = selected_root(head, installed_baseline)?;
     bounded(
         "effective-root merge",
-        compose_layers(
-            installed_baseline.map(FrozenLayer::cid),
-            head,
-            frozen_mounts,
-            client,
-            cancel,
-        ),
+        compose_layers(Some(root), frozen_mounts, client, cancel),
     )
     .await
     .context("composing effective deployment root")

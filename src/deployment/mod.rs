@@ -168,13 +168,12 @@ async fn prepare_root(
     if *cancel.borrow() {
         anyhow::bail!("deployment preparation cancelled");
     }
+    let selected =
+        crate::image::selected_root(head.as_ref().map(|head| head.cid), installed_baseline)?;
     let boot_client = crate::ipfs::BootClient::one_attempt(ipfs_client.clone(), OPERATION_TIMEOUT);
-    if let Some(head) = &head {
-        let cid = head.cid;
-        if !pins.contains(&cid) {
-            crate::image::retain_head_layer(cid, &boot_client, cancel).await?;
-            pins.insert(cid);
-        }
+    if head.is_some() && !pins.contains(&selected) {
+        crate::image::retain_head_image(selected, &boot_client, cancel).await?;
+        pins.insert(selected);
     }
     let effective = crate::image::compose_root(
         head.as_ref().map(|head| head.cid),
@@ -351,7 +350,7 @@ async fn next_source_update(source_rx: &mut mpsc::Receiver<SourceMessage>) -> Re
 
 /// Inputs used to establish deployment epoch zero.
 pub struct Config {
-    /// Frozen installed FHS root, below Stem, namespaces, and CLI operations.
+    /// Frozen installed or explicit image root, exclusive with a Stem source.
     pub installed_baseline: Option<FrozenLayer>,
     /// The same engine used by the ExecutorPool and every generation.
     pub runtime_engine: RuntimeEngine,
@@ -599,6 +598,15 @@ impl Deployment {
         epoch_tx: watch::Sender<Epoch>,
         epoch_rx: watch::Receiver<Epoch>,
     ) -> Result<Self> {
+        if config.source.is_some() == config.installed_baseline.is_some() {
+            return Err(PermanentPreparationError(
+                "deployment requires exactly one image root".to_owned(),
+            )
+            .into());
+        }
+        if let Some(root) = &config.installed_baseline {
+            cell::image::validate_image_root_cid(root.cid())?;
+        }
         let frozen_mounts = config.frozen_mounts;
         let mut frozen_pins = PinSet::default();
         for cid in config.retained_source_roots {
@@ -615,11 +623,7 @@ impl Deployment {
                 .into());
             }
         }
-        if frozen_mounts.len()
-            + usize::from(config.source.is_some())
-            + usize::from(config.installed_baseline.is_some())
-            > 128
-        {
+        if frozen_mounts.len() + 1 > cell::mount::MAX_MOUNT_OPERATIONS {
             return Err(CompositionError::ResourceLimit(
                 "deployment source operation limit exceeded",
             )
@@ -2217,19 +2221,21 @@ mod tests {
 
     #[tokio::test]
     async fn unretained_frozen_mount_fails_before_any_pin() {
-        let mount = frozen_root(ROOT).await;
+        let root = frozen_root(ROOT).await;
+        let root_cid = root.cid();
+        let overlay = frozen_root(DIRECTORY_BLOCKS[1].0).await;
         let (client, calls, _requests, shutdown, server) = recording_kubo().await;
         let staging = tempfile::tempdir().unwrap();
         let (epoch_tx, epoch_rx) = watch::channel(Epoch::zero());
         let observer = epoch_rx.clone();
         let result = Deployment::bootstrap(
             Config {
-                installed_baseline: None,
+                installed_baseline: Some(root),
                 runtime_engine: kernel::test_support::runtime(),
                 source: None,
                 candidates: None,
-                frozen_mounts: vec![mount],
-                retained_source_roots: Vec::new(),
+                frozen_mounts: vec![overlay],
+                retained_source_roots: vec![root_cid],
                 ipfs_client: client,
                 staging_dir: staging.path().to_owned(),
                 filesystem_host: test_filesystem_host(),
@@ -2434,27 +2440,11 @@ mod tests {
 
     #[tokio::test]
     async fn bootstrap_supersession_releases_distinct_head_and_effective_pins() {
-        assert_bootstrap_supersession_releases_pins(false).await;
-    }
-
-    #[tokio::test]
-    async fn bootstrap_supersession_releases_descriptor_and_effective_pins() {
-        assert_bootstrap_supersession_releases_pins(true).await;
-    }
-
-    async fn assert_bootstrap_supersession_releases_pins(whiteout: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (request_tx, mut requests) = mpsc::unbounded_channel();
         let next_root = DIRECTORY_BLOCKS[1].0;
-        let payload = COMPOSED_DIRECTORY_BLOCKS[0].0;
-        let descriptor = whiteout.then(|| {
-            cell::image::encode_whiteout_layer(Some(payload.parse().unwrap()), &["/absent"])
-                .unwrap()
-        });
-        let old_head = descriptor
-            .as_ref()
-            .map_or_else(|| payload.to_owned(), |(cid, _)| cid.to_string());
+        let old_head = COMPOSED_DIRECTORY_BLOCKS[0].0;
         let frozen = COMPOSED_DIRECTORY_BLOCKS[1].0;
         let old_effective = COMPOSED_DIRECTORY_BLOCKS[2].0;
         assert_ne!(old_head, old_effective);
@@ -2463,24 +2453,14 @@ mod tests {
         let old_cid = old_head.parse::<Cid>().unwrap();
         let server = tokio::spawn(async move {
             let mut stalled = None;
-            let mut steps = Vec::new();
-            if whiteout {
-                steps.push(("/api/v0/block/get", Some(old_head.as_str())));
-            }
-            steps.push(("/api/v0/pin/add", Some(old_head.as_str())));
-            if whiteout {
-                steps.extend([
-                    ("/api/v0/dag/import", None),
-                    ("/api/v0/block/get", Some(old_head.as_str())),
-                ]);
-            }
-            steps.extend([
-                ("/api/v0/block/get", Some(payload)),
+            for (expected, expected_cid) in [
+                ("/api/v0/pin/add", Some(old_head)),
+                ("/api/v0/block/get", Some(old_head)),
                 ("/api/v0/block/get", Some(KERNEL_BLOCKS[0].0)),
                 ("/api/v0/block/get", Some(frozen)),
                 ("/api/v0/dag/import", None),
                 ("/api/v0/block/get", Some(old_effective)),
-                ("/api/v0/pin/rm", Some(old_head.as_str())),
+                ("/api/v0/pin/rm", Some(old_head)),
                 ("/api/v0/pin/rm", Some(old_effective)),
                 ("/api/v0/pin/add", Some(next_root)),
                 ("/api/v0/block/get", Some(next_root)),
@@ -2493,8 +2473,7 @@ mod tests {
                 ("/api/v0/block/get", Some(KERNEL_BLOCKS[0].0)),
                 ("/api/v0/block/get", Some(KERNEL_BLOCKS[1].0)),
                 ("/api/v0/block/get", Some(KERNEL_BLOCKS[1].0)),
-            ]);
-            for (index, (expected, expected_cid)) in steps.into_iter().enumerate() {
+            ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request = read_request(&mut stream).await;
                 let path = request
@@ -2514,24 +2493,7 @@ mod tests {
                     request_tx.send(path).unwrap();
                     continue;
                 }
-                match &descriptor {
-                    Some((_, bytes))
-                        if expected_cid == Some(old_head.as_str())
-                            && expected == "/api/v0/block/get" =>
-                    {
-                        respond_ok(&mut stream, bytes).await;
-                    }
-                    Some((cid, _)) if index == 2 => {
-                        let binary = cid.to_bytes();
-                        assert!(request
-                            .bytes
-                            .windows(binary.len())
-                            .any(|part| part == binary));
-                        let ack = serde_json::json!({"Root":{"Cid":{"/":cid.to_string()},"PinErrorMsg":""}});
-                        respond_ok(&mut stream, ack.to_string().as_bytes()).await;
-                    }
-                    _ => respond(&mut stream, &request).await,
-                }
+                respond(&mut stream, &request).await;
                 request_tx.send(path).unwrap();
             }
             drop(stalled);
@@ -2567,7 +2529,7 @@ mod tests {
             candidate_rx: None,
         };
         let bootstrap = tokio::spawn(state.prepare());
-        for _ in 0..if whiteout { 9 } else { 6 } {
+        for _ in 0..6 {
             next_request(&mut requests).await;
         }
         assert_eq!(
@@ -2716,16 +2678,12 @@ mod tests {
             );
             b"{}".to_vec()
         };
-        respond_ok(stream, &body).await;
-    }
-
-    async fn respond_ok(stream: &mut tokio::net::TcpStream, body: &[u8]) {
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         stream.write_all(header.as_bytes()).await.unwrap();
-        stream.write_all(body).await.unwrap();
+        stream.write_all(&body).await.unwrap();
     }
 
     async fn single_root_kubo() -> (crate::ipfs::HttpClient, tokio::task::JoinHandle<()>) {
@@ -3006,11 +2964,11 @@ mod tests {
         let staging = tempfile::tempdir().unwrap();
         let deployment = Deployment::bootstrap(
             Config {
-                installed_baseline: None,
+                installed_baseline: Some(frozen_root(ROOT).await),
                 runtime_engine: kernel::test_support::runtime(),
                 source: None,
                 candidates: None,
-                frozen_mounts: vec![frozen_root(ROOT).await],
+                frozen_mounts: Vec::new(),
                 retained_source_roots: vec![ROOT.parse().unwrap()],
                 ipfs_client: crate::ipfs::HttpClient::new(format!("http://{address}")),
                 staging_dir: staging.path().to_owned(),
@@ -3921,6 +3879,8 @@ mod tests {
         let (client, _, _requests, shutdown, server) = recording_kubo().await;
         let boot_client = crate::ipfs::BootClient::one_attempt(client.clone(), OPERATION_TIMEOUT);
         let (_cancel, mut cancel) = watch::channel(false);
+        let (descriptor, _) =
+            cell::image::encode_whiteout_layer(None, &["/boot/kernel.wasm"]).unwrap();
         let source = crate::cell::image::inspect_source(
             KERNEL_BLOCKS[1].0.parse().unwrap(),
             &boot_client,
@@ -3947,18 +3907,25 @@ mod tests {
         let runtime = kernel::test_support::runtime();
         let compilation = kernel::Compilation::default();
         for (head, baseline, mounts, expected) in [
-            (None, None, vec![], "empty"),
+            (None, None, vec![baseline.clone()], "missing root"),
+            (
+                Some(baseline.cid()),
+                Some(&baseline),
+                vec![],
+                "conflicting roots",
+            ),
             (
                 Some(KERNEL_BLOCKS[1].0.parse().unwrap()),
-                Some(&baseline),
+                None,
                 vec![],
                 "source",
             ),
+            (Some(descriptor), None, vec![], "source"),
             (None, Some(&baseline), obstructed, "obstruction"),
             (
                 None,
-                None,
-                vec![baseline.clone(); cell::mount::MAX_MOUNT_OPERATIONS + 1],
+                Some(&baseline),
+                vec![baseline.clone(); cell::mount::MAX_MOUNT_OPERATIONS],
                 "limit",
             ),
         ] {
@@ -3986,7 +3953,9 @@ mod tests {
                     "{expected}: {error:#}"
                 );
                 match expected {
-                    "empty" => assert!(error.downcast_ref::<PermanentPreparationError>().is_some()),
+                    "missing root" | "conflicting roots" => {
+                        assert!(error.downcast_ref::<PermanentPreparationError>().is_some())
+                    }
                     "obstruction" => assert!(matches!(
                         error.downcast_ref::<CompositionError>(),
                         Some(CompositionError::TargetObstruction { .. })
@@ -4000,6 +3969,42 @@ mod tests {
                 }
             }
         }
+        assert_eq!(*tree.root_cid(), OLD_ROOT.parse::<Cid>().unwrap());
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stem_rejects_descriptor_before_kubo_requests_or_root_activation() {
+        let (descriptor, _) =
+            cell::image::encode_whiteout_layer(Some(ROOT.parse().unwrap()), &["/boot"]).unwrap();
+        let (client, calls, _, shutdown, server) = recording_kubo().await;
+        let staging = tempfile::tempdir().unwrap();
+        let tree = Arc::new(CidTree::new(
+            OLD_ROOT.parse().unwrap(),
+            client.clone(),
+            staging.path().to_owned(),
+            test_filesystem_host(),
+            test_filesystem_scope(),
+        ));
+        let (_tx, mut cancel) = watch::channel(false);
+        let mut pins = PinSet::default();
+        let error = prepare_root(
+            Some(Head { cid: descriptor }),
+            None,
+            &kernel::test_support::runtime(),
+            &kernel::Compilation::default(),
+            &[],
+            &client,
+            Prewarm::Existing(&tree),
+            &mut pins,
+            &mut cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(classify_failure(&error), FailureClass::Permanent);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(pins.is_empty());
         assert_eq!(*tree.root_cid(), OLD_ROOT.parse::<Cid>().unwrap());
         shutdown.send(()).unwrap();
         server.await.unwrap();
@@ -4044,8 +4049,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn installed_baseline_is_below_head_and_frozen_operations() {
-        let baseline = frozen_root(COMPOSED_DIRECTORY_BLOCKS[0].0).await;
+    async fn stem_preserves_exact_image_identity_without_overlays() {
+        let overlay = frozen_root(COMPOSED_DIRECTORY_BLOCKS[0].0).await;
         let head = Head {
             cid: COMPOSED_DIRECTORY_BLOCKS[1].0.parse().unwrap(),
         };
@@ -4062,12 +4067,12 @@ mod tests {
         let compilation = kernel::Compilation::default();
         let (_cancel, mut cancel) = watch::channel(false);
         for (mounts, expected) in [
-            (Vec::new(), COMPOSED_DIRECTORY_BLOCKS[2].0),
-            (vec![baseline.clone()], COMPOSED_DIRECTORY_BLOCKS[0].0),
+            (Vec::new(), COMPOSED_DIRECTORY_BLOCKS[1].0),
+            (vec![overlay.clone()], COMPOSED_DIRECTORY_BLOCKS[0].0),
         ] {
             let prepared = prepare_root(
                 Some(head.clone()),
-                Some(&baseline),
+                None,
                 &runtime,
                 &compilation,
                 &mounts,
@@ -4082,7 +4087,7 @@ mod tests {
                 crate::ipfs::BootClient::one_attempt(client.clone(), OPERATION_TIMEOUT);
             let standalone_root = crate::image::compose_root(
                 Some(head.cid),
-                Some(&baseline),
+                None,
                 &mounts,
                 &boot_client,
                 &mut cancel,
@@ -4124,8 +4129,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn head_inherits_missing_kernel_but_invalid_selected_kernel_never_falls_back() {
-        let baseline = frozen_root(ROOT).await;
+    async fn stem_with_missing_or_invalid_kernel_never_falls_back() {
         let (client, _, _requests, shutdown, server) = recording_kubo().await;
         let staging = tempfile::tempdir().unwrap();
         let tree = Arc::new(CidTree::new(
@@ -4138,11 +4142,11 @@ mod tests {
         let runtime = kernel::test_support::runtime();
         let compilation = kernel::Compilation::default();
         let (_cancel, mut cancel) = watch::channel(false);
-        let inherited = prepare_root(
+        let missing = prepare_root(
             Some(Head {
                 cid: kernel::test_support::EMPTY_ROOT.parse().unwrap(),
             }),
-            Some(&baseline),
+            None,
             &runtime,
             &compilation,
             &[],
@@ -4152,14 +4156,21 @@ mod tests {
             &mut cancel,
         )
         .await
-        .unwrap();
-        assert_eq!(inherited.effective, ROOT.parse::<Cid>().unwrap());
+        .unwrap_err();
+        assert_eq!(classify_failure(&missing), FailureClass::Permanent);
+        assert_eq!(
+            missing
+                .downcast_ref::<cell::image::KernelFileError>()
+                .unwrap()
+                .kind(),
+            cell::image::KernelFileFailure::MissingPath
+        );
         let mut pins = PinSet::default();
         let invalid = prepare_root(
             Some(Head {
                 cid: kernel::test_support::INVALID_ROOT.parse().unwrap(),
             }),
-            Some(&baseline),
+            None,
             &runtime,
             &compilation,
             &[],
@@ -4667,35 +4678,18 @@ mod tests {
 
     #[tokio::test]
     async fn newest_candidate_cancels_and_cleans_old_work_before_starting() {
-        assert_newest_candidate_cleans_old_work(false).await;
-    }
-
-    #[tokio::test]
-    async fn newest_candidate_cleans_acknowledged_descriptor_after_cancellation() {
-        assert_newest_candidate_cleans_old_work(true).await;
-    }
-
-    async fn assert_newest_candidate_cleans_old_work(whiteout: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let server_calls = calls.clone();
         let (request_tx, mut requests) = mpsc::unbounded_channel();
         let (release_first_tx, release_first_rx) = oneshot::channel();
-        let payload = DIRECTORY_BLOCKS[1].0.parse().unwrap();
-        let descriptor = whiteout
-            .then(|| cell::image::encode_whiteout_layer(Some(payload), &["/absent"]).unwrap());
         let first = Head {
-            cid: descriptor.as_ref().map_or(payload, |(cid, _)| *cid),
-        };
-        let pin_requests = if whiteout {
-            &["/api/v0/block/get", "/api/v0/pin/add", "/api/v0/dag/import"][..]
-        } else {
-            &["/api/v0/pin/add"][..]
+            cid: DIRECTORY_BLOCKS[1].0.parse().unwrap(),
         };
         let server = tokio::spawn(async move {
             let mut release_first_rx = Some(release_first_rx);
-            for index in 1..=PREPARATION_REQUESTS.len() + pin_requests.len() + 2 {
+            for index in 1..=PREPARATION_REQUESTS.len() + 3 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request = read_request(&mut stream).await;
                 let path = request
@@ -4706,22 +4700,10 @@ mod tests {
                     .to_owned();
                 server_calls.fetch_add(1, Ordering::SeqCst);
                 request_tx.send(path.clone()).unwrap();
-                if index == pin_requests.len() {
+                if index == 1 {
                     release_first_rx.take().unwrap().await.unwrap();
                 }
-                match &descriptor {
-                    Some((_, bytes)) if index == 1 => respond_ok(&mut stream, bytes).await,
-                    Some((cid, _)) if index == 3 => {
-                        let binary = cid.to_bytes();
-                        assert!(request
-                            .bytes
-                            .windows(binary.len())
-                            .any(|part| part == binary));
-                        let ack = serde_json::json!({"Root":{"Cid":{"/":cid.to_string()},"PinErrorMsg":""}});
-                        respond_ok(&mut stream, ack.to_string().as_bytes()).await;
-                    }
-                    _ => respond(&mut stream, &request).await,
-                }
+                respond(&mut stream, &request).await;
             }
         });
         let client = crate::ipfs::HttpClient::new(format!("http://{address}"));
@@ -4742,16 +4724,12 @@ mod tests {
             let transition = deployment.await_generation(running);
             tokio::pin!(transition);
             candidate_tx.send_replace(Some(first.bytes()));
-            for &expected in pin_requests {
-                let request = tokio::select! {
-                    _ = &mut transition => panic!("candidate changed kernel outcome"),
-                    request = next_request(&mut requests) => request,
-                };
-                assert!(request.starts_with(expected), "{request}");
-                if expected != "/api/v0/dag/import" {
-                    assert!(request.contains(&first.cid.to_string()), "{request}");
-                }
-            }
+            let first_pin = tokio::select! {
+                _ = &mut transition => panic!("candidate changed kernel outcome"),
+                request = next_request(&mut requests) => request,
+            };
+            assert!(first_pin.starts_with("/api/v0/pin/add"), "{first_pin}");
+            assert!(first_pin.contains(&first.cid.to_string()), "{first_pin}");
 
             candidate_tx.send_replace(Some(intermediate.bytes()));
             candidate_tx.send_replace(Some(newest.bytes()));
@@ -4792,10 +4770,7 @@ mod tests {
         let newest_unpin = next_request(&mut requests).await;
         assert!(newest_unpin.starts_with("/api/v0/pin/rm"), "{newest_unpin}");
         assert!(newest_unpin.contains(ROOT), "{newest_unpin}");
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            PREPARATION_REQUESTS.len() + pin_requests.len() + 2
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), PREPARATION_REQUESTS.len() + 3);
         server.await.unwrap();
     }
 
@@ -5318,9 +5293,10 @@ mod tests {
         crate::ipns::RecordStore::follower(state.path(), name)
             .persist(&current)
             .unwrap();
+        let replacement: Cid = DIRECTORY_BLOCKS[1].0.parse().unwrap();
         let recovery = Record::new(
             &keypair,
-            format!("/ipfs/{root}"),
+            format!("/ipfs/{replacement}"),
             Utc::now() + chrono::Duration::hours(1),
             2,
             Duration::from_millis(1),
@@ -5408,7 +5384,9 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(deployment.current_epoch().root, Some(ROOT.parse().unwrap()));
+        assert_eq!(deployment.current_epoch().root, Some(replacement));
+        assert_eq!(deployment.current_epoch().head, replacement.to_bytes());
+        assert_eq!(*deployment.cid_tree.root_cid(), replacement);
         assert!(
             deployment.source_task.is_some(),
             "host follower must remain alive"

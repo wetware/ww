@@ -412,14 +412,12 @@ async fn compose_mounts_with_limits(
 
 pub(super) async fn compose_layers(
     source: &impl BlockSource,
-    baseline: Option<Cid>,
-    head: Option<Cid>,
+    initial_root: Option<Cid>,
     layers: &[FrozenLayer],
 ) -> Result<Composition> {
     let root = GuestTarget::root();
-    let operations = baseline
+    let operations = initial_root
         .into_iter()
-        .chain(head)
         .map(|cid| (cid, &root))
         .chain(layers.iter().map(|layer| (layer.cid(), layer.target())));
     let count = operations.clone().count();

@@ -215,29 +215,17 @@ pub async fn resolve_frozen_mounts_with_cancel(
     }
 }
 
-/// Retain a selected whole-root Stem layer before composition. The caller
-/// records the acknowledged CID under its existing pin ownership policy.
-/// Once pinning starts, wait for the bounded acknowledgement so deployment
-/// can record and clean up its pin even if the candidate is superseded.
-pub async fn retain_head_layer(
+/// Retain the selected Stem image until composition acknowledges its output.
+pub async fn retain_head_image(
     cid: Cid,
     client: &ipfs::BootClient,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    ensure!(!*cancel.borrow(), "head layer admission cancelled");
-    if cid.codec() == whiteout::CODEC {
-        validate_whiteout(
-            cid,
-            client,
-            cancel,
-            &mut composer::InspectionBudget::default(),
-        )
-        .await?;
-        // The descriptor's recursive pin protects the payload DAG via its IPLD link.
-        retain_immutable_root(cid, client).await
-    } else {
-        fetch_and_pin(cid, client).await
-    }
+    ensure!(!*cancel.borrow(), "head admission cancelled");
+    super::validate_image_root_cid(cid)?;
+    // Await the bounded pin attempt so deployment can account for an
+    // acknowledgement received after speculative cancellation.
+    fetch_and_pin(cid, client).await
 }
 
 async fn validate_whiteout(

@@ -631,8 +631,7 @@ def main(argv=None):
                 elif mode == 'immutable-target':
                     command += [f'/ipfs/{source_cid}:/boot/kernel.wasm']
                 elif mode == 'explicit-root':
-                    # Only the explicitly named directory becomes a root layer.
-                    command += [str(fhs)]
+                    command += ['--fhs-root', str(fhs)]
                 elif mode == 'owned-namespace':
                     # The trusted local CID supplies a different executable kernel.
                     layer = root / 'namespace-layer'

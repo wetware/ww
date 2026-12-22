@@ -78,14 +78,18 @@ struct Cli {
 
 #[derive(clap::Args, Clone, Debug)]
 struct BootArgs {
-    /// Ordered source[:/guest/target] mounts above the installed FHS and Stem.
+    /// Ordered source[:/guest/target] overlays above the selected root.
     #[arg(value_name = "MOUNT")]
     mounts: Vec<String>,
 
-    /// Installed FHS directory, frozen below Stem, namespaces, and CLI mounts.
+    /// Installed FHS directory, used as the root when no alternative is selected.
     /// Defaults to $HOME/.ww/fhs. Must be an absolute path or ~/path.
     #[arg(long, env = "WW_FHS_ROOT", value_name = "PATH")]
     fhs_root: Option<PathBuf>,
+
+    /// Select a complete immutable UnixFS image as the root.
+    #[arg(long, value_name = "CID")]
+    root_cid: Option<cid::Cid>,
 
     /// Host-only roots whose `etc/ns` directories configure namespace layers.
     #[arg(long, value_name = "PATH", hide = true)]
@@ -728,8 +732,9 @@ impl Commands {
             Commands::Run(_) => unreachable!("run uses the command client entrypoint"),
             Commands::Boot(BootArgs {
                 mounts: mount_args,
-                mut namespace_root,
+                namespace_root,
                 fhs_root,
+                root_cid,
                 listen,
                 wasm_debug,
                 identity,
@@ -751,7 +756,7 @@ impl Commands {
                 let (installed_baseline, mounts) = Self::startup_mounts(
                     &mount_args,
                     fhs_root,
-                    &mut namespace_root,
+                    root_cid,
                     stem.is_some() || ipns_stem.is_some(),
                 )?;
                 // Identity is passed separately — NOT as a mount.
@@ -1267,22 +1272,36 @@ system::export!({iface_name}Guest);
     fn startup_mounts(
         mount_args: &[String],
         fhs_root: Option<PathBuf>,
-        namespace_roots: &mut Vec<PathBuf>,
+        root_cid: Option<cid::Cid>,
         authoritative_source: bool,
     ) -> Result<(Option<ww::cell::mount::Mount>, Vec<ww::cell::mount::Mount>)> {
         let home = dirs::home_dir();
-        let baseline = Self::installed_baseline_mount(fhs_root, home.as_deref())?;
+        anyhow::ensure!(
+            usize::from(fhs_root.is_some())
+                + usize::from(root_cid.is_some())
+                + usize::from(authoritative_source)
+                <= 1,
+            "select only one root source with --fhs-root / WW_FHS_ROOT, --root-cid, --stem, or --ipns-stem"
+        );
+        let baseline = if let Some(cid) = root_cid {
+            image::validate_image_root_cid(cid)?;
+            Some(ww::cell::mount::Mount {
+                source: format!("/ipfs/{cid}"),
+                target: image::GuestTarget::root(),
+            })
+        } else if authoritative_source {
+            None
+        } else {
+            Some(Self::installed_baseline_mount(fhs_root, home.as_deref())?.context(
+                "No installed FHS. Install an image or select --fhs-root, --root-cid, --stem, or --ipns-stem",
+            )?)
+        };
         let mut mounts = ww::cell::mount::parse_args(mount_args)?;
         ww::cell::mount::freeze_local_paths(
             &mut mounts,
             &std::env::current_dir().context("read invocation CWD")?,
             home.as_deref(),
         )?;
-        if mounts.is_empty() && namespace_roots.is_empty() && !authoritative_source {
-            if let Some(home) = home {
-                namespace_roots.push(home.join(".ww"));
-            }
-        }
         Ok((baseline, mounts))
     }
 
@@ -1370,15 +1389,7 @@ system::export!({iface_name}Guest);
                 mount.source
             );
         }
-        let local_roots = mounts
-            .iter()
-            .filter(|mount| mount.is_root() && ww::cell::mount::is_local_source(&mount.source))
-            .map(|mount| Path::new(&mount.source));
-        let scan_roots: Vec<&Path> = namespace_roots
-            .iter()
-            .map(PathBuf::as_path)
-            .chain(local_roots)
-            .collect();
+        let scan_roots: Vec<_> = namespace_roots.iter().map(PathBuf::as_path).collect();
         let configs = ww::ns::scan_namespace_configs(&scan_roots)
             .context("Failed to scan namespace configs")?;
         let mut namespace_images = 0;
@@ -1394,18 +1405,30 @@ system::export!({iface_name}Guest);
                 <= ww::cell::mount::MAX_MOUNT_OPERATIONS,
             "mount operation limit exceeded (including installed baseline, namespace images, and authoritative head)"
         );
-        if mounts.is_empty()
-            && namespace_images == 0
-            && !authoritative_source
-            && !installed_baseline
-        {
-            bail!(
-                "No installed FHS, explicit image source, or authoritative Stem configured. \
-                 Install the canonical FHS, set --fhs-root, or pass a complete explicit source \
-                 (for example, `ww boot .`), a namespace root, --stem, or --ipns-stem."
-            );
-        }
+        anyhow::ensure!(
+            authoritative_source != installed_baseline,
+            "startup requires exactly one image root"
+        );
         Ok(configs)
+    }
+
+    /// Discover the Host's publisher without selecting it as an overlay.
+    fn host_namespace_publisher() -> Result<Option<ww::ns::NamespaceConfig>> {
+        let Some(home) = dirs::home_dir() else {
+            return Ok(None);
+        };
+        let path = home.join(".ww/etc/ns/ww");
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read publisher config {}", path.display()))
+            }
+        };
+        let config = ww::ns::NamespaceConfig::parse("ww", &content);
+        config.validate()?;
+        Ok(Some(config))
     }
 
     /// Generate a new Ed25519 identity secret.
@@ -1596,10 +1619,23 @@ system::export!({iface_name}Guest);
             dirs::home_dir().is_some_and(|home| home.join(".ww/fhs") == Path::new(&mount.source))
         });
         let mut all_mounts: Vec<ww::cell::mount::Mount> = installed_baseline.into_iter().collect();
-        // A host-owned ww namespace publishes the immutable target from its
-        // local configuration. Use that same target for this boot.
+        // An explicitly mounted, Host-owned ww namespace uses its configured
+        // bootstrap. The Host can also publish without mounting that namespace.
         let mut runtime_ns_configs = ns_configs;
-        if let Some(config) = runtime_ns_configs.iter_mut().find(|config| config.name == "ww") {
+        let overlay_publisher = runtime_ns_configs.iter_mut().find(|config| {
+            config.name == "ww"
+                && !config.bootstrap.is_empty()
+                && ipfs::ipns::parse_boot_name(&config.ipns).is_ok_and(|owner| owner == peer_id)
+        });
+        let mut host_publisher;
+        let publisher = match overlay_publisher {
+            Some(config) => Some(config),
+            None => {
+                host_publisher = Self::host_namespace_publisher()?;
+                host_publisher.as_mut()
+            }
+        };
+        if let Some(config) = publisher {
             if !config.ipns.is_empty() && ipfs::ipns::parse_boot_name(&config.ipns)? == peer_id {
                 if let Some(path) = config.bootstrap_ipfs_path()? {
                     let desired: cid::Cid = path
@@ -2433,36 +2469,71 @@ mod tests {
     }
 
     #[test]
-    fn startup_without_installed_or_explicit_sources_fails() {
-        let error = Commands::startup_namespaces(&[], &[], false, false).unwrap_err();
-        assert!(error.to_string().contains("No installed FHS"), "{error:#}");
-    }
-
-    #[test]
-    fn startup_requires_an_actual_namespace_image() {
-        let root = tempfile::tempdir().unwrap();
-        let roots = vec![root.path().to_path_buf()];
-        assert!(Commands::startup_namespaces(&[], &roots, false, false).is_err());
-        std::fs::create_dir_all(root.path().join("etc/ns")).unwrap();
-        std::fs::write(root.path().join("etc/ns/empty"), "# no image\n").unwrap();
-        assert!(Commands::startup_namespaces(&[], &roots, false, false).is_err());
+    fn startup_requires_one_root_separate_from_overlays() {
+        let config = tempfile::tempdir().unwrap();
+        let directory = config.path().join("etc/ns");
+        std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
-            root.path().join("etc/ns/ww"),
+            directory.join("demo"),
             "bootstrap=bafkreigh2akiscaildcw453gm7nmiv5df6b5u3rtmw3klhyxqqzkjureme\n",
         )
         .unwrap();
-        assert!(Commands::startup_namespaces(&[], &roots, false, false).is_ok());
+        let roots = [config.path().to_path_buf()];
+        assert!(Commands::startup_namespaces(&[], &roots, false, false).is_err());
+        assert_eq!(
+            Commands::startup_namespaces(&[], &roots, false, true)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
-    fn startup_accepts_stem_or_explicit_targeted_source() {
-        assert!(Commands::startup_namespaces(&[], &[], true, false).is_ok());
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("config");
-        std::fs::write(&file, b"configuration").unwrap();
-        let mounts =
-            ww::cell::mount::parse_args(&[format!("{}:/etc/myapp", file.display())]).unwrap();
-        assert!(Commands::startup_namespaces(&mounts, &[], false, false).is_ok());
+    fn explicit_root_selectors_conflict_before_discovery() {
+        let cid = "bafybeib2uokf3qczq2liemzd5rdvyuzyyl2g7c4sqvuxg7vrodwhbk7lru"
+            .parse()
+            .unwrap();
+        let missing = Some(PathBuf::from("/missing"));
+        for (fhs, image, stem) in [
+            (missing.clone(), Some(cid), false),
+            (missing, None, true),
+            (None, Some(cid), true),
+        ] {
+            let error = Commands::startup_mounts(&[], fhs, image, stem).unwrap_err();
+            assert!(error.to_string().contains("select only one root source"));
+        }
+        let (root, _) = Commands::startup_mounts(&[], None, Some(cid), false).unwrap();
+        assert_eq!(root.unwrap().source, format!("/ipfs/{cid}"));
+        let (root, _) = Commands::startup_mounts(&[], None, None, true).unwrap();
+        assert!(root.is_none());
+    }
+
+    #[test]
+    fn daemon_serializes_explicit_root_and_rejects_conflicting_selectors() {
+        let home = tempfile::tempdir().unwrap();
+        let identity = home.path().join("identity");
+        ww::keys::save(&ww::keys::generate().unwrap(), &identity).unwrap();
+        let cid = "bafybeib2uokf3qczq2liemzd5rdvyuzyyl2g7c4sqvuxg7vrodwhbk7lru";
+        let parse = |extra: &[&str]| {
+            let args = [
+                "ww",
+                "boot",
+                "--identity",
+                identity.to_str().unwrap(),
+                "--root-cid",
+                cid,
+            ];
+            let cli = Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).unwrap();
+            let Commands::Boot(boot) = cli.command else {
+                panic!("expected boot command");
+            };
+            boot.service_argv(home.path())
+        };
+        let argv = parse(&[]).unwrap();
+        assert!(argv.windows(2).any(|pair| pair == ["--root-cid", cid]));
+        assert!(!argv.iter().any(|arg| arg == "--fhs-root"));
+        let error = parse(&["--fhs-root", "/missing"]).unwrap_err();
+        assert!(error.to_string().contains("select only one root source"));
     }
 
     #[tokio::test]
@@ -2478,6 +2549,8 @@ mod tests {
                 "ww",
                 "boot",
                 source.to_str().unwrap(),
+                "--fhs-root",
+                root.path().to_str().unwrap(),
                 "--ipfs-url",
                 "http://127.0.0.1:1",
             ])
@@ -2508,13 +2581,12 @@ mod tests {
         let mut mounts =
             ww::cell::mount::parse_args(&vec![format!("{}:/etc/app", root.path().display()); 128])
                 .unwrap();
-        assert!(Commands::startup_namespaces(&mounts, &[], false, false).is_ok());
+        assert!(Commands::startup_namespaces(&mounts, &[], false, true).is_err());
         assert!(Commands::startup_namespaces(&mounts, &[], true, false).is_err());
         mounts.pop();
         assert!(Commands::startup_namespaces(&mounts, &[], true, false).is_ok());
         assert!(Commands::startup_namespaces(&mounts, &[], true, true).is_err());
-        mounts.pop();
-        assert!(Commands::startup_namespaces(&mounts, &[], true, true).is_ok());
+        assert!(Commands::startup_namespaces(&mounts, &[], false, true).is_ok());
     }
 
     #[test]
@@ -2564,17 +2636,18 @@ mod tests {
     }
 
     #[test]
-    fn targeted_directory_does_not_supply_host_namespaces() {
+    fn positional_directories_do_not_supply_host_namespaces() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("etc/ns")).unwrap();
         std::fs::write(root.path().join("etc/ns/invalid"), "bootstrap=not-a-cid\n").unwrap();
-        let mounts =
-            ww::cell::mount::parse_args(&[format!("{}:/etc/app", root.path().display())]).unwrap();
-        assert!(Commands::startup_namespaces(&mounts, &[], false, false)
-            .unwrap()
-            .is_empty());
-        let mounts = ww::cell::mount::parse_args(&[root.path().display().to_string()]).unwrap();
-        assert!(Commands::startup_namespaces(&mounts, &[], false, false).is_err());
+        for suffix in ["", ":/etc/app"] {
+            let mounts =
+                ww::cell::mount::parse_args(&[format!("{}{suffix}", root.path().display())])
+                    .unwrap();
+            assert!(Commands::startup_namespaces(&mounts, &[], false, true)
+                .unwrap()
+                .is_empty());
+        }
     }
 
     fn parse_boot_admin_addr(args: &[&str]) -> String {
