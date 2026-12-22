@@ -4,6 +4,8 @@
 mod descriptor;
 #[cfg(unix)]
 mod dispatch;
+#[cfg(unix)]
+mod shell;
 
 mod input;
 mod output;
@@ -16,6 +18,8 @@ pub(crate) use compile::policy::configure;
 #[cfg(unix)]
 #[derive(clap::Subcommand)]
 pub(super) enum Action {
+    /// Edit and evaluate Glia phrases in an installed interactive session.
+    Shell(crate::auth_cmd::LocalHost),
     /// Compile Glia source to a WebAssembly component.
     Compile {
         #[command(flatten)]
@@ -29,6 +33,7 @@ pub(super) enum Action {
 impl Action {
     pub(super) async fn run(self) -> anyhow::Result<()> {
         match self {
+            Self::Shell(host) => shell::run(host).await,
             Self::Compile { host, source } => {
                 dispatch::source(host, source.into(), compile::source).await
             }
