@@ -65,6 +65,16 @@ pub fn core_wat(
         return Err(Failure::Ir(IrFailure::Unsupported(site.clone())));
     }
     let plan = Plan::build(&ir, work, specialization).map_err(Failure::Specialization)?;
+    // Byte actions are logical only until the ABI adapter is available.
+    // Keep the command profile's existing unsupported diagnostic.
+    if let Some(id) = ir.first_byte {
+        return Err(Failure::Specialization(SpecializationFailure::Unsupported(
+            crate::types::Origin {
+                source: ir.revision,
+                span: ir.node(id).span.clone(),
+            },
+        )));
+    }
     emit(&plan, work, limits).map_err(Failure::Emission)
 }
 
@@ -121,8 +131,9 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
             Action::Bind(_, ValueKind::Scalar(repr)) => (None, usize::from(repr == I32)),
             // core_wat rejects products before planning. Also fail closed
             // if a private logical plan reaches this scalar-only emitter.
-            Action::Value(_, ValueKind::Pair(_))
-            | Action::Bind(_, ValueKind::Pair(_))
+            Action::Byte(_)
+            | Action::Value(..)
+            | Action::Bind(..)
             | Action::SaveLeft(_)
             | Action::FinishPair(..) => return Err(invalid),
             Action::Call { target, .. } => {
