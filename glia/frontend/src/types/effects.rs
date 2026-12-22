@@ -404,7 +404,7 @@ impl Transaction<'_> {
     }
 }
 
-pub(super) fn charge(work: &mut u32, units: usize) -> Result<(), Error> {
+pub(crate) fn charge(work: &mut u32, units: usize) -> Result<(), Error> {
     let units = u32::try_from(units).map_err(|_| Error::WorkLimit)?;
     if *work < units {
         *work = 0;
