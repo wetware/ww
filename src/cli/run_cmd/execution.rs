@@ -1,0 +1,293 @@
+//! One launch from an explicit grant. The caller retains the session until
+//! this operation returns, including during interruption and cleanup.
+use super::{RunArgs, SETUP_TIMEOUT};
+use crate::auth_cmd::{interruptible, Interrupt, UserSession};
+use anyhow::{ensure, Context, Result};
+use libp2p::PeerId;
+use std::future::Future;
+use std::process::ExitCode;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::timeout;
+use ww::system_capnp::{byte_stream, executor, process, runtime};
+
+const CHUNK: usize = 16 * 1024;
+
+pub(super) struct CommandIo<'a> {
+    pub stdin: &'a mut (dyn AsyncRead + Unpin),
+    pub stdout: &'a mut (dyn AsyncWrite + Unpin),
+    pub stderr: &'a mut (dyn AsyncWrite + Unpin),
+    pub terminal: bool,
+}
+
+enum Grant {
+    Image(executor::Client),
+    Bytes(runtime::Client),
+}
+
+pub(super) struct Execution<'a> {
+    peer: PeerId,
+    grant: Grant,
+    interrupt: Interrupt<'a>,
+}
+
+// Select execution only after the caller has accepted the component. The
+// configured user policy may withhold execution even after a successful build.
+impl<'a> TryFrom<UserSession<'a>> for Execution<'a> {
+    type Error = anyhow::Error;
+
+    fn try_from(session: UserSession<'a>) -> Result<Self> {
+        ensure!(
+            session.grant.has_runtime(),
+            "launch denied: session lacks execution authority"
+        );
+        Ok(Self {
+            peer: session.peer,
+            grant: Grant::Bytes(session.grant.get_runtime()?),
+            interrupt: session.interrupt,
+        })
+    }
+}
+
+impl<'a> Execution<'a> {
+    pub(super) fn delegated(
+        peer: PeerId,
+        executor: executor::Client,
+        interrupt: Interrupt<'a>,
+    ) -> Self {
+        Self {
+            peer,
+            grant: Grant::Image(executor),
+            interrupt,
+        }
+    }
+
+    /// Borrow the original buffer once the source reader or compiler has
+    /// accepted it. Do not resolve argv[0] again or select another grant.
+    pub(super) async fn run_exact(
+        self,
+        bytes: &[u8],
+        command: RunArgs,
+        io: CommandIo<'_>,
+    ) -> Result<ExitCode> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= cell::sched::MAX_COMPONENT_BYTES,
+            "invalid command component size"
+        );
+        let selected = cell::routing_key::derive(bytes);
+        let mut interrupt = self.interrupt;
+        let executor = match self.grant {
+            Grant::Image(executor) => executor,
+            Grant::Bytes(runtime) => interruptible(interrupt.as_mut(), async {
+                let mut load = runtime.load_request();
+                load.get().set_wasm(bytes);
+                let response = timeout(SETUP_TIMEOUT, load.send().promise)
+                    .await
+                    .context("Host timed out loading command component")?
+                    .context("Host refused to load command component")?;
+                Ok(response.get()?.get_executor()?)
+            })
+            .await
+            .context("command not dispatched")?,
+        };
+        run_selected(self.peer, executor, selected, command, io, interrupt).await
+    }
+}
+
+pub(super) async fn run_selected(
+    peer: PeerId,
+    executor: executor::Client,
+    selected: cid::Cid,
+    command: RunArgs,
+    io: CommandIo<'_>,
+    mut interrupt: Interrupt<'_>,
+) -> Result<ExitCode> {
+    let (granted, piped_stderr) = interruptible(interrupt.as_mut(), executor_info(&executor))
+        .await
+        .context("command not dispatched")?;
+    ensure!(
+        granted == selected.to_string(),
+        "launch denied: granted Executor does not match the selected component ({selected})"
+    );
+    ensure!(piped_stderr, "Host Executor lacks command stderr support");
+
+    let process = spawn(peer, &executor, command, io.terminal, interrupt.as_mut()).await?;
+    // The Process owns execution. Keep it through both output drains and wait.
+    match interruptible(interrupt, stream_command(&process, io)).await {
+        Ok(code) => Ok(code),
+        Err(error) => Err(terminate(error, std::future::ready(Ok(process))).await),
+    }
+}
+
+// A reply can still transfer the owning Process after interruption. Bound
+// the whole drain, kill and wait together. Only wait certifies termination.
+async fn terminate(
+    error: anyhow::Error,
+    process: impl Future<Output = Result<process::Client>>,
+) -> anyhow::Error {
+    let cleanup = timeout(SETUP_TIMEOUT, async {
+        let process = process.await?;
+        // A lost kill acknowledgement does not invalidate a live wait.
+        // Keep both requests alive, even when the acknowledgement stalls.
+        let kill = process.kill_request().send().promise;
+        let mut wait = process.wait_request().send().promise;
+        tokio::select! {
+            biased;
+            _ = kill => wait.await,
+            status = &mut wait => status,
+        }?
+        .get()?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    match cleanup {
+        Ok(Ok(())) => error.context("command termination confirmed"),
+        _ => error.context("command cleanup unconfirmed"),
+    }
+}
+
+async fn spawn(
+    peer: PeerId,
+    executor: &executor::Client,
+    command: RunArgs,
+    terminal: bool,
+    mut interrupt: Interrupt<'_>,
+) -> Result<process::Client> {
+    // The child receives only peer metadata. Never pass the caller's graft.
+    let (_, epoch) = tokio::sync::watch::channel(authority::Epoch::zero());
+    let child = authority::membrane_client(epoch, peer.to_bytes());
+    let mut spawn = executor.spawn_request();
+    let mut params = spawn.get();
+    params.set_membrane(child);
+    params.set_pipe_stderr(true);
+    // Only the client sees the final output stream. The Cell writes to a pipe.
+    if terminal {
+        let no_color = !crate::color_allowed();
+        let mut env = params.reborrow().init_env(1 + u32::from(no_color));
+        env.set(0, "WW_STDOUT_TTY=1");
+        if no_color {
+            env.set(1, "NO_COLOR=1");
+        }
+    }
+    let mut args = params.init_args(u32::try_from(command.argv.len())?);
+    for (index, arg) in command.argv.into_iter().enumerate() {
+        args.set(index as u32, arg);
+    }
+    // Check interruption before send. After send, even a lost reply cannot
+    // prove the Host did not start a child. Do not pipeline program input.
+    let pending = interruptible(interrupt.as_mut(), async { Ok(spawn.send().promise) })
+        .await
+        .context("command not dispatched")?;
+    let mut reply = std::pin::pin!(async {
+        let response = timeout(SETUP_TIMEOUT, pending)
+            .await
+            .context("Host timed out admitting command Cell")?
+            .context("Host refused to spawn command Cell")?;
+        Ok(response.get()?.get_process()?)
+    });
+    match interruptible(interrupt, async { Ok(reply.as_mut().await) }).await {
+        Ok(result) => result.context("command cleanup unconfirmed"),
+        Err(error) => Err(terminate(error, reply).await),
+    }
+}
+
+pub(super) async fn executor_info(executor: &executor::Client) -> Result<(String, bool)> {
+    let response = timeout(
+        SETUP_TIMEOUT,
+        executor.bytecode_cid_request().send().promise,
+    )
+    .await
+    .context("Host timed out during Executor lookup")?
+    .context("cannot inspect granted Executor")?;
+    let info = response.get()?;
+    Ok((
+        info.get_cid()?.to_str()?.to_owned(),
+        info.get_supports_piped_stderr(),
+    ))
+}
+
+async fn stream_command(process: &process::Client, io: CommandIo<'_>) -> Result<ExitCode> {
+    let (stdin, stdout, stderr) = timeout(SETUP_TIMEOUT, async {
+        tokio::try_join!(
+            process.stdin_request().send().promise,
+            process.stdout_request().send().promise,
+            process.stderr_request().send().promise,
+        )
+    })
+    .await
+    .context("Host timed out opening command streams")?
+    .context("open command streams")?;
+    let input = send_input(stdin.get()?.get_stream()?, io.stdin);
+    let stdout = copy_output(stdout.get()?.get_stream()?, io.stdout);
+    let stderr = copy_output(stderr.get()?.get_stream()?, io.stderr);
+    let wait = async {
+        let wait = process.wait_request().send().promise;
+        tokio::pin!(wait);
+        let response = tokio::select! {
+            biased;
+            status = &mut wait => status,
+            result = input => {
+                result?;
+                wait.await
+            }
+        }
+        .context("lost Host while waiting for command Cell")?;
+        u8::try_from(response.get()?.get_exit_code())
+            .context("Host returned an invalid native exit status")
+    };
+    let (code, (), ()) = tokio::try_join!(wait, stdout, stderr)?;
+    Ok(ExitCode::from(code))
+}
+
+async fn send_input(
+    stream: byte_stream::Client,
+    stdin: &mut (dyn AsyncRead + Unpin),
+) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    // Keep the command future small inside the nested Terminal RPC scope.
+    let mut buf = vec![0; CHUNK];
+    loop {
+        let n = stdin.read(&mut buf).await.context("read native stdin")?;
+        if n == 0 {
+            stream
+                .close_request()
+                .send()
+                .promise
+                .await
+                .context("close Cell stdin")?;
+            return Ok(());
+        }
+        let mut write = stream.write_request();
+        write.get().set_data(&buf[..n]);
+        // A guest can exit without reading all input. Process.wait and the two
+        // output streams observe transport loss independently.
+        if let Err(error) = write.send().promise.await {
+            if error.kind == capnp::ErrorKind::Disconnected {
+                return Ok(());
+            }
+            return Err(error).context("write Cell stdin");
+        }
+    }
+}
+
+async fn copy_output(
+    stream: byte_stream::Client,
+    mut dest: impl tokio::io::AsyncWrite + Unpin,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    loop {
+        let mut read = stream.read_request();
+        read.get().set_max_bytes(CHUNK as u32);
+        let response = read.send().promise.await.context("read command output")?;
+        let bytes = response.get()?.get_data()?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        dest.write_all(bytes)
+            .await
+            .context("write command output")?;
+        dest.flush().await.context("flush command output")?;
+    }
+}
+
+#[cfg(test)]
+mod tests;
