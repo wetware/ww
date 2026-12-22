@@ -1,6 +1,53 @@
 # API reference
 
-The [first-command profile](https://github.com/wetware/ww/blob/33d1a53b1ecb802beb169889649909d212e764df/doc/glia/command-contract.md) supplies three ordinary functions and two stream operations. Each editable example runs in a fresh teaching environment. The [collections preview](/docs/reference/api/#list) is a static walkthrough. Input and output use hexadecimal bytes. Values display in decimal.
+Use this page to choose an operation, see what it can do and find out what you need to supply. Each editable example runs in a fresh teaching environment. Input and output are shown as hexadecimal bytes. Integer results are decimal.
+
+## Find an operation
+
+| Task | Start with |
+| --- | --- |
+| Check whether a number fits in a byte | [Byte::of_i32](/docs/reference/api/#byteof_i32) |
+| Use a byte in arithmetic | [Byte::to_i32](/docs/reference/api/#byteto_i32) |
+| Choose a fallback | [Option::fold](/docs/reference/api/#optionfold) |
+| Read or write one byte | [IO::read_byte](/docs/reference/api/#ioread_byte) · [IO::write_byte](/docs/reference/api/#iowrite_byte) |
+| Transform an immutable list | [List::map](/docs/reference/api/#listmap) · [List::filter](/docs/reference/api/#listfilter) |
+| Accumulate or stop early | [List::fold](/docs/reference/api/#listfold) · [List::fold_until](/docs/reference/api/#listfold_until) |
+| Look up or change a binding | [Map::get](/docs/reference/api/#mapget) · [Map::update](/docs/reference/api/#mapupdate) |
+| Produce a sorted report | [Map::entries](/docs/reference/api/#mapentries) · [List::sort_by](/docs/reference/api/#listsort_by) |
+| Process a file incrementally | [Streams and text](/docs/reference/api/#streams-and-text) |
+
+## Prelude and imports
+
+The prelude is the set of declarations available before your first line. The first-command profile supplies five entries. Three are functions, `Byte::of_i32`, `Byte::to_i32` and `Option::fold`. Two are operations, `IO::read_byte` and `IO::write_byte`.
+
+You can refer to these five by their qualified names without an explicit import. In `Byte::to_i32`, the double colon selects a member of the module. Qualification and import answer different questions. One chooses a name. The other brings a dependency into the program.
+
+For a module outside your prelude, declare the dependency explicitly. For example, the [hex encoder](/docs/how-to/#print-bytes-as-hex) uses the binary I/O, stream and hex modules. Its library dependencies are the same whether you work at the prompt or save the transformation in a file.
+
+| Name or form | Where it comes from |
+| --- | --- |
+| `let`, `func`, `perform` | Language syntax |
+| `Byte::of_i32` | First-command prelude |
+| `List::map` | Collection library in the wider R3 profile |
+| `stdin`, `stdout` | Supplied stream handles in profiles that expose them |
+| `worker` | A grant supplied to a particular exercise |
+| `Lab::jo` | Simulated peer in the teaching notebook |
+
+Importing an I/O module makes its operations available by name. The caller still has to supply access to a stream. See [what a name gives you](/docs/explanation/#what-does-a-name-give-you).
+
+## Which source does an import use?
+
+The compiler selects one authenticated library inventory per build. A shell session keeps its selection across submissions. Under the same profile and inventory the two resolve the same standard modules.
+
+A module can span several files. The inventory identifies the sources that belong together. A local file with a familiar name cannot silently replace an installed standard module. If the selected sources disappear during a build, the build cannot finish by substituting files from the next generation.
+
+To inspect a dependency, identify its profile, inventory and public declaration. The installed source view is read-only. You can inspect a module without obtaining the authority needed to execute a program that uses it. [Compare two selections](/docs/how-to/#check-which-library-you-used).
+
+## Reading these entries
+
+**First-command profile.** The five entries below use the [command contract](https://github.com/wetware/ww/blob/42e467f78d06cb6e6bc2bc6e24229bbd633fd81b/doc/glia/command-contract.md). A pure conversion needs no grant. A higher-order function can invoke a supplied callback that needs one.
+
+**R3 library sketches.** The collection and stream examples describe the intended programming model. Their public names, signature spellings and exact prelude membership are provisional. They omit import declarations until the module syntax is settled. See [what works where](/docs/reference/#what-works-where) for execution profiles.
 
 ## Byte::of_i32
 
@@ -43,7 +90,7 @@ let result = number (Byte::of_i32 0)
 
 Change 0 to 256. The fallback now gives −1. A valid zero and a missing value remain distinguishable.
 
-**The fallback is eager.** All three arguments are evaluated before the choice. A read in the fallback position consumes input even if the optional value contains a byte. To delay work, pass functions for both outcomes and call the selected function afterward. [See the extra request in chapter 20](/docs/tutorials/peers/#20-the-reply-never-came).
+**The fallback is eager.** All three arguments are evaluated before the choice. A read in the fallback position consumes input even if the optional value contains a byte. To delay work, pass functions for both outcomes and call the selected function afterward. [Run both versions of a delayed read](/docs/how-to/#read-a-fallback-only-when-needed) or [see the extra request in chapter 20](/docs/tutorials/peers/#20-the-reply-never-came).
 
 ## IO::read_byte
 
@@ -87,11 +134,22 @@ Names beginning with `Lab::` belong to [Learn Glia](/docs/tutorials/downloader/#
 
 ## List
 
-**R3 preview.** The library names and signatures are provisional. The examples show intended behavior and haven’t been verified with an installed release. These entries are separate from the five first-command entries. [Walk through the examples](/docs/tutorials/files/#12-follow-the-list).
+**Library sketch.** [Walk through the examples](/docs/tutorials/files/#12-follow-the-list).
 
 The signatures here and in Map are sketches. Read an arrow as “takes this, then gives you that.” The same type variable, such as `'a`, stands for the same type wherever it appears in a signature. A repeated `!e` carries the callback’s effects into the traversal.
 
 A list is a finite immutable sequence. In shell examples, submit each box separately. Positions matter and duplicates are allowed. Each traversal starts at the beginning. These operations need no grants of their own. A supplied function can require grants and contribute effects.
+
+### Choosing a traversal
+
+| Need | Operation | Visits |
+| --- | --- | --- |
+| One output per input | `map` | Every position |
+| Only the matching inputs | `filter` | Every position |
+| A summary | `fold` | Every position |
+| A summary or an early answer | `fold_until` | Through the stopping position |
+
+These are strict operations. A callback failure that escapes stops the traversal. Effects already performed remain observable. Mapping a list and then filtering the result finishes the map before it starts the filter. Interleaving those passes could change what you see.
 
 ## List::length
 
@@ -216,9 +274,19 @@ Expected `[("apple", 1), ("pear", 2)]`.
 
 ## Map
 
-**R3 preview.** The names and signatures below are provisional.
+**Library sketch.**
 
 Here `map<'v>` is shorthand for a map with string keys and values of type `'v`. A resident map associates string keys with values in memory. Keys compare by their original UTF-8 bytes. For example, a single é and an e followed by a combining acute accent are distinct keys. Equal maps have the same bindings regardless of how they were constructed, provided the values support equality. No operation here requires network access. A callback can have effects of its own.
+
+### Equality and order
+
+Two resident maps with the same keys and equal values compare equal even if you inserted the keys in a different order. Replacing a value leaves the set of keys unchanged. Removing and reinserting a key needn’t leave any visible record of the intermediate state.
+
+For a fixed key set in the same compatibility profile, traversal order is deterministic across supported hosts. The language does not promise alphabetical order. If a protocol needs a specific byte representation, choose an explicit ordering and encoding for the wire format.
+
+### Change or replace?
+
+Use `insert` if you already know the new value. Use `update` when you need the previous value. Use `remove` when the binding should disappear regardless of its contents.
 
 ## Map::get
 
@@ -331,3 +399,56 @@ entries : map<'v> -> list<(string, 'v)>
 ```
 
 Expected `[("a", 2), ("z", 1)]` after sorting.
+
+## Streams and text
+
+**Library sketches.** A list already holds its elements. A live stream may have to wait for the next one. Use the same named transformation at the prompt and inside a command when both have the same dependencies and grants.
+
+| Operation | Produces | What it needs |
+| --- | --- | --- |
+| `IO::chunks input` | A stream of byte chunks | A readable input |
+| `Text::lines input` | Text records | A readable UTF-8 input |
+| `Text::words input` | Words | A readable UTF-8 input |
+| `Stream::map f source` | One transformed item per input | Whatever `f` and the source require |
+| `Stream::filter keep source` | Matching items | Whatever the test and source require |
+| `Stream::fold step initial source` | A final accumulator | The source and step, through completion |
+| `IO::write_all output chunks` | An output operation | Writable output and the upstream requirements |
+| `IO::write_lines output lines` | A text output operation | Writable output and the upstream requirements |
+
+### Constructing and consuming
+
+```
+let errors input =
+  input
+  | Text::lines
+  | Stream::filter (String::contains "error")
+```
+
+Defining `errors` performs no read. Constructing the deferred transformation evaluates its arguments, including any work needed to obtain the callback. Reading records and applying the test happen as a consumer requests output.
+
+```
+let main () =
+  errors stdin | IO::write_lines stdout
+```
+
+Here the consumer can wait for input or output. A failed read, a decoding error or a failed write can end the operation. Earlier output may already have reached the next process. [Try the log filter](/docs/how-to/#filter-a-log).
+
+### Consumption and reuse
+
+A second name for the same live reader shares its current position. It cannot rewind the source. A second traversal of an immutable list starts from the beginning.
+
+A consumer can stop early. Bounded read-ahead may already have brought bytes into a buffer. The implementation must not apply a callback to extra logical elements after the requested prefix. Keep using the same reader according to its ownership rules if you need the remaining data.
+
+### Binary or text?
+
+Use bytes when every possible octet must survive. Use text when your operations depend on characters or record boundaries. A UTF-8 character may straddle two chunks. Wait for enough bytes to decide whether it is valid. See [where a line ends](/docs/explanation/#where-does-a-line-end).
+
+The [word counter](/docs/how-to/#count-words-from-a-pipe) uses lowercase ASCII words separated by spaces and newlines. The example makes no promise about punctuation, Unicode word boundaries, newline normalization or how a final unterminated record is handled.
+
+### Related helpers
+
+- `Hex::encode` maps each byte to two hexadecimal digits, preserving leading zeroes. See [print bytes as hex](/docs/how-to/#print-bytes-as-hex).
+- `String::contains "error"` yields a predicate for a literal substring. It can match a word inside a longer word.
+- `Pair::first` selects the first element of a pair. With map entries, that element is the key.
+
+These helpers describe the recipes’ intended behavior. They belong to the same provisional inventory as the stream operations.
