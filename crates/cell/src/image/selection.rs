@@ -22,6 +22,7 @@ pub struct VerifiedKernelFile {
     effective_root: Cid,
     source_file: Cid,
     auth_required: bool,
+    bin_directory: Option<Cid>,
     bytes: Arc<[u8]>,
 }
 
@@ -37,6 +38,12 @@ impl VerifiedKernelFile {
     /// The same verified directory contained a regular `/boot/auth.wasm` file.
     pub fn auth_required(&self) -> bool {
         self.auth_required
+    }
+
+    /// The immediate `/bin` directory in this effective root, if present.
+    /// The effective root retains its contents. This CID conveys no authority.
+    pub fn bin_directory(&self) -> Option<Cid> {
+        self.bin_directory
     }
 
     pub fn bytes(&self) -> &Arc<[u8]> {
@@ -161,11 +168,16 @@ async fn select_from(
 ) -> Result<VerifiedKernelFile, KernelFileError> {
     async {
         let mut inspection = InspectionBudget::default();
-        let (selected, auth) = composer::inspect_path_with_sibling(
+        let composer::PathInspection {
+            selected,
+            sibling: auth,
+            root_directory: bin_directory,
+        } = composer::inspect_path_with_sibling(
             source,
             effective_root,
             &["boot".into(), "kernel.wasm".into()],
             Some("auth.wasm"),
+            Some("bin"),
             &mut inspection,
         )
         .await?;
@@ -186,6 +198,7 @@ async fn select_from(
             effective_root,
             source_file: selected.cid(),
             auth_required: auth.is_some(),
+            bin_directory,
             bytes: bytes.into(),
         })
     }
@@ -807,6 +820,52 @@ mod tests {
         let root_b = store.root(&b);
         assert_eq!(select(&store, root_b).await.unwrap().bytes().as_ref(), b"b");
         assert_eq!(select(&store, root_a).await.unwrap().bytes().as_ref(), b"a");
+    }
+
+    #[tokio::test]
+    async fn bin_directory_requires_an_immediate_verified_directory_independent_of_auth() {
+        let mut store = Store::default();
+        let kernel = store.raw(b"kernel");
+        let auth = store.raw(b"policy");
+        let tool = store.raw(b"opaque command");
+        let bin = store.dir(&[("tool.wasm", &tool)]);
+        let file = store.file(b"not a directory", &[], false);
+        let symlink = store.symlink();
+        let nested = store.dir(&[("bin", &bin)]);
+        for required in [false, true] {
+            let boot = if required {
+                store.dir(&[("auth.wasm", &auth), ("kernel.wasm", &kernel)])
+            } else {
+                store.dir(&[("kernel.wasm", &kernel)])
+            };
+            for (entry, expected) in [
+                (None, None),
+                (Some(&file), None),
+                (Some(&tool), None),
+                (Some(&symlink), None),
+                (Some(&bin), Some(bin.cid)),
+            ] {
+                let mut links = vec![("boot", &boot), ("other", &nested)];
+                if let Some(entry) = entry {
+                    links.insert(0, ("bin", entry));
+                }
+                let root = store.dir(&links);
+                store.reads.lock().unwrap().clear();
+                let selected = select(&store, root.cid).await.unwrap();
+                assert_eq!(selected.auth_required(), required);
+                assert_eq!(selected.bin_directory(), expected);
+                let reads = store.reads.lock().unwrap();
+                assert_eq!(reads.iter().filter(|cid| **cid == bin.cid).count(), 1);
+                assert!(!reads.contains(&tool.cid));
+            }
+        }
+        let boot = store.dir(&[("kernel.wasm", &kernel)]);
+        let root = store.dir(&[("bin", &bin), ("boot", &boot)]);
+        store.blocks.insert(bin.cid, vec![]);
+        assert_eq!(
+            kind(select(&store, root.cid).await.unwrap_err()),
+            KernelFileFailure::InvalidSource
+        );
     }
 
     // Value: protects=auth selection follows the effective root; fails_when=an unrelated path enables auth or a cached kernel hides auth; why_new=optional sibling selection; seam=none

@@ -3590,6 +3590,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bin_directory_tracks_replacement_and_rollback_with_identical_kernel_bytes() {
+        let mut blocks = PreparationBlocks::default();
+        let kernel = blocks.block(0x55, KERNEL_BLOCKS[1].1.to_vec());
+        let boot = blocks.directory(&[("kernel.wasm", kernel)]);
+        let first = blocks.directory(&[]);
+        let tool = blocks.block(0x55, b"command".to_vec());
+        let second = blocks.directory(&[("tool.wasm", tool)]);
+        let a = blocks.directory(&[("bin", first), ("boot", boot)]).0;
+        let b = blocks.directory(&[("bin", second), ("boot", boot)]).0;
+        let absent = blocks.directory(&[("boot", boot)]).0;
+        let (client, stop, server) = blocks.clone().serve(a).await;
+        let staging = tempfile::tempdir().unwrap();
+        let (_source, rx) = mpsc::channel(1);
+        let (_candidate, candidates) = watch::channel(None);
+        let (mut deployment, tree, epoch) =
+            test_deployment(client, staging.path().to_owned(), rx, candidates);
+        let (_cancel, mut cancel) = watch::channel(false);
+        for (root, expected) in [
+            (a, Some(first.0)),
+            (b, Some(second.0)),
+            (absent, None),
+            (a, Some(first.0)),
+        ] {
+            let head = Head { cid: root };
+            deployment
+                .accept_update(Update::Head(head.clone()))
+                .unwrap();
+            let previous = deployment.active_kernel.bin_directory();
+            // The import fixture acknowledges only its designated root.
+            let (client, shutdown, task) = blocks.clone().serve(root).await;
+            let prepared = prepare_root(
+                Some(head.clone()),
+                None,
+                &deployment.runtime_engine,
+                &deployment.compilation,
+                &[],
+                &client,
+                Prewarm::Existing(&tree),
+                &mut PinSet::default(),
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            shutdown.send(()).unwrap();
+            task.await.unwrap();
+            assert_eq!(epoch.borrow().root, None);
+            assert_eq!(deployment.active_kernel.bin_directory(), previous);
+            assert_eq!(prepared.pins.cids, [root]);
+            assert!(deployment
+                .activate(
+                    deployment.epoch_seq,
+                    Some(&head),
+                    prepared,
+                    GenerationStopped(())
+                )
+                .is_ok());
+            assert_eq!(epoch.borrow().root, Some(root));
+            assert_eq!(deployment.active_kernel.effective_root(), root);
+            assert_eq!(deployment.active_kernel.bin_directory(), expected);
+        }
+        stop.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn standalone_and_boot_agree_on_dag_faults_and_p3_contracts() {
         use PreparationExpectation::*;
         let valid =
