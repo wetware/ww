@@ -61,7 +61,7 @@ enum Task<'f> {
 enum Context<'a, 'f> {
     Command(&'a str),
     Phrase {
-        previous: &'a [super::session::Entry],
+        previous: super::session::History<'a>,
         // Borrow spellings from the parsed binders. Never slice a different revision.
         names: Vec<&'f str>,
     },
@@ -157,7 +157,7 @@ fn start<'a, 'f, 'g>(
     let first_binding = tx.binding_count();
     let top = match &context {
         Context::Command(_) => None,
-        Context::Phrase { previous, .. } => previous.last().map(|b| b.id),
+        Context::Phrase { previous, .. } => previous.head(),
     };
     Ok(Checker {
         tx,
@@ -183,7 +183,7 @@ pub(super) fn phrase(
     parsed: &crate::ParsedPhrase,
     revision: u32,
     span: &mut Span,
-    previous: &[super::session::Entry],
+    previous: super::session::History<'_>,
 ) -> Result<Tables> {
     // A later submission can introduce a pin. Keep binary joins from the start.
     let mut checker = start(
@@ -296,26 +296,20 @@ impl<'f> Checker<'_, 'f, '_> {
     }
 
     fn lookup(&mut self, mut scope: Scope, name: &str) -> Result<BindingId> {
-        let mut previous = match &self.context {
-            Context::Command(_) => [].iter().rev(),
-            Context::Phrase { previous, .. } => previous.iter().rev(),
-        };
         while let Some(id) = scope {
-            let (candidate, parent) = if let Some(b) = self.tables.binding(id) {
-                let name = match &self.context {
-                    Context::Command(source) => &source[b.span.clone()],
-                    Context::Phrase { names, .. } => {
-                        names[id.index as usize - self.tables.first_binding]
-                    }
+            let Some(binding) = self.tables.binding(id) else {
+                let Context::Phrase { previous, .. } = &self.context else {
+                    return Err(Error::InvalidHandle.into());
                 };
-                (name, b.parent)
-            } else {
-                // Older lexical links skip parameters, locals and unpublished slots.
-                let b = previous
-                    .next()
-                    .filter(|b| b.id == id)
-                    .ok_or(Error::InvalidHandle)?;
-                (b.name.as_str(), b.parent)
+                return previous
+                    .lookup(self.tx, id, name)?
+                    .ok_or(Problem::Unresolved);
+            };
+            let candidate = match &self.context {
+                Context::Command(source) => &source[binding.span.clone()],
+                Context::Phrase { names, .. } => {
+                    names[id.index as usize - self.tables.first_binding]
+                }
             };
             // Charge the link even on a length mismatch, then bound byte comparisons.
             self.tx.charge(1)?;
@@ -325,7 +319,7 @@ impl<'f> Checker<'_, 'f, '_> {
                     return Ok(id);
                 }
             }
-            scope = parent;
+            scope = binding.parent;
         }
         Err(Problem::Unresolved)
     }
