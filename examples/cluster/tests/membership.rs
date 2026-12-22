@@ -400,3 +400,116 @@ fn input_and_query_bounds_reject_before_changing_state() {
         Err(Error::DeadlineOverflow)
     );
 }
+
+#[test]
+fn leading_limits_match_eager_relational_evaluation() {
+    let rows = (1..=12).map(|peer| {
+        let tier = if peer == 8 || peer == 11 {
+            "worker"
+        } else {
+            "control"
+        };
+        member(
+            peer,
+            u128::from(peer),
+            if peer % 2 == 0 { "even" } else { "odd" },
+            tier,
+        )
+    });
+    let mut table = table_with(rows);
+    let base = table.reader().snapshot().unwrap();
+    let reversed = base
+        .derive(&[Operation::Reverse, Operation::Limit(10)])
+        .unwrap();
+    let projected = reversed
+        .project(Projection {
+            hostname: false,
+            metadata_keys: &["tier"],
+        })
+        .unwrap();
+
+    // Replace a row after the views are acquired. Every query must stay on the
+    // old revision, even when it can answer from a secondary index.
+    let mut update = table.transaction();
+    update
+        .put(member(8, 99, "odd", "control"), MAX_TTL)
+        .unwrap();
+    update.commit().unwrap();
+
+    let tier = Attribute::Metadata("tier".into());
+    let sparse = predicate(tier.clone(), Test::Prefix(text("work")));
+    let filters = [
+        vec![],
+        vec![predicate(tier.clone(), Test::Equal(text("control")))],
+        vec![sparse.clone()],
+        vec![
+            predicate(
+                Attribute::Incarnation,
+                Test::Range {
+                    lower: Included(Value::Incarnation(11)),
+                    upper: Unbounded,
+                },
+            ),
+            sparse,
+        ],
+        vec![predicate(tier, Test::Equal(text("missing")))],
+    ];
+
+    for view in [&base, &reversed, &projected] {
+        for filter in &filters {
+            for limit in [0, 1, 2, 5, MAX_ROWS] {
+                for mut operations in [
+                    vec![Operation::Limit(limit), Operation::Filter(filter.clone())],
+                    vec![Operation::Filter(filter.clone()), Operation::Limit(limit)],
+                    vec![
+                        Operation::OrderBy(Attribute::Incarnation, Direction::Descending),
+                        Operation::Filter(filter.clone()),
+                        Operation::Limit(limit),
+                    ],
+                    vec![
+                        Operation::Reverse,
+                        Operation::Filter(filter.clone()),
+                        Operation::Limit(limit),
+                    ],
+                ] {
+                    operations.push(Operation::Reverse);
+                    let actual = view.derive(&operations).unwrap();
+
+                    // Two identity filters force the original eager collection
+                    // and left-to-right evaluator without changing rows or order.
+                    let mut reference_ops = vec![Operation::Filter(vec![]); 2];
+                    reference_ops.extend(operations);
+                    let expected = view.derive(&reference_ops).unwrap();
+
+                    assert_eq!(peers(&actual), peers(&expected), "{reference_ops:?}");
+                    assert_eq!(actual.revision(), base.revision());
+                    if let Some(row) = actual.lookup(&[8]) {
+                        assert_eq!(row.incarnation(), 8);
+                    }
+                }
+            }
+        }
+    }
+
+    let workers = Operation::Filter(vec![predicate(
+        Attribute::Metadata("tier".into()),
+        Test::Equal(text("worker")),
+    )]);
+    assert!(peers(
+        &base
+            .derive(&[Operation::Limit(1), workers.clone()])
+            .unwrap()
+    )
+    .is_empty());
+    assert_eq!(
+        peers(&base.derive(&[workers, Operation::Limit(1)]).unwrap()),
+        [8]
+    );
+    assert!(matches!(
+        projected.derive(&[
+            Operation::Filter(vec![predicate(Attribute::Hostname, Test::Exists)]),
+            Operation::Limit(0),
+        ]),
+        Err(Error::HiddenAttribute)
+    ));
+}

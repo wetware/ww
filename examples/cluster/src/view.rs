@@ -249,9 +249,20 @@ impl View {
     pub fn derive(&self, operations: &[Operation]) -> Result<Self, Error> {
         self.validate(operations)?;
         let lease = self.lease.derive()?;
-        let mut entries = self.candidates(operations);
+        // Consume only an initial limit or an initial filter followed by a
+        // limit. Each consumes a prefix of the current candidate order.
+        let (limit, remaining) = match operations {
+            [Operation::Limit(limit), rest @ ..]
+            | [Operation::Filter(_), Operation::Limit(limit), rest @ ..] => (Some(*limit), rest),
+            _ => (None, operations),
+        };
+        let mut entries = if limit == Some(0) {
+            Vec::new()
+        } else {
+            self.candidates(operations.first(), limit)
+        };
 
-        for operation in operations {
+        for operation in remaining {
             match operation {
                 Operation::Filter(predicates) => {
                     entries.retain(|entry| predicates.iter().all(|p| p.matches(&entry.member)));
@@ -328,24 +339,27 @@ impl View {
             .chain(base.into_iter().flatten())
     }
 
-    fn candidates(&self, operations: &[Operation]) -> Vec<Arc<Entry>> {
-        // Only a filter on the base relation can start from an index. A derived
-        // View must use its selected rows and their current order.
+    fn candidates(&self, first: Option<&Operation>, limit: Option<usize>) -> Vec<Arc<Entry>> {
+        let predicates = match first {
+            Some(Operation::Filter(predicates)) => predicates.as_slice(),
+            _ => &[],
+        };
+
+        // Index buckets have the base relation's peer order. A derived View
+        // must use its selected rows and their current order.
         if self.selected.is_none() {
-            if let Some(Operation::Filter(predicates)) = operations.first() {
-                for predicate in predicates {
-                    if let (Attribute::Peer, Test::Equal(Value::Peer(peer))) =
-                        (&predicate.attribute, &predicate.test)
-                    {
-                        return self.state.get(peer).cloned().into_iter().collect();
-                    }
-                    if let Some(key) = predicate.secondary_key() {
-                        return self.state.matching(&key).cloned().collect();
-                    }
+            for predicate in predicates {
+                if let (Attribute::Peer, Test::Equal(Value::Peer(peer))) =
+                    (&predicate.attribute, &predicate.test)
+                {
+                    return collect_candidates(self.state.get(peer).into_iter(), predicates, limit);
+                }
+                if let Some(key) = predicate.secondary_key() {
+                    return collect_candidates(self.state.matching(&key), predicates, limit);
                 }
             }
         }
-        self.entries().cloned().collect()
+        collect_candidates(self.entries(), predicates, limit)
     }
 
     fn validate(&self, operations: &[Operation]) -> Result<(), Error> {
@@ -366,6 +380,22 @@ impl View {
             }
         }
         Ok(())
+    }
+}
+
+fn collect_candidates<'a>(
+    entries: impl Iterator<Item = &'a Arc<Entry>>,
+    predicates: &[Predicate],
+    limit: Option<usize>,
+) -> Vec<Arc<Entry>> {
+    match limit {
+        Some(limit) if predicates.is_empty() => entries.take(limit).cloned().collect(),
+        Some(limit) => entries
+            .filter(|entry| predicates.iter().all(|p| p.matches(&entry.member)))
+            .take(limit)
+            .cloned()
+            .collect(),
+        None => entries.cloned().collect(),
     }
 }
 
