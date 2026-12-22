@@ -47,14 +47,34 @@ impl executor::Server for Stage {
 
 #[derive(Default)]
 pub(super) struct Transfer {
-    input: Cell<bool>,
-    output: Cell<bool>,
-    diagnostic: Cell<bool>,
-    waited: Cell<bool>,
+    input: Cell<Phase>,
+    output: Cell<Phase>,
+    diagnostic: Cell<Phase>,
+    waited: Cell<Phase>,
 }
+#[derive(Copy, Clone, Default, PartialEq)]
+enum Phase {
+    #[default]
+    Missing,
+    Pending,
+    Ready,
+    Complete,
+}
+
+fn claim(state: &Cell<Phase>, expected: Phase) -> capnp::Result<()> {
+    if state.get() != expected {
+        return Err(denied());
+    }
+    // A dropped or failed operation stays incomplete.
+    state.set(Phase::Pending);
+    Ok(())
+}
+
 impl Transfer {
     pub(super) fn complete(&self) -> bool {
-        self.input.get() && self.output.get() && self.diagnostic.get() && self.waited.get()
+        [&self.input, &self.output, &self.diagnostic, &self.waited]
+            .into_iter()
+            .all(|s| s.get() == Phase::Complete)
     }
 }
 
@@ -64,6 +84,9 @@ impl Stage {
     }
     async fn call<T>(&self, work: impl Future<Output = capnp::Result<T>>) -> capnp::Result<T> {
         let b = &self.0;
+        if !b.active() {
+            return Err(denied());
+        }
         tokio::select! {
             biased;
             _=b.stop.cancelled()=>Err(denied()),
@@ -83,6 +106,8 @@ macro_rules! pipe {
             _: process::$params,
             mut r: process::$results,
         ) -> capnp::Result<()> {
+            let state = Kind::$kind.state(self.stage.transfer());
+            claim(state, Phase::Missing)?;
             let stream = self
                 .stage
                 .call(async {
@@ -95,6 +120,7 @@ macro_rules! pipe {
                         .get_stream()
                 })
                 .await?;
+            state.set(Phase::Ready);
             r.get().set_stream(capnp_rpc::new_client(Pipe {
                 stage: self.stage.clone(),
                 stream,
@@ -119,6 +145,7 @@ impl process::Server for View {
         _: process::WaitParams,
         mut results: process::WaitResults,
     ) -> capnp::Result<()> {
+        claim(&self.stage.transfer().waited, Phase::Missing)?;
         let code = self
             .stage
             .call(async {
@@ -132,7 +159,9 @@ impl process::Server for View {
                     .get_exit_code())
             })
             .await?;
-        self.stage.transfer().waited.set(code == 0);
+        if code == 0 {
+            self.stage.transfer().waited.set(Phase::Complete);
+        }
         results.get().set_exit_code(code);
         Ok(())
     }
@@ -143,6 +172,16 @@ enum Kind {
     Output,
     Diagnostic,
 }
+impl Kind {
+    fn state<'a>(&self, t: &'a Transfer) -> &'a Cell<Phase> {
+        match self {
+            Self::Input => &t.input,
+            Self::Output => &t.output,
+            Self::Diagnostic => &t.diagnostic,
+        }
+    }
+}
+
 struct Pipe {
     stage: Rc<Stage>,
     stream: byte_stream::Client,
@@ -160,9 +199,10 @@ impl byte_stream::Server for Pipe {
             Kind::Diagnostic => &self.stage.transfer().diagnostic,
         };
         let limit = params.get()?.get_max_bytes();
-        if done.get() || limit == 0 {
+        if limit == 0 {
             return Err(denied());
         }
+        claim(done, Phase::Ready)?;
         let mut req = self.stream.read_request();
         req.get().set_max_bytes(limit);
         let reply = self.stage.call(async { req.send().promise.await }).await?;
@@ -174,7 +214,11 @@ impl byte_stream::Server for Pipe {
             }
             validated.extend_from_slice(data);
         }
-        done.set(data.is_empty());
+        done.set(if data.is_empty() {
+            Phase::Complete
+        } else {
+            Phase::Ready
+        });
         r.get().set_data(data);
         Ok(())
     }
@@ -183,12 +227,15 @@ impl byte_stream::Server for Pipe {
         p: byte_stream::WriteParams,
         _: byte_stream::WriteResults,
     ) -> capnp::Result<()> {
-        if !matches!(self.kind, Kind::Input) || self.stage.transfer().input.get() {
+        if !matches!(self.kind, Kind::Input) {
             return Err(denied());
         }
+        let state = &self.stage.transfer().input;
+        claim(state, Phase::Ready)?;
         let mut req = self.stream.write_request();
         req.set(p.get()?)?;
         self.stage.call(async { req.send().promise.await }).await?;
+        state.set(Phase::Ready);
         Ok(())
     }
     async fn close(
@@ -196,11 +243,13 @@ impl byte_stream::Server for Pipe {
         _: byte_stream::CloseParams,
         _: byte_stream::CloseResults,
     ) -> capnp::Result<()> {
+        let state = self.kind.state(self.stage.transfer());
+        claim(state, Phase::Ready)?;
         self.stage
             .call(async { self.stream.close_request().send().promise.await })
             .await?;
         if matches!(self.kind, Kind::Input) {
-            self.stage.transfer().input.set(true);
+            state.set(Phase::Complete);
         }
         Ok(())
     }

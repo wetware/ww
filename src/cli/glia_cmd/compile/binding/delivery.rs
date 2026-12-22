@@ -2,12 +2,11 @@
 use super::super::{transfer, SOURCE_LIMIT};
 use super::*;
 use std::time::Duration;
-use tokio::sync::{watch, Mutex};
-use tokio_util::sync::DropGuard;
+use tokio::sync::Mutex;
 
 struct Input {
     data: RefCell<Vec<u8>>,
-    close: Cell<Option<oneshot::Sender<Vec<u8>>>>,
+    close: RefCell<Option<oneshot::Sender<Vec<u8>>>>,
 }
 impl byte_stream::Server for Input {
     async fn write(
@@ -17,7 +16,13 @@ impl byte_stream::Server for Input {
     ) -> capnp::Result<()> {
         let data = p.get()?.get_data()?;
         let mut bytes = self.data.borrow_mut();
-        if data.len() > SOURCE_LIMIT - bytes.len() {
+        if self
+            .close
+            .borrow()
+            .as_ref()
+            .is_none_or(oneshot::Sender::is_closed)
+            || data.len() > SOURCE_LIMIT - bytes.len()
+        {
             self.close.take();
             return Err(denied());
         }
@@ -62,9 +67,9 @@ impl byte_stream::Server for Output {
         let limit = p.get()?.get_max_bytes() as usize;
         let mut ready = self.ready.lock().await;
         if let Some(rx) = ready.as_mut() {
-            let bytes = rx.await.map_err(|_| denied())?;
+            let bytes = rx.await;
             *ready = None;
-            self.bytes.replace(bytes.into_iter());
+            self.bytes.replace(bytes.map_err(|_| denied())?.into_iter());
         }
         let mut bytes = self.bytes.borrow_mut();
         let count = bytes.len().min(limit).min(super::super::CHUNK);
@@ -80,19 +85,19 @@ impl byte_stream::Server for Output {
 }
 
 pub(super) fn project(
-    build: Rc<Build>,
+    scope: Scope,
     driver: process::Client,
-    cancel: DropGuard,
+    kill: watch::Sender<bool>,
 ) -> process::Client {
     let (submit, input) = oneshot::channel();
     let stdin = capnp_rpc::new_client(Input {
         data: Default::default(),
-        close: Cell::new(Some(submit)),
+        close: RefCell::new(Some(submit)),
     });
     let (publish, stdout) = Output::channel();
     let (diagnose, stderr) = Output::channel();
     let (done, cleanup) = rpc::cleanup_channel();
-    let (kill, mut cancelled) = watch::channel(false);
+    let mut cancelled = scope.0.cancelled.clone();
     let owner = rpc::ProcessImpl::new(
         stdin,
         stdout,
@@ -101,7 +106,7 @@ pub(super) fn project(
         rpc::TerminationHandle::new(kill),
     );
     tokio::task::spawn_local(async move {
-        let _cancel_on_loss = cancel;
+        let build = &scope.0;
         let mut diagnostics = Vec::new();
         let collect = async {
             let source: Vec<u8> = input.await?;

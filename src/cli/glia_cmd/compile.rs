@@ -44,6 +44,15 @@ struct Tools {
 }
 
 impl SourcePolicy {
+    // Expose only the constrained composition to the granting policy.
+    async fn bind(
+        &self,
+        params: auth_policy::authorize_params::Reader<'_>,
+    ) -> Result<executor::Client> {
+        let tools = self.stage(params).await?;
+        Ok(capnp_rpc::new_client(binding::Bound(Rc::new(tools))))
+    }
+
     /// Called within AuthPolicy.authorize. Terminal supplies both the
     /// verified credential and offer. It seals that offer before commitment.
     async fn stage(&self, params: auth_policy::authorize_params::Reader<'_>) -> Result<Tools> {
