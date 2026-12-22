@@ -155,8 +155,15 @@ the exact named Executors in the bootstrap graft.
 | Argument | Input | Grants | Stages |
 |---|---|---|---|
 | `source` | Glia, at most 1 MiB | `glia.frontend`, `glia.assembler` | Frontend → `build_command` → assembler |
-| `core` | ABI v2 core WAT, at most 8 MiB | `glia.assembler` | `build_command` → assembler |
-| `component` | Component WAT, at most 8 MiB | `glia.assembler` | Assembler |
+| `wat` | Core or component WAT, at most 8 MiB | `glia.assembler` | `prepare_wat` → assembler |
+
+For `--from-wat`, the caller passes opaque input. The [driver
+builder](../../glia/driver/src/builder.rs) uses the existing `wast` lexer
+to recognize a component header past comments and annotation groups.
+It forwards component text unchanged. All other input goes to the ABI v2
+core builder, including bare module fields. A builder rejection launches
+no tool. An assembler rejection is final. Source mode always requires
+core WAT from the frontend.
 
 The driver resolves all roles before dispatch and supplies a fresh empty
 membrane to each child. The [stage runner](../../glia/driver/src/lib.rs)

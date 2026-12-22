@@ -256,7 +256,7 @@ impl Driver {
         let diagnostic = String::from_utf8(stderr).unwrap();
         assert_eq!(
             trace.grafts.get(),
-            usize::from(mode != "unknown"),
+            usize::from(matches!(mode, "source" | "wat")),
             "{diagnostic}"
         );
         assert_eq!(&*trace.launches.borrow(), expected, "{diagnostic}");
@@ -288,15 +288,76 @@ impl Driver {
     }
 
     pub(crate) async fn reject(&self, mode: &str, input: &[u8], expected: &str) {
-        let (roles, stages) = match mode {
-            "source" => (SOURCE, &[FRONT][..]),
-            "core" => (WAT, &[][..]),
-            "component" => (WAT, WAT),
+        // The case describes the expected point of rejection. The driver
+        // receives the same argv for both WAT cases.
+        let (mode, roles, stages) = match mode {
+            "source" => ("source", SOURCE, &[FRONT][..]),
+            "core" => ("wat", WAT, &[][..]),
+            "component" => ("wat", WAT, WAT),
             _ => unreachable!(),
         };
         self.run(mode, input, roles, stages, None, false)
             .await
             .reject(expected);
+    }
+
+    async fn wat_controls(&self, fixture: &executor::Client) {
+        let field = r#"(func (export "glia_main_v2") (result i32) i32.const 0)"#;
+        let module = format!("(module {field})");
+        let binary = self.build("wat", module.as_bytes()).await;
+        let prefix = " ;; (component fake)\n (; nested (; ) ;) ;)\t";
+        assert_eq!(
+            self.build("wat", format!("{prefix}{module}").as_bytes())
+                .await,
+            binary
+        );
+        assert_eq!(self.build("wat", field.as_bytes()).await, binary);
+
+        let component = include_str!("../fixtures/counted-start-component.wat").replacen(
+            "(component",
+            "( (; head ;) component",
+            1,
+        );
+        let text = format!(r#"{prefix}(@unknown (x "(")) {component} ;; end"#);
+        let bytes = text.as_bytes();
+        let actual = self.build("wat", bytes).await;
+        assert_eq!(actual, wat::parse_str(&text).unwrap());
+        // The copy fixture records exactly what crossed the assembler pipe.
+        let copy = self
+            .run("wat", bytes, WAT, WAT, Some((ASM, fixture, "copy")), false)
+            .await;
+        assert_eq!(copy.code, 0);
+        assert_eq!(copy.bytes, bytes);
+        // Even a well-formed component cannot bypass the core ABI check
+        // when a substitute frontend sends it in source mode.
+        self.run(
+            "source",
+            bytes,
+            SOURCE,
+            &[FRONT],
+            Some((FRONT, fixture, "copy")),
+            false,
+        )
+        .await
+        .reject("builder:");
+
+        let long = format!("(component (bad {}))", "x".repeat(32 * 1024));
+        for (input, launches, reason) in [
+            (&b""[..], &[][..], "builder:"),
+            (b"(; (; ;)", &[], "builder:"),
+            (b"(@unknown (foo)", &[], "builder:"),
+            (b"(componentx)", &[], "builder:"),
+            (b"(module (func", &[], "builder:"),
+            (b"\xff", &[], "utf-8"),
+            (b"(component", WAT, "assembler: WAT"),
+            (b"(component) (component)", WAT, "assembler: WAT"),
+            (long.as_bytes(), WAT, "[truncated]"),
+        ] {
+            let reject = || self.run("wat", input, WAT, launches, None, false);
+            let first = reject().await.reject(reason);
+            assert!(first.len() < 17 * 1024);
+            assert_eq!(first, reject().await.reject(reason));
+        }
     }
 
     pub(crate) async fn controls(&self, runtime: &runtime::Client) {
@@ -306,20 +367,18 @@ impl Driver {
             ("source", WAT, "unexpected driver grants"),
             ("source", &[ASM, ASM], "glia.frontend"),
             ("source", &[FRONT, FRONT], "glia.assembler"),
-            ("core", SOURCE, "unexpected driver grants"),
-            ("component", &[FRONT], "glia.assembler"),
-            ("component", &[], "unexpected driver grants"),
+            ("core", WAT, "expected source or wat"),
+            ("component", WAT, "expected source or wat"),
+            ("wat", SOURCE, "unexpected driver grants"),
+            ("wat", &[FRONT], "glia.assembler"),
+            ("wat", &[], "unexpected driver grants"),
         ] {
             self.run(mode, b"", roles, &[], None, false)
                 .await
                 .reject(reason);
         }
 
-        for (mode, limit, roles) in [
-            ("source", SOURCE_BYTES, SOURCE),
-            ("core", STAGE_LIMIT, WAT),
-            ("component", STAGE_LIMIT, WAT),
-        ] {
+        for (mode, limit, roles) in [("source", SOURCE_BYTES, SOURCE), ("wat", STAGE_LIMIT, WAT)] {
             self.run(mode, &vec![b' '; limit + 1], roles, &[], None, false)
                 .await
                 .reject("input: Limit");
@@ -361,15 +420,25 @@ impl Driver {
         .await;
 
         let fixture = load(runtime, "tool").await.unwrap();
-        // A complete, valid core echoed before a failed exit must never
-        // advance to assembly. The same applies to final component bytes.
+        self.wat_controls(&fixture).await;
+        // Binary bytes cannot enter the text route. Exercise a complete
+        // binary followed by failure directly through the same stage runner.
+        let probe = load(runtime, "driver").await.unwrap();
+        let (status, out, err) = invoke(&probe, Some((&fixture, "fail")), &binary, false)
+            .await
+            .unwrap();
+        assert_ne!(status, 0);
+        assert!(out.is_empty() && String::from_utf8(err).unwrap().contains("Exit(1)"));
+
+        // An unsuccessful frontend must not reach assembly. An unsuccessful
+        // assembler must not publish even its complete copied input.
         let (code, core, err) = invoke(&self.frontend, None, src, false).await.unwrap();
         assert_eq!(code, 0);
         assert!(err.is_empty());
         for (role, mode, input, failure) in [
-            (ASM, "copy", &[][..], "assembler stage: empty output"),
+            (FRONT, "copy", &[][..], "frontend stage: empty output"),
             (FRONT, "fail", &core[..], "Exit(1)"),
-            (ASM, "fail", &binary[..], "Exit(1)"),
+            (ASM, "fail", &b"(component)"[..], "Exit(1)"),
             (FRONT, "early", &padded[..], "Transport"),
             (
                 FRONT,
@@ -381,7 +450,7 @@ impl Driver {
             (FRONT, "stderr-overflow", &[][..], "DiagnosticsTooLarge"),
         ] {
             let (route, roles) = if role == ASM {
-                ("component", WAT)
+                ("wat", WAT)
             } else {
                 ("source", SOURCE)
             };
@@ -445,11 +514,15 @@ impl Driver {
         [source, core, wrapped, binary]: [&[u8]; 4],
     ) {
         let metrics = pool.runtime_engine().fuel_metrics();
-        for (mode, input) in [("source", source), ("core", core), ("component", wrapped)] {
+        for (mode, route, input) in [
+            ("source", "source", source),
+            ("core", "wat", core),
+            ("component", "wat", wrapped),
+        ] {
             for i in 0..=10 {
                 let before = metrics.snapshot().oneshot_settled_units;
                 let start = Instant::now();
-                let run = self.success(mode, input).await;
+                let run = self.success(route, input).await;
                 let us = start.elapsed().as_micros();
                 let fuel = metrics.snapshot().oneshot_settled_units - before;
                 assert_eq!(run.bytes, binary);
@@ -458,7 +531,7 @@ impl Driver {
                 eprintln!("driver,{case},{mode},{i},{us},{fuel},{}", run.streams);
             }
             // One separate replay for requested allocations and stage spans.
-            let run = meter.success(mode, input).await;
+            let run = meter.success(route, input).await;
             assert_eq!(run.bytes, binary);
             let mut rows = run.diagnostic.lines();
             if mode == "source" {
