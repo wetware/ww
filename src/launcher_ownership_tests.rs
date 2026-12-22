@@ -130,7 +130,8 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
     }
 
     struct LoginPolicy {
-        owner: UserId,
+        users: [(u8, UserId); 3],
+        staged: tokio::sync::Barrier,
         image: Option<Vec<u8>>,
     }
 
@@ -145,11 +146,14 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
             params: auth_policy::AuthorizeParams,
             mut results: auth_policy::AuthorizeResults,
         ) -> capnp::Result<()> {
-            let credential = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
-            assert_eq!(
-                params.get()?.get_verifying_key()?,
-                credential.verifying_key().as_bytes()
-            );
+            let key = params.get()?.get_verifying_key()?;
+            let Some((_, owner)) = self.users.iter().find(|(seed, _)| {
+                let credential = ed25519_dalek::SigningKey::from_bytes(&[*seed; 32]);
+                key == credential.verifying_key().as_bytes()
+            }) else {
+                results.get().init_decision().set_denied(());
+                return Ok(());
+            };
             let offer = params.get()?.get_execution()?;
             let session = match &self.image {
                 Some(image) => Session::Bound(request_image(&offer, image).await),
@@ -158,11 +162,10 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
                     Session::General(reply.get()?.get_runtime()?)
                 }
             };
+            // All three attempts must have live grants before any can commit.
+            self.staged.wait().await;
             let mut grant = results.get().init_decision().init_granted();
-            grant
-                .reborrow()
-                .init_user_id()
-                .set_bytes(&self.owner.to_bytes());
+            grant.reborrow().init_user_id().set_bytes(&owner.to_bytes());
             grant.set_session(capnp_rpc::new_client(session));
             Ok(())
         }
@@ -196,9 +199,12 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
             let (epoch, receiver) = tokio::sync::watch::channel(Epoch::zero());
             let host = host();
             let bytes = wat::parse_str(COMMAND).unwrap();
-            // The same credential signs in after replacement. Only the new
-            // policy's UserId can identify the next launch.
-            for (owner, image) in [(user(1), None), (user(2), Some(bytes.clone()))] {
+            let (alice, bob) = (user(1), user(2));
+            // Replacement rotates Alice's key 4 to 6 and reassigns key 3 to Bob.
+            for (users, image, denied) in [
+                ([(3, alice), (4, alice), (5, bob)], None, 6),
+                ([(3, bob), (6, alice), (5, bob)], Some(bytes.clone()), 4),
+            ] {
                 let guard = EpochGuard {
                     issued_seq: receiver.borrow().seq,
                     receiver: receiver.clone(),
@@ -223,40 +229,75 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
                 );
                 let general = image.is_none();
                 let registration = RegisteredPolicy {
-                    policy: capnp_rpc::new_client(LoginPolicy { owner, image }),
+                    policy: capnp_rpc::new_client(LoginPolicy {
+                        users,
+                        staged: tokio::sync::Barrier::new(users.len()),
+                        image,
+                    }),
                     issuer: Some(Rc::new(factory)),
                 };
-                let terminal: auth_capnp::terminal::Client<membrane::Owned> = capnp_rpc::new_client(
-                    TerminalServer::with_registered_policy(host, guard.clone(), registration)
-                        .single_use(),
-                );
-                let mut login = terminal.login_request();
-                let key = Keypair::ed25519_from_bytes([3; 32]).unwrap();
-                login
-                    .get()
-                    .set_signer(authority::user_terminal_signer(&host, key));
-                let reply = login.send().promise.await?;
-                let result = reply.get()?;
-                assert_eq!(result.get_status()?, auth_capnp::LoginStatus::Granted);
-                let session = result.get_session()?;
-                let reply = session.graft_request().send().promise.await?;
-                let grant = reply.get()?;
-                assert_eq!(grant.has_runtime(), general);
-                let executor = if general {
-                    load(&grant.get_runtime()?, &bytes).await
-                } else {
-                    authority::get_extra(&grant.get_extras()?, "image")?
+                let login = |seed| {
+                    let terminal: auth_capnp::terminal::Client<membrane::Owned> =
+                        capnp_rpc::new_client(
+                            TerminalServer::with_registered_policy(
+                                host,
+                                guard.clone(),
+                                registration.clone(),
+                            )
+                            .single_use(),
+                        );
+                    let mut request = terminal.login_request();
+                    let key = Keypair::ed25519_from_bytes([seed; 32]).unwrap();
+                    request
+                        .get()
+                        .set_signer(authority::user_terminal_signer(&host, key));
+                    request.send().promise
                 };
-                let (process, observed) = launch(&executor, &guard, user(3)).await;
-                assert_eq!(observed.owner, Some(owner));
-                assert_eq!(exit_code(process).await, 0);
+                let rejected = login(denied).await?;
+                assert_eq!(
+                    rejected.get()?.get_status()?,
+                    auth_capnp::LoginStatus::Denied
+                );
+                assert!(!rejected.get()?.has_session());
+
+                let replies =
+                    futures::future::try_join_all(users.map(|(seed, _)| login(seed))).await?;
+                let mut views = Vec::new();
+                // The observer tracks one handoff at a time. Keep both
+                // original and delegated grants alive until retirement.
+                for (reply, (_, owner)) in replies.iter().zip(users) {
+                    let result = reply.get()?;
+                    assert_eq!(result.get_status()?, auth_capnp::LoginStatus::Granted);
+                    let session = result.get_session()?;
+                    let reply = session.graft_request().send().promise.await?;
+                    let grant = reply.get()?;
+                    assert_eq!(grant.has_runtime(), general);
+                    let executor = if general {
+                        load(&grant.get_runtime()?, &bytes).await
+                    } else {
+                        authority::get_extra(&grant.get_extras()?, "image")?
+                    };
+                    let delegated = super::compat_tests::connect(executor.client.clone());
+                    let view = derive(&delegated, Some(u64::MAX), None).await?;
+                    let claimed = if owner == alice { bob } else { alice };
+                    let (process, observed) = launch(&view, &guard, claimed).await;
+                    assert_eq!(observed.owner, Some(owner));
+                    assert_eq!(exit_code(process).await, 0);
+                    assert_eq!(
+                        observed.at_cleanup.await.unwrap(),
+                        (observed.instance_id, Some(owner), None)
+                    );
+                    views.extend([executor, view]);
+                }
 
                 epoch.send_modify(|e| e.seq += 1);
-                let error = derive(&executor, None, None).await.err().unwrap();
-                assert_eq!(
-                    authority::call_failure_code(&error),
-                    Some(authority::CallFailureCode::StaleEpoch)
-                );
+                for view in views {
+                    let error = derive(&view, None, None).await.err().unwrap();
+                    assert_eq!(
+                        authority::call_failure_code(&error),
+                        Some(authority::CallFailureCode::StaleEpoch)
+                    );
+                }
             }
             Ok(())
         })

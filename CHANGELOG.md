@@ -249,6 +249,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add regression tests for execution ownership across concurrent logins,
+  credential replacement and delegated Executors. The tests also check
+  fuel limits, login cancellation and policy generation replacement
+  ([#926](https://github.com/wetware/ww/issues/926)).
+
 - Add `ww auth check` and `ww stat` for the local user Terminal. Each command
   pins the Host from `~/.ww/identity` and authenticates once. `ww stat`
   requires the policy to grant `Stat`
