@@ -132,6 +132,9 @@ answer. These are service semantics under [#873](https://github.com/wetware/ww/i
 - Text is valid UTF-8. Bytes cover all octets. Normalize identifiers to NFC
   for lookup and duplicate checking, retaining original byte spans. Leave
   string contents and binary data unchanged.
+- Rune is a distinct validated Unicode scalar value. Its range is U+0000
+  through U+D7FF and U+E000 through U+10FFFF. Strict UTF-8 decoding produces
+  rune values. Byte offsets continue to refer to the original input octets.
 - Default general-purpose whitespace splitting to Unicode `White_Space`
   from the Unicode version pinned by the compatibility profile. Keep explicit
   ASCII splitting. The [text contract](README.md#whitespace-splitting) records

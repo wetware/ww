@@ -96,16 +96,37 @@ Louis ratified versioned Unicode `White_Space` as the default for
 general-purpose whitespace splitting. Preserve explicit ASCII splitting and
 the five-byte `wc` qualification control. The [text contract](README.md#whitespace-splitting)
 records the policy. Selection of the Unicode compatibility version and the
-public API remains open.
+public API remains open. Rune is ratified as a distinct validated Unicode
+scalar value. Strict UTF-8 decoding yields runes, and Unicode whitespace
+splitting classifies those values using the profile's pinned data. Byte spans
+remain in source octets.
 
 The [independently reviewed checkpoint](https://github.com/wetware/ww/commit/543c3c7a6f95b2108fc3418f4ac705d0181d46a0)
 and [qualification follow-up](https://github.com/wetware/ww/commit/4e6d3f4f6d25cb8588e7adbcb7eed73412f42414)
 supply native evidence for strict decoding, exact-limit CR lookahead, and
-alias resumption with lossless records. The record policy remains a candidate.
-Numeric limits, recovery and suffix handoff require architectural review.
-Qualify cancellation during refill with confirmed-zero, confirmed-byte and
-uncertain-progress outcomes before exposing reuse after cancellation. Preserve
-the [#1136 ownership and failure decision](https://github.com/wetware/ww/issues/1136#issuecomment-7856163302).
+alias resumption with lossless records. Scalar-first CR lookahead is the
+preferred candidate. Logical lines project payloads. Lossless records retain
+original terminators and source spans. Numeric limits, suffix handoff and
+public API names and signatures remain provisional.
+
+The [archived cancellation study](../../tests/glia/text/suspended-read/README.md)
+qualifies a POSIX pipe with correlated progress and cleanup. The Wasmtime
+48.0.11 replay pinned fork revision
+`07f22883c4acbdbbb406f720a0b7f479fbfb25fd` and Wetware revision
+`068f01657ece4f2996e1669a732163e763215ccd`. All 12 ordinary Cell scenarios
+passed. They exercised cancellation with zero or confirmed bytes, provider
+read-ahead and independent provider source release. Five owner-model
+tests checked withheld or lost evidence, stale replies and bounded admission.
+Those tests inject evidence loss. The actual Cell runs did not observe it.
+
+The [retained-read contract](README.md#retained-read-recovery) accepts busy
+while reconciliation remains possible. Definitive evidence loss or explicit
+abandonment invalidates the cursor and all aliases. A timeout proves neither
+loss nor cleanup. Keep outstanding resource charges until cleanup is
+independently confirmed. Preserve the [#1136 ownership and failure decision](https://github.com/wetware/ww/issues/1136#issuecomment-7856163302).
+Provider loss criteria, resource limits and installed
+[#871 shell qualification](https://github.com/wetware/ww/issues/871)
+remain open. Browser B.3 stays parked.
 
 ## Language design consolidation, December 21, 2026
 

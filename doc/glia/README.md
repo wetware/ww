@@ -172,7 +172,11 @@ a failed write implicitly, even after partial visibility.
 
 ### Text and open questions
 
-Bytes are arbitrary octets. Text is valid UTF-8. Strict decoding retains
+Bytes are arbitrary octets. Text is valid UTF-8. Rune is a distinct validated
+Unicode scalar value. Strict decoding produces runes in source order. The
+decoder can preserve the original half-open byte span of a rune across chunk
+boundaries. A rune represents one scalar. Grapheme boundaries and public
+text indexing remain separate decisions. Strict decoding retains
 incomplete sequences across short reads and reports malformed input and a
 truncated final sequence explicitly. Preserve a transport failure as such.
 Chunk boundaries alone must not change decoded values or record boundaries.
@@ -181,10 +185,10 @@ Chunk boundaries alone must not change decoded values or record boundaries.
 
 General-purpose whitespace splitting defaults to the Unicode
 `White_Space` property from the Unicode version pinned by the compatibility
-profile. Explicit ASCII splitting remains available. The separate `wc`
-qualification control uses HT, LF, FF, CR and SPACE. It treats VT (U+000B)
-as payload. The [POSIX-locale `space` class](https://man.archlinux.org/man/isspace.3.en)
-includes VT. The choice of compatibility version and the public names and
+profile. Classify decoded runes against that property. Explicit ASCII
+splitting remains available. The separate `wc` qualification control uses
+HT, LF, FF, CR and SPACE. It treats VT (U+000B) as payload. The
+[POSIX-locale `space` class](https://man.archlinux.org/man/isspace.3.en) includes VT. The choice of compatibility version and the public names and
 signatures remain open. See the [versioned Unicode property data](https://www.unicode.org/Public/17.0.0/ucd/PropList.txt).
 
 #### Candidate record policy
@@ -196,9 +200,10 @@ record. A logical line exposes its payload. A lossless record retains its
 original terminator and byte span so a consumer can reproduce the accepted
 input. Output normalization requires an explicit request in this model.
 
-The candidate limit counts payload bytes. At a full payload, the model keeps CR
-pending until LF completes a delimiter, a valid non-LF scalar or clean EOF
-classifies CR as payload, or a decoding or upstream failure ends the record.
+Prefer scalar-first CR lookahead in the record candidate. The candidate limit
+counts payload bytes. At a full payload, the model keeps CR pending until
+LF completes a delimiter, a valid non-LF scalar or clean EOF classifies CR
+as payload, or a decoding or upstream failure ends the record.
 Completed records remain visible. The model latches failure without draining.
 Scalar-first lookahead can consume a non-LF scalar before reporting oversize
 at the preceding CR. Malformed lookahead can consume the offending byte.
@@ -211,13 +216,44 @@ The [native fixtures](../../tests/glia/text/README.md) compare scalar and
 failure observations across chunkings, including valid output before failure.
 They check source byte positions, bounded model state, exact-limit lookahead
 and resumption through an alias. Command and shell parity, integrated memory
-bounds and cancellation during a suspended read still require qualification.
+bounds and installed cancellation during a suspended read still require
+qualification. The [archived pipe-backed investigation](../../tests/glia/text/suspended-read/README.md)
+checks shared aliases and caller-owned input. A separate Wasmtime 47.0.3
+component probe checks retained P3 input without the installed shell.
 
-Public helper names and signatures, diagnostic representations, numeric limits,
-recovery, disposition of consumed lookahead and raw-read handoff remain open.
-Stream representation, effect encoding, byte construction, indexing, buffer
-sizes and flush policy remain under their existing investigations. See the
-[decision log](decisions.md#pipelines-and-streams).
+#### Retained-read recovery
+
+While required provider evidence can still arrive, overlapping demand through
+any alias returns busy. Resumption requires affirmative evidence of exact
+progress and independent confirmation that the interrupted operation can no
+longer consume or deliver input. Correlate both observations to that
+operation. Preserve confirmed bytes, decoder carry and partial records
+needed to continue.
+
+Definitive loss of required evidence or explicit abandonment of
+reconciliation permanently invalidates the shared cursor. Every alias
+returns the same stable typed failure. A timeout alone establishes neither
+evidence loss nor cleanup. Application policy may abandon reconciliation
+after a timeout. Abandonment leaves all outstanding resource charges in
+place until independent cleanup confirmation. Late evidence may settle
+cleanup but cannot revive an invalid cursor. Never retry uncertain effects
+automatically or silently reopen or bypass the cursor. Preserve unrelated
+session bindings and caller-owned handles. Caller ownership gives no
+guarantee about the underlying cursor position or raw suffix handoff.
+
+The pinned Wasmtime 48.0.11 fixture used the ordinary Wetware Cell builder.
+It separately observed canonical read settlement, provider source release
+and filesystem completion. Provider read-ahead can advance underlying input
+beyond the guest's confirmed cursor. The fault model exercised stale replies,
+lost evidence, disposal and bounded admission. Installed shell qualification,
+provider-specific evidence of definitive loss and deployed resource budgets
+remain open. Browser B.3 remains parked.
+
+Public helper names and signatures, diagnostic representations, numeric
+record limits, disposition of consumed lookahead and raw-reader handoff
+remain provisional. Stream representation, effect encoding, byte
+construction, indexing, buffer sizes and flush policy remain under their
+existing investigations. See the [decision log](decisions.md#pipelines-and-streams).
 
 ## Delivery profiles and non-goals
 
