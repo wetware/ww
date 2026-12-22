@@ -1,4 +1,4 @@
-//! Local signed packages for installed development. No Host activation or grants.
+//! Disposable signed packages. Only the personal case boots an isolated Host.
 use super::{isolated_kubo::Kubo, keyring, platform, run};
 use anyhow::{ensure, Context, Result};
 use ed25519_dalek::{Signer, SigningKey};
@@ -10,6 +10,18 @@ use release::{
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path};
 use ww::{installation_state::Receipt, packaging};
+
+#[path = "personal_package.rs"]
+mod personal;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Image {
+    Stock = 1,
+    Glia = 2,
+    Personal = 3,
+}
+
+const POLICY: (&str, &str) = ("boot/auth.wasm", "target/owner-policy.wasm");
 
 // driver.wasm and tool.wasm in target/glia are probes.
 const TOOLS: [(&str, &str); 3] = [
@@ -28,18 +40,14 @@ fn build(
     host: &Path,
     signer: &SigningKey,
     channel: &str,
-    tools: bool,
+    source: Provenance,
+    image: Image,
     kubo: &Kubo,
 ) -> Result<Generation> {
     fs::create_dir(output)?;
     let temp = tempfile::tempdir()?;
     let tree = temp.path().join("tree");
     let spool = temp.path().join("spool");
-    let source = Provenance {
-        repository: SOURCE_REPOSITORY.into(),
-        revision: env!("WW_BUILD_GIT_SHA").into(),
-        builder: "glia-dev-package".into(),
-    };
     let native = tree.join(platform_path(platform())?);
     fs::create_dir_all(native.parent().unwrap())?;
     fs::copy(host, native)?;
@@ -50,8 +58,9 @@ fn build(
     let files = manifest["files"]
         .as_array_mut()
         .context("missing stock FHS")?;
-    if tools {
-        for (path, source) in TOOLS {
+    if image != Image::Stock {
+        let policy = (image == Image::Personal).then_some(POLICY);
+        for (path, source) in TOOLS.into_iter().chain(policy) {
             files.push(json!({"path": path, "source": source}));
         }
         files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
@@ -65,7 +74,7 @@ fn build(
         &spool,
         package::Metadata {
             channel: channel.into(),
-            sequence: if tools { 2 } else { 1 },
+            sequence: image as u64,
             version: ww::VERSION.into(),
             hosts: BTreeMap::from([(platform().into(), source.clone())]),
             source,
@@ -166,6 +175,10 @@ fn measure(stock: &Descriptor, dev: &Descriptor) -> Result<()> {
     for file in stock.deployment.artifacts() {
         assert!(dev.deployment.files.contains(file));
     }
+    measure_tools(dev)
+}
+
+fn measure_tools(dev: &Descriptor) -> Result<()> {
     let mut total = 0;
     for (path, source) in TOOLS {
         let file = dev
@@ -196,6 +209,49 @@ fn measure(stock: &Descriptor, dev: &Descriptor) -> Result<()> {
     Ok(())
 }
 
+fn build_pair(
+    out: &Path,
+    host: &Path,
+    kubo: &Kubo,
+    before: Image,
+    after: Image,
+) -> Result<(Generation, Generation, Vec<u8>)> {
+    let channel = ww::ipns::canonical_name(
+        libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id(),
+    );
+    let signer = SigningKey::from_bytes(&rand::random());
+    let trust = keyring(&signer);
+    fs::write(out.join("release-keys"), &trust)?;
+    let source = Provenance {
+        repository: SOURCE_REPOSITORY.into(),
+        revision: env!("WW_BUILD_GIT_SHA").into(),
+        builder: match after {
+            Image::Personal => "glia-personal-package",
+            _ => "glia-dev-package",
+        }
+        .into(),
+    };
+    let package = |image| {
+        let name = match image {
+            Image::Stock => "stock",
+            Image::Glia => "glia",
+            Image::Personal => "personal",
+        };
+        build(
+            &out.join(name),
+            host,
+            &signer,
+            &channel,
+            source.clone(),
+            image,
+            kubo,
+        )
+    };
+    Ok((package(before)?, package(after)?, trust))
+}
+
 #[tokio::test]
 #[ignore = "make glia-dev-package builds the release Host and real Cells"]
 async fn disposable_package() -> Result<()> {
@@ -206,17 +262,7 @@ async fn disposable_package() -> Result<()> {
         .tempdir_in("target/glia")?;
     let out = output.path().canonicalize()?;
     let kubo = Kubo::start().expect("requires WW_TEST_REQUIRE_KUBO=1");
-    let channel = ww::ipns::canonical_name(
-        libp2p::identity::Keypair::generate_ed25519()
-            .public()
-            .to_peer_id(),
-    );
-    let signer = SigningKey::from_bytes(&rand::random());
-    let trust = keyring(&signer);
-    fs::write(out.join("release-keys"), &trust)?;
-    let stock = build(&out.join("stock"), host, &signer, &channel, false, &kubo)?;
-    let dev = build(&out.join("glia"), host, &signer, &channel, true, &kubo)?;
-    drop(signer);
+    let (stock, dev, trust) = build_pair(&out, host, &kubo, Image::Stock, Image::Glia)?;
     measure(&stock.descriptor, &dev.descriptor)?;
 
     // Verify a fresh tool-bearing install independently of the update path.
