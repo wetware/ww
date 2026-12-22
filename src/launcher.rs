@@ -38,6 +38,13 @@ use rpc::outbound::{CellEffects, OutboundRegistry};
 static RPC_EOF_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static NEXT_CHILD_CELL_ID: AtomicU64 = AtomicU64::new(1);
 
+#[path = "launcher_content.rs"]
+mod content;
+
+#[cfg(test)]
+#[path = "launcher_content_tests.rs"]
+mod content_tests;
+
 #[path = "launcher_issuance.rs"]
 pub mod issuance;
 
@@ -102,7 +109,7 @@ pub struct RuntimeImpl {
     ///
     /// RefCell is correct because Cap'n Proto server dispatch runs on a
     /// single-threaded LocalSet.
-    executor_cache: RefCell<HashMap<[u8; 32], system_capnp::executor::Client>>,
+    executor_cache: RefCell<HashMap<cid::Cid, system_capnp::executor::Client>>,
     /// Shared Wasmtime engine for this runtime and all executors it creates.
     runtime_engine: cell::engine::RuntimeEngine,
     /// Optional compilation service channel.
@@ -374,48 +381,45 @@ impl system_capnp::runtime::Server for RuntimeImpl {
             )));
         }
 
-        let key = *blake3::hash(wasm).as_bytes();
-        let bytecode = Arc::new(wasm.to_vec());
-        let compile_tx = self.compile_tx.clone();
-        let engine = self.runtime_engine.engine();
-        let server = self.clone();
-
+        let bytecode = wasm.to_vec();
         Promise::from_future(async move {
-            let executor = match server.cache_policy {
-                CachePolicy::Shared => {
-                    let cached = server.executor_cache.borrow().get(&key).cloned();
-                    if let Some(client) = cached {
-                        tracing::debug!(?key, "runtime.load: executor cache hit (shared)");
-                        client
-                    } else {
-                        tracing::debug!(?key, "runtime.load: executor cache miss, creating");
-                        let component = compile_with_service(
-                            compile_tx.clone(),
-                            engine.clone(),
-                            bytecode.clone(),
-                        )
-                        .await?;
-                        let _current = current_epoch(&server.guard)?;
-                        let client = server.make_executor(bytecode.clone(), component);
-                        server
-                            .executor_cache
-                            .borrow_mut()
-                            .insert(key, client.clone());
-                        client
-                    }
-                }
-                CachePolicy::Isolated => {
-                    tracing::debug!(?key, "runtime.load: creating isolated executor");
-                    let component =
-                        compile_with_service(compile_tx, engine, bytecode.clone()).await?;
-                    server.make_executor(bytecode, component)
-                }
-            };
-
-            let _current = current_epoch(&server.guard)?;
+            let (_, executor) = self.load_bytes(bytecode).await?;
+            let _current = current_epoch(&self.guard)?;
             results.get().set_executor(executor);
             Ok(())
         })
+    }
+}
+
+impl RuntimeImpl {
+    // Only the compilation service crosses grant boundaries. A cached
+    // Executor always retains this Runtime's owner, limits and epoch.
+    async fn load_bytes(
+        &self,
+        bytes: Vec<u8>,
+    ) -> capnp::Result<(cid::Cid, system_capnp::executor::Client)> {
+        self.check_epoch()?;
+        let key = cell::routing_key::derive(&bytes);
+        if matches!(self.cache_policy, CachePolicy::Shared) {
+            if let Some(client) = self.executor_cache.borrow().get(&key).cloned() {
+                tracing::debug!(?key, "runtime.load: executor cache hit (shared)");
+                return Ok((key, client));
+            }
+        }
+
+        let bytecode = Arc::new(bytes);
+        let component = compile_with_service(
+            self.compile_tx.clone(),
+            self.runtime_engine.engine(),
+            bytecode.clone(),
+        )
+        .await?;
+        let _current = current_epoch(&self.guard)?;
+        let client = self.make_executor(bytecode, component);
+        if matches!(self.cache_policy, CachePolicy::Shared) {
+            self.executor_cache.borrow_mut().insert(key, client.clone());
+        }
+        Ok((key, client))
     }
 }
 

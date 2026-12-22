@@ -350,8 +350,11 @@ jobs:
       run: |
         set -euo pipefail
         log="$RUNNER_TEMP/runtime-abi.log"
-        cargo test --locked -p ww --lib launcher::compat_tests::runtime:: -- \
+        cargo test --locked -p ww --lib -- launcher::compat_tests::runtime:: \
+          launcher::content_tests:: launcher::ownership_tests::content:: \
           --test-threads=2 --format pretty --color never | tee "$log"
+        cargo test --locked -p cell --lib image::selection::tests::executable_ -- \
+          --test-threads=2 --format pretty --color never | tee -a "$log"
         for case_name in \
           guest_pipelines_spawn_for_all_inputs \
           only_verified_absence_is_missing \
@@ -361,6 +364,17 @@ jobs:
           rejects_inconsistent_or_uninitialized_outcomes
         do
           grep -Fxq "test launcher::compat_tests::runtime::$case_name ... ok" "$log"
+        done
+        for case_name in \
+          launcher::content_tests::verified_content_preserves_identity_and_pipeline_outcomes \
+          launcher::ownership_tests::content::concurrent_loads_share_code_but_keep_owner_and_fuel \
+          launcher::ownership_tests::content::retirement_cancels_compilation_wait_and_breaks_pipeline \
+          launcher::ownership_tests::content::cancellation_and_retirement_release_retrieval_permits \
+          image::selection::tests::executable_directory_and_absence_require_verified_edges \
+          image::selection::tests::executable_raw_supports_exact_component_limit_and_canonical_identity \
+          image::selection::tests::executable_assembles_only_verified_chunks_under_component_limit
+        do
+          grep -Fxq "test $case_name ... ok" "$log"
         done
 
     - name: Test recursive attenuation through real Wasm

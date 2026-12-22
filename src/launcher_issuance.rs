@@ -110,6 +110,29 @@ struct Resources {
 }
 
 impl ExecutionFactory {
+    /// Native construction for a trusted caller with an established owner.
+    /// Never convert an existing Runtime grant or expose this through the offer.
+    pub fn runtime_v2(
+        &self,
+        owner: UserId,
+        limits: FuelLimits,
+        client: ipfs::HttpClient,
+    ) -> capnp::Result<system_capnp::runtime_v2::Client> {
+        self.0.guard.check()?;
+        if !matches!(self.0.ceiling.scope, Scope::General) {
+            return Err(capnp::Error::failed("general execution disabled".into()));
+        }
+        if self.0.compile_tx.is_none() {
+            return Err(capnp::Error::failed(
+                "RuntimeV2 requires compilation service".into(),
+            ));
+        }
+        Ok(capnp_rpc::new_client(content::RuntimeV2 {
+            runtime: self.0.runtime(owner, limits),
+            client,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         wasm_debug: bool,

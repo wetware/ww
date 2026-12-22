@@ -14,8 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and `CandidateSink`. The P3 fixture uses the shared schema. Stock discovery
   remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
 
-- Add the `RuntimeV2.load` ABI for bytecode, binary CIDs and rooted UnixFS
-  paths. Existing Runtime grants remain bytecode-only. Stock Hosts do not
+- Implement `RuntimeV2.load` for bytecode, verified raw blocks and UnixFS
+  files at immutable CIDs or rooted paths. The launcher shares compiled code
+  across grants. Existing Runtime grants remain bytecode-only. Stock Hosts do not
   issue `RuntimeV2` ([#1152](https://github.com/wetware/ww/issues/1152)).
 
 - Propose `0.2.1` for fresh installations. Release descriptor schema 2 signs

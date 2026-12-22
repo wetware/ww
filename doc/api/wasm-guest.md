@@ -214,11 +214,12 @@ UnixFS mutation, or CID derivation.
 keep a spawned process running; use `Process.kill()` to request termination
 and `Process.wait()` to observe completed cleanup.
 
-### RuntimeV2 (ABI only)
+### RuntimeV2
 
 `system::system_capnp::runtime_v2` and `authority::system_capnp::runtime_v2`
-share the [wire contract](../../capnp/system.capnp). Only test providers
-implement it. `Membrane.graft` and `ExecutionOffer.runtime` still return
+share the [wire contract](../../capnp/system.capnp). The native launcher
+implements this interface. Stock policy sessions do not yet receive it.
+`Membrane.graft` and `ExecutionOffer.runtime` still return
 `Runtime`. Its first parameter is a data pointer. The new interface uses
 a struct pointer and a distinct interface ID. Neither interface extends
 the other. Existing grants and image-bound Executors retain their scope.
@@ -239,6 +240,21 @@ on `/` and reject empty, dot and parent components and ASCII controls.
 Match names literally. The native `cell::executable::Executable` reader
 limits paths to 16 KiB and 128 components and bytecode to 8 MiB.
 The loader never selects a Host path, resolves IPNS or appends `main.wasm`.
+
+The trusted native caller supplies the owner, limits and Kubo client to
+`ExecutionFactory::runtime_v2`. Construction requires a general ceiling and
+the compilation service. Each content load acquires Host logical I/O and
+foreground capacity without queuing. The provider verifies blocks on every
+load, including Kubo cache hits. Standalone raw objects support SHA-256 and
+BLAKE3-256 up to 8 MiB. UnixFS files use the [Composer v1](../composer-v1.md)
+profile and must assemble to at most 8 MiB. A selected directory requires
+verification of its own block and path, without fetching its descendants.
+
+The provider bounds the call by the 15-minute transfer deadline. Kubo reads
+also have a 30-second idle timeout. Cancellation or epoch retirement drops
+the retrieval or compilation wait. Shared compilation can finish for other
+callers. The compilation service reuses code by bytecode hash and engine.
+Each grant retains its own Executors, administrative owner and fuel limits.
 
 | `LoadOutcome` arm | Meaning |
 |---|---|

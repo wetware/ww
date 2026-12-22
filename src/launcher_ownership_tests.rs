@@ -1325,3 +1325,6 @@ async fn retirement_after_admission_rejects_the_pending_process_handoff() {
         })
         .await;
 }
+
+#[path = "launcher_content_lifecycle_tests.rs"]
+mod content;

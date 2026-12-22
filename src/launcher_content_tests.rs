@@ -1,0 +1,183 @@
+//! Exercise the real launcher against a disposable Kubo block endpoint.
+use super::issuance::{ExecutionCeiling, ExecutionFactory};
+use super::*;
+use crate::services::{CompilationService, Service};
+use axum::{extract::Query, http::StatusCode, routing::post, Router};
+use cell::executable::{Executable, LoadOutcome};
+use cid::{multihash::Multihash, Cid};
+use sha2::{Digest, Sha256};
+use std::sync::Mutex;
+use system_capnp::runtime_v2;
+
+#[derive(Default)]
+struct Store {
+    backing: HashMap<Cid, Vec<u8>>,
+    local: HashMap<Cid, Vec<u8>>,
+    hits: usize,
+}
+
+impl Store {
+    fn insert(&mut self, codec: u64, bytes: Vec<u8>) -> Cid {
+        let hash = Multihash::wrap(0x12, &Sha256::digest(&bytes)).unwrap();
+        let cid = Cid::new_v1(codec, hash);
+        self.backing.insert(cid, bytes);
+        cid
+    }
+
+    fn fetch(&mut self, cid: Cid) -> Result<Vec<u8>, StatusCode> {
+        if let Some(bytes) = self.local.get(&cid) {
+            self.hits += 1;
+            return Ok(bytes.clone());
+        }
+        let bytes = self.backing.get(&cid).ok_or(StatusCode::NOT_FOUND)?;
+        self.local.insert(cid, bytes.clone());
+        Ok(bytes.clone())
+    }
+}
+
+async fn load(runtime: &runtime_v2::Client, input: Executable<'_>) -> capnp::Result<LoadOutcome> {
+    let mut request = runtime.load_request();
+    let mut wire = request.get().init_executable();
+    match &input {
+        Executable::Bytecode(bytes) => wire.set_bytecode(bytes),
+        Executable::Cid(cid) => wire.init_cid().set_bytes(&cid.to_bytes()),
+        Executable::Unixfs { root, components } => {
+            let mut path = wire.init_unixfs();
+            path.reborrow().init_root().set_bytes(&root.to_bytes());
+            path.set_path(components.join("/").as_str());
+        }
+    }
+    let call = request.send();
+    let dependent = call.pipeline.get_executor().bytecode_cid_request().send();
+    let response = call.promise.await;
+    let identity = dependent.promise.await;
+    if response.is_err() {
+        assert!(identity.is_err());
+    }
+    let outcome = input.read_outcome(response?.get()?).unwrap();
+    if let LoadOutcome::Loaded { bytecode_cid, .. } = &outcome {
+        assert_eq!(
+            identity.unwrap().get()?.get_cid()?.to_str()?,
+            bytecode_cid.to_string()
+        );
+    } else {
+        assert!(identity.is_err());
+    }
+    Ok(outcome)
+}
+
+#[tokio::test]
+async fn verified_content_preserves_identity_and_pipeline_outcomes() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut blocks = Store::default();
+            let bytes = wat::parse_str("(component)").unwrap();
+            let expected = cell::routing_key::derive(&bytes);
+            let raw = blocks.insert(0x55, bytes.clone());
+
+            // DAG-PB File with eight inline bytes, then a directory containing "app".
+            assert_eq!(bytes.len(), 8);
+            let mut inline = vec![10, 14, 8, 2, 18, 8];
+            inline.extend_from_slice(&bytes);
+            inline.extend([24, 8]);
+            let file = blocks.insert(0x70, inline);
+            let mut directory = vec![18, 45, 10, 36];
+            directory.extend(file.to_bytes());
+            directory.extend([18, 3, b'a', b'p', b'p', 24, 16, 10, 2, 8, 1]);
+            let root = blocks.insert(0x70, directory);
+            let malformed = blocks.insert(0x70, vec![0xff]);
+            let invalid_component = blocks.insert(0x55, b"invalid".to_vec());
+
+            let store = Arc::new(Mutex::new(blocks));
+            let state = store.clone();
+            let route = post(
+                move |Query(query): Query<HashMap<String, String>>| async move {
+                    let cid = query["arg"].parse().unwrap();
+                    state.lock().unwrap().fetch(cid)
+                },
+            );
+            let app = Router::new().route("/api/v0/block/get", route);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client =
+                ipfs::HttpClient::new(format!("http://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let (engine, _publisher) = cell::engine::runtime_engine().unwrap();
+            let (tx, request_rx) = mpsc::channel(4);
+            let (shutdown, shutdown_rx) = tokio::sync::watch::channel(());
+            let compiler = tokio::task::spawn_blocking(move || {
+                CompilationService { request_rx }.run(shutdown_rx)
+            });
+            let factory = ExecutionFactory::new(
+                false,
+                EpochGuard::fixed(authority::Epoch::zero()),
+                engine,
+                Some(tx),
+                CachePolicy::Shared,
+                crate::services::test_filesystem_resources(),
+                None,
+                OutboundRegistry::default(),
+                ExecutionCeiling::general(FuelLimits::default()),
+            );
+            let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+            let owner = UserId::from_public_key(&key.verifying_key()).unwrap();
+            let grant = factory
+                .runtime_v2(owner, FuelLimits::default(), client)
+                .unwrap();
+            let runtime: runtime_v2::Client = compat_tests::connect(grant.client);
+            let path = |name: &str| Executable::Unixfs {
+                root,
+                components: vec![name.into()],
+            };
+
+            for (input, source) in [
+                (Executable::Bytecode(&bytes), None),
+                (Executable::Cid(raw), Some(raw)),
+                (Executable::Cid(file), Some(file)),
+                (path("app"), Some(file)),
+            ] {
+                let LoadOutcome::Loaded {
+                    bytecode_cid,
+                    source_file,
+                    ..
+                } = load(&runtime, input).await.unwrap()
+                else {
+                    panic!("expected successful load")
+                };
+                assert_eq!(bytecode_cid, expected);
+                assert_eq!(source_file, source);
+            }
+            let hits = store.lock().unwrap().hits;
+            assert!(matches!(
+                load(&runtime, path("app")).await.unwrap(),
+                LoadOutcome::Loaded { .. }
+            ));
+            assert!(store.lock().unwrap().hits >= hits + 2);
+            let directory = load(&runtime, Executable::Cid(root)).await.unwrap();
+            assert!(matches!(directory, LoadOutcome::Directory(cid) if cid == root));
+            assert!(matches!(
+                load(&runtime, path("missing")).await.unwrap(),
+                LoadOutcome::Missing
+            ));
+            for cid in [malformed, invalid_component] {
+                assert!(load(&runtime, Executable::Cid(cid)).await.is_err());
+            }
+
+            // A warm compilation must never bypass verification of the selected file.
+            let other = wat::parse_str("(component (type (list u8)))").unwrap();
+            store.lock().unwrap().local.insert(raw, other);
+            assert!(load(&runtime, Executable::Cid(raw)).await.is_err());
+            store.lock().unwrap().local.get_mut(&file).unwrap()[6] ^= 1;
+            assert!(load(&runtime, path("app")).await.is_err());
+            {
+                let mut store = store.lock().unwrap();
+                store.local.remove(&file);
+                store.backing.remove(&file);
+            }
+            assert!(load(&runtime, path("app")).await.is_err());
+            shutdown.send(()).unwrap();
+            compiler.await.unwrap().unwrap();
+            server.abort();
+        })
+        .await;
+}
