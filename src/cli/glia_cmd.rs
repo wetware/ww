@@ -1,5 +1,18 @@
 //! Native Glia client. Command registration waits for installed tool admission.
 
+#[cfg(unix)]
+mod descriptor;
+
+#[cfg(unix)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "private until the installed source operation is linked"
+    )
+)]
+mod dispatch;
+
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "pending the #867 accepted artifact handoff")

@@ -3,7 +3,7 @@ use io::ErrorKind;
 use tempfile::tempdir;
 
 // Exercise delivery independently of compiler validation.
-struct Accepted(Vec<u8>);
+pub(super) struct Accepted(pub(super) Vec<u8>);
 impl AcceptedArtifact for Accepted {
     fn into_bytes(self) -> Vec<u8> {
         self.0
@@ -29,7 +29,10 @@ fn failed_compile_has_no_output_or_diagnostic_on_stdout() {
     let path = dir.path().join("hello.wasm");
     fs::write(&path, b"old").unwrap();
     let mut out = vec![];
-    for destination in [Destination::Stdout(&mut out), Destination::File(&path)] {
+    for destination in [
+        Destination::Stdout(&mut out as &mut dyn Write),
+        Destination::File(&path),
+    ] {
         let result = deliver(
             Err::<Accepted, _>(anyhow::anyhow!("stage failed")),
             destination,
@@ -48,7 +51,10 @@ fn length_checked_before_opening_either_destination() {
     fs::write(&path, b"old").unwrap();
     let mut out = vec![];
     for len in [0, MAX_COMPONENT_BYTES + 1] {
-        for destination in [Destination::Stdout(&mut out), Destination::File(&path)] {
+        for destination in [
+            Destination::Stdout(&mut out as &mut dyn Write),
+            Destination::File(&path),
+        ] {
             let result = deliver(
                 Ok(Accepted(vec![0; len])),
                 destination,
@@ -252,7 +258,10 @@ fn already_cancelled_delivery_never_touches_a_destination() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     let mut sink = Sink::default();
-    for destination in [Destination::Stdout(&mut sink), Destination::File(&path)] {
+    for destination in [
+        Destination::Stdout(&mut sink as &mut dyn Write),
+        Destination::File(&path),
+    ] {
         assert!(matches!(
             deliver(Ok(Accepted(vec![1])), destination, &cancel),
             Err(Failure::Cancelled)

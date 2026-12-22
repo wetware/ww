@@ -16,8 +16,8 @@ pub(super) trait AcceptedArtifact {
     fn into_bytes(self) -> Vec<u8>;
 }
 
-pub(super) enum Destination<'a> {
-    Stdout(&'a mut dyn Write),
+pub(super) enum Destination<'a, W = &'a mut dyn Write> {
+    Stdout(W),
     File(&'a Path),
 }
 
@@ -36,13 +36,7 @@ pub(super) fn deliver(
     destination: Destination<'_>,
     cancel: &CancellationToken,
 ) -> Result<(), Failure> {
-    let bytes = result.map_err(Failure::Compilation)?.into_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_COMPONENT_BYTES {
-        return Err(Failure::Transfer(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid accepted component length",
-        )));
-    }
+    let bytes = checked(result)?;
     check_cancel(cancel)?;
     match destination {
         Destination::Stdout(writer) => transfer(writer, &bytes, cancel),
@@ -109,3 +103,17 @@ fn commit(staged: NamedTempFile, path: &Path, cancel: &CancellationToken) -> Res
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(unix)]
+pub(super) mod native;
+
+fn checked(result: anyhow::Result<impl AcceptedArtifact>) -> Result<Vec<u8>, Failure> {
+    let bytes = result.map_err(Failure::Compilation)?.into_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_COMPONENT_BYTES {
+        return Err(Failure::Transfer(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid accepted component length",
+        )));
+    }
+    Ok(bytes)
+}
