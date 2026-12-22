@@ -4,7 +4,7 @@
 //!   1. Load echo WASM binary
 //!   2. Set up Cap'n Proto RPC (in-memory, no network)
 //!   3. Get Runtime from membrane graft
-//!   4. Runtime.load(wasm) → Executor
+//!   4. Runtime.load(Executable.bytecode) → Executor and LoadOutcome
 //!   5. Executor.spawn(args, env) → Process
 //!   6. Write to Process.stdin, read from Process.stdout
 //!   7. Verify echo round-trip
@@ -79,9 +79,10 @@ async fn main() {
 
             // Load echo WASM via runtime.load() → Executor
             let mut load_req = runtime.load_request();
-            load_req.get().set_wasm(&echo_wasm);
+            load_req.get().init_executable().set_bytecode(&echo_wasm);
             let load_resp = load_req.send().promise.await.unwrap();
-            let executor = load_resp.get().unwrap().get_executor().unwrap();
+            let executor =
+                cell::executable::loaded_bytecode(&echo_wasm, load_resp.get().unwrap()).unwrap();
 
             // ─── Test 1: Executor.spawn() ───
             println!("--- Test 1: Executor.spawn() ---");

@@ -102,9 +102,9 @@ async fn users_share_service_and_delegate_only_their_rights() -> Result<()> {
 
         // The harness supplies only Bob's session as the delegate's bootstrap.
         let mut load = fixture.runtime.load_request();
-        load.get()
-            .set_wasm(&std::fs::read("target/policy-cell/delegate.wasm")?);
-        let executor = load.send().promise.await?.get()?.get_executor()?;
+        let wasm = std::fs::read("target/policy-cell/delegate.wasm")?;
+        load.get().init_executable().set_bytecode(&wasm);
+        let executor = cell::executable::loaded_bytecode(&wasm, load.send().promise.await?.get()?)?;
         let mut spawn = executor.spawn_request();
         spawn.get().set_membrane(delegated);
         let child = spawn.send().promise.await?.get()?.get_process()?;

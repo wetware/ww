@@ -55,11 +55,11 @@ async fn spawn_echo_cell(
     wasm: &[u8],
     label: &str,
 ) -> system_capnp::process::Client {
-    // runtime.load(wasm) → Executor
+    // runtime.load(Executable.bytecode) → Executor and LoadOutcome
     let mut load_req = runtime.load_request();
-    load_req.get().set_wasm(wasm);
+    load_req.get().init_executable().set_bytecode(wasm);
     let load_resp = load_req.send().promise.await.expect("runtime.load failed");
-    let executor = load_resp.get().unwrap().get_executor().unwrap();
+    let executor = cell::executable::loaded_bytecode(wasm, load_resp.get().unwrap()).unwrap();
 
     // executor.spawn(args, env) → Process
     let mut req = executor.spawn_request();

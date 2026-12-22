@@ -386,19 +386,21 @@ impl PreparedExecutor {
             support::filesystem_resources(),
         );
         let mut request = runtime.load_request();
-        request.get().set_wasm(wasm);
+        request.get().init_executable().set_bytecode(wasm);
         let loaded = request.send().promise.await;
         drop(shutdown_tx);
         compiler
             .await
             .expect("join fixture compiler")
             .expect("fixture compiler shutdown");
-        let executor = loaded
-            .expect("Runtime.load P3 fixture")
-            .get()
-            .expect("load results")
-            .get_executor()
-            .expect("compiled Executor");
+        let executor = cell::executable::loaded_bytecode(
+            wasm,
+            loaded
+                .expect("Runtime.load P3 fixture")
+                .get()
+                .expect("load results"),
+        )
+        .expect("compiled Executor");
         Self {
             engine,
             runtime,

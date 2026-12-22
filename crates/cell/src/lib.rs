@@ -4,6 +4,7 @@
 //! per-stream instantiation with duplex pipe communication.
 
 pub mod engine;
+pub mod executable;
 pub mod fs_intercept;
 pub mod fuel_inspector;
 pub mod image;
