@@ -14,7 +14,7 @@ Start with the last thing you know worked. The symptom descriptions here are par
 | The component was produced. | Did the Host authorize execution of those bytes? |
 | The program started. | Was it waiting for input, missing a grant or reporting a failure? |
 
-A visible output file may predate the most recent attempt. If you’re unsure, [separate compilation from execution](/docs/how-to/#find-out-why-a-command-failed).
+A visible output file may predate the most recent attempt. If you’re unsure, [separate compilation from execution](/docs/how-to/failed-command/).
 
 ## Checked subset
 

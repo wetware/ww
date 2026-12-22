@@ -14,6 +14,8 @@ Use this page to choose an operation, see what it can do and find out what you n
 | Accumulate or stop early | [List::fold](/docs/reference/api/#listfold) · [List::fold_until](/docs/reference/api/#listfold_until) |
 | Look up or change a binding | [Map::get](/docs/reference/api/#mapget) · [Map::update](/docs/reference/api/#mapupdate) |
 | Produce a sorted report | [Map::entries](/docs/reference/api/#mapentries) · [List::sort_by](/docs/reference/api/#listsort_by) |
+| Read an IPLD-backed collection | [Shared collections](/docs/reference/api/#shared-collections) |
+| Read a web page | [HTTP, HTML and URLs](/docs/reference/api/#http-html-and-urls) |
 | Process a file incrementally | [Streams and text](/docs/reference/api/#streams-and-text) |
 
 ## Prelude and imports
@@ -22,7 +24,7 @@ The prelude is the set of declarations available before your first line. The fir
 
 You can refer to these five by their qualified names without an explicit import. In `Byte::to_i32`, the double colon selects a member of the module. Qualification and import answer different questions. One chooses a name. The other brings a dependency into the program.
 
-For a module outside your prelude, declare the dependency explicitly. For example, the [hex encoder](/docs/how-to/#print-bytes-as-hex) uses the binary I/O, stream and hex modules. Its library dependencies are the same whether you work at the prompt or save the transformation in a file.
+For a module outside your prelude, declare the dependency explicitly. For example, the [hex encoder](/docs/how-to/hex/) uses the binary I/O, stream and hex modules. Its library dependencies are the same whether you work at the prompt or save the transformation in a file.
 
 | Name or form | Where it comes from |
 | --- | --- |
@@ -33,7 +35,7 @@ For a module outside your prelude, declare the dependency explicitly. For exampl
 | `worker` | A grant supplied to a particular exercise |
 | `Lab::jo` | Simulated peer in the teaching notebook |
 
-Importing an I/O module makes its operations available by name. The caller still has to supply access to a stream. See [what a name gives you](/docs/explanation/#what-does-a-name-give-you).
+Importing an I/O module makes its operations available by name. The caller still has to supply access to a stream. See [what a name gives you](/docs/explanation/capabilities/#what-does-a-name-give-you).
 
 ## Which source does an import use?
 
@@ -41,7 +43,7 @@ The compiler selects one authenticated library inventory per build. A shell sess
 
 A module can span several files. The inventory identifies the sources that belong together. A local file with a familiar name cannot silently replace an installed standard module. If the selected sources disappear during a build, the build cannot finish by substituting files from the next generation.
 
-To inspect a dependency, identify its profile, inventory and public declaration. The installed source view is read-only. You can inspect a module without obtaining the authority needed to execute a program that uses it. [Compare two selections](/docs/how-to/#check-which-library-you-used).
+To inspect a dependency, identify its profile, inventory and public declaration. The installed source view is read-only. You can inspect a module without obtaining the authority needed to execute a program that uses it. [Compare two selections](/docs/how-to/library/).
 
 ## Reading these entries
 
@@ -90,7 +92,7 @@ let result = number (Byte::of_i32 0)
 
 Change 0 to 256. The fallback now gives −1. A valid zero and a missing value remain distinguishable.
 
-**The fallback is eager.** All three arguments are evaluated before the choice. A read in the fallback position consumes input even if the optional value contains a byte. To delay work, pass functions for both outcomes and call the selected function afterward. [Run both versions of a delayed read](/docs/how-to/#read-a-fallback-only-when-needed) or [see the extra request in chapter 20](/docs/tutorials/peers/#20-the-reply-never-came).
+**The fallback is eager.** All three arguments are evaluated before the choice. A read in the fallback position consumes input even if the optional value contains a byte. To delay work, pass functions for both outcomes and call the selected function afterward. [Run both versions of a delayed read](/docs/how-to/fallback/) or [see the extra request in chapter 20](/docs/tutorials/peers/#20-the-reply-never-came).
 
 ## IO::read_byte
 
@@ -400,6 +402,23 @@ entries : map<'v> -> list<(string, 'v)>
 
 Expected `[("a", 2), ("z", 1)]` after sorting.
 
+## Shared collections
+
+*Standard library design · operation names and signatures are provisional.*
+
+| Operation | Successful answer | What can go wrong |
+| --- | --- | --- |
+| Look up a key in a resident `Map` | An optional value | An absent key gives `None`. No block read is needed. |
+| Look up a key in a `SharedMap` | An optional value from the selected version | A required block may be unavailable. Resolution can suspend or fail. |
+| Materialize a shared map | A resident map | A read or decoding failure can prevent completion. |
+| Read a shared vector position | The entry at that position in the selected version | Resolving the collection may fail. Check the position against the version you’re editing. |
+
+A shared read needs authority to resolve the blocks it may use. A cache hit can save a read. It doesn’t make the general operation pure. [Handling a typed failure](/docs/reference/types/#typed-failures) leaves the other effects of the call in place.
+
+After successful materialization, lookups in the resulting map are pure. If a value is a CID, following that link remains a separate operation. Keeping a resident map in a session gives no guarantee that a linked block will still be available tomorrow.
+
+See [Read a shared map](/docs/how-to/shared-map/), [Edit one position](/docs/how-to/shared-vector/) and [Work offline](/docs/how-to/materialize/). The examples use application-supplied readers. The browser notebook performs no shared storage requests.
+
 ## Streams and text
 
 **Library sketches.** A list already holds its elements. A live stream may have to wait for the next one. Use the same named transformation at the prompt and inside a command when both have the same dependencies and grants.
@@ -431,7 +450,7 @@ let main () =
   errors stdin | IO::write_lines stdout
 ```
 
-Here the consumer can wait for input or output. A failed read, a decoding error or a failed write can end the operation. Earlier output may already have reached the next process. [Try the log filter](/docs/how-to/#filter-a-log).
+Here the consumer can wait for input or output. A failed read, a decoding error or a failed write can end the operation. Earlier output may already have reached the next process. [Try the log filter](/docs/how-to/filter/).
 
 ### Consumption and reuse
 
@@ -441,14 +460,45 @@ A consumer can stop early. Bounded read-ahead may already have brought bytes int
 
 ### Binary or text?
 
-Use bytes when every possible octet must survive. Use text when your operations depend on characters or record boundaries. A UTF-8 character may straddle two chunks. Wait for enough bytes to decide whether it is valid. See [where a line ends](/docs/explanation/#where-does-a-line-end).
+Use bytes when every possible octet must survive. Use text when your operations depend on characters or record boundaries. A UTF-8 character may straddle two chunks. Wait for enough bytes to decide whether it is valid. See [where a line ends](/docs/explanation/streams/#where-does-a-line-end).
 
-The [word counter](/docs/how-to/#count-words-from-a-pipe) uses lowercase ASCII words separated by spaces and newlines. The example makes no promise about punctuation, Unicode word boundaries, newline normalization or how a final unterminated record is handled.
+The [word counter](/docs/how-to/words/) uses lowercase ASCII words separated by spaces and newlines. The example makes no promise about punctuation, Unicode word boundaries, newline normalization or how a final unterminated record is handled.
 
 ### Related helpers
 
-- `Hex::encode` maps each byte to two hexadecimal digits, preserving leading zeroes. See [print bytes as hex](/docs/how-to/#print-bytes-as-hex).
+- `Hex::encode` maps each byte to two hexadecimal digits, preserving leading zeroes. See [print bytes as hex](/docs/how-to/hex/).
 - `String::contains "error"` yields a predicate for a literal substring. It can match a word inside a longer word.
 - `Pair::first` selects the first element of a pair. With map entries, that element is the key.
 
 These helpers describe the recipes’ intended behavior. They belong to the same provisional inventory as the stream operations.
+
+## Counting lines
+
+*Library sketch.* The [link counter](/docs/tutorials/links/#6-read-from-a-pipe) uses the command’s input and output handles.
+
+| Operation | Behavior |
+| --- | --- |
+| `Stream::count` | Consume a finite stream, returning the number of items. A failed read propagates. |
+| `Stream::distinct` | Keep each distinct value on its first appearance. Memory use depends on the number of distinct values. |
+| `Int::to_string` | Format a count as decimal text. |
+| `IO::println stdout` | Write one line to the supplied output, including a trailing newline. |
+
+The Wetware walkthrough uses an implicit output and opens input with `IO::stdin ()`. The examples here use explicit stream handles. Both describe the same input and output for the exercise.
+
+## HTTP, HTML and URLs
+
+*Standard library design.* These names describe the [crawler lesson](/docs/tutorials/web/). They are proposals for the wider library. No network operation runs in this notebook.
+
+| Operation | Input and result | Boundary |
+| --- | --- | --- |
+| `Url::parse text` | Parse an absolute URL. | Invalid input can fail locally. |
+| `Url::resolve base reference` | Interpret a relative or absolute reference using a base URL. | May produce a different origin. No request is sent. |
+| `Url::without_fragment url` | Remove the fragment and keep the query. | A document identity choice for this crawler. |
+| `Url::same_origin base url` | Compare scheme, host and effective port. | Pure comparison. Confers no authority. |
+| `Url::path_and_query url` | Keep the request path and query for an already checked origin. | Use only while the origin is known. |
+| `Html::parse text` | Build a document from decoded HTML. | Parsing alone never fetches a subresource. |
+| `Html::select selector document` | Return matching elements in document order. | The exercise uses a fixed selector. |
+| `Html::attribute name element` | Read an attribute selected as present. | Missing attributes need an explicit policy in a general reader. |
+| `Http::get_html client url` | Obtain a bounded HTML response as text. | Needs an authorized reader. May suspend or fail. |
+
+The lesson assumes an origin-limited client with redirects disabled. A refusal, timeout, unsuccessful response, wrong media type, excessive body or decoding failure must stay distinguishable from a successful page containing no links. The caller chooses whether to retry a failure. The [crawler’s acceptance rule](/docs/tutorials/recovery/#22-accept-an-answer-once) keeps a late reply from changing an accepted result.

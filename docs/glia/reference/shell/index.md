@@ -96,7 +96,7 @@ let copies settings = Map::get "copies" settings
 (copies base, (copies laptop, copies server))
 ```
 
-Expected `(Some 2, (Some 1, Some 3))`. Either alternative can become the starting point for another experiment. [Persistent collections](/docs/explanation/#why-keep-the-old-version) explain what these values share.
+Expected `(Some 2, (Some 1, Some 3))`. Either alternative can become the starting point for another experiment. [Persistent collections](/docs/explanation/versions/#why-keep-the-old-version) explain what these values share.
 
 ## Worker example
 
@@ -128,4 +128,4 @@ A file starts from its own declarations, imports and prelude. If you copy `doubl
 
 Values such as a running worker’s handle belong to the session. A saved program must obtain the appropriate grant when it starts. Writing the name of the handle into a source file does not transfer it.
 
-See [Save a shell function](/docs/how-to/#save-a-shell-function) for a complete command with visible output.
+See [Save a shell function](/docs/how-to/shell-function/) for a complete command with visible output.
