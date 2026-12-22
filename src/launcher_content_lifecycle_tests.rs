@@ -37,6 +37,55 @@ fn bytecode(
 }
 
 #[tokio::test]
+async fn overlapping_cold_loads_publish_one_executor_per_shared_grant() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (tx, mut rx) = mpsc::channel(2);
+            let (general, _publisher) = factory(
+                EpochGuard::fixed(Epoch::zero()),
+                tx,
+                crate::services::test_filesystem_resources(),
+                ExecutionCeiling::general(FuelLimits::default()),
+            );
+            let runtime = general
+                .runtime_v2(
+                    user(1),
+                    FuelLimits::default(),
+                    ipfs::HttpClient::new("http://127.0.0.1:0".into()),
+                )
+                .unwrap();
+            let load = || async {
+                bytecode(&runtime)
+                    .promise
+                    .await
+                    .unwrap()
+                    .get()
+                    .unwrap()
+                    .get_executor()
+                    .unwrap()
+            };
+            // Hold the first result until both calls have missed the grant cache.
+            let compile = async {
+                let first = rx.recv().await.unwrap();
+                let second = rx.recv().await.unwrap();
+                let code = cell::engine::compile_component(&first.engine, &first.bytecode).unwrap();
+                assert!(first.result_tx.send(Ok(code.clone())).is_ok());
+                assert!(second.result_tx.send(Ok(code)).is_ok());
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (a, b, ()) = tokio::join!(load(), load(), compile);
+                let cached = load().await;
+                let id = |executor: &executor::Client| executor.client.hook.get_ptr();
+                assert_eq!(id(&a), id(&b));
+                assert_eq!(id(&a), id(&cached));
+            })
+            .await
+            .unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn concurrent_loads_share_code_but_keep_owner_and_fuel() {
     tokio::task::LocalSet::new()
         .run_until(async {

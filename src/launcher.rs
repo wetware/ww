@@ -415,10 +415,16 @@ impl RuntimeImpl {
         )
         .await?;
         let _current = current_epoch(&self.guard)?;
-        let client = self.make_executor(bytecode, component);
-        if matches!(self.cache_policy, CachePolicy::Shared) {
-            self.executor_cache.borrow_mut().insert(key, client.clone());
-        }
+        // Another load on this grant may have published while we awaited compilation.
+        let client = match self.cache_policy {
+            CachePolicy::Shared => self
+                .executor_cache
+                .borrow_mut()
+                .entry(key)
+                .or_insert_with(|| self.make_executor(bytecode, component))
+                .clone(),
+            CachePolicy::Isolated => self.make_executor(bytecode, component),
+        };
         Ok((key, client))
     }
 }

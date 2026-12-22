@@ -368,6 +368,7 @@ jobs:
         for case_name in \
           launcher::content_tests::verified_content_preserves_identity_and_pipeline_outcomes \
           launcher::ownership_tests::content::concurrent_loads_share_code_but_keep_owner_and_fuel \
+          launcher::ownership_tests::content::overlapping_cold_loads_publish_one_executor_per_shared_grant \
           launcher::ownership_tests::content::retirement_cancels_compilation_wait_and_breaks_pipeline \
           launcher::ownership_tests::content::cancellation_and_retirement_release_retrieval_permits \
           image::selection::tests::executable_directory_and_absence_require_verified_edges \
