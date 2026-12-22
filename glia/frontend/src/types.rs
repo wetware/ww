@@ -1,6 +1,8 @@
 //! Finite first-command types. A transaction refines a shared graph.
 //! Commit checks all pending effects before publishing either kind of refinement.
 mod effects;
+#[cfg(test)]
+mod preparation_tests;
 mod schemes;
 use effects::EffectRow;
 pub use effects::{
@@ -213,7 +215,7 @@ impl Graph {
         }
     }
 
-    /// Inspect a committed type without opening a new transaction.
+    /// Inspect a type through a committed or prepared graph.
     pub fn resolve(&self, ty: Ty, work: &mut u32) -> Result<(Ty, Shape), Error> {
         self.find(ty, work).map(|(root, node)| (root, node.shape))
     }
@@ -285,6 +287,30 @@ pub struct Transaction<'a> {
     visits: Vec<(Ty, bool)>,
 }
 
+/// Keeps the graph exclusively borrowed and rollback armed until start.
+/// Admission output cannot borrow the tentative graph or its work counter.
+#[must_use = "dropping preparation rolls back the transaction"]
+pub(crate) struct Prepared<'a, T> {
+    tx: Transaction<'a>,
+    admitted: T,
+}
+
+impl<T> Prepared<'_, T> {
+    /// Call after the final cancellation check and all fallible reservations.
+    /// A later evaluation failure cannot undo shared refinements. Publishing
+    /// a name with its value is a separate step after successful evaluation.
+    pub(crate) fn begin_evaluation(mut self) -> T {
+        let tx = &mut self.tx;
+        tx.trail.clear();
+        tx.start = tx.graph.nodes.len();
+        tx.equalities = tx.graph.constraints.len();
+        tx.rows = tx.graph.rows.len();
+        tx.labels = tx.graph.labels.len();
+        tx.schemes = tx.graph.schemes.mark();
+        self.admitted
+    }
+}
+
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         for undo in self.trail.drain(..).rev() {
@@ -308,7 +334,7 @@ pub(crate) fn push<T>(v: &mut Vec<T>, item: T) -> Result<(), Error> {
     Ok(())
 }
 
-impl Transaction<'_> {
+impl<'a> Transaction<'a> {
     /// Stamp declaration identities created by the source checker.
     pub(crate) fn birth(&self) -> u32 {
         self.birth
@@ -323,8 +349,19 @@ impl Transaction<'_> {
     }
 
     /// Check the same obligations as commit, then discard the refinements.
-    pub fn probe(mut self) -> Result<(), Error> {
-        self.validate()
+    pub fn probe(self) -> Result<(), Error> {
+        self.prepare(|_, _| Ok(())).map(drop)
+    }
+
+    /// Validate once before bounded, read-only admission. An error from
+    /// either phase drops the transaction without refunding spent work.
+    pub(crate) fn prepare<T, E: From<Error>>(
+        mut self,
+        admit: impl FnOnce(&Graph, &mut u32) -> Result<T, E>,
+    ) -> Result<Prepared<'a, T>, E> {
+        self.validate()?;
+        let admitted = admit(self.graph, self.work)?;
+        Ok(Prepared { tx: self, admitted })
     }
 
     fn validate(&mut self) -> Result<(), Error> {
@@ -343,15 +380,8 @@ impl Transaction<'_> {
     }
 
     /// An ignored failure still aborts the whole batch.
-    pub fn commit(mut self) -> Result<(), Error> {
-        self.validate()?;
-        self.trail.clear();
-        self.start = self.graph.nodes.len();
-        self.equalities = self.graph.constraints.len();
-        self.rows = self.graph.rows.len();
-        self.labels = self.graph.labels.len();
-        self.schemes = self.graph.schemes.mark();
-        Ok(())
+    pub fn commit(self) -> Result<(), Error> {
+        self.prepare(|_, _| Ok(())).map(Prepared::begin_evaluation)
     }
 
     fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
