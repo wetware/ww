@@ -29,19 +29,36 @@ pub struct UnixFsExecutable {
     pub file: Cid,
 }
 
+/// Return a local command path without opening it. Reserved addresses and
+/// bare CIDs use the same grammar as `resolve_component`.
+pub fn local_path(source: &str) -> Result<Option<PathBuf>> {
+    match classify_resource(source)? {
+        MountSource::Local => expand_local(source).map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn expand_local(source: &str) -> Result<PathBuf> {
+    if source == "~" || source.starts_with("~/") {
+        Ok(dirs::home_dir()
+            .context("home directory is unavailable for ~ source")?
+            .join(source[1..].trim_start_matches('/')))
+    } else {
+        Ok(PathBuf::from(source))
+    }
+}
+
+/// Read a classified local component once with the regular-file and size checks.
+pub async fn read_local_component(path: PathBuf) -> Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || read_local(&path)).await?
+}
+
 /// Read a local or UnixFS executable. Freeze IPNS once before inspecting the
 /// immutable path. When that path is a directory, select its immediate entry.
 pub async fn resolve_component(source: &str, client: &BootClient) -> Result<ResolvedComponent> {
     let (root, mut components) = match classify_resource(source)? {
         MountSource::Local => {
-            let path = if source == "~" || source.starts_with("~/") {
-                dirs::home_dir()
-                    .context("home directory is unavailable for ~ source")?
-                    .join(source[1..].trim_start_matches('/'))
-            } else {
-                PathBuf::from(source)
-            };
-            let bytes = tokio::task::spawn_blocking(move || read_local(&path)).await??;
+            let bytes = read_local_component(expand_local(source)?).await?;
             return Ok(ResolvedComponent {
                 bytes,
                 unixfs: None,
