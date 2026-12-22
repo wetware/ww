@@ -12,7 +12,7 @@ use futures::StreamExt;
 use libp2p::kad;
 use libp2p::kad::store::RecordStore;
 use libp2p::swarm::dial_opts::DialOpts;
-use libp2p::swarm::SwarmEvent;
+use libp2p::swarm::{ConnectionId, SwarmEvent};
 use libp2p::{Multiaddr, PeerId, SwarmBuilder};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -59,6 +59,9 @@ enum DhtSource {
 /// Compound key for pending query maps.  Prevents collision between QueryId
 /// values from the two independent `kad::Behaviour` instances.
 type DhtQueryKey = (DhtSource, kad::QueryId);
+
+/// Outstanding address queries mapped to the target peer and owning Finder request.
+type PendingPeerRouting = HashMap<DhtQueryKey, (PeerId, u64)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NatTransition {
@@ -120,7 +123,6 @@ impl NatPolicyState {
 struct NatTransitionActions {
     set_status: NatReachability,
     kad_mode: kad::Mode,
-    try_reserve_relay: bool,
 }
 
 fn actions_for_nat_transition(transition: NatTransition) -> NatTransitionActions {
@@ -128,12 +130,10 @@ fn actions_for_nat_transition(transition: NatTransition) -> NatTransitionActions
         NatReachability::Public => NatTransitionActions {
             set_status: NatReachability::Public,
             kad_mode: kad::Mode::Server,
-            try_reserve_relay: false,
         },
         NatReachability::Private => NatTransitionActions {
             set_status: NatReachability::Private,
             kad_mode: kad::Mode::Client,
-            try_reserve_relay: true,
         },
         NatReachability::Unknown => NatTransitionActions {
             set_status: NatReachability::Unknown,
@@ -142,7 +142,6 @@ fn actions_for_nat_transition(transition: NatTransition) -> NatTransitionActions
             } else {
                 kad::Mode::Server
             },
-            try_reserve_relay: false,
         },
     }
 }
@@ -460,6 +459,82 @@ fn is_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+#[cfg(test)]
+mod delayed_dial_tests;
+#[cfg(test)]
+mod listener_tests;
+
+mod peer_store;
+mod relays;
+mod scoped_tcp;
+mod streams;
+
+async fn reconcile_listener_event<B: libp2p::swarm::NetworkBehaviour>(
+    swarm: &mut libp2p::Swarm<B>,
+    network_state: &NetworkState,
+    logs: &mut crate::logging::SwarmListeners,
+    behaviour_confirmed: &mut HashSet<Multiaddr>,
+    event: SwarmEvent<B::ToSwarm>,
+) {
+    match event {
+        SwarmEvent::NewListenAddr {
+            listener_id,
+            address,
+        } => {
+            let is_new = network_state.add_listen_addr(address.to_vec()).await;
+            logs.added(listener_id, &address, is_new);
+            if is_new {
+                if is_unspecified_addr(&address) {
+                    tracing::debug!(%address, "Skipping unspecified listen address");
+                } else {
+                    tracing::debug!(%address, "Promoting listen address to external");
+                    swarm.add_external_address(address);
+                }
+            }
+        }
+        SwarmEvent::ExpiredListenAddr {
+            listener_id,
+            address,
+        } => {
+            logs.expired(listener_id, &address);
+            remove_if_unowned(swarm, network_state, behaviour_confirmed, &address).await;
+        }
+        SwarmEvent::ListenerClosed { addresses, .. } => {
+            for address in addresses {
+                remove_if_unowned(swarm, network_state, behaviour_confirmed, &address).await;
+            }
+        }
+        // Only behaviour actions produce these SwarmEvents. Direct Host calls
+        // broadcast to behaviours but do not feed back into this set.
+        SwarmEvent::ExternalAddrConfirmed { address } => {
+            behaviour_confirmed.insert(address);
+        }
+        SwarmEvent::ExternalAddrExpired { address } => {
+            behaviour_confirmed.remove(&address);
+        }
+        _ => {}
+    }
+}
+
+async fn remove_if_unowned<B: libp2p::swarm::NetworkBehaviour>(
+    swarm: &mut libp2p::Swarm<B>,
+    network_state: &NetworkState,
+    behaviour_confirmed: &HashSet<Multiaddr>,
+    address: &Multiaddr,
+) {
+    // Swarm removes the expiring address or closed listener before delivering
+    // the event. Any exact match now belongs to another listener.
+    if swarm.listeners().any(|remaining| remaining == address) {
+        return;
+    }
+    if network_state.remove_listen_addr(address.as_ref()).await
+        && !is_unspecified_addr(address)
+        && !behaviour_confirmed.contains(address)
+    {
+        swarm.remove_external_address(address);
+    }
+}
+
 /// Returns true if the multiaddr contains an unspecified IP (0.0.0.0 or ::).
 /// These should not be promoted as external addresses.
 fn is_unspecified_addr(addr: &Multiaddr) -> bool {
@@ -490,12 +565,17 @@ pub struct KuboBootstrapInfo {
 }
 
 pub use rpc::SwarmCommand;
+pub use streams::Streams;
 
 /// Network behavior for Wetware hosts.
 #[derive(libp2p::swarm::NetworkBehaviour)]
 pub struct Behaviour {
     pub identify: libp2p::identify::Behaviour,
-    pub stream: libp2p_stream::Behaviour,
+    /// The derive checks admission in field order. Check limits before
+    /// Streams takes queued requests for the peer. Dropping a rejected
+    /// stream handler would otherwise drain an independent ordinary open.
+    pub connection_limits: libp2p::connection_limits::Behaviour,
+    pub stream: Streams,
     /// WAN Kademlia DHT client (Amino protocol `/ipfs/kad/1.0.0`).
     /// Runs in client mode initially.  Promoted to server when AutoNAT confirms
     /// public reachability.
@@ -509,9 +589,6 @@ pub struct Behaviour {
     pub relay_client: libp2p::relay::client::Behaviour,
     /// DCUtR -- upgrades relayed connections to direct via hole-punching.
     pub dcutr: libp2p::dcutr::Behaviour,
-    /// Caps concurrent dials/connections to relieve QUIC TLS handshake load
-    /// on the single-threaded swarm task (Ed25519 verification is the hotspot).
-    pub connection_limits: libp2p::connection_limits::Behaviour,
 }
 
 /// Host-side P2P networking subsystem.
@@ -519,6 +596,7 @@ pub struct Net {
     swarm: libp2p::swarm::Swarm<Behaviour>,
     local_peer_id: PeerId,
     stream_control: libp2p_stream::Control,
+    listener_logs: crate::logging::SwarmListeners,
 }
 
 impl Net {
@@ -541,7 +619,7 @@ impl Net {
     ) -> Result<Self> {
         let peer_id = keypair.public().to_peer_id();
 
-        let stream_behaviour = libp2p_stream::Behaviour::new();
+        let stream_behaviour = Streams::default();
         let stream_control = stream_behaviour.new_control();
 
         // PeerID-derived jitter for the WAN periodic bootstrap interval.
@@ -639,14 +717,14 @@ impl Net {
             libp2p::identify::Config::new("wetware/0.1.0".to_string(), keypair.public());
         let local_peer_id = peer_id;
 
+        let tcp = scoped_tcp::transport(
+            stream_behaviour.dispatch.clone(),
+            libp2p::noise::Config::new(&keypair)?,
+        );
         let mut swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
-            .with_tcp(
-                Default::default(),
-                libp2p::noise::Config::new,
-                libp2p::yamux::Config::default,
-            )?
             .with_quic()
+            .with_other_transport(|_| tcp)?
             .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)?
             .with_behaviour(|_keypair, relay_client| {
                 let conn_limits = libp2p::connection_limits::ConnectionLimits::default()
@@ -656,13 +734,13 @@ impl Net {
                     .with_max_established_outgoing(Some(64));
                 Ok(Behaviour {
                     identify: libp2p::identify::Behaviour::new(identify_config),
+                    connection_limits: libp2p::connection_limits::Behaviour::new(conn_limits),
                     stream: stream_behaviour,
                     kad: kad_wan,
                     kad_lan,
                     autonat_v2: libp2p::autonat::v2::client::Behaviour::default(),
                     relay_client,
                     dcutr: libp2p::dcutr::Behaviour::new(local_peer_id),
-                    connection_limits: libp2p::connection_limits::Behaviour::new(conn_limits),
                 })
             })?
             .with_swarm_config(|c: libp2p::swarm::Config| {
@@ -675,16 +753,19 @@ impl Net {
         // intentional: if the user asked for IPv6 or QUIC and the OS can't
         // provide it, they should fix the config (host OS or --listen) rather
         // than discover the silent degradation later.
+        let mut listener_logs = crate::logging::SwarmListeners::default();
         for addr in &listen {
-            swarm
+            let id = swarm
                 .listen_on(addr.clone())
                 .with_context(|| format!("listen on {addr}"))?;
+            listener_logs.registered(id, addr);
         }
 
         Ok(Self {
             swarm,
             local_peer_id: peer_id,
             stream_control,
+            listener_logs,
         })
     }
 
@@ -702,8 +783,11 @@ impl Net {
         mut cmd_rx: mpsc::Receiver<SwarmCommand>,
     ) -> Result<()> {
         let mut connected_peers: HashSet<PeerId> = HashSet::new();
-        let mut pending_connects: HashMap<PeerId, Vec<oneshot::Sender<Result<(), String>>>> =
-            HashMap::new();
+        struct PendingConnect {
+            peer: PeerId,
+            reply: oneshot::Sender<Result<(), String>>,
+        }
+        let mut pending_connects = HashMap::<ConnectionId, PendingConnect>::new();
 
         // --- Dual DHT pending query maps (compound-keyed) ---
 
@@ -722,25 +806,15 @@ impl Net {
         // Compound (source, query_id) → logical request_id for find_providers.
         let mut find_query_to_req: HashMap<DhtQueryKey, u64> = HashMap::new();
 
-        // Peer address book populated from swarm events and peer routing results.
-        let mut peer_addr_book: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
-        // Pending peer routing (RoutedHost-style): compound key → (target PeerId, owning request ID).
-        let mut pending_peer_routing: HashMap<DhtQueryKey, (PeerId, Option<u64>)> = HashMap::new();
-        // Peers already routed, scoped per logical find request.
-        let mut routed_peers: HashMap<u64, HashSet<PeerId>> = HashMap::new();
+        let mut pending_peer_routing = PendingPeerRouting::new();
+
+        // AutoNAT and relay confirmations share the swarm's external set with
+        // Host promotions. Listener loss must not revoke their confirmations.
+        let mut behaviour_confirmed = HashSet::new();
 
         // --- NAT traversal state ---
         let mut nat_policy = NatPolicyState::new();
-        let mut active_relay_reservations: usize = 0;
-        let mut inflight_relay_requests: usize = 0;
-        // Relay reservation attempts not yet confirmed by ReservationReqAccepted.
-        // Keyed by relay peer id so we can unwind inflight counters on terminal
-        // failures (e.g. outgoing dial error / connection close before accept).
-        let mut pending_relay_attempts: HashMap<PeerId, usize> = HashMap::new();
-        // Relay-capable peers discovered via Identify but not yet reserved.
-        let mut relay_candidates: Vec<(PeerId, Multiaddr)> = Vec::new();
-        // Peers already seen as relay candidates (dedup).
-        let mut seen_relay_peers: HashSet<PeerId> = HashSet::new();
+        let mut relays = relays::Relays::default();
 
         // Local UDS admin discovery has been removed. Runtime discovery now
         // relies on libp2p mechanisms and direct multiaddr dialing paths.
@@ -790,7 +864,6 @@ impl Net {
                         &mut find_query_to_req,
                         &mut pending_finds,
                         &mut pending_peer_routing,
-                        &mut routed_peers,
                     );
                 }
                 delivery = find_delivery => {
@@ -816,7 +889,6 @@ impl Net {
                             &mut find_query_to_req,
                             &mut pending_finds,
                             &mut pending_peer_routing,
-                            &mut routed_peers,
                         );
                     } else if find_request_work_complete(
                         request_id,
@@ -824,54 +896,39 @@ impl Net {
                         &pending_peer_routing,
                     ) {
                         pending_finds.remove(&request_id);
-                        routed_peers.remove(&request_id);
                     }
                 }
+                relay = relays.next(nat_policy.status()) => {
+                    relay.reserve(&mut self.swarm);
+                }
                 event = self.swarm.select_next_some() => {
+                    relays.on_event(&event);
                     match event {
-                        SwarmEvent::NewListenAddr { address, .. } => {
-                            if !is_unspecified_addr(&address) {
-                                tracing::debug!(%address, "Promoting listen address to external");
-                                self.swarm.add_external_address(address.clone());
-                            } else {
-                                tracing::debug!(%address, "Skipping unspecified listen address");
-                            }
-                            if network_state.add_listen_addr(address.to_vec()).await {
-                                crate::logging::BoundListener::Swarm(&address).log();
-                            }
+                        event @ (SwarmEvent::NewListenAddr { .. }
+                            | SwarmEvent::ExpiredListenAddr { .. }
+                            | SwarmEvent::ListenerClosed { .. }
+                            | SwarmEvent::ExternalAddrConfirmed { .. }
+                            | SwarmEvent::ExternalAddrExpired { .. }) => {
+                            reconcile_listener_event(
+                                &mut self.swarm,
+                                &network_state,
+                                &mut self.listener_logs,
+                                &mut behaviour_confirmed,
+                                event,
+                            ).await;
                         }
-                        SwarmEvent::ExpiredListenAddr { address, .. } => {
-                            self.swarm.remove_external_address(&address);
-                            network_state.remove_listen_addr(&address.to_vec()).await;
-                            // Track relay reservation expiry.
-                            if is_circuit_addr(&address) {
-                                active_relay_reservations =
-                                    active_relay_reservations.saturating_sub(1);
-                                tracing::info!(
-                                    %address,
-                                    active = active_relay_reservations,
-                                    "Relay reservation expired"
-                                );
-                                // Try to replace the expired reservation.
-                                try_reserve_relay(
-                                    &mut relay_candidates,
-                                    &mut active_relay_reservations,
-                                    &mut inflight_relay_requests,
-                                    &mut pending_relay_attempts,
-                                    &mut self.swarm,
-                                );
-                            }
-                        }
-                        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                        SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                             connected_peers.insert(peer_id);
                             network_state
                                 .set_connected_peer_count(connected_peers.len())
                                 .await;
 
-                            if let Some(senders) = pending_connects.remove(&peer_id) {
-                                for sender in senders {
-                                    let _ = sender.send(Ok(()));
-                                }
+                            // A peer can still connect back while our dial is pending.
+                            // Outbound attempts, including scoped ones, have their own IDs.
+                            for (_, request) in pending_connects.extract_if(|id, request| {
+                                *id == connection_id || (endpoint.is_listener() && request.peer == peer_id)
+                            }) {
+                                let _ = request.reply.send(Ok(()));
                             }
                         }
                         SwarmEvent::ConnectionClosed {
@@ -885,31 +942,24 @@ impl Net {
                             network_state
                                 .set_connected_peer_count(connected_peers.len())
                                 .await;
-                            clear_pending_relay_attempts(
-                                peer_id,
-                                &mut inflight_relay_requests,
-                                &mut pending_relay_attempts,
-                            );
                         }
                         SwarmEvent::OutgoingConnectionError {
-                            peer_id: Some(peer_id),
-                            error,
-                            ..
+                            connection_id, error, ..
                         } => {
-                            if let Some(senders) = pending_connects.remove(&peer_id) {
-                                for sender in senders {
-                                    let _ = sender.send(Err(error.to_string()));
-                                }
+                            // Continue polling even after a late upgrade was denied.
+                            // The pool processes its dropped muxer on a subsequent poll.
+                            if let Some(request) = pending_connects.remove(&connection_id) {
+                                let _ = request.reply.send(Err(error.to_string()));
                             }
-                            clear_pending_relay_attempts(
-                                peer_id,
-                                &mut inflight_relay_requests,
-                                &mut pending_relay_attempts,
-                            );
                         }
-                        // Classify new peer addresses into the correct DHT.
+                        SwarmEvent::Behaviour(BehaviourEvent::Identify(
+                            libp2p::identify::Event::Received { peer_id, info, .. },
+                        )) => {
+                            self.swarm.behaviour_mut().stream.store_mut()
+                                .identify(peer_id, &info.listen_addrs);
+                        }
+                        // Generic reports seed Kad but cannot refresh source evidence.
                         SwarmEvent::NewExternalAddrOfPeer { peer_id, address } => {
-                            peer_addr_book.entry(peer_id).or_default().push(address.clone());
                             if is_lan_addr(&address) {
                                 self.swarm.behaviour_mut().kad_lan.add_address(&peer_id, address);
                             } else {
@@ -926,8 +976,7 @@ impl Net {
                                 &mut pending_provides, &mut provide_query_to_req,
                                 &mut pending_provider_claims, &mut provider_ownership,
                                 &mut pending_finds, &mut find_query_to_req,
-                                &mut peer_addr_book, &mut pending_peer_routing,
-                                &mut routed_peers,
+                                &mut pending_peer_routing,
                             );
                             if step.last {
                                 let cleanup = cleanup_query(
@@ -935,7 +984,7 @@ impl Net {
                                     &mut provide_query_to_req, &mut pending_provides,
                                     &mut pending_provider_claims,
                                     &mut find_query_to_req, &mut pending_finds,
-                                    &mut pending_peer_routing, &mut routed_peers,
+                                    &mut pending_peer_routing,
                                 );
                                 if let Some(outcome) = cleanup.provide {
                                     apply_provide_outcome(
@@ -951,7 +1000,6 @@ impl Net {
                                         &mut find_query_to_req,
                                         &mut pending_finds,
                                         &mut pending_peer_routing,
-                                        &mut routed_peers,
                                     );
                                 }
                             }
@@ -969,8 +1017,7 @@ impl Net {
                                 &mut pending_provides, &mut provide_query_to_req,
                                 &mut pending_provider_claims, &mut provider_ownership,
                                 &mut pending_finds, &mut find_query_to_req,
-                                &mut peer_addr_book, &mut pending_peer_routing,
-                                &mut routed_peers,
+                                &mut pending_peer_routing,
                             );
                             if step.last {
                                 let cleanup = cleanup_query(
@@ -978,7 +1025,7 @@ impl Net {
                                     &mut provide_query_to_req, &mut pending_provides,
                                     &mut pending_provider_claims,
                                     &mut find_query_to_req, &mut pending_finds,
-                                    &mut pending_peer_routing, &mut routed_peers,
+                                    &mut pending_peer_routing,
                                 );
                                 if let Some(outcome) = cleanup.provide {
                                     apply_provide_outcome(
@@ -994,7 +1041,6 @@ impl Net {
                                         &mut find_query_to_req,
                                         &mut pending_finds,
                                         &mut pending_peer_routing,
-                                        &mut routed_peers,
                                     );
                                 }
                             }
@@ -1002,22 +1048,6 @@ impl Net {
                         SwarmEvent::Behaviour(BehaviourEvent::KadLan(ref ev)) => {
                             tracing::debug!("LAN Kad event: {ev:?}");
                         }
-                        // --- Identify: relay discovery ---
-                        SwarmEvent::Behaviour(BehaviourEvent::Identify(
-                            libp2p::identify::Event::Received { peer_id, info, .. },
-                        )) => {
-                            handle_identify_received(
-                                peer_id, &info,
-                                nat_policy.status(),
-                                &mut active_relay_reservations,
-                                &mut inflight_relay_requests,
-                                &mut pending_relay_attempts,
-                                &mut relay_candidates,
-                                &mut seen_relay_peers,
-                                &mut self.swarm,
-                            );
-                        }
-                        SwarmEvent::Behaviour(BehaviourEvent::Identify(_)) => {}
                         // --- AutoNAT v2: supplementary probes ---
                         SwarmEvent::Behaviour(BehaviourEvent::AutonatV2(ev)) => {
                             let success = ev.result.is_ok();
@@ -1047,41 +1077,9 @@ impl Net {
                                 );
                                 network_state.set_nat_status(actions.set_status).await;
                                 self.swarm.behaviour_mut().kad.set_mode(Some(actions.kad_mode));
-                                if actions.try_reserve_relay {
-                                    try_reserve_relay(
-                                        &mut relay_candidates,
-                                        &mut active_relay_reservations,
-                                        &mut inflight_relay_requests,
-                                        &mut pending_relay_attempts,
-                                        &mut self.swarm,
-                                    );
-                                }
                             }
                         }
                         // --- Relay client ---
-                        SwarmEvent::Behaviour(BehaviourEvent::RelayClient(
-                            libp2p::relay::client::Event::ReservationReqAccepted {
-                                relay_peer_id,
-                                renewal,
-                                ..
-                            },
-                        )) => {
-                            clear_pending_relay_attempts(
-                                relay_peer_id,
-                                &mut inflight_relay_requests,
-                                &mut pending_relay_attempts,
-                            );
-                            if !renewal {
-                                active_relay_reservations =
-                                    active_relay_reservations.saturating_add(1);
-                            }
-                            tracing::info!(
-                                relay = %relay_peer_id,
-                                renewal,
-                                active = active_relay_reservations,
-                                "Relay reservation accepted"
-                            );
-                        }
                         SwarmEvent::Behaviour(BehaviourEvent::RelayClient(ev)) => {
                             tracing::debug!("Relay client event: {ev:?}");
                         }
@@ -1116,10 +1114,14 @@ impl Net {
                                 let _ = reply.send(Ok(()));
                                 continue;
                             }
-                            let dial = DialOpts::peer_id(peer_id).addresses(addrs).build();
+                            let dial = DialOpts::peer_id(peer_id)
+                                .condition(self.swarm.behaviour().stream.ordinary_condition(peer_id))
+                                .addresses(addrs)
+                                .build();
+                            let id = dial.connection_id();
                             match self.swarm.dial(dial) {
                                 Ok(()) => {
-                                    pending_connects.entry(peer_id).or_default().push(reply);
+                                    pending_connects.insert(id, PendingConnect { peer: peer_id, reply });
                                 }
                                 Err(e) => {
                                     let _ = reply.send(Err(e.to_string()));
@@ -1269,7 +1271,6 @@ impl Net {
                                 limit: find_provider_limit(count),
                                 delivered: 0,
                             });
-                            routed_peers.insert(request.0, HashSet::new());
                         }
                         None => {
                             break;
@@ -1360,8 +1361,7 @@ fn cancel_find_request(
     swarm: &mut libp2p::swarm::Swarm<Behaviour>,
     find_query_to_req: &mut HashMap<DhtQueryKey, u64>,
     pending_finds: &mut HashMap<u64, FindRequest>,
-    pending_peer_routing: &mut HashMap<DhtQueryKey, (PeerId, Option<u64>)>,
-    routed_peers: &mut HashMap<u64, HashSet<PeerId>>,
+    pending_peer_routing: &mut PendingPeerRouting,
 ) {
     let provider_queries: Vec<DhtQueryKey> = find_query_to_req
         .iter()
@@ -1374,7 +1374,7 @@ fn cancel_find_request(
 
     let route_queries: Vec<DhtQueryKey> = pending_peer_routing
         .iter()
-        .filter_map(|(query, (_, owner))| (*owner == Some(request_id)).then_some(*query))
+        .filter_map(|(query, (_, owner))| (*owner == request_id).then_some(*query))
         .collect();
     for (source, query) in route_queries {
         pending_peer_routing.remove(&(source, query));
@@ -1382,7 +1382,6 @@ fn cancel_find_request(
     }
 
     pending_finds.remove(&request_id);
-    routed_peers.remove(&request_id);
 }
 
 fn finish_find_provider_queries(
@@ -1407,14 +1406,14 @@ fn finish_find_provider_queries(
 fn find_request_work_complete(
     request_id: u64,
     pending_finds: &HashMap<u64, FindRequest>,
-    pending_peer_routing: &HashMap<DhtQueryKey, (PeerId, Option<u64>)>,
+    pending_peer_routing: &PendingPeerRouting,
 ) -> bool {
     pending_finds
         .get(&request_id)
         .is_some_and(|request| request.remaining == 0 && request.pending.is_empty())
         && !pending_peer_routing
             .values()
-            .any(|(_, owner)| *owner == Some(request_id))
+            .any(|(_, owner)| *owner == request_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1430,9 +1429,7 @@ fn handle_kad_event(
     provider_ownership: &mut ProviderOwnership,
     pending_finds: &mut HashMap<u64, FindRequest>,
     find_query_to_req: &mut HashMap<DhtQueryKey, u64>,
-    peer_addr_book: &mut HashMap<PeerId, Vec<Multiaddr>>,
-    pending_peer_routing: &mut HashMap<DhtQueryKey, (PeerId, Option<u64>)>,
-    routed_peers: &mut HashMap<u64, HashSet<PeerId>>,
+    pending_peer_routing: &mut PendingPeerRouting,
 ) {
     let key = (source, id);
     let mut cancel_find = None;
@@ -1500,12 +1497,7 @@ fn handle_kad_event(
                             continue;
                         }
 
-                        let addrs: Vec<Multiaddr> =
-                            peer_addr_book.get(provider).cloned().unwrap_or_default();
-
-                        for addr in &addrs {
-                            swarm.add_peer_address(*provider, addr.clone());
-                        }
+                        let addrs = swarm.behaviour().stream.candidates(provider);
 
                         if !addrs.is_empty() {
                             tracing::debug!(
@@ -1525,10 +1517,10 @@ fn handle_kad_event(
                             let beh = swarm.behaviour_mut();
                             let wan_qid = beh.kad.get_closest_peers(*provider);
                             pending_peer_routing
-                                .insert((DhtSource::Wan, wan_qid), (*provider, Some(req_id)));
+                                .insert((DhtSource::Wan, wan_qid), (*provider, req_id));
                             let lan_qid = beh.kad_lan.get_closest_peers(*provider);
                             pending_peer_routing
-                                .insert((DhtSource::Lan, lan_qid), (*provider, Some(req_id)));
+                                .insert((DhtSource::Lan, lan_qid), (*provider, req_id));
                         }
 
                         if find_req.selection_complete() {
@@ -1552,13 +1544,7 @@ fn handle_kad_event(
             tracing::warn!(dht = label, "Kad find_providers FAILED: {e:?}");
         }
         kad::QueryResult::GetClosestPeers(Ok(kad::GetClosestPeersOk { ref peers, .. })) => {
-            if let Some((target, owner_req)) = pending_peer_routing.remove(&key) {
-                // Mark peer as routed only in the owning request's set.
-                if let Some(req_id) = owner_req {
-                    if let Some(routed) = routed_peers.get_mut(&req_id) {
-                        routed.insert(target);
-                    }
-                }
+            if let Some((target, req_id)) = pending_peer_routing.remove(&key) {
                 if let Some(info) = peers.iter().find(|p| p.peer_id == target) {
                     tracing::debug!(
                         dht = label,
@@ -1566,19 +1552,13 @@ fn handle_kad_event(
                         addr_count = info.addrs.len(),
                         "Peer routing resolved addresses"
                     );
-                    for addr in &info.addrs {
-                        swarm.add_peer_address(target, addr.clone());
-                    }
-                    peer_addr_book
-                        .entry(target)
-                        .or_default()
-                        .extend(info.addrs.iter().cloned());
+                    let stream = &mut swarm.behaviour_mut().stream;
+                    stream.store_mut().routed(target, source, &info.addrs);
                     // Deliver the now-addressable provider to the owning find request.
-                    if let Some(req_id) = owner_req {
-                        if let Some(find_req) = pending_finds.get_mut(&req_id) {
-                            if !info.addrs.is_empty() {
-                                find_req.queue_resolved_provider(target, &info.addrs);
-                            }
+                    if let Some(find_req) = pending_finds.get_mut(&req_id) {
+                        let addrs = stream.candidates(&target);
+                        if !addrs.is_empty() {
+                            find_req.queue_resolved_provider(target, &addrs);
                         }
                     }
                 } else {
@@ -1589,25 +1569,16 @@ fn handle_kad_event(
                         "Peer routing: target not found in closest peers"
                     );
                 }
-                if let Some(req_id) = owner_req {
-                    if find_request_work_complete(req_id, pending_finds, pending_peer_routing) {
-                        cancel_find = Some(req_id);
-                    }
+                if find_request_work_complete(req_id, pending_finds, pending_peer_routing) {
+                    cancel_find = Some(req_id);
                 }
             }
         }
         kad::QueryResult::GetClosestPeers(Err(ref e)) => {
-            if let Some((target, owner_req)) = pending_peer_routing.remove(&key) {
-                if let Some(req_id) = owner_req {
-                    if let Some(routed) = routed_peers.get_mut(&req_id) {
-                        routed.insert(target);
-                    }
-                }
+            if let Some((target, req_id)) = pending_peer_routing.remove(&key) {
                 tracing::warn!(dht = label, peer = %target, "Peer routing query failed: {e:?}");
-                if let Some(req_id) = owner_req {
-                    if find_request_work_complete(req_id, pending_finds, pending_peer_routing) {
-                        cancel_find = Some(req_id);
-                    }
+                if find_request_work_complete(req_id, pending_finds, pending_peer_routing) {
+                    cancel_find = Some(req_id);
                 }
             }
         }
@@ -1625,7 +1596,6 @@ fn handle_kad_event(
             find_query_to_req,
             pending_finds,
             pending_peer_routing,
-            routed_peers,
         );
     }
     tracing::debug!(
@@ -1655,8 +1625,7 @@ fn cleanup_query(
     pending_provider_claims: &mut HashMap<(rpc::ProviderOwnerId, Vec<u8>), u64>,
     find_query_to_req: &mut HashMap<DhtQueryKey, u64>,
     pending_finds: &mut HashMap<u64, FindRequest>,
-    pending_peer_routing: &mut HashMap<DhtQueryKey, (PeerId, Option<u64>)>,
-    routed_peers: &mut HashMap<u64, HashSet<PeerId>>,
+    pending_peer_routing: &mut PendingPeerRouting,
 ) -> QueryCleanup {
     let key = (source, id);
     let mut cleanup = QueryCleanup::default();
@@ -1682,7 +1651,6 @@ fn cleanup_query(
         if find_request_work_complete(req_id, pending_finds, pending_peer_routing) {
             // Provider discovery and its bounded address resolution are done.
             pending_finds.remove(&req_id);
-            routed_peers.remove(&req_id);
             cleanup.completed_find = Some(req_id);
         }
     }
@@ -1700,133 +1668,6 @@ fn cleanup_query(
 fn is_circuit_addr(addr: &Multiaddr) -> bool {
     use libp2p::multiaddr::Protocol;
     addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
-}
-
-/// Handle Identify Received events: discover relay-capable peers.
-#[allow(clippy::too_many_arguments)]
-fn handle_identify_received(
-    peer_id: PeerId,
-    info: &libp2p::identify::Info,
-    nat_status: NatReachability,
-    active_relay_reservations: &mut usize,
-    inflight_relay_requests: &mut usize,
-    pending_relay_attempts: &mut HashMap<PeerId, usize>,
-    relay_candidates: &mut Vec<(PeerId, Multiaddr)>,
-    seen_relay_peers: &mut HashSet<PeerId>,
-    swarm: &mut libp2p::swarm::Swarm<Behaviour>,
-) {
-    // Check if this peer can serve as a relay.
-    if !is_relay_capable(&info.protocols) {
-        return;
-    }
-
-    // Deduplicate: skip peers we've already seen.
-    if !seen_relay_peers.insert(peer_id) {
-        return;
-    }
-
-    tracing::debug!(peer = %peer_id, "Discovered relay-capable peer");
-
-    // Build the relay address from the peer's listen addresses.
-    // Pick the first non-LAN address (or any address as fallback).
-    let relay_addr = info
-        .listen_addrs
-        .iter()
-        .find(|a| !is_lan_addr(a))
-        .or_else(|| info.listen_addrs.first());
-
-    let Some(base_addr) = relay_addr else {
-        tracing::debug!(peer = %peer_id, "Relay-capable peer has no addresses");
-        return;
-    };
-
-    let circuit_addr = base_addr
-        .clone()
-        .with(libp2p::multiaddr::Protocol::P2p(peer_id))
-        .with(libp2p::multiaddr::Protocol::P2pCircuit);
-
-    // If we're known-public, just track the candidate for later.
-    if nat_status == NatReachability::Public {
-        relay_candidates.push((peer_id, circuit_addr));
-        return;
-    }
-
-    // Try to reserve if we're NATted or status is unknown.
-    // Count both active and in-flight to avoid overshooting the cap.
-    if *active_relay_reservations + *inflight_relay_requests < MAX_RELAY_RESERVATIONS {
-        request_relay_reservation(
-            peer_id,
-            circuit_addr.clone(),
-            inflight_relay_requests,
-            pending_relay_attempts,
-            swarm,
-        );
-    } else {
-        // Save for later in case a reservation expires.
-        relay_candidates.push((peer_id, circuit_addr));
-    }
-}
-
-/// Try to reserve relay slots from accumulated candidates.
-fn try_reserve_relay(
-    relay_candidates: &mut Vec<(PeerId, Multiaddr)>,
-    active_relay_reservations: &mut usize,
-    inflight_relay_requests: &mut usize,
-    pending_relay_attempts: &mut HashMap<PeerId, usize>,
-    swarm: &mut libp2p::swarm::Swarm<Behaviour>,
-) {
-    while *active_relay_reservations + *inflight_relay_requests < MAX_RELAY_RESERVATIONS {
-        let Some((peer_id, circuit_addr)) = relay_candidates.pop() else {
-            break;
-        };
-        request_relay_reservation(
-            peer_id,
-            circuit_addr,
-            inflight_relay_requests,
-            pending_relay_attempts,
-            swarm,
-        );
-    }
-}
-
-fn request_relay_reservation(
-    peer_id: PeerId,
-    circuit_addr: Multiaddr,
-    inflight_relay_requests: &mut usize,
-    pending_relay_attempts: &mut HashMap<PeerId, usize>,
-    swarm: &mut libp2p::swarm::Swarm<Behaviour>,
-) {
-    tracing::info!(
-        relay = %peer_id,
-        addr = %circuit_addr,
-        "Requesting relay reservation"
-    );
-    if let Err(e) = swarm.listen_on(circuit_addr) {
-        tracing::warn!(
-            relay = %peer_id,
-            error = %e,
-            "Failed to request relay reservation"
-        );
-    } else {
-        *inflight_relay_requests += 1;
-        *pending_relay_attempts.entry(peer_id).or_insert(0) += 1;
-    }
-}
-
-fn clear_pending_relay_attempts(
-    peer_id: PeerId,
-    inflight_relay_requests: &mut usize,
-    pending_relay_attempts: &mut HashMap<PeerId, usize>,
-) {
-    if let Some(count) = pending_relay_attempts.remove(&peer_id) {
-        *inflight_relay_requests = inflight_relay_requests.saturating_sub(count);
-        tracing::info!(
-            relay = %peer_id,
-            cleared = count,
-            inflight = *inflight_relay_requests,
-            "Cleared pending relay attempts"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -2238,8 +2079,7 @@ mod tests {
         let mut provide_query_to_req: HashMap<DhtQueryKey, u64> = HashMap::new();
         let mut pending_provides: HashMap<u64, ProvideRequest> = HashMap::new();
         let mut pending_provider_claims = HashMap::new();
-        let mut pending_peer_routing: HashMap<DhtQueryKey, (PeerId, Option<u64>)> = HashMap::new();
-        let mut routed: HashMap<u64, HashSet<PeerId>> = HashMap::new();
+        let mut pending_peer_routing = PendingPeerRouting::new();
 
         let req_id = 0u64;
         let wan_qid: kad::QueryId = unsafe { std::mem::transmute(1u64) };
@@ -2260,7 +2100,6 @@ mod tests {
                 delivered: 0,
             },
         );
-        routed.insert(req_id, HashSet::new());
 
         // WAN finishes first — channel should stay open.
         let _ = cleanup_query(
@@ -2272,7 +2111,6 @@ mod tests {
             &mut find_query_to_req,
             &mut pending_finds,
             &mut pending_peer_routing,
-            &mut routed,
         );
         assert!(pending_finds.contains_key(&req_id));
         assert!(rx.try_recv().is_err()); // not closed yet
@@ -2287,10 +2125,8 @@ mod tests {
             &mut find_query_to_req,
             &mut pending_finds,
             &mut pending_peer_routing,
-            &mut routed,
         );
         assert!(!pending_finds.contains_key(&req_id));
-        assert!(!routed.contains_key(&req_id));
         // Channel is closed now — recv returns None
         assert!(rx.try_recv().is_err());
     }
@@ -2313,10 +2149,8 @@ mod tests {
             },
         )]);
         let query: kad::QueryId = unsafe { std::mem::transmute(3u64) };
-        let mut pending_peer_routing = HashMap::from([(
-            (DhtSource::Wan, query),
-            (PeerId::random(), Some(request_id)),
-        )]);
+        let mut pending_peer_routing =
+            HashMap::from([((DhtSource::Wan, query), (PeerId::random(), request_id))]);
 
         assert!(!find_request_work_complete(
             request_id,
@@ -2526,7 +2360,6 @@ mod tests {
             NatTransitionActions {
                 set_status: NatReachability::Public,
                 kad_mode: kad::Mode::Server,
-                try_reserve_relay: false,
             }
         );
     }
@@ -2542,22 +2375,7 @@ mod tests {
             NatTransitionActions {
                 set_status: NatReachability::Private,
                 kad_mode: kad::Mode::Client,
-                try_reserve_relay: true,
             }
         );
-    }
-
-    #[test]
-    fn test_clear_pending_relay_attempts_unwinds_inflight() {
-        let peer: PeerId = "12D3KooWJ3qM19qUUj8JdT9kPEg6VZLoes6eexfUYd6Xn7SPrf8n"
-            .parse()
-            .unwrap();
-        let mut inflight = 3usize;
-        let mut pending = HashMap::new();
-        pending.insert(peer, 2usize);
-
-        clear_pending_relay_attempts(peer, &mut inflight, &mut pending);
-        assert_eq!(inflight, 1);
-        assert!(!pending.contains_key(&peer));
     }
 }

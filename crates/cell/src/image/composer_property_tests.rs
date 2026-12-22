@@ -745,6 +745,13 @@ async fn production_matches_independent_overlay_model_for_64_cases() {
             .await
             .unwrap_or_else(|error| panic!("case {case} failed to compose: {error:#}"));
         let actual = fixture.decode_semantic(&composition, composition.root);
+        let opted_in = super::compose_whiteout_layers(&fixture, &roots)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("case {case} failed with the whiteout profile: {error:#}")
+            });
+        assert_eq!(opted_in.root, composition.root, "case {case}");
+        assert_eq!(opted_in.blocks, composition.blocks, "case {case}");
 
         assert_eq!(
             actual, expected,

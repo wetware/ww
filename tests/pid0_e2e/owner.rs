@@ -1,0 +1,343 @@
+//! Personal owner policy on a pinned loopback Host, without a command grant.
+use super::*;
+use auth::SigningDomain;
+use authority::auth_capnp::signer;
+use libp2p::{swarm::DialError, StreamProtocol};
+use libp2p_stream::OpenStreamError;
+use std::cell::Cell;
+
+const LEGACY_PROTOCOL: &str = "/ww/0.1.0/terminal";
+
+// Only negative probes need a domain other than the pinned user Terminal.
+struct WrongDomainSigner {
+    key: Cell<Option<libp2p::identity::Keypair>>,
+    domain: SigningDomain,
+}
+
+impl signer::Server for WrongDomainSigner {
+    async fn sign(
+        self: capnp::capability::Rc<Self>,
+        params: signer::SignParams,
+        mut results: signer::SignResults,
+    ) -> capnp::Result<()> {
+        let params = params.get()?;
+        let key = self
+            .key
+            .take()
+            .ok_or_else(|| capnp::Error::failed("signer reused".into()))?;
+        let payload = [
+            params.get_nonce().to_be_bytes(),
+            params.get_epoch_seq().to_be_bytes(),
+        ]
+        .concat();
+        let envelope = libp2p::core::SignedEnvelope::new(
+            &key,
+            self.domain.as_str().into(),
+            self.domain.payload_type().to_vec(),
+            payload,
+        )
+        .map_err(|e| capnp::Error::failed(e.to_string()))?;
+        results.get().set_sig(&envelope.into_protobuf_encoding());
+        Ok(())
+    }
+}
+
+enum Probe {
+    Current,
+    Execute,
+    LegacyProtocol,
+    WrongDomain(SigningDomain),
+}
+
+async fn execute(runtime: authority::system_capnp::runtime::Client, pin: PeerId) -> Result<()> {
+    let wasm = wat::parse_str(include_str!("../fixtures/counted-start-component.wat"))?;
+    let mut load = runtime.load_request();
+    load.get().set_wasm(&wasm);
+    let executor = load.send().promise.await?.get()?.get_executor()?;
+    let mut limits = executor.with_limits_request();
+    limits.get().init_lifetime().set_restrict_to(1_000_000);
+    let restricted = limits.send().promise.await?.get()?.get_executor()?;
+    let cid = restricted.bytecode_cid_request().send().promise.await?;
+    ensure!(cid.get()?.get_cid()?.to_str()? == cell::routing_key::derive(&wasm).to_string());
+
+    // Give the child peer metadata only. Keep the owner session in the client.
+    let (_epoch, receiver) = watch::channel(authority::Epoch::zero());
+    let mut spawn = restricted.spawn_request();
+    spawn
+        .get()
+        .set_membrane(authority::membrane_client(receiver, pin.to_bytes()));
+    let child = spawn.send().promise.await?;
+    ensure!(rpc::CellInstanceId::from_spawn_result(child.get()?)?.is_some());
+    let process = child.get()?.get_process()?;
+    let exit = process.wait_request().send().promise.await?;
+    ensure!(exit.get()?.get_exit_code() == 0);
+    Ok(())
+}
+
+async fn probe(
+    address: Multiaddr,
+    pin: PeerId,
+    credential: &SigningKey,
+    kind: Probe,
+    presentations: &mut usize,
+) -> Result<LoginStatus> {
+    let mut swarm = client_swarm(address, pin).await?;
+    let key = ww::keys::to_libp2p(credential)?;
+    ensure!(*swarm.local_peer_id() != key.public().to_peer_id());
+    let mut control = swarm.behaviour().new_control();
+    let login = async {
+        let vat = if matches!(kind, Probe::LegacyProtocol) {
+            connect(
+                control
+                    .open_stream(pin, StreamProtocol::new(LEGACY_PROTOCOL))
+                    .await?,
+            )
+        } else {
+            terminal(&mut control, pin).await?
+        };
+        let mut request = vat.bootstrap.login_request();
+        let run_child = matches!(kind, Probe::Execute);
+        let signer = match kind {
+            Probe::Current | Probe::Execute => authority::user_terminal_signer(&pin, key),
+            Probe::LegacyProtocol => bail!("Host accepted the retired protocol"),
+            Probe::WrongDomain(domain) => capnp_rpc::new_client(WrongDomainSigner {
+                key: Cell::new(Some(key)),
+                domain,
+            }),
+        };
+        request.get().set_signer(signer);
+        // Count presentations, even if the remote Terminal never calls sign.
+        *presentations += 1;
+        let response = request.send().promise.await?;
+        let result = response.get()?;
+        let status = result.get_status()?;
+        ensure!(result.has_session() == (status == LoginStatus::Granted));
+        if status == LoginStatus::Granted {
+            let graft = result.get_session()?.graft_request().send().promise.await?;
+            let grant = graft.get()?;
+            ensure!(grant.get_peer_id()? == pin.to_bytes());
+            ensure!(!grant.has_identity() && grant.has_runtime());
+            ensure!(grant.get_extras()?.is_empty());
+            ensure!(grant.has_authority() && grant.has_stat());
+            let network = grant.get_network()?;
+            let stream = network.get_stream();
+            let vat = network.get_vat();
+            let http = network.get_http();
+            ensure!(stream.has_listener() && stream.has_dialer());
+            ensure!(vat.has_listener() && vat.has_dialer());
+            ensure!(http.has_listener() && !http.has_dialer());
+            let routing = grant.get_routing()?;
+            ensure!(routing.has_finder() && routing.has_announcer());
+            let snapshot = grant.get_stat()?.snapshot_request().send().promise.await?;
+            ensure!(!snapshot.get()?.get_stat()?.get_listen_addrs()?.is_empty());
+            if run_child {
+                execute(grant.get_runtime()?, pin).await?;
+            }
+        }
+        Ok(status)
+    };
+    tokio::select! {
+        result = login => result,
+        _ = async { while swarm.next().await.is_some() {} } => bail!("client swarm stopped"),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Case {
+    Owner,
+    BoundProof,
+    Absent,
+}
+
+async fn exercise_owner(home: &Path, port: u16, case: Case) -> Result<()> {
+    // Only the port varies in this isolated test. Neither discovery nor the
+    // admin API supplies the pin. Changing the login key cannot change it.
+    let address: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}").parse()?;
+    let path = home.join(".ww/identity");
+    let owner = ww::keys::load(path.to_str().context("identity path")?)?;
+    let pin = ww::keys::to_libp2p(&owner)?.public().to_peer_id();
+    let mut presentations = 0;
+    if case == Case::BoundProof {
+        let err = probe(
+            address.clone(),
+            pin,
+            &owner,
+            Probe::LegacyProtocol,
+            &mut presentations,
+        )
+        .await
+        .unwrap_err();
+        ensure!(
+            matches!(
+                err.downcast_ref::<OpenStreamError>(),
+                Some(OpenStreamError::UnsupportedProtocol(p)) if p.as_ref() == LEGACY_PROTOCOL
+            ),
+            "{err:#}"
+        );
+        ensure!(presentations == 0);
+
+        // Authenticate the same transport destination and present the real
+        // owner's proof for a different Host, service or legacy context.
+        let other = ww::keys::to_libp2p(&ww::keys::generate()?)?
+            .public()
+            .to_peer_id();
+        let domains = [
+            ("different Host", authority::user_terminal_domain(&other)),
+            (
+                "different service",
+                SigningDomain::new(format!(
+                    "ww-user-login/ww/0.2.0/other/peer/{}",
+                    hex::encode(pin.to_bytes())
+                )),
+            ),
+            ("legacy domain", SigningDomain::terminal_membrane()),
+        ];
+        for (description, domain) in domains {
+            let status = probe(
+                address.clone(),
+                pin,
+                &owner,
+                Probe::WrongDomain(domain),
+                &mut presentations,
+            )
+            .await?;
+            ensure!(
+                status == LoginStatus::InvalidProof,
+                "{description}: {status:?}"
+            );
+        }
+        ensure!(presentations == 3);
+        // A fresh proof for the same Host must still work on a new connection.
+        ensure!(
+            probe(address, pin, &owner, Probe::Current, &mut presentations).await?
+                == LoginStatus::Granted
+        );
+        return Ok(());
+    }
+    if case == Case::Absent {
+        cli(
+            home,
+            port,
+            &["auth", "check"],
+            Some("user Terminal unavailable"),
+        )
+        .await?;
+        let err = probe(address, pin, &owner, Probe::Current, &mut presentations)
+            .await
+            .unwrap_err();
+        ensure!(
+            matches!(
+                err.downcast_ref::<OpenStreamError>(),
+                Some(OpenStreamError::UnsupportedProtocol(_))
+            ),
+            "{err:#}"
+        );
+        ensure!(presentations == 0);
+        return Ok(());
+    }
+
+    check_cli(home, port, pin).await?;
+    let stdout = cli(home, port, &["stat"], None).await?;
+    ensure!(
+        stdout.contains(&pin.to_string())
+            && stdout.contains("Connected peers")
+            && stdout.contains(&address.to_string()),
+        "unexpected Stat output: {stdout:?}"
+    );
+
+    let unrelated = ww::keys::generate()?;
+    let other_home = tempfile::tempdir()?;
+    ww::keys::save(&unrelated, &other_home.path().join(".ww/identity"))?;
+    cli(
+        other_home.path(),
+        port,
+        &["auth", "check"],
+        Some("Host identity mismatch"),
+    )
+    .await?;
+    let wrong = ww::keys::to_libp2p(&unrelated)?.public().to_peer_id();
+    let err = probe(
+        address.clone(),
+        wrong,
+        &owner,
+        Probe::Current,
+        &mut presentations,
+    )
+    .await
+    .unwrap_err();
+    ensure!(
+        matches!(err.downcast_ref::<DialError>(), Some(DialError::WrongPeerId { obtained, .. }) if *obtained == pin),
+        "{err:#}"
+    );
+    ensure!(presentations == 0);
+    ensure!(
+        probe(
+            address.clone(),
+            pin,
+            &owner,
+            Probe::Execute,
+            &mut presentations
+        )
+        .await?
+            == LoginStatus::Granted
+    );
+    ensure!(presentations == 1);
+    ensure!(
+        probe(address, pin, &unrelated, Probe::Current, &mut presentations).await?
+            == LoginStatus::Denied
+    );
+    ensure!(presentations == 2);
+    Ok(())
+}
+
+async fn boot_owner(case: Case) -> Result<()> {
+    let _guard = e2e_lock().await;
+    let (kubo, client) = require_kubo().await;
+    let home = tempfile::tempdir()?;
+    ww::keys::save(&ww::keys::generate()?, &home.path().join(".ww/identity"))?;
+    let admin = unused_addr().await;
+    let listen = unused_addr().await;
+    let mut options = NodeOptions::installed(Some(unused_addr().await));
+    options.insecure_ephemeral = false;
+    options.listen_addr = Some(listen);
+    if case != Case::Absent {
+        let policy = Path::new("target/owner-policy.wasm")
+            .canonicalize()
+            .context("run make owner-policy")?;
+        options
+            .mounts
+            .push(format!("{}:/boot/auth.wasm", policy.display()));
+    }
+    let mut node = RunningNode::spawn(home.path(), admin, kubo, &options);
+    wait_for_ready(&client, &format!("http://{admin}/readyz"), &mut node).await;
+    tokio::time::timeout(
+        EXIT_TIMEOUT,
+        tokio::task::LocalSet::new().run_until(exercise_owner(home.path(), listen.port(), case)),
+    )
+    .await
+    .context("owner Terminal timeout")
+    .and_then(|r| r)
+    .with_context(|| node.logs())?;
+    node.close_stdin();
+    let status = node.wait(EXIT_TIMEOUT).await;
+    ensure!(status.success(), "{}", node.logs());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires make std owner-policy and Kubo"]
+async fn rust_pid0_policy_owner_same_key() -> Result<()> {
+    boot_owner(Case::Owner).await
+}
+
+#[tokio::test]
+#[ignore = "requires make std and Kubo"]
+async fn rust_pid0_policy_absent_disables_terminal() -> Result<()> {
+    boot_owner(Case::Absent).await
+}
+
+#[tokio::test]
+#[ignore = "requires make std owner-policy and Kubo"]
+async fn rust_pid0_policy_requires_bound_proof() -> Result<()> {
+    boot_owner(Case::BoundProof).await
+}

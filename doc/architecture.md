@@ -95,10 +95,14 @@ Inside `initialize`, the Rust PID0 follows this sequence:
 3. If the operator provisions a command grant, load the configured file from
    the effective FHS. Publish its image-bound `Executor` through the
    authenticated `command` vat for the configured recipient.
-4. Return `ok` after route registration.
+4. If the Host supplies `auth.register`, load `$WW_ROOT/boot/auth.wasm` and
+   spawn the policy Cell with a [separate grant](capabilities.md#stock-policy-cell).
+   Register its bootstrap export and wait for the Host's readiness handshake.
+5. Return `ok` only after all selected services initialize.
 
-During `run`, normally remain alive until the Host terminates the generation. With
-   `WW_TTY`, stdin EOF also ends PID0.
+During `run`, PID0 retains the policy `Process` and waits for its exit.
+Any policy exit or loss of the wait fails PID0. Deployment retires the
+generation. With `WW_TTY`, stdin EOF still ends PID0 normally.
 
 PID0 does not poll for stale epochs and does not re-graft. The Host owns epoch
 awareness, PID0 termination, and PID0 replacement.
@@ -181,6 +185,41 @@ Sink failure, epoch expiry, and a 30-second deadline cancel the remaining
 provider and peer-routing queries through a per-request cancellation token. The
 deadline includes swarm-command admission.
 
+Finder returns a snapshot of eligible routes from the Host's bounded peer
+store. Identify snapshots, exact LAN and WAN peer-routing results, and
+authenticated ordinary outbound connections supply independent evidence.
+A lookup does not extend an evidence deadline. Failed routes enter
+temporary backoff.
+
+When an application stream needs a new connection, the Host selects routes
+again for the requested PeerID. An explicit address list excludes additional
+Identify and Kademlia candidates for that dial. An empty list fails the dial.
+The Host allows two concurrent transport attempts per application dial.
+The pinned Swarm starts every candidate's timeout before polling the first
+transport. A second attempt lets a healthy alternative negotiate while the
+first stalls. Existing connections and Kademlia's own dials retain their
+usual behavior.
+Peer authentication grants no application capability.
+
+On Linux and macOS, `Net::dial_scoped_tcp` binds one new IPv4 socket
+to the selected interface index and source address. The Host supplies
+one destination and the expected PeerID. Binding failure ends the attempt.
+The caller must cancel the generation on interface or address replacement.
+Cancellation covers TCP, Noise, Yamux and the final admission check.
+It does not close an admitted connection. The Swarm must keep polling
+after denial to release the rejected connection.
+
+The Host tracks scoped attempts by `ConnectionId` until success or failure.
+The provisional limit is four of the Host's 16 pending outbound connections.
+The Host excludes scoped dial results from ordinary route feedback.
+Identify and Kademlia still process their own evidence independently.
+A pending scoped dial permits one independent ordinary dial for the same peer.
+A scoped failure cannot complete that dial or drain its queued streams.
+The Host does not initiate LAN discovery.
+
+The [scoped TCP qualification](scoped-tcp.md) covers overlapping Linux
+interfaces. Multi-interface qualification on macOS remains open.
+
 Each Announcer has an owner lease. Duplicate provision by one lease is
 idempotent. Multiple leases can own the same CID. The final owner release
 removes the local WAN and LAN provider records, which stops future
@@ -217,6 +256,14 @@ readiness, invalidates host-issued references, and expires route leases.
 Deployment then terminates the current PID0 while it pins, merges, and pre-warms
 the candidate root. The physical `CidTree` root remains unchanged during this
 work.
+
+PID0 exit and cancellation of supervision also retire the current generation.
+Deployment reserves the next sequence before launch. The worker and supervisor
+can each publish that sequence with `root: None` only while the retiring
+sequence is current. Pending logins cannot commit after retirement. Direct and
+delegated epoch-scoped references expire before cleanup finishes. If an update
+races with exit, the first update uses the same reserved sequence. Retirement
+alone does not start another PID0.
 
 After preparation and old-generation teardown both complete, deployment drains
 queued Source updates. A newer update discards the prepared candidate and
@@ -356,7 +403,8 @@ The image root visible to pid0 follows the FHS convention:
 
 PID0 uses explicit FHS paths for the status component and the optional command
 image. The command recipient and image path come from the Host operator.
-See [command provisioning](cli.md#ww-run).
+See [command provisioning](cli.md#ww-run). The proposed stock application path uses
+the [provisioned application launch contract](application-launch.md).
 Image layers may be merged per file. Their composition and Stem integration
 are described in [images.md](images.md); neither changes the ordinary-child
 grant rule described above.

@@ -218,9 +218,26 @@ and `Process.wait()` to observe completed cleanup.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `spawn` | `(args: List(Text), env: List(Text), membrane: Membrane, fuelPolicy: FuelPolicy, pipeStderr: Bool = false) -> (process: Process)` | Spawn a new instance with the supplied Membrane and fuel policy. |
+| `spawn` | `(args: List(Text), env: List(Text), membrane: Membrane, fuelPolicy: FuelPolicy, pipeStderr: Bool = false) -> (process: Process, instanceId: CellInstanceId)` | Spawn a new instance with the supplied Membrane and fuel policy. |
 | `bytecodeCid` | `() -> (cid: Text, supportsPipedStderr: Bool)` | Return the canonical CIDv1/raw/BLAKE3-256 identity of this Executor's WASM bytes. This identifies bytecode, not a deployment/image root, execution environment, or Process instance. |
 | `withLimits` | `(lifetime: FuelLimit, perEpoch: FuelLimit) -> (executor: Executor)` | Derive a repeatable capability for the same bytecode, subject to the parent's permitted methods and guards. |
+
+A successful `spawn` returns the owning `Process` and an independent
+`CellInstanceId`. The ID names one execution through cleanup. Copying the ID
+neither keeps the Cell alive nor grants access to it. Delegating the Executor
+or transferring the Process leaves the administrative owner unchanged.
+
+The Host samples 32 bytes from OS entropy for every execution, including
+siblings, replacement generations and launches after a Host restart. Uniqueness
+is probabilistic. If entropy is unavailable, the spawn fails. A failed or
+cancelled handoff publishes no ID. A stale ID must never resolve to a
+replacement Cell, even if the image, owner and deployment are identical.
+
+`CellInstanceId.bytes` contains exactly 32 bytes. The canonical text form is
+`ww:cell:v1:` followed by 64 lowercase hexadecimal digits. Older Executors
+omit `instanceId`. Check for presence before decoding. Absence means the ID
+is unavailable and the returned Process remains usable. Reject a present
+field with invalid bytes. Older callers can ignore the appended field.
 
 Each call to `spawn` starts one Cell with its own Store balances. The
 `scheduled` variant and an omitted policy inherit both Executor ceilings.

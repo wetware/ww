@@ -13,8 +13,9 @@
 ///
 /// # Wire format
 ///
-/// The domain string is carried over Cap'n Proto RPC as `Text` (UTF-8).
-/// Use [`SigningDomain::as_str`] to get the wire form.
+/// `Identity.signer` accepts a domain as Cap'n Proto `Text` (UTF-8).
+/// For user login, each side derives the domain independently. The
+/// `Signer.sign` challenge carries only the nonce and epoch sequence.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SigningDomain {
     domain: String,
@@ -40,7 +41,7 @@ impl SigningDomain {
         }
     }
 
-    /// Terminal login guarding a Membrane capability.
+    /// Application Terminal login guarding a Membrane capability.
     pub fn terminal_membrane() -> Self {
         Self::new("ww-terminal-membrane")
     }
