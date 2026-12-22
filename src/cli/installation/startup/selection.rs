@@ -28,6 +28,22 @@ impl Installed {
         }
     }
 
+    pub(crate) fn descriptor(&self) -> Cid {
+        self.capture.descriptor
+    }
+
+    pub(crate) fn image(&self, path: &str) -> Option<Cid> {
+        self.capture.images.get(path).copied()
+    }
+
+    pub(crate) fn signed_hash(&self, path: &str) -> Option<[u8; 32]> {
+        self.capture
+            .signed
+            .artifacts()
+            .find(|f| f.path.strip_prefix("fhs/") == Some(path))
+            .map(|f| f.sha256)
+    }
+
     pub(crate) fn trace(&self) {
         self.capture.trace();
     }
@@ -191,6 +207,7 @@ mod tests {
             sha256: Sha256::digest(p.as_bytes()).into(),
         });
         let capture = Provenance {
+            images: Default::default(),
             descriptor,
             captured: image(b"capture"),
             signed: DeploymentArtifact {

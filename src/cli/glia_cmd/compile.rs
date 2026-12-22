@@ -5,7 +5,7 @@ use anyhow::{ensure, Context, Result};
 use authority::EpochGuard;
 use cid::Cid;
 use ed25519_dalek::VerifyingKey;
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 use tokio::sync::Semaphore;
 use ww::system_capnp::{auth_policy, executor};
 
@@ -24,7 +24,7 @@ static ACQUISITION: Semaphore = Semaphore::const_new(1);
 /// generated-command grant follows. Only trusted policy configuration can
 /// construct this value. Never populate it from a client-supplied locator.
 struct SourcePolicy {
-    installed: Rc<Installed>,
+    installed: Arc<Installed>,
     guard: EpochGuard,
     descriptor: Cid,
     root: Cid,
@@ -126,6 +126,7 @@ impl Tools {
 }
 
 mod binding;
+pub(crate) mod policy;
 
 const SOURCE_LIMIT: usize = 1 << 20;
 const DIAGNOSTICS: usize = 16 * 1024;

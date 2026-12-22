@@ -1944,7 +1944,7 @@ system::export!({iface_name}Guest);
             service_exit = supervisor.next_service_exit() => {
                 return Err(service_exit_error(service_exit));
             }
-        }, provenance.map(|p| installation::startup::Installed::new(p, epoch_rx.clone(), ipfs_client.clone()))));
+        }, provenance.map(|p| std::sync::Arc::new(installation::startup::Installed::new(p, epoch_rx.clone(), ipfs_client.clone())))));
         let (deployment, provenance) = deployment_slot
             .as_mut()
             .expect("deployment was just installed");
@@ -2000,19 +2000,25 @@ system::export!({iface_name}Guest);
                 kernel_bootstrap, peer_id, &ipfs_client, *root_cid,
             ).await?;
         }
-        let kernel_launcher = ww::deployment::KernelLauncher::new(
-            executor_pool,
-            kernel_identity,
-            kernel_ready_gate,
-            kernel_bootstrap,
-            ww::kernel::RuntimeInputs::new(
+        let inputs = ww::kernel::RuntimeInputs::new(
                 wasm_debug,
                 executor_pool.runtime_engine(),
                 compile_tx,
                 cache_policy,
                 pinset_cache,
                 std::sync::Arc::clone(&filesystem_resources),
-            ),
+            );
+        #[cfg(unix)]
+        let inputs = glia_cmd::configure(inputs, provenance.as_ref(), authority::EpochGuard {
+            issued_seq: rooted_epoch.seq,
+            receiver: epoch_rx.clone(),
+        }, *root_cid, _verifying_key).await;
+        let kernel_launcher = ww::deployment::KernelLauncher::new(
+            executor_pool,
+            kernel_identity,
+            kernel_ready_gate,
+            kernel_bootstrap,
+            inputs,
             ww::kernel::Stdio::Host,
         );
 

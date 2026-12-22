@@ -1,12 +1,5 @@
 //! Evidence for the managed bottom layer only. Composition, live generation
 //! checks and operator approval of overrides are separate decisions.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "installed grants await explicit policy integration"
-    )
-)]
 pub(crate) mod selection;
 pub(crate) use selection::Installed;
 
@@ -27,6 +20,7 @@ pub(crate) struct Provenance {
     descriptor: Cid,
     signed: DeploymentArtifact,
     captured: Cid,
+    images: BTreeMap<String, Cid>,
 }
 
 impl Provenance {
@@ -63,7 +57,21 @@ pub(crate) async fn resolve(
             };
             let source = sources.first().context("missing managed FHS capture")?;
             match authenticate(&home, &receipt, source) {
-                Ok(evidence) => Ok(evidence),
+                Ok(evidence) => Ok(evidence.map(|(descriptor, signed)| {
+                    // Compute bytecode identities from the same authenticated
+                    // capture. Never reopen paths for an issuance ceiling.
+                    let images = source
+                        .entries()
+                        .iter()
+                        .filter_map(|entry| {
+                            let data = entry.data.as_ref()?;
+                            (entry.path.ends_with(".wasm")
+                                && data.len() <= ww::cell::sched::MAX_COMPONENT_BYTES)
+                                .then(|| (entry.path.clone(), ww::cell::routing_key::derive(data)))
+                        })
+                        .collect();
+                    (descriptor, signed, images)
+                })),
                 Err(error) => {
                     // Ordinary boot requires local ownership, not a release
                     // keyring. Authenticated consumers must require evidence.
@@ -74,11 +82,14 @@ pub(crate) async fn resolve(
         },
     )
     .await?;
-    let provenance = checked.flatten().map(|(descriptor, signed)| Provenance {
-        descriptor,
-        signed,
-        captured: resolved.mounts[0].source().cid(),
-    });
+    let provenance = checked
+        .flatten()
+        .map(|(descriptor, signed, images)| Provenance {
+            images,
+            descriptor,
+            signed,
+            captured: resolved.mounts[0].source().cid(),
+        });
     Ok((resolved, provenance))
 }
 

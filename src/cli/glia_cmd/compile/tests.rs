@@ -160,7 +160,7 @@ async fn installed_source_terminal() -> Result<()> {
         ExecutionCeiling::images(allowed, Default::default()),
     );
     let policy = SourcePolicy {
-        installed: Rc::new(installed),
+        installed: Arc::new(installed),
         guard: guard.clone(),
         descriptor,
         root,

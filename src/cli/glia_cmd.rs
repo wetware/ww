@@ -9,11 +9,9 @@ mod input;
 mod output;
 
 #[cfg(unix)]
-#[allow(
-    dead_code,
-    reason = "private until a policy exports the supervised source Executor"
-)]
 mod compile;
+#[cfg(unix)]
+pub(crate) use compile::policy::configure;
 
 #[cfg(unix)]
 #[derive(clap::Subcommand)]
