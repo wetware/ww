@@ -266,7 +266,41 @@ Construction charges the fixed profile comparison once, each stage and
 group traversed, and growth of the fold table and temporary callback stack.
 Only a completed program escapes. The command borrows its analysis for
 the entire IR lifetime. No session values or executable byte operations
-are created. The scalar planner rejects even dormant byte references.
+are created.
+
+### Byte write specialization
+
+The [specializer](../../glia/frontend/src/ir/specialize/write.rs) admits
+the write path in initializers and the command entry. Static aliases
+retain their registered ordinary declaration. The planner checks each
+instance against its original declaration. Unsupported reads and
+`Byte::to_i32` still stop planning even in dormant definitions.
+`Byte` and `Option Byte` are local logical values. Neither changes the
+four scalar function signatures.
+
+The plan evaluates a unit fallback, a closed unary callback literal and
+the option expression in order. `Byte::of_i32` gives `None` outside
+0 through 255. `IfSome` consumes the option. Only a present byte enters
+the callback region and binds its formal. `End` joins the two paths at
+unit. The builder restores the enclosing callback after each nested
+region. A reference to runtime data from another activation or callback
+is unsupported. `WriteOrFail` identifies one original operation. Success
+leaves unit. A typed write failure exits immediately without retry.
+
+Each fold keeps its three stage records in checked IR. The planner
+requires the final latent row to equal the callback body row directly
+or through a recorded equality. A temporary sorted index of equality
+slots narrows lookup to a revision and span. The two exact row handles
+establish the link. The planner charges index construction, sorting,
+lookup and each candidate inspection against the shared work allowance.
+The storage budget includes the index and all vector growth. Each fold
+charges three calls and one potential callback, even for an absent
+value. Conversions and writes each charge another call. The action and
+pending limits also apply inside conditional regions.
+
+The [plan tests](../../glia/frontend/src/ir/specialize/write_tests.rs)
+model successful and failed writes. The [command emitter](core-emission.md#byte-output)
+uses the ABI v2 stdout adapter for reachable writes.
 
 ## Ordered products (2d.6a.2)
 

@@ -356,6 +356,11 @@ enum Inject {
     Write,
     Flush,
     BlockFlush,
+    FailTransfer(usize),
+    ZeroTransfer(usize),
+    FailCompletion(usize),
+    BlockTransfer(usize),
+    BlockCompletion(usize),
     Short,
     FailSuffix,
     BlockSuffix,
@@ -399,8 +404,17 @@ impl AsyncWrite for Writer {
             }
             _ => bytes,
         };
+        if self.injection == Inject::BlockTransfer(observed.attempts + 1) {
+            self.blocked.notify_one();
+            return Poll::Pending;
+        }
         observed.attempts += 1;
-        if self.injection == Inject::Write {
+        if self.injection == Inject::ZeroTransfer(observed.attempts) {
+            return Poll::Ready(Ok(0));
+        }
+        if self.injection == Inject::Write
+            || self.injection == Inject::FailTransfer(observed.attempts)
+        {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         observed.bytes.extend_from_slice(bytes);
@@ -408,7 +422,15 @@ impl AsyncWrite for Writer {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.observed.lock().unwrap().flushes += 1;
+        let mut obs = self.observed.lock().unwrap();
+        if self.injection == Inject::BlockCompletion(obs.flushes + 1) {
+            self.blocked.notify_one();
+            return Poll::Pending;
+        }
+        obs.flushes += 1;
+        if self.injection == Inject::FailCompletion(obs.flushes) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         match self.injection {
             Inject::Flush => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
             Inject::BlockFlush => {
