@@ -16,7 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The user Terminal binds staged Runtime and image-bound Executor grants
   to the policy's validated `UserId` only when login commits. Cancellation,
   disconnect, deadlines and generation retirement discard pending grants.
-  Stock PID0 omits the ceiling and keeps issuance disabled
+  Stock PID0 registers a general ceiling for each selected policy within
+  Host limits. Review replacement policies before explicit migration
   ([#925](https://github.com/wetware/ww/issues/925),
   [#926](https://github.com/wetware/ww/issues/926)).
 
@@ -27,7 +28,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Add a personal owner policy for explicit development mounts. Stock PID0
   can admit the Host principal through the user Terminal using the existing
-  identity. The session omits node signing, registration and execution.
+  identity. Each owner login receives a user-bound Runtime under stock
+  PID0. Node signing, registration and issuance remain private. Existing
+  installations require explicit migration ([#1151](https://github.com/wetware/ww/issues/1151)).
 
 - Require PID0 to register a policy before the Host reports readiness when
   the effective FHS contains `/boot/auth.wasm`. The Host then gates the
