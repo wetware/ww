@@ -15,6 +15,8 @@ mod admission;
 mod admission_tests;
 #[path = "pipes.rs"]
 mod pipes;
+#[path = "stdlib_installation.rs"]
+mod stdlib_installation;
 
 use admission::{Pool, Role};
 const TOOLS: [(Role, &str); 3] = [
@@ -27,6 +29,22 @@ const TOOLS: [(Role, &str); 3] = [
 // fixture stands in for the frontend. A custom section distinguishes builds
 // without changing behavior or length, including for the real assembler.
 fn package(legacy: &Fixture, generation: u8) -> Result<Fixture> {
+    package_with_files(
+        legacy,
+        generation,
+        generation,
+        (generation == 1).then(|| Path::new(env!("CARGO_BIN_EXE_ww"))),
+        &[],
+    )
+}
+
+fn package_with_files(
+    legacy: &Fixture,
+    generation: u8,
+    tool_marker: u8,
+    host_source: Option<&Path>,
+    extra_files: &[(&str, &[u8])],
+) -> Result<Fixture> {
     let dir = tempfile::tempdir()?;
     let tree = dir.path().join("tree");
     let spool = dir.path().join("spool");
@@ -37,7 +55,12 @@ fn package(legacy: &Fixture, generation: u8) -> Result<Fixture> {
         let path = role.path();
         let source = dir.path().join(name);
         let mut bytes = fs::read(format!("target/glia/{name}.wasm"))?;
-        bytes.extend([0, 3, 1, b'g', generation]);
+        bytes.extend([0, 3, 1, b'g', tool_marker]);
+        fs::write(&source, bytes)?;
+        files.push(serde_json::json!({"path":path, "source":source}));
+    }
+    for (index, (path, bytes)) in extra_files.iter().enumerate() {
+        let source = dir.path().join(format!("extra-{index}"));
         fs::write(&source, bytes)?;
         files.push(serde_json::json!({"path":path, "source":source}));
     }
@@ -45,8 +68,8 @@ fn package(legacy: &Fixture, generation: u8) -> Result<Fixture> {
     fs::write(&sources, serde_json::to_vec(&manifest)?)?;
     let host = tree.join(platform_path(platform())?);
     fs::create_dir_all(host.parent().unwrap())?;
-    if generation == 1 {
-        fs::copy(env!("CARGO_BIN_EXE_ww"), host)?;
+    if let Some(source) = host_source {
+        fs::copy(source, host)?;
     } else {
         // The FHS-only update must not request the new native artifact.
         fs::write(host, b"unused replacement Host")?;

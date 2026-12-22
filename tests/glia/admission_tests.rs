@@ -16,7 +16,7 @@ use ww::{
     services::{CompilationService, CompileRequest, Service},
 };
 
-fn authenticate(fixture: &Fixture, keys: &TrustedKeys) -> Result<AuthenticatedRelease> {
+pub(super) fn authenticate(fixture: &Fixture, keys: &TrustedKeys) -> Result<AuthenticatedRelease> {
     let descriptor = fixture.descriptor.cid()?;
     let root = fixture.root;
     let routes = &fixture.routes;

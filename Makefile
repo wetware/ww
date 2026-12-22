@@ -326,6 +326,12 @@ test-glia-installation: $(FHS_COMPONENTS) glia-stage-fixtures
 		--ignored --exact glia_installation::signed_tools_follow_the_running_host_root \
 		--test-threads=1 --format pretty --color never
 
+.PHONY: test-glia-stdlib-installation
+test-glia-stdlib-installation: $(FHS_COMPONENTS) glia-stage-fixtures
+	WW_TEST_REQUIRE_KUBO=1 cargo test --locked -p ww --test cli_image_update -- \
+		--ignored --exact glia_installation::stdlib_installation::signed_sources_follow_the_running_generation \
+		--test-threads=1 --format pretty --color never --show-output
+
 .PHONY: test-glia-parser
 test-glia-parser:
 	$(P3_BUILD) --manifest tests/glia/parser/Cargo.toml --artifact glia-parser-probe \
