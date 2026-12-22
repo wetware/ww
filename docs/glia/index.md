@@ -2,8 +2,8 @@
 
 ## Where to start
 
-- [Take your first steps in Glia](/docs/tutorials/first-steps/) · Try an expression in the shell and give your calculation a name.
-- [Learn Glia](/docs/tutorials/) · Build a peer-to-peer downloader for a field recording, one chapter at a time.
+- [Take your first steps in Glia](/docs/tutorials/first-steps/) · Try an expression in the shell and give a function a name.
+- [Learn Glia](/docs/tutorials/) · Build a distributed web crawler, from the first link to the last reply.
 - [How-to guides](/docs/how-to/) · Run a script, read a binary header or resume a download.
 - [Explanation](/docs/explanation/) · Explore how Glia tracks effects, shares access and runs its own compiler.
 - [Reference](/docs/reference/) · Look up syntax, types, library functions, commands and diagnostics.

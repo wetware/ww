@@ -238,6 +238,19 @@ jobs:
     - name: Run command Cells on the stock Host with disposable Kubo
       run: python3 tests/test_cli_run.py --prebuilt
 
+    - name: Verify published image retrieval through Atom and offline Kubo
+      env:
+        WW_TEST_REQUIRE_KUBO: "1"
+        WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm
+      shell: bash
+      run: |
+        set -euo pipefail
+        case_name=materialize::materialized_image_is_retrievable_through_atom
+        log="$RUNNER_TEMP/materialized-image-atom.log"
+        cargo test --locked -p ww --test image_check -- --ignored --exact "$case_name" \
+          --format pretty --color never | tee "$log"
+        grep -Fxq "test $case_name ... ok" "$log"
+
     - name: Report resources after Host tests
       if: ${{ always() }}
       run: |

@@ -138,4 +138,4 @@ let message name = f"hello {name}"
 
 Interpolation requires the `f` to touch the quote. A slice includes the start position and excludes the end. On a four-byte buffer, `bytes[1:3]` selects positions 1 and 2. `bytes[:2]` takes the first two bytes and `bytes[2:]` takes the rest. Positions start at zero.
 
-Keep byte offsets separate from character counts. See [where a line ends](/docs/explanation/#where-does-a-line-end).
+Keep byte offsets separate from character counts. See [where a line ends](/docs/explanation/streams/#where-does-a-line-end).

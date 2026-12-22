@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add `ww image materialize` for Stem publishers. Compose an explicit FHS base
+  and ordered overlays, consume whiteouts, and print the recursively retained
+  image CID after static PID0 validation ([#1178](https://github.com/wetware/ww/issues/1178)).
+
 - Add opt-in Linux and macOS interface observation for discovery generations.
   Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
 
