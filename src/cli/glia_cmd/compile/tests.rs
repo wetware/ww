@@ -36,11 +36,12 @@ impl auth_policy::Server for Policy {
         p: auth_policy::AuthorizeParams,
         mut r: auth_policy::AuthorizeResults,
     ) -> capnp::Result<()> {
-        let bound = self
-            .0
-            .bind(p.get()?)
-            .await
-            .map_err(|e| capnp::Error::failed(format!("{e:#}")))?;
+        let bound: executor::Client = capnp_rpc::new_client(
+            self.0
+                .bind(p.get()?)
+                .await
+                .map_err(|e| capnp::Error::failed(format!("{e:#}")))?,
+        );
         assert!(
             bound.bytecode_cid_request().send().promise.await.is_err(),
             "grant active before commitment"
@@ -432,4 +433,112 @@ async fn installed_shell() -> Result<()> {
             Ok(())
         })
         .await
+}
+
+/// Exercise the development owner-run profile on the real installed Host.
+/// Neither input requires a program pin or a pre-provisioned program block.
+#[tokio::test]
+#[ignore = "requires disposable owner HOME, WW_TEST_GLIA_PORT and WW_TEST_GLIA_ECHO_SOURCE"]
+async fn installed_accepted_program() -> Result<()> {
+    let echo = std::fs::read_to_string(std::env::var("WW_TEST_GLIA_ECHO_SOURCE")?)?;
+    let edited = echo.replace(
+        "perform IO::write_byte b",
+        "let _ = perform IO::write_byte b in perform IO::write_byte b",
+    );
+    assert_ne!(echo, edited);
+    let echo = echo.as_bytes();
+    let edited = edited.as_bytes();
+    let mut identities = Vec::new();
+    for (program, other, stdin, expected) in [
+        (echo, edited, &[0xff][..], &[0xff][..]),
+        (edited, echo, &b"Q"[..], &b"QQ"[..]),
+    ] {
+        let id = installed_host()?
+            .with_session(std::future::pending(), async |session| {
+                check_permission(session, program, other, stdin, expected).await
+            })
+            .await?;
+        identities.push(id);
+    }
+    assert_ne!(identities[0], identities[1]);
+    Ok(())
+}
+
+async fn check_permission(
+    mut session: crate::auth_cmd::UserSession<'_>,
+    program: &[u8],
+    other: &[u8],
+    stdin: &[u8],
+    expected: &[u8],
+) -> Result<Cid> {
+    let grant = session.grant;
+    assert!(grant.has_stat() && !grant.has_runtime());
+    let extras = grant.get_extras()?;
+    let command: executor::Client = authority::get_extra(&extras, "command.executor")?;
+    let compiler: executor::Client = authority::get_extra(&extras, GRANT)?;
+    assert!(command.bytecode_cid_request().send().promise.await.is_err());
+    assert!(command.with_limits_request().send().promise.await.is_err());
+
+    let mut stalled = compiler.spawn_request();
+    stalled.get().set_pipe_stderr(true);
+    let mut args = stalled.get().init_args(2);
+    args.set(0, "command-driver");
+    args.set(1, "source");
+    let build = stalled.send().promise.await?.get()?.get_process()?;
+    let wait = build.wait_request().send().promise;
+    build.kill_request().send().promise.await?;
+    assert_ne!(wait.await?.get()?.get_exit_code(), 0);
+    let bad = source(grant, b"let main () =".to_vec(), session.interrupt.as_mut()).await;
+    assert!(bad.result.is_err());
+    assert_eq!(bad.cleanup, Cleanup::Confirmed);
+    assert!(command.bytecode_cid_request().send().promise.await.is_err());
+
+    let accepted = source(grant, program.to_vec(), session.interrupt.as_mut()).await;
+    assert_eq!(
+        (accepted.exit, accepted.cleanup),
+        (Some(0), Cleanup::Confirmed)
+    );
+    let bytes = accepted.result?.into_bytes();
+    let id = cell::routing_key::derive(&bytes);
+    let inspect = || async {
+        let info = command.bytecode_cid_request().send().promise.await?;
+        assert!(info.get()?.get_supports_piped_stderr());
+        assert_eq!(info.get()?.get_cid()?.to_str()?, id.to_string());
+        Ok::<_, anyhow::Error>(())
+    };
+    inspect().await?;
+    // Another legitimate compilation cannot replace the original
+    // result or authorize a second program on this grant.
+
+    let second = source(grant, other.to_vec(), session.interrupt.as_mut()).await;
+    assert_ne!(id, cell::routing_key::derive(&second.result?.into_bytes()));
+    inspect().await?;
+
+    let spawn = || {
+        let mut launch = command.spawn_request();
+        launch.get().set_pipe_stderr(true);
+        launch.get().set_membrane(authority::membrane_client(
+            watch::channel(Epoch::zero()).1,
+            session.peer.to_bytes(),
+        ));
+        launch.get().init_args(1).set(0, "hello.glia");
+        launch
+    };
+    let mut injected = spawn();
+    injected.get().init_env(1).set(0, "OTHER=1");
+    assert!(injected.send().promise.await.is_err());
+    let first = spawn().send().promise;
+    let replay = spawn().send().promise;
+    let owner = first.await?.get()?.get_process()?;
+    assert!(replay.await.is_err());
+    let mut stderr = Vec::new();
+    let (code, out) = transfer(&owner, stdin, &mut stderr).await?;
+    assert_eq!((code, out.as_slice(), stderr.len()), (0, expected, 0));
+    assert!(spawn().send().promise.await.is_err());
+    assert!(command.bytecode_cid_request().send().promise.await.is_err());
+    eprintln!(
+        "accepted {} bytes {id}, post-spawn {stdin:02x?} -> {expected:02x?}, exit 0",
+        bytes.len()
+    );
+    Ok(id)
 }

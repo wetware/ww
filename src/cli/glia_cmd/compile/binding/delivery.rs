@@ -1,5 +1,5 @@
 //! Only a completed, supervised execution can populate the output stream.
-use super::super::{transfer, SOURCE_LIMIT};
+use super::super::{program::Receipt, transfer, SOURCE_LIMIT};
 use super::*;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -42,12 +42,14 @@ impl byte_stream::Server for Input {
     }
 }
 
+type Buffer = Rc<Vec<u8>>;
+
 struct Output {
-    ready: Mutex<Option<oneshot::Receiver<Vec<u8>>>>,
-    bytes: RefCell<std::vec::IntoIter<u8>>,
+    ready: Mutex<Option<oneshot::Receiver<Buffer>>>,
+    bytes: RefCell<Option<(Buffer, usize)>>,
 }
 impl Output {
-    fn channel() -> (oneshot::Sender<Vec<u8>>, byte_stream::Client) {
+    fn channel() -> (oneshot::Sender<Buffer>, byte_stream::Client) {
         let (tx, rx) = oneshot::channel();
         (
             tx,
@@ -69,16 +71,16 @@ impl byte_stream::Server for Output {
         if let Some(rx) = ready.as_mut() {
             let bytes = rx.await;
             *ready = None;
-            self.bytes.replace(bytes.map_err(|_| denied())?.into_iter());
+            self.bytes.replace(Some((bytes.map_err(|_| denied())?, 0)));
         }
-        let mut bytes = self.bytes.borrow_mut();
-        let count = bytes.len().min(limit).min(super::super::CHUNK);
-        r.get().set_data(&bytes.as_slice()[..count]);
-        if count > 0 {
-            bytes.nth(count - 1);
-        }
-        if bytes.len() == 0 {
-            *bytes = Default::default();
+        let mut remaining = self.bytes.borrow_mut();
+        if let Some((bytes, offset)) = remaining.as_mut() {
+            let count = (bytes.len() - *offset).min(limit).min(super::super::CHUNK);
+            r.get().set_data(&bytes[*offset..*offset + count]);
+            *offset += count;
+            if *offset == bytes.len() {
+                *remaining = None;
+            }
         }
         Ok(())
     }
@@ -88,6 +90,7 @@ pub(super) fn project(
     scope: Scope,
     driver: process::Client,
     kill: watch::Sender<bool>,
+    receipt: Receipt,
 ) -> process::Client {
     let (submit, input) = oneshot::channel();
     let stdin = capnp_rpc::new_client(Input {
@@ -126,7 +129,7 @@ pub(super) fn project(
                 !validated.is_empty() && validated == bytes,
                 "final output mismatch"
             );
-            Ok(validated)
+            Ok(Rc::new(validated))
         };
         let candidate = tokio::select! {
             biased;
@@ -139,15 +142,22 @@ pub(super) fn project(
         let accepted = {
             let killed = cancelled.borrow();
             let live = build.generation().live();
-            candidate.filter(|_| live.is_ok() && !*killed && !build.stop.is_cancelled())
+            candidate.filter(|bytes| {
+                if live.is_err() || *killed || build.stop.is_cancelled() {
+                    return false;
+                }
+                // The policy can bind only this same immutable buffer.
+                receipt.accept(bytes);
+                true
+            })
         };
-        let _ = diagnose.send(diagnostics);
+        let _ = diagnose.send(Rc::new(diagnostics));
         if let Some(bytes) = accepted {
             let _ = publish.send(bytes);
             done.cleaned(0);
         } else {
             build.stop.cancel();
-            let _ = publish.send(Vec::new());
+            let _ = publish.send(Rc::default());
             // The private observers continue even if public proof is lost.
             if let Ok(Ok(exits)) =
                 tokio::time::timeout(Duration::from_secs(5), build.cleanup()).await

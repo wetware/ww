@@ -89,6 +89,11 @@ pub(crate) struct Generation {
 }
 
 impl Generation {
+    #[cfg(test)]
+    pub(crate) fn for_test(guard: EpochGuard, root: Cid) -> Self {
+        Self { guard, root }
+    }
+
     pub(crate) fn live(&self) -> Result<watch::Ref<'_, Epoch>> {
         let current = self.guard.receiver.borrow();
         ensure!(

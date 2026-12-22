@@ -66,9 +66,11 @@ impl SourcePolicy {
     async fn bind(
         &self,
         params: auth_policy::authorize_params::Reader<'_>,
-    ) -> Result<executor::Client> {
-        let tools = self.stage(params).await?;
-        Ok(capnp_rpc::new_client(binding::Bound(Rc::new(tools))))
+    ) -> Result<binding::Bound> {
+        Ok(binding::Bound(
+            Rc::new(self.stage(params).await?),
+            Default::default(),
+        ))
     }
 
     /// Called within AuthPolicy.authorize. Terminal supplies both the
@@ -141,6 +143,7 @@ impl Tools {
 
 mod binding;
 pub(crate) mod policy;
+mod program;
 
 const SOURCE_LIMIT: usize = 1 << 20;
 const DIAGNOSTICS: usize = 16 * 1024;
