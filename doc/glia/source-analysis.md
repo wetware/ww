@@ -34,7 +34,7 @@ An unexplained missing fact instead indicates inconsistent analysis.
 | Stage | Available evidence |
 |---|---|
 | Parse | Source revision, range, line, column, expectation and optional token excerpt. Input, token and allocation limits are resource failures. |
-| Check | Source site when available, expected and actual type constructors on mismatch, or the selected effect proof. Invalid handles and global limits have no invented site. |
+| Check | Source site when available, the callee constructor for `NotCallable`, expected and actual constructors on mismatch, or the selected effect proof. Invalid handles and global limits have no invented site. |
 | IR, specialization, emission | The failing stage's original error. An unsupported use differs from a resource failure, inconsistent analysis or invalid emission plan. An action index is not a byte offset. |
 
 `primary` copies at most one revision and half-open byte range.
@@ -59,6 +59,20 @@ application. The [fault sweep](../../glia/frontend/src/analysis/retention_faults
 checks that loss of optional detail preserves mandatory evidence.
 Failure to reserve mandatory storage yields a resource failure.
 
+### Non-callable values (2e.2a)
+
+`Failure::NotCallable { site, actual }` identifies the callee at the
+failed application stage. For `f () 1` where `f ()` returns unit, the site
+covers `f ()` and `actual` is `Constructor::Unit`. The observation exposes
+that site as `primary` and the constructor as `Detail::NotCallable { actual }`.
+
+`Checker::apply` copies the outer constructor from the shape it already
+resolved. A variable can still refine to an arrow. Only a known
+non-function reaches this failure. The constructor survives rollback
+without retaining a graph handle or repeating inference. `Pair` and
+`Option` identify the outer form only. The failure contains no component
+types, argument type or history of earlier refinements.
+
 ### Presentation boundary
 
 [Tooling #1077](https://github.com/wetware/ww/issues/1077) can consume
@@ -69,9 +83,9 @@ The Rust enums and transaction IDs do not specify stable report codes,
 severity, JSON encoding or process status. Text rendering, source scans
 and output limits remain separate from observation.
 
-The current mismatch has no prior-use site. `NotCallable` lacks the
-resolved constructor and `Unresolved` lacks the lookup namespace.
-Do not infer those facts from spelling or explanatory text.
+The current mismatch has no prior-use site. `Unresolved` lacks the
+lookup namespace. Do not infer those facts from spelling or explanatory
+text.
 
 ## Reusing the result
 

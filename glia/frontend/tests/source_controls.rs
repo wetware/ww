@@ -28,7 +28,11 @@ fn errors_identify_the_reference_or_callee_even_in_unused_initializers() {
 
         let src = "let main () = let unused = 42 () in ()";
         let failure = rejected(src, planner);
-        let Failure::NotCallable(site) = failure else {
+        let Failure::NotCallable {
+            site,
+            actual: glia_frontend::types::Constructor::I32,
+        } = failure
+        else {
             panic!("{failure:?}")
         };
         assert_eq!(site.source, 7);
