@@ -336,6 +336,13 @@ async fn run_requires_a_matching_live_grant() {
                 "Host peer ID",
             );
             for (path, grant, diagnostic) in [
+                // A delegated command cannot bootstrap a compiler session,
+                // even if the command Executor itself is live.
+                (
+                    "./hello.glia",
+                    Some(executor.clone()),
+                    "inherited execution does not authorize compilation",
+                ),
                 ("./spin.wasm", None, "launch denied"),
                 ("spin", Some(executor.clone()), "not found in Host grant"),
                 ("./other.wasm", Some(executor.clone()), "does not match"),
