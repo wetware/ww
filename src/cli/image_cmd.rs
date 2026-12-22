@@ -11,7 +11,7 @@ use ww::{cell::image, ipfs, stem::Source as _};
 #[derive(Subcommand)]
 pub enum ImageAction {
     /// Check static PID0 compatibility. Imports content and retains shared Kubo pins.
-    Check(Check),
+    Check(Box<Check>),
     /// Upgrade the installed FHS from a signed release without replacing or restarting the Host.
     #[command(alias = "update")]
     Upgrade(super::installation::ImageUpgradeArgs),
