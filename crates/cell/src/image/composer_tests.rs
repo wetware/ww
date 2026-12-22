@@ -1829,6 +1829,54 @@ async fn whiteout_path_limit_is_inclusive_across_layers() {
 }
 
 #[tokio::test]
+async fn stem_and_frozen_whiteouts_share_one_budget_with_targeted_mounts() {
+    let mut memory = Memory::default();
+    let files = memory.dir(&[("old", raw(b"old"))]);
+    let other_paths = (0..64).map(|i| format!("/a{i}")).collect::<Vec<_>>();
+    let paths = std::iter::once("/old")
+        .chain(other_paths.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    let descriptor = memory.whiteout(None, &paths[..64]);
+    let extra = memory.whiteout(None, &paths);
+    let target = GuestTarget::new("/new").unwrap();
+    let mounted = FrozenMount::new(inspect_source(&memory, files.cid).await.unwrap(), target)
+        .unwrap()
+        .into();
+    let result = compose_layers(
+        &memory,
+        Some(files.cid),
+        Some(descriptor),
+        &[mounted, FrozenLayer::whiteout(descriptor)],
+    )
+    .await
+    .unwrap();
+    let (_, bytes) = result
+        .blocks
+        .iter()
+        .find(|(cid, _)| *cid == result.root)
+        .unwrap();
+    let Node::Directory(root) = codec::decode(&result.root, bytes.clone()).unwrap() else {
+        panic!("expected an effective directory");
+    };
+    assert_eq!(root.entries.len(), 1);
+    assert_eq!(root.entries["new"].cid, files.cid);
+    let error = compose_layers(
+        &memory,
+        Some(files.cid),
+        Some(descriptor),
+        &[FrozenLayer::whiteout(extra)],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<CompositionError>(),
+        Some(CompositionError::ResourceLimit(
+            "composition exceeds 128 whiteout paths"
+        ))
+    ));
+}
+
+#[tokio::test]
 async fn whiteout_byte_limit_is_inclusive_across_layers() {
     let mut memory = Memory::default();
     let paths: Vec<_> = (0..8)

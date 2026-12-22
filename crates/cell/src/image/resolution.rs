@@ -9,14 +9,15 @@ use tokio::sync::watch;
 use crate::mount::{classify_source, Mount, MountSource, MAX_MOUNT_OPERATIONS};
 
 use super::{
-    await_or_cancel, composer, CaptureBatch, CaptureCancellation, CaptureRequest, FrozenMount,
+    await_or_cancel, composer, whiteout, CaptureBatch, CaptureCancellation, CaptureRequest,
+    CompositionError, FrozenLayer, FrozenMount,
 };
 
 /// Acknowledged identities, not independent pin ownership claims. Every root
 /// must enter deployment protection before any preparation starts.
 #[derive(Debug)]
 pub struct ResolvedMounts {
-    pub mounts: Vec<FrozenMount>,
+    pub mounts: Vec<FrozenLayer>,
     pub retained_roots: Vec<Cid>,
 }
 
@@ -158,22 +159,25 @@ pub async fn resolve_frozen_mounts_with_cancel(
                         }
                         MountSource::Local => unreachable!(),
                     };
+                    let descriptor = root.codec() == whiteout::CODEC;
+                    if descriptor {
+                        ensure!(
+                            components.is_empty() && mount.is_root(),
+                            CompositionError::InvalidTarget(
+                                "whiteout layers require a whole source at the root target".into()
+                            )
+                        );
+                        validate_whiteout(root, client, cancel, &mut budget).await?;
+                    }
                     // Retain the original immutable root before reading any path.
-                    // Failed acknowledgements are never compensated by unpin.
                     uncertain_publication = true;
-                    // CAR import pins offline. Fetch and recursively pin through
-                    // Kubo's network first; the CAR response then confirms the
-                    // exact root using the strict acknowledgement parser.
-                    await_or_cancel(cancel, client.pin_add_once(&root.to_string()))
-                        .await
-                        .with_context(|| {
-                            format!("fetching and retaining immutable mount source root {root}")
-                        })?;
-                    await_or_cancel(cancel, client.import_composed(&root, &[]))
-                        .await
-                        .with_context(|| format!("retaining immutable mount source root {root}"))?;
+                    await_or_cancel(cancel, retain_immutable_root(root, client)).await?;
                     retained_roots.push(root);
                     uncertain_publication = false;
+                    if descriptor {
+                        frozen.push(FrozenLayer::whiteout(root));
+                        continue;
+                    }
                     let selected = await_or_cancel(
                         cancel,
                         composer::inspect_path(client, root, &components, &mut budget),
@@ -192,7 +196,7 @@ pub async fn resolve_frozen_mounts_with_cancel(
                     selected
                 }
             };
-            frozen.push(FrozenMount::new(source, mount.target.clone())?);
+            frozen.push(FrozenMount::new(source, mount.target.clone())?.into());
         }
         Ok(frozen)
     }
@@ -209,4 +213,59 @@ pub async fn resolve_frozen_mounts_with_cancel(
         }
         .into()),
     }
+}
+
+/// Retain a selected whole-root Stem layer before composition. The caller
+/// records the acknowledged CID under its existing pin ownership policy.
+/// Once pinning starts, wait for the bounded acknowledgement so deployment
+/// can record and clean up its pin even if the candidate is superseded.
+pub async fn retain_head_layer(
+    cid: Cid,
+    client: &ipfs::BootClient,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    ensure!(!*cancel.borrow(), "head layer admission cancelled");
+    if cid.codec() == whiteout::CODEC {
+        validate_whiteout(
+            cid,
+            client,
+            cancel,
+            &mut composer::InspectionBudget::default(),
+        )
+        .await?;
+        // The descriptor's recursive pin protects the payload DAG via its IPLD link.
+        retain_immutable_root(cid, client).await
+    } else {
+        fetch_and_pin(cid, client).await
+    }
+}
+
+async fn validate_whiteout(
+    cid: Cid,
+    client: &ipfs::BootClient,
+    cancel: &mut watch::Receiver<bool>,
+    budget: &mut composer::InspectionBudget,
+) -> Result<()> {
+    await_or_cancel(cancel, composer::inspect_whiteout(client, cid, budget))
+        .await
+        .with_context(|| format!("validating whiteout layer {cid}"))
+}
+
+async fn retain_immutable_root(cid: Cid, client: &ipfs::BootClient) -> Result<()> {
+    // CAR import pins offline. First fetch and recursively pin via Kubo's
+    // network, then require a strict CAR acknowledgement for the exact root.
+    fetch_and_pin(cid, client).await?;
+    client.import_composed(&cid, &[])
+        .await
+        .with_context(|| format!(
+            "confirming recursive pin for source {cid}; failed acknowledgement may have left blocks or pins"
+        ))
+}
+
+async fn fetch_and_pin(cid: Cid, client: &ipfs::BootClient) -> Result<()> {
+    client.pin_add_once(&cid.to_string())
+        .await
+        .with_context(|| format!(
+            "fetching and retaining source root {cid}; failed acknowledgement may have left blocks or pins"
+        ))
 }

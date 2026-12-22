@@ -116,8 +116,9 @@ as layers (later mounts override earlier ones):
 It preserves unchanged subtree CIDs and exact UTF-8 names. HAMT directories and
 inputs outside the documented profile limits fail explicitly.
 
-Targeted mounts use `source:/guest/path`. Files require explicit targets; root
-mounts require directories. Targets must be absolute and canonical. Directory
+Targeted mounts use `source:/guest/path`. Files require explicit targets.
+Root mounts accept directories or the whiteout descriptor described below.
+Targets must be absolute and canonical. Directory
 collisions merge recursively, while other collisions replace the earlier entry.
 Strict target ancestors retain metadata and cannot traverse symlinks.
 
@@ -127,6 +128,20 @@ and retained before deployment. Empty directories survive capture; symlinks and
 special files fail. Root snapshots exclude `target`, `.git`, `.gitignore`, and
 `Cargo.lock`; targeted directory snapshots include those names. The `ww push`
 importer described above remains separate.
+
+### Whiteout overlays
+
+Pass `/ipfs/<descriptor-cid>` to `ww boot` or `ww image check` to apply a
+[Composer whiteout layer](composer-v1.md#opt-in-whiteout-profile). A namespace
+or Stem head can select the same CID. A descriptor must occupy a whole root
+layer. Subpath selection and non-root targets fail. The layer removes the
+specified inherited paths, then merges its optional UnixFS payload. Regular
+UnixFS names such as `.wh.example` remain ordinary entries.
+
+Use compatible Stem followers when selecting a descriptor CID. Earlier Hosts
+reject the descriptor codec. The installed FHS baseline remains a directory.
+Selecting a descriptor through a Stem or mount adds no release attestation to
+the composed image.
 
 ### Named boot layers
 

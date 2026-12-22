@@ -27,8 +27,12 @@ mod whiteout;
 pub use capture::{
     CaptureBatch, CaptureCancellation, CaptureRequest, CaptureStats, CapturedSource,
 };
-pub use operation::{CompositionError, FrozenMount, FrozenSource, GuestTarget, SourceKind};
-pub use resolution::{resolve_frozen_mounts_with_cancel, MountResolutionFailure, ResolvedMounts};
+pub use operation::{
+    CompositionError, FrozenLayer, FrozenMount, FrozenSource, GuestTarget, SourceKind,
+};
+pub use resolution::{
+    resolve_frozen_mounts_with_cancel, retain_head_layer, MountResolutionFailure, ResolvedMounts,
+};
 pub(crate) use selection::read_verified_file;
 pub use selection::{
     read_verified_path, select_kernel_file, KernelFileError, KernelFileFailure, VerifiedKernelFile,
@@ -38,6 +42,17 @@ pub use whiteout::{encode_whiteout_layer, WHITEOUT_PROFILE};
 
 /// Versioned identity profile for structural image composition.
 pub const COMPOSER_PROFILE: &str = composer::PROFILE;
+
+/// Report the composition profile selected by the admitted overlay inputs.
+pub fn composition_profile(head: Option<Cid>, layers: &[FrozenLayer]) -> &'static str {
+    if head.is_some_and(|cid| cid.codec() == whiteout::CODEC)
+        || layers.iter().any(FrozenLayer::is_whiteout)
+    {
+        WHITEOUT_PROFILE
+    } else {
+        COMPOSER_PROFILE
+    }
+}
 
 /// Exercises the exact Composer v1 DAG-PB decoder from an external fuzz target.
 #[doc(hidden)]
@@ -246,18 +261,50 @@ pub async fn compose_mounts(
 ) -> Result<Cid> {
     await_or_cancel(cancel, async {
         let composition = composer::compose_mounts(client, initial_root, mounts).await?;
-        let mut retention = PendingRootRetention { cid: composition.root, acknowledged: false };
-        client
-            .import_composed(&composition.root, &composition.blocks)
-            .await
-            .with_context(|| format!(
-                "storing and pinning composed root {}; failed acknowledgement may leave residual blocks or pins",
-                composition.root
-            ))?;
-        retention.acknowledged = true;
-        Ok(composition.root)
+        retain_composition(client, composition).await
     })
     .await
+}
+
+/// Compose the retained baseline, Stem head and frozen overlays in that order.
+/// The baseline is an ordinary UnixFS directory. The head and whole-root
+/// overlays may be whiteout descriptors. Keep every input retained until the
+/// returned effective UnixFS root has a recursive pin acknowledgement.
+pub async fn compose_layers(
+    baseline: Option<Cid>,
+    head: Option<Cid>,
+    layers: &[FrozenLayer],
+    client: &ipfs::BootClient,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Cid> {
+    anyhow::ensure!(
+        baseline.is_none_or(|cid| cid.codec() != whiteout::CODEC),
+        CompositionError::InvalidSource("installed baseline must be a UnixFS directory".into())
+    );
+    await_or_cancel(cancel, async {
+        let composition = composer::compose_layers(client, baseline, head, layers).await?;
+        retain_composition(client, composition).await
+    })
+    .await
+}
+
+async fn retain_composition(
+    client: &ipfs::BootClient,
+    composition: composer::Composition,
+) -> Result<Cid> {
+    let mut retention = PendingRootRetention {
+        cid: composition.root,
+        acknowledged: false,
+    };
+    client
+        .import_composed(&composition.root, &composition.blocks)
+        .await
+        .with_context(|| format!(
+            "storing and pinning composed root {}; failed acknowledgement may leave residual blocks or pins",
+            composition.root
+        ))?;
+    retention.acknowledged = true;
+    Ok(composition.root)
 }
 
 /// Validate all mount syntax before waiting for Kubo. Empty batches are valid
@@ -285,7 +332,7 @@ pub async fn resolve_mounts_virtual_with_cancel(
     anyhow::ensure!(!mounts.is_empty(), "No mounts provided");
     let resolved =
         resolve_frozen_mounts_with_cancel(mounts, client, transaction, false, cancel, ()).await?;
-    let root = compose_mounts(None, &resolved.mounts, client, cancel).await?;
+    let root = compose_layers(None, None, &resolved.mounts, client, cancel).await?;
     Ok((
         root.to_string(),
         resolved

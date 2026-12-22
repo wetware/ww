@@ -78,12 +78,16 @@ struct Report {
 }
 
 impl Report {
-    fn new(kernel: &ww::kernel::PreparedKernel, retained: &[cid::Cid]) -> Self {
+    fn new(
+        kernel: &ww::kernel::PreparedKernel,
+        retained: &[cid::Cid],
+        composer_profile: &'static str,
+    ) -> Self {
         Self {
             effective_root: kernel.effective_root().to_string(),
             kernel_source: kernel.source_file().to_string(),
             kernel_runtime: kernel.runtime_cid().to_string(),
-            composer_profile: image::COMPOSER_PROFILE,
+            composer_profile,
             hash_algorithm: "sha2-256",
             static_validation: "PASS",
             stages: STAGES,
@@ -278,43 +282,79 @@ impl Check {
         let (scope, scope_owner, finalizer, completion) = resources.try_filesystem_scope()?;
         let outcome: Result<Report> = async {
             let client = ipfs::HttpClient::new(self.ipfs_url.clone());
-            let boot = ww::ipns::PrivilegedHistory::Inspect.configure(ipfs::BootClient::one_attempt(client, TIMEOUT), &self.ipns_routing_url)?;
-            let head = cancellable(cancel, self.head()).await.context("authoritative head resolution")?;
+            let boot = ww::ipns::PrivilegedHistory::Inspect.configure(
+                ipfs::BootClient::one_attempt(client, TIMEOUT),
+                &self.ipns_routing_url,
+            )?;
+            let head = cancellable(cancel, self.head())
+                .await
+                .context("authoritative head resolution")?;
             let resolved = resolve_namespaces(&namespaces, &boot, cancel)
-                .await.context("namespace resolution (image check does not publish names)")?;
+                .await
+                .context("namespace resolution (image check does not publish names)")?;
             validate_resolution(&namespaces, &resolved, published_baseline.as_deref())?;
             let has_baseline = baseline.is_some();
             let mut all_mounts: Vec<_> = baseline.into_iter().collect();
-            all_mounts.extend(resolved.into_iter().map(|(_, source)| ww::cell::mount::Mount {
-                source, target: image::GuestTarget::root(),
-            }));
+            all_mounts.extend(
+                resolved
+                    .into_iter()
+                    .map(|(_, source)| ww::cell::mount::Mount {
+                        source,
+                        target: image::GuestTarget::root(),
+                    }),
+            );
             all_mounts.extend(mounts);
-            let transaction = resources.try_foreground_transaction(resources.try_logical_io()?, &[&scope])?;
+            let transaction =
+                resources.try_foreground_transaction(resources.try_logical_io()?, &[&scope])?;
             let baseline_guard = super::installation::startup_guard(&all_mounts)?;
             let resolved = image::resolve_frozen_mounts_with_cancel(
-                &all_mounts, &boot, &transaction, head.is_some(), cancel, baseline_guard,
-            ).await.context("source capture and retention")?;
+                &all_mounts,
+                &boot,
+                &transaction,
+                head.is_some(),
+                cancel,
+                baseline_guard,
+            )
+            .await
+            .context("source capture and retention")?;
             drop(transaction);
             retained.extend(resolved.retained_roots);
             let mut frozen = resolved.mounts;
             let baseline = has_baseline.then(|| frozen.remove(0));
             if let Some(head) = head {
-                cancellable(cancel, boot.pin_add_once(&head.to_string())).await
-                    .with_context(|| format!("authoritative head retention {head}; failed acknowledgement may leave a shared pin"))?;
+                let mut head_cancel = cancel.clone();
+                cancellable(cancel, ww::image::retain_head_layer(head, &boot, &mut head_cancel))
+                    .await
+                    .with_context(|| format!(
+                        "authoritative head retention {head}; interrupted acknowledgement may leave a shared pin"
+                    ))?;
                 retained.push(head);
             }
-            let effective = ww::image::compose_root(head, baseline.as_ref(), &frozen, &boot, cancel)
-                .await.context("filesystem composition")?;
+            let effective =
+                ww::image::compose_root(head, baseline.as_ref(), &frozen, &boot, cancel)
+                    .await
+                    .context("filesystem composition")?;
             retained.push(effective);
             retained.sort();
             retained.dedup();
             let (runtime, _clock) = ww::cell::engine::runtime_engine()
                 .map_err(|error| anyhow::anyhow!("canonical engine: {error:#}"))?;
             let kernel = ww::image::prepare_kernel(
-                effective, &boot, runtime, &ww::kernel::Compilation::default(), cancel,
-            ).await.context("kernel selection and static validation")?;
-            Ok(Report::new(&kernel, &retained))
-        }.await;
+                effective,
+                &boot,
+                runtime,
+                &ww::kernel::Compilation::default(),
+                cancel,
+            )
+            .await
+            .context("kernel selection and static validation")?;
+            Ok(Report::new(
+                &kernel,
+                &retained,
+                image::composition_profile(head, &frozen),
+            ))
+        }
+        .await;
         drop(scope_owner);
         drop(finalizer);
         let cleanup = completion

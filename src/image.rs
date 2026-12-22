@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use cell::engine::RuntimeEngine;
-use cell::image::{compose_mounts, inspect_source, select_kernel_file, FrozenMount, GuestTarget};
+use cell::image::{compose_layers, select_kernel_file, FrozenLayer};
 use cid::Cid;
 use tokio::sync::watch;
 
@@ -61,6 +61,20 @@ pub(crate) async fn bounded<T>(
         })?
 }
 
+/// Admit the selected Stem CID under the same deadline in deployment and preflight.
+pub async fn retain_head_layer(
+    cid: Cid,
+    client: &BootClient,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    bounded(
+        "head layer admission",
+        cell::image::retain_head_layer(cid, client, cancel),
+    )
+    .await
+    .with_context(|| format!("admitting authoritative head {cid}"))
+}
+
 /// Compose retained inputs in boot order: installed baseline, authoritative
 /// head, then frozen namespace and positional operations.
 ///
@@ -68,8 +82,8 @@ pub(crate) async fn bounded<T>(
 /// files in a valid head can inherit baseline files under Composer's policy.
 pub async fn compose_root(
     head: Option<Cid>,
-    installed_baseline: Option<&FrozenMount>,
-    frozen_mounts: &[FrozenMount],
+    installed_baseline: Option<&FrozenLayer>,
+    frozen_mounts: &[FrozenLayer],
     client: &BootClient,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<Cid> {
@@ -82,20 +96,15 @@ pub async fn compose_root(
         )
         .into());
     }
-    let mut operations = Vec::new();
-    let initial_root = if let Some(baseline) = installed_baseline {
-        if let Some(head) = head {
-            let source = inspect_source(head, client, cancel).await?;
-            operations.push(FrozenMount::new(source, GuestTarget::root())?);
-        }
-        Some(baseline.source().cid())
-    } else {
-        head
-    };
-    operations.extend_from_slice(frozen_mounts);
     bounded(
         "effective-root merge",
-        compose_mounts(initial_root, &operations, client, cancel),
+        compose_layers(
+            installed_baseline.map(FrozenLayer::cid),
+            head,
+            frozen_mounts,
+            client,
+            cancel,
+        ),
     )
     .await
     .context("composing effective deployment root")

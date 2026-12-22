@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use cell::image::{inspect_source, FrozenMount, GuestTarget};
+use cell::image::{inspect_source, FrozenLayer, FrozenMount, GuestTarget};
 use cid::Cid;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
@@ -43,6 +43,20 @@ fn write(root: &Path, name: &str, bytes: &[u8]) {
     let path = root.join(name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, bytes).unwrap();
+}
+
+fn put_whiteout(kubo: &Kubo, payload: Option<Cid>, paths: &[&str]) -> Cid {
+    let (cid, bytes) = cell::image::encode_whiteout_layer(payload, paths).unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), bytes).unwrap();
+    let stored = kubo.bytes(&[
+        "block",
+        "put",
+        "--cid-codec=dag-cbor",
+        file.path().to_str().unwrap(),
+    ]);
+    assert_eq!(String::from_utf8(stored).unwrap().trim(), cid.to_string());
+    cid
 }
 
 // Resolve macOS /var once in fixture setup; production must reject symlink traversal.
@@ -101,7 +115,10 @@ fn report(output: &Output) -> Value {
         )
     });
     assert_eq!(report["static_validation"], "PASS");
-    assert_eq!(report["composer_profile"], "wetware-composer-v1");
+    assert!(matches!(
+        report["composer_profile"].as_str(),
+        Some(cell::image::COMPOSER_PROFILE | cell::image::WHITEOUT_PROFILE)
+    ));
     assert_eq!(report["hash_algorithm"], "sha2-256");
     assert_eq!(
         report["stages"],
@@ -116,7 +133,7 @@ fn report(output: &Output) -> Value {
     report
 }
 
-async fn frozen(kubo: &Kubo, root: Cid, target: &str) -> FrozenMount {
+async fn frozen(kubo: &Kubo, root: Cid, target: &str) -> FrozenLayer {
     let (_sender, mut cancel) = tokio::sync::watch::channel(false);
     FrozenMount::new(
         inspect_source(root, &kubo.client(), &mut cancel)
@@ -125,13 +142,14 @@ async fn frozen(kubo: &Kubo, root: Cid, target: &str) -> FrozenMount {
         GuestTarget::new(target).unwrap(),
     )
     .unwrap()
+    .into()
 }
 
 async fn compare_preparation(
     kubo: &Kubo,
     report: &Value,
-    baseline: Option<&FrozenMount>,
-    mounts: &[FrozenMount],
+    baseline: Option<&FrozenLayer>,
+    mounts: &[FrozenLayer],
     bytes: &[u8],
 ) {
     let (_sender, mut cancel) = tokio::sync::watch::channel(false);
@@ -585,12 +603,18 @@ async fn finalized_atom_head_matches_preparation_and_invalid_head_cannot_fall_ba
     let baseline = home.join("baseline");
     let bytes = kernel();
     write(&baseline, "boot/kernel.wasm", &bytes);
+    write(&baseline, "etc/inherited", b"baseline");
     let baseline_cid = kubo.add(&baseline).await;
     let baseline = frozen(&kubo, baseline_cid, "/").await;
     let head = home.join("head");
     write(&head, "etc/selected", b"finalized Atom head");
     let head_cid = kubo.add(&head).await;
-    for (selected, valid) in [(head_cid.to_bytes(), true), (b"not-a-cid".to_vec(), false)] {
+    let whiteout = put_whiteout(&kubo, Some(head_cid), &["/etc/inherited"]);
+    for (selected, expected_head) in [
+        (head_cid.to_bytes(), Some(head_cid)),
+        (whiteout.to_bytes(), Some(whiteout)),
+        (b"not-a-cid".to_vec(), None),
+    ] {
         let mut encoded = vec![0_u8; 96 + selected.len().div_ceil(32) * 32];
         encoded[31] = 9; // Atom revision.
         encoded[63] = 64; // Dynamic CID bytes offset.
@@ -646,11 +670,19 @@ async fn finalized_atom_head_matches_preparation_and_invalid_head_cannot_fall_ba
             3,
             "check must resolve only one finalized head"
         );
-        if valid {
+        if let Some(expected_head) = expected_head {
             let checked = report(&output);
+            assert_eq!(
+                checked["composer_profile"],
+                if expected_head == whiteout {
+                    cell::image::WHITEOUT_PROFILE
+                } else {
+                    cell::image::COMPOSER_PROFILE
+                }
+            );
             let (_sender, mut cancel) = tokio::sync::watch::channel(false);
             let expected = ww::image::compose_root(
-                Some(head_cid),
+                Some(expected_head),
                 Some(&baseline),
                 &[],
                 &kubo.client(),
@@ -667,11 +699,111 @@ async fn finalized_atom_head_matches_preparation_and_invalid_head_cannot_fall_ba
                 kubo.bytes(&["cat", &format!("/ipfs/{expected}/etc/selected")]),
                 b"finalized Atom head"
             );
+            let listing = kubo.bytes(&["ls", &format!("/ipfs/{expected}/etc")]);
+            assert_eq!(
+                String::from_utf8(listing).unwrap().contains("inherited"),
+                expected_head == head_cid
+            );
         } else {
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
             assert!(String::from_utf8_lossy(&output.stderr).contains("invalid authoritative head"));
         }
+    }
+}
+
+#[tokio::test]
+async fn signed_ipns_whiteout_head_matches_local_overlay_and_retains_payload() {
+    let Some(kubo) = Kubo::start() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let home = real_path(&home);
+    let baseline = home.join("baseline");
+    write(&baseline, "boot/kernel.wasm", &kernel());
+    write(&baseline, "etc/service/old", b"inherited content");
+    let payload = home.join("payload");
+    write(&payload, "etc/service/new", b"replacement content");
+    let payload = kubo.add(&payload).await;
+    let descriptor = put_whiteout(&kubo, Some(payload), &["/etc/service"]);
+    kubo.bytes(&["pin", "rm", &payload.to_string()]);
+
+    let key = libp2p::identity::Keypair::generate_ed25519();
+    let name = ww::ipns::canonical_name(key.public().to_peer_id());
+    let selected = format!("/ipfs/{descriptor}");
+    let record = rust_ipns::Record::new(
+        &key,
+        selected.as_bytes(),
+        chrono::Utc::now() + chrono::Duration::hours(1),
+        1,
+        ww::ipns::RECORD_TTL,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let app = axum::Router::new()
+        .route(
+            "/routing/v1/ipns/not-an-ipns-name",
+            axum::routing::get(|| async { axum::http::StatusCode::BAD_REQUEST }),
+        )
+        .route(
+            &format!("/routing/v1/ipns/{name}"),
+            axum::routing::get(move || async move {
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        ww::ipns::IPNS_RECORD_MEDIA_TYPE,
+                    )],
+                    record,
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let routing = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let signed = report(
+        &run(command(&home, &kubo.url, Some(&baseline)).args([
+            "--ipns-stem",
+            &name,
+            "--ipns-routing-url",
+            &routing,
+        ]))
+        .await,
+    );
+    server.abort();
+    assert!(!home.join(".ww/ipns").exists());
+    let root = signed["effective_root"].as_str().unwrap();
+    for cid in [descriptor.to_string(), root.to_owned()] {
+        kubo.bytes(&["pin", "ls", "--type=recursive", &cid]);
+    }
+    kubo.bytes(&["repo", "gc"]);
+    kubo.bytes(&["pin", "ls", "--type=indirect", &payload.to_string()]);
+    assert_eq!(
+        kubo.bytes(&["cat", &format!("/ipfs/{payload}/etc/service/new")]),
+        b"replacement content"
+    );
+    let listing = kubo.bytes(&["ls", &format!("/ipfs/{root}/etc/service")]);
+    let listing = String::from_utf8(listing).unwrap();
+    assert_eq!(listing.lines().count(), 1);
+    assert_eq!(listing.split_whitespace().last(), Some("new"));
+
+    let local = report(&run(command(&home, &kubo.url, Some(&baseline)).arg(&selected)).await);
+    assert_eq!(local["composer_profile"], cell::image::WHITEOUT_PROFILE);
+    assert_eq!(signed["composer_profile"], cell::image::WHITEOUT_PROFILE);
+    assert_eq!(local["effective_root"], signed["effective_root"]);
+    assert_eq!(local["retained_roots"], signed["retained_roots"]);
+
+    let withdrawn = report(&run(&mut command(&home, &kubo.url, Some(&baseline))).await);
+    let original = withdrawn["effective_root"].as_str().unwrap();
+    assert_ne!(original, root);
+    assert_eq!(
+        kubo.bytes(&["cat", &format!("/ipfs/{original}/etc/service/old")]),
+        b"inherited content"
+    );
+    for mount in [format!("{selected}:/etc"), format!("{selected}/etc")] {
+        let output = run(command(&home, &kubo.url, Some(&baseline)).arg(mount)).await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostic.contains("whiteout"), "{diagnostic}");
     }
 }
 
