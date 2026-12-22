@@ -393,14 +393,15 @@ jobs:
           --exact "$case_name" --format pretty --color never | tee "$log"
         grep -Fxq "test $case_name ... ok" "$log"
 
-    - name: Test scoped TCP and ordinary dialing on loopback
+    - name: Test interface generations, scoped TCP and ordinary dialing
       if: github.event_name != 'workflow_dispatch'
       shell: bash
       run: |
         set -euo pipefail
         log="$RUNNER_TEMP/scoped-tcp.log"
-        cargo test --locked -p ww --lib host::scoped_tcp:: -- \
+        cargo test --locked -p ww --lib -- host::interfaces:: host::scoped_tcp:: \
           --test-threads=2 --format pretty --color never | tee "$log"
+        grep -Fxq 'test host::interfaces::tests::loss_and_overflow_discard_continuity_even_for_equal_snapshots ... ok' "$log"
         grep -Fxq 'test host::scoped_tcp::tests::scoped_failure_does_not_drain_an_ordinary_stream_to_the_same_peer ... ok' "$log"
 
     - name: Test production and experimental Topic bindings and ordinary Cells
@@ -431,6 +432,9 @@ jobs:
           production::fanout_and_overload \
           production::grants_and_recursive_attenuation \
           production::lifecycle_and_capacity_recovery \
+          datagram::tests::interfaces::revisions_cancellation_and_terminal_wakeups \
+          datagram::tests::interfaces::one_discovery_cell_tracks_replacements_through_pid0 \
+          datagram::tests::interfaces::custom_pid0_filters_the_same_view \
           datagram::tests::independent_grants_and_source_metadata \
           datagram::tests::bounded_fanout_and_independent_revocation \
           datagram::tests::sink_grant_selects_the_generation_independently_of_reception \
