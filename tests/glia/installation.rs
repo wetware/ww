@@ -13,6 +13,8 @@ use isolated_kubo::Kubo;
 mod admission;
 #[path = "admission_tests.rs"]
 mod admission_tests;
+#[path = "fhs_proof.rs"]
+mod fhs_proof;
 #[path = "pipes.rs"]
 mod pipes;
 #[path = "stdlib_installation.rs"]
@@ -247,8 +249,10 @@ async fn signed_tools_follow_the_running_host_root() -> Result<()> {
     let first = package(&legacy, 1)?;
     let next = package(&legacy, 2)?;
     let fresh = tempfile::tempdir()?;
-    install(fresh.path(), &first).await;
-    installed(&fresh.path().join(".ww"), &first)?;
+    let server = Server::start(first.routes.clone()).await;
+    let fresh_home = fresh.path().canonicalize()?;
+    install_payload(&fresh_home, &first, Some(&server)).await;
+    let prior = fhs_proof::retained(&fresh_home, &first)?;
     install(home, &legacy).await;
     let mut running = Host::boot(home, &kubo, None).await?;
     let old = running.root().await?;
@@ -257,12 +261,11 @@ async fn signed_tools_follow_the_running_host_root() -> Result<()> {
         .unwrap_err()
         .to_string()
         .contains("no signed tool bin/glia/driver.wasm"));
-    let server = Server::start(first.routes.clone()).await;
     assert_eq!(
         update(home, &server, &first, false).await["activation"],
         false
     );
-    installed(&root, &first)?;
+    assert_eq!(fhs_proof::retained(home, &first)?, prior);
     assert_eq!(running.root().await?, old);
     assert!(select(&client, old, &first).await.is_err());
     running.child.kill().await?;
@@ -325,13 +328,14 @@ async fn signed_tools_follow_the_running_host_root() -> Result<()> {
             root.join("image-update.json"),
         )?;
         fs::write(root.join("installation.json"), before)?;
+        fs::write(root.join("fhs-release.json"), &prior)?;
         fs::write(root.join(driver), previous)?;
         let count = server.requests.lock().unwrap().len();
         let recovery = update(home, &server, &first, false).await;
         assert_eq!(recovery["release"], next.root.to_string());
         assert_eq!(server.requests.lock().unwrap().len(), count);
         assert!(!root.join("image-update.json").exists());
-        installed(&root, &next)?;
+        fhs_proof::retained(home, &next)?;
         host.verify(&fs::read(root.join("bin/ww"))?)?;
         assert_eq!(running.root().await?, active);
         select(&client, active, &first).await?;
@@ -377,5 +381,5 @@ async fn signed_tools_follow_the_running_host_root() -> Result<()> {
         ))
         .await?;
     running.child.kill().await?;
-    Ok(())
+    fhs_proof::recovery(home, &first, &prior, &next).await
 }

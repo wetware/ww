@@ -238,15 +238,38 @@ kernel and status baseline without replacing the Host. An unmanaged file
 at the new path blocks the update, even if its bytes match. Selecting a
 legacy release removes only a receipt-owned copy of `bin/welcome.wasm`.
 
+An install with a signed release descriptor records the baseline in
+`~/.ww/fhs-release.json`. This private reference identifies the signed proof
+by release CID, size and SHA-256. The installer shares immutable proofs under
+`~/.ww/bin/.ww-host-upgrade/proofs/` with native recovery. An image update
+leaves the native locator `installed-release.json` unchanged. The FHS proof
+covers only the signed inventory. It grants no authority over overlays,
+the running generation or execution.
+
+An absent FHS reference provides no descriptor evidence. Legacy and
+manifest-only installations can acquire a reference through a signed
+`ww image upgrade`, even when the payload is identical. An equivalent
+update preserves an existing reference. Reinstall and image update verify
+bound files against the signed inventory using the independent release
+keyring. During key rotation, keep the keys for both releases available.
+
 The Host retains both complete baseline generations under `.fhs-recovery/`
-and records `image-update.json` before changing any managed file.
+and records `image-update.json` before changing any managed file. Version 2
+records the prior binding (possibly absent) and the target proof reference.
+Use a Host that understands version 2 to recover such an update. Version 1
+journals can only recover an unbound installation.
 Startup holds a shared `~/.ww-fhs.lock` guard through local baseline capture.
 FHS writers acquire `MutationLock` before the exclusive FHS guard. A running Host
 keeps its previously captured baseline without holding either lock.
 
-After interruption, repeat `ww image upgrade`. Recovery finishes the recorded
-target when retained bytes verify, otherwise restores the retained previous
-baseline. Recovery never selects another release in the same invocation. If
+After interruption, repeat `ww image upgrade` with the independent keyring.
+Recovery selects the recorded target unless its retained payload is missing
+or corrupt. In that case recovery selects the previous baseline. Before
+writing files, recovery reauthenticates the selected proof, if bound, and
+verifies the entire inventory. A missing or invalid required proof leaves
+the journal pending. Restore the evidence and retry. Recovery restores the
+selected binding and receipt before clearing the journal. Recovery never
+selects another release in the same invocation. If
 neither generation is available, startup stays closed and recovery evidence
 remains. Unknown changed files cause refusal. Namespace configuration and signed
 state are never part of FHS rollback. `image-update-retained.json` identifies the

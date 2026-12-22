@@ -189,6 +189,14 @@ async fn update(home: &Path, server: &Server, fixture: &Fixture, check: bool) ->
 }
 
 async fn install(home: &Path, fixture: &Fixture) -> serde_json::Value {
+    install_payload(home, fixture, None).await
+}
+
+async fn install_payload(
+    home: &Path,
+    fixture: &Fixture,
+    server: Option<&Server>,
+) -> serde_json::Value {
     // Use the installer handoff so the signed Host is the current executable.
     let payload = home.join("fhs");
     for artifact in fixture.descriptor.deployment.artifacts() {
@@ -216,6 +224,13 @@ async fn install(home: &Path, fixture: &Fixture) -> serde_json::Value {
         .arg(home.join("CHECKSUMS.txt"))
         .arg("--signature")
         .arg(home.join("CHECKSUMS.txt.sig"));
+    if let Some(server) = server {
+        command
+            .arg("--bootstrap-release")
+            .arg(fixture.root.to_string())
+            .arg("--ipfs-url")
+            .arg(&server.endpoint);
+    }
     run(home, command).await.unwrap()
 }
 
@@ -328,6 +343,7 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
         std::fs::read(root.join("installation.json")).unwrap(),
         receipt
     );
+    assert!(!root.join("fhs-release.json").exists());
     let applied = update(home.path(), &server, &expanded, false).await;
     assert_eq!(applied["activation"], false);
     assert_eq!(applied["fhs"], checked["fhs"]);
@@ -361,6 +377,18 @@ async fn signed_image_update_adds_welcome_without_replacing_the_installed_host()
     let fresh = tempfile::tempdir().unwrap();
     let installed = install(fresh.path(), &expanded).await;
     assert_eq!(installed["fhs"], applied["fhs"]);
+    // An authenticated selection can bind an identical manifest-only
+    // installation without replacing any software or the native locator.
+    let active = fresh.path().join(".ww/fhs-release.json");
+    update(fresh.path(), &server, &expanded, true).await;
+    assert!(!active.exists());
+    let bound = update(fresh.path(), &server, &expanded, false).await;
+    assert_eq!(bound["changed_paths"], serde_json::json!([]));
+    assert_eq!(
+        std::fs::read(active).unwrap(),
+        std::fs::read(root.join("fhs-release.json")).unwrap()
+    );
+    assert!(!fresh.path().join(".ww/installed-release.json").exists());
     for (name, bytes) in [
         ("boot/kernel.wasm", &kernel),
         ("bin/status.wasm", &status),
@@ -481,6 +509,7 @@ async fn signed_image_update_changes_only_baseline_and_retains_complete_recovery
         "cat:/ipfs/{}",
         fixture.descriptor.hosts[0].artifact.root
     )));
+    assert!(root.join("fhs-release.json").is_file());
     let repeated = update(home.path(), &server, &fixture, false).await;
     assert_eq!(repeated["changed_paths"], serde_json::json!([]));
 
@@ -503,6 +532,7 @@ async fn signed_image_update_changes_only_baseline_and_retains_complete_recovery
     assert_eq!(recovered["fhs"]["status_blake3"], receipt.hashes[2]);
     assert_eq!(recovered["recovery"], "restored previous FHS baseline");
     assert_eq!(std::fs::read(root.join(software[2])).unwrap(), status);
+    assert!(!root.join("fhs-release.json").exists());
     assert_eq!(server.requests.lock().unwrap().len(), requests_before);
 }
 impl Drop for Server {

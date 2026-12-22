@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use super::provenance::{AuthenticatedGeneration, ProofReference};
 use super::{ArtifactIdentity, DigestAlgorithm};
 
 pub(super) const MAX_RECORD: usize = 64 * 1024;
@@ -23,24 +24,12 @@ pub(super) struct Paths {
 }
 
 impl Paths {
-    pub fn open(home: &Path) -> Result<Self> {
+    fn layout(home: &Path) -> Result<Self> {
         let root = home.join(".ww");
         directory(home)?;
         directory(&root)?;
         directory(&root.join("bin"))?;
         let store = root.join("bin/.ww-host-upgrade");
-        if !exists(&store)? {
-            checkpoint("store.mkdir.before")?;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&store)
-                .context("create Host recovery directory")?;
-            checkpoint("store.mkdir.after")?;
-        }
-        directory(&store)?;
-        // Reopening must complete a directory creation interrupted before its
-        // parent sync; existence alone is not evidence of durable admission.
-        sync_parent(&store)?;
         Ok(Self {
             executable: root.join("bin/ww"),
             journal: root.join("host-upgrade.json"),
@@ -50,6 +39,24 @@ impl Paths {
             proofs: store.join("proofs"),
             store,
         })
+    }
+
+    pub fn open(home: &Path) -> Result<Self> {
+        let paths = Self::layout(home)?;
+        let store = &paths.store;
+        if !exists(store)? {
+            checkpoint("store.mkdir.before")?;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(store)
+                .context("create Host recovery directory")?;
+            checkpoint("store.mkdir.after")?;
+        }
+        directory(store)?;
+        // Reopening must complete a directory creation interrupted before its
+        // parent sync; existence alone is not evidence of durable admission.
+        sync_parent(store)?;
+        Ok(paths)
     }
 
     pub fn artifact(&self, identity: &ArtifactIdentity) -> PathBuf {
@@ -127,7 +134,7 @@ fn open_write(path: &Path) -> Result<File> {
 }
 
 // Image journals contain two 64 KiB receipts, each serialized as a JSON
-// byte array (up to four bytes per octet), plus the release locator.
+// byte array (up to four bytes per octet), a locator and two proof references.
 fn record_limit(path: &Path) -> usize {
     match path.file_name().and_then(|name| name.to_str()) {
         Some("image-update.json" | "image-update-retained.json") => MAX_RECORD * 8 + 1024,
@@ -151,18 +158,19 @@ pub fn read_record(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-pub(super) fn read_private_record(path: &Path) -> Result<Option<Vec<u8>>> {
+/// Require a private record of at most 64 KiB, even for privileged readers.
+pub fn read_private_record(path: &Path) -> Result<Option<Vec<u8>>> {
     if !exists(path)? {
         return Ok(None);
     }
     let file = open_read(path)?;
     ensure!(
         file.metadata()?.mode() & 0o177 == 0,
-        "native record must be private and non-executable"
+        "record must be private and non-executable"
     );
     let mut bytes = Vec::new();
     file.take(MAX_RECORD as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_RECORD, "native record exceeds 64 KiB");
+    ensure!(bytes.len() <= MAX_RECORD, "private record exceeds 64 KiB");
     Ok(Some(bytes))
 }
 
@@ -530,7 +538,29 @@ mod proof_tests {
     }
 }
 
-const MAX_PROOF: usize = 8 * 1024 * 1024;
+const MAX_PROOF: usize = crate::release::descriptor::MAX_SIGNED_RELEASE_PROOF_BYTES;
+
+/// Read an immutable envelope without creating recovery directories during
+/// preflight. The caller must still authenticate it against independent keys.
+pub fn release_proof(
+    home: &Path,
+    reference: &ProofReference,
+) -> Result<crate::release::descriptor::SignedReleaseProof> {
+    let paths = Paths::layout(home)?;
+    directory(&paths.store)?;
+    paths.validate_proof_directory()?;
+    reference.verify(&read_proof(&paths.proof(reference)?)?)
+}
+
+/// Native and FHS selections can refer to the same immutable proof. Neither
+/// retaining nor finding an envelope changes either active selection.
+pub fn retain_release_proof(
+    home: &Path,
+    generation: &AuthenticatedGeneration,
+) -> Result<ProofReference> {
+    Paths::open(home)?.retain_proof(generation)?;
+    Ok(generation.record().proof.clone())
+}
 
 pub(super) fn read_proof(path: &Path) -> Result<Vec<u8>> {
     let file = open_read(path)?;
@@ -589,7 +619,15 @@ pub(super) fn write_proof(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl Paths {
-    pub(super) fn proof(&self, reference: &super::provenance::ProofReference) -> Result<PathBuf> {
+    pub(super) fn retain_proof(&self, generation: &AuthenticatedGeneration) -> Result<()> {
+        self.create_proof_directory()?;
+        write_proof(
+            &self.proof(&generation.record().proof)?,
+            generation.proof_bytes(),
+        )
+    }
+
+    pub(super) fn proof(&self, reference: &ProofReference) -> Result<PathBuf> {
         reference.validate()?;
         Ok(self.proofs.join(&reference.root))
     }
