@@ -177,7 +177,7 @@ pub(crate) fn resolved_named_path(
     Ok((root, prefix))
 }
 
-fn canonical_components(path: &str) -> Result<Vec<String>> {
+pub(crate) fn canonical_components(path: &str) -> Result<Vec<String>> {
     let mut components = Vec::new();
     for component in path.split('/') {
         ensure!(

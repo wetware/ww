@@ -1,5 +1,10 @@
 @0xfd7ee007b55f9982;
 
+# Frozen bytecode-only Runtime. Keep the Data pointer at parameter slot zero.
+interface Runtime @0x87384748df10173c {
+  load @0 (wasm :Data) -> (executor :Executor);
+}
+
 # Frozen Executor wire surface before withLimits. The test passes the Membrane
 # and Process pointers as capabilities so this schema can compile independently.
 interface Executor @0xbfa37c1e99b4a492 {

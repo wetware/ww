@@ -214,6 +214,48 @@ UnixFS mutation, or CID derivation.
 keep a spawned process running; use `Process.kill()` to request termination
 and `Process.wait()` to observe completed cleanup.
 
+### RuntimeV2 (ABI only)
+
+`system::system_capnp::runtime_v2` and `authority::system_capnp::runtime_v2`
+share the [wire contract](../../capnp/system.capnp). Only test providers
+implement it. `Membrane.graft` and `ExecutionOffer.runtime` still return
+`Runtime`. Its first parameter is a data pointer. The new interface uses
+a struct pointer and a distinct interface ID. Neither interface extends
+the other. Existing grants and image-bound Executors retain their scope.
+
+`RuntimeV2.load(executable) -> (executor, outcome)` grants all three input
+forms under one method key. Providers must bound retrieval independently
+and use only facilities provisioned for the provider.
+
+| `Executable` arm | Input |
+|---|---|
+| `bytecode` | Exact component bytes. |
+| `cid` | A raw block or DAG-PB UnixFS object. |
+| `unixfs` | A directory CID and a nonempty relative UTF-8 path. |
+
+`CID.bytes` carries one canonical binary CID. Preserve CIDv0 and CIDv1
+without converting between versions. Reject trailing bytes. Split paths
+on `/` and reject empty, dot and parent components and ASCII controls.
+Match names literally. The native `cell::executable::Executable` reader
+limits paths to 16 KiB and 128 components and bytecode to 8 MiB.
+The loader never selects a Host path, resolves IPNS or appends `main.wasm`.
+
+| `LoadOutcome` arm | Meaning |
+|---|---|
+| `loaded` | The provider sets `executor`. `bytecodeCid` identifies the exact bytes with CIDv1/raw/BLAKE3-256. `sourceFile` identifies the selected raw block or UnixFS file and is absent for supplied bytes. |
+| `missing` | A verified directory lacks a requested path component. Only this result permits trying another search directory. |
+| `directory` | The selected immutable directory CID. The caller chooses any entry point. |
+| `invalid` | Uninitialized result. Reject the reply. |
+
+Unreachable roots, unavailable linked blocks, verification errors, exhausted
+budgets, denials and compilation failures reject the RPC. Never infer absence
+from an exception or an absent Executor. Reject unknown or inconsistent replies.
+
+Callers can send `load.pipeline.get_executor().spawn_request()` before
+awaiting the load promise. A rejected load or a result without an Executor
+breaks the dependent call. Inspect the load result to distinguish those cases.
+Callers that need to check identity before launch must wait for that check.
+
 ### Executor
 
 | Method | Signature | Description |

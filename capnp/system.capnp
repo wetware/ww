@@ -107,9 +107,58 @@ interface AuthPolicy @0xb1322fcb32c13bc1 {
   }
 }
 
-interface Runtime {
+interface Runtime @0x87384748df10173c {
+  # Existing grants retain the original interface ID and bytecode-only ABI.
   load @0 (wasm :Data) -> (executor :Executor);
   # Compile or retrieve cached code and return an Executor bound to the supplied WASM bytes.
+}
+
+struct CID {
+  bytes @0 :Data;
+  # One canonical binary CID, including version, codec and multihash.
+  # Preserve the implicit version and codec of CIDv0.
+}
+
+struct UnixFSPath {
+  root @0 :CID;
+  path @1 :Text;
+  # Nonempty relative UTF-8 path. Reject empty, "." and ".." components
+  # and ASCII control bytes. Match names literally without normalization.
+}
+
+struct Executable {
+  union {
+    bytecode @0 :Data;
+    cid      @1 :CID;
+    # Raw block or UnixFS object. The codec determines how to read it.
+    unixfs   @2 :UnixFSPath;
+  }
+}
+
+struct LoadOutcome {
+  union {
+    invalid @0 :Void;
+    # An absent or uninitialized result must fail closed.
+    loaded :group {
+      bytecodeCid @1 :CID;
+      # CIDv1/raw/BLAKE3-256 of the exact bytes bound to the Executor.
+      sourceFile @2 :CID;
+      # Selected file or raw block CID. Absent for supplied bytecode.
+    }
+    missing @3 :Void;
+    # A verified UnixFS directory lacks a requested path component.
+    directory @4 :CID;
+    # The selected object is a directory. No implicit entry point.
+  }
+}
+
+interface RuntimeV2 @0xe7befcde172da491 {
+  load @0 (executable :Executable) -> (executor :Executor, outcome :LoadOutcome);
+  # One method grants all three input forms. Use only provisioned retrieval
+  # facilities and enforce resource limits independently of method access.
+  # Keep executor directly pipelineable. Set it exactly for loaded.
+  # Reject the call on malformed input, denial, unavailable blocks,
+  # verification failure, resource exhaustion or compilation failure.
 }
 
 struct FuelPolicy {

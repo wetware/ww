@@ -344,6 +344,25 @@ jobs:
       if: github.event_name != 'workflow_dispatch'
       run: make test-guest-session-cancel
 
+    - name: Test Runtime wire compatibility and pipelined execution
+      if: github.event_name != 'workflow_dispatch'
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$RUNNER_TEMP/runtime-abi.log"
+        cargo test --locked -p ww --lib launcher::compat_tests::runtime:: -- \
+          --test-threads=2 --format pretty --color never | tee "$log"
+        for case_name in \
+          guest_pipelines_spawn_for_all_inputs \
+          only_verified_absence_is_missing \
+          frozen_runtime_interoperates_without_granting_v2 \
+          method_guards_distinguish_runtime_ids_and_follow_executors \
+          rejects_malformed_inputs_before_retrieval \
+          rejects_inconsistent_or_uninitialized_outcomes
+        do
+          grep -Fxq "test launcher::compat_tests::runtime::$case_name ... ok" "$log"
+        done
+
     - name: Test recursive attenuation through real Wasm
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
       shell: bash
