@@ -1,0 +1,4 @@
+let main () =
+  let _ = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 72) in
+  let _ = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 105) in
+  Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 10)

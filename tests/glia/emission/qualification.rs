@@ -1,15 +1,21 @@
 //! Test-only coordinator. Feed only successfully completed frontend output
 //! to the real backend. Do not include native comparisons or probes in timing.
-use super::{build, cell::Frontend, compile, family, profile, Pipeline};
+use super::{build, cell::Frontend, compile, family, prelude, profile, Pipeline};
 use glia_frontend::{
-    analysis::{analyze_with_planning, Failure},
+    analysis::Failure,
     command::core_wat,
     types::{Error, Planning},
     SOURCE_BYTES, TOKEN_BUDGET,
 };
 use std::time::Instant;
 
-const UNIT: &str = include_str!("../conformance/m1/unit-main.glia");
+macro_rules! m1 {
+    ($name:literal) => {
+        include_str!(concat!("../conformance/m1/", $name, ".glia"))
+    };
+}
+
+const UNIT: &str = m1!("unit-main");
 
 async fn reject(front: &Frontend, source: &[u8], expected: &str) {
     let sample = front.run(source).await;
@@ -25,8 +31,64 @@ async fn reject(front: &Frontend, source: &[u8], expected: &str) {
     );
 }
 
+// Compare the phase and the command occurrence, including on rejected M1 inputs.
+fn rejection(source: &str, planner: Planning) -> String {
+    use glia_frontend::command::{Failure as Lower, IrFailure, SpecializationFailure};
+    let mut work = profile::WORK;
+    let (reason, site) = match prelude::analyze(source, 1, &mut work, planner) {
+        Err(Failure::Parse {
+            revision,
+            diagnostic,
+        }) => {
+            assert_eq!(revision, 1);
+            return format!("parse {:?} {:?}", diagnostic.kind, diagnostic.span);
+        }
+        Err(Failure::Entry(o)) => ("check Entry", o),
+        Err(Failure::Unsupported(o)) => ("check Unsupported", o),
+        Err(Failure::Unresolved(o)) => ("check Unresolved", o),
+        Err(Failure::NotCallable { site, .. }) => ("check NotCallable", site),
+        Err(Failure::Mismatch { site, .. }) => ("check Mismatch", site),
+        Err(Failure::Conflict(c)) => ("check Conflict", c.primary),
+        Err(e) => panic!("unexpected native failure {e:?}"),
+        Ok(a) => match core_wat(&a, &mut work, profile::PLAN, profile::EMIT).unwrap_err() {
+            Lower::Ir(IrFailure::Unsupported(o)) => ("IR Unsupported", o),
+            Lower::Specialization(SpecializationFailure::Unsupported(o)) => {
+                ("specialization Unsupported", o)
+            }
+            e => panic!("unexpected lowering failure {e:?}"),
+        },
+    };
+    assert_eq!(site.source, 1);
+    format!("{reason} {:?}", site.span)
+}
+
 async fn boundaries(front: &Frontend) {
+    // M1 also runs with its own digit and projection profiles in the
+    // checker suite. The production image deliberately selects neither.
     for (source, reason) in [
+        (m1!("echo-byte"), "specialization Unsupported"),
+        (m1!("map"), "check Unsupported"),
+        (m1!("map-output"), "check Unsupported"),
+        (m1!("reject-transitive-output"), "check Unsupported"),
+        (m1!("explicit-argument"), "check Unresolved"),
+        (m1!("ignore-callback"), "check Unresolved"),
+        (m1!("operand-order"), "check Unresolved"),
+        (m1!("partial"), "check Unresolved"),
+        (m1!("polymorphic-value"), "check Unresolved"),
+        (m1!("reject-application"), "check Unresolved"),
+        (m1!("reject-generalization"), "check Unresolved"),
+        (m1!("reject-perform-function"), "check Unresolved"),
+        (m1!("reject-pure-partial"), "check Unresolved"),
+        (m1!("wrap"), "check Unresolved"),
+        (m1!("reject-syntax"), "parse Syntax"),
+        ("let main () = perform IO::write_byte 7", "check Mismatch"),
+        ("let main () = perform IO::read_byte 2", "check Mismatch"),
+        ("let main () = let _ = perform IO::read_byte () in ()", "specialization Unsupported"),
+        ("let unused = Byte::to_i32 let main () = ()", "specialization Unsupported"),
+        // A fold inside arithmetic lacks a fixed empty row even with a unit callback.
+        ("let main () = let _ = 64 + (let _ = Option::fold () (func b -> ()) (Byte::of_i32 65) in 2) in ()", "specialization Unsupported"),
+        ("let main () = let _ = 64 + (let _ = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 65) in 2) in ()", "specialization Unsupported"),
+        ("let main () !pure = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 256)", "check Conflict"),
         ("let main () =", "parse Syntax"),
         ("let x = 1", "check Entry"),
         (
@@ -44,7 +106,7 @@ async fn boundaries(front: &Frontend) {
             "IR Unsupported",
         ),
         ("let main () = missing", "check Unresolved"),
-        ("let main () = perform IO::write_i32 7", "check Unsupported"),
+        ("let main () = perform IO::write_i32 7", "check Unresolved"),
         (fixture!("specialize/bad-source"), "check NotCallable"),
         (fixture!("specialize/weak-error"), "check Mismatch"),
         (fixture!("specialize/staged"), "IR Unsupported"),
@@ -60,28 +122,10 @@ async fn boundaries(front: &Frontend) {
         ),
         (fixture!("specialize/capture"), "specialization Unsupported"),
     ] {
-        // Verify the exact span against the native checker or lowering stage.
-        let mut work = profile::WORK;
-        let span = match glia_frontend::analysis::analyze(source, 1, &mut work) {
-            Err(Failure::Parse { diagnostic, .. }) => diagnostic.span,
-            Err(
-                Failure::Entry(o)
-                | Failure::Unsupported(o)
-                | Failure::Unresolved(o)
-                | Failure::NotCallable { site: o, .. }
-                | Failure::Mismatch { site: o, .. },
-            ) => o.span,
-            Err(e) => panic!("unexpected native failure {e:?}"),
-            Ok(a) => {
-                use glia_frontend::command::{Failure as Lower, IrFailure, SpecializationFailure};
-                match core_wat(&a, &mut work, profile::PLAN, profile::EMIT).unwrap_err() {
-                    Lower::Ir(IrFailure::Unsupported(o))
-                    | Lower::Specialization(SpecializationFailure::Unsupported(o)) => o.span,
-                    e => panic!("unexpected lowering failure {e:?}"),
-                }
-            }
-        };
-        reject(front, source.as_bytes(), &format!("{reason} {span:?}")).await;
+        let guarded = rejection(source, Planning::Guarded);
+        assert_eq!(guarded, rejection(source, Planning::Full));
+        assert!(guarded.starts_with(reason), "{source}: {guarded}");
+        reject(front, source.as_bytes(), &guarded).await;
     }
     reject(front, b"let \xff", "InvalidUtf8 4..5").await;
     reject(front, b"let \xe2\x80", "InvalidUtf8 4..6").await;
@@ -133,10 +177,10 @@ fn independent(n: usize) -> String {
 // exhausts the same work allowance on sufficiently wide declaration sets.
 fn reference(source: &str, case: &str) -> String {
     let mut work = profile::WORK;
-    let a = analyze_with_planning(source, 1, &mut work, Planning::Guarded).unwrap();
+    let a = prelude::analyze(source, 1, &mut work, Planning::Guarded).unwrap();
     let expected = core_wat(&a, &mut work, profile::PLAN, profile::EMIT).unwrap();
     let mut work = profile::WORK;
-    match analyze_with_planning(source, 1, &mut work, Planning::Full) {
+    match prelude::analyze(source, 1, &mut work, Planning::Full) {
         Ok(full) => assert_eq!(
             expected,
             core_wat(&full, &mut work, profile::PLAN, profile::EMIT).unwrap()
@@ -241,6 +285,13 @@ pub(super) async fn test(p: &Pipeline<'_>) {
         measure(p, &meter, case, src, true).await;
     }
     boundaries(&p.frontend).await;
+    p.production
+        .reject(
+            "source",
+            m1!("echo-byte").as_bytes(),
+            "specialization Unsupported",
+        )
+        .await;
     for (name, expr) in [
         ("sum4096", "0".to_owned() + &" + 1".repeat(4096)),
         ("neg4096", "-".repeat(4096) + "(1)"),
@@ -301,7 +352,7 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     {
         use glia_frontend::command::{Failure as Lower, SpecializationFailure};
         let mut work = profile::WORK;
-        let a = analyze_with_planning(&excess, 1, &mut work, Planning::Guarded).unwrap();
+        let a = prelude::analyze(&excess, 1, &mut work, Planning::Guarded).unwrap();
         assert!(matches!(
             core_wat(&a, &mut work, profile::PLAN, profile::EMIT),
             Err(Lower::Specialization(SpecializationFailure::BodyLimit))

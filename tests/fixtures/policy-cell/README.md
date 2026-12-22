@@ -25,6 +25,9 @@ The integration command includes the Host registration and issuance tests.
 The policy-exit case intentionally stops the policy with status 42. A passing
 test confirms that login failed and PID0 stopped.
 
+See [concurrent reauthentication](recovery.md) for the two-generation
+workload, recovery schedules and resource measurements.
+
 ## Stock PID0
 
 Fast CI runs `python3 tests/test_owner_policy.py` on pull requests and

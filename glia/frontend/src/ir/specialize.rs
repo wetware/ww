@@ -6,9 +6,13 @@ use crate::Span;
 use std::ops::Range;
 
 mod budget;
+mod write;
+#[cfg(test)]
+mod write_tests;
 use budget::Budget;
 pub use budget::Limits;
 use budget::Usage;
+pub(crate) use write::ByteAction;
 
 #[cfg(test)]
 mod controls;
@@ -26,6 +30,8 @@ pub(crate) enum Scalar {
 pub(crate) enum ValueKind {
     Scalar(Scalar),
     Pair([Scalar; 2]),
+    Byte,
+    OptionByte,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,10 +63,11 @@ pub(crate) struct Body<'p> {
     pub ops: Range<usize>,
 }
 
-/// Straight-line actions in evaluation order. Unit is a logical value too.
+/// Ordered actions with structured conditional callback regions. Unit is a logical value too.
 /// A body receives its argument in the formal binding and leaves one result.
 #[derive(Clone, Copy)]
 pub(crate) enum Action<'p> {
+    Byte(ByteAction),
     /// Static function or alias. No body evaluation.
     Declare(&'p Definition),
     /// Push a literal or load a binding in the current activation.
@@ -116,14 +123,18 @@ enum Binding<'p> {
     Vacant,
     Function(&'p Definition, [Option<usize>; 4]),
     Alias,
+    Ordinary(BindingId, crate::analysis::Ordinary<'p>),
     Data {
         id: BindingId,
         owner: Option<usize>, // None is command initialization, Some is a body.
+        callback: Option<Id>,
         kind: ValueKind,
     },
 }
 
 enum Task<'p> {
+    Byte(ByteAction),
+    EndFold(Id, Option<Id>),
     Eval(Id),
     SaveLeft(&'p Node<'p>),
     FinishPair(&'p Node<'p>, [Scalar; 2]),
@@ -151,11 +162,16 @@ struct Builder<'p, 'w> {
     bodies: Vec<Body<'p>>,
     next: usize,
     frame: Option<Frame>,
+    callback: Option<Id>,
+    equalities: Vec<u32>,
 }
 
 impl<'p> Plan<'p> {
     pub fn build(program: &'p Program<'p>, work: &mut u32, limits: Limits) -> Result<Self> {
         let mut budget = Budget::new(work, limits);
+        if program.first_byte.is_some() {
+            write::check_inventory(program, &mut budget)?;
+        }
         budget.charge(program.definitions.len())?;
         let count = program
             .definitions
@@ -171,13 +187,15 @@ impl<'p> Plan<'p> {
         }
         let mut b = Builder {
             program,
-            budget,
             bindings,
             tasks: Vec::new(),
             ops: Vec::new(),
             bodies: Vec::new(),
             next: 0,
             frame: None,
+            callback: None,
+            equalities: write::equality_index(program, &mut budget)?,
+            budget,
         };
         for def in program.roots() {
             b.define(def)?;
@@ -255,6 +273,10 @@ impl<'p> Builder<'p, '_> {
     fn value_kind(&mut self, node: &Node<'_>) -> Result<ValueKind> {
         let (root, shape) = self.resolve(node.judgment.ty)?;
         match shape {
+            Shape::Byte => Ok(ValueKind::Byte),
+            Shape::Option(inner) if self.resolve(inner)?.1 == Shape::Byte => {
+                Ok(ValueKind::OptionByte)
+            }
             Shape::Pair(left, right) => Ok(ValueKind::Pair([
                 self.scalar(left, &node.span)?,
                 self.scalar(right, &node.span)?,
@@ -320,7 +342,16 @@ impl<'p> Builder<'p, '_> {
         else {
             return Err(Failure::InconsistentAnalysis);
         };
-        self.pure(latent, &self.program.node(def.body).span)?;
+        let body = self.program.node(def.body);
+        if self.program.first_byte.is_some() && key.declaration == self.program.entry {
+            // Validate the entry by its actual ordered actions. Only the
+            // closed callback regions and explicit writes may add effects.
+            if latent != body.judgment.evaluation {
+                return Err(self.unsupported(&body.span));
+            }
+        } else {
+            self.pure(latent, &body.span)?;
+        }
         let argument = self.resolve(argument)?.0;
         let result = self.resolve(result)?.0;
         self.frame = Some(Frame {
@@ -338,6 +369,7 @@ impl<'p> Builder<'p, '_> {
             self.bindings[id.index as usize] = Binding::Data {
                 id,
                 owner: Some(number),
+                callback: None,
                 kind: ValueKind::Scalar(key.argument),
             };
         }
@@ -362,6 +394,11 @@ impl<'p> Builder<'p, '_> {
     }
 
     fn define(&mut self, def: &'p Definition) -> Result<()> {
+        if let Initializer::Alias(target) = def.kind {
+            if self.program.first_byte.is_some() && self.ordinary_alias(def, target)? {
+                return self.emit(Action::Declare(def));
+            }
+        }
         match def.kind {
             Initializer::Function { .. } => return self.emit(Action::Declare(def)),
             Initializer::Alias(target)
@@ -384,6 +421,11 @@ impl<'p> Builder<'p, '_> {
             self.budget.charge(1)?;
             match task {
                 Task::Eval(id) => self.eval(id)?,
+                Task::Byte(op) => self.byte(op)?,
+                Task::EndFold(fold, outer) => {
+                    self.callback = outer;
+                    self.byte(ByteAction::End(fold))?;
+                }
                 Task::SaveLeft(node) => self.emit(Action::SaveLeft(node))?,
                 Task::FinishPair(node, fields) => self.emit(Action::FinishPair(node, fields))?,
                 Task::Step(steps) => self.step(steps)?,
@@ -394,6 +436,7 @@ impl<'p> Builder<'p, '_> {
                     self.bindings[def.binding.index as usize] = Binding::Data {
                         id: def.binding,
                         owner: self.frame.as_ref().map(|f| f.number),
+                        callback: self.callback,
                         kind,
                     };
                     self.emit(Action::Bind(def, kind))?;
@@ -465,8 +508,22 @@ impl<'p> Builder<'p, '_> {
 
     fn eval(&mut self, id: Id) -> Result<()> {
         let node = self.program.node(id);
-        self.pure(node.judgment.evaluation, &node.span)?;
+        // In the write subset, groups and lets sequence their children.
+        // Applications still need a pure target or a verified fold.
+        if self.write_scope() {
+            match node.op {
+                Op::Perform { .. } => return self.write(id, node),
+                Op::Fold { .. } => return self.fold(id, node),
+                Op::Group(_) | Op::Let(..) | Op::Apply { .. } => {}
+                _ => self.pure(node.judgment.evaluation, &node.span)?,
+            }
+        } else {
+            self.pure(node.judgment.evaluation, &node.span)?;
+        }
         match node.op {
+            Op::Ordinary { .. } | Op::Perform { .. } | Op::Callback { .. } | Op::Fold { .. } => {
+                Err(self.unsupported(&node.span))
+            }
             Op::Unit | Op::Integer(_) => {
                 let scalar = self.scalar(node.judgment.ty, &node.span)?;
                 self.emit(Action::Value(node, ValueKind::Scalar(scalar)))
@@ -476,14 +533,20 @@ impl<'p> Builder<'p, '_> {
                     .bindings
                     .get(instance.binding.index as usize)
                     .ok_or(Failure::InconsistentAnalysis)?;
-                let Binding::Data { id, owner, kind } = *slot else {
+                let Binding::Data {
+                    id,
+                    owner,
+                    callback,
+                    kind,
+                } = *slot
+                else {
                     return Err(self.unsupported(&node.span));
                 };
                 if id != instance.binding {
                     return Err(Failure::InconsistentAnalysis);
                 }
                 // Reject captures before resolving in an unrelated scalar frame.
-                if owner != self.frame.as_ref().map(|f| f.number) {
+                if owner != self.frame.as_ref().map(|f| f.number) || callback != self.callback {
                     return Err(self.unsupported(&node.span));
                 }
                 if self.value_kind(node)? != kind {
@@ -523,6 +586,11 @@ impl<'p> Builder<'p, '_> {
                 latent,
                 ..
             } => {
+                if self.write_scope() {
+                    if let Some((_, d)) = self.ordinary(callee)? {
+                        return self.convert(id, d, argument, *latent);
+                    }
+                }
                 // A direct reference or group costs no runtime lookup.
                 // Never bypass an expression that computes the callee.
                 let instance = loop {

@@ -1,107 +1,14 @@
 //! Opt-in socket tests. No network access in the default fixture suite.
 use super::*;
-use nix::{
-    libc,
-    net::if_::if_nametoindex,
-    sys::socket::{recvmsg, setsockopt, sockopt, ControlMessageOwned, MsgFlags, SockaddrIn},
-};
-use socket2::{Domain, Socket, Type};
-use std::{
-    io::{self, IoSliceMut},
-    num::NonZeroU32,
-    os::fd::AsRawFd,
-};
-use tokio::{io::Interest, net::UdpSocket, task::JoinHandle};
+use nix::net::if_::if_nametoindex;
+use ww::host::multicast::{self, MulticastTopic};
 
 #[cfg(target_os = "linux")]
 mod linux;
 
-fn bound(interface: &Interface) -> io::Result<Socket> {
-    let index = NonZeroU32::new(interface.index).expect("interface index");
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
-    socket.bind_device_by_index_v4(Some(index))?;
-    assert_eq!(socket.device_index_v4()?, Some(index));
-    socket.set_nonblocking(true)?;
-    Ok(socket)
-}
-
-fn join(interface: &Interface, group: SocketAddrV4) -> io::Result<UdpSocket> {
-    let socket = bound(interface)?;
-    socket.set_reuse_address(true)?;
-    #[cfg(target_os = "linux")]
-    socket.set_multicast_all_v4(false)?;
-    setsockopt(&socket, sockopt::Ipv4PacketInfo, &true)?;
-    // Leave unicast listeners on this port alone.
-    socket.bind(&group.into())?;
-    socket.join_multicast_v4(group.ip(), &interface.local)?;
-    UdpSocket::from_std(socket.into())
-}
-
-// Sending from the group-bound receiver fails on macOS. Bind the sender
-// to the generation's unicast address and let the kernel choose its port.
-fn sender(interface: &Interface) -> io::Result<std::net::UdpSocket> {
-    let socket = bound(interface)?;
-    socket.bind(&SocketAddrV4::new(interface.local, 0).into())?;
-    socket.set_multicast_if_v4(&interface.local)?;
-    socket.set_multicast_loop_v4(interface.local.is_loopback())?;
-    socket.set_multicast_ttl_v4(1)?;
-    assert_eq!(socket.multicast_ttl_v4()?, 1);
-    Ok(socket.into())
-}
-
-// Receive at most one bounded datagram per readiness event. The bound
-// port supplies the destination port. IP_PKTINFO supplies group and index.
-fn receive<'a>(
-    socket: &UdpSocket,
-    interface: &'a Interface,
-    data: &'a mut [u8],
-) -> io::Result<Packet<'a>> {
-    let mut ancillary = nix::cmsg_space!(libc::in_pktinfo);
-    let mut iov = [IoSliceMut::new(data)];
-    let msg = recvmsg::<SockaddrIn>(
-        socket.as_raw_fd(),
-        &mut iov,
-        Some(&mut ancillary),
-        MsgFlags::empty(),
-    )?;
-    let truncated = msg
-        .flags
-        .intersects(MsgFlags::MSG_TRUNC | MsgFlags::MSG_CTRUNC);
-    let source = msg.address.map(|a| SocketAddrV4::new(a.ip(), a.port()));
-    let mut ingress = None;
-    let mut destination = None;
-    if !truncated {
-        for cmsg in msg.cmsgs()? {
-            if let ControlMessageOwned::Ipv4PacketInfo(info) = cmsg {
-                #[cfg(target_os = "linux")]
-                {
-                    ingress = u32::try_from(info.ipi_ifindex).ok();
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    ingress = Some(info.ipi_ifindex);
-                }
-                let group = Ipv4Addr::from(info.ipi_addr.s_addr.to_ne_bytes());
-                destination = Some(SocketAddrV4::new(group, socket.local_addr()?.port()));
-            }
-        }
-    }
-    let len = msg.bytes;
-    Ok(Packet {
-        generation: interface,
-        source,
-        destination,
-        ingress,
-        truncated,
-        data: &data[..len],
-    })
-}
-
 struct Link {
     host: Host,
     source: SocketAddrV4,
-    worker: JoinHandle<()>,
-    stop: tokio::sync::oneshot::Sender<()>,
 }
 
 impl Link {
@@ -113,74 +20,41 @@ impl Link {
         recorder: Rc<Recorder>,
     ) -> capnp::Result<Self> {
         let index = if_nametoindex(name).unwrap();
-        let interface = Interface { local, index };
-        let socket = join(&interface, group).unwrap();
-        let tx = sender(&interface).unwrap();
-        let source = SocketAddrV4::new(local, tx.local_addr().unwrap().port());
-        let mut epochs = epoch.receiver.clone();
-        let issued = epoch.issued_seq;
-        let host = Host::configured(epoch, recorder, interface, group)?;
-        let (stop, closed) = tokio::sync::oneshot::channel();
-        let owner = host.scope.clone();
-        let worker = tokio::task::spawn_local(async move {
-            tokio::select! {
-                biased;
-                _ = closed => {},
-                Ok(_) = epochs.wait_for(|e| e.seq != issued) => {},
-                result = pump(&owner, &socket, &tx) => result.expect("multicast I/O"),
-            }
-            // Closing both sockets drops membership and queued kernel data.
-            drop((socket, tx));
-            println!("CLOSED index={index} local={local}");
+        let interface = multicast::Interface {
+            index: index.try_into().unwrap(),
+            local,
+            prefix_len: if local.is_loopback() { 8 } else { 24 },
+        };
+        let link = MulticastTopic::open("same", interface, group, epoch.clone(), limits())
+            .map_err(|e| Error::failed(e.to_string()))?;
+        let source = link.source();
+        let scope = Rc::new(Scope {
+            interface: Rc::new(Interface { local, index }),
+            group,
+            port: link.topic().port(),
+            epoch,
+            recorder,
         });
+        let host = Host {
+            scope,
+            topic: Owner::Multicast(link),
+        };
         println!("JOIN index={index} source={source} group={group} ttl=1");
-        Ok(Self {
-            host,
-            source,
-            worker,
-            stop,
-        })
+        Ok(Self { host, source })
     }
 
     async fn retire(self) {
-        // Signal the socket and cancel all Topic workers before yielding.
-        let _ = self.stop.send(());
         self.host.retire().await;
-        self.worker.await.unwrap();
     }
 
     async fn epoch_end(self) {
-        // Keep the stop sender alive. Only the epoch change can wake the worker.
-        self.worker.await.unwrap();
+        let Owner::Multicast(link) = self.host.topic else {
+            unreachable!()
+        };
+        // Do not request shutdown. Only the epoch change can wake the worker.
+        link.wait().await.unwrap();
         assert!(self.host.scope.epoch.check().is_err());
         assert!(self.host.scope.port.try_recv().is_err());
-        self.host.retire().await;
-    }
-}
-
-async fn pump(scope: &Scope, socket: &UdpSocket, tx: &std::net::UdpSocket) -> io::Result<()> {
-    let mut data = [0; MAX_DATA];
-    loop {
-        tokio::select! {
-            outgoing = scope.port.recv() => {
-                let Ok((destination, bytes)) = outgoing else { return Ok(()) };
-                if scope.check().is_err() { return Ok(()); }
-                assert_eq!(tx.send_to(&bytes, destination)?, bytes.len());
-            }
-            result = socket.readable() => {
-                result?;
-                let packet = match socket.try_io(Interest::READABLE, || receive(socket, &scope.interface, &mut data)) {
-                    Ok(packet) => packet,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(error) => return Err(error),
-                };
-                if scope.check().is_err() { return Ok(()); }
-                let (src, dst, index, truncated) = (packet.source, packet.destination, packet.ingress, packet.truncated);
-                let admitted = scope.observe(packet).await.is_ok();
-                println!("RX index={index:?} source={src:?} destination={dst:?} truncated={truncated} admitted={admitted}");
-            }
-        }
-        tokio::task::yield_now().await;
     }
 }
 
@@ -218,6 +92,46 @@ async fn loopback() {
             recorder(),
         )?;
         fresh.retire().await;
+        for drop_owner in [true, false] {
+            let tasks = ww::rpc::local_tasks::LocalTaskScope::enter();
+            let link = Link::open(
+                name,
+                Ipv4Addr::LOCALHOST,
+                GROUP,
+                EpochGuard::fixed(Epoch::zero()),
+                recorder(),
+            )?;
+            let source = link.source;
+            let (grant, _) = link.host.grant();
+            let Owner::Multicast(owner) = link.host.topic else {
+                unreachable!()
+            };
+            let mut counts = owner.counts();
+            publish(&grant, b"ready").await?;
+            // Wait for real I/O, then stop without sending another packet.
+            counts.wait_for(|c| c.admitted == 1).await.unwrap();
+            if drop_owner {
+                drop(owner);
+                expect_failure(
+                    publish(&grant, b"late").await,
+                    CallFailureCode::TargetRevoked,
+                );
+                // The worker must exit without any executor shutdown signal.
+                assert!(counts.changed().await.is_err());
+                tasks.shutdown();
+            } else {
+                tasks.shutdown();
+                owner.wait().await.unwrap();
+                expect_failure(
+                    publish(&grant, b"late").await,
+                    CallFailureCode::TargetRevoked,
+                );
+            }
+            tasks.wait().await;
+            let _tx = std::net::UdpSocket::bind(source).unwrap();
+            let _rx = std::net::UdpSocket::bind(GROUP).unwrap();
+            println!("PASS closed idle multicast sockets drop_owner={drop_owner}");
+        }
         Ok(())
     })
     .await;

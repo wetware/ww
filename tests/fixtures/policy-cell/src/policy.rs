@@ -139,8 +139,8 @@ impl auth_policy::Server for Policy {
             return Err(failed("unexpected execution offer presence"));
         }
         // Signal the harness through Alice's existing service, then keep
-        // her second authorization in flight until Bob stops the policy.
-        if self.mode == "exit" && key == second {
+        // her second authorization in flight until policy exit or epoch retirement.
+        if matches!(self.mode.as_str(), "exit" | "recovery") && key == second {
             let response = source.service.open_request().send().promise.await?;
             let mut write = response.get()?.get_leaf()?.write_request();
             write.get().set_value(42);
@@ -159,9 +159,16 @@ impl auth_policy::Server for Policy {
         } else {
             first
         };
-        let (id, stat, service) = if key == active || key == second {
+        // Before rotation, the two surviving credentials have opposite
+        // roles. Rotation also removes the first credential.
+        let (writer, reader) = if self.mode == "recovery" {
+            (third, replacement)
+        } else {
+            (second, third)
+        };
+        let (id, stat, service) = if key == active || key == writer {
             (alice, source.stat.clone(), source.service.clone())
-        } else if key == third {
+        } else if key == reader {
             (bob, None, read_only(source.service.clone())?)
         } else {
             results.get().init_decision().set_denied(());
