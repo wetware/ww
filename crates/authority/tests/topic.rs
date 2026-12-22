@@ -469,6 +469,18 @@ fn discovery_ipv6_validates_network_octets_in_both_bindings() -> capnp::Result<(
         panic!("wrong family")
     };
     assert_eq!(bytes?, &ip.octets());
+    // Neither an ordinary IPv6 address nor a mapped IPv4 address can
+    // pass an IPv4-only reader, including the Cell callback's reader.
+    for v6 in [ip, std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()] {
+        msg.init_root::<host::Builder>().set_ip(v6.into());
+        assert_eq!(
+            msg.get_root_as_reader::<cell::Reader>()?
+                .require_ipv4()
+                .unwrap_err()
+                .kind,
+            capnp::ErrorKind::Unimplemented
+        );
+    }
     for length in [0, 1, 15, 17, 32] {
         msg.init_root::<host::Builder>()
             .set_ipv6(&[0; 32][..length]);
