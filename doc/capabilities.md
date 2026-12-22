@@ -160,6 +160,34 @@ The caller must retire the generation on interface or address replacement.
 See [qualification and lifecycle](../tests/fixtures/topic/multicast.md).
 Stock PID0 does not open a membership.
 
+### Interface generations
+
+[`InterfaceManager`](../src/host/interfaces.rs) accepts injected observations
+on one executor `LocalSet`. No OS observer or stock service drives it yet.
+Use one manager per epoch. Keep the `Observer` handle for the lifetime of
+the subscription. Subscribe before starting a scan. Drain pending changes
+before submitting a complete snapshot. A concurrent change, a newer scan
+or a superseded observer makes the earlier result stale.
+
+Supply every IPv4 assignment, including addresses on ineligible links.
+Distinct local addresses can share a prefix. Conflicting assignments of
+the same local address make that source unavailable. The manager preserves
+a healthy binding indefinitely. Otherwise it selects the lowest eligible
+address per index and admits new owners in index order up to capacity.
+
+Report a known discontinuity immediately, even when a replacement has the
+same index and address. A rescan alone preserves existing owners. Confirmed
+loss of continuity, observer failure or snapshot overflow retires all owners.
+The platform observer must distinguish a request to rescan from actual loss.
+
+Each owner future must check liveness before exposing resources, respond to
+cancellation and join its work before returning. Use a generation child
+token for a pending [scoped TCP attempt](scoped-tcp.md). Cancellation never
+targets admitted connections. Poll `next_exit` alongside observations and
+rescan after a worker exits. The manager charges starting and retiring
+workers against the same limit until joined. Dropping the manager requests
+cancellation. Await `shutdown` for deterministic cleanup.
+
 ### Publication
 
 `Publisher.publish(msg :Data) -> ()` acknowledges admission only. A Topic
