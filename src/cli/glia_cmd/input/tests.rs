@@ -214,3 +214,97 @@ async fn pre_cancelled_file_does_not_attempt_to_open_missing_input() {
         ErrorKind::Interrupted
     );
 }
+
+#[cfg(unix)]
+mod native {
+    use super::super::native::flags as file_flags;
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+
+    #[tokio::test]
+    async fn pipe_returns_exact_bytes_and_restores_blocking_mode() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        let data = b"(module)\x00\xff\r\n";
+        writer.write_all(data).unwrap();
+        drop(writer);
+        let args = parse(&["--from-wat"]).unwrap();
+        let flags = file_flags(&reader).unwrap();
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        assert_eq!(args.read_native(&reader, pending()).await.unwrap(), data);
+        assert_eq!(file_flags(&reader).unwrap(), flags);
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_leaves_no_worker_waiting_for_the_producer() {
+        let (mut reader, mut writer) = io::pipe().unwrap();
+        let args = parse(&[]).unwrap();
+        let flags = file_flags(&reader).unwrap();
+        let (stop, signal) = tokio::sync::oneshot::channel();
+        {
+            let read = args.read_native(&reader, async { signal.await.unwrap() });
+            tokio::pin!(read);
+            assert!(futures::poll!(&mut read).is_pending());
+            stop.send(Ok(())).unwrap();
+            let err = read.await.unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().kind(),
+                ErrorKind::Interrupted
+            );
+        }
+        assert_eq!(file_flags(&reader).unwrap(), flags);
+        writer.write_all(b"next").unwrap();
+        drop(writer);
+        let mut bytes = vec![];
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"next");
+    }
+
+    #[tokio::test]
+    async fn dropping_pending_read_restores_only_the_mode_it_changed() {
+        let args = parse(&[]).unwrap();
+        let (blocking, _writer) = io::pipe().unwrap();
+        let (_tx, nonblocking) = tokio::net::unix::pipe::pipe().unwrap();
+        let nonblocking = nonblocking.into_nonblocking_fd().unwrap();
+        for reader in [blocking.as_fd(), nonblocking.as_fd()] {
+            let flags = file_flags(&reader).unwrap();
+            {
+                let read = args.read_native(&reader, pending());
+                tokio::pin!(read);
+                assert!(futures::poll!(&mut read).is_pending());
+            }
+            assert_eq!(file_flags(&reader).unwrap(), flags);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_registration_preserves_the_original_descriptor() {
+        let (_reader, writer) = io::pipe().unwrap();
+        let flags = file_flags(&writer).unwrap();
+        let error = parse(&[])
+            .unwrap()
+            .read_native(&writer, pending())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("register compiler stdin pipe"));
+        assert_eq!(file_flags(&writer).unwrap(), flags);
+    }
+
+    #[tokio::test]
+    async fn redirected_input_obeys_the_bound_and_a_file_operand_bypasses_stdin() {
+        let input = tempfile::NamedTempFile::new().unwrap();
+        input.as_file().set_len(SOURCE_LIMIT as u64 + 1).unwrap();
+        let error = parse(&[])
+            .unwrap()
+            .read_native(input.as_file(), pending())
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(&format!("exceeds {SOURCE_LIMIT} bytes")));
+        let args = parse(&[input.path().to_str().unwrap(), "--from-wat"]).unwrap();
+        let dir = std::fs::File::open(".").unwrap();
+        assert_eq!(
+            args.read_native(&dir, pending()).await.unwrap().len(),
+            SOURCE_LIMIT + 1
+        );
+    }
+}

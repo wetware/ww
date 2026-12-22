@@ -6,6 +6,9 @@ use cell::sched::MAX_COMPONENT_BYTES;
 use std::{future::Future, io, path::PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+#[cfg(unix)]
+mod native;
+
 // Match the frontend and driver Cell without linking the compiler into ww.
 const SOURCE_LIMIT: usize = 1 << 20;
 const CHUNK: usize = 16 * 1024;
