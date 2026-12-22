@@ -3146,6 +3146,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-shell"
+version = "0.1.0"
+dependencies = [
+ "glia-frontend",
+]
+
+[[package]]
 name = "glia-stage-fixture"
 version = "0.1.0"
 dependencies = [
