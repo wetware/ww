@@ -1,10 +1,11 @@
 //! One UTF-8 command in, one complete ABI v2 core on success.
 //! This entry has no RPC transport, image loader or tool grants.
-use glia_frontend::{analysis, command, SOURCE_BYTES};
+use glia_frontend::{command, types::Planning, SOURCE_BYTES};
 use glia_stdio::{read_bounded, write};
 mod diagnostic;
 #[cfg(all(feature = "measure", target_arch = "wasm32"))]
 mod meter;
+mod prelude;
 mod profile;
 
 wit_bindgen::generate!({
@@ -27,8 +28,8 @@ fn compile(
     let source = std::str::from_utf8(input).map_err(|e| diagnostic::encoding(e, input.len()))?;
     #[cfg(all(feature = "measure", target_arch = "wasm32"))]
     meter::input();
-    // Empty prelude. The checker owns parsing and commits one command.
-    let analysis = analysis::analyze(source, REVISION, work).map_err(diagnostic::check)?;
+    let analysis =
+        prelude::analyze(source, REVISION, work, Planning::Guarded).map_err(diagnostic::check)?;
     #[cfg(all(feature = "measure", target_arch = "wasm32"))]
     meter::checked(*work);
     command::core_wat(&analysis, work, plan, emit).map_err(diagnostic::lower)

@@ -154,14 +154,53 @@ fn explicit_auto_uses_redirected_stderr() {
 #[cfg(unix)]
 #[test]
 fn terminal_stderr_uses_compact_ansi_even_when_stdout_is_redirected() {
-    let capture = capture(true, &[]);
-    assert!(
-        capture.stderr.contains("Host service failed"),
-        "{}",
-        capture.stderr
-    );
-    assert!(capture.stderr.contains('\x1b'), "{}", capture.stderr);
-    assert!(serde_json::from_str::<Value>(capture.stderr.lines().next().unwrap()).is_err());
+    let env = [("WW_LOG_TEST_PROBE", "styles"), ("RUST_LOG", "ww=trace")];
+    let styled = capture(true, &env);
+    let plain = capture(true, &[env[0], env[1], ("NO_COLOR", "1")]);
+    let styled: Vec<_> = styled.stderr.lines().collect();
+    let plain: Vec<_> = plain.stderr.lines().collect();
+    assert_eq!(styled.len(), 5);
+    assert_eq!(plain.len(), 5);
+
+    for ((styled, plain), (level, message)) in styled.iter().zip(plain).zip([
+        ("\x1b[91mERROR\x1b[0m", "Host service failed"),
+        ("\x1b[93mWARN\x1b[0m", "Cell process failed"),
+        ("\x1b[92mINFO\x1b[0m", "Host service started"),
+        ("DEBUG", "Host service stopped"),
+        ("\x1b[2mTRACE\x1b[0m", "Cell process exited"),
+    ]) {
+        let (timestamp, rest) = styled.split_once(' ').unwrap();
+        let timestamp = timestamp
+            .strip_prefix("\x1b[2m")
+            .unwrap()
+            .strip_suffix("\x1b[0m")
+            .unwrap();
+        chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
+
+        let (header, body) = rest.split_once(":\x1b[0m ").unwrap();
+        let (target, line) = header
+            .strip_prefix(&format!("{level} \x1b[2m"))
+            .unwrap()
+            .rsplit_once(':')
+            .unwrap();
+        assert_eq!(target, "ww::logging_probe");
+        assert!(line.parse::<u32>().unwrap() > 0);
+        assert!(body.starts_with(&format!(
+            "cell{{\x1b[2mcell_id=\x1b[0m7 }} {message} \x1b[2mcategory=\x1b[0m"
+        )));
+        assert!(body.contains(" \x1b[2mcount=\x1b[0m42 "));
+        if level.contains("ERROR") {
+            assert!(body.contains(" \x1b[2merror=\x1b[0m\x1b[31m{"));
+            assert!(body.contains("}\x1b[0m \x1b[2mevent_code=\x1b[0m"));
+        }
+        let mut stripped = rest.to_owned();
+        for sgr in [
+            "\x1b[0m", "\x1b[2m", "\x1b[31m", "\x1b[91m", "\x1b[92m", "\x1b[93m",
+        ] {
+            stripped = stripped.replace(sgr, "");
+        }
+        assert_eq!(stripped, plain.split_once(' ').unwrap().1);
+    }
 }
 
 #[cfg(unix)]
@@ -239,6 +278,8 @@ fn listener_fields_remain_redacted_outside_the_bound_listener_callsite() {
             assert_eq!(events.len(), 1);
             assert_eq!(events[0]["fields"]["listener"], "[redacted]");
             assert_eq!(events[0]["fields"]["local_addr"], "[redacted]");
+            assert_eq!(events[0]["fields"]["summary_addr"], "[redacted]");
+            assert_eq!(events[0]["fields"]["listener_id"], "[redacted]");
         } else {
             assert!(
                 capture.stderr.contains(r#"local_addr="[redacted]""#),
@@ -526,16 +567,26 @@ fn swarm_listening_events_preserve_the_json_contract() {
 #[cfg(unix)]
 #[test]
 fn terminal_shows_one_concise_line_per_swarm_listener() {
-    let terminal = capture(
-        true,
-        &[("WW_LOG_TEST_PROBE", "swarm_listen"), ("NO_COLOR", "1")],
-    );
-    let (tcp, quic) = bound_swarm_addresses(&terminal);
-    let expected = [
-        format!("[host][INFO] listening on {tcp} (swarm TCP)"),
-        format!("[host][INFO] listening on {quic} (swarm QUIC)"),
-    ];
-    assert_eq!(terminal.stderr.lines().collect::<Vec<_>>(), expected);
+    for no_color in ["", "1"] {
+        let terminal = capture(
+            true,
+            &[
+                ("WW_LOG_TEST_PROBE", "swarm_listen"),
+                ("NO_COLOR", no_color),
+            ],
+        );
+        let (tcp, quic) = bound_swarm_addresses(&terminal);
+        let expected = [(tcp, "swarm TCP"), (quic, "swarm QUIC")].map(|(multiaddr, kind)| {
+            let port = multiaddr.split('/').nth(4).unwrap();
+            let addr = format!("127.0.0.1:{port}");
+            if no_color.is_empty() {
+                format!("\x1b[2m[host][\x1b[0m\x1b[92mINFO\x1b[0m\x1b[2m]\x1b[0m listening on {addr} \x1b[2m({kind})\x1b[0m")
+            } else {
+                format!("[host][INFO] listening on {addr} ({kind})")
+            }
+        });
+        assert_eq!(terminal.stderr.lines().collect::<Vec<_>>(), expected);
+    }
 }
 
 #[test]
@@ -881,7 +932,25 @@ fn logging_probe() {
     let probe = std::env::var("WW_LOG_TEST_PROBE");
     if probe.as_deref() == Ok("listener_fields") {
         tracing::info!(target: "ww::listener", event_code = rpc::observability::EventCode::HostListening as u16,
-            listener = "untrusted label", local_addr = "untrusted address".repeat(4096).as_str(), "listening");
+            listener = "untrusted label", local_addr = "untrusted address".repeat(4096).as_str(),
+            summary_addr = "127.0.0.1:2025", listener_id = "123", "listening");
+        return;
+    }
+    if probe.as_deref() == Ok("styles") {
+        let error = io::Error::other("redacted error");
+        let span = tracing::info_span!(target: "ww::logging_probe", "cell", cell_id = 7);
+        let _entered = span.enter();
+        macro_rules! emit {
+            ($level:ident, $code:expr $(, $($fields:tt)+)?) => {
+                tracing::event!(target: "ww::logging_probe", tracing::Level::$level,
+                    event_code = $code, count = 42u64 $(, $($fields)+)?);
+            };
+        }
+        emit!(ERROR, 102u64, error = &error as &dyn std::error::Error);
+        emit!(WARN, 201u64);
+        emit!(INFO, 100u64);
+        emit!(DEBUG, 101u64);
+        emit!(TRACE, 200u64);
         return;
     }
     if matches!(

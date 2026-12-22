@@ -10,6 +10,8 @@ const INIT: &str = include_str!("../../../tests/fixtures/specialize/initialize.g
 const ORDER: &str = include_str!("../../../tests/fixtures/specialize/order.glia");
 const ARITHMETIC: &str =
     "let mark x = x let main () = let _ = - -mark 1 - mark 2 * mark 3 - mark 4 in ()";
+const PAIR: &str = "let mark x = x let main () =
+    let p = (mark 7, let _ = ((), mark 3) in 9 - mark 4) in let _ = p in ()";
 
 // Compare the original occurrences, including the exact borrowed call node.
 // Use no heap storage inside the allocation trial.
@@ -29,6 +31,8 @@ fn same_plan(a: &Plan<'_>, b: &Plan<'_>) {
             (Declare(d), Declare(e)) => eq(d, e),
             (Bind(d, s), Bind(e, t)) => eq(d, e) && s == t,
             (Value(n, s), Value(m, t)) => eq(n, m) && s == t,
+            (SaveLeft(n), SaveLeft(m)) => eq(n, m),
+            (FinishPair(n, s), FinishPair(m, t)) => eq(n, m) && s == t,
             (BeginRhs(s), BeginRhs(t)) | (Arithmetic(s), Arithmetic(t)) => eq(s, t),
             (
                 Call {
@@ -67,7 +71,15 @@ fn trial(expected: &Plan<'_>, allowance: u32, fail: usize) -> (Result<usize>, us
 
 #[test]
 fn every_cutoff_and_failed_allocation_permits_exact_retry() {
-    for source in [UNIT, POLY, INIT, ORDER, ARITHMETIC, &tests::doubling(12)] {
+    for source in [
+        UNIT,
+        POLY,
+        INIT,
+        ORDER,
+        ARITHMETIC,
+        PAIR,
+        &tests::doubling(12),
+    ] {
         for planner in PLANNERS {
             let mut work = u32::MAX;
             let analysis = analyze_with_planning(source, 1, &mut work, planner).unwrap();
@@ -113,6 +125,7 @@ fn independently_exhaust_each_storage_and_expansion_bound() {
     for (source, bodies, calls, pending) in [
         (ORDER, 4, 3, 5),
         (ARITHMETIC, 2, 4, 8),
+        (PAIR, 2, 3, 10),
         (&tests::doubling(12), 14, 25, 4),
         (&stacked, 2, 1024, 1025),
     ] {
@@ -322,6 +335,163 @@ fn measure_arithmetic() {
                 p.usage.requested,
                 PEAK.get()
             );
+        }
+    }
+}
+
+#[test]
+fn inconsistent_pair_fields_are_not_unsupported() {
+    let source = "let main () = let _ = (1, ()) in ()";
+    for planner in PLANNERS {
+        let a = analyze_with_planning(source, 1, &mut 4096, planner).unwrap();
+        let mut ir = Program::build(&a, &mut 4096).unwrap();
+        let i = ir
+            .nodes
+            .iter()
+            .position(|n| matches!(n.op, Op::Pair { .. }))
+            .unwrap();
+        let Op::Pair { left, right, join } = ir.nodes[i].op else {
+            unreachable!()
+        };
+        let build = |ir: &Program<'_>| Plan::build(ir, &mut 4096, Limits::default()).err();
+        for wrong in [right, Id(i), Id(usize::MAX)] {
+            ir.nodes[i].op = Op::Pair {
+                left: wrong,
+                right,
+                join,
+            };
+            assert_eq!(build(&ir), Some(Failure::InconsistentAnalysis));
+        }
+        ir.nodes[i].op = Op::Pair { left, right, join };
+        assert_eq!(build(&ir), None);
+        ir.nodes[left.0].scope = Some(ir.entry);
+        assert_eq!(build(&ir), Some(Failure::InconsistentAnalysis));
+    }
+}
+
+#[test]
+fn pair_reads_require_the_bound_type_and_full_identity() {
+    let src = "let p = (1, ()) let _ = p let main () = ()";
+    for planner in PLANNERS {
+        let a = analyze_with_planning(src, 1, &mut 4096, planner).unwrap();
+        let other = analyze_with_planning(src, 1, &mut 4096, planner).unwrap();
+        let foreign = Program::build(&other, &mut 4096).unwrap();
+        let mut ir = Program::build(&a, &mut 4096).unwrap();
+        let read = ir.roots()[1].body;
+        let binding = ir.roots()[0].binding;
+        let Op::Reference(instance) = foreign.node(read).op else {
+            unreachable!()
+        };
+        assert_eq!(instance.binding.index, binding.index);
+        assert_ne!(instance.binding, binding);
+        let build = |ir: &Program<'_>| Plan::build(ir, &mut 4096, Limits::default()).err();
+        let original = ir.node(read).op;
+        ir.nodes[read.0].op = Op::Reference(instance);
+        assert_eq!(build(&ir), Some(Failure::InconsistentAnalysis));
+        ir.nodes[read.0].op = original;
+        ir.nodes[read.0].judgment.ty = ir.node(ir.roots()[2].body).judgment.ty;
+        assert_eq!(build(&ir), Some(Failure::InconsistentAnalysis));
+    }
+}
+
+#[test]
+fn flat_pairs_charge_every_construction_and_pending_completion() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(measure_pairs)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn measure_pairs() {
+    use crate::ir::faults::PEAK;
+    println!(
+        "pair layout binding={} task={} action={} body={}",
+        size_of::<Binding>(),
+        size_of::<Task>(),
+        size_of::<Action>(),
+        size_of::<Body>()
+    );
+    for n in [1, 64, 512, 1024] {
+        let deep = format!("{}0{}", "let _ = ((), 0 - (".repeat(n), ")) in 0".repeat(n));
+        for (case, source, pairs, depth) in [
+            (
+                "flat",
+                format!("let main () = {}()", "let _ = (1, ()) in ".repeat(n)),
+                n,
+                1,
+            ),
+            (
+                "reads",
+                format!(
+                    "let main () = let p = (1, ()) in {}()",
+                    "let _ = p in ".repeat(n)
+                ),
+                1,
+                1,
+            ),
+            (
+                "mixed",
+                format!("let main () = let _ = ({deep}) in ()"),
+                n,
+                n,
+            ),
+            (
+                "dormant",
+                format!("{}let main () = ()", "let f () = (1, ()) ".repeat(n)),
+                0,
+                0,
+            ),
+        ] {
+            let mut baseline = None;
+            for planner in PLANNERS {
+                let mut work = u32::MAX;
+                let a = analyze_with_planning(&source, 1, &mut work, planner).unwrap();
+                let check = u32::MAX - work;
+                let ir = Program::build(&a, &mut work).unwrap();
+                let construction = u32::MAX - work - check;
+                let before = work;
+                DELTA.set(0);
+                PEAK.set(0);
+                TRIAL.set(Some((0, 0)));
+                let plan = Plan::build(&ir, &mut work, Limits::default()).unwrap();
+                TRIAL.set(None);
+                let peak = PEAK.get();
+                let retained = DELTA.get();
+                let cost = before - work;
+                let usage = &plan.usage;
+                let mut saved = 0usize;
+                let mut maximum = 0;
+                let mut completed = 0;
+                for action in &plan.ops {
+                    match action {
+                        Action::SaveLeft(_) => {
+                            saved += 1;
+                            maximum = maximum.max(saved);
+                        }
+                        Action::FinishPair(..) => {
+                            saved = saved.checked_sub(1).unwrap();
+                            completed += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!((completed, maximum, saved), (pairs, depth, 0));
+                assert!(maximum <= usage.peak_pending);
+                assert_eq!(plan.bodies.len(), 1);
+                let counts = (
+                    plan.ops.len(),
+                    usage.peak_pending,
+                    cost,
+                    usage.requested,
+                    peak,
+                    retained,
+                );
+                assert_eq!(*baseline.get_or_insert(counts), counts);
+                println!("pair-plan,{case},{n},{planner:?},{check},{construction},{cost},{},{maximum},{},{},{peak},{retained}",
+                    plan.ops.len(),usage.peak_pending,usage.requested);
+            }
         }
     }
 }

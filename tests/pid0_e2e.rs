@@ -8,6 +8,13 @@
 //! hard failure: silently skipping would recreate the false-green gap this
 //! baseline exists to close.
 
+#[path = "policy_cell/client.rs"]
+mod policy_client;
+#[path = "pid0_e2e/auth.rs"]
+mod stock_auth;
+pub mod fixture_capnp {
+    include!(concat!(env!("OUT_DIR"), "/fixture_capnp.rs"));
+}
 mod support;
 
 use std::io::{Read, Write};
@@ -286,6 +293,8 @@ impl RunningNode {
             )
             .env_remove("WW_CWASM_CACHE_MAX_BYTES")
             .env_remove("WW_IDENTITY")
+            .env_remove("WW_COMMAND_RECIPIENT")
+            .env_remove("WW_COMMAND_IMAGE")
             .env_remove("WW_HTTP_ADMIN")
             .env_remove("IPFS_API")
             .stdin(Stdio::piped())
@@ -2189,6 +2198,31 @@ mod rust_lifecycle {
             );
             assert_route_unavailable(&client, http_addr, "/status").await;
         }
+    }
+
+    // A valid status component cannot complete the policy handshake.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rust_pid0_requires_selected_policy_registration() {
+        let _guard = e2e_lock().await;
+        let (kubo_addr, client) = require_kubo().await;
+        let home = tempfile::tempdir().unwrap();
+        let admin = unused_addr().await;
+        let http = unused_addr().await;
+        let mut options = NodeOptions::installed(Some(http));
+        let policy = Path::new(STATUS_WASM_PATH).canonicalize().unwrap();
+        options
+            .mounts
+            .push(format!("{}:/boot/auth.wasm", policy.display()));
+        let mut node = RunningNode::spawn(home.path(), admin, kubo_addr, &options);
+        let (exit, _) = wait_for_exit_without_readiness(&client, admin, &mut node).await;
+        let logs = node.logs();
+        assert_eq!(exit.code(), Some(1), "{logs}");
+        assert!(
+            logs.contains("PID0 #initialize returned err (code 2)")
+                && logs.contains("failed to activate /boot/auth.wasm"),
+            "{logs}"
+        );
+        assert_route_unavailable(&client, http, "/status").await;
     }
 
     async fn epoch_replacement_driver() {

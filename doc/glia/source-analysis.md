@@ -34,7 +34,7 @@ An unexplained missing fact instead indicates inconsistent analysis.
 | Stage | Available evidence |
 |---|---|
 | Parse | Source revision, range, line, column, expectation and optional token excerpt. Input, token and allocation limits are resource failures. |
-| Check | Source site when available, expected and actual type constructors on mismatch, or the selected effect proof. Invalid handles and global limits have no invented site. |
+| Check | Source site when available, the callee constructor for `NotCallable`, expected and actual constructors on mismatch, or the selected effect proof. Invalid handles and global limits have no invented site. |
 | IR, specialization, emission | The failing stage's original error. An unsupported use differs from a resource failure, inconsistent analysis or invalid emission plan. An action index is not a byte offset. |
 
 `primary` copies at most one revision and half-open byte range.
@@ -59,6 +59,20 @@ application. The [fault sweep](../../glia/frontend/src/analysis/retention_faults
 checks that loss of optional detail preserves mandatory evidence.
 Failure to reserve mandatory storage yields a resource failure.
 
+### Non-callable values (2e.2a)
+
+`Failure::NotCallable { site, actual }` identifies the callee at the
+failed application stage. For `f () 1` where `f ()` returns unit, the site
+covers `f ()` and `actual` is `Constructor::Unit`. The observation exposes
+that site as `primary` and the constructor as `Detail::NotCallable { actual }`.
+
+`Checker::apply` copies the outer constructor from the shape it already
+resolved. A variable can still refine to an arrow. Only a known
+non-function reaches this failure. The constructor survives rollback
+without retaining a graph handle or repeating inference. `Pair` and
+`Option` identify the outer form only. The failure contains no component
+types, argument type or history of earlier refinements.
+
 ### Presentation boundary
 
 [Tooling #1077](https://github.com/wetware/ww/issues/1077) can consume
@@ -69,9 +83,9 @@ The Rust enums and transaction IDs do not specify stable report codes,
 severity, JSON encoding or process status. Text rendering, source scans
 and output limits remain separate from observation.
 
-The current mismatch has no prior-use site. `NotCallable` lacks the
-resolved constructor and `Unresolved` lacks the lookup namespace.
-Do not infer those facts from spelling or explanatory text.
+The current mismatch has no prior-use site. `Unresolved` lacks the
+lookup namespace. Do not infer those facts from spelling or explanatory
+text.
 
 ## Reusing the result
 
@@ -215,15 +229,44 @@ missing source facts cannot establish external ownership.
 The [checked IR builder](../../glia/frontend/src/ir/build.rs) validates
 each reference and immediate alias target, including unused aliases.
 It checks the graph handle and the source binder's revision and span.
-When no source binding matches, only a registered ordinary declaration with the
-same full ID and graph origin yields `Unsupported`. An unexplained gap,
+When no source binding matches, the builder requires positive registration
+with the same full ID and graph origin. Projections and ordinary sites
+outside the command profile yield `Unsupported`. An unexplained gap,
 stale ID or origin mismatch yields `InconsistentAnalysis`.
 The [guard tests](../../glia/frontend/src/ir/external_tests.rs) cover
-both outcomes. The [frontend Cell](../../glia/frontend-cell/src/lib.rs)
-still selects an empty prelude. The provider uses `Analysis::ordinary`
+both outcomes. The [command profile](../../glia/frontend-cell/src/prelude.rs)
+selects `IO::read_byte`, `IO::write_byte`, `Byte::of_i32`, `Byte::to_i32`
+and `Option::fold` via `analyze_with_ordinary`. Other checker callers keep
+their own selections. The provider uses `Analysis::ordinary`
 for all five kinds. The [command tests](../../glia/frontend/src/ir/command/tests.rs)
 check unused inventories of zero, two and five declarations against the
 same scalar output and exercise exact resource limits at each offset.
+
+### Byte command IR
+
+The Cell and [IR builder](../../glia/frontend/src/ir/build/bytes.rs)
+share [one declaration inventory](../../glia/byte_prelude.rs).
+Ordinary references retain the exact instance and registered declaration.
+The builder checks each direct alias edge against the graph. The first
+`perform` verifies the operation revision and complete prelude text.
+Each use retains its selected ID, declaration, original argument and
+ordered effect occurrence. The signature distinguishes `fail(ReadError)`
+from `fail(WriteError)`. No declaration grants access to a stream.
+
+For a three-stage call, the builder follows the checked instance
+correspondence to the original `Option::fold`. It keeps the callee and
+three ordered argument indices with their borrowed `Application` records.
+Nested calls can interleave these records in the checker. A group can wrap
+the inline unary callback. The callback keeps its formal and body, including
+the original body judgment even if the arrow loses a type merge. Creating
+the callback does not execute its body. The final stage retains the
+checker-recorded latent row and its equality evidence in the graph.
+
+Construction charges the fixed profile comparison once, each stage and
+group traversed, and growth of the fold table and temporary callback stack.
+Only a completed program escapes. The command borrows its analysis for
+the entire IR lifetime. No session values or executable byte operations
+are created. The scalar planner rejects even dormant byte references.
 
 ## Ordered products (2d.6a.2)
 
@@ -267,9 +310,20 @@ handles and latent arrow effects. Construction charges two additional
 edges per product and requires no separate product table.
 The scalar command path rejects the first product in arena order as
 `IR Unsupported` before specialization, including in an unused body.
-Static occurrences establish checker order. Product lowering must separately
-demonstrate once-only evaluation, observable order and suppression of the
-right field after an escaping failure.
+
+The private [specializer](../../glia/frontend/src/ir/specialize.rs) can
+plan a flat pair within one activation. Each field resolves independently
+to unit or i32. The function cache still admits only scalar arguments and
+results. A saved left field and its pending completion refer to the same
+checked node, including when the left field is unit. A right field can
+construct and discard another pair before returning its scalar result.
+Bindings store the entire logical value once. Reads retain their own
+reference occurrences. No physical product layout is selected.
+
+The [plan tests](../../glia/frontend/src/ir/specialize/tests/pairs.rs)
+observe field order, calls and binding reuse. An interrupted left call
+stops the test interpreter before the right field. Generated product
+execution and escaping failure behavior still require separate qualification.
 
 ## Staged calls
 

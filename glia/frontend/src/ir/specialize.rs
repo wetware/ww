@@ -21,6 +21,13 @@ pub(crate) enum Scalar {
     I32,
 }
 
+/// Local values only. A function key always has a scalar argument and result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValueKind {
+    Scalar(Scalar),
+    Pair([Scalar; 2]),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
     pub declaration: BindingId,
@@ -57,9 +64,13 @@ pub(crate) enum Action<'p> {
     /// Static function or alias. No body evaluation.
     Declare(&'p Definition),
     /// Push a literal or load a binding in the current activation.
-    Value(&'p Node<'p>, Scalar),
+    Value(&'p Node<'p>, ValueKind),
     /// Consume the initializer result, storing it once unless discarded.
-    Bind(&'p Definition, Scalar),
+    Bind(&'p Definition, ValueKind),
+    /// Save the left value, including unit, while the right field runs.
+    SaveLeft(&'p Node<'p>),
+    /// Match the exact construction site. Op::Pair retains the ordered join.
+    FinishPair(&'p Node<'p>, [Scalar; 2]),
     /// Suspend one i32 while evaluating this step's right operand.
     BeginRhs(&'p Step),
     /// Apply wrapping negation or combine with the matching suspended i32.
@@ -105,11 +116,17 @@ enum Binding<'p> {
     Vacant,
     Function(&'p Definition, [Option<usize>; 4]),
     Alias,
-    Data(Option<usize>), // None is command initialization, Some is a body.
+    Data {
+        id: BindingId,
+        owner: Option<usize>, // None is command initialization, Some is a body.
+        kind: ValueKind,
+    },
 }
 
 enum Task<'p> {
     Eval(Id),
+    SaveLeft(&'p Node<'p>),
+    FinishPair(&'p Node<'p>, [Scalar; 2]),
     Step(&'p [Step]),
     Combine(&'p Step),
     Bind(&'p Definition),
@@ -138,6 +155,14 @@ struct Builder<'p, 'w> {
 
 impl<'p> Plan<'p> {
     pub fn build(program: &'p Program<'p>, work: &mut u32, limits: Limits) -> Result<Self> {
+        // Even a dormant alias may target an external declaration. Reject
+        // before any scalar binding lookup or body scheduling.
+        if let Some(id) = program.first_byte {
+            return Err(Failure::Unsupported(Origin {
+                source: program.revision,
+                span: program.node(id).span.clone(),
+            }));
+        }
         let mut budget = Budget::new(work, limits);
         budget.charge(program.definitions.len())?;
         let count = program
@@ -213,6 +238,10 @@ impl<'p> Builder<'p, '_> {
     // substitution. Nested calls use their checked instance in this frame.
     fn scalar(&mut self, ty: Ty, span: &Span) -> Result<Scalar> {
         let (root, shape) = self.resolve(ty)?;
+        self.resolved_scalar(root, shape, span)
+    }
+
+    fn resolved_scalar(&self, root: Ty, shape: Shape, span: &Span) -> Result<Scalar> {
         match shape {
             Shape::Unit => Ok(Scalar::Unit),
             Shape::I32 => Ok(Scalar::I32),
@@ -228,6 +257,19 @@ impl<'p> Builder<'p, '_> {
                 Err(self.unsupported(span))
             }
             _ => Err(self.unsupported(span)),
+        }
+    }
+
+    fn value_kind(&mut self, node: &Node<'_>) -> Result<ValueKind> {
+        let (root, shape) = self.resolve(node.judgment.ty)?;
+        match shape {
+            Shape::Pair(left, right) => Ok(ValueKind::Pair([
+                self.scalar(left, &node.span)?,
+                self.scalar(right, &node.span)?,
+            ])),
+            _ => self
+                .resolved_scalar(root, shape, &node.span)
+                .map(ValueKind::Scalar),
         }
     }
 
@@ -301,7 +343,11 @@ impl<'p> Builder<'p, '_> {
             return Err(Failure::InconsistentAnalysis);
         }
         if let Some(id) = parameter {
-            self.bindings[id.index as usize] = Binding::Data(Some(number));
+            self.bindings[id.index as usize] = Binding::Data {
+                id,
+                owner: Some(number),
+                kind: ValueKind::Scalar(key.argument),
+            };
         }
         let start = self.ops.len();
         self.schedule(Task::Eval(def.body))?;
@@ -346,14 +392,19 @@ impl<'p> Builder<'p, '_> {
             self.budget.charge(1)?;
             match task {
                 Task::Eval(id) => self.eval(id)?,
+                Task::SaveLeft(node) => self.emit(Action::SaveLeft(node))?,
+                Task::FinishPair(node, fields) => self.emit(Action::FinishPair(node, fields))?,
                 Task::Step(steps) => self.step(steps)?,
                 Task::Combine(step) => self.emit(Action::Arithmetic(step))?,
                 Task::Bind(def) => {
                     let value = self.program.node(def.body);
-                    let scalar = self.scalar(value.judgment.ty, &value.span)?;
-                    self.bindings[def.binding.index as usize] =
-                        Binding::Data(self.frame.as_ref().map(|f| f.number));
-                    self.emit(Action::Bind(def, scalar))?;
+                    let kind = self.value_kind(value)?;
+                    self.bindings[def.binding.index as usize] = Binding::Data {
+                        id: def.binding,
+                        owner: self.frame.as_ref().map(|f| f.number),
+                        kind,
+                    };
+                    self.emit(Action::Bind(def, kind))?;
                 }
                 Task::Call(site, instance) => self.invoke(site, instance)?,
             }
@@ -396,23 +447,63 @@ impl<'p> Builder<'p, '_> {
         }
     }
 
+    fn pair(&mut self, owner: Id, node: &'p Node<'p>, left: Id, right: Id) -> Result<()> {
+        let (_, Shape::Pair(a, b)) = self.resolve(node.judgment.ty)? else {
+            return Err(Failure::InconsistentAnalysis);
+        };
+        let mut field = |id: Id, ty| {
+            if id.0 >= owner.0 {
+                return Err(Failure::InconsistentAnalysis);
+            }
+            let child = self.program.node(id);
+            let (root, shape) = self.resolve(child.judgment.ty)?;
+            if child.scope != node.scope || self.resolve(ty)?.0 != root {
+                return Err(Failure::InconsistentAnalysis);
+            }
+            self.resolved_scalar(root, shape, &child.span)
+        };
+        let fields = [field(left, a)?, field(right, b)?];
+        // LIFO. Each saved field has a pending completion, even across a
+        // local initializer or a suspended arithmetic operand on the right.
+        self.schedule(Task::FinishPair(node, fields))?;
+        self.schedule(Task::Eval(right))?;
+        self.schedule(Task::SaveLeft(node))?;
+        self.schedule(Task::Eval(left))
+    }
+
     fn eval(&mut self, id: Id) -> Result<()> {
         let node = self.program.node(id);
         self.pure(node.judgment.evaluation, &node.span)?;
         match node.op {
-            Op::Unit | Op::Integer(_) | Op::Reference(_) => {
-                if let Op::Reference(instance) = node.op {
-                    let owner = self.frame.as_ref().map(|f| f.number);
-                    if !matches!(self.bindings[instance.binding.index as usize], Binding::Data(scope) if scope == owner)
-                    {
-                        return Err(self.unsupported(&node.span));
-                    }
-                }
+            Op::Ordinary { .. } | Op::Perform { .. } | Op::Callback { .. } | Op::Fold { .. } => {
+                Err(self.unsupported(&node.span))
+            }
+            Op::Unit | Op::Integer(_) => {
                 let scalar = self.scalar(node.judgment.ty, &node.span)?;
-                self.emit(Action::Value(node, scalar))
+                self.emit(Action::Value(node, ValueKind::Scalar(scalar)))
+            }
+            Op::Reference(instance) => {
+                let slot = self
+                    .bindings
+                    .get(instance.binding.index as usize)
+                    .ok_or(Failure::InconsistentAnalysis)?;
+                let Binding::Data { id, owner, kind } = *slot else {
+                    return Err(self.unsupported(&node.span));
+                };
+                if id != instance.binding {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                // Reject captures before resolving in an unrelated scalar frame.
+                if owner != self.frame.as_ref().map(|f| f.number) {
+                    return Err(self.unsupported(&node.span));
+                }
+                if self.value_kind(node)? != kind {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                self.emit(Action::Value(node, kind))
             }
             Op::Group(child) => self.schedule(Task::Eval(child)),
-            Op::Pair { .. } => Err(self.unsupported(&node.span)),
+            Op::Pair { left, right, .. } => self.pair(id, node, left, right),
             Op::Arithmetic { first, start, end } => {
                 let steps = self
                     .program

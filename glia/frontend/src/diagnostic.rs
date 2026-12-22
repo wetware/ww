@@ -49,7 +49,10 @@ pub enum Detail<'a> {
     Entry,
     DuplicateOperation,
     Unresolved,
-    NotCallable,
+    /// The outer constructor alone does not describe component types.
+    NotCallable {
+        actual: Constructor,
+    },
     Unsupported,
     Mismatch {
         expected: Constructor,
@@ -112,7 +115,9 @@ impl analysis::Failure {
             Entry(o) => (Some(o.clone()), Detail::Entry),
             DuplicateOperation(o) => (Some(o.clone()), Detail::DuplicateOperation),
             Unresolved(o) => (Some(o.clone()), Detail::Unresolved),
-            NotCallable(o) => (Some(o.clone()), Detail::NotCallable),
+            NotCallable { site, actual } => {
+                (Some(site.clone()), Detail::NotCallable { actual: *actual })
+            }
             Unsupported(o) => (Some(o.clone()), Detail::Unsupported),
             Mismatch {
                 site,

@@ -28,6 +28,20 @@ The directory cannot transfer an origin across a wire or executor thread.
 `InvocationOrigin` and local Cap'n Proto clients are not `Send`. A guest proxy
 that issues a new Host-facing call receives the proxy Cell's ingress identity.
 
+## Cell parentage
+
+Registration binds each Cell, including PID0, to a fresh `CellInstanceId`.
+The launcher returns the child's registered ID in `Executor.spawn`. At dispatch,
+the launcher uses the request's `InvocationOrigin` to copy the immediate local
+caller's ID into the child's lifecycle. Missing, unknown, retired and remote
+origins leave parentage unknown. The lookup admits no outbound work and holds
+no reference to the parent after dispatch.
+
+The child keeps the recorded parent ID through cleanup, even after the parent
+exits. If a service spawns through Alice's delegated `Executor`, the service
+is the parent and Alice remains the administrative owner. Transferring the
+owning `Process` changes neither relationship. Parentage grants no authority.
+
 ## Admission and state transitions
 
 Default limits are 1,024 live owners per registry, 4,096 live owners per process,
@@ -126,6 +140,13 @@ not certify remote rollback, application completion, or immediate muxer resource
 reclamation. Closing A does not close the shared peer connection or B's sessions.
 
 ## Qualification
+
+`src/launcher_ownership_tests.rs` exercises a Wasm parent and compares
+transparent Membrane forwarding with a proxy issuing a fresh `Executor.spawn`.
+The restart fixture uses the PID0 registration path and root RPC ingress
+with a native test client. The remote boundary test adds an untagged
+two-party Cap'n Proto connection in memory. Qualification across physical
+Hosts remains outstanding.
 
 `tests/gate2b_cell_sessions.rs` exercises real native P3 Cells and libp2p memory
 swarms, including same-registry and cross-registry delegation, normal exit, trap,

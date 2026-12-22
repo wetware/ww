@@ -85,10 +85,13 @@ the same runtime coverage.
 | Full release | Test the installed Host and canonical FHS, verify five platform packages and boot source and artifact containers. | Detects incorrect packaged bytes, installation failures and discrepancies between producers. |
 
 Prefer a deterministic test that exercises a distinct runtime failure mode
-and fits measured PR wall time and runner cost. The two Fast P3 suites use
-generated components and local endpoints. Neither requires live Kubo or
-the canonical FHS. The routing-key probe covers a narrower synchronous
-import. The Launcher, stream and discovery integration tests also need a
+and fits measured PR wall time and runner cost. On ordinary PRs and
+eligible pushes, Fast P3 also runs the [Topic fixture](../tests/fixtures/topic/README.md)
+with the production in-memory server, independent Rust Cells and the
+experimental callback comparison. The Topic and
+`cell` library fixtures require neither live Kubo nor the canonical FHS.
+
+The routing-key probe covers a narrower synchronous import. The Launcher, stream and discovery integration tests also need a
 Host build. Retain these tests in Full pending a measurement of their
 incremental cost. Full also runs the release library with the `package` feature.
 

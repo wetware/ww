@@ -2,8 +2,17 @@
 //!
 //! Values are untrusted, including `message`, Display/Debug, and span updates.
 //! Listener events also expose the transport-reported local endpoint.
-use std::{error::Error, fmt};
+use std::{
+    collections::HashSet,
+    error::Error,
+    fmt,
+    net::{IpAddr, SocketAddr},
+};
 
+use libp2p::{core::transport::ListenerId, Multiaddr};
+use rpc::observability::EventCode;
+
+use nu_ansi_term::{Color, Style};
 use serde_json::{json, Map, Value};
 use tracing::{
     field::{Field, Visit},
@@ -20,36 +29,94 @@ use tracing_subscriber::{
 
 pub(crate) const LISTENER_TARGET: &str = "ww::listener";
 
-pub(crate) enum BoundListener<'a> {
-    Admin(std::net::SocketAddr),
-    Wagi(std::net::SocketAddr),
-    Swarm(&'a libp2p::Multiaddr),
+pub(crate) enum BoundListener {
+    Admin(SocketAddr),
+    Wagi(SocketAddr),
 }
 
-impl BoundListener<'_> {
+impl BoundListener {
     pub(crate) fn log(self) {
-        let (listener, address): (_, &dyn fmt::Display) = match &self {
+        let (listener, address) = match self {
             Self::Admin(addr) => ("admin", addr),
             Self::Wagi(addr) => ("wagi", addr),
-            Self::Swarm(addr) if is_direct_endpoint(addr) => ("swarm", addr),
-            Self::Swarm(_) => return,
         };
         tracing::info!(target: LISTENER_TARGET,
-            event_code = rpc::observability::EventCode::HostListening as u16,
+            event_code = EventCode::HostListening as u16,
             listener, local_addr = address.to_string().as_str(), "listening");
     }
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum SwarmTransport {
+    Tcp,
+    Quic,
+}
+
 // A transport may also announce relay reservations. Only direct sockets have
 // a local endpoint to disclose. Never render paths, names, or peer IDs.
-fn is_direct_endpoint(addr: &libp2p::Multiaddr) -> bool {
+fn direct_endpoint(addr: &Multiaddr) -> Option<(SocketAddr, SwarmTransport)> {
     use libp2p::multiaddr::Protocol::*;
     let mut parts = addr.iter();
-    matches!(parts.next(), Some(Ip4(_) | Ip6(_)))
-        && matches!(
-            (parts.next(), parts.next(), parts.next()),
-            (Some(Tcp(_)), None, None) | (Some(Udp(_)), Some(QuicV1), None)
-        )
+    let ip = match parts.next()? {
+        Ip4(ip) => IpAddr::V4(ip),
+        Ip6(ip) => IpAddr::V6(ip),
+        _ => return None,
+    };
+    let (port, transport) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(Tcp(port)), None, None) => (port, SwarmTransport::Tcp),
+        (Some(Udp(port)), Some(QuicV1), None) => (port, SwarmTransport::Quic),
+        _ => return None,
+    };
+    Some((SocketAddr::new(ip, port), transport))
+}
+
+/// Log-only state owned by the swarm. Expiry never clears an INFO summary.
+#[derive(Default)]
+pub(crate) struct SwarmListeners {
+    wildcard: HashSet<ListenerId>,
+    announced: HashSet<(SwarmTransport, u16)>,
+}
+
+impl SwarmListeners {
+    pub(crate) fn registered(&mut self, id: ListenerId, requested: &Multiaddr) {
+        if direct_endpoint(requested).is_some_and(|(addr, _)| addr.ip().is_unspecified()) {
+            self.wildcard.insert(id);
+        }
+    }
+
+    pub(crate) fn added(&mut self, id: ListenerId, address: &Multiaddr, is_new: bool) {
+        swarm_address_event(EventCode::SwarmAddressAdded, id, address);
+        if !is_new {
+            return;
+        }
+        let Some((mut socket, transport)) = direct_endpoint(address) else {
+            return;
+        };
+        let summary_addr = self.announced.insert((transport, socket.port())).then(|| {
+            if self.wildcard.contains(&id) {
+                socket.set_ip(match socket.ip() {
+                    IpAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+                    IpAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
+                });
+            }
+            socket.to_string()
+        });
+        // Keep the original per-address event. Only compact output uses summary_addr.
+        tracing::info!(target: LISTENER_TARGET,
+            event_code = EventCode::HostListening as u16,
+            listener = "swarm", local_addr = address.to_string().as_str(),
+            summary_addr = summary_addr.as_deref(), "listening");
+    }
+
+    pub(crate) fn expired(&self, id: ListenerId, address: &Multiaddr) {
+        swarm_address_event(EventCode::SwarmAddressExpired, id, address);
+    }
+}
+
+fn swarm_address_event(code: EventCode, id: ListenerId, address: &Multiaddr) {
+    tracing::debug!(target: LISTENER_TARGET,
+        event_code = code as u16, listener_id = id.to_string().as_str(),
+        local_addr = address.to_string().as_str());
 }
 
 const MAX_FIELDS: usize = 32;
@@ -62,6 +129,7 @@ pub(crate) struct Fields {
     values: Map<String, Value>,
     truncated: bool,
     bound_listener: bool,
+    summary_addr: Option<SocketAddr>,
 }
 
 impl Fields {
@@ -182,6 +250,21 @@ impl Visit for Fields {
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
+        if self.bound_listener {
+            match field.name() {
+                "summary_addr" => {
+                    self.summary_addr = value.parse().ok();
+                    return;
+                }
+                "listener_id" => {
+                    if let Ok(id) = value.parse::<u64>() {
+                        self.insert(field.name(), id.into());
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         let approved = self.bound_listener
             && match field.name() {
                 "listener" => matches!(value, "admin" | "wagi" | "swarm"),
@@ -189,7 +272,7 @@ impl Visit for Fields {
                 "local_addr" if value.len() <= 80 => {
                     value.parse::<std::net::SocketAddr>().is_ok()
                         || value.parse::<libp2p::Multiaddr>().is_ok_and(|addr| {
-                            is_direct_endpoint(&addr) && addr.to_string() == value
+                            direct_endpoint(&addr).is_some() && addr.to_string() == value
                         })
                 }
                 _ => false,
@@ -299,7 +382,7 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        // Only the typed BoundListener callsite may expose its endpoint.
+        // Only the typed listener callsites may expose endpoints and listener IDs.
         // Keep identically named span fields and other event fields redacted.
         let mut safe = Fields {
             bound_listener: event.metadata().target() == LISTENER_TARGET
@@ -307,7 +390,28 @@ where
             ..Fields::default()
         };
         event.record(&mut safe);
+        let summary_addr = safe.summary_addr;
         let mut fields = safe.finish();
+        if !self.json && fields.get("listener").and_then(Value::as_str) == Some("swarm") {
+            let Some(addr) = summary_addr else {
+                return Ok(());
+            };
+            let kind = if fields["local_addr"]
+                .as_str()
+                .is_some_and(|addr| addr.ends_with("/quic-v1"))
+            {
+                "swarm QUIC"
+            } else {
+                "swarm TCP"
+            };
+            let addr = if addr.ip().is_unspecified() {
+                format!(":{}", addr.port())
+            } else {
+                addr.to_string()
+            };
+            fields.insert("local_addr".into(), addr.into());
+            fields.insert("listener".into(), kind.into());
+        }
         let contract = fields
             .get("event_code")
             .and_then(Value::as_u64)
@@ -367,7 +471,7 @@ where
         let mut output = if self.json {
             record.to_string()
         } else {
-            compact(&record, self.ansi)
+            compact_within_limit(&record, self.ansi)
         };
         if output.len() > MAX_RECORD_BYTES - 1 {
             record["fields"] =
@@ -391,8 +495,8 @@ pub(crate) fn bounded_metadata(value: &str) -> String {
         .collect()
 }
 
-// Render operator summaries from the same validated fields used by JSON.
-fn compact_summary(fields: &Value) -> Option<String> {
+// Render operator summaries from validated listener fields.
+fn compact_summary(fields: &Value) -> Option<(&str, &'static str)> {
     if fields["event_code"].as_u64()? != rpc::observability::EventCode::HostListening as u64 {
         return None;
     }
@@ -403,57 +507,181 @@ fn compact_summary(fields: &Value) -> Option<String> {
     let kind = match fields["listener"].as_str()? {
         "admin" => "admin",
         "wagi" => "WAGI",
-        "swarm" if addr.ends_with("/quic-v1") => "swarm QUIC",
-        "swarm" if addr.contains("/tcp/") => "swarm TCP",
+        "swarm QUIC" => "swarm QUIC",
+        "swarm TCP" => "swarm TCP",
         _ => return None,
     };
-    Some(format!("listening on {addr} ({kind})"))
+    Some((addr, kind))
+}
+
+fn compact_within_limit(record: &Value, ansi: bool) -> String {
+    let output = compact(record, ansi);
+    // Keep the byte limit and the same visible content as plain compact output.
+    if ansi && output.len() >= MAX_RECORD_BYTES {
+        return compact(record, false);
+    }
+    output
 }
 
 fn compact(record: &Value, ansi: bool) -> String {
     use fmt::Write;
-    let (bold, reset) = if ansi {
-        ("\x1b[1m", "\x1b[0m")
-    } else {
-        ("", "")
-    };
+
+    let plain = Style::default();
+    let faint = if ansi { plain.dimmed() } else { plain };
+    let (dim, reset) = (faint.prefix(), faint.suffix());
     let level = record["level"].as_str().unwrap();
+    let level_style = if ansi {
+        match level {
+            "ERROR" => Color::LightRed.normal(),
+            "WARN" => Color::LightYellow.normal(),
+            "INFO" => Color::LightGreen.normal(),
+            "TRACE" => faint,
+            _ => plain,
+        }
+    } else {
+        plain
+    };
+    let level = level_style.paint(level);
     let fields = &record["fields"];
-    if let Some(summary) = compact_summary(fields) {
+    if let Some((addr, kind)) = compact_summary(fields) {
         let category = fields["category"].as_str().unwrap();
-        return format!("[{category}][{bold}{level}{reset}] {summary}");
+        return format!("{dim}[{category}][{reset}{level}{dim}]{reset} listening on {addr} {dim}({kind}){reset}");
     }
-    let mut text = format!(
-        "{} {bold}{level}{reset}",
-        record["timestamp"].as_str().unwrap()
-    );
-    let _ = write!(
-        text,
-        " {}:{}: ",
-        record["target"].as_str().unwrap(),
-        record["line"]
-    );
+    let timestamp = record["timestamp"].as_str().unwrap();
+    let target = record["target"].as_str().unwrap();
+    let line = &record["line"];
+    let mut text = format!("{dim}{timestamp}{reset} {level} {dim}{target}:{line}:{reset} ");
     if let Some(span) = record.get("span") {
         let _ = write!(text, "{}{{", span["name"].as_str().unwrap());
         for (name, value) in span.as_object().unwrap() {
             if name != "name" {
-                let _ = write!(text, "{name}={value} ");
+                write_compact_attribute(&mut text, faint, ansi, name, value);
+                text.push(' ');
             }
         }
         text.push_str("} ");
     }
-    text.push_str(record["fields"]["message"].as_str().unwrap());
-    for (name, value) in record["fields"].as_object().unwrap() {
+    text.push_str(fields["message"].as_str().unwrap());
+    for (name, value) in fields.as_object().unwrap() {
         if name != "message" {
-            let _ = write!(text, " {name}={value}");
+            text.push(' ');
+            write_compact_attribute(&mut text, faint, ansi, name, value);
         }
     }
     text
 }
 
+fn write_compact_attribute(text: &mut String, faint: Style, ansi: bool, name: &str, value: &Value) {
+    use fmt::Write;
+
+    // Fields::record_error is the only visitor that inserts object values.
+    let style = if ansi && value.is_object() {
+        Color::Red.normal()
+    } else {
+        Style::default()
+    };
+    let (dim, reset) = (faint.prefix(), faint.suffix());
+    let (value_prefix, value_suffix) = (style.prefix(), style.suffix());
+    let _ = write!(
+        text,
+        "{dim}{name}={reset}{value_prefix}{value}{value_suffix}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_uses_plain_text_when_ansi_would_exceed_the_record_limit() {
+        let mut record = json!({
+            "timestamp": "2026-01-01T00:00:00Z", "level": "INFO", "target": "ww", "line": 1,
+            "fields": {"message": "Host started", "count": 42}
+        });
+        let plain_len = compact(&record, false).len();
+        let padding = MAX_RECORD_BYTES - 1 - plain_len;
+        record["fields"]["message"] = format!("Host started{}", "x".repeat(padding)).into();
+        let plain = compact(&record, false);
+        assert_eq!(plain.len() + 1, MAX_RECORD_BYTES);
+        assert!(compact(&record, true).len() >= MAX_RECORD_BYTES);
+        assert_eq!(compact_within_limit(&record, true), plain);
+    }
+
+    #[test]
+    fn swarm_summaries_follow_confirmed_transport_ports() {
+        use tracing_subscriber::prelude::*;
+
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let layer = tracing_subscriber::fmt::layer()
+            .fmt_fields(SafeFields)
+            .event_format(SafeEvent {
+                json: false,
+                ansi: false,
+            })
+            .with_writer(std::sync::Mutex::new(output.reopen().unwrap()));
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        let read = || std::fs::read_to_string(output.path()).unwrap();
+
+        let mut listeners = SwarmListeners::default();
+        let tcp = ListenerId::next();
+        let quic = ListenerId::next();
+        let ipv6 = ListenerId::next();
+        let pending = ListenerId::next();
+        let loopback = "/ip4/127.0.0.1/tcp/41001".parse().unwrap();
+        listeners.registered(tcp, &"/ip4/0.0.0.0/tcp/0".parse().unwrap());
+        listeners.registered(quic, &"/ip4/0.0.0.0/udp/41001/quic-v1".parse().unwrap());
+        listeners.registered(pending, &"/ip4/0.0.0.0/udp/41003/quic-v1".parse().unwrap());
+        assert!(read().is_empty());
+
+        listeners.added(tcp, &loopback, true);
+        let partial = read();
+        assert_eq!(
+            partial
+                .lines()
+                .filter(|line| line.starts_with("[host][INFO]"))
+                .collect::<Vec<_>>(),
+            ["[host][INFO] listening on :41001 (swarm TCP)"]
+        );
+
+        listeners.added(tcp, &"/ip4/192.0.2.1/tcp/41001".parse().unwrap(), true);
+        listeners.added(tcp, &loopback, false);
+        for _ in 0..3 {
+            listeners.expired(tcp, &loopback);
+            listeners.added(tcp, &loopback, true);
+        }
+        listeners.added(
+            quic,
+            &"/ip4/127.0.0.1/udp/41001/quic-v1".parse().unwrap(),
+            true,
+        );
+        listeners.added(ipv6, &"/ip6/::1/tcp/41002".parse().unwrap(), true);
+        listeners.added(ipv6, &"/ip6/::1/tcp/41001".parse().unwrap(), true);
+
+        let all = read();
+        assert_eq!(
+            all.lines()
+                .filter(|line| line.starts_with("[host][INFO]"))
+                .collect::<Vec<_>>(),
+            [
+                "[host][INFO] listening on :41001 (swarm TCP)",
+                "[host][INFO] listening on :41001 (swarm QUIC)",
+                "[host][INFO] listening on [::1]:41002 (swarm TCP)",
+            ]
+        );
+        for (message, count) in [("swarm address added", 5), ("swarm address expired", 3)] {
+            assert_eq!(
+                all.lines()
+                    .filter(|line| {
+                        line.contains("DEBUG")
+                            && line.contains(message)
+                            && line.contains(&format!("listener_id={tcp}"))
+                            && line.contains(r#"local_addr="/ip4/127.0.0.1/tcp/41001""#)
+                    })
+                    .count(),
+                count
+            );
+        }
+    }
 
     #[test]
     fn only_direct_ip_transport_endpoints_can_be_announced() {
@@ -466,7 +694,7 @@ mod tests {
             ("/ip6/::1/udp/2025/quic-v1/webtransport", false),
         ] {
             assert_eq!(
-                is_direct_endpoint(&addr.parse().unwrap()),
+                direct_endpoint(&addr.parse().unwrap()).is_some(),
                 expected,
                 "{addr}"
             );

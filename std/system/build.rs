@@ -8,7 +8,14 @@ fn main() {
         .join("capnp")
         .canonicalize()
         .expect("capnp dir not found");
-    let schemas = ["system.capnp", "routing.capnp", "auth.capnp", "http.capnp"];
+    let schemas = [
+        "system.capnp",
+        "routing.capnp",
+        "auth.capnp",
+        "http.capnp",
+        "topic.capnp",
+        "discovery.capnp",
+    ];
     let mut compiler = capnpc::CompilerCommand::new();
     compiler.src_prefix(&capnp_dir);
     for schema in schemas {

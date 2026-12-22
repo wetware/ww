@@ -9,8 +9,11 @@ use tokio::sync::watch;
 
 use libp2p::Multiaddr;
 
+mod auth_cmd;
+mod client_transport;
 mod daemon_cmd;
 mod doctor_cmd;
+mod glia_cmd;
 mod image_cmd;
 mod installation;
 mod ns_cmd;
@@ -238,6 +241,15 @@ enum Commands {
     ///   ww boot ./kernel.wasm:/boot/kernel.wasm
     ///   ww boot /ipfs/<directory-cid>
     Boot(BootArgs),
+
+    /// Authenticate to the local Host through its user Terminal.
+    Auth {
+        #[command(subcommand)]
+        action: auth_cmd::AuthAction,
+    },
+
+    /// Show the local Host's listen addresses and connected peer count.
+    Stat(auth_cmd::LocalHost),
 
     /// Run a command Cell using a provisioned Executor on a running Host.
     Run(run_cmd::RunArgs),
@@ -710,6 +722,10 @@ impl Commands {
             Commands::Image { action } => action.run().await,
             Commands::Init { name } => Self::init(name).await,
             Commands::Build { path } => Self::build(path).await,
+            Commands::Auth {
+                action: auth_cmd::AuthAction::Check(host),
+            } => host.invoke(auth_cmd::Operation::Check).await,
+            Commands::Stat(host) => host.invoke(auth_cmd::Operation::Stat).await,
             Commands::Run(_) => unreachable!("run uses the command client entrypoint"),
             Commands::Boot(BootArgs {
                 mounts: mount_args,
@@ -1577,6 +1593,9 @@ system::export!({iface_name}Guest);
         runtime_status.set_phase("resolving-configuration");
 
         let has_baseline = installed_baseline.is_some();
+        let managed_baseline = installed_baseline.as_ref().is_some_and(|mount| {
+            dirs::home_dir().is_some_and(|home| home.join(".ww/fhs") == Path::new(&mount.source))
+        });
         let mut all_mounts: Vec<ww::cell::mount::Mount> = installed_baseline.into_iter().collect();
         // A host-owned ww namespace publishes the immutable target from its
         // local configuration. Use that same target for this boot.
@@ -1967,6 +1986,11 @@ system::export!({iface_name}Guest);
         if let Some(ref registry) = route_registry {
             kernel_bootstrap = kernel_bootstrap.with_route_registry(registry.clone());
         }
+        if managed_baseline {
+            kernel_bootstrap = installation::WelcomeGrant::authorize(
+                kernel_bootstrap, peer_id, &ipfs_client, *root_cid,
+            ).await?;
+        }
         let kernel_launcher = ww::deployment::KernelLauncher::new(
             executor_pool,
             kernel_identity,
@@ -1998,6 +2022,7 @@ system::export!({iface_name}Guest);
                         Ok(ww::kernel::Outcome::Exited(0)) => break 'generations 0,
                         Ok(ww::kernel::Outcome::Exited(code)) => {
                             tracing::error!(code, epoch, "Kernel generation exited with failure");
+                            break 'generations 1;
                         }
                         Ok(ww::kernel::Outcome::StartupFailed(failure)) => {
                             eprintln!("PID0 startup failed: {failure}");
