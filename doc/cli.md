@@ -635,13 +635,18 @@ Compose a complete FHS image for publication through an Atom or IPNS Stem.
 ww image materialize (--fhs-root PATH | --root-cid CID) [SOURCE[:TARGET] ...]
 ```
 
-Select one explicit base. `--fhs-root` takes an absolute local FHS path.
+Select one explicit base. `--fhs-root` takes an absolute local FHS path outside
+the `/ipfs` and `/ipns` namespaces.
 Apply local paths or immutable `/ipfs/` sources from left to right. A whiteout
 descriptor must be a whole-root overlay. The command uses the same Composer,
 recursive Kubo retention, and static PID0 validation as `ww image check`.
 Stdout contains one CID on success. Diagnostics and retained pin details go to
 stderr. `--ipfs-url` or `IPFS_API` selects the Kubo API, which defaults to
 `http://localhost:5001`.
+
+Failure produces no CID on stdout. An error after import can leave blocks or
+shared pins in Kubo. The command cleans up local staging and leaves shared
+pins in place so another owner can keep using them.
 
 Use the CID with an existing [Stem publisher](images.md#materialize-an-image-for-a-stem).
 The operator controls the separate pointer update and the lifetime of the Kubo

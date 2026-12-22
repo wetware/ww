@@ -147,6 +147,26 @@ impl ImageAction {
 }
 
 impl Materialize {
+    fn validate_sources(
+        local_base: Option<&ww::cell::mount::Mount>,
+        mounts: &[ww::cell::mount::Mount],
+    ) -> Result<()> {
+        use ww::cell::mount::{classify_source, MountSource};
+        if let Some(base) = local_base {
+            anyhow::ensure!(
+                matches!(classify_source(&base.source)?, MountSource::Local),
+                "image materialization --fhs-root requires a local path outside the /ipfs and /ipns namespaces"
+            );
+        }
+        for mount in mounts {
+            anyhow::ensure!(
+                !matches!(classify_source(&mount.source)?, MountSource::Named { .. }),
+                "image materialization requires local or /ipfs/ overlays; resolve /ipns/ to an immutable CID first"
+            );
+        }
+        Ok(())
+    }
+
     async fn run(self) -> Result<()> {
         let report = Preparation {
             mounts: self.mounts,
@@ -271,6 +291,7 @@ impl Preparation {
         let _telemetry_guard = ww::config::init_tracing();
         // Resolve local configuration before any backend effects.
         let authoritative = self.stem.is_some() || self.ipns_stem.is_some();
+        let local_base = self.fhs_root.is_some();
         let (baseline, mounts) = super::Commands::startup_mounts(
             &self.mounts,
             self.fhs_root.take(),
@@ -279,10 +300,7 @@ impl Preparation {
         )
         .context("source configuration")?;
         if immutable_mounts {
-            anyhow::ensure!(
-                !mounts.iter().any(|mount| mount.source.starts_with("/ipns/")),
-                "image materialization requires local or /ipfs/ overlays; resolve /ipns/ to an immutable CID first"
-            );
+            Materialize::validate_sources(baseline.as_ref().filter(|_| local_base), &mounts)?;
         }
         let namespaces = super::Commands::startup_namespaces(
             &mounts,
@@ -446,6 +464,25 @@ mod tests {
     use super::*;
 
     const ROOT: &str = "bafybeib2uokf3qczq2liemzd5rdvyuzyyl2g7c4sqvuxg7vrodwhbk7lru";
+
+    #[test]
+    fn materialize_rejects_reserved_ipfs_paths_as_local_base() {
+        let name = ww::ipns::canonical_name(
+            libp2p::identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id(),
+        );
+        for source in [format!("/ipfs/{ROOT}"), format!("/ipns/{name}")] {
+            let base = ww::cell::mount::Mount {
+                source,
+                target: image::GuestTarget::root(),
+            };
+            assert!(Materialize::validate_sources(Some(&base), &[])
+                .unwrap_err()
+                .to_string()
+                .contains("--fhs-root requires a local path"));
+        }
+    }
 
     fn config() -> ww::ns::NamespaceConfig {
         ww::ns::NamespaceConfig {

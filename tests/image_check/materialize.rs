@@ -8,7 +8,7 @@ use super::*;
 #[path = "../support/atom.rs"]
 mod atom;
 
-fn materialize(home: &Path, api: &str) -> tokio::process::Command {
+pub(super) fn materialize(home: &Path, api: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ww"));
     command
         .args(["image", "materialize", "--ipfs-url", api])
@@ -33,8 +33,18 @@ async fn materialize_rejects_implicit_base_and_mutable_inputs() {
             .to_peer_id(),
     );
     let api = "http://127.0.0.1:0";
+    let (descriptor, _) = cell::image::encode_whiteout_layer(None, &["/etc/old"]).unwrap();
+    let descriptor = descriptor.to_string();
     for (args, expected) in [
         (vec![], "required arguments"),
+        (
+            vec!["--fhs-root", path, "--root-cid", &descriptor],
+            "cannot be used with",
+        ),
+        (
+            vec!["--root-cid", &descriptor],
+            "requires a materialized UnixFS directory CID",
+        ),
         (
             vec!["--stem", "0x1111111111111111111111111111111111111111"],
             "unexpected argument",

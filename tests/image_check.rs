@@ -937,29 +937,34 @@ async fn uncertain_pin_and_car_acknowledgements_retain_real_pins_without_unpin_r
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let output = run(command(&home, &url, None).args(["--root-cid", &root.to_string()])).await;
-        server.abort();
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            diagnostic.contains("publication outcome is uncertain"),
-            "{diagnostic}"
-        );
-        assert!(
-            diagnostic.contains("may have left blocks or pins"),
-            "{diagnostic}"
-        );
         let expected = if failed_path == "/api/v0/pin/add" {
             vec!["/api/v0/pin/add"]
         } else {
             vec!["/api/v0/pin/add", "/api/v0/dag/import"]
         };
-        assert_eq!(
-            *requests.lock().unwrap(),
-            expected,
-            "failed acknowledgement must not trigger pin/rm or retry"
-        );
+        for mut invocation in [
+            command(&home, &url, None),
+            materialize::materialize(&home, &url),
+        ] {
+            let output = run(invocation.args(["--root-cid", &root.to_string()])).await;
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                diagnostic.contains("publication outcome is uncertain"),
+                "{diagnostic}"
+            );
+            assert!(
+                diagnostic.contains("may have left blocks or pins"),
+                "{diagnostic}"
+            );
+            assert_eq!(
+                std::mem::take(&mut *requests.lock().unwrap()),
+                expected,
+                "failed acknowledgement must not trigger pin/rm or retry"
+            );
+        }
+        server.abort();
         kubo.bytes(&["repo", "gc"]);
         kubo.bytes(&["pin", "ls", "--type=recursive", &root.to_string()]);
         assert_eq!(
