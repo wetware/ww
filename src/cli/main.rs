@@ -205,7 +205,7 @@ struct BootArgs {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
-    /// Validate composed images or upgrade the installed FHS from a signed release.
+    /// Validate or materialize composed images, or upgrade the installed FHS.
     Image {
         #[command(subcommand)]
         action: image_cmd::ImageAction,

@@ -14,6 +14,9 @@ use tokio::io::AsyncReadExt;
 mod isolated_kubo;
 use isolated_kubo::{success, Kubo};
 
+#[path = "image_check/materialize.rs"]
+mod materialize;
+
 impl Kubo {
     fn client(&self) -> ww::ipfs::BootClient {
         ww::ipfs::BootClient::one_attempt(

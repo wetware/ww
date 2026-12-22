@@ -3,7 +3,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 use serde::Serialize;
 use tokio::sync::watch;
 use ww::{cell::image, ipfs, stem::Source as _};
@@ -12,6 +12,8 @@ use ww::{cell::image, ipfs, stem::Source as _};
 pub enum ImageAction {
     /// Check static PID0 compatibility. Imports content and retains shared Kubo pins.
     Check(Box<Check>),
+    /// Compose, validate, and recursively pin the image. Print its root CID for publication.
+    Materialize(Materialize),
     /// Upgrade the installed FHS from a signed release without replacing or restarting the Host.
     #[command(alias = "update")]
     Upgrade(super::installation::ImageUpgradeArgs),
@@ -19,6 +21,31 @@ pub enum ImageAction {
 
 #[derive(Args)]
 pub struct Check {
+    #[command(flatten)]
+    preparation: Preparation,
+    /// Emit a machine-readable success result. Errors go to stderr.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("base").required(true).args(["fhs_root", "root_cid"])))]
+pub struct Materialize {
+    /// Ordered local or /ipfs/ SOURCE[:/TARGET] overlays.
+    #[arg(value_name = "MOUNT")]
+    mounts: Vec<String>,
+    /// Select a local FHS directory as the base.
+    #[arg(long, value_name = "PATH")]
+    fhs_root: Option<PathBuf>,
+    /// Select a complete immutable UnixFS image as the base.
+    #[arg(long, value_name = "CID")]
+    root_cid: Option<cid::Cid>,
+    #[arg(long, default_value = "http://localhost:5001", env = "IPFS_API")]
+    ipfs_url: String,
+}
+
+#[derive(Args)]
+struct Preparation {
     /// Ordered SOURCE[:/TARGET] overrides, using the same grammar as ww boot.
     #[arg(value_name = "MOUNT")]
     mounts: Vec<String>,
@@ -41,11 +68,7 @@ pub struct Check {
     /// Read one signed IPNS head using the existing follower watermark.
     #[arg(long, conflicts_with = "stem")]
     ipns_stem: Option<String>,
-    #[arg(
-        long,
-        default_value = "http://localhost:8080",
-        env = "IPFS_ROUTING_API"
-    )]
+    #[arg(long, default_value = DEFAULT_IPNS_ROUTING_URL, env = "IPFS_ROUTING_API")]
     ipns_routing_url: String,
     #[arg(long, default_value = "http://127.0.0.1:8545")]
     rpc_url: String,
@@ -54,12 +77,10 @@ pub struct Check {
     chain_id: Option<u64>,
     #[arg(long, default_value = "http://localhost:5001", env = "IPFS_API")]
     ipfs_url: String,
-    /// Emit a machine-readable success result. Errors go to stderr.
-    #[arg(long)]
-    json: bool,
 }
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_IPNS_ROUTING_URL: &str = "http://localhost:8080";
 const STAGES: &[&str] = &[
     "source-resolution",
     "filesystem-composition",
@@ -114,9 +135,36 @@ impl Report {
 impl ImageAction {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::Check(check) => check.run().await,
+            Self::Check(check) => {
+                let report = check.preparation.run(false).await?;
+                println!("{}", report.render(check.json)?);
+                Ok(())
+            }
+            Self::Materialize(materialize) => materialize.run().await,
             Self::Upgrade(args) => super::installation::image_upgrade(args).await,
         }
+    }
+}
+
+impl Materialize {
+    async fn run(self) -> Result<()> {
+        let report = Preparation {
+            mounts: self.mounts,
+            fhs_root: self.fhs_root,
+            root_cid: self.root_cid,
+            namespace_root: Vec::new(),
+            identity: None,
+            stem: None,
+            ipns_stem: None,
+            ipns_routing_url: DEFAULT_IPNS_ROUTING_URL.into(),
+            rpc_url: String::new(),
+            chain_id: None,
+            ipfs_url: self.ipfs_url,
+        }
+        .run(true)
+        .await?;
+        println!("{}", report.effective_root);
+        Ok(())
     }
 }
 
@@ -190,7 +238,7 @@ fn validate_resolution(
     Ok(())
 }
 
-impl Check {
+impl Preparation {
     async fn head(&self) -> Result<Option<cid::Cid>> {
         let update = if let Some(address) = &self.stem {
             let mut source = super::configured_atom_source(
@@ -219,7 +267,7 @@ impl Check {
         }
     }
 
-    async fn run(mut self) -> Result<()> {
+    async fn run(mut self, immutable_mounts: bool) -> Result<Report> {
         let _telemetry_guard = ww::config::init_tracing();
         // Resolve local configuration before any backend effects.
         let authoritative = self.stem.is_some() || self.ipns_stem.is_some();
@@ -230,6 +278,12 @@ impl Check {
             authoritative,
         )
         .context("source configuration")?;
+        if immutable_mounts {
+            anyhow::ensure!(
+                !mounts.iter().any(|mount| mount.source.starts_with("/ipns/")),
+                "image materialization requires local or /ipfs/ overlays; resolve /ipns/ to an immutable CID first"
+            );
+        }
         let namespaces = super::Commands::startup_namespaces(
             &mounts,
             &self.namespace_root,
@@ -242,7 +296,7 @@ impl Check {
             tokio::runtime::Handle::current(),
             cache::HostLimits::default(),
         )
-        .context("image check filesystem resources")?;
+        .context("image preparation filesystem resources")?;
         let (cancel_tx, mut cancel) = watch::channel(false);
         let check = self.prepare(
             baseline,
@@ -258,18 +312,16 @@ impl Check {
             signal = tokio::signal::ctrl_c() => {
                 let _ = cancel_tx.send(true);
                 let result = check.await;
-                signal.context("install image check cancellation handler")
+                signal.context("install image preparation cancellation handler")
                     .and(result)
-                    .and_then(|_| Err(anyhow::anyhow!("image check cancelled")))
+                    .and_then(|_| Err(anyhow::anyhow!("image preparation cancelled")))
             }
         };
         let cleanup = owner
             .shutdown()
             .await
-            .context("image check local filesystem cleanup");
-        let report = with_cleanup(result, cleanup)?;
-        println!("{}", report.render(self.json)?);
-        Ok(())
+            .context("image preparation local filesystem cleanup");
+        with_cleanup(result, cleanup)
     }
 
     async fn prepare(
@@ -363,7 +415,7 @@ impl Check {
         let cleanup = completion
             .wait()
             .await
-            .context("image check snapshot cleanup");
+            .context("image preparation snapshot cleanup");
         if !retained.is_empty() {
             eprintln!(
                 "Shared Kubo pins retained (no exclusive ownership): {}",
