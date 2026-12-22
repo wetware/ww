@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add explicit Host ownership of interface-bound IPv4 multicast Topics on
+  Linux and macOS. Each generation owns separate receive and transmit
+  sockets. Stock discovery remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Extend discovery `SocketAddress` with a validated IPv6 representation.
   Existing IPv4 messages remain compatible in both directions. Discovery
   transport remains IPv4-only ([#1043](https://github.com/wetware/ww/issues/1043)).

@@ -148,8 +148,17 @@ A separate `CandidateSink` grant accepts a binary PeerID and proposed TCP
 destination without requiring a previous datagram. The sink fixes the
 interface generation. Acknowledgement means local admission only. A
 nomination establishes no authenticated identity, membership or execution
-authority. Only the [experimental fixture](../tests/fixtures/topic/datagram.md)
+authority. Only the [fixture](../tests/fixtures/topic/datagram.md)
 currently supplies these grants.
+
+On Linux and macOS, the Host can explicitly open a
+[`MulticastTopic`](../src/host/multicast.rs) for one IPv4 interface generation.
+It owns the adapter, two interface-bound sockets and one tracked local I/O
+task. The sender fixes the group, port and TTL 1. The receiver verifies
+packet metadata and admits only eligible sources on the selected link.
+The caller must retire the generation on interface or address replacement.
+See [qualification and lifecycle](../tests/fixtures/topic/multicast.md).
+Stock PID0 does not open a membership.
 
 ### Publication
 
