@@ -14,3 +14,6 @@ mod output;
     )
 )]
 mod input;
+
+#[cfg(unix)]
+mod descriptor;
