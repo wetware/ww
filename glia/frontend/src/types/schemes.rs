@@ -254,6 +254,10 @@ enum Visit {
 }
 
 impl Transaction<'_> {
+    pub(crate) fn binding_count(&self) -> usize {
+        self.graph.schemes.bindings.len()
+    }
+
     /// Start before allocating any RHS-local variables. All earlier handles
     /// are exterior, including ambient roots and older equation operands.
     pub fn declaration(&mut self) -> Result<Declaration, Error> {

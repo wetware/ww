@@ -4,6 +4,7 @@ mod effects;
 #[cfg(test)]
 mod preparation_tests;
 mod schemes;
+pub(crate) use effects::charge;
 use effects::EffectRow;
 pub use effects::{
     Conflict, Label, Labels, Origin, Pin, Reason, RowExpr, Step, MAX_EQUALITIES, MAX_EVIDENCE,
