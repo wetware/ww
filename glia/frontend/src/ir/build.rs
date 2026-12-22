@@ -1,5 +1,9 @@
+mod bytes;
+
 use super::{Definition, Failure, Id, Initializer, Local, Node, Op, Program, Step};
-use crate::analysis::{Analysis, ArithmeticOperand, ArithmeticOperator, Binding, BindingKind};
+use crate::analysis::{
+    Analysis, ArithmeticOperand, ArithmeticOperator, Binding, BindingKind, Ordinary,
+};
 use crate::types::{BindingId, JoinSource, Judgment, Origin};
 use crate::{Expr, Expression, Parameter, Span};
 
@@ -44,7 +48,8 @@ impl<'a> Program<'a> {
         let expressions = analysis.file().expressions();
         // Prepay both linear passes, including the binding scan hidden by
         // definitions(). Each definition has a binding, parameters included
-        // in the upper bound. Pair edges and flat arithmetic steps pay separately.
+        // in the upper bound. Pair edges, arithmetic steps, fold stages,
+        // scratch growth and the operation profile comparison pay separately.
         let bindings = analysis.bindings().len();
         charge(work, bindings + expressions.len())?;
 
@@ -52,9 +57,13 @@ impl<'a> Program<'a> {
         let mut nodes = reserve(expressions.len())?;
         let mut steps = Vec::new();
         let mut first_pair = None;
+        let mut first_byte = None;
+        let mut folds = Vec::new();
+        let mut operations = None;
+        let mut callbacks = Vec::new();
         let revision = analysis.revision();
         let graph = analysis.graph();
-        let require_source = |id, span: Span| {
+        let binding_at = |id, span: Span| {
             let site = Origin {
                 source: revision,
                 span,
@@ -64,13 +73,15 @@ impl<'a> Program<'a> {
             };
             // Absence from the source table is not proof of external ownership.
             match analysis.binding(id) {
-                Some(b) if origin.source == revision && origin.span == b.span => Ok(()),
-                None if external(id) == Some((id, origin)) => Err(Failure::Unsupported(site)),
+                Some(b) if origin.source == revision && origin.span == b.span => Ok(None),
+                None if external(id) == Some((id, origin)) => bytes::ordinary(analysis, id)
+                    .map(Some)
+                    .ok_or(Failure::Unsupported(site)),
                 _ => Err(Failure::InconsistentAnalysis(site)),
             }
         };
         for (def, binding) in analysis.definitions() {
-            definitions.push(definition(analysis, def, binding, &require_source)?);
+            definitions.push(definition(analysis, def, binding, &binding_at)?);
         }
         let top_level = definitions.len();
         for expr in expressions {
@@ -86,11 +97,20 @@ impl<'a> Program<'a> {
                 Expression::Name(name) => {
                     let id = fact.reference.ok_or_else(inconsistent)?;
                     let instance = graph.instance(id).map_err(|_| inconsistent())?;
-                    require_source(instance.binding, expr.span())?;
-                    if name.module.is_some() {
-                        return Err(Failure::Unsupported(site()));
+                    match binding_at(instance.binding, expr.span())? {
+                        Some(declaration) => {
+                            if instance.origin != site() || instance.ty != fact.judgment.ty {
+                                return Err(inconsistent());
+                            }
+                            first_byte.get_or_insert(index(expr));
+                            Op::Ordinary {
+                                instance,
+                                declaration,
+                            }
+                        }
+                        None if name.module.is_some() => return Err(Failure::Unsupported(site())),
+                        None => Op::Reference(instance),
                     }
-                    Op::Reference(instance)
                 }
                 Expression::Group(child) => Op::Group(index(child)),
                 Expression::Pair(_, _) => {
@@ -133,23 +153,57 @@ impl<'a> Program<'a> {
                         .and_then(|id| analysis.binding(id))
                         .ok_or_else(inconsistent)?;
                     let local = Local(definitions.len());
-                    definitions.push(definition(analysis, def, binding, &require_source)?);
+                    definitions.push(definition(analysis, def, binding, &binding_at)?);
                     Op::Let(local, index(tail))
+                }
+                Expression::Perform(name, argument) => {
+                    first_byte.get_or_insert(index(expr));
+                    let selected = match &operations {
+                        Some(ids) => ids,
+                        None => {
+                            operations.insert(bytes::Operations::select(analysis, site(), work)?)
+                        }
+                    };
+                    selected.perform(analysis, expr, name, argument, fact.judgment)?
+                }
+                Expression::Func(params, body) => {
+                    let op = bytes::callback(analysis, expr, params, body)?;
+                    bytes::append(&mut callbacks, index(expr), work)?;
+                    op
                 }
                 Expression::Apply(callee, _) => {
                     let mut stages = analysis.stages(expr).ok_or_else(inconsistent)?;
-                    let (argument, stage) = stages.next().ok_or_else(inconsistent)?;
-                    if stages.len() != 0 {
-                        return Err(Failure::Unsupported(site()));
-                    }
-                    Op::Apply {
-                        callee: index(callee),
-                        argument: index(argument),
-                        latent: &stage.latent,
-                        effect: &stage.effect,
+                    match stages.len() {
+                        0 => return Err(inconsistent()),
+                        1 => {
+                            let (argument, stage) = stages.next().ok_or_else(inconsistent)?;
+                            Op::Apply {
+                                callee: index(callee),
+                                argument: index(argument),
+                                latent: &stage.latent,
+                                effect: &stage.effect,
+                            }
+                        }
+                        3 => {
+                            let (declaration, calls) =
+                                bytes::fold(analysis, expr, callee, &nodes, stages, work)?;
+                            // Postorder closes any folds in the option before this
+                            // one. Each literal belongs to exactly one argument.
+                            let callback = bytes::ungroup(&nodes, calls[1].argument, work)?;
+                            if Some(callback) != callbacks.pop() {
+                                return Err(Failure::Unsupported(site()));
+                            }
+                            let stages = folds.len();
+                            bytes::append(&mut folds, calls, work)?;
+                            Op::Fold {
+                                callee: index(callee),
+                                declaration,
+                                stages,
+                            }
+                        }
+                        _ => return Err(Failure::Unsupported(site())),
                     }
                 }
-                _ => return Err(Failure::Unsupported(site())),
             };
             nodes.push(Node {
                 span: expr.span(),
@@ -158,7 +212,15 @@ impl<'a> Program<'a> {
                 op,
             });
         }
+        if let Some(id) = callbacks.first() {
+            return Err(Failure::Unsupported(Origin {
+                source: revision,
+                span: nodes[id.0].span.clone(),
+            }));
+        }
         Ok(Self {
+            folds,
+            first_byte,
             source: analysis.source(),
             revision,
             graph,
@@ -238,11 +300,11 @@ fn index(expr: Expr<'_>) -> Id {
     Id(expr.index())
 }
 
-fn definition(
-    analysis: &Analysis<'_>,
+fn definition<'a>(
+    analysis: &'a Analysis<'_>,
     def: crate::Definition<'_>,
     binding: &Binding,
-    require_source: &impl Fn(BindingId, Span) -> Result<(), Failure>,
+    binding_at: &impl Fn(BindingId, Span) -> Result<Option<Ordinary<'a>>, Failure>,
 ) -> Result<Definition, Failure> {
     let site = || Origin {
         source: analysis.revision(),
@@ -274,7 +336,14 @@ fn definition(
         (BindingKind::Alias(target), []) => {
             // Check every immediate edge once, even in unused definitions.
             // Specialization can inspect the target without evaluating the RHS.
-            require_source(target, def.body.span())?;
+            binding_at(target, def.body.span())?;
+            if !matches!(analysis.graph().initializer(binding.id), Ok((_, _, Some(id))) if id == target)
+            {
+                return Err(Failure::InconsistentAnalysis(Origin {
+                    source: analysis.revision(),
+                    span: def.body.span(),
+                }));
+            }
             Initializer::Alias(target)
         }
         (BindingKind::Value, []) => Initializer::Value,

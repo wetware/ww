@@ -357,3 +357,60 @@ fn registered_alias_requires_the_exact_id_and_origin() {
         );
     }
 }
+
+#[test]
+fn stale_byte_operations_and_exchanged_equal_row_stages_are_inconsistent() {
+    // Use the independent M1 fixture and the image's fold site. No conversion
+    // declaration is required. Fold is the first external in this inventory.
+    let echo = ordinary_tests::cases::matrix()
+        .find(|c| c.id == "E13")
+        .unwrap();
+    let check = |planner| {
+        analyze_with_ordinary(
+            echo.source,
+            1,
+            Some(Prelude {
+                source: echo.prelude,
+                revision: 2,
+            }),
+            &[OrdinaryDeclaration {
+                kind: OrdinaryKind::OptionFold,
+                origin: Origin {
+                    source: 3,
+                    span: 26..38,
+                },
+            }],
+            &mut 4096,
+            planner,
+            Retention::Conservative,
+        )
+        .unwrap()
+    };
+    for planner in PLANNERS {
+        let mut a = check(planner);
+        let other = check(planner);
+        assert!(Program::build(&a, &mut 4096).is_ok());
+        let stale = other.tables.operations.as_ref().unwrap().uses[0].declaration;
+        assert!(a.operation(stale).is_none());
+        let valid = a.tables.operations.as_ref().unwrap().uses[0].declaration;
+        let wrong = a.tables.operations.as_ref().unwrap().uses[1].declaration;
+        for id in [stale, wrong] {
+            a.tables.operations.as_mut().unwrap().uses[0].declaration = id;
+            assert!(matches!(
+                Program::build(&a, &mut 4096),
+                Err(IrFailure::InconsistentAnalysis(_))
+            ));
+        }
+        a.tables.operations.as_mut().unwrap().uses[0].declaration = valid;
+        assert!(Program::build(&a, &mut 4096).is_ok());
+        let first = a.tables.stages[0].effect;
+        let second = a.tables.stages[1].effect;
+        assert_ne!(first, second);
+        assert_eq!(first.row(), second.row());
+        a.tables.stages[0].effect = second;
+        assert!(matches!(
+            Program::build(&a, &mut 4096),
+            Err(IrFailure::InconsistentAnalysis(_))
+        ));
+    }
+}

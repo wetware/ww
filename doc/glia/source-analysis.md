@@ -165,8 +165,9 @@ missing source facts cannot establish external ownership.
 The [checked IR builder](../../glia/frontend/src/ir/build.rs) validates
 each reference and immediate alias target, including unused aliases.
 It checks the graph handle and the source binder's revision and span.
-When no source binding matches, only a registered ordinary declaration with the
-same full ID and graph origin yields `Unsupported`. An unexplained gap,
+When no source binding matches, the builder requires positive registration
+with the same full ID and graph origin. Projections and ordinary sites
+outside the command profile yield `Unsupported`. An unexplained gap,
 stale ID or origin mismatch yields `InconsistentAnalysis`.
 The [guard tests](../../glia/frontend/src/ir/external_tests.rs) cover
 both outcomes. The [command profile](../../glia/frontend-cell/src/prelude.rs)
@@ -176,6 +177,32 @@ their own selections. The provider uses `Analysis::ordinary`
 for all five kinds. The [command tests](../../glia/frontend/src/ir/command/tests.rs)
 check unused inventories of zero, two and five declarations against the
 same scalar output and exercise exact resource limits at each offset.
+
+### Byte command IR
+
+The Cell and [IR builder](../../glia/frontend/src/ir/build/bytes.rs)
+share [one declaration inventory](../../glia/byte_prelude.rs).
+Ordinary references retain the exact instance and registered declaration.
+The builder checks each direct alias edge against the graph. The first
+`perform` verifies the operation revision and complete prelude text.
+Each use retains its selected ID, declaration, original argument and
+ordered effect occurrence. The signature distinguishes `fail(ReadError)`
+from `fail(WriteError)`. No declaration grants access to a stream.
+
+For a three-stage call, the builder follows the checked instance
+correspondence to the original `Option::fold`. It keeps the callee and
+three ordered argument indices with their borrowed `Application` records.
+Nested calls can interleave these records in the checker. A group can wrap
+the inline unary callback. The callback keeps its formal and body, including
+the original body judgment even if the arrow loses a type merge. Creating
+the callback does not execute its body. The final stage retains the
+checker-recorded latent row and its equality evidence in the graph.
+
+Construction charges the fixed profile comparison once, each stage and
+group traversed, and growth of the fold table and temporary callback stack.
+Only a completed program escapes. The command borrows its analysis for
+the entire IR lifetime. No session values or executable byte operations
+are created. The scalar planner rejects even dormant byte references.
 
 ## Ordered products (2d.6a.2)
 

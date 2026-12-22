@@ -155,6 +155,14 @@ struct Builder<'p, 'w> {
 
 impl<'p> Plan<'p> {
     pub fn build(program: &'p Program<'p>, work: &mut u32, limits: Limits) -> Result<Self> {
+        // Even a dormant alias may target an external declaration. Reject
+        // before any scalar binding lookup or body scheduling.
+        if let Some(id) = program.first_byte {
+            return Err(Failure::Unsupported(Origin {
+                source: program.revision,
+                span: program.node(id).span.clone(),
+            }));
+        }
         let mut budget = Budget::new(work, limits);
         budget.charge(program.definitions.len())?;
         let count = program
@@ -467,6 +475,9 @@ impl<'p> Builder<'p, '_> {
         let node = self.program.node(id);
         self.pure(node.judgment.evaluation, &node.span)?;
         match node.op {
+            Op::Ordinary { .. } | Op::Perform { .. } | Op::Callback { .. } | Op::Fold { .. } => {
+                Err(self.unsupported(&node.span))
+            }
             Op::Unit | Op::Integer(_) => {
                 let scalar = self.scalar(node.judgment.ty, &node.span)?;
                 self.emit(Action::Value(node, ValueKind::Scalar(scalar)))
