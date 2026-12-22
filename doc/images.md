@@ -137,9 +137,28 @@ descriptor must occupy a whole-root overlay position. Subpath selection and non-
 specified inherited paths, then merges its optional UnixFS payload. Regular
 UnixFS names such as `.wh.example` remain ordinary entries.
 
-Materialize a descriptor with its intended base and other layers before
-selecting the result through a Stem. A Stem or `--root-cid` requires the
-materialized UnixFS image. Overlay composition adds no release attestation.
+### Materialize an image for a Stem
+
+On the publisher's Kubo, apply the whiteout descriptor and any other overlays
+to the intended base. Save the CID only if the command succeeds.
+
+```sh
+root=$(ww image materialize --root-cid "$base" "/ipfs/$whiteouts" ./config:/etc/myapp)
+```
+
+Composer consumes whiteouts during materialization. The retained root is one
+UnixFS image. Publish the exact binary CID bytes through the Atom owner's
+`setHead(bytes)` transaction or set the signed IPNS record value to
+`/ipfs/$root`. Use the deployment publisher's existing identity and routing
+service. For independent repositories, export the complete closure with
+`ipfs dag export --progress=false "$root"` and import the CAR at the receiver.
+Check that export and import succeeded before updating a pointer that depends
+on that copy. The composition CAR used internally is only a delta against its
+available input blocks.
+
+Boot the result via the Stem with no overlays to preserve its exact CID. Kubo
+pins are shared per repository. Manage retention on the publisher independently
+from any Host deployment cleanup. Overlay composition adds no release attestation.
 
 ### Named boot layers
 
