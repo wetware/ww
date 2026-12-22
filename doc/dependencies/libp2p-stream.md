@@ -1,4 +1,4 @@
-# Cell-owned stream withdrawal
+# Inbound stream admission and Cell-owned stream withdrawal
 
 Wetware uses the workspace path dependency `vendor/libp2p-stream` for all
 consumers of `libp2p-stream`. Each Wetware commit pins the complete dependency
@@ -8,9 +8,10 @@ source. To obtain its exact Git tree ID, run
 
 ## Provenance
 
-The reviewed dependency revision is
+The outbound withdrawal baseline is
 `14f8c83a3af92c42c50c4d8c6714a66c0e0ea35e`, vendor tree
-`49c1a1ff55e11a46448d29e5e21b9759d94acbc6`.
+`49c1a1ff55e11a46448d29e5e21b9759d94acbc6`. The inbound admission patch
+produces vendor tree `1530e554d674c0aec4295f65f01d0b68b951798b`.
 
 The source distribution is the crates.io package `libp2p-stream 0.5.0-alpha`,
 archive SHA-256 `f601608210b097bfd4433de5fd262fdfddc89b70ebdb00fb7f2f10c2f5ffb677`.
@@ -26,12 +27,71 @@ The Wetware adapter in `crates/rpc/src/vat_dial.rs` opts Cell-owned VAT opens
 into withdrawal. Ordinary callers use `Control::open_stream`. The Swarm remains
 the locked registry dependency `libp2p-swarm 0.48.0`.
 
+## Outbound withdrawal
+
 The patch replaces the outbound message queue with a removable FIFO. It uses
 `linked-hash-map 0.5.6`, already present in the base lockfile. Preconnection
 queues transfer to the selected handler by reference. The same FIFO serves
 ordinary and withdrawable opens. A withdrawal group serializes its seal and each
 request's registration with handler claim. Queue shutdown disposes unclaimed
 requests. The Swarm retains any upgrade that the handler has already emitted.
+
+## Inbound admission
+
+[Host policy](../../src/host/streams.rs) selects
+`Behaviour::with_inbound_limits` for raw streams, both VAT modes and the
+user Terminal. The provisional limits are **48 per registration, 96 per
+Host and one second pending**. The [original synchronized workload](../../tests/fixtures/policy-cell/recovery.md#qualification-findings-at-28307d43)
+lost 45 of 48 streams. A 16-slot variant still lost 27 on shared-executor
+TCP. A listener can now absorb the entire measured burst even when no
+dequeue interleaves. A second listener can absorb an equal burst. The Host
+rejects additional streams at the aggregate bound. This scheme gives no
+reserved capacity to a third service, individual peers or live RPCs.
+
+The [inbound registry](../../vendor/libp2p-stream/src/inbound.rs) stores
+one arrival-ordered list. Each listener takes the earliest stream matching
+its own registration. A stalled listener cannot block another listener's
+dequeue. The RPC listeners use Tokio cooperative polling so a continuously
+refilled queue yields executor time to other tasks. Each scan examines at
+most the aggregate number of pending entries.
+Idle registrations have no preallocated stream queues.
+
+1. `Handler::listen_protocol` snapshots protocol names and the last
+   registration ID under one lock. The selected name must belong to that
+   snapshot. A higher ID on completion proves the name was rebound.
+   The handler discards late results, even for an identical protocol name.
+2. On negotiation completion the handler checks registration identity,
+   expires old entries and checks both bounds. One insertion charges both
+   limits. No handler awaits a slot. The registry releases its lock before
+   waking tasks or dropping streams.
+3. One `futures-timer` deadline drives expiry in `Behaviour::poll`, even
+   when a listener never polls. Admission and dequeue also check age.
+   A delayed Swarm poll can delay disposal but cannot make an expired
+   entry eligible. No per-stream timer task runs. One second limits idle
+   retention to a tenth of the default login timeout.
+4. Removing an entry releases both charges. On delivery the listener
+   checks the generation and any readiness gate and tries the existing
+   live budget synchronously before dispatch. No second waiting queue
+   exists. Authenticated VAT and user Terminal include queue residence
+   in the login deadline through `IncomingStreams::next_with_arrival`.
+   A pending stream carries no authority. Epoch retirement takes priority
+   over a ready backlog. Existing guards still check admission and use.
+5. Listener drop unregisters the name and drains that registration.
+   Handler drop removes work for its connection. Swarm shutdown drains
+   all pending streams and wakes surviving listeners. The accounting
+   identity in `Control::inbound_stats` is
+   `accepted = pending + delivered + expired + closed`. Rejections before
+   insertion have separate [Host events](../logging.md#inbound-admission).
+
+Each pending entry retains a negotiated transport stream, peer, connection,
+registration ID and arrival time. The queue reads no application payload.
+Transport flow control still permits buffering. For example, 96 initial
+Yamux receive windows of 256 KiB represent 24 MiB of credit. QUIC has
+different limits. The pinned `libp2p-quic 0.14.0` defaults allow 10,000,000
+bytes per stream and 15,000,000 per connection. The stream count bounds
+retained handles. Process RSS also depends on payloads and transport state.
+Measure transport buffers separately before adopting limits for other
+deployment profiles.
 
 ## Maintenance
 
@@ -41,7 +101,21 @@ Handler destruction cannot certify that upgrade's termination. Wetware needs a
 native result, plus local disposal and worker join, before releasing the charge.
 Review the error provenance again on each dependency update.
 
-Replace the path dependency when upstream supports equivalent request identity,
-pre-claim removal, and terminal evidence. Qualify queue and shutdown races,
+The patch keeps protocol names, negotiation bytes, `Control::accept` and
+the `IncomingStreams` item type. `Behaviour::new` keeps the one-slot
+default. After shutdown, `accept` fails through the existing
+`AlreadyRegistered` error and surviving listeners terminate. The patch
+adds a direct dependency on the already locked `futures-timer` crate.
+On each upgrade, verify that the Swarm captures `InboundOpenInfo` with
+the advertised protocols and returns it unchanged on negotiation.
+
+Remove the inbound patch when upstream provides equivalent bounded
+handoff, registration identity, idle expiry, accounting and cleanup.
+Rerun the [memory and TCP regressions](../../tests/fixtures/policy-cell/README.md#inbound-admission)
+and the vendored handler race tests. A larger upstream channel alone
+cannot reject a negotiation completed against a retired registration.
+
+Replace the path dependency when upstream also supports equivalent
+request identity, pre-claim removal, and terminal evidence. Qualify queue and shutdown races,
 P3 kill and trap, sibling progress, process capacity, and ordinary admission
 cost against the candidate revision. See the [outbound lifecycle](../outbound-rpc-lifecycle.md).

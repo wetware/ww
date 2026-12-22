@@ -941,7 +941,8 @@ mod tests {
                     .publish(test_identity(), 1, root, &terminate_rx)
                     .unwrap();
                 let ready = Arc::new(authority::KernelReadyGate::new(epoch_rx.clone()));
-                let mut control = libp2p_stream::Behaviour::new().new_control();
+                let behaviour = libp2p_stream::Behaviour::new();
+                let mut control = behaviour.new_control();
                 let protocol = libp2p::StreamProtocol::new(rpc::user_terminal::PROTOCOL);
                 let terminal = rpc::NetworkState::new()
                     .bind_user_terminal(

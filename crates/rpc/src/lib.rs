@@ -1836,8 +1836,9 @@ mod tests {
         local
             .run_until(async {
                 let (_tx, guard) = test_epoch_guard(1);
+                let behaviour = libp2p_stream::Behaviour::new();
                 let listener_impl =
-                    vat_listener::VatListenerImpl::new(dummy_stream_control(), guard);
+                    vat_listener::VatListenerImpl::new(behaviour.new_control(), guard);
                 let listener: system_capnp::vat_listener::Client =
                     capnp_rpc::new_client(listener_impl);
 

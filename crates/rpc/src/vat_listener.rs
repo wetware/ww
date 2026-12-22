@@ -158,7 +158,11 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
         tokio::task::spawn_local(async move {
             loop {
                 tokio::select! {
-                    conn = incoming.next() => {
+                    biased;
+                    // Retire the entire backlog before handling a ready stream.
+                    // A fixed epoch can have a closed sender.
+                    Ok(_) = epoch_rx.wait_for(|epoch| epoch.seq != registration.guard.issued_seq) => break,
+                    conn = tokio::task::coop::cooperative(incoming.next()) => {
                         let Some((peer_id, stream)) = conn else {
                             tracing::warn!(event_code = EventCode::RpcListenerStopped as u16, "vat accept loop ended unexpectedly");
                             break;
@@ -207,14 +211,6 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                                 );
                             }
                         }.instrument(handle_span.or_current()));
-                    }
-                    _ = epoch_rx.changed() => {
-                        if registration.guard.check().is_err() {
-                            tracing::trace!(
-                                "epoch became stale, closing vat accept loop"
-                            );
-                            break;
-                        }
                     }
                 }
             }
@@ -276,8 +272,12 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
         tokio::task::spawn_local(async move {
             loop {
                 tokio::select! {
-                    conn = incoming.next() => {
-                        let Some((peer_id, stream)) = conn else {
+                    biased;
+                    // Retire the entire backlog before handling a ready stream.
+                    // A fixed epoch can have a closed sender.
+                    Ok(_) = epoch_rx.wait_for(|epoch| epoch.seq != registration.guard.issued_seq) => break,
+                    conn = tokio::task::coop::cooperative(incoming.next_with_arrival()) => {
+                        let Some((peer_id, stream, arrived)) = conn else {
                             tracing::warn!(event_code = EventCode::RpcListenerStopped as u16, "authenticated vat accept loop ended unexpectedly");
                             break;
                         };
@@ -294,6 +294,9 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                             protocol = %stream_protocol,
                             service = %protocol_name,
                         ).entered();
+                        let Some(deadline) = login_deadline(arrived, login_timeout) else {
+                            continue;
+                        };
                         let permit = match budget.try_acquire() {
                             Ok(permit) => permit,
                             Err(error) => {
@@ -324,7 +327,7 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                                 server_network(stream),
                                 &protocol,
                                 granted_rx,
-                                tokio::time::sleep(login_timeout),
+                                deadline,
                                 permit,
                                 std::future::pending(),
                             )
@@ -343,14 +346,6 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                             }
                         }.instrument(handle_span.or_current()));
                     }
-                    _ = epoch_rx.changed() => {
-                        if registration.guard.check().is_err() {
-                            tracing::trace!(
-                                "epoch became stale, closing authenticated vat accept loop"
-                            );
-                            break;
-                        }
-                    }
                 }
             }
         });
@@ -364,6 +359,23 @@ pub enum AuthenticatedConnectionOutcome {
     Authenticated,
     ConnectionClosed,
     LoginTimedOut,
+}
+
+/// Queue residence counts against the configured login deadline. Start the
+/// remaining timer before spawning any work or acquiring a live permit.
+pub(crate) fn login_deadline(
+    arrived: std::time::Instant,
+    timeout: Duration,
+) -> Option<tokio::time::Sleep> {
+    let remaining = timeout.saturating_sub(arrived.elapsed());
+    if remaining.is_zero() {
+        tracing::warn!(
+            event_code = EventCode::RpcLoginTimedOut as u16,
+            "closing pending connection after login deadline"
+        );
+        return None;
+    }
+    Some(tokio::time::sleep(remaining))
 }
 
 pub(crate) fn server_network(
@@ -442,6 +454,17 @@ mod tests {
     use authority::Epoch;
     use tokio::sync::{oneshot, watch};
     use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    #[tokio::test]
+    async fn queue_residence_consumes_login_time_before_live_admission() {
+        let start = std::time::Instant::now();
+        let elapsed = Duration::from_secs(2);
+        let arrived = start - elapsed;
+        assert!(login_deadline(arrived, elapsed).is_none());
+        let timeout = Duration::from_secs(10);
+        let deadline = login_deadline(arrived, timeout).unwrap().deadline();
+        assert!(deadline <= tokio::time::Instant::now() + (timeout - elapsed));
+    }
 
     #[tokio::test]
     async fn admission_uses_the_registration_epoch() {

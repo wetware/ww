@@ -220,7 +220,8 @@ async fn user_terminal_never_negotiates_the_legacy_service() {
 
 #[test]
 fn invalid_local_peer_id_does_not_reserve_the_user_terminal() {
-    let mut control = memory_swarm().behaviour().new_control();
+    let swarm = memory_swarm();
+    let mut control = swarm.behaviour().new_control();
     let guard = EpochGuard::fixed(Epoch::zero());
     let ready = Arc::new(authority::KernelReadyGate::new(guard.receiver.clone()));
     let result = NetworkState::from_peer_id(vec![]).bind_user_terminal(

@@ -2,8 +2,8 @@
 
 The [native harness](../../policy_cell.rs) runs a test PID0, an ordinary
 Rust policy Cell and an ordinary delegate Cell. The Host generation tests
-use libp2p memory streams. The other tests call native `Terminal.login`
-in process. Calls between Cells and the Host use the existing P3 transport.
+use libp2p memory streams or authenticated TCP loopback. The other tests
+call native `Terminal.login` in process. Calls between Cells and the Host use the existing P3 transport.
 A loopback server supplies read-only UnixFS blocks
 and size metadata to `CidTree`. The test needs no Kubo daemon.
 
@@ -27,6 +27,34 @@ test confirms that login failed and PID0 stopped.
 
 See [concurrent reauthentication](recovery.md) for the two-generation
 workload, recovery schedules and resource measurements.
+
+## Inbound admission
+
+The [memory tests](../../inbound_admission.rs) run without Wasm probes.
+The [TCP test](../../policy_cell/tcp.rs) requires the probes above. Use
+the default connection, proof and login limits for qualification.
+
+```sh
+cargo test --locked -p libp2p-stream
+cargo test --locked -p ww --test inbound_admission
+cargo test --locked -p ww --test policy_cell -- tcp_inbound_stream_admission --ignored --nocapture
+WW_TEST_CLIENTS=48 WW_TEST_RECOVERY=sync cargo test --locked -p ww --test policy_cell -- concurrent_reauthentication --ignored --nocapture
+```
+
+The TCP test runs one generation with the rotated policy on a disposable
+Host. Each client pins the Host PeerId and signs each login. The test
+stages streams serially, opens streams over established connections
+together, then dials two fresh cohorts. Each fresh cohort finishes dialing
+before opening streams. Compare transport failures with Host event 115.
+The printed decision times exclude dialing. Staged times also exclude
+stream opening. Each issued grant must open and read the expected Leaf.
+
+The mixed phase stalls a raw listener, checks a signed Terminal login and
+fills the remaining pending capacity with a second protocol. The test
+sends 16 KiB on each stream of the second protocol. It checks overflow, deregistration,
+replacement, expiry without arrivals and the final Host event counts.
+The memory recovery command separately exercises two generations and
+the original synchronized workload. See the [admission contract](../../../doc/dependencies/libp2p-stream.md#inbound-admission).
 
 ## Stock PID0
 
