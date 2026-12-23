@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Test gate and every existing check remain unchanged
   ([#1252](https://github.com/wetware/ww/issues/1252)).
 
+- Add the canonical Tidepool HTTP test fixture with five pinned response
+  bodies, a SHA-256 manifest and the expected crawl graph under
+  `tests/fixtures/tidepool/` ([#1272](https://github.com/wetware/ww/pull/1272)).
+
 - Report proposed CI integration coverage in an advisory pull request summary
   ([#1252](https://github.com/wetware/ww/issues/1252)).
 
