@@ -568,7 +568,7 @@ pub struct KuboBootstrapInfo {
 }
 
 pub use rpc::SwarmCommand;
-pub use streams::Streams;
+pub use streams::{application_streams, Streams, PENDING_PER_REGISTRATION};
 
 /// Network behavior for Wetware hosts.
 #[derive(libp2p::swarm::NetworkBehaviour)]
@@ -598,7 +598,8 @@ pub struct Behaviour {
 pub struct Net {
     swarm: libp2p::swarm::Swarm<Behaviour>,
     local_peer_id: PeerId,
-    stream_control: libp2p_stream::Control,
+    // Drop after the swarm so the final report includes discarded streams.
+    admission: crate::logging::InboundAdmission,
     listener_logs: crate::logging::SwarmListeners,
 }
 
@@ -767,7 +768,7 @@ impl Net {
         Ok(Self {
             swarm,
             local_peer_id: peer_id,
-            stream_control,
+            admission: crate::logging::InboundAdmission::new(stream_control),
             listener_logs,
         })
     }
@@ -777,7 +778,7 @@ impl Net {
     }
 
     pub fn stream_control(&self) -> libp2p_stream::Control {
-        self.stream_control.clone()
+        self.swarm.behaviour().stream.new_control()
     }
 
     pub async fn run(
@@ -854,12 +855,16 @@ impl Net {
         let walk_timer = tokio::time::sleep(walk_interval);
         tokio::pin!(walk_timer);
 
+        let mut admission_tick = tokio::time::interval(Duration::from_secs(1));
+        admission_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             let find_delivery = send_next_find_provider(pending_find_deliveries(&pending_finds));
             let find_cancellation =
                 wait_for_next_find_cancellation(pending_find_cancellations(&pending_finds));
 
             tokio::select! {
+                _ = admission_tick.tick() => self.admission.flush(),
                 request_id = find_cancellation => {
                     cancel_find_request(
                         request_id.expect("find cancellation future requires a request"),
@@ -919,6 +924,13 @@ impl Net {
                                 &mut behaviour_confirmed,
                                 event,
                             ).await;
+                        }
+                        SwarmEvent::IncomingConnectionError {
+                            error: libp2p::swarm::ListenError::Denied { cause }, ..
+                        } => {
+                            if let Some(limit) = cause.downcast_ref::<libp2p::connection_limits::Exceeded>() {
+                                self.admission.connection_rejected(limit.limit());
+                            }
                         }
                         SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                             connected_peers.insert(peer_id);

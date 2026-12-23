@@ -15,7 +15,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     observability::EventCode,
-    vat_listener::{handle_authenticated_vat_connection, AuthenticatedConnectionOutcome},
+    vat_listener::{
+        handle_authenticated_vat_connection, login_deadline, AuthenticatedConnectionOutcome,
+    },
 };
 
 /// Outside both service namespaces so a Cell cannot publish this endpoint.
@@ -91,13 +93,18 @@ impl crate::NetworkState {
                         }
                         continue;
                     }
-                    stream = incoming.next() => stream,
+                    stream = tokio::task::coop::cooperative(incoming.next_with_arrival()) => stream,
                 };
-                let Some((_, stream)) = stream else { break };
+                let Some((_, stream, arrived)) = stream else {
+                    break;
+                };
                 let Some(policy) = policy.get() else { continue };
                 if !ready.is_ready() || guard.check().is_err() {
                     continue;
                 }
+                let Some(deadline) = login_deadline(arrived, login_timeout) else {
+                    continue;
+                };
                 let Ok(permit) = budget.try_acquire() else {
                     tracing::warn!(
                         event_code = EventCode::RpcRejected as u16,
@@ -106,7 +113,6 @@ impl crate::NetworkState {
                     continue;
                 };
                 let (granted, login) = tokio::sync::oneshot::channel();
-                let deadline = tokio::time::sleep(login_timeout);
                 let closed = shutdown.child_token();
                 let stop_connection = closed.clone().cancelled_owned();
                 let network = connection::LoginNetwork::wrap(stream, closed.clone());

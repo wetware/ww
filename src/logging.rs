@@ -3,13 +3,14 @@
 //! Values are untrusted, including `message`, Display/Debug, and span updates.
 //! Listener events also expose the transport-reported local endpoint.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     error::Error,
     fmt,
     net::{IpAddr, SocketAddr},
 };
 
 use libp2p::{core::transport::ListenerId, Multiaddr};
+use libp2p_stream::InboundStats;
 use rpc::observability::EventCode;
 
 use nu_ansi_term::{Color, Style};
@@ -119,6 +120,77 @@ fn swarm_address_event(code: EventCode, id: ListenerId, address: &Multiaddr) {
         local_addr = address.to_string().as_str());
 }
 
+/// One snapshot per Host. Coalesce bursts outside the stream registry lock.
+pub(crate) struct InboundAdmission {
+    control: libp2p_stream::Control,
+    previous: InboundStats,
+    // Keys come only from the Host's configured libp2p connection limits.
+    connection_rejections: HashMap<u32, u64>,
+}
+
+impl InboundAdmission {
+    pub(crate) fn new(control: libp2p_stream::Control) -> Self {
+        Self {
+            control,
+            previous: InboundStats::default(),
+            connection_rejections: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn connection_rejected(&mut self, capacity: u32) {
+        *self.connection_rejections.entry(capacity).or_default() += 1;
+    }
+
+    pub(crate) fn flush(&mut self) {
+        for (capacity, count) in self.connection_rejections.drain() {
+            tracing::warn!(target: "ww::host",
+                event_code = EventCode::InboundConnectionLimited as u16,
+                capacity, count);
+        }
+        let current = self.control.inbound_stats();
+        let previous = std::mem::replace(&mut self.previous, current);
+        report_admission(previous, current);
+    }
+}
+
+impl Drop for InboundAdmission {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+fn report_admission(previous: InboundStats, current: InboundStats) {
+    use EventCode::*;
+    for (code, count) in [
+        (
+            StreamRegistrationFull,
+            current.registration_full - previous.registration_full,
+        ),
+        (
+            StreamAggregateFull,
+            current.aggregate_full - previous.aggregate_full,
+        ),
+        (StreamExpired, current.expired - previous.expired),
+        (StreamClosed, current.closed - previous.closed),
+        (StreamStale, current.stale - previous.stale),
+        (StreamEvicted, current.evicted - previous.evicted),
+    ] {
+        if count > 0 {
+            tracing::warn!(target: "ww::host", event_code = code as u16, count);
+        }
+    }
+    if current.accepted != previous.accepted || current.pending != previous.pending {
+        tracing::debug!(target: "ww::host",
+            event_code = StreamActivity as u16,
+            pending = current.pending,
+            high_water = current.high_water,
+            max_wait_us = current.max_wait.as_micros() as u64,
+            accepted = current.accepted - previous.accepted,
+            delivered = current.delivered - previous.delivered,
+        );
+    }
+}
+
 const MAX_FIELDS: usize = 32;
 const MAX_CHAIN: usize = 8;
 const MAX_RECORD_BYTES: usize = 16_384;
@@ -172,6 +244,11 @@ fn numeric(name: &str) -> bool {
             | "rpc_id"
             | "epoch"
             | "count"
+            | "pending"
+            | "high_water"
+            | "max_wait_us"
+            | "accepted"
+            | "delivered"
             | "bytes"
             | "exit_code"
             | "elapsed_ms"
@@ -607,19 +684,89 @@ mod tests {
         assert_eq!(compact_within_limit(&record, true), plain);
     }
 
-    #[test]
-    fn swarm_summaries_follow_confirmed_transport_ports() {
+    fn capture(json: bool) -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
         use tracing_subscriber::prelude::*;
 
         let output = tempfile::NamedTempFile::new().unwrap();
         let layer = tracing_subscriber::fmt::layer()
             .fmt_fields(SafeFields)
-            .event_format(SafeEvent {
-                json: false,
-                ansi: false,
-            })
+            .event_format(SafeEvent { json, ansi: false })
             .with_writer(std::sync::Mutex::new(output.reopen().unwrap()));
-        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        (output, guard)
+    }
+
+    #[test]
+    fn admission_reports_nonzero_deltas_and_distinct_reasons_after_redaction() {
+        let (output, _guard) = capture(true);
+        let streams = crate::host::application_streams();
+        let mut admission = InboundAdmission::new(streams.new_control());
+        admission.connection_rejected(16);
+        admission.connection_rejected(16);
+        admission.flush();
+        admission.flush();
+        admission.connection_rejected(64);
+        drop(admission);
+
+        let previous = InboundStats {
+            accepted: 20,
+            delivered: 18,
+            expired: 2,
+            registration_full: 20,
+            ..Default::default()
+        };
+        let current = InboundStats {
+            pending: 2,
+            high_water: 10,
+            max_wait: std::time::Duration::from_micros(450),
+            accepted: 30,
+            delivered: 19,
+            expired: 5,
+            closed: 3,
+            evicted: 1,
+            registration_full: 21,
+            aggregate_full: 2,
+            stale: 5,
+        };
+        report_admission(previous, current);
+        report_admission(current, current);
+        tracing::warn!(event_code = EventCode::RpcRejected as u16);
+        tracing::warn!(event_code = EventCode::RpcProofOverloaded as u16);
+
+        let events: Vec<Value> = std::fs::read_to_string(output.path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
+            .collect();
+        assert_eq!(events.len(), 11, "{events:?}");
+        assert_eq!(events[0]["capacity"], 16);
+        assert_eq!(events[1]["capacity"], 64);
+        for (event, (reason, count)) in events.iter().zip([
+            ("inbound_connection_limit", 2),
+            ("inbound_connection_limit", 1),
+            ("registration_full", 1),
+            ("aggregate_full", 2),
+            ("pending_expired", 3),
+            ("pending_closed", 3),
+            ("registration_closed", 5),
+            ("pending_evicted", 1),
+        ]) {
+            assert_eq!(event["reason"], reason);
+            assert_eq!(event["count"], count);
+        }
+        assert_eq!(events[8]["reason"], "queue_activity");
+        assert_eq!(events[8]["pending"], 2);
+        assert_eq!(events[8]["high_water"], 10);
+        assert_eq!(events[8]["max_wait_us"], 450);
+        assert_eq!(events[8]["accepted"], 10);
+        assert_eq!(events[8]["delivered"], 1);
+        assert_eq!(events[9]["reason"], "connection_budget_exhausted");
+        assert_eq!(events[10]["reason"], "proof_capacity_exhausted");
+    }
+
+    #[test]
+    fn swarm_summaries_follow_confirmed_transport_ports() {
+        let (output, _guard) = capture(false);
         let read = || std::fs::read_to_string(output.path()).unwrap();
 
         let mut listeners = SwarmListeners::default();
