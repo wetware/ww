@@ -558,6 +558,10 @@ into the policy bootstrap. The owner policy discloses that list as
 the list is empty. A replacement policy can withhold the list, reorder entries
 or supply its own immutable directory CIDs, independently of execution grants.
 
+Stock `ww run NAME` reads this list from the authenticated session graft and
+searches it in order with `Runtime.load(Executable.unixfs ...)`. It requires
+the session Runtime grant and verifies the loaded Executor's canonical bytecode
+CID. The CLI does not fetch or cache executable bytes for named resolution.
 A disclosed CID can identify part of a Host's deployment even when the content
 is public. Retirement closes the old session but cannot revoke copied metadata.
 The Host does not look up or pin policy-selected paths at login.

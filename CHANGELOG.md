@@ -9,6 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Regenerate standalone standard-library bindings after a CI cache restore.
   Keep unrelated compiled dependencies available ([#1250](https://github.com/wetware/ww/issues/1250)).
 
+- Resolve named commands through the authenticated user Terminal. `ww run NAME`
+  searches the policy-selected `commandPath` in order with verified UnixFS
+  traversal, requires the session `Runtime`, and checks the exact Executor
+  bytecode CID. Explicit operands and `WW_EXECUTOR_FD` retain their existing
+  admission paths ([#1152](https://github.com/wetware/ww/issues/1152)).
+
 - Add `Membrane.graft.commandPath` for policy-selected directory CIDs. The
   stock owner session discloses the effective generation's `/bin` directory
   when present. Disclosure grants no execution authority
