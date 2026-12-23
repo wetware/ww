@@ -586,6 +586,67 @@ fn map_literal_phrases_preserve_exact_keys_and_rollback() {
 }
 
 #[test]
+fn pipeline_phrases_observe_stages_and_preserve_rollback() {
+    for planning in [Planning::Guarded, Planning::Full] {
+        let source = "21 | double";
+        let mut s = State {
+            planning,
+            ..State::default()
+        };
+        let double = bind(&mut s, "let double x = x * 2");
+        let parsed = parse_phrase(source).unwrap();
+        let other = parse_phrase(source).unwrap();
+        let rev = s.revision.unwrap() + 1;
+        let mut budget = 10000;
+        let prepared = s
+            .prepare(&parsed, rev, &mut budget, |v, w| {
+                let Phrase::Expression(expr) = parsed.root() else {
+                    panic!()
+                };
+                let Phrase::Expression(foreign) = other.root() else {
+                    panic!()
+                };
+                assert!(v.fact(foreign).is_none());
+                assert!(v.pipe(foreign).is_none());
+                let Expression::Pipe(first, links) = expr.kind() else {
+                    panic!()
+                };
+                assert_eq!(links.len(), 1);
+                let steps = v.pipe(expr).unwrap();
+                let step = steps.get(0).unwrap();
+                assert_eq!(step.application.result, v.judgment);
+                assert_eq!(step.application.effect, v.effect);
+                assert_eq!(&source[step.pipe.clone()], "|");
+                assert!(matches!(
+                    step.input,
+                    crate::analysis::PipeOperand::Expression(input) if input.span() == first.span()
+                ));
+                assert_eq!(reference(v, step.stage), double);
+                assert_eq!(v.graph.resolve(v.judgment.ty, w)?.1, Shape::I32);
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        drop(prepared.begin_evaluation());
+
+        assert_eq!(submit(&mut s, source).unwrap().1, Shape::I32);
+        let next = s.revision.unwrap() + 1;
+        let rejected = submit(&mut s, "true | double");
+        assert_eq!(
+            rejected,
+            Err(Rejected::Check(Failure::Mismatch {
+                site: Origin {
+                    source: next,
+                    span: 7..13
+                },
+                expected: Constructor::I32,
+                actual: Constructor::Bool,
+            }))
+        );
+        assert_eq!(submit(&mut s, source).unwrap().1, Shape::I32);
+    }
+}
+
+#[test]
 fn branching_across_submissions_preserves_captures_and_tentative_refinements() {
     for planning in [Planning::Guarded, Planning::Full] {
         let mut s = State {

@@ -93,6 +93,7 @@ impl<'a> Program<'a> {
             let fact = analysis.fact(expr).ok_or_else(inconsistent)?;
             let op = match expr.kind() {
                 Expression::Map(..)
+                | Expression::Pipe(..)
                 | Expression::Bool(_)
                 | Expression::Compare(..)
                 | Expression::If(..) => {

@@ -50,6 +50,7 @@ pub(crate) enum Node {
     Apply(ExprId, Vec<ExprId>),
     Negate(Vec<Span>, ExprId),
     Infix(ExprId, Vec<(Spanned<Operator>, ExprId)>),
+    Pipe(ExprId, Vec<(Span, ExprId)>),
 }
 
 // Only the tables own nodes. Abandoning a partial parse drops the same flat

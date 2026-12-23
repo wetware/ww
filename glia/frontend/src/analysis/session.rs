@@ -5,7 +5,7 @@ mod names;
 
 use super::{
     check, Application, ArithmeticSteps, Binding, BindingKind, Detail, Fact, Failure, MapItem,
-    PairConstruction, ParameterFact, Tables,
+    PairConstruction, ParameterFact, PipeSteps, Tables,
 };
 use crate::types::{self, BindingId, Error, Graph, JoinOperand, Judgment, Origin, Planning};
 use crate::{Expr, ParsedPhrase, Phrase};
@@ -165,6 +165,10 @@ impl<V> Checked<'_, V> {
         expr: Expr<'a>,
     ) -> Option<impl ExactSizeIterator<Item = MapItem<'a>> + DoubleEndedIterator + 'a> {
         self.tables.map(expr, self.fact(expr)?, self.graph.joins())
+    }
+
+    pub fn pipe<'a>(&'a self, expr: Expr<'a>) -> Option<PipeSteps<'a>> {
+        self.tables.pipe(expr, self.fact(expr)?)
     }
 
     pub fn pair<'a>(&'a self, expr: Expr<'a>) -> Option<PairConstruction<'a>> {

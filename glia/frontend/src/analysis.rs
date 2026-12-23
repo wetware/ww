@@ -14,6 +14,9 @@ mod check;
 mod map_tests;
 mod operations;
 mod ordinary;
+mod pipe;
+#[cfg(test)]
+mod pipe_tests;
 use ordinary::Selection;
 mod retention;
 pub mod session;
@@ -22,6 +25,7 @@ pub use operations::{OperationId, OperationUse, Prelude};
 pub use ordinary::{
     Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
 };
+pub use pipe::{PipeOperand, PipeStep, PipeSteps};
 
 /// Retain the parser diagnostic and the solver's owned conflict record.
 /// Resource failures give no language verdict.
@@ -210,6 +214,7 @@ enum Detail {
     Literal(Parameters),
     Perform(usize),
     Infix(usize),
+    Pipe(usize),
 }
 
 /// Join construction is independent of capture planning and scheme replay.
@@ -236,6 +241,8 @@ struct Tables {
     infix: Vec<u32>,
     // Ordered cumulative joins for map literal values.
     map_joins: Vec<u32>,
+    // One index into Application stages per forward stage, grouped by expression.
+    pipes: Vec<u32>,
 }
 
 impl Tables {
@@ -357,6 +364,11 @@ impl<'s> Analysis<'s> {
 
     pub fn stage_count(&self) -> usize {
         self.tables.stages.len()
+    }
+
+    /// Ordered forward stages, including input-first evaluation joins.
+    pub fn pipe<'a>(&'a self, expr: Expr<'a>) -> Option<PipeSteps<'a>> {
+        self.tables.pipe(expr, self.fact(expr)?)
     }
 
     /// Constant-time, allocation-free access to a pair in this analysis.
