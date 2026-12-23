@@ -564,6 +564,30 @@ async fn accepted_program() -> Result<()> {
     ensure!(String::from_utf8_lossy(&invalid.stderr).contains("cleanup Confirmed"));
     fs::write(&source, echo)?;
     expect_run(&home, b"Q", b"Q").await?;
+
+    // Compile the stage fixture, then replace the output before running the
+    // source. The program must use its own session's accepted component.
+    fs::write(
+        &source,
+        include_bytes!("../../glia/frontend/tests/fixtures/emission/hello-world.glia"),
+    )?;
+    let compiled = file(&home, &port).await?;
+    ensure!(
+        compiled.status.success() && compiled.stdout.is_empty() && compiled.stderr.is_empty(),
+        "Hello World compilation failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let artifact = home.join("work/hello.wasm");
+    let bytes = fs::read(&artifact)?;
+    ensure!(wasmparser::Parser::is_component(&bytes));
+    eprintln!(
+        "installed hello-world bytes={} sha256={}",
+        bytes.len(),
+        hex::encode(Sha256::digest(&bytes))
+    );
+    fs::write(&artifact, ORIGINAL)?;
+    expect_run(&home, &[], b"Hello, World!\n").await?;
+
     cancel_input(&home, &port, ORIGINAL).await?;
     host.kill().await?;
     preserved(
