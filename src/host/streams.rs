@@ -27,7 +27,9 @@ use super::{peer_store::AddressStore, scoped_tcp};
 pub const PENDING_PER_REGISTRATION: usize = 48;
 
 pub fn application_streams() -> libp2p_stream::Behaviour {
-    libp2p_stream::Behaviour::with_inbound_limits(
+    // Keep one aggregate slot for the Host-controlled user Terminal,
+    // including the interval between consecutive generations.
+    libp2p_stream::Behaviour::with_reserved_inbound_slot(
         PENDING_PER_REGISTRATION,
         2 * PENDING_PER_REGISTRATION,
         // Limit time spent retaining unread transport buffers. This is

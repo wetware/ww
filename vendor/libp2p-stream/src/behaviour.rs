@@ -56,7 +56,18 @@ impl Behaviour {
         aggregate: usize,
         max_age: Duration,
     ) -> Self {
-        Self::with_inbound(Inbound::new(per_registration, aggregate, max_age))
+        Self::with_inbound(Inbound::new(per_registration, aggregate, max_age, false))
+    }
+
+    /// Like [`Self::with_inbound_limits`], but reserve one aggregate slot for
+    /// [`Control::accept_reserved`], even while no such registration exists.
+    /// The reserved registration can also use available shared capacity.
+    pub fn with_reserved_inbound_slot(
+        per_registration: usize,
+        aggregate: usize,
+        max_age: Duration,
+    ) -> Self {
+        Self::with_inbound(Inbound::new(per_registration, aggregate, max_age, true))
     }
 
     fn with_inbound(inbound: Inbound) -> Self {
@@ -78,7 +89,7 @@ impl Behaviour {
     }
 }
 
-/// The protocol is already registered or the behaviour is closed.
+/// The protocol or requested reservation is already registered, or the behaviour is closed.
 #[derive(Debug)]
 pub struct AlreadyRegistered;
 
@@ -300,6 +311,21 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_during_delivery_and_late_negotiation_cannot_cross_registrations() {
+        cancellation_and_replacement(Behaviour::new(), Control::accept).await;
+        cancellation_and_replacement(
+            Behaviour::with_reserved_inbound_slot(1, 2, Duration::from_secs(30)),
+            Control::accept_reserved,
+        )
+        .await;
+    }
+
+    async fn cancellation_and_replacement(
+        mut behaviour: Behaviour,
+        accept: fn(
+            &mut Control,
+            StreamProtocol,
+        ) -> Result<crate::IncomingStreams, AlreadyRegistered>,
+    ) {
         use libp2p_swarm::{
             ConnectionHandler,
             handler::{ConnectionEvent, FullyNegotiatedInbound},
@@ -319,7 +345,6 @@ mod tests {
         let client_driver = tokio::spawn(client.loop_on_next());
         let server_driver = tokio::spawn(server.loop_on_next());
 
-        let mut behaviour = Behaviour::new();
         let mut control = behaviour.new_control();
         let mut handler = behaviour
             .handle_established_inbound_connection(
@@ -329,7 +354,7 @@ mod tests {
                 &Multiaddr::empty(),
             )
             .unwrap();
-        let mut incoming = control.accept(PROTOCOL).unwrap();
+        let mut incoming = accept(&mut control, PROTOCOL).unwrap();
         let old = *handler.listen_protocol().info();
         let negotiated = |info, stream| {
             ConnectionEvent::FullyNegotiatedInbound(FullyNegotiatedInbound {
@@ -358,7 +383,7 @@ mod tests {
         ));
         assert_eq!(control.inbound_stats().closed, 1);
 
-        let mut successor = control.accept(PROTOCOL).unwrap();
+        let mut successor = accept(&mut control, PROTOCOL).unwrap();
         handler.on_connection_event(negotiated(
             old,
             dial.open_stream(peer, PROTOCOL).await.unwrap(),
@@ -375,6 +400,7 @@ mod tests {
         drop(handler);
         let stats = control.inbound_stats();
         assert_eq!((stats.pending, stats.closed, stats.accepted), (0, 2, 2));
+        assert_eq!(stats.reserved_pending, 0);
         assert!(successor.next().now_or_never().is_none());
         client_driver.abort();
         server_driver.abort();

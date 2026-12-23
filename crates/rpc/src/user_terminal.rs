@@ -66,12 +66,17 @@ impl crate::NetworkState {
         policy: Rc<OnceCell<RegisteredPolicy>>,
     ) -> capnp::Result<UserTerminal> {
         guard.check()?;
+        if !self.vat_budget.has_reserve() {
+            return Err(capnp::Error::failed(
+                "user Terminal requires WW_MAX_INBOUND_RPC_CONNECTIONS >= 2 to retain an application VAT permit".into()
+            ));
+        }
         // Never derive the verifier from the remote stream peer, the policy
         // or a credential. Fail before publishing an unusable listener.
         let host = PeerId::from_bytes(self.local_peer_id())
             .map_err(|_| capnp::Error::failed("invalid local user Terminal PeerID".into()))?;
         let mut incoming = control
-            .accept(StreamProtocol::new(PROTOCOL))
+            .accept_reserved(StreamProtocol::new(PROTOCOL))
             .map_err(|e| capnp::Error::failed(format!("failed to bind user Terminal: {e}")))?;
         let budget = self.vat_budget.clone();
         let login_timeout = crate::terminal_login_timeout();
@@ -105,11 +110,7 @@ impl crate::NetworkState {
                 let Some(deadline) = login_deadline(arrived, login_timeout) else {
                     continue;
                 };
-                let Ok(permit) = budget.try_acquire() else {
-                    tracing::warn!(
-                        event_code = EventCode::RpcRejected as u16,
-                        "rejecting user Terminal connection: service connection budget exhausted"
-                    );
+                let Some(permit) = budget.try_terminal() else {
                     continue;
                 };
                 let (granted, login) = tokio::sync::oneshot::channel();
