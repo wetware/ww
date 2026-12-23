@@ -46,13 +46,20 @@ fn join<'a>(graph: &'a Graph, effect: JoinOperand, site: &Origin) -> Option<&'a 
 pub(super) struct Operations {
     read: OperationId,
     write: OperationId,
+    write_string: Option<OperationId>,
+    revision: u32,
 }
 
 impl Operations {
     pub(super) fn select(a: &Analysis<'_>, site: Origin, work: &mut u32) -> Result<Self, Failure> {
         let invalid = || Failure::InconsistentAnalysis(site.clone());
         let prelude = a.prelude().ok_or_else(invalid)?;
-        let expected = sites::OPERATIONS;
+        let extended = prelude.revision == sites::OPERATIONS.revision;
+        let expected = if extended {
+            sites::OPERATIONS
+        } else {
+            sites::BYTE_OPERATIONS
+        };
         if prelude.revision != expected.revision
             || a.revision() == expected.revision
             || prelude.source.len() != expected.source.len()
@@ -66,7 +73,16 @@ impl Operations {
         let mut ops = a.operations();
         let (read, _) = ops.next().ok_or_else(invalid)?;
         let (write, _) = ops.next().ok_or_else(invalid)?;
-        Ok(Self { read, write })
+        let write_string = ops.next().map(|(id, _)| id);
+        if write_string.is_some() != extended || ops.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            read,
+            write,
+            write_string,
+            revision: expected.revision,
+        })
     }
 
     pub(super) fn perform<'a>(
@@ -88,6 +104,8 @@ impl Operations {
             ByteOperation::Read
         } else if occurrence.declaration == self.write {
             ByteOperation::Write
+        } else if Some(occurrence.declaration) == self.write_string {
+            ByteOperation::WriteString
         } else {
             return Err(invalid());
         };
@@ -108,7 +126,7 @@ impl Operations {
             argument: index(arg),
             occurrence,
             signature,
-            revision: sites::OPERATIONS.revision,
+            revision: self.revision,
             operation,
         })
     }

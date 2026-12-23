@@ -56,7 +56,7 @@ pub(super) fn fixture(n: usize) -> String {
 }
 
 // Insert counters into a separate replay. Neither timings nor size include them.
-fn counted(wat: &str, calls: usize, transfers: usize) -> String {
+pub(super) fn counted(wat: &str, calls: usize, transfers: usize) -> String {
     super::counted(
         wat,
         "call $main",

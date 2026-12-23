@@ -141,6 +141,7 @@ impl<'a> Expr<'a> {
         match &arena[self.id].value {
             Node::Name(n) => Name(&arena[*n]),
             Node::Integer(i) => Integer(*i),
+            Node::String(s) => String(s),
             Node::Unit => Unit,
             Node::Group(e) => Group(arena.expr(*e)),
             Node::Pair(l, r) => Pair(arena.expr(*l), arena.expr(*r)),
@@ -157,6 +158,8 @@ impl<'a> Expr<'a> {
 pub enum Expression<'a> {
     Name(&'a Name),
     Integer(i32),
+    /// Decoded UTF-8 content. The expression span includes both quotes.
+    String(&'a str),
     Unit,
     Group(Expr<'a>),
     Pair(Expr<'a>, Expr<'a>),

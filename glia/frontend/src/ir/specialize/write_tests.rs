@@ -38,6 +38,7 @@ enum Event {
     Read(Option<u8>),
     ReadError(Span),
     Write(u8),
+    StringRange(Span),
     WriteError(Span),
     Return,
 }
@@ -128,6 +129,16 @@ fn with_input(plan: &Plan<'_>, fail: usize, input: ResultInput) -> Vec<Event> {
                 };
                 events.push(Read(byte));
                 top = Some(Value::OptionByte(byte));
+            }
+            Action::Byte(WriteStringOrFail { site, literal }) => {
+                assert!(top.is_none());
+                events.push(StringRange(ir.node(literal).span.clone()));
+                writes += 1;
+                if writes == fail {
+                    events.push(WriteError(ir.node(site).span.clone()));
+                    return events;
+                }
+                top = Some(Value::Unit);
             }
             Action::Byte(WriteOrFail(site)) => {
                 let Some(Value::Byte(byte)) = top.take() else {
@@ -382,7 +393,8 @@ fn nested(n: usize) -> String {
 #[test]
 fn every_failure_leaves_the_program_reusable_at_exact_limits() {
     use controls::{same_plan, trial};
-    for src in [GREETING, ECHO, &nested(6)] {
+    let hello = include_str!("../../../tests/fixtures/emission/hello-world.glia");
+    for src in [GREETING, ECHO, &nested(6), hello] {
         for planner in PLANNERS {
             let mut work = u32::MAX;
             let a = check(src, planner, &mut work);
