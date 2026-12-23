@@ -13,7 +13,7 @@ impl Token<'_> {
     }
 
     pub fn starts_atom(&self) -> bool {
-        self.identifier() || self.decimal() || self.value == "("
+        self.identifier() || self.decimal() || self.value.starts_with('"') || self.value == "("
     }
 }
 
@@ -32,6 +32,25 @@ pub(crate) fn next(source: &str, offset: usize) -> Token<'_> {
         Some(c) if c.is_ascii_digit() => tail
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(tail.len()),
+        // A quoted token includes its delimiters. Keep punctuation and
+        // keywords inside the literal invisible to parser lookahead.
+        Some('"') => {
+            let mut chars = tail.char_indices().skip(1);
+            let mut end = tail.len();
+            while let Some((i, ch)) = chars.next() {
+                match ch {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '"' | '\n' | '\r' => {
+                        end = i + 1;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            end
+        }
         Some(':') if tail.starts_with("::") => 2,
         Some('-') if tail.starts_with("->") => 2,
         Some('!')

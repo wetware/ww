@@ -22,7 +22,13 @@ pub(super) fn analyze<'s>(
     work: &mut u32,
     planning: Planning,
 ) -> Result<Analysis<'s>, Failure> {
-    if revision == OPERATIONS.revision || revision == ORDINARY_REVISION {
+    if [
+        sites::BYTE_OPERATIONS.revision,
+        OPERATIONS.revision,
+        ORDINARY_REVISION,
+    ]
+    .contains(&revision)
+    {
         return Err(Failure::InvalidHandle);
     }
     analyze_with_ordinary(

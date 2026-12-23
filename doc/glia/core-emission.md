@@ -36,7 +36,7 @@ literal and option. A present byte enters one conditional block and binds
 the original formal. Nested blocks restore the outer scope. Both paths
 yield unit. Conversion and folding alone need no imports.
 
-A planned write adds function import zero, `glia.command.v2.write`, and
+A planned byte write adds function import zero, `glia.command.v2.write`, and
 one page of imported `glia.data.v2.memory`. Internal calls account for
 the extra function. Each operation stores its byte at offset 16 and
 calls `write(16, 1)` once. The [adapter](core-abi.md#memory-and-suspension)
@@ -45,6 +45,37 @@ before the application can reuse byte 16. A failure immediately returns
 tag 1 from the initializer wrapper or writing entry. The wrapper forwards
 the entry status. Even failure on the last completion can leave all bytes
 visible. No subsequent operation runs after failure.
+
+## String literal output
+
+```glia
+let main () = perform IO::write_string "Hello, World!\n"
+```
+
+The syntax arena owns decoded UTF-8. The IR borrows the literal and
+records the selected declaration, original argument, operation judgment
+and effect occurrence. The planner accepts a literal under parentheses
+only. A computed string can have effects, so the planner rejects that
+case as unsupported. It never substitutes the final literal for the
+argument computation.
+
+The [emitter](../../glia/frontend/src/ir/command/strings.rs) places all
+reachable literal bytes in one active data segment in function emission
+order. It reserves bytes below 4128 for adapter state, byte output and
+the input cursor. It rounds the checked end offset up to 64 KiB pages.
+The command never overwrites literal data. Addresses stay private to
+the emitted core, independent of any future managed string layout.
+The emitter charges the plan scan, payload scan and escaped WAT output
+against the shared work budget. No temporary copy of the range is needed.
+
+At runtime the initializer wrapper runs first. Each reached string write
+passes one pointer and byte length to ABI v2, even for an empty range.
+The [adapter](core-abi.md#stdout) opens one stream per nonempty range,
+uses transfers of at most 65,536 bytes and waits for completion. An
+uncaught failure returns tag 1 and skips subsequent writes. The
+[execution checks](../../tests/glia/emission/strings.rs) compare actual
+core calls, component output and a separate counted adapter replay.
+Run `make test-glia-stage` and inspect `target/glia/hello-world.*`.
 
 ## Byte input
 
@@ -118,9 +149,10 @@ outside this command API.
 The [ordinary WASI P3 command](../../glia/frontend-cell/src/lib.rs) reads
 one UTF-8 source file from stdin. It waits for successful stream completion,
 then checks revision 1 with the [command prelude](../../glia/frontend-cell/src/prelude.rs).
-The compiler image supplies the byte operation signatures at revision 2
-and the ordinary declaration sites at revision 3. Native qualification
-uses the same selection. The Cell uses guarded capture planning and
+Revision 4 extends the original revision 2 byte signatures with
+`IO::write_string`. The IR recognizes each exact revision and its
+corresponding text. The ordinary declaration sites remain at revision 3.
+Native qualification uses the same selection. The Cell uses guarded capture planning and
 conservative join retention. These revisions identify sources within
 this image. They do not authenticate a library or grant runtime authority.
 

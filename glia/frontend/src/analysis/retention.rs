@@ -81,7 +81,7 @@ fn first_order(
     loop {
         tx.charge(1)?;
         match expr.kind() {
-            Expression::Integer(_) | Expression::Unit => return Ok(true),
+            Expression::Integer(_) | Expression::String(_) | Expression::Unit => return Ok(true),
             Expression::Group(inner) => expr = inner,
             Expression::Name(name) => {
                 tx.charge(name.member.value.len())?;

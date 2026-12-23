@@ -22,6 +22,9 @@ pub(crate) enum ByteAction {
     /// Consume Byte. Success produces unit. WriteError exits immediately
     /// at this occurrence, including from inside a nested callback.
     WriteOrFail(Id),
+    /// A closed, pure literal needs no runtime argument evaluation.
+    /// Keep both syntax occurrences, independent of physical storage.
+    WriteStringOrFail { site: Id, literal: Id },
 }
 
 // Reject unsupported declarations even in dormant bodies and unused aliases.
@@ -172,25 +175,45 @@ impl<'p> Builder<'p, '_> {
             return Err(self.unsupported(&node.span));
         };
         let unit = ValueKind::Scalar(Scalar::Unit);
-        let (input, output, effect, failure, action) = match operation {
-            ByteOperation::Read => (
-                unit,
-                ValueKind::OptionByte,
-                "input",
-                "ReadError",
-                ByteAction::ReadOrFail(site),
-            ),
-            ByteOperation::Write => (
-                ValueKind::Byte,
-                unit,
-                "output",
-                "WriteError",
-                ByteAction::WriteOrFail(site),
-            ),
+        let (output, effect, failure, action) = match operation {
+            ByteOperation::Read => {
+                if self.value_kind(self.program.node(argument))? != unit {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                (
+                    ValueKind::OptionByte,
+                    "input",
+                    "ReadError",
+                    ByteAction::ReadOrFail(site),
+                )
+            }
+            ByteOperation::Write => {
+                if self.value_kind(self.program.node(argument))? != ValueKind::Byte {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                (unit, "output", "WriteError", ByteAction::WriteOrFail(site))
+            }
+            ByteOperation::WriteString => {
+                // Unwrap parentheses only. A computed argument may perform
+                // effects even when its final value is a known literal.
+                let literal = self.bare(argument)?;
+                let text = self.program.node(literal);
+                if !matches!(text.op, Op::String(_)) {
+                    return Err(self.unsupported(&text.span));
+                }
+                if self.resolve(text.judgment.ty)?.1 != Shape::String {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                self.pure(text.judgment.evaluation, &text.span)?;
+                (
+                    unit,
+                    "output",
+                    "WriteError",
+                    ByteAction::WriteStringOrFail { site, literal },
+                )
+            }
         };
-        if self.value_kind(self.program.node(argument))? != input
-            || self.value_kind(node)? != output
-        {
+        if self.value_kind(node)? != output {
             return Err(Failure::InconsistentAnalysis);
         }
         let RowExpr::Fixed(labels, origin) = self
@@ -213,7 +236,10 @@ impl<'p> Builder<'p, '_> {
             return Err(Failure::InconsistentAnalysis);
         }
         self.schedule(Task::Byte(action))?;
-        self.schedule(Task::Eval(argument))
+        if operation != ByteOperation::WriteString {
+            self.schedule(Task::Eval(argument))?;
+        }
+        Ok(())
     }
 
     // A reference to the callback arrow can win a type merge. Require the

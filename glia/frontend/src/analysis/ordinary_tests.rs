@@ -540,7 +540,7 @@ fn original_m1_stages_entry_types_and_error_sites() {
                         assert_eq!(d.found.as_deref(), Some(")"));
                         assert_eq!(
                             d.expected,
-                            "an operand (name, integer or parenthesized expression)"
+                            "an operand (name, integer, string or parenthesized expression)"
                         );
                         assert_eq!((d.line, d.column), (1, 42));
                     }

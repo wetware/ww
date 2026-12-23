@@ -12,6 +12,7 @@ extern {
         "phrase" => Token::Phrase,
         "identifier" => Token::Identifier(<&'input str>),
         "integer" => Token::Integer,
+        "string" => Token::Text,
         "let" => Token::Symbol("let"),
         "in" => Token::Symbol("in"),
         "func" => Token::Symbol("func"),
@@ -102,6 +103,8 @@ Atom: ExprId = {
     <x:DecimalArgument> "integer" => x,
 };
 Primary: ExprId = {
+    <l:@L> "string" <r:@R> =>?
+        parser::string_literal(source, l..r, arena).map_err(Into::into),
     <l:@L> <name:Name> <r:@R> =>?
         arena.push(l..r, Node::Name(name)).map_err(Into::into),
     <l:@L> "(" <inner:Inner> ")" <r:@R> =>?
