@@ -1,4 +1,4 @@
-//! Drive the installed CLI on two private terminals against one isolated Host.
+//! Drive the installed CLI on private terminals against one isolated Host.
 //! Only the terminal emulator and signing credentials belong to the test.
 use super::*;
 use std::fs::File;
@@ -261,6 +261,40 @@ impl Session {
     }
 }
 
+fn enter_after_correction(running: &Running) -> Result<()> {
+    for (name, prefix, suffix) in [
+        ("typed", "", ""),
+        ("pasted", "\x1b[200~", "\x1b[201~"),
+        ("recalled", "\x1b[A\x15", ""), // Up, then clear the recalled text.
+    ] {
+        let mut s = Session::open(name, running, true)?;
+        s.phrase(
+            "let square = x * x",
+            "revision 1, bytes 13..14: unbound name",
+        )?;
+        s.expect("let square = x * x")?;
+        // Insert the missing parameter into the rejected draft, then Ctrl-E, Enter.
+        s.send(&b"\x1b[D".repeat(8))?;
+        s.phrase(" x\x05", FUNCTION)?;
+
+        let definition = "let double x = x*2";
+        if !prefix.is_empty() {
+            // Even after the text fits on one line, Enter must only edit.
+            s.send(format!("{prefix}{definition}{suffix}\r\r\r\r").as_bytes())?;
+            s.expect("let double x = x*2\\n\\n\\n\\n")?;
+            s.expect("Ctrl-G submit")?;
+            s.discard()?;
+            // Neither the binding nor a submission revision was consumed.
+            s.phrase("double 21", "revision 3, bytes 0..6: unbound name")?;
+            s.discard()?;
+        }
+        s.phrase(definition, FUNCTION)?;
+        s.phrase("double 21", ANSWER)?;
+        s.close()?;
+    }
+    Ok(())
+}
+
 fn transcript(running: &Running) -> Result<()> {
     let mut a = Session::open("A", running, true)?;
     a.phrase("let x = 21", "- : i32 = 21")?;
@@ -292,14 +326,19 @@ fn transcript(running: &Running) -> Result<()> {
     let mut c = Session::open("C", running, false)?;
     c.send(b"let x = 7\r")?;
     c.expect("  let x = 7\\n")?;
+    c.expect("Ctrl-G submit")?;
     c.discard()?;
+    // The unconfirmed session stays explicit-mode after discarding a draft.
+    c.expect("Ctrl-G submit")?;
     c.send(b"6 * 7\r")?;
     c.expect("  6 * 7\\n")?;
+    c.expect("Ctrl-G submit")?;
     c.send(b"\x07")?;
     c.expect(&format!("\r\n{ANSWER}\r\n"))?;
     c.expect(PROMPT)?;
     eprintln!("C unconfirmed paste mode, Enter edited after reset, Ctrl-G submitted 42");
-    c.close()
+    c.close()?;
+    enter_after_correction(running)
 }
 
 #[tokio::test]

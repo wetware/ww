@@ -282,6 +282,20 @@ fn infix(
     }
 }
 
+fn pipeline(
+    arena: &mut Arena,
+    first: ExprId,
+    rest: Vec<(Span, ExprId)>,
+) -> Result<ExprId, Failure> {
+    match rest.last() {
+        None => Ok(first),
+        Some((_, last)) => arena.push(
+            arena[first].span.start..arena[*last].span.end,
+            Node::Pipe(first, rest),
+        ),
+    }
+}
+
 fn report(
     source: &str,
     error: Error<'_>,

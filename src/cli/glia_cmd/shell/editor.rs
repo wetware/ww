@@ -161,7 +161,15 @@ impl Editor {
     // One horizontal viewport, including escaped line breaks. Never send
     // opaque control characters or split a UTF-8 scalar at an edit offset.
     pub(super) fn draw(&self, mode: Mode, columns: usize, output: &mut String) {
-        let width = columns - 3;
+        self.draw_styled(mode, columns, crate::color_allowed(), output);
+    }
+
+    fn draw_styled(&self, mode: Mode, columns: usize, style: bool, output: &mut String) {
+        let columns = columns.max(8);
+        let cue = (mode == Mode::Multiline).then(|| submit_cue(columns));
+        let width = cue.map_or(columns - 3, |(_, length, _, gap)| {
+            (columns - 1 - length).saturating_sub(gap + 2).max(1)
+        });
         let start = self
             .text
             .floor_char_boundary(self.cursor.saturating_sub(width));
@@ -180,10 +188,40 @@ impl Editor {
         });
         output.push_str(left);
         output.push_str(right);
-        if !right.is_empty() {
+        if let Some((text, length, start, _)) = cue {
+            let cursor = 2 + left.len();
+            let used = cursor + right.len();
+            for _ in 0..start.saturating_sub(used) {
+                output.push(' ');
+            }
+            if style {
+                output.push_str("\x1b[2m");
+            }
+            output.push_str(text);
+            if style {
+                output.push_str("\x1b[22m");
+            }
+            let back = start + length - cursor;
+            if back > 0 {
+                write!(output, "\x1b[{back}D").unwrap();
+            }
+        } else if !right.is_empty() {
             write!(output, "\x1b[{}D", right.len()).unwrap();
         }
     }
+}
+
+// The cue occupies the right margin while retaining at least eight columns
+// for the draft. Narrower terminals fall back to a shorter key spelling.
+fn submit_cue(columns: usize) -> (&'static str, usize, usize, usize) {
+    let (text, gap) = if columns >= 26 {
+        ("Ctrl-G submit", 2)
+    } else if columns >= 22 {
+        ("^G submit", 2)
+    } else {
+        ("^G", 1)
+    };
+    (text, text.len(), columns - 1 - text.len(), gap)
 }
 
 fn visible(text: &str) -> String {
@@ -211,4 +249,110 @@ fn line(out: &mut String, text: &str, truncated: bool) {
         out.push_str(" [truncated]");
     }
     out.push_str("\r\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn displayed(output: &str) -> (String, Option<usize>) {
+        let output = output.strip_prefix("\r\x1b[2K").unwrap();
+        let (line, back) = match output.rfind("\x1b[") {
+            Some(at) if output[at..].ends_with('D') => {
+                let count = output[at + 2..output.len() - 1].parse().unwrap();
+                (&output[..at], Some(count))
+            }
+            _ => (output, None),
+        };
+        (line.replace("\x1b[2m", "").replace("\x1b[22m", ""), back)
+    }
+
+    #[test]
+    fn explicit_mode_always_shows_a_subdued_right_aligned_cue() {
+        let mut editor = Editor::default();
+        let mut out = String::new();
+        editor.draw_styled(Mode::SingleLine, 80, true, &mut out);
+        let (line, back) = displayed(&out);
+        assert_eq!(line, "# ");
+        assert_eq!(back, None);
+        assert!(!out.contains("Ctrl-G"));
+
+        for (text, expected) in [
+            ("", "# "),
+            ("let x = 7", "  let x = 7"),
+            ("let x =\n  x", "  let x =\\n  x"),
+        ] {
+            editor.text = text.into();
+            editor.cursor = text.len();
+            let mut out = String::new();
+            editor.draw_styled(Mode::Multiline, 80, true, &mut out);
+            assert!(out.contains("\x1b[2mCtrl-G submit\x1b[22m"));
+            let (line, back) = displayed(&out);
+            assert!(line.starts_with(expected), "{line:?}");
+            assert_eq!(line.len(), 79, "{line:?}");
+            assert!(line.ends_with("Ctrl-G submit"), "{line:?}");
+            let gap = line.len() - expected.len() - "Ctrl-G submit".len();
+            assert!(gap >= 2, "{line:?}");
+            assert_eq!(back, Some(line.len() - expected.len()));
+        }
+
+        editor.text = "let x = 7".into();
+        editor.cursor = editor.text.len();
+        let mut styled = String::new();
+        editor.draw_styled(Mode::Multiline, 80, true, &mut styled);
+        let mut plain = String::new();
+        editor.draw_styled(Mode::Multiline, 80, false, &mut plain);
+        assert!(!plain.contains("\x1b[2m"));
+        assert_eq!(displayed(&plain), displayed(&styled));
+    }
+
+    #[test]
+    fn cue_keeps_the_cursor_at_the_draft_position() {
+        let editor = Editor {
+            text: "abc".into(),
+            cursor: 1,
+            ..Editor::default()
+        };
+        let mut out = String::new();
+        editor.draw_styled(Mode::Multiline, 80, true, &mut out);
+        let (line, back) = displayed(&out);
+        assert!(line.starts_with("  abc"), "{line:?}");
+        assert_eq!(line.len(), 79);
+        // The cursor follows one byte of draft after the two-column prompt.
+        assert_eq!(back, Some(line.len() - 3));
+    }
+
+    #[test]
+    fn narrow_terminals_keep_the_cue_inside_the_margin() {
+        for columns in [8, 12, 21, 22, 25, 26, 80, 120] {
+            let cue = if columns >= 26 {
+                "Ctrl-G submit"
+            } else if columns >= 22 {
+                "^G submit"
+            } else {
+                "^G"
+            };
+            let editor = Editor::default();
+            let mut out = String::new();
+            editor.draw_styled(Mode::Multiline, columns, false, &mut out);
+            let (line, back) = displayed(&out);
+            assert_eq!(line.len(), columns - 1, "{columns}: {line:?}");
+            assert!(line.starts_with("# "), "{columns}: {line:?}");
+            assert!(line.ends_with(cue), "{columns}: {line:?}");
+            assert_eq!(back, Some(line.len() - 2));
+
+            let editor = Editor {
+                text: "abcdefghijklmnop".into(),
+                cursor: 16,
+                ..Editor::default()
+            };
+            let mut out = String::new();
+            editor.draw_styled(Mode::Multiline, columns, false, &mut out);
+            let (line, back) = displayed(&out);
+            assert_eq!(line.len(), columns - 1, "{columns}: {line:?}");
+            assert!(line.ends_with(cue), "{columns}: {line:?}");
+            let cursor = line.len() - back.unwrap();
+            assert!(cursor >= 2 && cursor < line.len() - cue.len());
+        }
+    }
 }

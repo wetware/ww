@@ -294,6 +294,27 @@ async fn parser_cell() {
     let links = include_str!("../glia/frontend/tests/fixtures/links.glia");
     for mode in *b"KL" {
         run(
+            "source-pipe",
+            mode,
+            "pipe\0\0let inc x = x + 1 let run () = 1 | inc | inc let main () = let _ = run () in ()",
+            "checked",
+        )
+        .await;
+        run(
+            "source-pipe-mismatch",
+            mode,
+            "pipe\0\0let same x = x == \"a\" let main () = 1 | same",
+            "mismatch",
+        )
+        .await;
+        run(
+            "source-pipe-not-callable",
+            mode,
+            "pipe\0\0let main () = 1 | 2",
+            "not_callable",
+        )
+        .await;
+        run(
             "source-links",
             mode,
             &format!("links\0\0{links}"),

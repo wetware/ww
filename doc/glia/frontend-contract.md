@@ -63,6 +63,20 @@ Check both arms against the same result type. Evaluate the condition
 once and run only the selected arm. Use parentheses around a conditional
 as an application or arithmetic operand.
 
+A single forward bar `|` is left-associative and binds less tightly than
+application, arithmetic and comparisons. Evaluate the left expression once,
+then evaluate the right stage once, then invoke its result on the saved left
+value before evaluating a following stage. In `x | f a | g`, the stage
+`f a` finishes ordinary staged application before the pipe invokes the
+resulting function on `x`. Retain both operand spans, the pipe span, stage
+judgments and ordered effect joins. Use `Analysis::pipe` or `Checked::pipe`
+for ordered `PipeStep` values; each stage reuses an `Application` with the
+input judgment as argument and the stage judgment as callee. A type mismatch
+reports the incompatible stage span using the preceding result and expected
+input. The pipe belongs inside a binding's right-hand side. Keep inline and
+leading-bar multiline forms equivalent. `||` is one reserved token for
+future short-circuit disjunction and does not parse as two stages.
+
 These are [source checking rules](source-analysis.md#branching).
 Checked IR and command specialization preserve them, and the command
 emitter executes scalar comparisons and expression conditionals. The
