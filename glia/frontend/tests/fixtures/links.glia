@@ -1,0 +1,8 @@
+let links path =
+    if path == "/" then 5
+    else if path == "/about" then 2
+    else if path == "/docs" then 1
+    else 0
+let main () =
+    let _ = (links "/", links "/about") in
+    let _ = (links "/docs", links "/contact") in ()

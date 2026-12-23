@@ -52,6 +52,8 @@ kinds! {
     Discarded = 21,
     Closed = 22,
     Error = 23,
+    // Finished plus a truncation flag and bounded display text.
+    Reported = 24,
 }
 
 #[derive(Debug)]
@@ -63,7 +65,7 @@ pub(super) struct Frame {
 }
 
 pub(super) struct Wire {
-    connection: NonZeroU64,
+    connection: Option<NonZeroU64>,
     sent: u64,
     received: u64,
     header: [u8; HEADER],
@@ -75,7 +77,16 @@ pub(super) struct Wire {
 impl Wire {
     pub(super) fn new(connection: NonZeroU64) -> Self {
         Self {
-            connection,
+            connection: Some(connection),
+            ..Self::accepting()
+        }
+    }
+
+    // Only the Cell may learn the launch ID from its first Hello. The
+    // authenticated Process owns the stream. The ID carries no authority.
+    pub(super) fn accepting() -> Self {
+        Self {
+            connection: None,
             sent: 0,
             received: 0,
             header: [0; HEADER],
@@ -83,6 +94,21 @@ impl Wire {
             pending: None,
             failed: false,
         }
+    }
+
+    /// Correlate a bootstrap write without advancing either stream sequence.
+    pub(super) fn interrupt_key(&self, revision: u32, ticket: u32) -> [u8; 16] {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(
+            &self
+                .connection
+                .expect("established session")
+                .get()
+                .to_be_bytes(),
+        );
+        bytes[8..12].copy_from_slice(&revision.to_be_bytes());
+        bytes[12..].copy_from_slice(&ticket.to_be_bytes());
+        bytes
     }
 
     pub(super) fn encode(
@@ -106,7 +132,7 @@ impl Wire {
         bytes.extend_from_slice(&PREFIX);
         bytes.push(kind as u8);
         bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        bytes.extend_from_slice(&self.connection.get().to_be_bytes());
+        bytes.extend_from_slice(&self.connection.ok_or(Fault::Protocol)?.get().to_be_bytes());
         bytes.extend_from_slice(&next.to_be_bytes());
         bytes.extend_from_slice(&revision.to_be_bytes());
         bytes.extend_from_slice(&ticket.to_be_bytes());
@@ -115,10 +141,17 @@ impl Wire {
         Ok(bytes)
     }
 
-    fn begin(&self) -> Result<(usize, Frame), Fault> {
+    fn begin(&mut self) -> Result<(usize, Frame), Fault> {
         let h = &self.header;
-        if h[..3] != PREFIX || h[8..16] != self.connection.get().to_be_bytes() {
+        if h[..3] != PREFIX {
             return Err(Fault::Protocol);
+        }
+        let id = NonZeroU64::new(u64::from_be_bytes(h[8..16].try_into().unwrap()))
+            .ok_or(Fault::Protocol)?;
+        match self.connection {
+            None if h[3] == Kind::Hello as u8 => self.connection = Some(id),
+            Some(pinned) if pinned == id => {}
+            _ => return Err(Fault::Protocol),
         }
         let next = self.received.checked_add(1).ok_or(Fault::Exhausted)?;
         if h[16..24] != next.to_be_bytes() {
@@ -248,7 +281,7 @@ mod tests {
     #[test]
     fn reject_invalid_headers_wrong_connections_gaps_and_replays() {
         let valid = wire().encode(0, 0, Kind::Hello, &[]).unwrap();
-        for (index, bad) in [(0, 0), (2, 2), (3, 0), (3, 24), (8, 0), (23, 0), (23, 2)] {
+        for (index, bad) in [(0, 0), (2, 2), (3, 0), (3, 255), (8, 0), (23, 0), (23, 2)] {
             let mut rx = wire();
             let mut bytes = valid.clone();
             bytes[index] = bad;

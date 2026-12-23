@@ -109,6 +109,7 @@ fn scalar(ty: &Type) -> Option<Shape> {
     Some(match ty.name.value.as_str() {
         "unit" => Shape::Unit,
         "i32" => Shape::I32,
+        "bool" => Shape::Bool,
         "Byte" => Shape::Byte,
         "string" => Shape::String,
         _ => return None,

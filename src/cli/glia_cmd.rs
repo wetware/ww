@@ -4,6 +4,8 @@
 mod descriptor;
 #[cfg(unix)]
 mod dispatch;
+#[cfg(unix)]
+mod shell;
 
 mod input;
 mod output;
@@ -12,10 +14,14 @@ mod output;
 mod compile;
 #[cfg(unix)]
 pub(crate) use compile::policy::configure;
+#[cfg(unix)]
+pub(crate) use dispatch::compile_local;
 
 #[cfg(unix)]
 #[derive(clap::Subcommand)]
 pub(super) enum Action {
+    /// Edit and evaluate Glia phrases in an installed interactive session.
+    Shell(crate::auth_cmd::LocalHost),
     /// Compile Glia source to a WebAssembly component.
     Compile {
         #[command(flatten)]
@@ -29,6 +35,7 @@ pub(super) enum Action {
 impl Action {
     pub(super) async fn run(self) -> anyhow::Result<()> {
         match self {
+            Self::Shell(host) => shell::run(host).await,
             Self::Compile { host, source } => {
                 dispatch::source(host, source.into(), compile::source).await
             }
@@ -39,10 +46,10 @@ impl Action {
 /// Returning Err from main prints synchronously. A stalled diagnostics
 /// pipe could then block forever after the user cancelled the transfer.
 #[cfg(unix)]
-pub(super) fn exit(result: anyhow::Result<()>) -> std::process::ExitCode {
+pub(super) fn exit(result: anyhow::Result<std::process::ExitCode>) -> std::process::ExitCode {
     use std::process::ExitCode;
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             // The final status line is best effort. Never retry a failed
             // stderr write through the process's blocking error reporter.

@@ -9,7 +9,8 @@ Use `analyze_with_planning` and `Planning::Full` for the same source
 and replay policy with full capture discovery.
 
 The checker accepts sequential definitions, local bindings, discards,
-unqualified names, unit, signed i32 literals, wrapping arithmetic, grouping,
+unqualified names, unit, signed i32, string and Boolean literals,
+wrapping arithmetic, comparisons, expression-valued conditionals, grouping,
 binary products, function literals,
 grouped parameters, explicit `!pure` requirements, staged calls and
 operations from a selected prelude. Callers can also select ordinary pair projections,
@@ -22,6 +23,38 @@ return `Failure::Unsupported`. The checker retains
 parser diagnostics and distinguishes unknown names, invalid entry points,
 non-callable values, type errors and exhausted resources. A limit gives
 no language verdict.
+
+## Branching
+
+The [outgoing-link probe](../../glia/frontend/tests/fixtures/links.glia)
+keeps the path predicates from [Learn Glia](https://github.com/wetware/ww/blob/5d7d7157d5874256543f667729bb9b5d124d455a/docs/glia/tutorials/frontier/index.md#L10-L14).
+It replaces the lists with their lengths, so `links` infers
+`string -> i32`. The unmodified program requires list construction.
+
+Ordering constrains the left operand to i32 before checking the right.
+Equality checks both expressions. Either side can determine the scalar
+type. A mismatched right operand carries its own span. An unresolved
+comparison such as `let same x y = x == y` returns `Failure::Unsupported`
+at the operator. This checkpoint has no generalized equality constraints.
+It admits equality only for i32 and string. Operation signatures can
+also use `bool` under the caller's existing declaration selection.
+
+Check the condition against `bool` before visiting either arm. Both arms
+start in the original lexical scope and share the transaction. Unify the
+false arm with the true arm at the false arm's span. Generalize eligible
+functions as usual. A value bound to a conditional remains monomorphic
+even when both alternatives are function literals.
+
+`Expression::Compare` exposes the two operands and the operator span.
+`Expression::If` exposes the condition, true arm and false arm in that
+order. Use `Analysis::fact` for their judgments and `Analysis::effect`
+for exact join operands. Prepared phrases expose the same observations.
+The comparison joins left and right once. A conditional joins condition
+and true arm at the prefix through that arm, then joins the false arm
+at the whole span. Both joins survive physical row reuse. They describe
+possible effects, including effects in an unselected literal branch.
+They do not instruct a consumer to run both arms. Function results keep
+their latent effects until application.
 
 ## Observing a failure (2e.1)
 

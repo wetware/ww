@@ -2812,6 +2812,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-shell"
+version = "0.1.0"
+
+[[package]]
 name = "glob"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8198,6 +8202,7 @@ dependencies = [
  "dirs",
  "ed25519-dalek 2.2.0",
  "futures",
+ "glia-shell",
  "hex",
  "indicatif",
  "ipfs",

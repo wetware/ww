@@ -1,4 +1,4 @@
-use crate::{Binder, Identifier, Operator, Parameter, Span, Spanned};
+use crate::{Binder, Comparison, Identifier, Operator, Parameter, Span, Spanned};
 use crate::parser::{self, Failure, Parsed, Token};
 use crate::syntax::arena::{Arena, Def, DefId, ExprId, NameId, Node, Root};
 
@@ -13,6 +13,17 @@ extern {
         "identifier" => Token::Identifier(<&'input str>),
         "integer" => Token::Integer,
         "string" => Token::Text,
+        "if" => Token::Symbol("if"),
+        "then" => Token::Symbol("then"),
+        "else" => Token::Symbol("else"),
+        "true" => Token::Symbol("true"),
+        "false" => Token::Symbol("false"),
+        "==" => Token::Symbol("=="),
+        "!=" => Token::Symbol("!="),
+        "<" => Token::Symbol("<"),
+        "<=" => Token::Symbol("<="),
+        ">" => Token::Symbol(">"),
+        ">=" => Token::Symbol(">="),
         "let" => Token::Symbol("let"),
         "in" => Token::Symbol("in"),
         "func" => Token::Symbol("func"),
@@ -67,6 +78,21 @@ Expr: ExprId = {
         arena.push(l..arena[body].span.end, Node::Let(d, body)).map_err(Into::into),
     <l:@L> "func" <params:Nonempty<Param>> "->" <body:Expr> =>?
         arena.push(l..arena[body].span.end, Node::Func(params, body)).map_err(Into::into),
+    <l:@L> "if" <c:Expr> "then" <t:Expr> "else" <f:Expr> =>?
+        arena.push(l..arena[f].span.end, Node::If(c, t, f)).map_err(Into::into),
+    Sum,
+    <x:Sum> <at:@L> <op:Compare> <y:Sum> =>?
+        arena.push(arena[x].span.start..arena[y].span.end, Node::Compare(x, op, at, y)).map_err(Into::into),
+};
+Compare: Comparison = {
+    "==" => Comparison::Equal,
+    "!=" => Comparison::NotEqual,
+    "<" => Comparison::Less,
+    "<=" => Comparison::LessEqual,
+    ">" => Comparison::Greater,
+    ">=" => Comparison::GreaterEqual,
+};
+Sum: ExprId = {
     <x:Product> <rest:List<(Add Product)>> =>?
         parser::infix(arena, x, rest).map_err(Into::into),
 };
@@ -103,6 +129,8 @@ Atom: ExprId = {
     <x:DecimalArgument> "integer" => x,
 };
 Primary: ExprId = {
+    <l:@L> "true" <r:@R> =>? arena.push(l..r, Node::Bool(true)).map_err(Into::into),
+    <l:@L> "false" <r:@R> =>? arena.push(l..r, Node::Bool(false)).map_err(Into::into),
     <l:@L> "string" <r:@R> =>?
         parser::string_literal(source, l..r, arena).map_err(Into::into),
     <l:@L> <name:Name> <r:@R> =>?
