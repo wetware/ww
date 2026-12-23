@@ -1,10 +1,26 @@
 //! Image-local sites shared by command checking and checked IR admission.
 use super::{OrdinaryDeclaration, OrdinaryKind, Origin, Prelude};
 
-pub(super) const OPERATIONS: Prelude<'static> = Prelude {
+// Keep the first-command inventory independently identifiable. Revision 4
+// adds one operation, without changing either byte signature or its span.
+macro_rules! byte_operations {
+    () => {
+        "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}
+operation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}"
+    };
+}
+
+pub(super) const BYTE_OPERATIONS: Prelude<'static> = Prelude {
     revision: 2,
-    source: "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}
-operation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}",
+    source: byte_operations!(),
+};
+
+pub(super) const OPERATIONS: Prelude<'static> = Prelude {
+    revision: 4,
+    source: concat!(
+        byte_operations!(),
+        "\noperation IO::write_string : string -> unit !{output,suspend,fail(WriteError)}"
+    ),
 };
 
 // Revision 3 contains one ordinary declaration name per line. The checker
