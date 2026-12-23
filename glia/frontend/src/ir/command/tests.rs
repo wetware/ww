@@ -84,7 +84,7 @@ fn stage_ceiling_applies_even_with_unlimited_output_allowance() {
         },
         locals: Vec::new(),
         text: String::new(),
-        literal_cursor: strings::START,
+        literal_cursor: None,
     };
     let chunk = " ".repeat(8192);
     for _ in 0..STAGE_LIMIT / chunk.len() {

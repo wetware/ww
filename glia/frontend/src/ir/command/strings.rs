@@ -5,14 +5,54 @@ use super::*;
 // disjoint even when the same command imports both directions.
 pub(super) const START: usize = 32 + 4096;
 
-pub(super) fn literal<'p>(plan: &Plan<'p>, id: Id, action: usize) -> Result<&'p str> {
-    match plan.program.nodes.get(id.0).map(|node| node.op) {
-        Some(Op::String(text)) => Ok(text),
-        _ => Err(InvalidPlan { action }),
-    }
-}
-
 impl Emitter<'_> {
+    // Bind and write consume the immediately preceding string value. Let
+    // initializers have already run. Follow only the result path to verify
+    // provenance, including when two different occurrences have equal bytes.
+    pub(super) fn string_value(
+        &mut self,
+        plan: &Plan<'_>,
+        scope: usize,
+        mut id: Id,
+        action: usize,
+    ) -> Result<Storage> {
+        let invalid = || InvalidPlan { action };
+        let Some(Action::Value(producer, ValueKind::String)) =
+            plan.ops.get(action.checked_sub(1).ok_or_else(invalid)?)
+        else {
+            return Err(invalid());
+        };
+        loop {
+            charge(self.work, 1)?;
+            let node = plan.program.nodes.get(id.0).ok_or_else(invalid)?;
+            match node.op {
+                Op::Group(next) | Op::Let(_, next) if next.0 < id.0 => id = next,
+                _ if !std::ptr::eq(node, *producer) => return Err(invalid()),
+                Op::String(text) => {
+                    let Some(cursor) = &mut self.literal_cursor else {
+                        return Ok(Storage::Text {
+                            start: START as u32,
+                            len: 0,
+                        });
+                    };
+                    let start = *cursor;
+                    *cursor = start.checked_add(text.len()).ok_or(OutputLimit)?;
+                    return Ok(Storage::Text {
+                        start: start.try_into().map_err(|_| OutputLimit)?,
+                        len: text.len().try_into().map_err(|_| OutputLimit)?,
+                    });
+                }
+                Op::Reference(r) => {
+                    return match self.lookup(scope, r.binding, action)? {
+                        value @ Storage::Text { .. } => Ok(value),
+                        _ => Err(invalid()),
+                    }
+                }
+                _ => return Err(invalid()),
+            }
+        }
+    }
+
     pub(super) fn memory(&mut self, plan: &Plan<'_>, bytes: usize) -> Result<()> {
         if bytes == 0 {
             return self.put(write::MEMORY);
@@ -36,8 +76,10 @@ impl Emitter<'_> {
             return Err(InvalidPlan { action: split });
         }
         for i in (split..plan.ops.len()).chain(0..split) {
-            if let Action::Byte(ByteAction::WriteStringOrFail { literal: id, .. }) = plan.ops[i] {
-                self.string_bytes(literal(plan, id, i)?)?;
+            if let Action::Value(node, ValueKind::String) = plan.ops[i] {
+                if let Op::String(text) = node.op {
+                    self.string_bytes(text)?;
+                }
             }
         }
         self.put("\")\n")
