@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   bodies, a SHA-256 manifest and the expected crawl graph under
   `tests/fixtures/tidepool/` ([#1272](https://github.com/wetware/ww/pull/1272)).
 
+- Add regression tests for content-loaded `Runtime.load` Executor ownership
+  and retained Process attribution across credential rotation and policy
+  replacement ([#926](https://github.com/wetware/ww/issues/926)).
+
 - Report proposed CI integration coverage in an advisory pull request summary
   ([#1252](https://github.com/wetware/ww/issues/1252)).
 
