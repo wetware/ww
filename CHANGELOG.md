@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The installer can append to eligible existing Linux startup files
   after consent ([#1028](https://github.com/wetware/ww/issues/1028)).
 
+- Regenerate standalone standard-library bindings after a CI cache restore.
+  Keep unrelated compiled dependencies available ([#1250](https://github.com/wetware/ww/issues/1250)).
+
 - Add `ww image materialize` for Stem publishers. Compose an explicit FHS base
   and ordered overlays, consume whiteouts, and print the recursively retained
   image CID after static PID0 validation ([#1178](https://github.com/wetware/ww/issues/1178)).
