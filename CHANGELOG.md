@@ -174,6 +174,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Cancel superseded Fast CI runs for the same pull request
+  ([#1251](https://github.com/wetware/ww/issues/1251)).
+
 - Finder and new application stream dials share a bounded peer address store.
   New stream dials exclude expired and backed-off routes. They try up to
   two routes concurrently so one stalled negotiation can no longer block
