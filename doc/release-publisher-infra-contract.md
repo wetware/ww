@@ -71,6 +71,12 @@ artifact. Its image job still requires the exact tested digest.
 | Full dispatch (`rust.yml`) | Fast checks plus workspace build and Host tests with Kubo and Foundry, WASI P3 fixtures and guest cancellation, canonical FHS, packaged installation and boot, all five native producers, and source and artifact container boots. |
 | Master PRs (`changelog.yml`) | The existing `Require changelog entry` check runs independently. |
 
+GitHub Actions requires a literal queue mode. The PR workflow uses the default
+`single` queue so a newer revision can cancel the active run for the same PR.
+The push workflow keeps `queue: max` and holds the per-ref group that
+`rust.yml` uses until Fast CI and any Pages deployment finish. Both callers
+use the same jobs in `fast.yml`. Direct PR runs retain the required check names.
+
 #### Test selection
 
 Run these suites on every ordinary PR and eligible push. Changes to WIT, the
