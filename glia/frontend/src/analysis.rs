@@ -10,6 +10,8 @@ mod arithmetic;
 #[cfg(test)]
 mod branching_tests;
 mod check;
+#[cfg(test)]
+mod map_tests;
 mod operations;
 mod ordinary;
 use ordinary::Selection;
@@ -200,6 +202,11 @@ enum Detail {
     Ordinary,
     Atom,
     NonexpansiveProduct,
+    /// Ordered map construction. Values evaluate in source order.
+    Map {
+        start: usize,
+        nonexpansive: bool,
+    },
     Literal(Parameters),
     Perform(usize),
     Infix(usize),
@@ -227,6 +234,50 @@ struct Tables {
     stages: Vec<Application>,
     // One index into Graph::joins per binary operator, grouped by expression.
     infix: Vec<u32>,
+    // Ordered cumulative joins for map literal values.
+    map_joins: Vec<u32>,
+}
+
+impl Tables {
+    fn map<'a>(
+        &'a self,
+        expr: Expr<'a>,
+        fact: &Fact,
+        joins: &'a [crate::types::Join],
+    ) -> Option<impl ExactSizeIterator<Item = MapItem<'a>> + DoubleEndedIterator + 'a> {
+        let (Expression::Map(entries), Detail::Map { start, .. }) = (expr.kind(), fact.detail)
+        else {
+            return None;
+        };
+        let count = entries.len();
+        Some((0..count).map(move |i| {
+            let entry = entries.get(i).unwrap();
+            let field = self.facts[entry.value.index()].unwrap();
+            let prefix = if i == 0 {
+                field.effect
+            } else {
+                joins[self.map_joins[start + i - 1] as usize].result
+            };
+            MapItem {
+                key: entry.key,
+                key_text: entry.key_text,
+                value: entry.value,
+                judgment: field.judgment,
+                effect: field.effect,
+                prefix,
+            }
+        }))
+    }
+}
+
+/// One string-key entry in source order with its static evaluation prefix.
+pub struct MapItem<'a> {
+    pub key: Span,
+    pub key_text: &'a str,
+    pub value: Expr<'a>,
+    pub judgment: Judgment,
+    pub effect: JoinOperand,
+    pub prefix: JoinOperand,
 }
 
 pub struct Analysis<'s> {
@@ -317,6 +368,14 @@ impl<'s> Analysis<'s> {
     /// Exact occurrence, even if a join reused a child's physical row.
     pub fn effect(&self, expr: Expr<'_>) -> Option<JoinOperand> {
         self.fact(expr).map(|fact| fact.effect)
+    }
+
+    /// Ordered string-key entries without allocation, including key bytes.
+    pub fn map<'a>(
+        &'a self,
+        expr: Expr<'a>,
+    ) -> Option<impl ExactSizeIterator<Item = MapItem<'a>> + DoubleEndedIterator + 'a> {
+        self.tables.map(expr, self.fact(expr)?, self.graph.joins())
     }
 
     /// Reject expressions borrowed from another parse, even at identical spans.

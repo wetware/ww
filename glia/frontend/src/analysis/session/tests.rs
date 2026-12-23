@@ -529,6 +529,63 @@ mod qualification;
 mod names;
 
 #[test]
+fn map_literal_phrases_preserve_exact_keys_and_rollback() {
+    for planning in [Planning::Guarded, Planning::Full] {
+        let source = "{\"é\": 1, \"e\u{301}\": 2}";
+        let mut s = State {
+            planning,
+            ..State::default()
+        };
+        let parsed = parse_phrase(source).unwrap();
+        let other = parse_phrase(source).unwrap();
+        let rev = s.revision.unwrap_or(0) + 1;
+        let mut budget = 10000;
+        let prepared = s
+            .prepare(&parsed, rev, &mut budget, |v, w| {
+                let Phrase::Expression(expr) = parsed.root() else {
+                    panic!()
+                };
+                let Phrase::Expression(foreign) = other.root() else {
+                    panic!()
+                };
+                assert!(v.fact(foreign).is_none());
+                assert!(v.map(foreign).is_none());
+                let Expression::Map(entries) = expr.kind() else {
+                    panic!()
+                };
+                let items: Vec<_> = v.map(expr).unwrap().collect();
+                assert_eq!(items.len(), entries.len());
+                assert_eq!(items[0].key_text.as_bytes(), &[0xc3, 0xa9]);
+                assert_eq!(items[1].key_text.as_bytes(), &[0x65, 0xcc, 0x81]);
+                assert!(matches!(
+                    v.graph.resolve(v.judgment.ty, w)?.1,
+                    Shape::Map(_)
+                ));
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        drop(prepared.begin_evaluation());
+        assert!(matches!(submit(&mut s, source).unwrap().1, Shape::Map(_)));
+        let next = s.revision.unwrap() + 1;
+        assert_eq!(
+            submit(&mut s, "{\"a\": 1, \"b\": \"x\"}"),
+            Err(Rejected::Check(Failure::Mismatch {
+                site: Origin {
+                    source: next,
+                    span: 14..17
+                },
+                expected: Constructor::I32,
+                actual: Constructor::String,
+            }))
+        );
+        assert!(matches!(
+            submit(&mut s, "{\"a\": 1}").unwrap().1,
+            Shape::Map(_)
+        ));
+    }
+}
+
+#[test]
 fn branching_across_submissions_preserves_captures_and_tentative_refinements() {
     for planning in [Planning::Guarded, Planning::Full] {
         let mut s = State {

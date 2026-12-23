@@ -1,6 +1,6 @@
 use crate::{Binder, Comparison, Identifier, Operator, Parameter, Span, Spanned};
 use crate::parser::{self, Failure, Parsed, Token};
-use crate::syntax::arena::{Arena, Def, DefId, ExprId, NameId, Node, Root};
+use crate::syntax::arena::{Arena, Def, DefId, ExprId, MapField, NameId, Node, Root};
 
 grammar<'input>(source: &'input str, arena: &mut Arena);
 
@@ -26,6 +26,9 @@ extern {
         ">=" => Token::Symbol(">="),
         "let" => Token::Symbol("let"),
         "in" => Token::Symbol("in"),
+        "{" => Token::Symbol("{"),
+        "}" => Token::Symbol("}"),
+        ":" => Token::Symbol(":"),
         "func" => Token::Symbol("func"),
         "perform" => Token::Symbol("perform"),
         "(" => Token::Symbol("("),
@@ -128,7 +131,22 @@ Atom: ExprId = {
     Primary,
     <x:DecimalArgument> "integer" => x,
 };
+Comma<T>: Vec<T> = {
+    <at:@L> <item:T> =>? parser::append(Vec::new(), item, at),
+    <items:Comma<T>> "," <at:@L> <item:T> =>? parser::append(items, item, at),
+};
+
+MapEntries: Vec<MapField> = {
+    <at:@L> <item:MapEntry> =>? parser::append(Vec::new(), item, at),
+    <items:MapEntries> "," <at:@L> <item:MapEntry> =>? parser::append(items, item, at),
+};
+MapEntry: MapField = <l:@L> "string" <end:@R> ":" <value:Expr> =>?
+    parser::map_entry(source, l..end, value).map_err(Into::into);
+
 Primary: ExprId = {
+    <l:@L> "{" "}" <r:@R> =>? arena.push(l..r, Node::Map(Vec::new())).map_err(Into::into),
+    <l:@L> "{" <entries:MapEntries> "}" <r:@R> =>?
+        arena.push(l..r, Node::Map(entries)).map_err(Into::into),
     <l:@L> "true" <r:@R> =>? arena.push(l..r, Node::Bool(true)).map_err(Into::into),
     <l:@L> "false" <r:@R> =>? arena.push(l..r, Node::Bool(false)).map_err(Into::into),
     <l:@L> "string" <r:@R> =>?

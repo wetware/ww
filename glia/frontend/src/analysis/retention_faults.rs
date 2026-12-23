@@ -254,6 +254,26 @@ fn sweep_with(label: &str, cases: &[(&str, bool, bool)], selection: Selection<'_
 }
 
 #[test]
+fn map_literal_faults_and_exact_retry() {
+    let cases = [
+        (
+            "let calc x !pure = let _ = {\"a\": x, \"b\": 1} in ()
+             let main () = let _ = calc 7 in ()",
+            true,
+            false,
+        ),
+        (
+            "let writer x = let _ = perform emit 7 in x
+             let calc x !pure = let _ = {\"a\": x, \"b\": writer 1} in ()
+             let main () = let _ = calc 2 in ()",
+            true,
+            true,
+        ),
+    ];
+    sweep("maps", &cases);
+}
+
+#[test]
 fn pair_faults_and_exact_retry() {
     sweep(
         "pairs",

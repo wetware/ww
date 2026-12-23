@@ -11,7 +11,7 @@ and replay policy with full capture discovery.
 The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32, string and Boolean literals,
 wrapping arithmetic, comparisons, expression-valued conditionals, grouping,
-binary products, function literals,
+string-key map literals, binary products, function literals,
 grouped parameters, explicit `!pure` requirements, staged calls and
 operations from a selected prelude. Callers can also select ordinary pair projections,
 byte conversions and option elimination independently.
@@ -55,6 +55,50 @@ at the whole span. Both joins survive physical row reuse. They describe
 possible effects, including effects in an unselected literal branch.
 They do not instruct a consumer to run both arms. Function results keep
 their latent effects until application.
+
+## Map types and literals
+
+`Shape::Map(Ty)` is an immutable resident map with fixed string keys and one
+value type. `Constructor::Map` names it in diagnostics. `{}` allocates a
+fresh value variable. Each map entry key is a string literal; the parser
+decodes escapes with the same code as `string_literal` and preserves the
+decoded UTF-8 bytes without normalization. Duplicate-key literal semantics
+remain unspecified; no probe uses or asserts a duplicate key.
+
+Entry values evaluate in source order and unify against one shared value
+type. A mismatch points at the conflicting value. The final map fact joins
+the value effects in that order, preserving identity joins even when rows
+coincide. Map values generalize through `Initializer::NonexpansiveMap` only
+when every value is nonexpansive. A bound expansive map remains monomorphic.
+
+`Expression::Map(MapEntries)` exposes ordered entries with key span, decoded
+`key_text` and value expression. `Analysis::map` and `Checked::map` return an
+allocation-free double-ended iterator of `MapItem` values: key span and
+decoded bytes, value expression, judgment, exact effect occurrence and
+cumulative prefix. The last prefix agrees with `Analysis::effect`. Foreign
+expressions return None. Command IR and scalar shell admission return
+`Unsupported` at the map literal span. Lookup, update and map equality are
+not part of this checkpoint.
+
+### Map qualification
+
+The 70-byte fixture `let table = {"é": 1, "e\u{301}": 2} let main () = let _ = table in ()`
+checked in an ordinary P3 Cell under both planners.
+
+| Planner | Charged work | Fuel lower bound | Pages | Peak requested bytes |
+|---|---:|---:|---:|---:|
+| Full | 92 | 219,325 | 18 | 12,539 |
+| Guarded | 83 | 215,532 | 18 | 12,539 |
+
+The 51-byte `map-literal-mixed` fixture reported `Mismatch` under both
+planners (fuel lower bounds 162,713 and 162,715). The ordinary P3 parser
+Cell passed 1,063 cases, including four map cases. Earlier 1,059 cases
+retained outcomes and reported checker counters; twelve used one additional
+page, six syntax-error diagnostics increased peak requested bytes by 162,
+and fuel lower bounds changed by −2.89% to +8.81%. Native map fault injection
+covered 1,172 allocation attempts and 14,670 work cutoffs across both
+planners and all five replay policies; 80 allocation failures truncated
+optional evidence. Both production P3 frontend builds validated.
 
 ## Observing a failure (2e.1)
 

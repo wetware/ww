@@ -26,7 +26,15 @@ pub(crate) struct Def {
 }
 
 #[derive(Debug)]
+pub(crate) struct MapField {
+    pub key: Span,
+    pub text: String,
+    pub value: ExprId,
+}
+
+#[derive(Debug)]
 pub(crate) enum Node {
+    Map(Vec<MapField>),
     Name(NameId),
     Integer(i32),
     Bool(bool),

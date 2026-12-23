@@ -66,11 +66,11 @@ The [table regression test](../../glia/frontend/tests/lr_bound.rs) checks
 all actions, including EOF, against the unmodified generator's simulated
 reductions. Popping k symbols and pushing one changes length by 1−k.
 Every zero-pop reduction must shift the same lookahead immediately or
-accept at EOF. The main table has 94 states and 31 terminals, with 19
+accept at EOF. The main table has 104 states and 34 terminals, with 20
 such actions. The prelude has 32 states and 12 terminals, with two.
-The branching grammar fits the existing 32-terminal bound. On wasm32
-the file and phrase LR triples still occupy 36 bytes and an expression
-occupies 28 bytes. A comparison stores the operator's byte offset and
+The map grammar widens the main action table to 34 terminals while keeping
+one-byte state indices. On wasm32 the file and phrase LR triples still
+occupy 36 bytes and an expression occupies 28 bytes. A comparison stores the operator's byte offset and
 kind. Its fixed ASCII spelling supplies the length.
 The test rejects recovery, unknown table forms and nonconstant gotos for
 these actions. Only tests read private output. On upgrades recheck that
@@ -91,18 +91,19 @@ of at most 131,072 and can overlap their previous half-size allocation.
 |---|---|---:|
 | Source, buffering and identifier text | 4 × 1 MiB | 4 |
 | LR states and one diagnostic simulation copy | 196,608 one-byte states plus 3 × 131,072 bytes | 0.57 |
-| Diagnostic text and headers | At most 32 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
+| Diagnostic text and headers | At most 34 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
 | File/phrase LR triples | 196,608 × 36 bytes | 6.75 |
 | Expressions | (6N+4) × 28 bytes | 10.51 |
 | Names | (3N+4) × 40 bytes | 7.51 |
 | Definitions | (N+4) × 56 bytes | 3.51 |
 | Parameters, arguments, signs, infix terms and roots | 4N × 20 bytes | 5 |
+| Map entries | 4N × 24 bytes | 6 |
 | Prelude LR triples | 196,608 × 140 bytes | 26.25 |
 | Operations | (3N/9 rounded up + 4) × 132 bytes | 2.76 |
 | Effects | 4N × 48 bytes | 12 |
 
 The first three rows apply to either parser. Files and phrases request
-under 38 MiB. Preludes request under 46 MiB. The two tables never run
+under 44 MiB. Preludes request under 46 MiB. The two tables never run
 together. These bounds cover requested payloads, excluding allocator
 metadata and inaccessible free space.
 

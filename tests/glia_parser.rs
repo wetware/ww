@@ -294,6 +294,20 @@ async fn parser_cell() {
     let links = include_str!("../glia/frontend/tests/fixtures/links.glia");
     for mode in *b"KL" {
         run(
+            "source-map",
+            mode,
+            "map\0\0let table = {\"é\": 1, \"e\u{301}\": 2} let main () = let _ = table in ()",
+            "checked",
+        )
+        .await;
+        run(
+            "source-map-mixed",
+            mode,
+            "map\0\0let main () = let _ = {\"a\": 1, \"b\": \"x\"} in ()",
+            "mismatch",
+        )
+        .await;
+        run(
             "source-links",
             mode,
             &format!("links\0\0{links}"),

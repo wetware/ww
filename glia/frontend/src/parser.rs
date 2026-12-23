@@ -215,7 +215,7 @@ fn decimal<'a>(
 
 // Reserve the remainder after the opening quote. All accepted escapes
 // shrink, and unescaped scalar values retain their original UTF-8 bytes.
-fn string_literal(source: &str, span: Span, arena: &mut Arena) -> Result<ExprId, Failure> {
+fn decoded_string(source: &str, span: Span) -> Result<String, Failure> {
     let mut value = String::new();
     value
         .try_reserve_exact(span.len() - 1)
@@ -224,7 +224,7 @@ fn string_literal(source: &str, span: Span, arena: &mut Arena) -> Result<ExprId,
     while let Some((i, ch)) = chars.next() {
         let start = span.start + i;
         value.push(match ch {
-            '"' => return arena.push(span, Node::String(value)),
+            '"' => return Ok(value),
             '\\' => match chars.next() {
                 Some((_, 'n')) => '\n',
                 Some((_, 'r')) => '\r',
@@ -248,6 +248,16 @@ fn string_literal(source: &str, span: Span, arena: &mut Arena) -> Result<ExprId,
         });
     }
     Err(Failure::UnclosedString(span.end))
+}
+
+fn string_literal(source: &str, span: Span, arena: &mut Arena) -> Result<ExprId, Failure> {
+    let value = decoded_string(source, span.clone())?;
+    arena.push(span, Node::String(value))
+}
+
+fn map_entry(source: &str, key: Span, value: ExprId) -> Result<MapField, Failure> {
+    let text = decoded_string(source, key.clone())?;
+    Ok(MapField { key, text, value })
 }
 
 fn unary(

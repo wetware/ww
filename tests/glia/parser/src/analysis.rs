@@ -98,6 +98,30 @@ pub fn run(src: &str, mode: u8) -> Sample {
     let verdict = match result {
         Ok(analysis) => {
             let verdict = match case {
+                Some("map") => {
+                    let graph = analysis.graph();
+                    let table = analysis
+                        .definitions()
+                        .find(|(d, _)| d.binder.value.as_deref() == Some("table"))
+                        .unwrap()
+                        .0
+                        .body;
+                    let Expression::Map(entries) = table.kind() else {
+                        panic!()
+                    };
+                    assert_eq!(entries.len(), 2);
+                    let mut items = analysis.map(table).unwrap();
+                    let first = items.next().unwrap();
+                    let second = items.next().unwrap();
+                    assert!(items.next().is_none());
+                    assert_eq!(first.key_text.as_bytes(), &[0xc3, 0xa9]);
+                    assert_eq!(second.key_text.as_bytes(), &[0x65, 0xcc, 0x81]);
+                    assert_eq!(
+                        graph.resolve(first.judgment.ty, &mut work).unwrap().1,
+                        Shape::I32
+                    );
+                    "checked"
+                }
                 Some("links") => {
                     let graph = analysis.graph();
                     let (links, binding) = analysis.definitions().next().unwrap();
