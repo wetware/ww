@@ -1,9 +1,6 @@
 //! Native command resolution and execution. Authority never comes from the operand.
 mod execution;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "private until stock command admission retires")
-)]
+#[cfg(any(unix, test))]
 mod local;
 mod transport;
 
@@ -20,7 +17,7 @@ use execution::{executor_info, CommandIo, Execution};
 #[derive(clap::Args)]
 #[command(override_usage = "ww run <SOURCE> [ARG]...")]
 pub(super) struct RunArgs {
-    /// Host command name, local file, or UnixFS path or CID, followed by Cell arguments.
+    /// Host command name, local component or .glia file, UnixFS path or CID, then Cell arguments.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_name = "SOURCE [ARG]...")]
     pub argv: Vec<String>,
 }
@@ -28,6 +25,16 @@ pub(super) struct RunArgs {
 impl RunArgs {
     #[cfg(unix)]
     pub(super) fn execute(self) -> Result<ExitCode> {
+        let source = self.argv.first().context("missing command source")?;
+        // Reserve names, CIDs and UnixFS paths for ordinary resolution.
+        // Only a classified local source may open a compiler session.
+        if let Ok(local @ local::LocalOperand::Glia(_)) = local::LocalOperand::classify(source) {
+            return Ok(crate::glia_cmd::exit(self.execute_local(
+                local,
+                crate::auth_cmd::LocalHost::default(),
+                crate::glia_cmd::compile_local,
+            )));
+        }
         let socket = inherited_socket()?;
         let host = transport::Host::configured()?;
         self.execute_with(socket.map(|s| (s, host.peer)), async move |command| {

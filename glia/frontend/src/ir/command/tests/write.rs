@@ -147,7 +147,7 @@ fn conditional_markers_require_their_original_fold_and_callback() {
                 fold,
                 callback: wrong,
             },
-            ReadOrFail(_) | WriteStringOrFail { .. } => unreachable!(),
+            ReadOrFail(_) | WriteStringOrFail(_) => unreachable!(),
             WriteOrFail(_) => WriteOrFail(other),
             End(_) => End(other),
             OfI32 { declaration, .. } => OfI32 {
@@ -212,24 +212,19 @@ fn literal_sites_cannot_exchange_equal_length_ranges() {
         .ops
         .iter()
         .enumerate()
-        .filter_map(|(i, op)| match op {
-            Action::Byte(ByteAction::WriteStringOrFail { site, literal }) => {
-                Some((i, *site, *literal))
-            }
-            _ => None,
+        .filter_map(|(i, op)| {
+            matches!(op, Action::Byte(ByteAction::WriteStringOrFail(_))).then_some(i)
         })
         .collect();
-    let [(first, site, _), (_, _, literal)] = sites[..] else {
-        panic!()
-    };
-    let original = p.ops[first];
+    let [first, second] = sites[..] else { panic!() };
+    let original = p.ops[first - 1];
     let expected = emit(&p, &mut 4096, LIMITS).unwrap();
-    p.ops[first] = Action::Byte(ByteAction::WriteStringOrFail { site, literal });
+    p.ops[first - 1] = p.ops[second - 1];
     assert_eq!(
         emit(&p, &mut 4096, LIMITS),
         Err(InvalidPlan { action: first })
     );
-    p.ops[first] = original;
+    p.ops[first - 1] = original;
     assert_eq!(emit(&p, &mut 4096, LIMITS).unwrap(), expected);
 }
 
@@ -263,4 +258,146 @@ fn literal_data_charges_bytes_and_page_boundaries() {
             eprintln!("string {planner:?} length={size} total={} emit={cost} wat={} pages={pages} allocations={}",10_000_000-work,text.len(),baseline.2);
         }
     }
+}
+
+#[test]
+fn bindings_reuse_one_range_without_machine_locals() {
+    let source = include_str!("../../../../tests/fixtures/emission/string-bindings.glia");
+    let mut baseline = None;
+    for planner in [Full, Guarded] {
+        let mut work = u32::MAX;
+        let a = check(source, planner, &mut work);
+        let ir = Program::build(&a, &mut work).unwrap();
+        let p = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
+        let need = requirements(&p, &mut 4096).unwrap();
+        assert_eq!((need.literal_bytes, need.machine, need.logical), (13, 2, 1));
+        let before = work;
+        let text = emit(&p, &mut work, LIMITS).unwrap();
+        let cost = before - work;
+        assert_eq!(baseline.get_or_insert_with(|| text.clone()), &text);
+        assert!(text.contains(r#""path: /about\0a""#));
+        assert_eq!(
+            text.matches("    i32.const 4134\n    i32.const 7\n    call 0\n")
+                .count(),
+            2
+        );
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("    ")).count(),
+            need.instructions
+        );
+        let exact = Limits {
+            locals: 0,
+            operations: p.ops.len(),
+            scratch_bytes: scratch_bytes(a.bindings()),
+            output_bytes: text.len(),
+            ..LIMITS
+        };
+        for (limit, error) in [
+            (
+                Limits {
+                    operations: exact.operations - 1,
+                    ..exact
+                },
+                OperationLimit,
+            ),
+            (
+                Limits {
+                    scratch_bytes: exact.scratch_bytes - 1,
+                    ..exact
+                },
+                ScratchLimit,
+            ),
+            (
+                Limits {
+                    output_bytes: exact.output_bytes - 1,
+                    ..exact
+                },
+                OutputLimit,
+            ),
+        ] {
+            assert_eq!(emit(&p, &mut { cost }, limit), Err(error));
+            assert_eq!(emit(&p, &mut { cost }, exact), Ok(text.clone()));
+        }
+        let ok = trial(&p, &text, cost, 0);
+        assert_eq!(trial(&p, &text, cost - 1, 0).0, Err(WorkLimit));
+        for fail in 1..=ok.2 {
+            assert_eq!(trial(&p, &text, cost, fail).0, Err(Allocation));
+            assert_eq!(trial(&p, &text, cost, 0), ok);
+        }
+        eprintln!(
+            "reuse {planner:?} total={} emit={cost} wat={} scratch={} {need:?}",
+            u32::MAX - work,
+            text.len(),
+            exact.scratch_bytes
+        );
+    }
+}
+
+#[test]
+fn string_references_cannot_exchange_equal_values() {
+    let source = r#"let main () =
+        let a = "same" in let b = "same" in
+        let _ = perform IO::write_string a in perform IO::write_string b"#;
+    let a = check(source, Guarded, &mut 4096);
+    let ir = Program::build(&a, &mut 4096).unwrap();
+    let mut p = Plan::build(&ir, &mut 4096, SpecializationLimits::default()).unwrap();
+    let first = p
+        .ops
+        .iter()
+        .position(|op| matches!(op, Action::Byte(ByteAction::WriteStringOrFail(_))))
+        .unwrap();
+    let last = p.ops.len() - 1;
+    let expected = emit(&p, &mut 4096, LIMITS).unwrap();
+    p.ops.swap(first - 1, last - 1);
+    assert_eq!(
+        emit(&p, &mut 4096, LIMITS),
+        Err(InvalidPlan { action: first })
+    );
+    p.ops.swap(first - 1, last - 1);
+    assert_eq!(emit(&p, &mut 4096, LIMITS), Ok(expected));
+}
+
+#[test]
+fn long_string_alias_chains_do_not_copy_the_payload() {
+    for n in [1, 64, 512] {
+        let mut source = format!(r#"let main () = let name = "{}" in "#, "x".repeat(4096));
+        source.push_str(&"let name = name in ".repeat(n));
+        source.push_str("perform IO::write_string name");
+        let mut baseline = None;
+        for planner in [Full, Guarded] {
+            let mut work = u32::MAX;
+            let a = check(&source, planner, &mut work);
+            let ir = Program::build(&a, &mut work).unwrap();
+            let start = work;
+            let p = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
+            let before = work;
+            let need = requirements(&p, &mut 65536).unwrap();
+            let text = emit(&p, &mut work, LIMITS).unwrap();
+            assert_eq!(need.literal_bytes, 4096);
+            assert_eq!(text.matches(&"x".repeat(4096)).count(), 1);
+            assert_eq!(baseline.get_or_insert_with(|| text.clone()), &text);
+            eprintln!(
+                "aliases {planner:?} n={n} total={} plan={} emit={} ops={} scratch={} wat={}",
+                u32::MAX - work,
+                start - before,
+                before - work,
+                p.ops.len(),
+                scratch_bytes(a.bindings()),
+                text.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn unused_strings_require_no_output_or_memory_import() {
+    let a = check(
+        r#"let main () = let unused = "silent" in ()"#,
+        Guarded,
+        &mut 4096,
+    );
+    let ir = Program::build(&a, &mut 4096).unwrap();
+    let p = Plan::build(&ir, &mut 4096, SpecializationLimits::default()).unwrap();
+    let text = emit(&p, &mut 4096, LIMITS).unwrap();
+    assert!(!text.contains("import") && !text.contains("silent"));
 }

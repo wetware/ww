@@ -77,8 +77,17 @@ pub fn core_wat(
 struct Local {
     binding: BindingId,
     owner: usize,
-    repr: ValueKind,
-    index: u32,
+    storage: Storage,
+}
+
+#[derive(Clone, Copy)]
+enum Storage {
+    Slot(ValueKind, u32),
+    Text { start: u32, len: u32 },
+}
+
+fn machine_value(kind: ValueKind) -> bool {
+    !matches!(kind, ValueKind::Scalar(Unit) | ValueKind::String)
 }
 
 struct Emitter<'a> {
@@ -86,7 +95,7 @@ struct Emitter<'a> {
     limits: Limits,
     locals: Vec<Option<Local>>,
     text: String,
-    literal_cursor: usize,
+    literal_cursor: Option<usize>,
 }
 
 fn charge(work: &mut u32, cost: usize) -> Result<()> {
@@ -131,6 +140,7 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
     };
     let mut depth = 0usize;
     let mut regions = 0usize;
+    let mut string_output = false;
     let entry = plan
         .bodies
         .get(plan.entry)
@@ -145,8 +155,17 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
             | Action::Bind(_, ValueKind::Pair(_))
             | Action::SaveLeft(_)
             | Action::FinishPair(..) => return Err(invalid),
-            Action::Value(_, kind) => (Some(kind), usize::from(kind != ValueKind::Scalar(Unit))),
-            Action::Bind(_, kind) => (None, usize::from(kind != ValueKind::Scalar(Unit))),
+            Action::Value(node, ValueKind::String) => {
+                if let Op::String(text) = node.op {
+                    need.literal_bytes = need
+                        .literal_bytes
+                        .checked_add(text.len())
+                        .ok_or(OutputLimit)?;
+                }
+                (Some(ValueKind::String), 0)
+            }
+            Action::Value(_, kind) => (Some(kind), usize::from(machine_value(kind))),
+            Action::Bind(_, kind) => (None, usize::from(machine_value(kind))),
             Action::Byte(op) => match op {
                 ByteAction::OfI32 { .. } => {
                     need.machine = need.machine.max(depth + 4);
@@ -168,7 +187,7 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
                 }
                 ByteAction::ReadOrFail(_)
                 | ByteAction::WriteOrFail(_)
-                | ByteAction::WriteStringOrFail { .. } => {
+                | ByteAction::WriteStringOrFail(_) => {
                     if entry.ops.contains(&i) {
                         need.entry_io = true;
                     } else if !plan.init.contains(&i) {
@@ -178,11 +197,9 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
                     if matches!(op, ByteAction::ReadOrFail(_)) {
                         need.read = true;
                         (Some(ValueKind::OptionByte), 9)
-                    } else if let ByteAction::WriteStringOrFail { literal, .. } = op {
+                    } else if let ByteAction::WriteStringOrFail(_) = op {
                         need.write = true;
-                        let len = strings::literal(plan, literal, i)?.len();
-                        need.literal_bytes =
-                            need.literal_bytes.checked_add(len).ok_or(OutputLimit)?;
+                        string_output = true;
                         (Some(ValueKind::Scalar(Unit)), 7)
                     } else {
                         need.write = true;
@@ -216,7 +233,7 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
         need.logical = need.logical.max(depth + usize::from(current.is_some()));
         need.machine = need
             .machine
-            .max(depth + usize::from(current.is_some_and(|k| k != ValueKind::Scalar(Unit))));
+            .max(depth + usize::from(current.is_some_and(machine_value)));
         need.instructions = need
             .instructions
             .checked_add(instructions)
@@ -226,6 +243,9 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
         return Err(InvalidPlan {
             action: plan.ops.len(),
         });
+    }
+    if !string_output {
+        need.literal_bytes = 0;
     }
     if need.read {
         // One refill helper and one cursor reset per command, regardless
@@ -308,7 +328,7 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         limits,
         locals,
         text: String::new(),
-        literal_cursor: strings::START,
+        literal_cursor: (need.literal_bytes != 0).then_some(strings::START),
     };
     e.put("(module\n")?;
     if need.write {
@@ -345,7 +365,7 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         return Err(InvalidPlan { action: next });
     }
     e.function(plan, count, &mut suspended, &mut folds, &need)?;
-    if e.literal_cursor - strings::START != need.literal_bytes {
+    if e.literal_cursor.unwrap_or(strings::START) - strings::START != need.literal_bytes {
         return Err(InvalidPlan { action: next });
     }
     e.put(")\n")?;
@@ -394,12 +414,21 @@ impl Emitter<'_> {
         self.put(std::str::from_utf8(&buf[..len]).unwrap())
     }
 
+    fn lookup(&self, owner: usize, binding: BindingId, action: usize) -> Result<Storage> {
+        self.locals
+            .get(binding.index as usize)
+            .copied()
+            .flatten()
+            .filter(|l| l.owner == owner && l.binding == binding)
+            .map(|l| l.storage)
+            .ok_or(InvalidPlan { action })
+    }
+
     fn bind(
         &mut self,
         owner: usize,
         binding: BindingId,
-        repr: ValueKind,
-        index: u32,
+        storage: Storage,
         action: usize,
     ) -> Result<()> {
         let slot = self
@@ -412,8 +441,7 @@ impl Emitter<'_> {
         *slot = Some(Local {
             binding,
             owner,
-            repr,
-            index,
+            storage,
         });
         Ok(())
     }
@@ -451,7 +479,12 @@ impl Emitter<'_> {
                 slots = 1;
             }
             if let Some(id) = parameter {
-                self.bind(owner, id, ValueKind::Scalar(b.key.argument), 0, range.start)?;
+                self.bind(
+                    owner,
+                    id,
+                    Storage::Slot(ValueKind::Scalar(b.key.argument), 0),
+                    range.start,
+                )?;
             }
             if b.key.result == I32 || (need.entry_io && owner == plan.entry) {
                 self.put(" (result i32)")?;
@@ -478,7 +511,7 @@ impl Emitter<'_> {
                     true
                 }
                 Action::Byte(ByteAction::IfSome { .. }) => true,
-                Action::Bind(d, kind) => !d.discard && *kind != ValueKind::Scalar(Unit),
+                Action::Bind(d, kind) => !d.discard && machine_value(*kind),
                 _ => false,
             };
             if reserve {
@@ -553,6 +586,11 @@ impl Emitter<'_> {
                         _ => return Err(invalid()),
                     }
                 }
+                // The consumer checks the exact producer and resolves its
+                // static range. String values use no Wasm operands or locals.
+                Action::Value(_, ValueKind::String) if top.is_none() => {
+                    top = Some(ValueKind::String);
+                }
                 Action::Value(node, repr)
                     if top.is_none() && !matches!(repr, ValueKind::Pair(_)) =>
                 {
@@ -562,17 +600,15 @@ impl Emitter<'_> {
                         }
                         Op::Unit if repr == ValueKind::Scalar(Unit) => {}
                         Op::Reference(r) => {
-                            let local = self
-                                .locals
-                                .get(r.binding.index as usize)
-                                .copied()
-                                .flatten()
-                                .filter(|l| {
-                                    l.owner == scope && l.binding == r.binding && l.repr == repr
-                                })
-                                .ok_or_else(invalid)?;
+                            let Storage::Slot(kind, slot) = self.lookup(scope, r.binding, i)?
+                            else {
+                                return Err(invalid());
+                            };
+                            if kind != repr {
+                                return Err(invalid());
+                            }
                             if repr != ValueKind::Scalar(Unit) {
-                                self.instruction("    local.get ", local.index.into())?;
+                                self.instruction("    local.get ", slot.into())?;
                             }
                         }
                         _ => return Err(invalid()),
@@ -583,8 +619,13 @@ impl Emitter<'_> {
                     if top == Some(repr) && !matches!(def.kind, Initializer::Function { .. }) =>
                 {
                     top = None;
-                    if !def.discard {
-                        self.bind(scope, def.binding, repr, index, i)?;
+                    if repr == ValueKind::String {
+                        let value = self.string_value(plan, scope, def.body, i)?;
+                        if !def.discard {
+                            self.bind(scope, def.binding, value, i)?;
+                        }
+                    } else if !def.discard {
+                        self.bind(scope, def.binding, Storage::Slot(repr, index), i)?;
                         if repr != ValueKind::Scalar(Unit) {
                             self.instruction("    local.set ", index.into())?;
                             index += 1;

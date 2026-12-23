@@ -22,9 +22,8 @@ pub(crate) enum ByteAction {
     /// Consume Byte. Success produces unit. WriteError exits immediately
     /// at this occurrence, including from inside a nested callback.
     WriteOrFail(Id),
-    /// A closed, pure literal needs no runtime argument evaluation.
-    /// Keep both syntax occurrences, independent of physical storage.
-    WriteStringOrFail { site: Id, literal: Id },
+    /// Consume the evaluated string. Every write has its own failure edge.
+    WriteStringOrFail(Id),
 }
 
 // Reject unsupported declarations even in dormant bodies and unused aliases.
@@ -194,22 +193,14 @@ impl<'p> Builder<'p, '_> {
                 (unit, "output", "WriteError", ByteAction::WriteOrFail(site))
             }
             ByteOperation::WriteString => {
-                // Unwrap parentheses only. A computed argument may perform
-                // effects even when its final value is a known literal.
-                let literal = self.bare(argument)?;
-                let text = self.program.node(literal);
-                if !matches!(text.op, Op::String(_)) {
-                    return Err(self.unsupported(&text.span));
-                }
-                if self.resolve(text.judgment.ty)?.1 != Shape::String {
+                if self.value_kind(self.program.node(argument))? != ValueKind::String {
                     return Err(Failure::InconsistentAnalysis);
                 }
-                self.pure(text.judgment.evaluation, &text.span)?;
                 (
                     unit,
                     "output",
                     "WriteError",
-                    ByteAction::WriteStringOrFail { site, literal },
+                    ByteAction::WriteStringOrFail(site),
                 )
             }
         };
@@ -236,10 +227,7 @@ impl<'p> Builder<'p, '_> {
             return Err(Failure::InconsistentAnalysis);
         }
         self.schedule(Task::Byte(action))?;
-        if operation != ByteOperation::WriteString {
-            self.schedule(Task::Eval(argument))?;
-        }
-        Ok(())
+        self.schedule(Task::Eval(argument))
     }
 
     // A reference to the callback arrow can win a type merge. Require the

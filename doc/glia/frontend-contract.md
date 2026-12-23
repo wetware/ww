@@ -163,8 +163,10 @@ The [command extension](core-emission.md#string-literal-output) supports
 `perform IO::write_string "Hello, World!\n"`. Each operation writes exactly
 the decoded bytes. No delimiter or newline is implicit. An empty literal
 still issues one valid empty range. Preserve each `WriteError` at its
-originating operation. This slice lowers only literal arguments with
-optional parentheses.
+originating operation. Evaluate the argument once before writing. A
+local immutable string can be bound, aliased and reused in its scope.
+Keep all initializer effects, including those of discarded bindings.
+String-valued calls and captures remain unsupported.
 
 Evaluate each `IO::write_byte` argument once. Store its octet in application
 memory and issue one length-one write. Prove the `Byte` invariant or check
