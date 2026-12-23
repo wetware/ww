@@ -1,0 +1,5 @@
+error[check.mismatch] (source_rejected; stage check): expected unit, found i32
+primary: revision 4, bytes 14..15, line 1, column 15
+  1 | let main () = 1
+    |               ^
+note: prior-use location unavailable

@@ -1,0 +1,4 @@
+error[parse.syntax] (source_rejected; stage parse): expected `let` to start a definition, found ")"
+primary: revision 7, bytes 55..56, line 2, column 16
+  2 |     label + "éé" )
+    |                  ^

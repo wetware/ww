@@ -1,0 +1,225 @@
+# Diagnostic presentation and qualification
+
+This document defines the first presentation slice for #1077. The compiler
+owns observations and causal evidence. The independent [`glia-diagnostic`](../../glia/diagnostic)
+crate owns bounded human rendering, provisional machine-readable rendering
+and source-revision checking. Terminal editing and interactive behavior stay
+with #1256 and #871.
+
+## What the compiler exposes
+
+`analysis::Failure::observation()` and `command::Failure::observation()`
+return a borrowed `Observation` with `stage`, `class`, an optional `Origin`
+and a recorded `Detail`. An `Origin` carries a caller-selected revision and a
+half-open UTF-8 byte range. The observation never retains a source buffer.
+The full stage table remains in [source analysis](source-analysis.md#observing-a-failure-2e1).
+
+| Record | Available presentation facts | Explicitly absent or optional |
+|---|---|---|
+| Parse | Revision, range, line, column, expected text, optional found excerpt, parser kind | `found` is `None` for an empty span or end of input; the observation cannot distinguish them. The parser caps `found` without a truncation flag. Diagnostic line and column use Unicode scalar values. |
+| Entry, DuplicateOperation, InfiniteType, Unsupported, InvalidHandle | Stage, class, site when recorded | No secondary cause, conflicting declaration or namespace is retained. |
+| Unresolved | Site | Lookup namespace is not retained. |
+| NotCallable | Callee prefix and outer constructor | Argument type, component types and refinement history are not retained. |
+| Mismatch | Site, expected and actual constructors | Earlier constraining use is not retained. |
+| Conflict | Primary equality, label and optional argument, requiring operation, optional selected pin, optional replay links, proof steps and truncation flag | Pin and step replay are optional. Missing replay can coexist with mandatory rejection. A missing pin is not evidence that no annotation existed. |
+| Resource | Exact checker error | A global limit or allocation failure has no invented source site. |
+| IR, specialization, emission | Failing stage, class, cause, site where recorded | Emission `InvalidPlan.action` is an action index, not a byte offset. Unsupported IR and specialization retain a site only. |
+| Interruption | Caller-supplied optional stage and source site | No compiler observation exists for cancellation; the caller must not invent a stage or span. |
+
+Invalid UTF-8, input read failures and stage transport failures currently
+bypass `Observation`. They remain compiler and CLI integration requirements.
+
+## Presentation module
+
+`glia-diagnostic` consumes only the public observation API and public origin
+types. It does not resolve types, inspect a graph, repeat inference or retain
+solver handles. Its public entry points are:
+
+- `human` and `json` for a `Report`: either `Report::Compiler(observation)`
+  or `Report::Interrupted { stage, primary }`.
+- `human_observation` and `json_observation` convenience wrappers.
+- `Source { revision, text }` entries. A span is excerpted only from the
+  entry whose revision equals `Origin.source`.
+- `Limits` for output bytes, source bytes, cumulative scan bytes, excerpt
+  lines and excerpt display columns.
+
+Human and JSON output share one prepared model. The JSON schema identifier is
+`glia.diagnostic.v0`. All codes, field names, class names and the human
+format below are provisional until the compiler, CLI and shell owners accept
+the exchange boundary.
+
+### Revision and span rules
+
+Each rendered span always shows its revision and byte range. When a matching
+source is supplied, the renderer validates the half-open range and both UTF-8
+boundaries before computing line, column and an excerpt. If no source matches
+the revision, the span has source status `unavailable`. If other revisions
+are supplied but the exact revision is absent, the status is
+`revision_mismatch`; newer source is never sliced for an older span. Invalid
+ranges and non-boundary offsets give `invalid_span`. Oversized source and
+exhausted scan budget give `source_too_large` and `scan_limit`.
+
+Repeated spans keep their roles and metadata. The first occurrence includes
+the excerpt; later duplicate spans omit it and mark `excerpt_omitted:
+"duplicate_span"` in JSON. Spans without available source carry
+`excerpt_omitted: null` and an empty excerpt.
+
+### Source display
+
+- Lines split at LF. One trailing CR before LF is a line terminator and is not
+  shown. Other control characters and U+2028/U+2029 are escaped in display
+  text, so source bytes cannot inject terminal controls.
+- Tabs expand to four-column stops. Common combining mark blocks have width
+  zero so markers stay under their base scalar. Other scalars have width one.
+- Header columns count Unicode scalar values, matching parser diagnostics.
+  Excerpt highlight offsets count display columns after tab expansion and
+  control escaping.
+- Long lines show a bounded window around the highlight. Clipped lines start
+  or end with `...`, and each excerpt line records `clipped`.
+- A span crossing more than `max_excerpt_lines` records
+  `excerpt_truncated: true` and a human note. This is separate from proof
+  truncation.
+
+### Effect evidence
+
+`effect.label` and `effect.argument` preserve the recorded label split.
+`effect.required_operation` is the operation site. `effect.pin` carries the
+selected explicit pin with `multiple` and optional replay. Each
+`effect.steps[]` entry carries its index, reason, derived flag, span, optional
+pin and optional replay. Replay entries expose `original`, `usage`,
+`binding_origin` and `declaration_origin` spans plus optional derivation
+metadata. Instance identities are opaque report-local ordinals assigned by
+equality in encounter order. They show whether two replays refer to the same
+occurrence; they are not solver handles or stable cross-report IDs.
+
+`effect.proof_truncated` reports compiler truncation. Missing optional replay
+and truncation appear in `unavailable` and as human notes. Absence of a pin
+is represented by `pin: null`, not fabricated evidence.
+
+### Missing evidence identifiers
+
+Every report includes an `unavailable` array and matching human `note` lines.
+
+| Identifier | Meaning |
+|---|---|
+| `source_site` | No source site was recorded or supplied. |
+| `stage` | Interruption has no known failing stage. |
+| `prior_use` | Mismatch has no earlier constraining-use location. |
+| `lookup_namespace` | Unresolved has no lookup namespace. |
+| `conflicting_declaration` | DuplicateOperation has no earlier declaration site. |
+| `argument_type`, `component_types`, `refinement_history` | NotCallable detail is incomplete. |
+| `token_excerpt` | Parse recorded no token text; end of input is not inferred. |
+| `pin_replay`, `step_replay`, `step_pin_replay` | Optional replay evidence is absent. |
+| `proof_steps` | The compiler proof was truncated. |
+
+### Stable report codes (provisional)
+
+Codes combine the stage and recorded cause. Class separates the contract:
+`source_rejected` is a language rejection with a source location where
+available; `unsupported` is a valid form outside the implemented stage;
+`resource_limit` gives no language verdict; `invalid_handle`,
+`inconsistent_analysis` and `invalid_plan` are compiler failures;
+`interrupted` is cancellation. Severity is `error` for every current report.
+
+| Stage | Codes |
+|---|---|
+| Parse | `parse.syntax`, `parse.literal_out_of_range`, `parse.source_limit`, `parse.token_limit`, `parse.allocation_failure` |
+| Check | `check.entry`, `check.duplicate_operation`, `check.unresolved`, `check.not_callable`, `check.unsupported`, `check.mismatch`, `check.infinite_type`, `check.effect_conflict`, `check.invalid_handle`, `check.resource.<cause>` |
+| IR | `ir.unsupported`, `ir.inconsistent_analysis`, `ir.work_limit`, `ir.allocation` |
+| Specialization | `specialization.unsupported`, `specialization.inconsistent_analysis`, `specialization.<limit>` |
+| Emission | `emission.invalid_plan`, `emission.<limit>` |
+| Presentation | `interrupted` |
+
+`<limit>` is the snake-case cause: `work_limit`, `allocation`,
+`identity_limit`, `row_limit`, `equality_limit`, `label_limit`,
+`label_size_limit`, `node_limit`, `scheme_limit`, `storage_limit`,
+`body_limit`, `pending_limit`, `operation_limit`, `call_limit`,
+`function_limit`, `local_limit`, `scratch_limit` or `output_limit` as
+applicable.
+
+## Bounded rendering
+
+Defaults match the driver's 16 KiB diagnostic allowance: `max_output_bytes`
+16 KiB, `max_source_bytes` 1 MiB, `max_scan_bytes` 8 MiB, three excerpt lines
+and 120 excerpt columns. Limits are fixed per call and rendering is
+deterministic.
+
+If full output exceeds `max_output_bytes`, human output keeps a valid UTF-8
+prefix and appends a truncation marker. JSON output is replaced by a valid
+minimal object carrying the schema and original code with `"truncated":true`,
+or by `{"truncated":true}` if the limit is smaller. A limit too small for
+even that returns `LimitError`. Source scanning charges every examined byte;
+exceeding the cumulative budget marks affected spans `scan_limit` instead of
+scanning further.
+
+## CLI and CI behavior
+
+This slice adds no CLI flag or public process exit-code contract. The existing
+contract remains:
+
+- Successful compilation emits only the accepted binary on stdout, or
+  atomically replaces the `-o` destination.
+- Diagnostics go to stderr. Stdout stays byte-for-byte binary. A failed
+  compilation emits no artifact prefix and exits nonzero.
+- A diagnostic transport or rendering failure must not convert a rejection
+  into success. A bounded fallback must remain a failure.
+- Source rejection, unsupported form, resource limit and interruption are
+  distinguished in the diagnostic record. Mapping them to distinct exit codes
+  is a consequential CLI decision and requires owner agreement before being
+  frozen. The current CLI still exits nonzero for these failures.
+
+CI fixtures live in `glia/diagnostic/tests/fixtures/`:
+`source_mismatch`, `source_parse`, `unsupported`, `limit`, `interrupted` and
+`conflict`, each as `.human` and `.json`. They are byte-compared by
+`glia/diagnostic/tests/render.rs`.
+
+## Integration contract needed by CLI and shell
+
+### Shell (#871/#1256)
+
+`glia-shell` links `glia-frontend` natively. Before a failure or submission is
+dropped, the shell must:
+
+1. Call the matching `observation()` on `analysis::Failure` or
+   `command::Failure`.
+2. Supply a `Source` entry for the ticket revision from the exact submission
+   text. The current shell installs a revision in its store only after
+   admission; a rejected phrase is not in `Shell::source(revision)`.
+   Presentation therefore requires keeping the rejected source alongside
+   `Rejected::Check` or rendering while the submission is still alive.
+3. Supply additional revision sources when retained. Missing prelude or
+   earlier-revision source must remain unavailable rather than substituted.
+4. Map `EvalError::Cancelled` to `Report::Interrupted { stage, primary }` with
+   only the stage and site the caller actually knows.
+5. Receive human bytes and optional `truncated`, then apply terminal styling
+   and frame bounds inside #1256. The renderer emits no ANSI sequences.
+
+### CLI (#1076/#1077)
+
+The installed CLI currently receives opaque diagnostic lines from the
+frontend Cell through the driver. It cannot recover a structured observation
+or revision-qualified spans from those lines. Before CLI human excerpts or
+JSON output are qualified, the compiler and CLI owners must agree on:
+
+- a bounded structured diagnostic exchange from the frontend Cell to the
+  driver and CLI (encoding choice remains open; Cap'n Proto and a versioned
+  length-prefixed record are candidates);
+- which source revisions travel with it (command source, selected prelude,
+  selected ordinary declarations) or how the CLI resolves them without
+  copying solver state;
+- how input UTF-8, read, stage transport and cancellation failures map to
+  reports when no compiler `Observation` exists;
+- how the driver's 16 KiB diagnostic cap composes with renderer truncation
+  without double markers or split UTF-8;
+- the CLI switch selecting JSON on stderr, while stdout remains reserved for
+  the accepted binary artifact.
+
+### Compiler evidence still required (#866)
+
+Presentation cannot recover facts the observation does not retain. Remaining
+compiler work includes prior-use sites for mismatches, lookup namespaces for
+unresolved names, argument/component/history detail for non-callable values,
+conflicting declaration sites, a parse flag separating EOF from empty token
+text and signaling excerpt truncation, uniform observations for invalid
+UTF-8 and input failures, and source-revision delivery for prelude locations.
+No renderer change should infer these facts from spelling or prose.

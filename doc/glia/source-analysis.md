@@ -114,7 +114,9 @@ to the exact revision and validate byte ranges and UTF-8 boundaries.
 Report missing proof detail separately from display truncation.
 The Rust enums and transaction IDs do not specify stable report codes,
 severity, JSON encoding or process status. Text rendering, source scans
-and output limits remain separate from observation.
+and output limits remain separate from observation. The provisional
+presentation module and integration contract are in
+[diagnostics](diagnostics.md).
 
 The current mismatch has no prior-use site. `Unresolved` lacks the
 lookup namespace. Do not infer those facts from spelling or explanatory

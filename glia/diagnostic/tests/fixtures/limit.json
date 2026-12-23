@@ -1,0 +1,1 @@
+{"schema":"glia.diagnostic.v0","code":"check.resource.work_limit","severity":"error","class":"resource_limit","stage":"check","message":"checking work limit reached","primary":null,"expected":null,"actual":null,"parse":null,"effect":null,"invalid_plan_action":null,"unavailable":["source_site"],"truncated":false}

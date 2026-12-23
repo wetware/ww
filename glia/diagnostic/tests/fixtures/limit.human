@@ -1,0 +1,3 @@
+error[check.resource.work_limit] (resource_limit; stage check): checking work limit reached
+primary: unavailable
+note: source location unavailable

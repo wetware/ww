@@ -1,0 +1,11 @@
+[package]
+name = "glia-diagnostic"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+glia-frontend = { path = "../frontend" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

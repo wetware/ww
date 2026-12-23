@@ -3098,6 +3098,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-diagnostic"
+version = "0.1.0"
+dependencies = [
+ "glia-frontend",
+ "serde_json",
+]
+
+[[package]]
 name = "glia-driver"
 version = "0.1.0"
 dependencies = [
