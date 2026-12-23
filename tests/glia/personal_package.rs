@@ -9,6 +9,9 @@ use tokio::{process::Command, time::timeout};
 #[path = "../../src/cli/client_transport.rs"]
 mod client_transport;
 
+#[path = "installed_shell.rs"]
+mod installed_shell;
+
 const BOOT_TIMEOUT: Duration = Duration::from_secs(90);
 const UPDATE: &[&str] = &["image", "upgrade"];
 
