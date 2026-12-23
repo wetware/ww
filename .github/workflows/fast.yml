@@ -1,8 +1,6 @@
 name: Fast CI
 
 on:
-  push:
-    branches: [ "master", "staging" ]
   pull_request:
     branches: [ "master", "staging" ]
   workflow_call:
@@ -10,12 +8,11 @@ on:
 permissions:
   contents: read
 
-# Serialize master Pages updates with full runs. Each called workflow uses
-# a different group from its caller.
+# Only direct Fast CI pull requests share a group. Reusable calls inherit the
+# caller's GitHub context and use a separate group for each run.
 concurrency:
-  group: ${{ github.event_name == 'push' && format('ww-release-{0}', github.ref) || format('ww-fast-{0}', github.run_id) }}
-  cancel-in-progress: false
-  queue: max
+  group: ${{ github.event_name == 'pull_request' && github.workflow == 'Fast CI' && format('ww-fast-pr-{0}', github.event.pull_request.number) || format('ww-fast-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.workflow == 'Fast CI' }}
 
 env:
   CARGO_TERM_COLOR: always
