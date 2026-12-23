@@ -32,6 +32,7 @@ pub(crate) enum ValueKind {
     Pair([Scalar; 2]),
     Byte,
     OptionByte,
+    String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,6 +274,7 @@ impl<'p> Builder<'p, '_> {
     fn value_kind(&mut self, node: &Node<'_>) -> Result<ValueKind> {
         let (root, shape) = self.resolve(node.judgment.ty)?;
         match shape {
+            Shape::String => Ok(ValueKind::String),
             Shape::Byte => Ok(ValueKind::Byte),
             Shape::Option(inner) if self.resolve(inner)?.1 == Shape::Byte => {
                 Ok(ValueKind::OptionByte)
@@ -524,7 +526,12 @@ impl<'p> Builder<'p, '_> {
             Op::Ordinary { .. } | Op::Perform { .. } | Op::Callback { .. } | Op::Fold { .. } => {
                 Err(self.unsupported(&node.span))
             }
-            Op::String(_) => Err(self.unsupported(&node.span)),
+            Op::String(_) => {
+                if self.value_kind(node)? != ValueKind::String {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                self.emit(Action::Value(node, ValueKind::String))
+            }
             Op::Unit | Op::Integer(_) => {
                 let scalar = self.scalar(node.judgment.ty, &node.span)?;
                 self.emit(Action::Value(node, ValueKind::Scalar(scalar)))
