@@ -1,7 +1,7 @@
 //! Deterministic bounded human and JSON rendering.
 use crate::prepare::{EffectPrepared, PinPrepared, Prepared, ReplayPrepared, StepPrepared};
 use crate::source::{SourceStatus, SpanPrepared};
-use crate::{LimitError, Limits, Rendered, SCHEMA};
+use crate::{HumanDetail, LimitError, Limits, Rendered, SCHEMA};
 use std::fmt::{self, Write};
 
 struct Buffer {
@@ -42,9 +42,13 @@ impl fmt::Write for Buffer {
     }
 }
 
-pub(crate) fn human(prepared: &Prepared, limits: Limits) -> Result<Rendered, LimitError> {
+pub(crate) fn human(
+    prepared: &Prepared,
+    limits: Limits,
+    detail: HumanDetail,
+) -> Result<Rendered, LimitError> {
     let mut out = Buffer::new(limits.max_output_bytes);
-    write_human(&mut out, prepared);
+    write_human(&mut out, prepared, detail);
     if !out.overflow {
         return Ok(Rendered {
             bytes: out.bytes,
@@ -86,8 +90,9 @@ fn first_excerpt(seen: &mut SeenSpans, span: &SpanPrepared) -> bool {
     true
 }
 
-fn write_human(out: &mut Buffer, prepared: &Prepared) {
+fn write_human(out: &mut Buffer, prepared: &Prepared, detail: HumanDetail) {
     let mut seen = SeenSpans::new();
+    let mut selected = SeenSpans::new();
     let stage = prepared.stage.unwrap_or("unavailable");
     let _ = write!(
         out,
@@ -97,17 +102,131 @@ fn write_human(out: &mut Buffer, prepared: &Prepared) {
     write_safe(out, &prepared.message);
     out.write("\n");
     match &prepared.primary {
-        Some(span) => write_span_block(out, &mut seen, "primary", span, None),
+        Some(span) => {
+            write_span_block(out, &mut seen, "primary", span, None);
+            selected.push(span_key(span));
+        }
         None => out.write("primary: unavailable\n"),
     }
     if let Some(effect) = &prepared.effect {
-        write_effect(out, &mut seen, effect);
+        match detail {
+            HumanDetail::Brief => {
+                write_effect_brief(out, &mut seen, &mut selected, effect);
+            }
+            HumanDetail::Detailed => write_effect(out, &mut seen, effect),
+        }
+    }
+    if let Some(explanation) = &prepared.explanation {
+        out.write("explanation: ");
+        write_safe(out, explanation);
+        out.write("\n");
+    }
+    if let Some(action) = &prepared.action {
+        out.write("action: ");
+        write_safe(out, action);
+        out.write("\n");
+    }
+    if detail == HumanDetail::Brief {
+        if let Some(effect) = &prepared.effect {
+            write_brief_summary(out, effect);
+        }
     }
     for missing in &prepared.unavailable {
         out.write("note: ");
         out.write(missing.message());
         out.write("\n");
     }
+}
+
+fn span_key(span: &SpanPrepared) -> (u32, usize, usize) {
+    (span.revision, span.start, span.end)
+}
+
+fn select_brief(selected: &mut SeenSpans, span: &SpanPrepared) -> bool {
+    let key = span_key(span);
+    if selected.contains(&key) {
+        return false;
+    }
+    selected.push(key);
+    true
+}
+
+fn write_effect_brief(
+    out: &mut Buffer,
+    seen: &mut SeenSpans,
+    selected: &mut SeenSpans,
+    effect: &EffectPrepared,
+) {
+    if select_brief(selected, &effect.required_operation) {
+        write_span_block(
+            out,
+            seen,
+            "related[required_operation]",
+            &effect.required_operation,
+            None,
+        );
+    }
+    if let Some(pin) = &effect.pin {
+        if select_brief(selected, &pin.span) {
+            let extra = format!(" [multiple: {}]", pin.multiple);
+            write_span_block(out, seen, "related[selected_pin]", &pin.span, Some(&extra));
+        }
+    }
+    if effect.pin.is_none() {
+        for step in &effect.steps {
+            if select_brief(selected, &step.span) {
+                let role = format!("related[proof_step[{}]]", step.index);
+                let extra = format!(" [reason: {}, derived: {}]", step.reason, step.derived);
+                write_span_block(out, seen, &role, &step.span, Some(&extra));
+                break;
+            }
+        }
+    }
+}
+
+fn replay_count(effect: &EffectPrepared) -> usize {
+    let mut count = 0;
+    if effect.pin.as_ref().is_some_and(|pin| pin.replay.is_some()) {
+        count += 1;
+    }
+    for step in &effect.steps {
+        if step.pin.as_ref().is_some_and(|pin| pin.replay.is_some()) {
+            count += 1;
+        }
+        if step.replay.is_some() {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn write_count(out: &mut Buffer, count: usize, singular: &str, plural: &str) {
+    let _ = write!(
+        out,
+        "{count} {}",
+        if count == 1 { singular } else { plural }
+    );
+}
+
+fn write_brief_summary(out: &mut Buffer, effect: &EffectPrepared) {
+    let steps = effect.steps.len();
+    let replays = replay_count(effect);
+    if steps == 0 && replays == 0 {
+        return;
+    }
+    out.write("note: brief view; detailed rendering and structured output retain ");
+    let mut wrote = false;
+    if steps > 0 {
+        write_count(out, steps, "proof step", "proof steps");
+        wrote = true;
+    }
+    if replays > 0 {
+        if wrote {
+            out.write(" and ");
+        }
+        write_count(out, replays, "replay link", "replay links");
+    }
+    out.write(".\n");
 }
 
 fn write_span_block(
@@ -276,6 +395,10 @@ fn write_json(out: &mut Buffer, seen: &mut SeenSpans, prepared: &Prepared) {
     write_json_opt_string(out, prepared.stage);
     out.write(",\"message\":");
     write_json_string(out, &prepared.message);
+    out.write(",\"explanation\":");
+    write_json_opt_string(out, prepared.explanation.as_deref());
+    out.write(",\"action\":");
+    write_json_opt_string(out, prepared.action.as_deref());
     out.write(",\"primary\":");
     match &prepared.primary {
         Some(span) => write_json_span(out, seen, span),

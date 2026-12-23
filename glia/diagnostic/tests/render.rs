@@ -1,6 +1,6 @@
 use glia_diagnostic::{
-    human as render_human, human_observation, json as render_json, json_observation, Limits,
-    Report, Source, SCHEMA,
+    geometry, human as render_human, human_detailed, human_observation, json as render_json,
+    json_observation, Limits, Report, Source, SCHEMA,
 };
 use glia_frontend::{
     analysis::{analyze, analyze_with_prelude, Failure as CheckFailure, Prelude},
@@ -14,11 +14,20 @@ use std::{fs, path::Path};
 
 const CONFLICT_SOURCE: &str = "let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h";
 const CONFLICT_PRELUDE: &str = "operation emit : i32 -> unit !{output}";
+const BEGINNER_UNBOUND: &str = "let square = x * x\nlet main () = ()";
+const BEGINNER_NOT_CALLABLE: &str = "let square x = x * x\nlet main () = square 2 3";
+const BEGINNER_MISMATCH: &str = "let double x = x * 2\nlet main () = double ()";
 
 fn fixture(name: &str, report: &Report<'_>, sources: &[Source<'_>], limits: Limits) {
     let human = render_human(report, sources, limits).unwrap();
+    let detailed = human_detailed(report, sources, limits).unwrap();
     let json = glia_diagnostic::json(report, sources, limits).unwrap();
     check_fixture(&format!("{name}.human"), &human.bytes, human.truncated);
+    check_fixture(
+        &format!("{name}.detailed.human"),
+        &detailed.bytes,
+        detailed.truncated,
+    );
     check_fixture(&format!("{name}.json"), &json.bytes, json.truncated);
 }
 
@@ -760,4 +769,203 @@ fn parse_limits_and_label_arguments_stay_distinct() {
     );
     assert_eq!(json["effect"]["label"], "fail");
     assert_eq!(json["effect"]["argument"], "WriteError");
+}
+
+#[test]
+fn beginner_mistakes_have_evidence_backed_brief_and_detailed_presentations() {
+    let unbound = check(BEGINNER_UNBOUND, 11);
+    assert!(matches!(unbound.observation().detail, Detail::Unresolved));
+    fixture(
+        "beginner_unbound",
+        &Report::Compiler(unbound.observation()),
+        &[Source::new(11, BEGINNER_UNBOUND)],
+        Limits::default(),
+    );
+
+    let not_callable = check(BEGINNER_NOT_CALLABLE, 12);
+    assert!(matches!(
+        not_callable.observation().detail,
+        Detail::NotCallable {
+            actual: Constructor::I32,
+            ..
+        }
+    ));
+    fixture(
+        "beginner_not_callable",
+        &Report::Compiler(not_callable.observation()),
+        &[Source::new(12, BEGINNER_NOT_CALLABLE)],
+        Limits::default(),
+    );
+
+    let mismatch = check(BEGINNER_MISMATCH, 13);
+    assert!(matches!(
+        mismatch.observation().detail,
+        Detail::Mismatch {
+            expected: Constructor::I32,
+            actual: Constructor::Unit,
+            ..
+        }
+    ));
+    fixture(
+        "beginner_mismatch",
+        &Report::Compiler(mismatch.observation()),
+        &[Source::new(13, BEGINNER_MISMATCH)],
+        Limits::default(),
+    );
+}
+
+#[test]
+fn unicode_display_geometry_preserves_bytes_and_scalar_coordinates() {
+    assert_eq!(geometry::text_width("a"), 1);
+    assert_eq!(geometry::text_width("界"), 2);
+    assert_eq!(geometry::text_width("e\u{301}"), 1);
+    assert_eq!(geometry::text_width("😀"), 2);
+    assert_eq!(geometry::text_width("a\tb"), 5);
+    let family = "👩‍👩‍👧‍👦";
+    assert_eq!(geometry::text_width(family), 2);
+
+    let source = "界\t😀e\u{301}x";
+    let x_start = source.find('x').unwrap();
+    let failure = CheckFailure::Unsupported(Origin {
+        source: 1,
+        span: x_start..x_start + 1,
+    });
+    let json = parsed(
+        &render_json(
+            &Report::Compiler(failure.observation()),
+            &[Source::new(1, source)],
+            Limits::default(),
+        )
+        .unwrap()
+        .bytes,
+    );
+    assert_eq!(json["primary"]["bytes"]["start"], x_start);
+    assert_eq!(json["primary"]["bytes"]["end"], x_start + 1);
+    assert_eq!(
+        json["primary"]["column"],
+        source[..x_start].chars().count() + 1
+    );
+    let excerpt = &json["primary"]["excerpt"][0];
+    assert_eq!(excerpt["text"], "界  😀e\u{301}x");
+    let display_start = geometry::text_width(&source[..x_start]);
+    assert_eq!(excerpt["highlight"]["start"], display_start);
+    assert_eq!(excerpt["highlight"]["end"], display_start + 1);
+
+    let span_start = source.find('界').unwrap();
+    let wide = CheckFailure::Unsupported(Origin {
+        source: 1,
+        span: span_start..x_start,
+    });
+    let json = parsed(
+        &render_json(
+            &Report::Compiler(wide.observation()),
+            &[Source::new(1, source)],
+            Limits::default(),
+        )
+        .unwrap()
+        .bytes,
+    );
+    let excerpt = &json["primary"]["excerpt"][0];
+    assert_eq!(excerpt["highlight"]["start"], 0);
+    assert_eq!(excerpt["highlight"]["end"], 7);
+    let human = render_human(
+        &Report::Compiler(wide.observation()),
+        &[Source::new(1, source)],
+        Limits::default(),
+    )
+    .unwrap();
+    let human = std::str::from_utf8(&human.bytes).unwrap();
+    let marker = human.lines().find(|line| line.contains('^')).unwrap();
+    assert!(marker.ends_with("^^^^^^^"), "{marker:?}");
+
+    let long = format!(
+        "let main () = {}{}){}",
+        "界".repeat(100),
+        "😀".repeat(20),
+        "!".repeat(100)
+    );
+    let close = long.find(')').unwrap();
+    let clipped_failure = CheckFailure::Unsupported(Origin {
+        source: 1,
+        span: close..close + 1,
+    });
+    let json = parsed(
+        &render_json(
+            &Report::Compiler(clipped_failure.observation()),
+            &[Source::new(1, &long)],
+            Limits {
+                max_excerpt_columns: 30,
+                ..Limits::default()
+            },
+        )
+        .unwrap()
+        .bytes,
+    );
+    let excerpt = &json["primary"]["excerpt"][0];
+    let text = excerpt["text"].as_str().unwrap();
+    assert_eq!(excerpt["clipped"], true);
+    assert!(text.starts_with("..."));
+    assert!(text.ends_with("..."));
+    assert!(geometry::text_width(text) <= 30);
+    assert!(text.contains(')'));
+    let close = text.find(')').unwrap();
+    let close_column = geometry::text_width(&text[..close]);
+    let start = excerpt["highlight"]["start"].as_u64().unwrap() as usize;
+    let end = excerpt["highlight"]["end"].as_u64().unwrap() as usize;
+    assert!(start <= close_column && close_column < end);
+}
+
+#[test]
+fn brief_disclosure_keeps_complete_evidence_in_detailed_and_json_views() {
+    let failure = conflict();
+    let sources = [
+        Source::new(1, CONFLICT_SOURCE),
+        Source::new(2, CONFLICT_PRELUDE),
+    ];
+    let brief = render_human(
+        &Report::Compiler(failure.observation()),
+        &sources,
+        Limits::default(),
+    )
+    .unwrap();
+    let detailed = human_detailed(
+        &Report::Compiler(failure.observation()),
+        &sources,
+        Limits::default(),
+    )
+    .unwrap();
+    let brief = std::str::from_utf8(&brief.bytes).unwrap();
+    let detailed = std::str::from_utf8(&detailed.bytes).unwrap();
+    assert!(
+        brief.len() * 3 < detailed.len(),
+        "{} {}",
+        brief.len(),
+        detailed.len()
+    );
+    assert!(brief.contains("primary:"));
+    assert!(brief.contains("related[required_operation]:"));
+    assert!(brief.contains("related[selected_pin]:"));
+    assert!(brief.contains("explanation:"));
+    assert!(brief.contains("action:"));
+    assert!(brief.contains("note: brief view;"));
+    assert!(!brief.contains("related[proof_step[0]]:"));
+    assert!(detailed.contains("related[proof_step[0]]:"));
+    assert!(detailed.contains("related[proof_step[5]]:"));
+    assert!(detailed.contains("replay.instance:"));
+    assert!(detailed.contains("explanation:"));
+    assert!(detailed.contains("action:"));
+
+    let json = parsed(
+        &render_json(
+            &Report::Compiler(failure.observation()),
+            &sources,
+            Limits::default(),
+        )
+        .unwrap()
+        .bytes,
+    );
+    assert_eq!(json["effect"]["steps"].as_array().unwrap().len(), 6);
+    assert!(json["explanation"].is_string());
+    assert!(json["action"].is_string());
+    assert!(json["effect"]["pin"]["replay"].is_object());
 }

@@ -1,0 +1,8 @@
+error[check.not_callable] (source_rejected; stage check): expected function, found i32
+primary: revision 12, bytes 35..43, line 2, column 15
+  2 | let main () = square 2 3
+    |               ^^^^^^^^
+explanation: The value at this stage has type `i32`, which is not a function.
+action: Check the argument count, or replace the callee with a function.
+note: argument type unavailable
+note: prior refinement history unavailable

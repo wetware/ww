@@ -98,7 +98,16 @@ impl std::fmt::Display for LimitError {
 
 impl std::error::Error for LimitError {}
 
-/// Render a bounded human-readable diagnostic.
+/// Human presentation detail. Brief is the default; Detailed retains the
+/// complete bounded evidence that structured output also carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HumanDetail {
+    Brief,
+    Detailed,
+}
+
+/// Render a bounded human-readable diagnostic. The default is the brief
+/// progressive-disclosure presentation.
 ///
 /// The caller owns delivery. Diagnostics belong on stderr; binary
 /// compilation output on stdout is never mixed with them.
@@ -107,8 +116,28 @@ pub fn human(
     sources: &[Source<'_>],
     limits: Limits,
 ) -> Result<Rendered, LimitError> {
+    human_with(report, sources, limits, HumanDetail::Brief)
+}
+
+/// Render a bounded detailed human-readable diagnostic with all retained
+/// bounded evidence.
+pub fn human_detailed(
+    report: &Report<'_>,
+    sources: &[Source<'_>],
+    limits: Limits,
+) -> Result<Rendered, LimitError> {
+    human_with(report, sources, limits, HumanDetail::Detailed)
+}
+
+/// Render a bounded human-readable diagnostic at the selected detail level.
+pub fn human_with(
+    report: &Report<'_>,
+    sources: &[Source<'_>],
+    limits: Limits,
+    detail: HumanDetail,
+) -> Result<Rendered, LimitError> {
     let prepared = prepare::prepare(report, sources, &limits);
-    render::human(&prepared, limits)
+    render::human(&prepared, limits, detail)
 }
 
 /// Render a bounded JSON diagnostic with schema [`SCHEMA`].
@@ -130,6 +159,15 @@ pub fn human_observation(
     human(&Report::Compiler(observation), sources, limits)
 }
 
+/// Render a bounded detailed human-readable diagnostic for one compiler observation.
+pub fn human_detailed_observation(
+    observation: Observation<'_>,
+    sources: &[Source<'_>],
+    limits: Limits,
+) -> Result<Rendered, LimitError> {
+    human_detailed(&Report::Compiler(observation), sources, limits)
+}
+
 /// Render a bounded JSON diagnostic for one compiler observation.
 pub fn json_observation(
     observation: Observation<'_>,
@@ -137,4 +175,39 @@ pub fn json_observation(
     limits: Limits,
 ) -> Result<Rendered, LimitError> {
     json(&Report::Compiler(observation), sources, limits)
+}
+
+/// Display geometry shared by diagnostic presentation and callers that
+/// render Glia text. Header coordinates remain Unicode scalar values;
+/// display columns use extended grapheme clusters and Unicode display width.
+pub mod geometry {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    /// Tab stops use fixed four-column advances.
+    pub const TAB_WIDTH: usize = 4;
+
+    /// Columns advanced by a tab starting at `column`.
+    pub fn tab_advance(column: usize) -> usize {
+        TAB_WIDTH - (column % TAB_WIDTH)
+    }
+
+    /// Display columns occupied by one extended grapheme cluster. Tabs expand
+    /// to the next stop; combining marks and emoji clusters stay atomic.
+    pub fn grapheme_width(grapheme: &str, column: usize) -> usize {
+        if grapheme == "\t" {
+            tab_advance(column)
+        } else {
+            UnicodeWidthStr::width(grapheme)
+        }
+    }
+
+    /// Display columns occupied by text starting at column zero.
+    pub fn text_width(text: &str) -> usize {
+        let mut column = 0;
+        for grapheme in text.graphemes(true) {
+            column += grapheme_width(grapheme, column);
+        }
+        column
+    }
 }

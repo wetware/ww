@@ -68,6 +68,8 @@ pub(crate) struct Prepared {
     pub(crate) class: &'static str,
     pub(crate) stage: Option<&'static str>,
     pub(crate) message: String,
+    pub(crate) explanation: Option<String>,
+    pub(crate) action: Option<String>,
     pub(crate) primary: Option<SpanPrepared>,
     pub(crate) expected: Option<&'static str>,
     pub(crate) actual: Option<&'static str>,
@@ -156,6 +158,11 @@ pub(crate) fn prepare(report: &Report<'_>, sources: &[Source<'_>], limits: &Limi
                 class: "interrupted",
                 stage: stage.map(stage_name),
                 message: "operation interrupted".into(),
+                explanation: Some(
+                    "The operation was interrupted before completion; no acceptance or rejection was recorded."
+                        .into(),
+                ),
+                action: Some("Retry the operation when ready.".into()),
                 primary,
                 expected: None,
                 actual: None,
@@ -199,6 +206,8 @@ fn prepare_observation(
         class: class_name(observation.class),
         stage: Some(stage_name(observation.stage)),
         message: String::new(),
+        explanation: None,
+        action: None,
         primary,
         expected: None,
         actual: None,
@@ -281,6 +290,7 @@ fn prepare_observation(
         Detail::Specialization(failure) => prepare_specialization(&mut prepared, failure),
         Detail::Emission(failure) => prepare_emission(&mut prepared, failure),
     }
+    apply_guidance(&mut prepared, &observation.detail);
 
     if prepared.primary.is_none() {
         prepared.missing(Missing::SourceSite);
@@ -615,6 +625,216 @@ fn prepare_derivation(derivation: Derivation, instances: &mut Instances) -> Deri
         instance: instances.ordinal(derivation.instance),
         inclusion: derivation.inclusion,
         premises: derivation.premises,
+    }
+}
+
+fn apply_guidance(prepared: &mut Prepared, detail: &Detail<'_>) {
+    let (explanation, action) = match detail {
+        Detail::Parse(diagnostic) => parse_guidance(diagnostic),
+        Detail::Entry => (
+            "The command needs a valid entry point.".into(),
+            "Define `let main () = ...` with a `unit` result.".into(),
+        ),
+        Detail::DuplicateOperation => (
+            "This operation name is declared more than once.".into(),
+            "Keep one declaration for each operation name.".into(),
+        ),
+        Detail::Unresolved => (
+            "The checker found no visible binding for this name.".into(),
+            "Define the name before this use or check its spelling.".into(),
+        ),
+        Detail::NotCallable { actual } => (
+            format!(
+                "The value at this stage has type `{}`, which is not a function.",
+                constructor(*actual)
+            ),
+            "Check the argument count, or replace the callee with a function.".into(),
+        ),
+        Detail::Unsupported => (
+            "This source form is outside the supported checking profile.".into(),
+            "Use a supported language form; no type or effect rejection was recorded.".into(),
+        ),
+        Detail::Mismatch { expected, actual } => (
+            format!(
+                "This expression produces `{}`, but its context requires `{}`.",
+                constructor(*actual),
+                constructor(*expected)
+            ),
+            expected_action(*expected).into(),
+        ),
+        Detail::InfiniteType => (
+            "This use would make the type refer to itself.".into(),
+            "Change how this value is applied or shared so its type stays finite.".into(),
+        ),
+        Detail::Conflict(_) => {
+            let effect = prepared.effect.as_ref().expect("conflict effect prepared");
+            let label = match &effect.label_argument {
+                Some(argument) => format!("{}({argument})", effect.label_name),
+                None => effect.label_name.clone(),
+            };
+            if effect.pin.is_some() {
+                (
+                    format!(
+                        "The operation produces effect `{label}`, but the selected `!pure` restriction forbids it."
+                    ),
+                    "Remove the conflicting effectful use, or remove `!pure` if that effect is intended."
+                        .into(),
+                )
+            } else {
+                (
+                    format!(
+                        "The operation produces effect `{label}`, which conflicts with the recorded effect constraints."
+                    ),
+                    "Check which effectful operation reaches this use, or adjust the effect constraints."
+                        .into(),
+                )
+            }
+        }
+        Detail::Resource(error) => resource_guidance(error),
+        Detail::InvalidHandle => (
+            "The checker received an invalid internal handle.".into(),
+            "Retry with a fresh analysis session; this is a compiler failure.".into(),
+        ),
+        Detail::Ir(failure) => ir_guidance(failure),
+        Detail::Specialization(failure) => specialization_guidance(failure),
+        Detail::Emission(failure) => emission_guidance(failure),
+    };
+    prepared.explanation = Some(explanation);
+    prepared.action = Some(action);
+}
+
+fn parse_guidance(diagnostic: &glia_frontend::Diagnostic) -> (String, String) {
+    use DiagnosticKind::*;
+    match diagnostic.kind {
+        Syntax => {
+            let explanation = match &diagnostic.found {
+                Some(_) => format!(
+                    "The source does not match the grammar here; the parser expected {}.",
+                    diagnostic.expected
+                ),
+                None => format!(
+                    "The parser expected {} here but retained no token text.",
+                    diagnostic.expected
+                ),
+            };
+            let action = match &diagnostic.found {
+                Some(_) => format!(
+                    "Add or correct the syntax near this location so the parser accepts {}.",
+                    diagnostic.expected
+                ),
+                None => "Check for a missing or incomplete token near this location.".into(),
+            };
+            (explanation, action)
+        }
+        LiteralOutOfRange => (
+            "The integer literal is outside the accepted `i32` range.".into(),
+            "Use a signed 32-bit integer literal within the accepted range.".into(),
+        ),
+        SourceLimit => (
+            "The parser stopped because the source exceeds the configured size limit.".into(),
+            "Reduce the input size and retry.".into(),
+        ),
+        TokenLimit => (
+            "The parser stopped because the token count exceeds the configured limit.".into(),
+            "Reduce the source complexity and retry.".into(),
+        ),
+        AllocationFailure => (
+            "The parser could not reserve memory for syntax storage.".into(),
+            "Retry with more available memory or a smaller input.".into(),
+        ),
+    }
+}
+
+fn expected_action(expected: Constructor) -> &'static str {
+    match expected {
+        Constructor::Unit => "Use an expression with type `unit`, such as `()`.",
+        Constructor::I32 => "Use an expression with type `i32`.",
+        Constructor::Bool => "Use an expression with type `bool`, such as `true` or `false`.",
+        Constructor::Byte => "Use an expression with type `byte`.",
+        Constructor::String => "Use an expression with type `string`.",
+        Constructor::Option => "Use an `option` expression.",
+        Constructor::Pair => "Use a pair expression `(left, right)`.",
+        Constructor::Function => "Use a function, or apply a function to the required arguments.",
+    }
+}
+
+fn resource_guidance(error: &Error) -> (String, String) {
+    match error {
+        Error::Mismatch { expected, actual } => (
+            format!(
+                "This expression produces `{}`, but its context requires `{}`.",
+                constructor(*actual),
+                constructor(*expected)
+            ),
+            expected_action(*expected).into(),
+        ),
+        Error::InfiniteType => (
+            "This use would make the type refer to itself.".into(),
+            "Change how this value is applied or shared so its type stays finite.".into(),
+        ),
+        Error::Allocation => (
+            "The checker could not reserve memory while checking this program.".into(),
+            "Retry with more available memory or a smaller program.".into(),
+        ),
+        Error::InvalidHandle => (
+            "The checker received an invalid internal handle.".into(),
+            "Retry with a fresh analysis session; this is a compiler failure.".into(),
+        ),
+        _ => (
+            "The checker stopped at a resource limit, so this run gives no language verdict."
+                .into(),
+            "Reduce checking demand, then retry.".into(),
+        ),
+    }
+}
+
+fn ir_guidance(failure: &IrFailure) -> (String, String) {
+    match failure {
+        IrFailure::Unsupported(_) => (
+            "The source passed checking, but this checked IR form is not supported.".into(),
+            "Use a form supported by command lowering.".into(),
+        ),
+        IrFailure::InconsistentAnalysis(_) => (
+            "The compiler found stale or missing analysis facts during checked IR construction."
+                .into(),
+            "Retry from fresh source analysis; this is not a language rejection.".into(),
+        ),
+        IrFailure::WorkLimit | IrFailure::Allocation => (
+            "The source passed checking, but checked IR construction stopped at a resource limit."
+                .into(),
+            "Reduce command demand or retry with more available budget.".into(),
+        ),
+    }
+}
+
+fn specialization_guidance(failure: &SpecializationFailure) -> (String, String) {
+    match failure {
+        SpecializationFailure::Unsupported(_) => (
+            "The source passed checking, but specialization does not support this form.".into(),
+            "Use a form supported by command lowering.".into(),
+        ),
+        SpecializationFailure::InconsistentAnalysis => (
+            "The compiler found stale or missing analysis facts during specialization.".into(),
+            "Retry from fresh source analysis; this is not a language rejection.".into(),
+        ),
+        _ => (
+            "The source passed checking, but specialization stopped at a resource limit.".into(),
+            "Reduce command demand or retry with more available budget.".into(),
+        ),
+    }
+}
+
+fn emission_guidance(failure: &EmitFailure) -> (String, String) {
+    match failure {
+        EmitFailure::InvalidPlan { action } => (
+            "The compiler rejected its own emission plan; this is an internal failure, not a source error."
+                .into(),
+            format!("Retry from a fresh compilation; if it repeats, report action {action}."),
+        ),
+        _ => (
+            "The source passed checking, but emission stopped at a resource limit.".into(),
+            "Reduce command demand or retry with more available budget.".into(),
+        ),
     }
 }
 

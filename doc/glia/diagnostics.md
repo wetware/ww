@@ -1,10 +1,13 @@
 # Diagnostic presentation and qualification
 
-This document defines the first presentation slice for #1077. The compiler
-owns observations and causal evidence. The independent [`glia-diagnostic`](../../glia/diagnostic)
-crate owns bounded human rendering, provisional machine-readable rendering
-and source-revision checking. Terminal editing and interactive behavior stay
-with #1256 and #871.
+This document defines the presentation slice for #1077 against
+`glia/first-command`. The compiler owns observations and causal evidence.
+The independent [`glia-diagnostic`](../../glia/diagnostic) crate owns bounded
+human and machine-readable rendering, Unicode display geometry and
+source-revision checking. Terminal editing and interactive behavior stay
+with #1256 and #871. The structured exchange proposal is in
+[diagnostic exchange](diagnostic-exchange.md); `glia.diagnostic.v0` remains
+provisional.
 
 ## What the compiler exposes
 
@@ -33,25 +36,90 @@ bypass `Observation`. They remain compiler and CLI integration requirements.
 
 `glia-diagnostic` consumes only the public observation API and public origin
 types. It does not resolve types, inspect a graph, repeat inference or retain
-solver handles. Its public entry points are:
+solver handles. Public entry points are:
 
-- `human` and `json` for a `Report`: either `Report::Compiler(observation)`
-  or `Report::Interrupted { stage, primary }`.
-- `human_observation` and `json_observation` convenience wrappers.
+- `human` (brief default), `human_detailed` and `human_with(..., HumanDetail)`.
+- `json` with schema identifier `glia.diagnostic.v0`.
+- `human_observation`, `human_detailed_observation` and `json_observation`.
 - `Source { revision, text }` entries. A span is excerpted only from the
   entry whose revision equals `Origin.source`.
 - `Limits` for output bytes, source bytes, cumulative scan bytes, excerpt
   lines and excerpt display columns.
+- `geometry` for shared grapheme and Unicode display-width primitives.
 
-Human and JSON output share one prepared model. The JSON schema identifier is
-`glia.diagnostic.v0`. All codes, field names, class names and the human
-format below are provisional until the compiler, CLI and shell owners accept
-the exchange boundary.
+Human and JSON output share one prepared model. All codes, field names,
+class names and the human format below are provisional until the compiler,
+CLI and shell owners accept the exchange boundary.
 
-### Revision and span rules
+## Unicode display geometry
+
+Presentation and shell callers adopt the same geometry primitives so cursor,
+excerpt and marker columns agree. The pinned crates are `unicode-width`
+0.2.2 and `unicode-segmentation` 1.13.2. `glia_diagnostic::geometry` exports
+`TAB_WIDTH = 4`, `tab_advance`, `grapheme_width` and `text_width`.
+
+- Source is UTF-8. Byte spans remain exact half-open ranges. Invalid ranges
+  and non-char-boundary offsets give `invalid_span` and are never sliced.
+- Header line and column remain one-based Unicode scalar counts, matching
+  parser diagnostics. JSON `line` and `column` use these scalar coordinates.
+- Display columns use extended grapheme clusters from
+  `unicode-segmentation` and display width from `unicode-width`. Wide CJK
+  scalars occupy two cells; combining marks stay attached to their base
+  cluster; emoji and ZWJ sequences are measured as one grapheme cluster.
+- Tabs expand to the next four-column stop. Each tab advance is measured
+  against the current display column.
+- Line splitting uses LF. One trailing CR before LF is a terminator and is
+  not shown. Other controls and U+2028/U+2029 escape before width is
+  measured, preventing terminal control injection.
+- Highlighting selects whole grapheme clusters that overlap the byte span.
+  An empty span inside a cluster maps to the cluster's start cell. Marker
+  length equals display width, so wide and emoji clusters receive two cells
+  and combining clusters receive one.
+- Long lines choose a display-column window around the highlight, aligned to
+  grapheme boundaries. Clipped lines start or end with `...`; clusters are
+  never split, and `clipped` records the decision. A bounded window never
+  exceeds `max_excerpt_columns`.
+- A span crossing more than `max_excerpt_lines` records
+  `excerpt_truncated: true` and a human note. This is separate from proof
+  truncation.
+
+## Progressive disclosure and guidance
+
+Human output has two levels:
+
+- **Brief (default).** Shows what failed, the primary span and excerpt, the
+  most useful related evidence, an evidence-backed explanation and action,
+  a count of retained detailed evidence, and missing-evidence notes. For
+  effect conflicts it shows the requiring operation and selected `!pure` pin
+  when those spans add information. Human brief output is about 1.2 KiB for
+  the `q h` conflict versus about 7.5 KiB detailed.
+- **Detailed.** Shows every bounded related span, proof step, pin and replay
+  link with full excerpts, all missing-evidence notes, and the same
+  explanation and action. It remains subject to the output limit.
+
+JSON carries complete bounded evidence plus optional `explanation` and
+`action` strings. Guidance is derived only from recorded detail:
+
+- Syntax guidance repeats the recorded expected token and location.
+- Unresolved names suggest defining the name or checking spelling without
+  claiming a namespace.
+- Mismatches name the recorded actual and expected constructors and suggest
+  an expression for the expected type.
+- Non-callable values name the recorded outer constructor and suggest
+  checking argument count or callee definition.
+- Effect conflicts name the recorded label and requiring operation; when a
+  selected pin is retained they cite the `!pure` restriction.
+- Unsupported forms state that no type or effect rejection was recorded.
+- Resource limits state that no language verdict was recorded.
+- Interruption states that no acceptance or rejection was recorded.
+
+No guidance invents a missing prior use, namespace, component type, source
+site or causal step. Missing evidence remains explicit.
+
+## Source revision and span rules
 
 Each rendered span always shows its revision and byte range. When a matching
-source is supplied, the renderer validates the half-open range and both UTF-8
+source is supplied, the renderer validates the range and both UTF-8
 boundaries before computing line, column and an excerpt. If no source matches
 the revision, the span has source status `unavailable`. If other revisions
 are supplied but the exact revision is absent, the status is
@@ -64,23 +132,7 @@ the excerpt; later duplicate spans omit it and mark `excerpt_omitted:
 "duplicate_span"` in JSON. Spans without available source carry
 `excerpt_omitted: null` and an empty excerpt.
 
-### Source display
-
-- Lines split at LF. One trailing CR before LF is a line terminator and is not
-  shown. Other control characters and U+2028/U+2029 are escaped in display
-  text, so source bytes cannot inject terminal controls.
-- Tabs expand to four-column stops. Common combining mark blocks have width
-  zero so markers stay under their base scalar. Other scalars have width one.
-- Header columns count Unicode scalar values, matching parser diagnostics.
-  Excerpt highlight offsets count display columns after tab expansion and
-  control escaping.
-- Long lines show a bounded window around the highlight. Clipped lines start
-  or end with `...`, and each excerpt line records `clipped`.
-- A span crossing more than `max_excerpt_lines` records
-  `excerpt_truncated: true` and a human note. This is separate from proof
-  truncation.
-
-### Effect evidence
+## Effect evidence
 
 `effect.label` and `effect.argument` preserve the recorded label split.
 `effect.required_operation` is the operation site. `effect.pin` carries the
@@ -98,7 +150,8 @@ is represented by `pin: null`, not fabricated evidence.
 
 ### Missing evidence identifiers
 
-Every report includes an `unavailable` array and matching human `note` lines.
+Every report includes an `unavailable` array and matching human `note` lines
+in both brief and detailed renderings.
 
 | Identifier | Meaning |
 |---|---|
@@ -142,7 +195,8 @@ applicable.
 Defaults match the driver's 16 KiB diagnostic allowance: `max_output_bytes`
 16 KiB, `max_source_bytes` 1 MiB, `max_scan_bytes` 8 MiB, three excerpt lines
 and 120 excerpt columns. Limits are fixed per call and rendering is
-deterministic.
+deterministic. Wide characters and emoji count by display width, not scalar
+count.
 
 If full output exceeds `max_output_bytes`, human output keeps a valid UTF-8
 prefix and appends a truncation marker. JSON output is replaced by a valid
@@ -150,7 +204,8 @@ minimal object carrying the schema and original code with `"truncated":true`,
 or by `{"truncated":true}` if the limit is smaller. A limit too small for
 even that returns `LimitError`. Source scanning charges every examined byte;
 exceeding the cumulative budget marks affected spans `scan_limit` instead of
-scanning further.
+scanning further. Long-line alignment may scan a clipped line more than once
+within that budget.
 
 ## CLI and CI behavior
 
@@ -168,9 +223,11 @@ contract remains:
   is a consequential CLI decision and requires owner agreement before being
   frozen. The current CLI still exits nonzero for these failures.
 
-CI fixtures live in `glia/diagnostic/tests/fixtures/`:
-`source_mismatch`, `source_parse`, `unsupported`, `limit`, `interrupted` and
-`conflict`, each as `.human` and `.json`. They are byte-compared by
+CI fixtures live in `glia/diagnostic/tests/fixtures/`. Each case has
+`.human` (brief default), `.detailed.human` and `.json` files where
+applicable: `source_mismatch`, `source_parse`, `unsupported`, `limit`,
+`interrupted`, `conflict` (failed `q h` application), `beginner_unbound`,
+`beginner_not_callable` and `beginner_mismatch`. They are byte-compared by
 `glia/diagnostic/tests/render.rs`.
 
 ## Integration contract needed by CLI and shell
@@ -191,27 +248,29 @@ dropped, the shell must:
    earlier-revision source must remain unavailable rather than substituted.
 4. Map `EvalError::Cancelled` to `Report::Interrupted { stage, primary }` with
    only the stage and site the caller actually knows.
-5. Receive human bytes and optional `truncated`, then apply terminal styling
-   and frame bounds inside #1256. The renderer emits no ANSI sequences.
+5. Share the `geometry` rules (pinned `unicode-width` and
+   `unicode-segmentation`, four-column tabs, scalar header coordinates) with
+   the shell editor so cursor, marker and excerpt columns agree.
+6. Receive brief or detailed human bytes and apply terminal styling and frame
+   bounds inside #1256. The renderer emits no ANSI sequences.
 
 ### CLI (#1076/#1077)
 
 The installed CLI currently receives opaque diagnostic lines from the
 frontend Cell through the driver. It cannot recover a structured observation
 or revision-qualified spans from those lines. Before CLI human excerpts or
-JSON output are qualified, the compiler and CLI owners must agree on:
+JSON output are qualified, the compiler and CLI owners must agree on the
+requirements in the [exchange proposal](diagnostic-exchange.md), including:
 
-- a bounded structured diagnostic exchange from the frontend Cell to the
-  driver and CLI (encoding choice remains open; Cap'n Proto and a versioned
-  length-prefixed record are candidates);
-- which source revisions travel with it (command source, selected prelude,
-  selected ordinary declarations) or how the CLI resolves them without
-  copying solver state;
-- how input UTF-8, read, stage transport and cancellation failures map to
-  reports when no compiler `Observation` exists;
-- how the driver's 16 KiB diagnostic cap composes with renderer truncation
-  without double markers or split UTF-8;
-- the CLI switch selecting JSON on stderr, while stdout remains reserved for
+- bounded structured diagnostic exchange from the frontend Cell to the
+  driver and CLI (encoding choice remains open);
+- scoped revision identity, source availability and which source revisions
+  travel with the record;
+- input UTF-8, read, stage transport and cancellation mapping when no
+  compiler `Observation` exists;
+- transport and renderer truncation ownership without double markers or
+  split UTF-8;
+- a CLI switch selecting JSON on stderr, while stdout remains reserved for
   the accepted binary artifact.
 
 ### Compiler evidence still required (#866)

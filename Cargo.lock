@@ -3103,6 +3103,8 @@ version = "0.1.0"
 dependencies = [
  "glia-frontend",
  "serde_json",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]
