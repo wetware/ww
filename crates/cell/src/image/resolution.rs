@@ -63,6 +63,31 @@ pub async fn resolve_frozen_mounts_with_cancel(
     cancel: &mut watch::Receiver<bool>,
     local_capture_guard: impl Send + 'static,
 ) -> Result<ResolvedMounts> {
+    let (resolved, _) = resolve_frozen_mounts_checked(
+        mounts,
+        client,
+        transaction,
+        authoritative_head,
+        cancel,
+        local_capture_guard,
+        |_| Ok(()),
+    )
+    .await?;
+    Ok(resolved)
+}
+
+/// Inspect the sealed local sources in local request order on the capture
+/// worker, under the same guard. Return the result only after publication
+/// and verification of the full batch. No local sources means no check.
+pub async fn resolve_frozen_mounts_checked<T: Send + 'static>(
+    mounts: &[Mount],
+    client: &ipfs::BootClient,
+    transaction: &cache::ForegroundTransaction,
+    authoritative_head: bool,
+    cancel: &mut watch::Receiver<bool>,
+    local_capture_guard: impl Send + 'static,
+    check: impl FnOnce(&[super::CapturedSource]) -> Result<T> + Send + 'static,
+) -> Result<(ResolvedMounts, Option<T>)> {
     ensure!(
         mounts.len() + usize::from(authoritative_head) <= MAX_MOUNT_OPERATIONS,
         "mount operation limit exceeded (including authoritative head)"
@@ -100,11 +125,12 @@ pub async fn resolve_frozen_mounts_with_cancel(
             None
         } else {
             let cancellation = CaptureCancellation::default();
-            let capture = CaptureBatch::capture(
+            let capture = CaptureBatch::capture_checked(
                 requests,
                 transaction,
                 cancellation.clone(),
                 local_capture_guard,
+                check,
             );
             tokio::pin!(capture);
             Some(tokio::select! {
@@ -118,14 +144,14 @@ pub async fn resolve_frozen_mounts_with_cancel(
             })
         };
         let mut budget = composer::InspectionBudget::default();
-        let mut local_sources = match captured {
-            Some(batch) => {
+        let (mut local_sources, checked) = match captured {
+            Some((batch, checked)) => {
                 // On cancellation the publication layer reports uncertainty.
                 match batch.publish_with_budget(client, cancel, &mut budget).await {
                     Ok(published) => {
                         let sources = published.into_sources();
                         retained_roots.extend(sources.iter().map(|source| source.cid()));
-                        sources.into_iter()
+                        (sources.into_iter(), Some(checked))
                     }
                     Err(error) => {
                         retained_roots.extend(error.acknowledged_roots.iter().copied());
@@ -134,7 +160,7 @@ pub async fn resolve_frozen_mounts_with_cancel(
                     }
                 }
             }
-            None => Vec::new().into_iter(),
+            None => (Vec::new().into_iter(), None),
         };
         let mut frozen = Vec::with_capacity(mounts.len());
         for (mount, source) in mounts.iter().zip(sources) {
@@ -194,14 +220,17 @@ pub async fn resolve_frozen_mounts_with_cancel(
             };
             frozen.push(FrozenMount::new(source, mount.target.clone())?);
         }
-        Ok(frozen)
+        Ok((frozen, checked))
     }
     .await;
     match result {
-        Ok(mounts) => Ok(ResolvedMounts {
-            mounts,
-            retained_roots,
-        }),
+        Ok((mounts, checked)) => Ok((
+            ResolvedMounts {
+                mounts,
+                retained_roots,
+            },
+            checked,
+        )),
         Err(error) => Err(MountResolutionFailure {
             retained_roots,
             uncertain_publication,

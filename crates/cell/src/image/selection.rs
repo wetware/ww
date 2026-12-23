@@ -294,6 +294,17 @@ pub async fn read_verified_path(
     root: Cid,
     subpath: &str,
 ) -> Result<Vec<u8>> {
+    read_verified_path_bounded(client, root, subpath, composer::MAX_BYTES).await
+}
+
+/// Keep the ordinary path and DAG budgets. Apply the caller's tighter
+/// logical byte ceiling before reserving the assembled file buffer.
+pub async fn read_verified_path_bounded(
+    client: &ipfs::HttpClient,
+    root: Cid,
+    subpath: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
     ensure!(
         subpath.len() < 4096,
         CompositionError::ResourceLimit("guest target exceeds 4096 bytes")
@@ -301,7 +312,7 @@ pub async fn read_verified_path(
     let path = super::GuestTarget::new(&format!("/{subpath}"))?;
     tokio::time::timeout(ipfs::transfer::TOTAL_TIMEOUT, async {
         let file = composer::capture_file_path(client, root, &path).await?;
-        assemble_captured(&file, composer::MAX_BYTES).await
+        assemble_captured(&file, limit.min(composer::MAX_BYTES)).await
     })
     .await
     .map_err(|_| ipfs::KuboOperationTimeout::total("UnixFS file path"))?

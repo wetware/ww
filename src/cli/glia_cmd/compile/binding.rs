@@ -1,0 +1,279 @@
+//! Private composition of ordinary Executors. The dispatcher owns every
+//! backend reply and wait independently of the exported Process.
+use super::{Generation, Tools};
+use anyhow::{ensure, Context, Result};
+use cell::sched::MAX_COMPONENT_BYTES;
+use rpc::{CellInstanceId, CleanupObserver};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+use tokio::sync::{oneshot, watch, Semaphore, SemaphorePermit};
+use tokio_util::sync::CancellationToken;
+use ww::system_capnp::{byte_stream, executor, membrane, process};
+
+mod delivery;
+mod stage;
+use stage::{Stage, Transfer};
+
+const DRIVER: usize = 0;
+const FRONTEND: usize = 1;
+const ASSEMBLER: usize = 2;
+const NAMES: [&str; 2] = ["glia.frontend", "glia.assembler"];
+// Admit one complete source pipeline per process. A lost lifecycle result
+// consumes its slot until an operator reconciles the backend offline.
+pub(super) static LAUNCHES: Semaphore = Semaphore::const_new(3);
+type Slot = SemaphorePermit<'static>;
+
+pub(super) struct Charge(pub(super) Option<Slot>);
+impl Drop for Charge {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.take() {
+            slot.forget();
+        }
+    }
+}
+
+struct Build {
+    tools: Rc<Tools>,
+    unused: RefCell<[Option<Slot>; 3]>,
+    observers: RefCell<Vec<CleanupObserver>>,
+    stop: CancellationToken,
+    cancelled: watch::Receiver<bool>,
+    transfers: [Transfer; 2],
+    validated: RefCell<Vec<u8>>,
+}
+
+// Own the reservation from preflight through handoff. Retained role
+// capabilities cannot keep unused slots after the requester disappears.
+struct Scope(Rc<Build>);
+impl Drop for Scope {
+    fn drop(&mut self) {
+        self.0.close();
+        self.0.stop.cancel();
+    }
+}
+
+impl Build {
+    fn reserve(
+        tools: Rc<Tools>,
+        pool: &'static Semaphore,
+        cancelled: watch::Receiver<bool>,
+    ) -> Result<Rc<Self>> {
+        let mut budget = pool
+            .try_acquire_many(3)
+            .context("launch capacity exhausted")?;
+        Ok(Rc::new(Self {
+            tools,
+            unused: RefCell::new(std::array::from_fn(|_| budget.split(1))),
+            observers: RefCell::new(Vec::new()),
+            stop: CancellationToken::new(),
+            cancelled,
+            transfers: Default::default(),
+            validated: Default::default(),
+        }))
+    }
+
+    fn generation(&self) -> &Generation {
+        &self.tools.generation
+    }
+
+    fn active(&self) -> bool {
+        !self.stop.is_cancelled() && !*self.cancelled.borrow()
+    }
+
+    fn close(&self) {
+        self.unused.borrow_mut().fill_with(|| None);
+    }
+
+    async fn dispatch(
+        &self,
+        role: usize,
+        membrane: membrane::Client,
+    ) -> Result<(process::Client, CellInstanceId)> {
+        let (tool, args): (_, &[&str]) = match role {
+            DRIVER => (&self.tools.driver, &["command-driver", "source"]),
+            FRONTEND => (&self.tools.frontend, &["frontend"]),
+            ASSEMBLER => (&self.tools.assembler, &["assembler"]),
+            _ => anyhow::bail!("unknown stage"),
+        };
+        let mut request = tool.client.spawn_request();
+        request.get().set_pipe_stderr(true);
+        request.get().set_membrane(membrane);
+        let mut argv = request.get().init_args(args.len() as u32);
+        for (i, arg) in args.iter().enumerate() {
+            argv.set(i as u32, *arg);
+        }
+        let (send, recv) = oneshot::channel();
+        {
+            let _live = self.generation().live()?;
+            ensure!(self.active(), "launch cancelled");
+            ensure!(
+                role != ASSEMBLER || self.transfers[0].complete(),
+                "frontend incomplete"
+            );
+            let slot = self.unused.borrow_mut()[role]
+                .take()
+                .context("launch unavailable")?;
+            let (done, observer) = rpc::cleanup_channel();
+            self.observers.borrow_mut().push(observer);
+            let mut charge = Charge(Some(slot));
+            let stop = self.stop.clone();
+            let pending = request.send().promise;
+            // Do not race the reply against cancellation. Even a late owner
+            // requires termination and a private, independently observed wait.
+            tokio::task::spawn_local(async move {
+                let Ok(reply) = pending.await else {
+                    stop.cancel();
+                    return;
+                };
+                let Ok(result) = reply.get() else {
+                    stop.cancel();
+                    return;
+                };
+                let Ok(owner) = result.get_process() else {
+                    stop.cancel();
+                    return;
+                };
+                let wait = owner.wait_request().send().promise;
+                let id = CellInstanceId::from_spawn_result(result).ok().flatten();
+                if stop.is_cancelled()
+                    || !id.is_some_and(|id| send.send((owner.clone(), id)).is_ok())
+                {
+                    stop.cancel();
+                }
+                tokio::pin!(wait);
+                let result = tokio::select! {
+                    biased;
+                    _=stop.cancelled()=>{
+                        let kill=owner.kill_request().send().promise;
+                        tokio::select!{ _=kill=>wait.await, result=&mut wait=>result }
+                    }
+                    result=&mut wait=>result,
+                };
+                match result.and_then(|r| Ok(r.get()?.get_exit_code())) {
+                    Ok(code) => {
+                        drop(charge.0.take());
+                        done.cleaned(code);
+                    }
+                    Err(_) => {
+                        stop.cancel();
+                        let _request = owner.kill_request().send();
+                    }
+                }
+            });
+        }
+        let owner = self
+            .generation()
+            .until_retired(async {
+                tokio::select! {
+                    biased;
+                    _ = self.stop.cancelled() => anyhow::bail!("launch stopped"),
+                    reply = recv => Ok(reply?),
+                }
+            })
+            .await?;
+        ensure!(self.active(), "launch stopped");
+        Ok(owner)
+    }
+
+    async fn cleanup(&self) -> Result<Vec<i32>> {
+        self.close();
+        let observers = self.observers.borrow().clone();
+        let mut exits = Vec::new();
+        for observer in observers {
+            exits.push(
+                observer
+                    .wait()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("cleanup unconfirmed"))?,
+            );
+        }
+        Ok(exits)
+    }
+}
+
+struct Empty;
+impl membrane::Server for Empty {
+    async fn graft(
+        self: Rc<Self>,
+        _: membrane::GraftParams,
+        mut results: membrane::GraftResults,
+    ) -> capnp::Result<()> {
+        results.get().set_peer_id(b"glia-driver");
+        Ok(())
+    }
+}
+
+struct Roles([executor::Client; 2]);
+impl membrane::Server for Roles {
+    async fn graft(
+        self: Rc<Self>,
+        _: membrane::GraftParams,
+        mut results: membrane::GraftResults,
+    ) -> capnp::Result<()> {
+        results.get().set_peer_id(b"glia");
+        let mut extras = results.get().init_extras(2);
+        for (i, name) in NAMES.iter().enumerate() {
+            let mut item = extras.reborrow().get(i as u32);
+            item.set_name(*name);
+            item.init_cap()
+                .set_as_capability(self.0[i].client.clone().hook);
+        }
+        Ok(())
+    }
+}
+
+fn denied() -> capnp::Error {
+    capnp::Error::failed("scoped launch refused".into())
+}
+
+pub(super) struct Bound(pub(super) Rc<Tools>, pub(super) super::program::Receipt);
+impl executor::Server for Bound {
+    async fn bytecode_cid(
+        self: Rc<Self>,
+        _: executor::BytecodeCidParams,
+        mut results: executor::BytecodeCidResults,
+    ) -> capnp::Result<()> {
+        self.0.verify().await.map_err(|_| denied())?;
+        results.get().set_cid(self.0.driver.expected.to_string());
+        results.get().set_supports_piped_stderr(true);
+        Ok(())
+    }
+
+    async fn spawn(
+        self: Rc<Self>,
+        p: executor::SpawnParams,
+        mut r: executor::SpawnResults,
+    ) -> capnp::Result<()> {
+        let args = p.get()?;
+        // Never graft caller authority or accept a caller-selected program.
+        if args.has_membrane()
+            || !args.get_env()?.is_empty()
+            || !args.get_pipe_stderr()
+            || args.has_fuel_policy()
+            || args.get_args()?.len() != 2
+            || args.get_args()?.get(0)?.to_str()? != "command-driver"
+            || args.get_args()?.get(1)?.to_str()? != "source"
+        {
+            return Err(denied());
+        }
+        let (kill, cancelled) = watch::channel(false);
+        let build = Build::reserve(self.0.clone(), &LAUNCHES, cancelled)
+            .map_err(|_| capnp::Error::overloaded("launch capacity exhausted".into()))?;
+        let scope = Scope(build.clone());
+        self.0.verify().await.map_err(|_| denied())?;
+        let roles = Roles(
+            [FRONTEND, ASSEMBLER].map(|role| capnp_rpc::new_client(Stage(build.clone(), role))),
+        );
+        let (driver, id) = build
+            .dispatch(DRIVER, capnp_rpc::new_client(roles))
+            .await
+            .map_err(|_| denied())?;
+        let _live = self.0.generation.live().map_err(|_| denied())?;
+        r.get().init_instance_id().set_bytes(id.as_bytes());
+        r.get()
+            .set_process(delivery::project(scope, driver, kill, self.1.clone()));
+        Ok(())
+    }
+}

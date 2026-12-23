@@ -290,11 +290,11 @@ impl Check {
             }));
             all_mounts.extend(mounts);
             let transaction = resources.try_foreground_transaction(resources.try_logical_io()?, &[&scope])?;
-            let baseline_guard = super::installation::startup_guard(&all_mounts)?;
-            let resolved = image::resolve_frozen_mounts_with_cancel(
-                &all_mounts, &boot, &transaction, head.is_some(), cancel, baseline_guard,
+            let (resolved, provenance) = super::installation::startup::resolve(
+                &all_mounts, has_baseline, &boot, &transaction, head.is_some(), cancel,
             ).await.context("source capture and retention")?;
             drop(transaction);
+            if let Some(baseline) = provenance { baseline.trace(); }
             retained.extend(resolved.retained_roots);
             let mut frozen = resolved.mounts;
             let baseline = has_baseline.then(|| frozen.remove(0));
