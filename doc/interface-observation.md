@@ -141,7 +141,13 @@ default test injects assignments, a stale startup scan, address replacement,
 link removal, notification loss and observer failure. It checks continued
 delivery and recorded nominations on an unaffected link. It restarts the
 manager with the same view and verifies cancellation and joined shutdown.
-The two-owner test limit is provisional.
+With the Cell at revision 10, the test replaces the manager 128 times on
+the same binding. Each withdrawal and publication advances the revision.
+Retired observer events, scan results and cleanup calls must leave the
+successor intact. The Cell resumes at revision 266 and subscribes once.
+The test checks release of the native sink before yielding and release of
+the fixture scope after joining. These checks do not measure transport
+buffers or allocator reclamation. The two-owner test limit is provisional.
 
 Build the [fixture](../tests/fixtures/topic/README.md) with the P3 toolchain.
 On Linux, use the isolated image from the Linux instructions above.

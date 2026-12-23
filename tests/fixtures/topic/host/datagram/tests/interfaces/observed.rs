@@ -73,8 +73,9 @@ async fn observer_recovery_keeps_one_cell_and_joins_owners() {
         let epoch = EpochGuard::fixed(Epoch::zero());
         let view = view_for(epoch.clone());
         let (control, commands, pid0) = launch_discovery(executor, &epoch, view.client()).await?;
-        let mut manager =
-            InterfaceManager::new(epoch.clone(), 8.try_into().unwrap(), 2.try_into().unwrap());
+        let new_manager =
+            || InterfaceManager::new(epoch.clone(), 8.try_into().unwrap(), 2.try_into().unwrap());
+        let mut manager = new_manager();
         let obs = manager.subscribed();
         let recorder = recorder();
         let (ready, mut scopes) = mpsc::channel(2);
@@ -97,9 +98,12 @@ async fn observer_recovery_keeps_one_cell_and_joins_owners() {
                         GROUP,
                     )
                     .unwrap();
-                    ready.try_send(host.scope.clone()).unwrap();
+                    let sink = host.native_sink();
+                    ready
+                        .try_send((host.scope.clone(), Rc::downgrade(&sink)))
+                        .unwrap();
                     grants
-                        .serve(generation, view, host.topic(), host.native_sink())
+                        .serve(generation, view, host.topic(), sink)
                         .await
                         .unwrap();
                     host.retire().await;
@@ -115,13 +119,13 @@ async fn observer_recovery_keeps_one_cell_and_joins_owners() {
             Reconciled::Stale
         );
         scan(&mut manager, &obs, &[a]);
-        let old = scopes.recv().await.unwrap();
+        let (old, _) = scopes.recv().await.unwrap();
         control.release.notify_one();
         applied(&control, &pid0, 2, 1, 1).await;
         exchange(&old, 1).await?;
         park(&control, &view).await;
         scan(&mut manager, &obs, &[a, b]);
-        let healthy = scopes.recv().await.unwrap();
+        let (healthy, _) = scopes.recv().await.unwrap();
         applied(&control, &pid0, 3, 2, 2).await;
         let retained = read(&view.client(), 0).await?;
         manager.observe(&obs, Change::Address(a.interface.local));
@@ -132,7 +136,7 @@ async fn observer_recovery_keeps_one_cell_and_joins_owners() {
         rejected(topic, sink, CallFailureCode::TargetRevoked).await;
         manager.next_exit().await.1.unwrap();
         scan(&mut manager, &obs, &[c, b]);
-        let fresh = scopes.recv().await.unwrap();
+        let (fresh, _) = scopes.recv().await.unwrap();
         assert_eq!(fresh.interface.local, c.interface.local);
         control.release.notify_one();
         applied(&control, &pid0, 5, 3, 2).await;
@@ -149,7 +153,7 @@ async fn observer_recovery_keeps_one_cell_and_joins_owners() {
         manager.next_exit().await.1.unwrap();
         park(&control, &view).await;
         scan(&mut manager, &obs, &[b]);
-        let interim = scopes.recv().await.unwrap();
+        let (interim, _) = scopes.recv().await.unwrap();
         applied(&control, &pid0, 8, 4, 1).await;
         park(&control, &view).await;
         manager.observe(&obs, Change::Failed);
@@ -159,19 +163,66 @@ async fn observer_recovery_keeps_one_cell_and_joins_owners() {
         applied(&control, &pid0, 9, 4, 0).await;
         // A failed platform watch returns after joining its owners. Restart
         // with a new manager and the same delegated view and Cell.
-        let mut manager =
-            InterfaceManager::new(epoch.clone(), 8.try_into().unwrap(), 2.try_into().unwrap());
-        let replacement = manager.subscribed();
+        let mut manager = new_manager();
+        let mut replacement = manager.subscribed();
         park(&control, &view).await;
         scan(&mut manager, &replacement, &[b]);
-        let recovered = scopes.recv().await.unwrap();
+        let (mut recovered, mut target) = scopes.recv().await.unwrap();
         drop(obs);
         applied(&control, &pid0, 10, 5, 1).await;
         exchange(&recovered, 5).await?;
+
+        // Keep the Cell at revision 10 with its subscription. Reuse the
+        // same binding through 128 complete manager lifetimes.
+        let client = view.client();
+        let mut snapshot = read(&client, 0).await?;
+        assert_eq!(snapshot.revision, 10);
+        for _ in 0..128 {
+            let stale = manager.begin_scan(&replacement).unwrap();
+            let (key, topic, sink) = &snapshot.entries[0];
+            let queued = sink.submit_request().send();
+            assert!(target.upgrade().is_some());
+            manager.observe(&replacement, Change::Failed);
+            // Both grants must be dead before the owner can poll cleanup.
+            assert!(recovered.check().is_err());
+            assert!(target.upgrade().is_none());
+            let retired = Rc::downgrade(&recovered);
+            drop(recovered);
+            manager.shutdown().await.unwrap();
+            assert!(retired.upgrade().is_none());
+            manager = new_manager();
+            let next = manager.subscribed();
+            scan(&mut manager, &next, &[b]);
+            (recovered, target) = scopes.recv().await.unwrap();
+
+            // Replay stale events and collect the old RPC result only
+            // after the new owner has published its grants.
+            manager.observe(&replacement, Change::Lost);
+            assert_eq!(
+                manager.reconcile(stale, &[], |_| async { panic!("late scan") }),
+                Reconciled::Stale
+            );
+            replacement = next;
+            view.withdraw(*key)?;
+            expect_failure(
+                queued.promise.await.map(drop),
+                CallFailureCode::TargetRevoked,
+            );
+            rejected(topic, sink, CallFailureCode::TargetRevoked).await;
+            let latest = read(&client, snapshot.revision).await?;
+            assert_eq!(latest.revision, snapshot.revision + 2);
+            assert_eq!(latest.entries.len(), 1);
+            assert!(latest.entries[0].0 > *key);
+            assert!(recovered.check().is_ok());
+            snapshot = latest;
+        }
+        control.release.notify_one();
+        applied(&control, &pid0, snapshot.revision, 6, 1).await;
+        exchange(&recovered, 6).await?;
         park(&control, &view).await;
         manager.shutdown().await.unwrap();
         assert!(recovered.check().is_err());
-        applied(&control, &pid0, 11, 5, 0).await;
+        applied(&control, &pid0, snapshot.revision + 1, 6, 0).await;
         finish(&view, &control, commands, pid0).await
     })
     .await
