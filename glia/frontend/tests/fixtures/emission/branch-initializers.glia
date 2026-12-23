@@ -1,0 +1,3 @@
+let _ = if 1 < 2 then perform IO::write_string "A" else perform IO::write_string "!"
+let _ = if "x" == "y" then perform IO::write_string "!" else perform IO::write_string "B"
+let main () = if 2 > 1 then perform IO::write_string "C" else perform IO::write_string "!"

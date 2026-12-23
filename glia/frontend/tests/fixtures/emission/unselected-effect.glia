@@ -1,0 +1,1 @@
+let main () = if false then perform IO::write_string "never" else ()

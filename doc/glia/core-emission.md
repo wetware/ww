@@ -18,8 +18,8 @@ twice, even if both arguments are 10.
 The sole export, `glia_main_v2`, evaluates the ordered initializer prefix
 on each invocation. It includes unused bindings, discards and definitions
 after `main`. Successful initialization calls the selected entry once.
-Success returns zero. Scalar commands remain import-free with no memory.
-No command has a start section.
+Success returns zero. Pure scalar commands that do not observe strings remain
+import-free with no memory. No command has a start section.
 
 An i32 argument occupies local zero. Each named i32 binding has its own
 local. A discard consumes an i32 with `drop`. Unit has a logical value
@@ -59,7 +59,7 @@ and references in order. String values can flow through direct aliases
 in the same activation and callback scope.
 
 The [logical planner](../../glia/frontend/src/ir/specialize.rs) also
-specializes closed, pure unary functions over unit, i32 and string.
+specializes closed, pure unary functions over unit, i32, bool and string.
 The key uses the original declaration and both concrete types. An alias
 of `id` shares its string body with `id`. Each call retains its own
 instance, argument evaluation and result. The first signature needs
@@ -101,8 +101,8 @@ operands. Literals push their range constants, parameters and bindings
 use two locals, and a discarded string binding drops both operands. A
 write consumes the evaluated pair directly. No address enters the
 checked IR or plan. The emitter charges plan scans, result paths,
-payloads, both operands and WAT growth. A command without string writes
-or reads needs no string data segment or memory.
+payloads, both operands and WAT growth. A command without string writes,
+reads or comparisons needs no string data segment or memory.
 
 At runtime the initializer wrapper runs first. Each reached string write
 passes one pointer and byte length to ABI v2, even for an empty range.
@@ -113,6 +113,45 @@ uncaught failure returns tag 1 and skips subsequent writes. The
 core calls, component output and a separate counted adapter replay.
 Run `make test-glia-stage` and inspect `target/glia/hello-world.*` and
 `target/glia/string-bindings.*`.
+
+## Scalar comparisons and conditionals
+
+The checker records `bool` values, signed i32 comparisons, string equality
+by decoded UTF-8 bytes, and expression-valued `if`. Checked IR retains each
+compare operator span and exact join occurrence. A conditional retains both
+exact joins: condition and true arm at the prefix span, then the false arm at
+the whole span. Both joins preserve static effects from both arms, including
+effects in an arm that never runs. The [IR and plan checks](../../glia/frontend/src/ir/specialize/tests/branching.rs)
+cover both planners and ordered occurrences.
+
+The planner keys closed unary functions over unit, i32, bool and string.
+Comparisons evaluate left, then right, once. i32 comparisons emit signed
+Wasm comparisons. String `==` and `!=` call one private `$bytes_equal`
+helper, added only when string equality is reachable. The helper compares
+the exact decoded UTF-8 bytes, including empty and multibyte values. It
+reads command data memory. Commands with I/O and string equality use the
+existing `glia.data.v2` memory import. Import-free comparison commands
+define one private memory, as core ABI v2 permits.
+
+A conditional evaluates its condition once before one structured Wasm
+`if`. Only the selected arm runs at runtime. Both arms remain statically
+planned and emitted, so unselected calls, writes, typed failures and
+literals keep their identities and resource charges. Unit results use no
+block result, one machine scalar uses `(result i32)`, and text uses
+`(result i32 i32)`. Bool values use i32 zero and one. Branch-local bindings
+are recorded and removed at the branch boundary, so outer bindings remain
+visible without leaking branch bindings. Suspended comparisons, suspended
+arithmetic, fold regions and block nesting are checked at each `else` and
+`end`.
+
+The emitter validates marker nodes and kinds, comparison operands, branch
+baselines and stack depths. Its charged scan accounts for comparison
+operands, conditional regions, branch-binding rollback capacity, emitted
+instructions and private helper instructions. Unselected branches retain
+their static import and data requirements. The
+[ordinary Cell checks](../../tests/glia/emission/branching.rs) observe exact
+write ranges, actual function invocations, arguments, results, condition
+once-only evaluation, and unselected effects that never run.
 
 ## Byte input
 
@@ -142,12 +181,15 @@ over actions, formatted output bytes and possible buffer copies. The first
 pass declares locals. The second installs bindings at their stores. An
 owner index distinguishes activations in a single scratch table.
 
-For arithmetic and byte plans a charged scan counts instructions and peak
-logical and machine operands, including conversion temporaries. Scratch
-includes suspended operands and a stack of fold records. Each record checks
-the fold identity, stage order and operand depth at the conditional join.
-The emitter reserves one temporary local per function that converts, reads or
-writes and one local per callback formal.
+For arithmetic, comparison, conditional and byte plans a charged scan counts
+instructions and peak logical and machine operands, including conversion
+temporaries and text pairs. Scratch includes suspended operands, suspended
+comparison frames, conditional regions, branch-binding rollback capacity and
+a stack of fold records. Each comparison frame checks its node and operand
+kind. Each conditional region checks its node, result kind, phase and
+baselines. Each fold record checks the fold identity, stage order and operand
+depth at the conditional join. The emitter reserves one temporary local per
+function that converts, reads or writes and one local per callback formal.
 
 Emission limits count functions including the wrapper and imports, slots per
 function including arguments, planned actions, scratch bytes and text bytes.

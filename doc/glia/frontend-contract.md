@@ -64,7 +64,9 @@ once and run only the selected arm. Use parentheses around a conditional
 as an application or arithmetic operand.
 
 These are [source checking rules](source-analysis.md#branching).
-The scalar shell adapter and command IR do not yet execute these forms.
+Checked IR and command specialization preserve them, and the command
+emitter executes scalar comparisons and expression conditionals. The
+scalar shell adapter still rejects these forms.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin

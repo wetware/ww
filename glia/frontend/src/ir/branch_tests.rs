@@ -146,6 +146,7 @@ fn inspect(source: &str, planner: Planning, exact_cost: bool) -> (u32, Vec<Strin
                 assert_eq!(join.result.row(), fact.judgment.evaluation);
                 assert_eq!(join.right, a.effect(no).unwrap());
                 let prefix_slot = slot(join.left);
+                assert_ne!(prefix_slot, slot(effect));
                 assert!(ptr::eq(prefix, &a.graph().joins()[prefix_slot]));
                 assert_eq!(prefix.result, join.left);
                 assert_eq!(prefix.origin.source, a.revision());

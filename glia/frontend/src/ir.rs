@@ -43,8 +43,6 @@ pub(crate) struct Program<'a> {
     first_byte: Option<Id>,
     // Let scalar commands reject even dormant products without a second scan.
     first_pair: Option<&'a Origin>,
-    // Let scalar commands reject checked branches before emission.
-    first_branch: Option<Origin>,
 }
 
 impl<'a> Program<'a> {

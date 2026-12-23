@@ -1,0 +1,13 @@
+let path label =
+    if label == "root" then "/home"
+    else if label == "docs" then "/docs"
+    else "/other"
+let main () =
+    let chosen =
+        if (let _ = perform IO::write_string "check:" in true) then path "root" else path "docs"
+    in
+    let _ = perform IO::write_string chosen in
+    if false then
+        perform IO::write_string "unused"
+    else
+        perform IO::write_string "\n"

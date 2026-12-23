@@ -57,7 +57,6 @@ impl<'a> Program<'a> {
         let mut nodes = reserve(expressions.len())?;
         let mut steps = Vec::new();
         let mut first_pair = None;
-        let mut first_branch = None;
         let mut first_byte = None;
         let mut folds = Vec::new();
         let mut operations = None;
@@ -93,13 +92,9 @@ impl<'a> Program<'a> {
             let inconsistent = || Failure::InconsistentAnalysis(site());
             let fact = analysis.fact(expr).ok_or_else(inconsistent)?;
             let op = match expr.kind() {
-                Expression::Bool(value) => {
-                    first_branch.get_or_insert_with(&site);
-                    Op::Bool(value)
-                }
+                Expression::Bool(value) => Op::Bool(value),
                 Expression::Compare(left, op, right) => {
                     charge(work, 2)?;
-                    first_branch.get_or_insert_with(&site);
                     let effect = analysis.effect(expr).ok_or_else(inconsistent)?;
                     if effect.row() != fact.judgment.evaluation
                         || left.index() >= nodes.len()
@@ -133,7 +128,6 @@ impl<'a> Program<'a> {
                 }
                 Expression::If(condition, yes, no) => {
                     charge(work, 3)?;
-                    first_branch.get_or_insert_with(&site);
                     let effect = analysis.effect(expr).ok_or_else(inconsistent)?;
                     if effect.row() != fact.judgment.evaluation
                         || condition.index() >= nodes.len()
@@ -323,7 +317,6 @@ impl<'a> Program<'a> {
             nodes,
             steps,
             first_pair,
-            first_branch,
         })
     }
 }
