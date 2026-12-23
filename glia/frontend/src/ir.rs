@@ -5,10 +5,12 @@ use crate::analysis::{
     ParameterFact, Prelude,
 };
 use crate::types::{BindingId, Graph, Instance, Join, JoinOperand, Judgment, Origin, Row};
-use crate::Span;
+use crate::{Comparison, Span};
 
 #[cfg(test)]
 mod arithmetic_tests;
+#[cfg(test)]
+mod branch_tests;
 mod build;
 #[cfg(test)]
 mod byte_tests;
@@ -41,6 +43,8 @@ pub(crate) struct Program<'a> {
     first_byte: Option<Id>,
     // Let scalar commands reject even dormant products without a second scan.
     first_pair: Option<&'a Origin>,
+    // Let scalar commands reject checked branches before emission.
+    first_branch: Option<Origin>,
 }
 
 impl<'a> Program<'a> {
@@ -124,6 +128,7 @@ pub(crate) enum ByteOperation {
 pub(crate) enum Op<'a> {
     Unit,
     Integer(i32),
+    Bool(bool),
     String(&'a str),
     Reference(&'a Instance),
     Ordinary {
@@ -157,6 +162,25 @@ pub(crate) enum Op<'a> {
     Pair {
         left: Id,
         right: Id,
+        join: &'a Join,
+    },
+    /// Evaluate left, then right, once each. Keep the checked operator span
+    /// and exact ordered join occurrence even when both rows match.
+    Compare {
+        left: Id,
+        right: Id,
+        comparison: Comparison,
+        operator_start: usize,
+        operator_end: usize,
+        join: &'a Join,
+    },
+    /// Evaluate the condition once and run only the selected arm. Both
+    /// committed joins retain the static effects of both arms.
+    If {
+        condition: Id,
+        yes: Id,
+        no: Id,
+        prefix: &'a Join,
         join: &'a Join,
     },
     /// One precedence level or inside-out run of prefix signs.

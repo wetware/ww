@@ -66,6 +66,9 @@ pub fn core_wat(
     limits: Limits,
 ) -> std::result::Result<String, Failure> {
     let ir = Program::build(analysis, work).map_err(Failure::Ir)?;
+    if let Some(site) = &ir.first_branch {
+        return Err(Failure::Ir(IrFailure::Unsupported(site.clone())));
+    }
     if let Some(site) = ir.first_pair {
         return Err(Failure::Ir(IrFailure::Unsupported(site.clone())));
     }
@@ -99,7 +102,9 @@ fn operands(kind: ValueKind, text_machine: bool) -> Option<usize> {
     match kind {
         ValueKind::Scalar(Scalar::Unit) => Some(0),
         ValueKind::Scalar(Scalar::Text) => Some(if text_machine { 2 } else { 0 }),
-        ValueKind::Scalar(Scalar::I32) | ValueKind::Byte | ValueKind::OptionByte => Some(1),
+        ValueKind::Scalar(Scalar::I32 | Scalar::Bool) | ValueKind::Byte | ValueKind::OptionByte => {
+            Some(1)
+        }
         ValueKind::Pair(_) => None,
     }
 }
@@ -145,7 +150,7 @@ impl Requirements {
 }
 
 fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
-    let text_machine = plan.text_calls;
+    let text_machine = plan.text_calls || plan.branching;
     charge(work, plan.ops.len())?;
     // One entry call and one success tag. An effectful entry supplies that
     // tag itself so the wrapper can forward failure unchanged.
@@ -239,6 +244,9 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
                 )),
                 1,
             ),
+            Action::CompareLeft(..) | Action::Compare(..) | Action::If(_) => {
+                return Err(invalid);
+            }
             Action::BeginRhs(_) => {
                 suspended_depth += 1;
                 logical_depth += 1;
@@ -325,7 +333,7 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         .scratch_bytes
         .checked_sub(bytes)
         .ok_or(ScratchLimit)?;
-    let text_machine = plan.text_calls;
+    let text_machine = plan.text_calls || plan.branching;
     let mut suspended = Vec::new();
     let mut folds = Vec::new();
     let mut need = Requirements::default();
