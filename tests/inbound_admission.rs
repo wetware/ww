@@ -75,7 +75,7 @@ impl Pair {
     async fn burst(&self, protocol: &StreamProtocol, count: usize) -> Vec<Stream> {
         let decided = || {
             let s = self.server.inbound_stats();
-            s.accepted + s.registration_full + s.aggregate_full + s.stale
+            s.accepted + s.registration_full + s.aggregate_full + s.reserved_full + s.stale
         };
         let target = decided() + count as u64;
         let streams = join_all((0..count).map(|_| {
@@ -214,6 +214,87 @@ async fn a_full_host_preserves_the_last_stream_of_each_registration() {
 }
 
 #[tokio::test]
+async fn only_the_current_reserved_registration_can_use_the_last_slot() {
+    let per_registration = ww::host::PENDING_PER_REGISTRATION;
+    let capacity = 2 * per_registration;
+    // As in the unreserved control, keep expiry outside the test timeout.
+    let limits =
+        Behaviour::with_reserved_inbound_slot(per_registration, capacity, Duration::from_secs(30));
+    over_memory(limits, |mut pair| async move {
+        let mut registrations = Vec::new();
+        let mut clients = Vec::new();
+        for i in 0..capacity - 1 {
+            let name = rpc::stream_protocol(&format!("service{i}")).unwrap();
+            registrations.push(pair.server.accept(name.clone()).unwrap());
+            clients.extend(pair.burst(&name, 1).await);
+        }
+
+        // Even a native caller using the exact protocol gets no privilege
+        // from the name. The reservation persists across listener gaps.
+        let terminal = StreamProtocol::new(rpc::user_terminal::PROTOCOL);
+        let ordinary = pair.server.accept(terminal.clone()).unwrap();
+        let _refused = pair.burst(&terminal, 1).await;
+        let s = pair.server.inbound_stats();
+        assert_eq!((s.pending, s.reserved_pending, s.reserved_full), (95, 0, 1));
+        drop(ordinary);
+
+        let owner = pair.server.accept_reserved(terminal.clone()).unwrap();
+        let app = rpc::vat_protocol("terminal").unwrap();
+        assert!(pair.server.accept_reserved(app.clone()).is_err());
+        let _app = pair.server.accept(app.clone()).unwrap();
+        let _old = pair.burst(&terminal, 1).await;
+        let _full = pair.burst(&app, 1).await;
+        let s = pair.server.inbound_stats();
+        assert_eq!(
+            (s.pending, s.reserved_pending, s.aggregate_full),
+            (96, 1, 1)
+        );
+        drop(owner);
+        let _gap = pair.burst(&app, 1).await;
+        let s = pair.server.inbound_stats();
+        assert_eq!((s.pending, s.reserved_pending, s.reserved_full), (95, 0, 2));
+        let mut successor = pair.server.accept_reserved(terminal.clone()).unwrap();
+        pair.exchange(&terminal, &mut successor).await;
+        drop(registrations);
+        let s = pair.server.inbound_stats();
+        assert_eq!((s.pending, s.reserved_pending, s.evicted), (0, 0, 0));
+        assert_eq!((s.accepted, s.closed, s.delivered), (97, 96, 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn displacement_preserves_reserved_and_ordinary_progress() {
+    let limits = Behaviour::with_reserved_inbound_slot(3, 4, Duration::from_secs(30));
+    over_memory(limits, |mut pair| async move {
+        let service = rpc::vat_protocol("busy").unwrap();
+        let busy = pair.server.accept(service.clone()).unwrap();
+        let probe = rpc::stream_protocol("probe").unwrap();
+        let mut other = pair.server.accept(probe.clone()).unwrap();
+        let terminal = StreamProtocol::new(rpc::user_terminal::PROTOCOL);
+        let mut owner = pair.server.accept_reserved(terminal.clone()).unwrap();
+        let _ordinary = pair.burst(&service, 3).await;
+        pair.exchange(&probe, &mut other).await;
+        let s = pair.server.inbound_stats();
+        assert_eq!((s.pending, s.evicted, s.reserved_full), (2, 1, 0));
+
+        // Both registrations reach depth two. A new probe takes one
+        // excess slot from the reserved listener, whose tail is newest.
+        let _reserved = pair.burst(&terminal, 2).await;
+        assert_eq!(pair.server.inbound_stats().reserved_pending, 2);
+        let _probe = pair.burst(&probe, 1).await;
+        let s = pair.server.inbound_stats();
+        assert_eq!((s.pending, s.reserved_pending, s.evicted), (4, 1, 2));
+        owner.next().await.unwrap();
+        drop((busy, other));
+        let s = pair.server.inbound_stats();
+        assert_eq!((s.pending, s.reserved_pending), (0, 0));
+        assert_eq!(s.accepted, s.closed + s.delivered + s.evicted);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn idle_queue_expires_without_another_arrival_or_listener_poll() {
     let limits = Behaviour::with_inbound_limits(1, 1, Duration::from_millis(100));
     over_memory(limits, |mut pair| async move {
@@ -314,7 +395,8 @@ async fn epoch_retirement_wins_over_ready_backlogs_for_all_listener_types() {
         for protocol in &protocols {
             clients.extend(pair.burst(protocol, 2).await);
         }
-        assert_eq!(pair.server.inbound_stats().pending, 8);
+        let s = pair.server.inbound_stats();
+        assert_eq!((s.pending, s.reserved_pending), (8, 2));
         epoch.send_modify(|e| e.seq += 1);
         listeners
             .run_until(async {
@@ -325,6 +407,7 @@ async fn epoch_retirement_wins_over_ready_backlogs_for_all_listener_types() {
             })
             .await;
         let s = pair.server.inbound_stats();
+        assert_eq!(s.reserved_pending, 0);
         assert_eq!((s.closed, s.delivered, s.expired), (8, 0, 0));
         for protocol in protocols {
             let mut replacement = pair.server.accept(protocol.clone()).unwrap();

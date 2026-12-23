@@ -19,6 +19,8 @@ use crate::{AlreadyRegistered, queue::lock};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InboundStats {
     pub pending: usize,
+    /// Entries belonging to the reserved registration, included in pending.
+    pub reserved_pending: usize,
     pub high_water: usize,
     /// Longest queue residence among streams delivered to listeners.
     pub max_wait: Duration,
@@ -29,6 +31,8 @@ pub struct InboundStats {
     pub closed: u64,
     pub registration_full: u64,
     pub aggregate_full: u64,
+    /// Ordinary arrivals refused to keep the last slot available.
+    pub reserved_full: u64,
     pub stale: u64,
 }
 
@@ -48,6 +52,7 @@ struct Pending {
 #[derive(Default)]
 struct Registry {
     registrations: HashMap<StreamProtocol, Registration>,
+    reserved_id: Option<u64>,
     last_id: u64,
     stopped: bool,
     // One bounded, arrival-ordered list. Scans are bounded by pending
@@ -59,6 +64,14 @@ struct Registry {
 }
 
 impl Registry {
+    fn depth(&self, id: u64) -> usize {
+        self.pending.iter().filter(|p| p.id == id).count()
+    }
+
+    fn reserved_pending(&self) -> usize {
+        self.reserved_id.map_or(0, |id| self.depth(id))
+    }
+
     /// Transfer one slot only when doing so strictly reduces the difference
     /// in depths. Never displace a sole entry, or shuffle equal contenders.
     fn displace_tail(&mut self, incoming: usize) -> Option<Pending> {
@@ -98,23 +111,30 @@ pub(crate) struct Inbound {
     registry: Mutex<Registry>,
     per_registration: usize,
     aggregate: usize,
+    reserve_slot: bool,
     max_age: Duration,
     timer: AtomicWaker,
 }
 
 impl Default for Inbound {
     fn default() -> Self {
-        Self::new(1, usize::MAX, Duration::MAX)
+        Self::new(1, usize::MAX, Duration::MAX, false)
     }
 }
 
 impl Inbound {
-    pub(crate) fn new(per_registration: usize, aggregate: usize, max_age: Duration) -> Self {
+    pub(crate) fn new(
+        per_registration: usize,
+        aggregate: usize,
+        max_age: Duration,
+        reserve_slot: bool,
+    ) -> Self {
         assert!(per_registration > 0 && aggregate > 0 && !max_age.is_zero());
         Self {
             registry: Mutex::default(),
             per_registration,
             aggregate,
+            reserve_slot,
             max_age,
             timer: AtomicWaker::new(),
         }
@@ -124,6 +144,7 @@ impl Inbound {
         let state = lock(&self.registry);
         InboundStats {
             pending: state.pending.len(),
+            reserved_pending: state.reserved_pending(),
             ..state.stats
         }
     }
@@ -131,9 +152,13 @@ impl Inbound {
     pub(crate) fn accept(
         self: &Arc<Self>,
         protocol: StreamProtocol,
+        reserved: bool,
     ) -> Result<IncomingStreams, AlreadyRegistered> {
         let mut state = lock(&self.registry);
-        if state.stopped || state.registrations.contains_key(&protocol) {
+        if state.stopped
+            || state.registrations.contains_key(&protocol)
+            || (reserved && state.reserved_id.is_some())
+        {
             return Err(AlreadyRegistered);
         }
         let id = state
@@ -141,6 +166,9 @@ impl Inbound {
             .checked_add(1)
             .expect("registration id exhausted");
         state.last_id = id;
+        if reserved {
+            state.reserved_id = Some(id);
+        }
         let ready = Arc::new(AtomicWaker::new());
         state.registrations.insert(
             protocol.clone(),
@@ -187,14 +215,25 @@ impl Inbound {
         let ready = registration.ready.clone();
         let arrived = Instant::now();
         expired = state.expire(arrived, self.max_age);
-        let depth = state.pending.iter().filter(|p| p.id == id).count();
+        let depth = state.depth(id);
         if depth >= self.per_registration {
             state.stats.registration_full += 1;
             return;
         }
-        let displaced = if state.pending.len() == self.aggregate {
+        // Hold the final slot even between reserved registrations. Once the
+        // reserved queue has work, the ordinary displacement rule protects
+        // its last entry and allows its excess to compete on equal terms.
+        let held_back = self.reserve_slot
+            && state.pending.len() == self.aggregate - 1
+            && state.reserved_id != Some(id)
+            && state.reserved_pending() == 0;
+        let displaced = if held_back || state.pending.len() == self.aggregate {
             let Some(tail) = state.displace_tail(depth) else {
-                state.stats.aggregate_full += 1;
+                if held_back {
+                    state.stats.reserved_full += 1;
+                } else {
+                    state.stats.aggregate_full += 1;
+                }
                 return;
             };
             Some(tail)
@@ -228,6 +267,7 @@ impl Inbound {
     pub(crate) fn shutdown(&self) {
         let mut state = lock(&self.registry);
         state.stopped = true;
+        state.reserved_id = None;
         let registrations = mem::take(&mut state.registrations);
         let retired = mem::take(&mut state.pending);
         state.stats.closed += retired.len() as u64;
@@ -304,6 +344,9 @@ impl Drop for IncomingStreams {
     fn drop(&mut self) {
         let mut state = lock(&self.inbound.registry);
         state.registrations.remove(&self.protocol);
+        if state.reserved_id == Some(self.id) {
+            state.reserved_id = None;
+        }
         let retired = state.discard(|p| p.id == self.id);
         drop(state);
         drop(retired);

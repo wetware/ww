@@ -10,6 +10,7 @@ use ww::services::{SwarmService, SwarmServiceParams};
 mod cli;
 
 const BURST: usize = 48;
+const APPLICATION_PENDING: usize = 2 * ww::host::PENDING_PER_REGISTRATION - 1;
 // Keep this independent of the pending application stream bound.
 const PENDING_CONNECTIONS: usize = 16;
 
@@ -75,7 +76,9 @@ async fn run_host(listen: &'static str, contention: bool) -> Result<()> {
 
         let mut dial_errors = 0;
         if contention {
-            contend(&host, peer, &address).await?;
+            ensure!(rpc::inbound_connection_budget().capacity() == rpc::DEFAULT_MAX_INBOUND_CONNECTIONS,
+                "contention qualification requires the default live connection ceiling");
+            timeout(Duration::from_secs(30), contend(&host, peer, &address)).await??;
         } else {
             for (schedule, n) in [
                 (Schedule::Staged, BURST),
@@ -104,7 +107,7 @@ async fn run_host(listen: &'static str, contention: bool) -> Result<()> {
             if code == rpc::observability::EventCode::InboundConnectionLimited as u64 {
                 ensure!(fields["capacity"] == PENDING_CONNECTIONS);
                 limited += fields["count"].as_u64().context("missing count")?;
-            } else if (116..=120).contains(&code) || code == 122 {
+            } else if (116..=120).contains(&code) || code == 122 || code == 123 {
                 *discarded.entry(code).or_insert(0) += fields["count"].as_u64().context("missing count")?;
             }
         }
@@ -122,6 +125,7 @@ async fn run_host(listen: &'static str, contention: bool) -> Result<()> {
             (119, totals.closed),
             (120, totals.stale),
             (122, totals.evicted),
+            (123, totals.reserved_full),
         ] {
             ensure!(discarded.get(&code).copied().unwrap_or(0) == count,
                 "event {code} disagrees with Host counters: {discarded:?} {totals:?}");
@@ -129,8 +133,9 @@ async fn run_host(listen: &'static str, contention: bool) -> Result<()> {
         if contention {
             return Ok(());
         }
-        let share = 2 * ww::host::PENDING_PER_REGISTRATION as u64 / 3;
-        ensure!(discarded == [(116, 1), (117, 1), (118, share), (119, 2 * share), (122, share)].into(), "{discarded:?}");
+        let share = (APPLICATION_PENDING / 3) as u64;
+        let remaining = (APPLICATION_PENDING as u64 - share) / 2;
+        ensure!(discarded == [(116, 1), (118, remaining), (119, remaining + share), (122, share), (123, 2)].into(), "{discarded:?}");
         Ok(())
     }).await
 }
@@ -233,6 +238,7 @@ async fn burst(
     ensure!(
         after.registration_full == before.registration_full
             && after.aggregate_full == before.aggregate_full
+            && after.reserved_full == before.reserved_full
     );
     ensure!(
         after.closed == before.closed
@@ -306,38 +312,51 @@ async fn stalled_sibling(host: &Host, peer: PeerId, clients: &mut [Control]) -> 
     ensure!(after.delivered == before.delivered + 1);
     let _ = rpc.shutdown_and_join().await?;
 
-    // A second unpolled service can consume the remaining Host capacity.
+    // A second stalled service can consume only the remaining ordinary slots.
     // Send payloads while both registrations hold transport resources.
     let second = rpc::vat_protocol("slow")?;
     let _slow = host.control.clone().accept(second.clone())?;
     let start = Instant::now();
-    let mut second_queue =
-        try_join_all(clients.iter().cycle().take(LIMIT).cloned().map(|mut c| {
-            let second = second.clone();
-            async move {
-                let mut stream = c.open_stream(peer, second).await?;
-                stream.write_all(&[1; 16 * 1024]).await?;
-                stream.flush().await?;
-                anyhow::Ok(stream)
-            }
-        }))
-        .await?;
-    while host.control.inbound_stats().pending < 2 * LIMIT {
+    let mut second_queue = try_join_all(
+        clients
+            .iter()
+            .take(APPLICATION_PENDING - LIMIT)
+            .cloned()
+            .map(|mut c| {
+                let second = second.clone();
+                async move {
+                    let mut stream = c.open_stream(peer, second).await?;
+                    stream.write_all(&[1; 16 * 1024]).await?;
+                    stream.flush().await?;
+                    anyhow::Ok(stream)
+                }
+            }),
+    )
+    .await?;
+    // Only the 47 admitted streams carry payloads. A refused negotiation
+    // can close before the client writes its first byte.
+    while host.control.inbound_stats().pending < APPLICATION_PENDING {
         ensure!(host.control.inbound_stats().expired == before.expired);
         tokio::task::yield_now().await;
     }
+    let _excess = clients[0].open_stream(peer, second).await;
+    while host.control.inbound_stats().reserved_full == before.reserved_full {
+        ensure!(host.control.inbound_stats().expired == before.expired);
+        tokio::task::yield_now().await;
+    }
+    ensure!(host.control.inbound_stats().pending == APPLICATION_PENDING);
     let third = rpc::stream_protocol("other")?;
     let other = host.control.clone().accept(third.clone())?;
-    // A third stalled listener takes one third of the slots. Once the
-    // depths equalize, an additional arrival cannot displace another tail.
-    let share = 2 * LIMIT / 3;
+    // The depths settle at 32, 32, 31. No remaining difference exceeds one.
+    let share = APPLICATION_PENDING / 3;
+    let remaining = (APPLICATION_PENDING - share) / 2;
     let _third_queue = try_join_all(clients.iter().take(share).cloned().map(|mut c| {
         let third = third.clone();
         async move { c.open_stream(peer, third).await }
     }))
     .await?;
     let _full = clients[0].open_stream(peer, third).await;
-    while host.control.inbound_stats().aggregate_full == before.aggregate_full {
+    while host.control.inbound_stats().reserved_full < before.reserved_full + 2 {
         ensure!(host.control.inbound_stats().expired == before.expired);
         tokio::task::yield_now().await;
     }
@@ -348,7 +367,10 @@ async fn stalled_sibling(host: &Host, peer: PeerId, clients: &mut [Control]) -> 
     );
     drop((stalled, other));
     let drained = host.control.inbound_stats();
-    ensure!(drained.pending == share && drained.closed == before.closed + 2 * share as u64);
+    ensure!(
+        drained.pending == remaining
+            && drained.closed == before.closed + (remaining + share) as u64
+    );
     ensure!(drained.evicted == before.evicted + share as u64);
     drop((queued, overflow));
 
@@ -369,8 +391,66 @@ async fn stalled_sibling(host: &Host, peer: PeerId, clients: &mut [Control]) -> 
         "expiry elapsed_ms={} cumulative={end:?}",
         start.elapsed().as_millis()
     );
-    ensure!(end.pending == 0 && end.expired == before.expired + share as u64);
+    ensure!(end.pending == 0 && end.expired == before.expired + remaining as u64);
     ensure!(end.accepted == end.delivered + end.expired + end.closed + end.evicted);
+    Ok(())
+}
+
+// Publish a real raw VAT through the same root graft and NetworkState as PID0.
+// Its name deliberately resembles the user Terminal.
+async fn fill_applications(
+    host: &Host,
+    peer: PeerId,
+    clients: &[Control],
+) -> Result<Vec<libp2p::Stream>> {
+    struct UnusedRuntime;
+    impl runtime::Server for UnusedRuntime {}
+    let builder = rpc::graft::RootMembraneBuilder::new(
+        host.network.clone(),
+        mpsc::channel(1).0,
+        None,
+        host.control.clone(),
+        rpc::http_client::HttpDialGrants::default(),
+        capnp_rpc::new_client(UnusedRuntime),
+    );
+    let root: membrane::Client = capnp_rpc::new_client(authority::MembraneServer::new(
+        host.epoch.subscribe(),
+        builder,
+    ));
+    let graft = root.graft_request().send().promise.await?;
+    let listener = graft.get()?.get_network()?.get_vat().get_listener()?;
+    let mut serve = listener.serve_raw_request();
+    serve.get().set_protocol("terminal");
+    let app = authority::membrane_client(host.epoch.subscribe(), b"ordinary");
+    serve.get().init_cap().set_as_capability(app.client.hook);
+    serve.send().promise.await?;
+
+    let protocol = rpc::vat_protocol("terminal")?;
+    let n = rpc::DEFAULT_MAX_INBOUND_CONNECTIONS - 2;
+    let mut held = Vec::new();
+    for mut c in clients.iter().cycle().take(n).cloned() {
+        held.push(c.open_stream(peer, protocol.clone()).await?);
+    }
+    wait_usage(host, (n, n)).await?;
+    let mut excess = clients[0].clone().open_stream(peer, protocol).await?;
+    ensure!(!matches!(excess.read(&mut [0]).await, Ok(1)));
+    ensure!(host.network.vat_usage() == (n, n));
+    Ok(held)
+}
+
+async fn wait_usage(host: &Host, expected: (usize, usize)) -> Result<()> {
+    timeout(cli::SETUP_TIMEOUT, async {
+        while host.network.vat_usage() != expected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "VAT usage {:?}, expected {expected:?}",
+            host.network.vat_usage()
+        )
+    })?;
     Ok(())
 }
 
@@ -398,6 +478,21 @@ async fn contend(host: &Host, peer: PeerId, address: &Multiaddr) -> Result<()> {
         tasks.spawn_local(async move { while client.next().await.is_some() {} });
     }
 
+    let applications = fill_applications(host, peer, &clients).await?;
+    let n = applications.len();
+    let (owner, terminal) = connect(&mut clients[0], peer).await?;
+    let session = policy_client::try_login(&terminal, peer, 5)
+        .await?
+        .map_err(|status| anyhow::anyhow!("first Terminal login: {status:?}"))?;
+    let leaf = policy_client::open(&session, false, &peer.to_bytes()).await?;
+    ensure!(policy_client::read(&leaf).await? == 7);
+    wait_usage(host, (n, n + 1)).await?;
+    // A removed credential can enter the second slot but cannot get a grant.
+    let (mut denied, terminal) = connect(&mut clients[1], peer).await?;
+    check_decision(policy_client::try_login(&terminal, peer, 3).await?, peer, 3).await?;
+    let _ = denied.shutdown_and_join().await?;
+    wait_usage(host, (n, n + 1)).await?;
+    let initial = server.inbound_stats();
     let start = Instant::now();
     let mut times = Vec::new();
     let mut held = std::collections::VecDeque::new();
@@ -406,7 +501,7 @@ async fn contend(host: &Host, peer: PeerId, address: &Multiaddr) -> Result<()> {
     while start.elapsed() < Duration::from_millis(3300) {
         let before = server.inbound_stats();
         let outcomes = |s: libp2p_stream::InboundStats| {
-            s.accepted + s.registration_full + s.aggregate_full + s.stale
+            s.accepted + s.registration_full + s.aggregate_full + s.reserved_full + s.stale
         };
         let offers = clients
             .iter()
@@ -432,7 +527,7 @@ async fn contend(host: &Host, peer: PeerId, address: &Multiaddr) -> Result<()> {
             tokio::task::yield_now().await;
         }
         let filled = server.inbound_stats();
-        full += usize::from(filled.pending == 2 * LIMIT);
+        full += usize::from(filled.pending == APPLICATION_PENDING);
         let mut probe = clients[0].clone();
         let mut user = clients[1].clone();
         let sent = Instant::now();
@@ -448,6 +543,7 @@ async fn contend(host: &Host, peer: PeerId, address: &Multiaddr) -> Result<()> {
                 let (mut driver, terminal) = connect(&mut user, peer).await?;
                 let login = policy_client::try_login(&terminal, peer, 6).await?;
                 check_decision(login, peer, 6).await?;
+                ensure!(host.network.vat_usage() == (n, n + 2));
                 let _ = driver.shutdown_and_join().await?;
                 anyhow::Ok(())
             }
@@ -455,6 +551,7 @@ async fn contend(host: &Host, peer: PeerId, address: &Multiaddr) -> Result<()> {
         ack.context("raw service lost progress")?;
         login.context("Terminal lost progress")?;
         times.push(sent.elapsed().as_micros());
+        wait_usage(host, (n, n + 1)).await?;
         rounds += 1;
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
@@ -464,8 +561,30 @@ async fn contend(host: &Host, peer: PeerId, address: &Multiaddr) -> Result<()> {
     let end = server.inbound_stats();
     println!("cleanup={end:?}");
     ensure!(full > 1 && end.evicted > 0 && end.expired > 0);
-    ensure!(end.pending == 0 && end.delivered == 2 * rounds);
+    ensure!(end.pending == 0 && end.delivered - initial.delivered == 2 * rounds);
     ensure!(end.accepted == end.delivered + end.expired + end.closed + end.evicted);
+    ensure!(policy_client::read(&leaf).await? == 7);
+    // Advance before disconnecting any of the held clients. Authority must
+    // retire immediately. The raw drivers still own their live charges.
+    host.epoch.send_modify(|epoch| epoch.seq += 1);
+    ensure!(!host.gate.is_ready());
+    ensure!(policy_client::read(&leaf).await.is_err());
+    let _ = owner.await?;
+    wait_usage(host, (n, n)).await?;
+    // Observe both registrations becoming available before Swarm shutdown.
+    while server.accept(rpc::vat_protocol("terminal")?).is_err() {
+        tokio::task::yield_now().await;
+    }
+    let successor =
+        server.accept_reserved(libp2p::StreamProtocol::new(rpc::user_terminal::PROTOCOL))?;
+    drop(successor);
+    drop(applications);
+    wait_usage(host, (0, 0)).await?;
+    println!(
+        "ordinary={n} peak_live={} final_usage={:?}",
+        n + 2,
+        host.network.vat_usage()
+    );
     tasks.shutdown().await;
     Ok(())
 }

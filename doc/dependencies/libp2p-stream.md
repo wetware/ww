@@ -10,8 +10,9 @@ source. To obtain its exact Git tree ID, run
 
 The outbound withdrawal baseline is
 `14f8c83a3af92c42c50c4d8c6714a66c0e0ea35e`, vendor tree
-`49c1a1ff55e11a46448d29e5e21b9759d94acbc6`. The inbound admission patch
-produces vendor tree `a5c93c3c354ee372b28624f537a4dbcf5e7e822b`.
+`49c1a1ff55e11a46448d29e5e21b9759d94acbc6`. Checkpoint 1 used vendor
+tree `a5c93c3c354ee372b28624f537a4dbcf5e7e822b`. The reserved registration
+patch produces vendor tree `27e98c3c05baf5a9ff2555b592970c9d6cf0466c`.
 
 The source distribution is the crates.io package `libp2p-stream 0.5.0-alpha`,
 archive SHA-256 `f601608210b097bfd4433de5fd262fdfddc89b70ebdb00fb7f2f10c2f5ffb677`.
@@ -39,12 +40,13 @@ requests. The Swarm retains any upgrade that the handler has already emitted.
 ## Inbound admission
 
 [Host policy](../../src/host/streams.rs) selects
-`Behaviour::with_inbound_limits` for raw streams, both VAT modes and the
+`Behaviour::with_reserved_inbound_slot` for raw streams, both VAT modes and the
 user Terminal. The provisional limits are **48 per registration, 96 per
 Host and 250 ms pending**. The [original synchronized workload](../../tests/fixtures/policy-cell/recovery.md#qualification-findings-at-28307d43)
 lost 45 of 48 streams. A 16-slot variant still lost 27 on shared-executor
 TCP. A listener can now absorb the entire measured burst even when no
-dequeue interleaves. A second listener can absorb an equal burst.
+dequeue interleaves. Two ordinary listeners can hold 95 streams together.
+The user Terminal and one ordinary listener can each hold 48.
 
 Across three local [qualification trials](../../tests/fixtures/policy-cell/admission.md),
 the longest successful queue wait was 16.32 ms. A subsequent staged TCP
@@ -54,7 +56,7 @@ grant. Only the former needs to fit the pending deadline.
 
 ### Contention at the Host limit
 
-Two stalled listeners can refill every slot before another service runs,
+Two stalled listeners can refill every ordinary slot before another service runs,
 even across successive expirations. When the Host queue is full, an
 arrival can displace the newest entry of a longest queue if that queue
 has at least two more entries than the arriving registration. Among ties
@@ -62,14 +64,48 @@ the newest tail loses its slot. The registry replaces the entry under
 the same lock and drops the displaced stream after releasing the lock.
 The per-registration limit still applies first.
 
-For example, depths of 48, 48 and 0 can become 48, 47 and 1. Continued
-offers to the third listener can bring the depths to 32 each. No transfer
-can swap two depths that differ by one or remove a registration's only
-stream. This avoids cycling slots between equally backlogged services.
-A full queue with one stream on each of 96 registrations rejects a new
-registration's first arrival until a slot opens. The rule treats Terminal
-like any other registration. It assigns no tenant quotas or live RPC
-permits.
+With no pending Terminal stream, 95 ordinary streams trigger the same
+displacement rule. Two queues at depths 48 and 47 can yield slots to a
+third until the depths reach 32, 32 and 31. No service can displace the
+last stream of another service. At 95 ordinary singleton queues, another
+ordinary arrival is refused. The Host can still admit the first
+Terminal stream. When the Terminal holds more than one entry, excess
+entries compete under the same rule as ordinary entries.
+
+### User Terminal reservation
+
+The Host sets aside one pending slot throughout the Swarm lifetime.
+[`NetworkState::bind_user_terminal`](../../crates/rpc/src/user_terminal.rs)
+calls `Control::accept_reserved`. The registry marks exactly one live
+registration ID. A service name, signing domain or peer cannot select
+this operation. Raw listeners and both named VAT modes use ordinary
+`Control::accept`, including services named `terminal` and `command`.
+Dropping the protected registration clears its ID and queued entries.
+The slot remains protected across gaps between generations.
+
+The [live VAT budget](../../crates/rpc/src/connection_budget.rs) belongs
+to the Host's shared `NetworkState`. For an aggregate ceiling `C` from
+`WW_MAX_INBOUND_RPC_CONNECTIONS` (default 64), protect `min(2, C - 1)`
+permits. With two permits, applications can hold one. The
+Terminal can still use both if there are no active application VATs. At one permit ordinary service remains possible
+but binding a user Terminal fails before readiness.
+
+Both named VAT modes acquire an application permit first and then an
+aggregate permit. Aggregate refusal releases the application permit.
+The user Terminal can acquire any free aggregate permit. Both checks
+are nonblocking. [ManagedRpc](../../crates/rpc/src/managed_rpc.rs) owns
+the charges through driver teardown, including when a supervisor is
+cancelled. Replacing a generation cannot reset either budget. A stale
+application session can retain capacity until teardown even though its
+authority has already expired. Standalone embedded VAT listeners retain
+their own budgets. Raw byte streams use separate live limits.
+
+The reservations protect admission against application load. Existing
+Terminal clients can exhaust the protected capacity before a caller
+presents credentials. The Host still checks readiness, epoch, proof,
+deadlines and policy. A fresh dial still needs transport capacity
+(16 pending and 64 established connections per direction).
+No request is retried or replayed.
 
 ### Lifecycle
 
@@ -145,7 +181,7 @@ On each upgrade, verify that the Swarm captures `InboundOpenInfo` with
 the advertised protocols and returns it unchanged on negotiation.
 
 Remove the inbound patch when upstream provides equivalent bounded
-handoff, service isolation, registration identity, idle expiry, accounting
+handoff, service isolation, protected registration identity, idle expiry, accounting
 and cleanup.
 Rerun the [memory, TCP and QUIC regressions](../../tests/fixtures/policy-cell/README.md#inbound-admission)
 and the vendored handler race tests. A larger upstream channel alone

@@ -275,6 +275,13 @@ jobs:
           std/kernel -> target
           std/status -> target
 
+    # The cache retains system as a dependency of these standalone workspaces.
+    # A restored build-script timestamp can be newer than the checked-out schema.
+    - name: Invalidate restored system bindings
+      run: |
+        cargo clean --locked -p system --manifest-path std/kernel/Cargo.toml
+        cargo clean --locked -p system --manifest-path std/status/Cargo.toml
+
     - name: Run standalone standard-library tests
       run: |
         cargo test --locked --manifest-path crates/wagi-guest/Cargo.toml

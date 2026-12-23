@@ -174,6 +174,10 @@ fn report_admission(previous: InboundStats, current: InboundStats) {
         (StreamClosed, current.closed - previous.closed),
         (StreamStale, current.stale - previous.stale),
         (StreamEvicted, current.evicted - previous.evicted),
+        (
+            StreamReservedFull,
+            current.reserved_full - previous.reserved_full,
+        ),
     ] {
         if count > 0 {
             tracing::warn!(target: "ww::host", event_code = code as u16, count);
@@ -183,6 +187,7 @@ fn report_admission(previous: InboundStats, current: InboundStats) {
         tracing::debug!(target: "ww::host",
             event_code = StreamActivity as u16,
             pending = current.pending,
+            terminal_pending = current.reserved_pending,
             high_water = current.high_water,
             max_wait_us = current.max_wait.as_micros() as u64,
             accepted = current.accepted - previous.accepted,
@@ -239,6 +244,9 @@ fn numeric(name: &str) -> bool {
             | "retry_ms"
             | "capacity"
             | "active"
+            | "application_active"
+            | "application_capacity"
+            | "terminal_pending"
             | "owner_id"
             | "cell_id"
             | "rpc_id"
@@ -725,6 +733,8 @@ mod tests {
             closed: 3,
             evicted: 1,
             registration_full: 21,
+            reserved_full: 4,
+            reserved_pending: 1,
             aggregate_full: 2,
             stale: 5,
         };
@@ -732,13 +742,20 @@ mod tests {
         report_admission(current, current);
         tracing::warn!(event_code = EventCode::RpcRejected as u16);
         tracing::warn!(event_code = EventCode::RpcProofOverloaded as u16);
+        tracing::warn!(
+            event_code = EventCode::RpcApplicationFull as u16,
+            application_active = 62,
+            application_capacity = 62,
+            active = 63,
+            capacity = 64
+        );
 
         let events: Vec<Value> = std::fs::read_to_string(output.path())
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
             .collect();
-        assert_eq!(events.len(), 11, "{events:?}");
+        assert_eq!(events.len(), 13, "{events:?}");
         assert_eq!(events[0]["capacity"], 16);
         assert_eq!(events[1]["capacity"], 64);
         for (event, (reason, count)) in events.iter().zip([
@@ -750,18 +767,25 @@ mod tests {
             ("pending_closed", 3),
             ("registration_closed", 5),
             ("pending_evicted", 1),
+            ("application_pending_full", 4),
         ]) {
             assert_eq!(event["reason"], reason);
             assert_eq!(event["count"], count);
         }
-        assert_eq!(events[8]["reason"], "queue_activity");
-        assert_eq!(events[8]["pending"], 2);
-        assert_eq!(events[8]["high_water"], 10);
-        assert_eq!(events[8]["max_wait_us"], 450);
-        assert_eq!(events[8]["accepted"], 10);
-        assert_eq!(events[8]["delivered"], 1);
-        assert_eq!(events[9]["reason"], "connection_budget_exhausted");
-        assert_eq!(events[10]["reason"], "proof_capacity_exhausted");
+        assert_eq!(events[9]["reason"], "queue_activity");
+        assert_eq!(events[9]["pending"], 2);
+        assert_eq!(events[9]["terminal_pending"], 1);
+        assert_eq!(events[9]["high_water"], 10);
+        assert_eq!(events[9]["max_wait_us"], 450);
+        assert_eq!(events[9]["accepted"], 10);
+        assert_eq!(events[9]["delivered"], 1);
+        assert_eq!(events[10]["reason"], "connection_budget_exhausted");
+        assert_eq!(events[11]["reason"], "proof_capacity_exhausted");
+        assert_eq!(events[12]["reason"], "application_vat_full");
+        assert_eq!(events[12]["application_active"], 62);
+        assert_eq!(events[12]["application_capacity"], 62);
+        assert_eq!(events[12]["active"], 63);
+        assert_eq!(events[12]["capacity"], 64);
     }
 
     #[test]

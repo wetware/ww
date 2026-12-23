@@ -42,6 +42,11 @@ impl PreparedKernel {
         self.file.source_file()
     }
 
+    /// Verified in the same effective root as this kernel, before activation.
+    pub fn bin_directory(&self) -> Option<Cid> {
+        self.file.bin_directory()
+    }
+
     pub(crate) fn auth_required(&self) -> bool {
         self.file.auth_required()
     }

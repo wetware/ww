@@ -292,6 +292,18 @@ verify_needs(fast_jobs, 'test', checks)
 require(set(fast_jobs) == set(checks.split()) | {'test', 'changes', 'pages'}, 'unexpected job in fast tier')
 for check in checks.split():
     require('\n    if:' not in fast_jobs[check], f'fast check may be skipped: {check}')
+stdlib_steps = re.split(r'^    - ', fast_jobs['test-stdlib'], flags=re.M)[1:]
+cache_step, clean_step, test_step = stdlib_steps[-3:]
+require(cache_step.startswith('uses: Swatinem/rust-cache@'), 'stdlib cache must precede invalidation')
+require(clean_step.startswith('name: Invalidate restored system bindings\n'), 'stdlib must invalidate restored bindings')
+require(not re.search(r'^      (if|continue-on-error|working-directory):', clean_step, re.M),
+        'stdlib invalidation must run from the repository root and fail the job, including on release dispatch')
+require(run_block(clean_step).splitlines() == [
+    f'cargo clean --locked -p system --manifest-path std/{package}/Cargo.toml'
+    for package in ('kernel', 'status')
+], 'stdlib invalidation must only clean system in both standalone targets')
+require(test_step.startswith('name: Run standalone standard-library tests\n'), 'stdlib tests must follow invalidation')
+
 verify_needs(fast_jobs, 'fast-p3', 'lockfiles')
 # The dispatch caller executes both suites in the required WASM producer.
 # On PRs and pushes the fast job must execute both in order, on one runner.
