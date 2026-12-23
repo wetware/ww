@@ -163,6 +163,25 @@ fn retained_session_evaluates_42_before_and_after_rejection() {
 }
 
 #[test]
+fn string_diagnostics_do_not_extend_scalar_admission() {
+    let mut d = Driver::new();
+    d.succeeds("let double x = x * 2", Scalar::Function);
+    let mismatch = d.run(r#"double "21""#);
+    assert_eq!(mismatch.outcome, Outcome::Rejected);
+    assert_eq!(
+        d.client.take_display().unwrap().text,
+        "revision 2, bytes 7..11: expected i32, found string"
+    );
+    let shadow = d.run(r#"let double = "other""#);
+    assert_eq!(shadow.outcome, Outcome::Rejected);
+    assert!(matches!(
+        shadow.result,
+        Err(EvalError::Admission(AdmissionFailure::Unsupported(_)))
+    ));
+    d.succeeds("double 21", Scalar::I32(42));
+}
+
+#[test]
 fn bootstrap_interrupt_matches_only_one_pending_action_and_preserves_stream_order() {
     let mut d = Driver::new();
     d.succeeds("let x = 21", Scalar::I32(21));
