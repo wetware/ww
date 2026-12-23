@@ -1,0 +1,4 @@
+let repeated entry =
+  let (_, n) = entry in
+  n > 1
+let names = totals | Map::entries | List::filter repeated | List::map Pair::first | List::sort_by (func path -> path)

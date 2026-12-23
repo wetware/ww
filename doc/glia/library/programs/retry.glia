@@ -1,0 +1,17 @@
+let current pending id attempt_no !pure =
+  match Map::get id pending {
+    case None -> false
+    case Some expected -> expected == attempt_no
+  }
+let waiting = {"2": 1}
+let retrying = waiting | Map::insert "2" 2
+let accept state reply =
+  let (pending, total) = state in
+  let (key, payload) = reply in
+  let (generation, outgoing) = payload in
+  if current pending key generation then
+    (pending | Map::remove key, total + List::length outgoing)
+  else state
+let old = ("2", (1, ["/docs", "/"]))
+let fresh = ("2", (2, ["/docs", "/"]))
+let result = List::fold accept (retrying, 6) [old, fresh, old, fresh]

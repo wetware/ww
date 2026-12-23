@@ -1,0 +1,5 @@
+let increment counts path = counts | Map::update path bump
+let once = increment {} "/docs"
+let twice_seen = increment once "/docs"
+let totals = paths | List::fold increment {}
+let revised = increment totals "/contact"

@@ -1,0 +1,4 @@
+let wc_space scalar =
+  scalar == 9 || scalar == 10 || scalar == 12 || scalar == 13 || scalar == 32
+let main () =
+  stdin | Text::words wc_space | Stream::count | Int::to_string | IO::println stdout

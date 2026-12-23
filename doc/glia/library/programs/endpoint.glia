@@ -1,0 +1,10 @@
+let start executor jobs acks results =
+  Executor::spawn executor
+    (Channel::reader jobs)
+    (Channel::writer acks)
+    (Channel::writer results)
+let launch executor =
+  let jobs = Channel::create 16 in
+  let acks = Channel::create 16 in
+  let results = Channel::create 16 in
+  start executor jobs acks results

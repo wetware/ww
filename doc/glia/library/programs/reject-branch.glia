@@ -1,0 +1,2 @@
+let emit b !pure = if b then () else perform IO::write_string "other"
+let main () = emit true

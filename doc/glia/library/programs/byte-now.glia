@@ -1,0 +1,4 @@
+let main () =
+  Option::fold (perform IO::write_string "F")
+    (func b -> perform IO::write_byte b)
+    (Byte::of_i32 255)

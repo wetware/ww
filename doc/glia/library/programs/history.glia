@@ -1,0 +1,9 @@
+let first = {} | Map::insert "é" 1 | Map::insert "é" 2
+let second = {} | Map::insert "é" 2 | Map::insert "é" 1
+let third = first | Map::remove "é" | Map::insert "é" 1
+let changed = third | Map::insert "é" 99
+let trace acc key value =
+  let _ = perform IO::write_string key in
+  if acc == 0 then Stop 1 else Continue (acc + 1)
+let prefix table = Map::fold_until trace 0 table
+let keys table = table | Map::entries | List::map Pair::first

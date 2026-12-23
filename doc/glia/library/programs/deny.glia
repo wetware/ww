@@ -1,0 +1,1 @@
+let bad reader root key !pure = attempt (SharedMap::get reader root key)

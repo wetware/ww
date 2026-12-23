@@ -1,0 +1,7 @@
+let check lookup key =
+  match attempt (lookup key) {
+    case Ok (Some _) -> "ready to fetch"
+    case Ok None -> "unknown sound"
+    case Error _ -> "lookup failed"
+  }
+let offline resident key !pure = Map::get key resident
