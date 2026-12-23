@@ -26,6 +26,32 @@ There is no maximum generation age. No observer can retract traffic already
 sent between an OS change and its notification. Established connections
 remain independent of discovery.
 
+## Delegating observed interfaces
+
+On Linux and macOS, the Host can run
+[`InterfaceManager::watch_multicast`](../src/host/interfaces/grants.rs)
+with an `InterfaceView`, a fixed group, Datagram limits and a native sink
+factory. No stock caller enables this path. Use the same epoch channel for
+the manager and view. Supply a view with space for all admitted owners.
+Keep the view across observer restarts in that epoch. Delegate its client
+through PID0 to one discovery Cell per Host.
+
+The Host supplies a sink scoped to the selected generation. The factory
+must return promptly. The sink owns candidate admission policy and budgets.
+The driver publishes the two grants only after the multicast sockets open.
+A setup error leaves that generation unpublished. The observer rescans
+after worker exit. A fatal observer error returns to the caller after
+shutdown. To recover, run a new manager with the existing view.
+
+`InterfaceGrants::serve` connects one dedicated Datagram owner per live
+manager slot to the view. A known discontinuity cancels the affected
+Topic and withdraws its grant pair synchronously. The Cell may skip an
+empty intermediate snapshot. A new generation always gets a fresh key.
+The worker still occupies its slot until the socket and delivery tasks
+join. Keep polling the driver through shutdown. Dropping its future only
+requests cleanup. Caller-held snapshots and runtime buffers are outside
+the owner limit. No generation owns established connections.
+
 ## Linux
 
 The [Linux observer](../src/host/interfaces/watch/linux.rs) subscribes to
@@ -106,6 +132,47 @@ It reports aggregate counts only. No test changes macOS network settings.
 The deterministic tests inject Darwin records for startup conflicts,
 identical replacement, detach, index reuse, filtering, delay and loss.
 These tests do not establish completeness on physical links.
+
+## Ordinary Cell qualification
+
+The [P3 tests](../tests/fixtures/topic/host/datagram/tests/interfaces/observed.rs)
+run through the fixture PID0 and the production snapshot server. The
+default test injects assignments, a stale startup scan, address replacement,
+link removal, notification loss and observer failure. It checks continued
+delivery and recorded nominations on an unaffected link. It restarts the
+manager with the same view and verifies cancellation and joined shutdown.
+The two-owner test limit is provisional.
+
+Build the [fixture](../tests/fixtures/topic/README.md) with the P3 toolchain.
+On Linux, use the isolated image from the Linux instructions above.
+
+```bash
+make -f Makefile -f tests/fixtures/topic/probe.mk topic-probe
+export TOPIC_WASM="$PWD/target/wasip3/wasm32-wasip3/release/topic_probe.wasm"
+manifest=tests/fixtures/topic/host/Cargo.toml
+cargo test --locked --manifest-path "$manifest" --test fanout interfaces:: -- --test-threads=1
+```
+
+The Linux probe subscribes through the live driver and opens real multicast
+sockets. The driver creates a dummy interface, replaces its address, removes
+the link and reuses the index. The test checks the Cell's subscription
+counts and rejection of retained grants. No packet exchange is required.
+
+```bash
+fanout=$(
+  cargo test --locked --manifest-path "$manifest" --test fanout --no-run --message-format=json |
+    jq -er 'select(.reason == "compiler-artifact" and .target.name == "fanout" and .executable) | .executable'
+)
+python3 -u tests/interface_observer_linux.py "$fanout" "$image" --topic-wasm "$TOPIC_WASM"
+```
+
+On macOS, the passive test requires a stable eligible IPv4 address. It uses
+the live observer with an in-memory Datagram owner. It neither joins groups
+nor changes network configuration.
+
+```bash
+cargo test --locked --manifest-path "$manifest" --test fanout interfaces::observed::passive -- --ignored
+```
 
 ## Qualification limits
 

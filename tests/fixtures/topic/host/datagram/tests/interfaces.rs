@@ -1,4 +1,5 @@
 //! Production snapshot service with injected Host generations and a recording sink.
+mod observed;
 use super::*;
 use crate::process;
 use authority::discovery_capnp::interfaces;

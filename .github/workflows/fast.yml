@@ -434,6 +434,7 @@ jobs:
           production::lifecycle_and_capacity_recovery \
           datagram::tests::interfaces::revisions_cancellation_and_terminal_wakeups \
           datagram::tests::interfaces::one_discovery_cell_tracks_replacements_through_pid0 \
+          datagram::tests::interfaces::observed::observer_recovery_keeps_one_cell_and_joins_owners \
           datagram::tests::interfaces::custom_pid0_filters_the_same_view \
           datagram::tests::independent_grants_and_source_metadata \
           datagram::tests::bounded_fanout_and_independent_revocation \
