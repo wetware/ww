@@ -292,9 +292,10 @@ fast_needs = 'lockfiles fmt clippy solidity test-architecture-map fuzz-corpus te
 verify_needs(fast_jobs, 'test', checks)
 require(set(fast_jobs) == set(checks.split()) | {'test', 'fast', 'changes', 'pages'}, 'unexpected job in fast tier')
 verify_needs(fast_jobs, 'fast', fast_needs)
-# The advisory Fast aggregate is a strict subset of the required Test gate.
-# A Fast failure therefore implies a Test failure, so adding Fast cannot
-# change reusable-workflow result propagation into release qualification.
+# The Fast aggregate runs only on direct PR execution (its job if requires
+# github.event_name == 'pull_request'), so push and release qualification skip
+# it and cannot gain a new failure mode. Its needs are also a strict subset of
+# the required Test gate, a structural invariant.
 require(set(fast_needs.split()) < set(checks.split()), 'Fast needs must be a strict subset of Test needs')
 require('fast-p3' not in fast_needs.split(), 'Fast must not depend on the integration job')
 require('fast' not in checks.split(), 'Test must not depend on the advisory aggregate')
@@ -392,8 +393,9 @@ require(not run_script(run_block(fast_gate), RESULTS='{}'), 'fast Test admitted 
 for check in all_pass:
     results = {key: value for key, value in all_pass.items() if key != check}
     require(not run_script(run_block(fast_gate), RESULTS=json.dumps(results)), 'fast Test admitted a missing ' + check)
-require('name: Fast' in fast_jobs['fast'] and 'if: ${{ always() }}' in fast_jobs['fast'],
-        'the Fast aggregate must evaluate skipped and failed prerequisites')
+require('name: Fast' in fast_jobs['fast'], 'the Fast aggregate must keep its check name')
+require("if: ${{ always() && github.event_name == 'pull_request' }}" in fast_jobs['fast'],
+        'the Fast aggregate must run only on direct PRs and evaluate skipped and failed prerequisites')
 require('length == 9' in run_block(fast_gate), 'fast Test must require all nine results')
 aggregate_gate = fast_jobs['fast']
 require('RESULTS: ${{ toJSON(needs) }}' in aggregate_gate, 'Fast requires all dependency results')
