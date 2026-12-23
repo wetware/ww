@@ -291,6 +291,30 @@ async fn parser_cell() {
         }
     }
     // K and L supply the same selected declarations to full and default planning.
+    let links = include_str!("../glia/frontend/tests/fixtures/links.glia");
+    for mode in *b"KL" {
+        run(
+            "source-links",
+            mode,
+            &format!("links\0\0{links}"),
+            "checked",
+        )
+        .await;
+        run(
+            "source-if-condition",
+            mode,
+            "condition\0\0let main () = if 1 then () else ()",
+            "mismatch",
+        )
+        .await;
+        run(
+            "source-if-arms",
+            mode,
+            "arms\0\0let main () = if true then () else false",
+            "mismatch",
+        )
+        .await;
+    }
     for (name, command, expected) in operation_cases::cases() {
         let input = format!("{name}\0{}\0{command}", operation_cases::PRELUDE);
         for mode in *b"KL" {

@@ -17,12 +17,15 @@ phrase     = definition | expr
 definition = "let" binder [ parameter { parameter } [ "!pure" ] ] "=" expr
 binder     = identifier | "_"
 parameter  = binder | "(" ")"
-expr       = definition "in" expr | "func" parameter { parameter } "->" expr | sum
+expr       = definition "in" expr | "func" parameter { parameter } "->" expr
+           | "if" expr "then" expr "else" expr | sum [ comparison sum ]
+comparison = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum        = product { ("+" | "-") product }
 product    = unary { "*" unary }
 unary      = "-" unary | apply
 apply      = ( atom | "perform" name atom ) { atom }
-atom       = name | decimal | string_literal | "(" [ expr [ "," expr ] ] ")"
+atom       = name | decimal | string_literal | "true" | "false"
+           | "(" [ expr [ "," expr ] ] ")"
 name       = identifier [ "::" identifier ]
 
 prelude    = { "operation" name ":" type "->" type "!" "{" effects "}" }
@@ -32,7 +35,9 @@ effect     = identifier [ "(" identifier ")" ]
 ```
 
 Identifiers match `[A-Za-z][A-Za-z0-9_]*`. Reserve `let`, `in`, `func`,
-`perform` and `operation`. Recognize `!pure` as one token. In a type,
+`perform` and `operation`. In source expressions and binders, also reserve
+`true`, `false`, `if`, `then` and `else`. These five words remain available as
+members after `::`. Recognize `!pure` as one token. In a type,
 `Option` requires one type argument.
 `decimal` contains one or more ASCII digits. Whitespace, including newline,
 separates tokens where needed. A new top-level `let` starts the next
@@ -48,6 +53,18 @@ quotes. Preserve the decoded bytes without normalization. The span
 includes the quotes and uses the original source byte offsets. The
 literal has type `string` and an empty evaluation row. Leave a gap
 in `f "x"`. The adjacent form `f"x"` is reserved for interpolation.
+
+Comparisons bind less tightly than arithmetic. Reject ungrouped chains.
+The checker supports signed i32 ordering and equality, and equality of
+strings by decoded UTF-8 bytes. Both `==` and `!=` require operands of
+the same supported type. The result is `bool`. Evaluate operands from
+left to right. An `if` requires a Boolean condition and an `else` arm.
+Check both arms against the same result type. Evaluate the condition
+once and run only the selected arm. Use parentheses around a conditional
+as an application or arithmetic operand.
+
+These are [source checking rules](source-analysis.md#branching).
+The scalar shell adapter and command IR do not yet execute these forms.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin

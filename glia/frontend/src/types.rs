@@ -45,6 +45,7 @@ pub enum Shape {
     Variable,
     Unit,
     I32,
+    Bool,
     Byte,
     String,
     Option(Ty),
@@ -61,6 +62,7 @@ pub enum Shape {
 pub enum Constructor {
     Unit,
     I32,
+    Bool,
     Byte,
     String,
     Option,
@@ -74,6 +76,7 @@ impl Shape {
             Self::Variable => unreachable!("variable handled before decomposition"),
             Self::Unit => Constructor::Unit,
             Self::I32 => Constructor::I32,
+            Self::Bool => Constructor::Bool,
             Self::Byte => Constructor::Byte,
             Self::String => Constructor::String,
             Self::Option(_) => Constructor::Option,
@@ -491,6 +494,7 @@ impl<'a> Transaction<'a> {
                 | (_, Variable)
                 | (Unit, Unit)
                 | (I32, I32)
+                | (Bool, Bool)
                 | (Byte, Byte)
                 | (String, String) => {}
                 (Option(x), Option(y)) => push(&mut self.equations, (x, y))?,

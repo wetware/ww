@@ -141,6 +141,16 @@ impl<'a> Expr<'a> {
         match &arena[self.id].value {
             Node::Name(n) => Name(&arena[*n]),
             Node::Integer(i) => Integer(*i),
+            Node::Bool(value) => Bool(*value),
+            Node::Compare(l, op, start, r) => Compare(
+                arena.expr(*l),
+                Spanned {
+                    span: *start..*start + op.spelling().len(),
+                    value: *op,
+                },
+                arena.expr(*r),
+            ),
+            Node::If(c, t, f) => If(arena.expr(*c), arena.expr(*t), arena.expr(*f)),
             Node::String(s) => String(s),
             Node::Unit => Unit,
             Node::Group(e) => Group(arena.expr(*e)),
@@ -158,6 +168,10 @@ impl<'a> Expr<'a> {
 pub enum Expression<'a> {
     Name(&'a Name),
     Integer(i32),
+    Bool(bool),
+    Compare(Expr<'a>, Spanned<Comparison>, Expr<'a>),
+    /// Condition, true arm, false arm. Only the selected arm runs.
+    If(Expr<'a>, Expr<'a>, Expr<'a>),
     /// Decoded UTF-8 content. The expression span includes both quotes.
     String(&'a str),
     Unit,
@@ -208,6 +222,33 @@ impl<'a> Terms<'a> {
     {
         let arena = self.arena;
         self.rest.iter().map(move |(op, id)| (op, arena.expr(*id)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Comparison {
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+}
+
+impl Comparison {
+    pub(crate) fn is_equality(self) -> bool {
+        matches!(self, Self::Equal | Self::NotEqual)
+    }
+
+    pub fn spelling(self) -> &'static str {
+        match self {
+            Self::Equal => "==",
+            Self::NotEqual => "!=",
+            Self::Less => "<",
+            Self::LessEqual => "<=",
+            Self::Greater => ">",
+            Self::GreaterEqual => ">=",
+        }
     }
 }
 
