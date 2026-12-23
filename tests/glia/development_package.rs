@@ -1,4 +1,4 @@
-//! Disposable signed packages. Only the personal case boots an isolated Host.
+//! Disposable signed packages. Owner and shell tests boot an isolated Host.
 use super::{isolated_kubo::Kubo, keyring, platform, run};
 use anyhow::{ensure, Context, Result};
 use ed25519_dalek::{Signer, SigningKey};
@@ -19,9 +19,12 @@ enum Image {
     Stock = 1,
     Glia = 2,
     Personal = 3,
+    Shell = 4,
 }
 
 const POLICY: (&str, &str) = ("boot/auth.wasm", "target/owner-policy.wasm");
+const SOURCE_POLICY: (&str, &str) = (POLICY.0, "target/glia/source-policy.wasm");
+const SHELL: (&str, &str) = ("bin/glia/shell.wasm", "target/glia/shell.wasm");
 
 // driver.wasm and tool.wasm in target/glia are probes.
 const TOOLS: [(&str, &str); 3] = [
@@ -59,8 +62,12 @@ fn build(
         .as_array_mut()
         .context("missing stock FHS")?;
     if image != Image::Stock {
-        let policy = (image == Image::Personal).then_some(POLICY);
-        for (path, source) in TOOLS.into_iter().chain(policy) {
+        let extra: &[(&str, &str)] = match image {
+            Image::Personal => &[POLICY],
+            Image::Shell => &[SOURCE_POLICY, SHELL],
+            _ => &[],
+        };
+        for (path, source) in TOOLS.into_iter().chain(extra.iter().copied()) {
             files.push(json!({"path": path, "source": source}));
         }
         files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
@@ -229,6 +236,7 @@ fn build_pair(
         revision: env!("WW_BUILD_GIT_SHA").into(),
         builder: match after {
             Image::Personal => "glia-personal-package",
+            Image::Shell => "glia-shell-package",
             _ => "glia-dev-package",
         }
         .into(),
@@ -238,6 +246,7 @@ fn build_pair(
             Image::Stock => "stock",
             Image::Glia => "glia",
             Image::Personal => "personal",
+            Image::Shell => "shell",
         };
         build(
             &out.join(name),

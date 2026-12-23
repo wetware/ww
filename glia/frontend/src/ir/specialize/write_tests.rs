@@ -4,6 +4,7 @@ use crate::ir::sites;
 use crate::types::Planning;
 use ByteAction::*;
 
+const BINDINGS: &str = include_str!("../../../tests/fixtures/emission/string-bindings.glia");
 const ECHO: &str = include_str!("../../../../../tests/glia/conformance/m1/echo-byte.glia");
 const GREETING: &str = include_str!("../../../tests/fixtures/emission/greeting.glia");
 const PLANNERS: [Planning; 2] = [Planning::Guarded, Planning::Full];
@@ -22,8 +23,9 @@ fn check<'a>(src: &'a str, planner: Planning, work: &mut u32) -> Analysis<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Value {
+enum Value<'a> {
     Unit,
+    Text(&'a Span),
     I32(i32),
     Byte(u8),
     OptionByte(Option<u8>),
@@ -75,6 +77,7 @@ fn with_input(plan: &Plan<'_>, fail: usize, input: ResultInput) -> Vec<Event> {
             Action::Value(node, _) => {
                 let v = match node.op {
                     Op::Unit => Value::Unit,
+                    Op::String(_) => Value::Text(&node.span),
                     Op::Integer(i) => Value::I32(i),
                     Op::Reference(instance) => values
                         .iter()
@@ -130,9 +133,11 @@ fn with_input(plan: &Plan<'_>, fail: usize, input: ResultInput) -> Vec<Event> {
                 events.push(Read(byte));
                 top = Some(Value::OptionByte(byte));
             }
-            Action::Byte(WriteStringOrFail { site, literal }) => {
-                assert!(top.is_none());
-                events.push(StringRange(ir.node(literal).span.clone()));
+            Action::Byte(WriteStringOrFail(site)) => {
+                let Some(Value::Text(span)) = top.take() else {
+                    panic!()
+                };
+                events.push(StringRange(span.clone()));
                 writes += 1;
                 if writes == fail {
                     events.push(WriteError(ir.node(site).span.clone()));
@@ -394,7 +399,7 @@ fn nested(n: usize) -> String {
 fn every_failure_leaves_the_program_reusable_at_exact_limits() {
     use controls::{same_plan, trial};
     let hello = include_str!("../../../tests/fixtures/emission/hello-world.glia");
-    for src in [GREETING, ECHO, &nested(6), hello] {
+    for src in [GREETING, ECHO, &nested(6), hello, BINDINGS] {
         for planner in PLANNERS {
             let mut work = u32::MAX;
             let a = check(src, planner, &mut work);
@@ -615,5 +620,35 @@ fn echo_distinguishes_eof_and_each_typed_failure_site() {
             with_input(p, 0, Err(())),
             [Default, Literal, ReadError(70..94)]
         );
+    });
+}
+
+#[test]
+fn string_reuse_preserves_the_initializer_and_each_failure_site() {
+    verify(BINDINGS, |plan| {
+        let span = |token: &str| {
+            let start = BINDINGS.find(token).unwrap();
+            start..start + token.len()
+        };
+        let prefix = span(r#""path: ""#);
+        let path = span(r#""/about\n""#);
+        let values = [
+            StringRange(prefix),
+            StringRange(path.clone()),
+            StringRange(path),
+        ];
+        assert_eq!(trace(plan, 0), values);
+        let sites = BINDINGS.match_indices("perform IO::write_string");
+        for (i, (start, _)) in sites.enumerate() {
+            let end = BINDINGS[start..]
+                .lines()
+                .next()
+                .unwrap()
+                .trim_end_matches(" in")
+                .len();
+            let mut expected = values[..=i].to_vec();
+            expected.push(WriteError(start..start + end));
+            assert_eq!(trace(plan, i + 1), expected);
+        }
     });
 }

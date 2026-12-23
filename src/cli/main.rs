@@ -251,7 +251,7 @@ enum Commands {
     /// Show the local Host's listen addresses and connected peer count.
     Stat(auth_cmd::LocalHost),
 
-    /// Compile Glia programs with the installed toolchain.
+    /// Compile Glia programs or start an interactive shell.
     #[cfg(unix)]
     Glia {
         #[command(subcommand)]

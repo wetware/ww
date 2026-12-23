@@ -54,19 +54,31 @@ let main () = perform IO::write_string "Hello, World!\n"
 
 The syntax arena owns decoded UTF-8. The IR borrows the literal and
 records the selected declaration, original argument, operation judgment
-and effect occurrence. The planner accepts a literal under parentheses
-only. A computed string can have effects, so the planner rejects that
-case as unsupported. It never substitutes the final literal for the
-argument computation.
+and effect occurrence. The planner evaluates groups, local bindings
+and references in order. String values can flow through direct aliases
+in the same activation and callback scope. String arguments and results
+of user functions, captures and interpolation remain outside this subset.
 
-The [emitter](../../glia/frontend/src/ir/command/strings.rs) places all
-reachable literal bytes in one active data segment in function emission
-order. It reserves bytes below 4128 for adapter state, byte output and
-the input cursor. It rounds the checked end offset up to 64 KiB pages.
-The command never overwrites literal data. Addresses stay private to
-the emitted core, independent of any future managed string layout.
-The emitter charges the plan scan, payload scan and escaped WAT output
-against the shared work budget. No temporary copy of the range is needed.
+In [the binding example](../../glia/frontend/tests/fixtures/emission/string-bindings.glia),
+initializing `path` writes the prefix once. Each use writes the same seven
+bytes. An unused initializer still runs. Failure skips later operations.
+
+When a command writes strings, the [emitter](../../glia/frontend/src/ir/command/strings.rs)
+lays out each planned literal occurrence once in function emission order.
+It reserves bytes below 4128 for adapter state, byte output and the input
+cursor. It rounds the checked end offset up to 64 KiB pages. A reference
+reuses its binding's range without appending another copy. Two distinct
+literals retain distinct occurrences even when their bytes match.
+
+The emitter verifies the original producer at each binding and write.
+It follows groups and the result of a local binding after its initializer
+has run. The scratch table checks the complete binding identity and scope.
+It holds static ranges for strings and local indices for machine values.
+A string consumes one logical operand and no Wasm local. Only a write
+places its pointer and length on the machine stack. The bytes remain
+stable across suspension. No address enters the checked IR or plan.
+The emitter charges plan scans, result paths, payloads and WAT growth.
+A command without string writes needs no string data segment.
 
 At runtime the initializer wrapper runs first. Each reached string write
 passes one pointer and byte length to ABI v2, even for an empty range.
@@ -75,7 +87,8 @@ uses transfers of at most 65,536 bytes and waits for completion. An
 uncaught failure returns tag 1 and skips subsequent writes. The
 [execution checks](../../tests/glia/emission/strings.rs) compare actual
 core calls, component output and a separate counted adapter replay.
-Run `make test-glia-stage` and inspect `target/glia/hello-world.*`.
+Run `make test-glia-stage` and inspect `target/glia/hello-world.*` and
+`target/glia/string-bindings.*`.
 
 ## Byte input
 

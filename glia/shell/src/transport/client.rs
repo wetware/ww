@@ -1,5 +1,5 @@
 use super::wire::{Frame, Kind, Wire, MAX};
-use super::{bounded, bounds, Action, Change, Event, Fault, SOURCE_BYTES};
+use super::{bounded, bounds, Action, Change, Display, Event, Fault, DISPLAY_BYTES, SOURCE_BYTES};
 use crate::{Mode, Outcome, PasteFraming};
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
@@ -37,6 +37,7 @@ pub struct Client {
     snapshot: Vec<u8>,
     ticket: u32,
     handoff: Handoff,
+    display: Option<Display>,
     deadline: Option<Instant>,
     closed: bool,
     lost: bool,
@@ -60,6 +61,7 @@ impl Client {
             snapshot: Vec::new(),
             ticket: 0,
             handoff: Handoff::None,
+            display: None,
             deadline: None,
             closed: false,
             lost: false,
@@ -74,6 +76,12 @@ impl Client {
         !self.closed && self.request.is_none()
     }
 
+    /// Take the display on Finished, before issuing another action. A
+    /// disposition-only consumer sends no display.
+    pub fn take_display(&mut self) -> Option<Display> {
+        self.display.take()
+    }
+
     /// One edit at a time. Never queue another Enter behind a pending ticket.
     /// On Oversize report the error and drain the queued Explicit downgrade.
     pub fn request(&mut self, action: Action<'_>) -> Result<(), Fault> {
@@ -83,6 +91,7 @@ impl Client {
         if !self.editing() {
             return Err(Fault::Busy);
         }
+        self.display = None;
         let result = self.queue(action);
         if result == Err(Fault::Oversize) {
             // Preserve the draft, but never let Enter dispatch a surviving prefix.
@@ -144,10 +153,30 @@ impl Client {
         Ok(())
     }
 
+    /// Use only with a granted bootstrap ByteStream. Send Some exactly once
+    /// via write, independently of stdin. Acknowledgment does not settle the
+    /// ticket. For None, drive next_write as usual unless terminating.
+    pub fn interrupt_with_bootstrap(&mut self, received: Instant) -> (Control, Option<Vec<u8>>) {
+        let control = self.interrupt(received);
+        if !matches!(control, Control::Deadline(_)) || self.handoff != Handoff::Pending {
+            return (control, None);
+        }
+        let key = self.wire.interrupt_key(self.revision, self.ticket);
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(key.len()).is_err() {
+            self.disconnect();
+            return (Control::Terminate, None);
+        }
+        bytes.extend_from_slice(&key);
+        self.outgoing = None;
+        (control, Some(bytes))
+    }
+
     /// Record the time at key receipt, before trying to enqueue or deliver a
     /// control frame. Discard unsent paste fragments. A second key escalates
     /// even if the first frame has not yet reached the Process.
     pub fn interrupt(&mut self, received: Instant) -> Control {
+        self.display = None;
         if self.deadline.is_some()
             || self.closed
             || matches!(self.request, Some(Kind::Hello | Kind::Close))
@@ -294,10 +323,11 @@ impl Client {
                 self.handoff = Handoff::Cancelling;
                 return Ok(Some(Event::Cancelling(ticket)));
             }
-            if kind != Kind::Finished {
+            if !matches!(kind, Kind::Finished | Kind::Reported) {
                 return Err(Fault::Protocol);
             }
-        } else if ticket != 0 || matches!(kind, Kind::Finished | Kind::Cancelling) {
+        } else if ticket != 0 || matches!(kind, Kind::Finished | Kind::Reported | Kind::Cancelling)
+        {
             return Err(Fault::Protocol);
         }
 
@@ -353,17 +383,24 @@ impl Client {
                     _ => return Err(Fault::Protocol),
                 })
             }
-            (Kind::Finished, [mode, outcome]) => {
+            (Kind::Finished, [mode, outcome]) | (Kind::Reported, [mode, outcome, _, ..]) => {
                 self.mode = mode_byte(*mode)?;
-                Event::Finished(
-                    ticket,
-                    match outcome {
-                        0 => Outcome::Rejected,
-                        1 => Outcome::Consumed,
-                        2 if self.handoff == Handoff::Cancelling => Outcome::CancelledBeforeStart,
-                        _ => return Err(Fault::Protocol),
-                    },
-                )
+                let disposition = match outcome {
+                    0 => Outcome::Rejected,
+                    1 => Outcome::Consumed,
+                    2 if self.handoff == Handoff::Cancelling => Outcome::CancelledBeforeStart,
+                    _ => return Err(Fault::Protocol),
+                };
+                if kind == Kind::Reported {
+                    if payload.len() > DISPLAY_BYTES + 3 || payload[2] > 1 {
+                        return Err(Fault::Protocol);
+                    }
+                    let truncated = payload[2] != 0;
+                    payload.drain(..3);
+                    let text = String::from_utf8(payload).map_err(|_| Fault::Protocol)?;
+                    self.display = Some(Display { text, truncated });
+                }
+                Event::Finished(ticket, disposition)
             }
             (Kind::Error, [mode, ..])
                 if payload.len() >= 9
@@ -400,6 +437,7 @@ impl Client {
 
     /// Immediate local invalidation, including on an uncertain partial write.
     pub fn disconnect(&mut self) {
+        self.display = None;
         self.lost = true;
         self.closed = true;
         self.deadline = None;

@@ -334,6 +334,12 @@ GLIA_COMMAND_DRIVER = $(P3_BUILD) --manifest glia/driver-cell/Cargo.toml --artif
 GLIA_ASSEMBLER = $(P3_BUILD) --manifest glia/assembler/Cargo.toml --artifact glia_assembler \
 	--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS)
 
+.PHONY: glia-shell
+glia-shell:
+	$(P3_BUILD) --manifest glia/shell-cell/Cargo.toml --artifact glia_shell_cell \
+		--target-dir $(P3_TARGET_DIR) $(GLIA_P3_IMPORTS) $(P3_TRANSPORT) \
+		--name shell --output target/glia/shell.wasm
+
 glia-stage-fixtures:
 	$(GLIA_COMMAND_DRIVER) --name command-driver --output target/glia/command-driver.wasm
 	$(GLIA_COMMAND_DRIVER) --features measure --name command-driver-meter --output target/glia/command-driver-meter.wasm

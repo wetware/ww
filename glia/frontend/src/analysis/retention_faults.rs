@@ -283,3 +283,25 @@ fn ordinary_faults_and_exact_retry() {
     ];
     sweep_with("ordinary", &cases, Selection::Ordinary(&inventory));
 }
+
+#[test]
+fn branching_faults_and_exact_retry() {
+    sweep(
+        "branching",
+        &[
+            (
+                r#"let links p !pure = if p == "/" then 5 else if p == "/docs" then 1 else 0
+            let main () = let _ = links "/" > 1 in ()"#,
+                true,
+                false,
+            ),
+            (
+                "let writer x = let _ = perform emit 7 in x
+          let choose f !pure = if true then 0 else f 1
+          let main () = let _ = choose writer in ()",
+                true,
+                true,
+            ),
+        ],
+    );
+}

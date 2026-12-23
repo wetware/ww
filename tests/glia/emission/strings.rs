@@ -3,6 +3,7 @@ use super::{check, compile, Inject, Outcome, Pipeline};
 use std::fs;
 use wasmtime::{Caller, Engine, Func, Instance, Memory, Module, Store};
 
+const BINDINGS: &str = fixture!("emission/string-bindings");
 const HELLO: &str = fixture!("emission/hello-world");
 const IMPORTS: &[&str] = &["wasi:cli/types@0.3.0", "wasi:cli/stdout@0.3.0"];
 
@@ -40,14 +41,18 @@ fn ranges(engine: &Engine, core: &[u8], expected: &[&[u8]], fail: usize) {
 
 async fn case(p: &Pipeline<'_>, source: &str, expected: &[&[u8]]) -> Vec<u8> {
     let component = p.production.build("source", source.as_bytes()).await;
-    let hello = (source == HELLO).then_some("hello-world");
-    let (load, execute, out) = p.capture_command(&component, hello).await;
+    let artifact = match source {
+        HELLO => Some("hello-world"),
+        BINDINGS => Some("string-bindings"),
+        _ => None,
+    };
+    let (load, execute, out) = p.capture_command(&component, artifact).await;
     assert!(out == expected.concat());
     let sample = p.frontend.run(source.as_bytes()).await;
     let text = sample.output.unwrap();
     assert_eq!(text, compile(source));
     let (core, wrapped) = p.verify_imports(&text, &component, IMPORTS).await;
-    if let Some(name) = hello {
+    if let Some(name) = artifact {
         for (ext, data) in [
             ("glia", source.as_bytes()),
             ("core.wat", text.as_bytes()),
@@ -58,9 +63,7 @@ async fn case(p: &Pipeline<'_>, source: &str, expected: &[&[u8]]) -> Vec<u8> {
         ] {
             fs::write(format!("target/glia/{name}.{ext}"), data).unwrap();
         }
-        eprintln!(
-            "hello-world stdout={out:02x?} stderr=[] exit=0 load_us={load} execute_us={execute}"
-        );
+        eprintln!("{name} stdout={out:02x?} stderr=[] exit=0 load_us={load} execute_us={execute}");
     }
     for fail in 0..=expected.len() {
         ranges(&p.engine, &core, expected, fail);
@@ -95,6 +98,50 @@ pub(super) async fn test(p: &Pipeline<'_>) {
         &["a\"\\\t\r\nλe\u{301}".as_bytes()],
     )
     .await;
+    let bound = case(p, BINDINGS, &[b"path: ", b"/about\n", b"/about\n"]).await;
+    for (mode, prefix) in [
+        (FailTransfer(1), &b""[..]),
+        (FailTransfer(2), &b"path: "[..]),
+        (FailCompletion(2), &b"path: /about\n"[..]),
+        (FailTransfer(3), &b"path: /about\n"[..]),
+    ] {
+        let obs = check(p.pool.runtime_engine(), &bound, Outcome::Failure, mode).await;
+        assert_eq!(obs.bytes, prefix);
+    }
+    case(
+        p,
+        r#"let main () =
+        let name = "λé" in
+        let saved = name in
+        let name = "λé" in
+        let _ = perform IO::write_string (saved) in
+        let _ = perform IO::write_string name in
+        perform IO::write_string saved"#,
+        &[
+            "λe\u{301}".as_bytes(),
+            "λé".as_bytes(),
+            "λe\u{301}".as_bytes(),
+        ],
+    )
+    .await;
+    case(
+        p,
+        r#"let main () =
+        let unused = let _ = perform IO::write_string "first" in "ignored" in
+        let empty = "" in
+        let _ = perform IO::write_string empty in
+        perform IO::write_string (let _ = perform IO::write_string "second" in "third")"#,
+        &[b"first", b"", b"second", b"third"],
+    )
+    .await;
+    case(
+        p,
+        r#"let main () = let name = "x" in perform IO::write_string name"#,
+        &[b"x"],
+    )
+    .await;
+    case(p, r#"let main () = perform IO::write_string (let _ = perform IO::write_string "first" in "second")"#,
+        &[b"first", b"second"]).await;
     let mixed = case(
         p,
         r#"
@@ -185,11 +232,11 @@ pub(super) async fn test(p: &Pipeline<'_>) {
             "check Conflict",
         ),
         (
-            r#"let main () = let name = "x" in perform IO::write_string name"#,
+            r#"let id x = x let main () = perform IO::write_string (id "x")"#,
             "specialization Unsupported",
         ),
         (
-            r#"let main () = perform IO::write_string (let _ = perform IO::write_string "first" in "second")"#,
+            r#"let name = "x" let main () = perform IO::write_string name"#,
             "specialization Unsupported",
         ),
     ] {

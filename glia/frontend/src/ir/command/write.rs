@@ -115,7 +115,12 @@ impl Emitter<'_> {
                 frame.phase = Phase::Body;
                 // Body numbers and the initializer occupy 0..=bodies.len().
                 *scope = plan.bodies.len() + 1 + i;
-                self.bind(*scope, formal.binding.ok_or_else(invalid)?, Byte, *index, i)?;
+                self.bind(
+                    *scope,
+                    formal.binding.ok_or_else(invalid)?,
+                    Storage::Slot(Byte, *index),
+                    i,
+                )?;
                 self.instruction("    local.tee ", (*index).into())?;
                 *index += 1;
                 self.put("    i32.const 256\n    i32.ne\n    if\n")?;
@@ -147,31 +152,21 @@ impl Emitter<'_> {
                 self.instruction("    local.get ", temp.into())?;
                 Some(OptionByte)
             }
-            WriteStringOrFail { site, literal } if top.is_none() => {
+            WriteStringOrFail(site) if *top == Some(String) => {
                 let Op::Perform {
                     operation: ByteOperation::WriteString,
-                    mut argument,
+                    argument,
                     ..
                 } = node(site)?
                 else {
                     return Err(invalid());
                 };
-                // A different literal of the same length would pass all
-                // size checks. Verify the original argument occurrence.
-                while let Op::Group(next) = node(argument)? {
-                    charge(self.work, 1)?;
-                    if next.0 >= argument.0 {
-                        return Err(invalid());
-                    }
-                    argument = next;
-                }
-                if argument != literal {
+                let Storage::Text { start, len } = self.string_value(plan, *scope, argument, i)?
+                else {
                     return Err(invalid());
-                }
-                let len = strings::literal(plan, literal, i)?.len();
-                self.instruction("    i32.const ", self.literal_cursor as i64)?;
-                self.instruction("    i32.const ", len as i64)?;
-                self.literal_cursor = self.literal_cursor.checked_add(len).ok_or(OutputLimit)?;
+                };
+                self.instruction("    i32.const ", start.into())?;
+                self.instruction("    i32.const ", len.into())?;
                 self.put("    call 0\n    if\n      i32.const 1\n      return\n    end\n")?;
                 unit
             }

@@ -116,6 +116,7 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
         ));
     }
     let mut offset = 0;
+    let mut member = false;
     let mut remaining = TOKEN_BUDGET;
     Ok(std::iter::from_fn(move || {
         let token = lexer::next(source, offset);
@@ -136,11 +137,14 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
                 "a gap before a string argument (interpolation is unsupported)",
             )));
         }
+        // Preserve qualified members and the separately parsed prelude.
+        let keyword = !prelude && !member && token.branch_keyword();
+        member = token.value == "::";
         let kind = if token.decimal() {
             Token::Integer
         } else if !prelude && token.value.starts_with('"') {
             Token::Text
-        } else if token.identifier() && !(prelude && token.value == "Option") {
+        } else if !keyword && token.identifier() && !(prelude && token.value == "Option") {
             Token::Identifier(token.value)
         } else {
             Token::Symbol(token.value)
@@ -336,6 +340,12 @@ fn at_outer_definition(prefix: &str) -> bool {
 // terminal lists escape through Diagnostic.
 fn source_hint(expected: &[String], phrase_prefix: Option<&str>) -> &'static str {
     let has = |s: &str| expected.iter().any(|e| e.trim_matches('"') == s);
+    if has("then") {
+        return "`then` after the condition";
+    }
+    if has("else") {
+        return "`else` after the true branch";
+    }
     if has("in") {
         if !has("*") {
             return "`in` after the local definition";
@@ -379,7 +389,7 @@ fn source_hint(expected: &[String], phrase_prefix: Option<&str>) -> &'static str
         return "an expression continuation or end of phrase";
     }
     if has("integer") {
-        return "an operand (name, integer, string or parenthesized expression)";
+        return "an operand (name, integer, bool, string or parenthesized expression)";
     }
     if has("identifier") {
         return "an identifier";
