@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Report an early native Fast aggregate in pull request checks. The required
+  Test gate and every existing check remain unchanged
+  ([#1252](https://github.com/wetware/ww/issues/1252)).
+
 - Report proposed CI integration coverage in an advisory pull request summary
   ([#1252](https://github.com/wetware/ww/issues/1252)).
 
