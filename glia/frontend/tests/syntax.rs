@@ -366,3 +366,36 @@ fn nested_definitions_require_in_before_a_phrase_can_end() {
         );
     }
 }
+
+#[test]
+fn string_literals_preserve_bytes_and_token_boundaries() {
+    use glia_frontend::parse_phrase_with_status;
+    for (src, decoded) in [
+        (r#""""#, ""),
+        (r#""a\"b\\c\n\r\t""#, "a\"b\\c\n\r\t"),
+        (r#""⚗️ λ let in () !pure""#, "⚗️ λ let in () !pure"),
+        ("\"e\u{301}\0\"", "e\u{301}\0"),
+    ] {
+        let phrase = parse_phrase(src).unwrap();
+        let expr = expression(&phrase);
+        assert_eq!(expr.span(), 0..src.len());
+        assert!(matches!(expr.kind(), String(value) if value == decoded));
+    }
+    for (src, bad) in [(r#""a\z""#, r"\z"), (r#""\λ""#, r"\λ"), ("\"a\nb\"", "\n")] {
+        let e = parse_phrase_with_status(src).unwrap_err();
+        assert!(!e.unexpected_eof);
+        assert_eq!(&src[e.diagnostic.span], bad);
+    }
+    for src in ["\"", "\"λ", "\"a\\", "\"\\\""] {
+        let e = parse_phrase_with_status(src).unwrap_err();
+        assert!(e.unexpected_eof);
+        assert_eq!(e.diagnostic.span, src.len()..src.len());
+    }
+    assert!(parse_phrase(r#"f "x""#).is_ok());
+    assert!(parse_phrase(r#"f"x""#).is_err());
+    assert!(parse_phrase(r#"let x = "let in" in "#).is_err());
+    assert_eq!(
+        parse_phrase(r#"-2147483648 "x""#).unwrap_err().kind,
+        DiagnosticKind::LiteralOutOfRange
+    );
+}

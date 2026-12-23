@@ -46,6 +46,7 @@ pub enum Shape {
     Unit,
     I32,
     Byte,
+    String,
     Option(Ty),
     /// Ordered components. Reusing the same handle expresses sharing.
     Pair(Ty, Ty),
@@ -61,6 +62,7 @@ pub enum Constructor {
     Unit,
     I32,
     Byte,
+    String,
     Option,
     Pair,
     Function,
@@ -73,6 +75,7 @@ impl Shape {
             Self::Unit => Constructor::Unit,
             Self::I32 => Constructor::I32,
             Self::Byte => Constructor::Byte,
+            Self::String => Constructor::String,
             Self::Option(_) => Constructor::Option,
             Self::Pair(..) => Constructor::Pair,
             Self::Arrow { .. } => Constructor::Function,
@@ -484,7 +487,12 @@ impl<'a> Transaction<'a> {
                 continue;
             }
             match (left.shape, right.shape) {
-                (Variable, _) | (_, Variable) | (Unit, Unit) | (I32, I32) | (Byte, Byte) => {}
+                (Variable, _)
+                | (_, Variable)
+                | (Unit, Unit)
+                | (I32, I32)
+                | (Byte, Byte)
+                | (String, String) => {}
                 (Option(x), Option(y)) => push(&mut self.equations, (x, y))?,
                 (Pair(x, y), Pair(u, v)) => {
                     // LIFO: match corresponding left fields first.

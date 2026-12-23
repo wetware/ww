@@ -22,7 +22,7 @@ sum        = product { ("+" | "-") product }
 product    = unary { "*" unary }
 unary      = "-" unary | apply
 apply      = ( atom | "perform" name atom ) { atom }
-atom       = name | decimal | "(" [ expr [ "," expr ] ] ")"
+atom       = name | decimal | string_literal | "(" [ expr [ "," expr ] ] ")"
 name       = identifier [ "::" identifier ]
 
 prelude    = { "operation" name ":" type "->" type "!" "{" effects "}" }
@@ -42,6 +42,13 @@ Arithmetic operators in each repetition associate to the left. Parse
 i32 constants including `-2147483648`; diagnose out-of-range literals.
 Addition, subtraction, multiplication and unary negation wrap modulo 2³².
 
+A `string_literal` is double-quoted UTF-8. Decode `\n`, `\r`, `\t`,
+`\"` and `\\`. Reject other escapes, raw CR or LF and missing closing
+quotes. Preserve the decoded bytes without normalization. The span
+includes the quotes and uses the original source byte offsets. The
+literal has type `string` and an empty evaluation row. Leave a gap
+in `f "x"`. The adjacent form `f"x"` is reserved for interpolation.
+
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin
 the body effects. Without the annotation the checker infers the row, including callback
@@ -54,6 +61,7 @@ For example, the command prelude can declare the following signatures.
 ```text
 operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}
 operation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}
+operation IO::write_string : string -> unit !{output,suspend,fail(WriteError)}
 ```
 
 The deterministic digit corpus can instead declare
@@ -114,6 +122,13 @@ operations. Lower a contiguous linear byte range to one
 encoding. [#1012](https://github.com/wetware/ww/issues/1012) owns the source
 API and lowering evidence, including staging for values without a linear
 address. Names, signatures and buffer representation remain open.
+
+The [command extension](core-emission.md#string-literal-output) supports
+`perform IO::write_string "Hello, World!\n"`. Each operation writes exactly
+the decoded bytes. No delimiter or newline is implicit. An empty literal
+still issues one valid empty range. Preserve each `WriteError` at its
+originating operation. This slice lowers only literal arguments with
+optional parentheses.
 
 Evaluate each `IO::write_byte` argument once. Store its octet in application
 memory and issue one length-one write. Prove the `Byte` invariant or check

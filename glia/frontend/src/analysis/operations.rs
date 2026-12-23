@@ -110,6 +110,7 @@ fn scalar(ty: &Type) -> Option<Shape> {
         "unit" => Shape::Unit,
         "i32" => Shape::I32,
         "Byte" => Shape::Byte,
+        "string" => Shape::String,
         _ => return None,
     })
 }

@@ -29,6 +29,7 @@ pub(crate) struct Def {
 pub(crate) enum Node {
     Name(NameId),
     Integer(i32),
+    String(String),
     Unit,
     Group(ExprId),
     Pair(ExprId, ExprId),
