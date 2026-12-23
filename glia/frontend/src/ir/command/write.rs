@@ -3,8 +3,9 @@
 use super::*;
 use crate::ir::ByteOperation;
 
-pub(super) const IMPORTS: &str = r#"  (import "glia.command.v2" "write" (func (param i32 i32) (result i32)))
-  (import "glia.data.v2" "memory" (memory 1))
+pub(super) const WRITE: &str = r#"  (import "glia.command.v2" "write" (func (param i32 i32) (result i32)))
+"#;
+pub(super) const MEMORY: &str = r#"  (import "glia.data.v2" "memory" (memory 1))
 "#;
 
 #[derive(PartialEq)]
@@ -127,6 +128,51 @@ impl Emitter<'_> {
                 }
                 self.put("    end\n")?;
                 *scope = frame.outer;
+                unit
+            }
+            ReadOrFail(id)
+                if *top == unit
+                    && matches!(
+                        node(id)?,
+                        Op::Perform {
+                            operation: ByteOperation::Read,
+                            ..
+                        }
+                    ) =>
+            {
+                // -1 is an uncaught ReadError here, never a missing byte.
+                self.put("    call $byte\n")?;
+                self.instruction("    local.tee ", temp.into())?;
+                self.put("    i32.const -1\n    i32.eq\n    if\n      i32.const 1\n      return\n    end\n")?;
+                self.instruction("    local.get ", temp.into())?;
+                Some(OptionByte)
+            }
+            WriteStringOrFail { site, literal } if top.is_none() => {
+                let Op::Perform {
+                    operation: ByteOperation::WriteString,
+                    mut argument,
+                    ..
+                } = node(site)?
+                else {
+                    return Err(invalid());
+                };
+                // A different literal of the same length would pass all
+                // size checks. Verify the original argument occurrence.
+                while let Op::Group(next) = node(argument)? {
+                    charge(self.work, 1)?;
+                    if next.0 >= argument.0 {
+                        return Err(invalid());
+                    }
+                    argument = next;
+                }
+                if argument != literal {
+                    return Err(invalid());
+                }
+                let len = strings::literal(plan, literal, i)?.len();
+                self.instruction("    i32.const ", self.literal_cursor as i64)?;
+                self.instruction("    i32.const ", len as i64)?;
+                self.literal_cursor = self.literal_cursor.checked_add(len).ok_or(OutputLimit)?;
+                self.put("    call 0\n    if\n      i32.const 1\n      return\n    end\n")?;
                 unit
             }
             WriteOrFail(id)

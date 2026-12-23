@@ -5,6 +5,13 @@ use cid::Cid;
 const RAW_CODEC: u64 = 0x55;
 const BLAKE3_256_MULTIHASH_CODE: u64 = 0x1e;
 
+pub(crate) fn is_canonical(cid: &Cid) -> bool {
+    cid.version() == cid::Version::V1
+        && cid.codec() == RAW_CODEC
+        && cid.hash().code() == BLAKE3_256_MULTIHASH_CODE
+        && cid.hash().size() == 32
+}
+
 /// Derive the canonical CIDv1/raw/BLAKE3-256 routing key for `data`.
 #[must_use]
 pub fn derive(data: &[u8]) -> Cid {

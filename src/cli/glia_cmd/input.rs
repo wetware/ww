@@ -14,23 +14,38 @@ const SOURCE_LIMIT: usize = 1 << 20;
 const CHUNK: usize = 16 * 1024;
 
 #[derive(clap::Args)]
-pub(super) struct CompileArgs {
+pub(crate) struct Source {
     /// Read a local file. Omit FILE to read standard input.
     #[arg(value_name = "FILE")]
     file: Option<PathBuf>,
-
-    /// Send WebAssembly text to the driver instead of Glia source.
-    #[arg(long)]
-    pub(super) from_wat: bool,
 
     /// Replace FILE after validation. Omit -o for binary standard output.
     #[arg(short = 'o', value_name = "FILE")]
     output: Option<PathBuf>,
 }
 
+// Keep the driver mode separate from the registered source-only arguments.
+#[derive(clap::Args)]
+pub(super) struct CompileArgs {
+    #[command(flatten)]
+    pub(super) source: Source,
+    /// Send WebAssembly text to the driver instead of Glia source.
+    #[arg(long)]
+    pub(super) from_wat: bool,
+}
+
+impl From<Source> for CompileArgs {
+    fn from(source: Source) -> Self {
+        Self {
+            source,
+            from_wat: false,
+        }
+    }
+}
+
 impl CompileArgs {
-    pub(super) fn destination<'a>(&'a self, stdout: &'a mut dyn io::Write) -> Destination<'a> {
-        match &self.output {
+    pub(super) fn destination<W>(&self, stdout: W) -> Destination<'_, W> {
+        match &self.source.output {
             Some(path) => Destination::File(path),
             None => Destination::Stdout(stdout),
         }
@@ -48,7 +63,7 @@ impl CompileArgs {
             SOURCE_LIMIT
         };
         tokio::pin!(interrupt);
-        let Some(path) = &self.file else {
+        let Some(path) = &self.source.file else {
             return read_bounded(stdin, limit, interrupt)
                 .await
                 .context("read compiler stdin");

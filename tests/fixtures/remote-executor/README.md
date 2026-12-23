@@ -234,7 +234,7 @@ three launches across the cases, two supervisors and one worker.
 The checked tuple controls launch grant selection. The shared pinset cache
 can still serve other available content by known CID. A path or package CID
 carries no launch permission. `Runtime.load` accepts compatible component
-bytes from any source available to the supervisor. An image-bound
+bytes and immutable content through provisioned retrieval facilities. An image-bound
 `Executor` permits spawns of one loaded component. Checkpoint 2 exercises service authority and delegation to a stand-in.
 
 ## Supervisor authority delegation

@@ -235,7 +235,7 @@ outside the command profile yield `Unsupported`. An unexplained gap,
 stale ID or origin mismatch yields `InconsistentAnalysis`.
 The [guard tests](../../glia/frontend/src/ir/external_tests.rs) cover
 both outcomes. The [command profile](../../glia/frontend-cell/src/prelude.rs)
-selects `IO::read_byte`, `IO::write_byte`, `Byte::of_i32`, `Byte::to_i32`
+selects `IO::read_byte`, `IO::write_byte`, `IO::write_string`, `Byte::of_i32`, `Byte::to_i32`
 and `Option::fold` via `analyze_with_ordinary`. Other checker callers keep
 their own selections. The provider uses `Analysis::ordinary`
 for all five kinds. The [command tests](../../glia/frontend/src/ir/command/tests.rs)
@@ -271,10 +271,11 @@ are created.
 ### Byte write specialization
 
 The [specializer](../../glia/frontend/src/ir/specialize/write.rs) admits
-the write path in initializers and the command entry. Static aliases
+byte I/O in initializers and the command entry. Static aliases
 retain their registered ordinary declaration. The planner checks each
-instance against its original declaration. Unsupported reads and
-`Byte::to_i32` still stop planning even in dormant definitions.
+instance against its original declaration. `Byte::to_i32` still stops
+planning even in dormant definitions. A read in an unreachable function
+requires no stream. Calls to effectful named helpers remain unsupported.
 `Byte` and `Option Byte` are local logical values. Neither changes the
 four scalar function signatures.
 
@@ -286,6 +287,12 @@ unit. The builder restores the enclosing callback after each nested
 region. A reference to runtime data from another activation or callback
 is unsupported. `WriteOrFail` identifies one original operation. Success
 leaves unit. A typed write failure exits immediately without retry.
+
+`ReadOrFail` evaluates its unit argument exactly once and produces an
+optional byte. EOF supplies absence. A typed `ReadError` exits before
+the enclosing callback. Both I/O actions refer to the original checked
+operation, including its declared effect and source occurrence. The
+planner charges one call per action. Buffer refills are an emission detail.
 
 Each fold keeps its three stage records in checked IR. The planner
 requires the final latent row to equal the callback body row directly
@@ -300,7 +307,7 @@ pending limits also apply inside conditional regions.
 
 The [plan tests](../../glia/frontend/src/ir/specialize/write_tests.rs)
 model successful and failed writes. The [command emitter](core-emission.md#byte-output)
-uses the ABI v2 stdout adapter for reachable writes.
+uses the ABI v2 adapters for reachable reads and writes.
 
 ## Ordered products (2d.6a.2)
 

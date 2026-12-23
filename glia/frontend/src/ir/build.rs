@@ -94,6 +94,7 @@ impl<'a> Program<'a> {
             let op = match expr.kind() {
                 Expression::Unit => Op::Unit,
                 Expression::Integer(i) => Op::Integer(i),
+                Expression::String(s) => Op::String(s),
                 Expression::Name(name) => {
                     let id = fact.reference.ok_or_else(inconsistent)?;
                     let instance = graph.instance(id).map_err(|_| inconsistent())?;

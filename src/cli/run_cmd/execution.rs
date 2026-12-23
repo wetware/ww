@@ -11,6 +11,7 @@ use tokio::time::timeout;
 use ww::system_capnp::{byte_stream, executor, process, runtime};
 
 const CHUNK: usize = 16 * 1024;
+pub(super) const COMMAND_EXECUTOR: &str = "command.executor";
 
 pub(super) struct CommandIo<'a> {
     pub stdin: &'a mut (dyn AsyncRead + Unpin),
@@ -36,13 +37,25 @@ impl<'a> TryFrom<UserSession<'a>> for Execution<'a> {
     type Error = anyhow::Error;
 
     fn try_from(session: UserSession<'a>) -> Result<Self> {
-        ensure!(
-            session.grant.has_runtime(),
-            "launch denied: session lacks execution authority"
-        );
+        // Only the program designation participates. Tool Executors and
+        // aliases cannot stand in for it, even with identical bytecode.
+        let mut image = None;
+        for extra in session.grant.get_extras()? {
+            if extra.get_name()?.to_str()? == COMMAND_EXECUTOR {
+                ensure!(image.is_none(), "launch denied: duplicate command.executor");
+                ensure!(extra.has_cap(), "launch denied: empty command.executor");
+                image = Some(extra.get_cap().get_as_capability()?);
+            }
+        }
+        let grant = match (image, session.grant.has_runtime()) {
+            (Some(executor), false) => Grant::Image(executor),
+            (None, true) => Grant::Bytes(session.grant.get_runtime()?),
+            (None, false) => anyhow::bail!("launch denied: session lacks execution authority"),
+            (Some(_), true) => anyhow::bail!("launch denied: ambiguous execution authority"),
+        };
         Ok(Self {
             peer: session.peer,
-            grant: Grant::Bytes(session.grant.get_runtime()?),
+            grant,
             interrupt: session.interrupt,
         })
     }
@@ -79,12 +92,12 @@ impl<'a> Execution<'a> {
             Grant::Image(executor) => executor,
             Grant::Bytes(runtime) => interruptible(interrupt.as_mut(), async {
                 let mut load = runtime.load_request();
-                load.get().set_wasm(bytes);
+                load.get().init_executable().set_bytecode(bytes);
                 let response = timeout(SETUP_TIMEOUT, load.send().promise)
                     .await
                     .context("Host timed out loading command component")?
                     .context("Host refused to load command component")?;
-                Ok(response.get()?.get_executor()?)
+                cell::executable::loaded_bytecode(bytes, response.get()?)
             })
             .await
             .context("command not dispatched")?,

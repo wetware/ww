@@ -71,15 +71,9 @@ pub(super) async fn load(
     bytes: &[u8],
 ) -> executor::Client {
     let mut load = runtime.load_request();
-    load.get().set_wasm(bytes);
-    load.send()
-        .promise
-        .await
-        .unwrap()
-        .get()
-        .unwrap()
-        .get_executor()
-        .unwrap()
+    load.get().init_executable().set_bytecode(bytes);
+    let response = load.send().promise.await.unwrap();
+    cell::executable::loaded_bytecode(bytes, response.get().unwrap()).unwrap()
 }
 
 #[tokio::test(flavor = "current_thread")]

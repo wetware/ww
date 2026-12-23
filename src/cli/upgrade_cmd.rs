@@ -74,14 +74,16 @@ impl ReleaseArgs {
         if let Some(path) = &self.trusted_release_keys {
             return Ok(path.clone());
         }
-        let local = dirs::home_dir()
-            .context("cannot determine HOME")?
-            .join(".ww/release-keys");
-        if ww::upgrade::storage::exists(&local)? {
-            return Ok(local);
-        }
-        Ok("/etc/wetware/release-keys".into())
+        default_keyring_path(&dirs::home_dir().context("cannot determine HOME")?)
     }
+}
+
+pub(super) fn default_keyring_path(home: &Path) -> Result<PathBuf> {
+    let local = home.join(".ww/release-keys");
+    if ww::upgrade::storage::exists(&local)? {
+        return Ok(local);
+    }
+    Ok("/etc/wetware/release-keys".into())
 }
 
 #[derive(Args, Debug)]
@@ -823,7 +825,7 @@ async fn installed_release(root: &Path, args: &ReleaseArgs) -> Result<SelectedRe
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use clap::Parser;
     use ed25519_dalek::{Signer, SigningKey};
@@ -1063,6 +1065,14 @@ mod tests {
             ipns_routing_url: Some("http://127.0.0.1:1".into()),
             trusted_release_keys: Some(trusted_release_keys),
         }
+    }
+
+    pub(crate) async fn signed_capture_fixture(home: &Path) -> Result<SelectedRelease> {
+        let fixture = Fixture::new(platform()?);
+        let server = Server::start(fixture.routes.clone()).await;
+        let release = args(&fixture, &server, home);
+        std::fs::copy(release.keyring_path()?, home.join(".ww/release-keys"))?;
+        select_release(&release, Scope::Both).await
     }
 
     include!("upgrade_cmd/channel_tests.rs");

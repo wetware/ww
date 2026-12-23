@@ -80,7 +80,7 @@ fn compare(a: &Analysis<'_>, ir: &Program<'_>) {
                 assert_eq!(join(ir, occurrence.effect), occurrence.declared.into());
                 let (direction, error) = match operation {
                     ByteOperation::Read => ("input", "ReadError"),
-                    ByteOperation::Write => ("output", "WriteError"),
+                    ByteOperation::Write | ByteOperation::WriteString => ("output", "WriteError"),
                 };
                 let RowExpr::Fixed(labels, at) =
                     ir.graph.inspect(occurrence.declared, &mut 32).unwrap()
@@ -380,19 +380,16 @@ fn profiles_are_distinct_even_with_identical_source_spelling() {
                 Err(Failure::Unsupported(_))
             ));
         }
-        // A read or reverse conversion remains unsupported even through a
-        // dormant body or unused alias. Inventory inspection is charged.
-        for (src, rejected) in [
-            (ECHO, "perform IO::read_byte ()"),
-            (
-                "let f = Byte::to_i32 let g = f let main () = ()",
-                "Byte::to_i32",
-            ),
-            (
-                "let unused () = perform IO::read_byte () let main () = ()",
-                "perform IO::read_byte ()",
-            ),
-        ] {
+        // A dormant read requires no executable body or input authority.
+        let dormant = "let unused () = perform IO::read_byte () let main () = ()";
+        let a = check(dormant, planner, &mut 4096);
+        let ir = Program::build(&a, &mut 4096).unwrap();
+        specialize::Plan::build(&ir, &mut 4096, specialize::Limits::default()).unwrap();
+
+        // Reverse conversion remains unsupported even through an unused alias.
+        {
+            let src = "let f = Byte::to_i32 let g = f let main () = ()";
+            let rejected = "Byte::to_i32";
             let a = check(src, planner, &mut 4096);
             let ir = Program::build(&a, &mut 4096).unwrap();
             let build = |mut work| {
@@ -463,7 +460,8 @@ fn measure(
 #[test]
 fn admission_failure_is_atomic_and_retries_with_the_exact_budget() {
     for planner in PLANNERS {
-        for src in [ECHO, GREETING, &nested(9)] {
+        let text = format!(r#"let _ = perform IO::write_string ("λ") {ECHO}"#);
+        for src in [ECHO, GREETING, &nested(9), &text] {
             let mut work = u32::MAX;
             let a = check(src, planner, &mut work);
             let (out, cost, count, bytes, peak) = measure(&a, u32::MAX, 0);
@@ -527,4 +525,60 @@ fn scale(planner: Planning, mode: &str, src: &str, n: usize) {
         size_of::<Node>(),
         size_of::<Stage>()
     );
+}
+
+#[test]
+fn string_occurrences_keep_exact_sites_and_effects() {
+    let source =
+        r#"let _ = perform IO::write_string "λ" let main () = perform IO::write_string ("λ")"#;
+    for planner in PLANNERS {
+        let a = check(source, planner, &mut 4096);
+        let ir = Program::build(&a, &mut 4096).unwrap();
+        compare(&a, &ir);
+        let sites: Vec<_> = ir
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                let Op::Perform {
+                    operation: ByteOperation::WriteString,
+                    argument,
+                    occurrence,
+                    ..
+                } = n.op
+                else {
+                    return None;
+                };
+                let text = ir.node(bare(&ir, argument));
+                assert_eq!(&source[text.span.clone()], r#""λ""#);
+                assert!(matches!(text.op, Op::String("λ")));
+                assert_eq!(
+                    ir.graph.resolve(text.judgment.ty, &mut 16).unwrap().1,
+                    Shape::String
+                );
+                Some((text.span.clone(), occurrence))
+            })
+            .collect();
+        assert_eq!(sites.len(), 2);
+        assert_ne!(sites[0].0, sites[1].0);
+        assert_eq!(sites[0].1.declaration, sites[1].1.declaration);
+        assert_ne!(sites[0].1.effect, sites[1].1.effect);
+        let wrong_revision = crate::analysis::Prelude {
+            revision: sites::BYTE_OPERATIONS.revision,
+            ..sites::OPERATIONS
+        };
+        let stale = analyze_with_ordinary(
+            source,
+            1,
+            Some(wrong_revision),
+            &sites::declarations(),
+            &mut 4096,
+            planner,
+            Retention::Conservative,
+        )
+        .unwrap();
+        assert!(matches!(
+            Program::build(&stale, &mut 4096),
+            Err(Failure::Unsupported(_))
+        ));
+    }
 }

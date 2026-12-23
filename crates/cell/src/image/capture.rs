@@ -107,6 +107,20 @@ impl CaptureBatch {
         cancellation: CaptureCancellation,
         capture_guard: impl Send + 'static,
     ) -> Result<Self> {
+        Self::capture_checked(requests, transaction, cancellation, capture_guard, |_| {
+            Ok(())
+        })
+        .await
+        .map(|(batch, ())| batch)
+    }
+
+    pub(super) async fn capture_checked<T: Send + 'static>(
+        requests: Vec<CaptureRequest>,
+        transaction: &cache::ForegroundTransaction,
+        cancellation: CaptureCancellation,
+        capture_guard: impl Send + 'static,
+        check: impl FnOnce(&[CapturedSource]) -> Result<T> + Send + 'static,
+    ) -> Result<(Self, T)> {
         ensure!(
             requests.len() <= MAX_OPERATIONS,
             "capture source operation limit exceeded"
@@ -115,7 +129,12 @@ impl CaptureBatch {
             transaction,
             cancellation,
             capture_guard,
-            move |cancellation| capture_sync(requests, cancellation, Limits::default()),
+            move |cancellation| {
+                let batch = capture_sync(requests, cancellation.clone(), Limits::default())?;
+                cancellation.check()?;
+                let checked = check(batch.sources())?;
+                Ok((batch, checked))
+            },
         )
         .await
     }
@@ -131,12 +150,12 @@ impl CaptureBatch {
     }
 }
 
-async fn run_capture(
+async fn run_capture<T: Send + 'static>(
     transaction: &cache::ForegroundTransaction,
     cancellation: CaptureCancellation,
     capture_guard: impl Send + 'static,
-    capture: impl FnOnce(CaptureCancellation) -> Result<CaptureBatch> + Send + 'static,
-) -> Result<CaptureBatch> {
+    capture: impl FnOnce(CaptureCancellation) -> Result<T> + Send + 'static,
+) -> Result<T> {
     let mut cancel_on_drop = CancelOnDrop(Some(cancellation.clone()));
     cancellation.check()?;
     let permit = WORKER
@@ -1049,7 +1068,7 @@ pub(super) mod tests {
         let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let guard = Guard(released.clone());
         let task = tokio::spawn(async move {
-            run_capture(&transaction, worker_cancel, guard, move |cancel| {
+            run_capture::<CaptureBatch>(&transaction, worker_cancel, guard, move |cancel| {
                 let fd = fs::openat(CWD, dir.path(), directory_flags(), Mode::empty()).unwrap();
                 started_tx.send(()).unwrap();
                 release_rx.recv().unwrap();

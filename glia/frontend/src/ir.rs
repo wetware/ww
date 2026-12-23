@@ -117,12 +117,14 @@ pub(crate) struct Stage<'a> {
 pub(crate) enum ByteOperation {
     Read,
     Write,
+    WriteString,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Op<'a> {
     Unit,
     Integer(i32),
+    String(&'a str),
     Reference(&'a Instance),
     Ordinary {
         instance: &'a Instance,

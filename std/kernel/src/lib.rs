@@ -108,15 +108,18 @@ async fn install_status_route(
     })?;
 
     let mut load = runtime.load_request();
-    load.get().set_wasm(&wasm);
-    let executor = load.send().pipeline.get_executor();
+    load.get().init_executable().set_bytecode(&wasm);
+    let load = load.send();
+    let executor = load.pipeline.get_executor();
 
     let membrane: Membrane = capnp_rpc::new_client(StatusMembrane { peer_id, stat });
     let mut listen = listener.listen_request();
     listen.get().set_executor(executor);
     listen.get().set_prefix(STATUS_ROUTE);
     listen.get().set_membrane(membrane);
-    listen.send().promise.await?;
+    let registration = listen.send();
+    system::bytecode_executor(load.promise.await?.get()?)?;
+    registration.promise.await?;
 
     log::info!("registered {STATUS_ROUTE} with {path}");
     Ok(())

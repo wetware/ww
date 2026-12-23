@@ -163,6 +163,12 @@ impl Run {
             "expected {expected}: {}",
             self.diagnostic
         );
+        if self.diagnostic.len() <= 256 {
+            eprintln!(
+                "driver rejected status={} artifact_bytes=0 diagnostic={:?}",
+                self.code, self.diagnostic
+            );
+        }
         self.diagnostic
     }
 }
@@ -403,16 +409,9 @@ impl Driver {
 
         // Independent Host authorization. No compile stage has the loader.
         let mut load = runtime.load_request();
-        load.get().set_wasm(&binary);
-        let command = load
-            .send()
-            .promise
-            .await
-            .unwrap()
-            .get()
-            .unwrap()
-            .get_executor()
-            .unwrap();
+        load.get().init_executable().set_bytecode(&binary);
+        let reply = load.send().promise.await.unwrap();
+        let command = cell::executable::loaded_bytecode(&binary, reply.get().unwrap()).unwrap();
         for _ in 0..2 {
             assert_eq!(
                 invoke(&command, None, &[], false).await.unwrap(),

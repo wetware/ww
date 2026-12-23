@@ -1,6 +1,7 @@
 use super::*;
 use crate::{ir::sites, types::Planning};
 
+const ECHO: &str = include_str!("../../../../../../tests/glia/conformance/m1/echo-byte.glia");
 const HI: &str = include_str!("../../../../tests/fixtures/emission/greeting.glia");
 fn check<'a>(src: &'a str, planner: Planning, work: &mut u32) -> Analysis<'a> {
     analyze_with_ordinary(
@@ -25,17 +26,24 @@ fn nested(n: usize) -> String {
 
 #[test]
 fn conditional_emission_is_atomic_and_retryable() {
-    for src in [HI, &nested(4)] {
+    let mixed = format!(r#"let _ = perform IO::write_string "λ" {HI}"#);
+    for src in [HI, ECHO, &nested(4), &mixed] {
         for planner in [Full, Guarded] {
             let mut work = u32::MAX;
             let a = check(src, planner, &mut work);
             let ir = Program::build(&a, &mut work).unwrap();
             let p = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
             let need = requirements(&p, &mut 65536).unwrap();
-            assert!(need.write && need.entry_writes);
-            assert_eq!(need.machine, 4);
+            assert!(need.write && need.entry_io);
+            assert_eq!(need.read, src == ECHO);
+            assert_eq!(need.literal_bytes, if src == mixed { 2 } else { 0 });
+            assert_eq!(need.machine, if need.read { 3 } else { 4 });
             let before = work;
             let text = emit(&p, &mut work, LIMITS).unwrap();
+            assert_eq!(
+                need.instructions,
+                text.lines().filter(|l| l.starts_with("    ")).count()
+            );
             let cost = before - work;
             let baseline = trial(&p, &text, cost, 0);
             let count = baseline.2;
@@ -51,7 +59,7 @@ fn conditional_emission_is_atomic_and_retryable() {
                 assert_eq!(trial(&p, &text, cost, 0), baseline);
             }
             let exact = Limits {
-                functions: 3,
+                functions: if need.read { 5 } else { 3 },
                 locals: ir.folds.len() + 1,
                 operations: p.ops.len(),
                 scratch_bytes: scratch_bytes(a.bindings())
@@ -62,7 +70,7 @@ fn conditional_emission_is_atomic_and_retryable() {
             for (limits, failure) in [
                 (
                     Limits {
-                        functions: 2,
+                        functions: exact.functions - 1,
                         ..exact
                     },
                     FunctionLimit,
@@ -139,6 +147,7 @@ fn conditional_markers_require_their_original_fold_and_callback() {
                 fold,
                 callback: wrong,
             },
+            ReadOrFail(_) | WriteStringOrFail { .. } => unreachable!(),
             WriteOrFail(_) => WriteOrFail(other),
             End(_) => End(other),
             OfI32 { declaration, .. } => OfI32 {
@@ -190,4 +199,68 @@ fn deep_and_wide_writes_use_bounded_explicit_scratch() {
             }
         }
     }).unwrap().join().unwrap();
+}
+
+#[test]
+fn literal_sites_cannot_exchange_equal_length_ranges() {
+    let source =
+        r#"let _ = perform IO::write_string ("a") let main () = perform IO::write_string "b""#;
+    let a = check(source, Guarded, &mut 4096);
+    let ir = Program::build(&a, &mut 4096).unwrap();
+    let mut p = Plan::build(&ir, &mut 4096, SpecializationLimits::default()).unwrap();
+    let sites: Vec<_> = p
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match op {
+            Action::Byte(ByteAction::WriteStringOrFail { site, literal }) => {
+                Some((i, *site, *literal))
+            }
+            _ => None,
+        })
+        .collect();
+    let [(first, site, _), (_, _, literal)] = sites[..] else {
+        panic!()
+    };
+    let original = p.ops[first];
+    let expected = emit(&p, &mut 4096, LIMITS).unwrap();
+    p.ops[first] = Action::Byte(ByteAction::WriteStringOrFail { site, literal });
+    assert_eq!(
+        emit(&p, &mut 4096, LIMITS),
+        Err(InvalidPlan { action: first })
+    );
+    p.ops[first] = original;
+    assert_eq!(emit(&p, &mut 4096, LIMITS).unwrap(), expected);
+}
+
+#[test]
+fn literal_data_charges_bytes_and_page_boundaries() {
+    for size in [0, 1, 65536 - strings::START, 65537 - strings::START, 65537] {
+        let src = format!(
+            r#"let main () = perform IO::write_string "{}""#,
+            "x".repeat(size)
+        );
+        for planner in [Full, Guarded] {
+            let mut work = 10_000_000;
+            let a = check(&src, planner, &mut work);
+            let ir = Program::build(&a, &mut work).unwrap();
+            let p = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
+            let need = requirements(&p, &mut 4096).unwrap();
+            assert_eq!(need.literal_bytes, size);
+            assert_eq!(need.machine, 2);
+            let before = work;
+            let text = emit(&p, &mut work, LIMITS).unwrap();
+            let pages = (strings::START + size).div_ceil(65536);
+            assert!(text.contains(&format!("(memory {pages})")));
+            assert_eq!(text.matches("    call 0\n").count(), 1);
+            let cost = before - work;
+            let baseline = trial(&p, &text, cost, 0);
+            assert_eq!(trial(&p, &text, cost - 1, 0).0, Err(WorkLimit));
+            for fail in 1..=baseline.2 {
+                assert_eq!(trial(&p, &text, cost, fail).0, Err(Allocation));
+                assert_eq!(trial(&p, &text, cost, 0), baseline);
+            }
+            eprintln!("string {planner:?} length={size} total={} emit={cost} wat={} pages={pages} allocations={}",10_000_000-work,text.len(),baseline.2);
+        }
+    }
 }

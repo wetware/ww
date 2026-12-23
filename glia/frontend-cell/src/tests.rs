@@ -1,6 +1,8 @@
 use super::{compile, faults, profile::*};
 
-const SOURCES: [&[u8]; 2] = [
+const SOURCES: [&[u8]; 4] = [
+    include_bytes!("../../frontend/tests/fixtures/emission/hello-world.glia"),
+    ECHO.as_bytes(),
     include_bytes!("../../frontend/tests/fixtures/specialize/initialize.glia"),
     include_bytes!("../../frontend/tests/fixtures/emission/arithmetic.glia"),
 ];
@@ -67,7 +69,7 @@ fn command_inventory_has_exact_sites_and_analysis_local_handles() {
         analysis::{Failure, OrdinaryKind::*},
         types::Planning::*,
     };
-    for revision in [2, 3] {
+    for revision in [2, 3, 4] {
         assert_eq!(
             prelude::analyze(ECHO, revision, &mut { WORK }, Guarded).err(),
             Some(Failure::InvalidHandle)
@@ -91,9 +93,9 @@ fn command_inventory_has_exact_sites_and_analysis_local_handles() {
         assert!(previous.ordinary(d.id).is_none());
     }
     let ops = a.prelude().unwrap();
-    assert_eq!(ops.revision, 2);
-    assert_eq!(ops.source, "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}\noperation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}");
-    assert_eq!(a.operations().count(), 2);
+    assert_eq!(ops.revision, 4);
+    assert_eq!(ops.source, "operation IO::read_byte : unit -> Option Byte !{input,suspend,fail(ReadError)}\noperation IO::write_byte : Byte -> unit !{output,suspend,fail(WriteError)}\noperation IO::write_string : string -> unit !{output,suspend,fail(WriteError)}");
+    assert_eq!(a.operations().count(), 3);
     for (id, op) in a.operations() {
         assert!(std::ptr::eq(a.operation(id).unwrap(), op));
         assert!(previous.operation(id).is_none());
@@ -118,7 +120,6 @@ fn diagnostics_keep_command_and_prelude_revisions_separate() {
             "let main () = let _ = Pair::first (1, 2) in ()",
             "check Unsupported 22..33",
         ),
-        (ECHO, "specialization Unsupported 70..94"),
     ] {
         let diagnostic = compile(src.as_bytes(), &mut { WORK }, PLAN, EMIT).unwrap_err();
         assert_eq!(
@@ -162,6 +163,7 @@ fn profile_admission_retries_with_the_exact_checking_allowance() {
     };
     for src in [
         ECHO,
+        include_str!("../../frontend/tests/fixtures/emission/hello-world.glia"),
         include_str!("../../frontend/tests/fixtures/emission/greeting.glia"),
     ] {
         for planner in [Full, Guarded] {

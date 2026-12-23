@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add an internal user Terminal path for local components and accepted
+  compiler output. Reject competing program grants and retain the selected
+  Executor's limits. Stop before dispatch if the compiler observed an
+  interrupt while returning its output. Public `ww run` admission remains unchanged
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
+
 - Retain an interrupted command spawn until its reply or deadline. Report
   unconfirmed cleanup when the caller cannot verify termination through
   the owning Process ([#1152](https://github.com/wetware/ww/issues/1152)).
@@ -36,6 +42,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add shared native and guest bindings for IPv4 `SocketAddress`, `Datagram`
   and `CandidateSink`. The P3 fixture uses the shared schema. Stock discovery
   remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- **Breaking** — `Runtime.load` now accepts `Executable` and returns a
+  pipelineable `Executor` and typed `LoadOutcome`. General Runtime grants
+  cover bytecode, verified raw blocks and UnixFS files by CID or rooted path.
+  Rebuild Hosts and guests together and update method allowlists.
+  Image-bound Executor grants retain their scope ([#1152](https://github.com/wetware/ww/issues/1152)).
 
 - Propose `0.2.1` for fresh installations. Release descriptor schema 2 signs
   the FHS file inventory, including the bundled `welcome` command. The installer

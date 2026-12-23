@@ -2,11 +2,12 @@
 //! A blocking Tokio stdin read could outlive both cancellation and the session.
 
 use super::CompileArgs;
+use crate::glia_cmd::descriptor::Mode;
 use anyhow::{ensure, Context, Result};
 use std::fs::File;
 use std::future::Future;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::AsFd;
 use std::os::unix::fs::FileTypeExt;
 use tokio::net::unix::pipe::Receiver;
 
@@ -18,7 +19,7 @@ impl CompileArgs {
         stdin: &impl AsFd,
         interrupt: impl Future<Output = io::Result<()>>,
     ) -> Result<Vec<u8>> {
-        if self.file.is_some() {
+        if self.source.file.is_some() {
             return self.read(&mut tokio::io::empty(), interrupt).await;
         }
 
@@ -43,7 +44,7 @@ impl CompileArgs {
 
         // Receiver sets O_NONBLOCK on the shared open file description.
         // Arm restoration before registration, which can also fail.
-        let mut mode = PipeMode::capture(fd)?;
+        let mut mode = Mode::capture(fd)?;
         let result = async {
             let mut pipe = Receiver::from_file(file).context("register compiler stdin pipe")?;
             self.read(&mut pipe, interrupt).await
@@ -51,47 +52,5 @@ impl CompileArgs {
         .await;
         mode.restore().context("restore compiler stdin mode")?;
         result
-    }
-}
-
-pub(super) fn flags(fd: &impl AsFd) -> io::Result<libc::c_int> {
-    // SAFETY: the descriptor is borrowed for this call. F_GETFL takes no argument.
-    let flags = unsafe { libc::fcntl(fd.as_fd().as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(flags)
-}
-
-struct PipeMode<'a> {
-    fd: BorrowedFd<'a>,
-    restore_blocking: bool,
-}
-
-impl<'a> PipeMode<'a> {
-    fn capture(fd: BorrowedFd<'a>) -> io::Result<Self> {
-        Ok(Self {
-            fd,
-            restore_blocking: flags(&fd)? & libc::O_NONBLOCK == 0,
-        })
-    }
-
-    fn restore(&mut self) -> io::Result<()> {
-        if self.restore_blocking {
-            let blocking = flags(&self.fd)? & !libc::O_NONBLOCK;
-            // SAFETY: the borrow keeps the descriptor open. F_SETFL takes an int.
-            if unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_SETFL, blocking) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            self.restore_blocking = false;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for PipeMode<'_> {
-    fn drop(&mut self) {
-        // Also cover a dropped session future before read_native returns.
-        let _ = self.restore();
     }
 }

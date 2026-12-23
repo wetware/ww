@@ -41,7 +41,9 @@ fn compile(source: &str) -> String {
 }
 
 mod arithmetic;
+mod echo;
 mod qualification;
+mod strings;
 mod write;
 
 struct Pipeline<'a> {
@@ -111,16 +113,9 @@ impl Pipeline<'_> {
     ) -> (u128, u128, Vec<u8>) {
         let start = std::time::Instant::now();
         let mut request = self.runtime.load_request();
-        request.get().set_wasm(component);
-        let command = request
-            .send()
-            .promise
-            .await
-            .unwrap()
-            .get()
-            .unwrap()
-            .get_executor()
-            .unwrap();
+        request.get().init_executable().set_bytecode(component);
+        let reply = request.send().promise.await.unwrap();
+        let command = ::cell::executable::loaded_bytecode(component, reply.get().unwrap()).unwrap();
         let loaded = std::time::Instant::now();
         let (status, out, err) =
             timeout(Duration::from_secs(30), invoke(&command, None, &[], false))
@@ -343,6 +338,10 @@ pub async fn test(
     };
     assert_eq!(STAGE_LIMIT, ::cell::sched::MAX_COMPONENT_BYTES);
     p.production.controls(runtime).await;
+    strings::test(&p).await;
+    timeout(Duration::from_secs(90), echo::test(&p))
+        .await
+        .expect("echo completion or cleanup");
     write::test(&p).await;
     stage_limits(&p).await;
     qualification::test(&p).await;

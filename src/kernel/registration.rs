@@ -46,7 +46,7 @@ pub(super) fn root_export(
 
 impl Registrar {
     fn issuer(&self, ceiling: ExecutionCeiling) -> Rc<dyn ExecutionIssuer> {
-        Rc::new(ExecutionFactory::new(
+        let factory = ExecutionFactory::new(
             self.runtime.wasm_debug,
             self.guard.clone(),
             self.runtime.runtime_engine.clone(),
@@ -56,7 +56,11 @@ impl Registrar {
             Some(self.runtime.pinset_cache.clone()),
             self.registry.clone(),
             ceiling,
-        ))
+        );
+        Rc::new(match &self.runtime.content_client {
+            Some(client) => factory.with_content_client(client.clone()),
+            None => factory,
+        })
     }
 }
 
@@ -91,13 +95,24 @@ impl registrar::Server for Registrar {
         // PID0's initialize deadline bounds this round trip. No watch borrow
         // or gate lock crosses the await. A racing commit or retirement wins.
         policy.ready_request().send().promise.await?;
+        let mut policy = auth_policy::Client {
+            client: policy.client,
+        };
+        let mut ceiling = ceiling;
+        if let Some(binding) = &self.runtime.binding {
+            if binding.guard.issued_seq == self.guard.issued_seq
+                && binding.guard.receiver.same_channel(&self.guard.receiver)
+            {
+                binding.guard.check()?;
+                ceiling = ceiling.intersect(&binding.ceiling);
+                policy = (binding.bind)(self.guard.clone(), policy);
+            }
+        }
         self.gate
             .register_policy(
                 &self.policy,
                 RegisteredPolicy {
-                    policy: auth_policy::Client {
-                        client: policy.client,
-                    },
+                    policy,
                     issuer: (!ceiling.is_disabled()).then(|| self.issuer(ceiling)),
                 },
             )
@@ -149,6 +164,84 @@ mod tests {
             registry: OutboundRegistry::default(),
             ceiling,
         })
+    }
+
+    #[tokio::test]
+    async fn policy_binding_applies_only_to_the_selected_watch_and_epoch() {
+        for mode in [
+            "selected",
+            "different watch",
+            "replacement",
+            "disjoint ceiling",
+        ] {
+            let (_tx, rx) = watch::channel(Epoch::zero());
+            let (_other_tx, other) = watch::channel(Epoch::zero());
+            let mut server =
+                registrar(rx.clone(), ExecutionCeiling::general(Default::default())).await;
+            let issued = EpochGuard {
+                receiver: if mode == "different watch" { other } else { rx },
+                issued_seq: u64::from(mode == "replacement"),
+            };
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = calls.clone();
+            let runtime = &mut Rc::get_mut(&mut server).unwrap().runtime;
+            *runtime = runtime.clone().with_policy_binding(
+                issued,
+                ExecutionCeiling::images(
+                    [cell::routing_key::derive(b"allowed")],
+                    Default::default(),
+                ),
+                move |_, policy| {
+                    observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    policy
+                },
+            );
+            let client: registrar::Client = capnp_rpc::new_client_from_rc(server.clone());
+            let mut request = client.install_request();
+            request
+                .hook
+                .set_invocation_origin(server.pid0.clone())
+                .unwrap();
+            let policy = Rc::new(Policy::default());
+            policy.proceed.notify_one();
+            request
+                .get()
+                .set_policy(capnp_rpc::new_client_from_rc(policy));
+            if mode == "disjoint ceiling" {
+                request
+                    .get()
+                    .init_execution()
+                    .init_images(1)
+                    .set(0, cell::routing_key::derive(b"other").to_string().as_str());
+            } else {
+                request.get().init_execution().set_general(());
+            }
+            request.send().promise.await.unwrap();
+            let registration = server.policy.get().unwrap();
+            let paired = matches!(mode, "selected" | "disjoint ceiling");
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::Relaxed),
+                usize::from(paired)
+            );
+            if mode == "disjoint ceiling" {
+                assert!(registration.issuer.is_none());
+                continue;
+            }
+            let attempt = registration.issuer.as_ref().unwrap().begin().unwrap();
+            assert_eq!(
+                attempt
+                    .offer
+                    .runtime_request()
+                    .send()
+                    .promise
+                    .await
+                    .is_err(),
+                paired
+            );
+            let mut exec = attempt.offer.executor_request();
+            exec.get().set_wasm(b"other");
+            assert_eq!(exec.send().promise.await.is_err(), paired);
+        }
     }
 
     #[tokio::test]
