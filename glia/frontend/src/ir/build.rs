@@ -92,7 +92,8 @@ impl<'a> Program<'a> {
             let inconsistent = || Failure::InconsistentAnalysis(site());
             let fact = analysis.fact(expr).ok_or_else(inconsistent)?;
             let op = match expr.kind() {
-                Expression::OptionSome(_)
+                Expression::List(..)
+                | Expression::OptionSome(_)
                 | Expression::OptionNone
                 | Expression::Match(..)
                 | Expression::Destructure(..)

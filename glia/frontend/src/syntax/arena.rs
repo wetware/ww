@@ -14,6 +14,8 @@ pub(crate) struct PatId(pub(super) usize);
 
 #[derive(Debug)]
 pub(crate) enum Pat {
+    EmptyList,
+    Cons(PatId, PatId),
     Bind(Binder),
     Pair(PatId, PatId),
     None,
@@ -38,6 +40,8 @@ pub(crate) struct Def {
 
 #[derive(Debug)]
 pub(crate) enum Node {
+    // When true, the last expression supplies the list tail.
+    List(Vec<ExprId>, bool),
     OptionNone,
     OptionSome(ExprId),
     Match(ExprId, Vec<(PatId, ExprId)>),
@@ -105,6 +109,29 @@ impl Arena {
             unreachable!()
         };
         (p, *index as usize)
+    }
+
+    pub(crate) fn list_pattern(
+        &mut self,
+        span: Span,
+        heads: Vec<PatId>,
+        tail: Option<PatId>,
+    ) -> Result<PatId, Failure> {
+        // Expand only syntax. The suffix nodes use their actual source
+        // ranges. The closing bracket denotes an implicit empty tail.
+        let mut rest = match tail {
+            Some(id) => id,
+            None => self.pattern(span.end - 1..span.end, Pat::EmptyList)?,
+        };
+        for (i, head) in heads.into_iter().enumerate().rev() {
+            let start = if i == 0 {
+                span.start
+            } else {
+                self.pattern_at(head).0.span.start
+            };
+            rest = self.pattern(start..span.end, Pat::Cons(head, rest))?;
+        }
+        Ok(rest)
     }
 
     pub(crate) fn pattern(&mut self, span: Span, value: Pat) -> Result<PatId, Failure> {

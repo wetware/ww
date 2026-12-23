@@ -49,6 +49,7 @@ pub enum Shape {
     Byte,
     String,
     Option(Ty),
+    List(Ty),
     /// Ordered components. Reusing the same handle expresses sharing.
     Pair(Ty, Ty),
     Arrow {
@@ -66,6 +67,7 @@ pub enum Constructor {
     Byte,
     String,
     Option,
+    List,
     Pair,
     Function,
 }
@@ -80,6 +82,7 @@ impl Shape {
             Self::Byte => Constructor::Byte,
             Self::String => Constructor::String,
             Self::Option(_) => Constructor::Option,
+            Self::List(_) => Constructor::List,
             Self::Pair(..) => Constructor::Pair,
             Self::Arrow { .. } => Constructor::Function,
         }
@@ -421,7 +424,7 @@ impl<'a> Transaction<'a> {
         self.attempt(|tx| {
             tx.step()?;
             match shape {
-                Shape::Option(t) => {
+                Shape::Option(t) | Shape::List(t) => {
                     tx.node(t)?;
                 }
                 Shape::Pair(left, right) => {
@@ -509,7 +512,7 @@ impl<'a> Transaction<'a> {
                 | (Bool, Bool)
                 | (Byte, Byte)
                 | (String, String) => {}
-                (Option(x), Option(y)) => push(&mut self.equations, (x, y))?,
+                (Option(x), Option(y)) | (List(x), List(y)) => push(&mut self.equations, (x, y))?,
                 (Pair(x, y), Pair(u, v)) => {
                     // LIFO: match corresponding left fields first.
                     push(&mut self.equations, (y, v))?;
@@ -598,7 +601,7 @@ impl<'a> Transaction<'a> {
             self.graph.nodes[id.index as usize].visit = active;
             push(&mut self.visits, (id, true))?;
             match node.shape {
-                Shape::Option(t) => push(&mut self.visits, (t, false))?,
+                Shape::Option(t) | Shape::List(t) => push(&mut self.visits, (t, false))?,
                 Shape::Pair(left, right)
                 | Shape::Arrow {
                     argument: left,

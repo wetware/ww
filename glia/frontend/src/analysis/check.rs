@@ -37,6 +37,13 @@ enum Rhs<'f> {
 // cannot change the scope saved for a sibling or enclosing expression.
 enum Task<'f> {
     Eval(Expr<'f>, Scope, Position),
+    List {
+        expr: Expr<'f>,
+        index: usize,
+        start: usize,
+        // The first item establishes the element type and the initial effect.
+        prefix: Option<(Ty, JoinOperand, bool)>,
+    },
     OptionSome(Expr<'f>),
     Destructure(Expr<'f>, Vec<Declaration>),
     Tail(Expr<'f>),
@@ -236,6 +243,10 @@ impl Fact {
             Detail::Atom
                 | Detail::Literal(_)
                 | Detail::NonexpansiveProduct
+                | Detail::List {
+                    nonexpansive: true,
+                    ..
+                }
                 | Detail::NonexpansiveOption
         )
     }
@@ -510,7 +521,10 @@ impl<'f> Checker<'_, 'f, '_> {
             Rhs::Value(mark) => {
                 let kind = match body.detail {
                     Detail::NonexpansiveProduct => Initializer::NonexpansiveProduct,
-                    Detail::NonexpansiveOption => Initializer::NonexpansivePattern,
+                    Detail::NonexpansiveOption
+                    | Detail::List {
+                        nonexpansive: true, ..
+                    } => Initializer::NonexpansivePattern,
                     _ => Initializer::Other,
                 };
                 let id = self.tx.freeze(mark, kind, body.judgment, site)?;
@@ -555,6 +569,31 @@ impl<'f> Checker<'_, 'f, '_> {
             Task::Eval(expr, scope, position) => {
                 *self.span = expr.span();
                 let fact = match expr.kind() {
+                    Expression::List(elements, tail) => {
+                        let count = elements.iter().len() + usize::from(tail.is_some());
+                        if let Some(first) = elements.get(0) {
+                            let start = self.reserve_joins(count - 1)?;
+                            push(
+                                &mut self.tasks,
+                                Task::List {
+                                    expr,
+                                    index: 0,
+                                    start,
+                                    prefix: None,
+                                },
+                            )?;
+                            // With one item the child supplies the only pin endpoint.
+                            let child_position = if count == 1 {
+                                position
+                            } else {
+                                Position::Ordinary
+                            };
+                            push(&mut self.tasks, Task::Eval(first, scope, child_position))?;
+                            return Ok(());
+                        }
+                        let element = self.tx.alloc(Shape::Variable)?;
+                        Fact::new(scope, self.tx.alloc(Shape::List(element))?, self.empty)
+                    }
                     Expression::OptionNone => {
                         let inner = self.tx.alloc(Shape::Variable)?;
                         Fact::new(scope, self.tx.alloc(Shape::Option(inner))?, self.empty)
@@ -685,12 +724,77 @@ impl<'f> Checker<'_, 'f, '_> {
                 };
                 // Only literals and resolved names finish here.
                 let mut atom = self.leaf(expr, fact, position)?;
-                atom.detail = if matches!(expr.kind(), Expression::OptionNone) {
-                    Detail::NonexpansiveOption
-                } else {
-                    Detail::Atom
+                atom.detail = match expr.kind() {
+                    Expression::OptionNone => Detail::NonexpansiveOption,
+                    Expression::List(..) => Detail::List {
+                        start: 0,
+                        nonexpansive: true,
+                    },
+                    _ => Detail::Atom,
                 };
                 (expr, atom)
+            }
+            Task::List {
+                expr,
+                index,
+                start,
+                prefix,
+            } => {
+                let Expression::List(elements, tail) = expr.kind() else {
+                    unreachable!()
+                };
+                let n = elements.iter().len();
+                let child = elements.get(index).or(tail).unwrap();
+                let next =
+                    elements
+                        .get(index + 1)
+                        .or_else(|| if index + 1 == n { tail } else { None });
+                let first = self.fact(elements.get(0).unwrap());
+                let (ty, effect, nonexpansive) = if let Some((list, previous, value)) = prefix {
+                    let expected = if index == n { list } else { first.judgment.ty };
+                    let item = self.operand(child, expected)?;
+                    let end = if next.is_none() {
+                        expr.span().end
+                    } else {
+                        child.span().end
+                    };
+                    *self.span = expr.span().start..end;
+                    let joined =
+                        self.join(previous, item.effect, self.origin(self.span.clone()))?;
+                    let JoinSource::Join { index: join, .. } = joined.source() else {
+                        unreachable!()
+                    };
+                    self.tables.join_indices[start + index - 1] = join;
+                    (list, joined, value && item.nonexpansive())
+                } else {
+                    (
+                        self.tx.alloc(Shape::List(first.judgment.ty))?,
+                        first.effect,
+                        first.nonexpansive(),
+                    )
+                };
+                if let Some(next) = next {
+                    push(
+                        &mut self.tasks,
+                        Task::List {
+                            expr,
+                            index: index + 1,
+                            start,
+                            prefix: Some((ty, effect, nonexpansive)),
+                        },
+                    )?;
+                    push(
+                        &mut self.tasks,
+                        Task::Eval(next, first.scope, Position::Ordinary),
+                    )?;
+                    return Ok(());
+                }
+                let mut fact = Fact::new(first.scope, ty, effect);
+                fact.detail = Detail::List {
+                    start,
+                    nonexpansive,
+                };
+                (expr, fact)
             }
             Task::OptionSome(expr) => {
                 let Expression::OptionSome(child) = expr.kind() else {
@@ -862,13 +966,7 @@ impl<'f> Checker<'_, 'f, '_> {
                         // Check the left operand before visiting even the first RHS.
                         let x = self.operand(first, ty)?;
                         let count = terms.iter().len();
-                        self.tx.charge(count)?;
-                        // Child expressions can append their own joins. Reserve the
-                        // complete index interval before descending into an RHS.
-                        let indices = &mut self.tables.infix;
-                        let start = indices.len();
-                        indices.try_reserve(count).map_err(|_| Error::Allocation)?;
-                        indices.resize(start + count, 0);
+                        let start = self.reserve_joins(count)?;
                         push(
                             &mut self.tasks,
                             Task::Infix {
@@ -906,7 +1004,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 let JoinSource::Join { index: join, .. } = effect.source() else {
                     unreachable!()
                 };
-                self.tables.infix[start + index] = join;
+                self.tables.join_indices[start + index] = join;
                 if let Some((_, next)) = terms.get(index + 1) {
                     push(
                         &mut self.tasks,
@@ -956,6 +1054,17 @@ impl<'f> Checker<'_, 'f, '_> {
         };
         self.tables.facts[expr.index()] = Some(fact);
         Ok(())
+    }
+
+    // Nested operands may record their own joins. Reserve this expression's
+    // complete interval first, even when some physical rows will be reused.
+    fn reserve_joins(&mut self, count: usize) -> Result<usize> {
+        self.tx.charge(count)?;
+        let indices = &mut self.tables.join_indices;
+        let start = indices.len();
+        indices.try_reserve(count).map_err(|_| Error::Allocation)?;
+        indices.resize(start + count, 0);
+        Ok(start)
     }
 
     fn operand(&mut self, expr: Expr<'_>, ty: Ty) -> Result<Fact> {

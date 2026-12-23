@@ -23,6 +23,9 @@ extern {
         "None" => Token::Symbol("None"),
         "match" => Token::Symbol("match"),
         "case" => Token::Symbol("case"),
+        "[" => Token::Symbol("["),
+        "]" => Token::Symbol("]"),
+        ".." => Token::Symbol(".."),
         "{" => Token::Symbol("{"),
         "}" => Token::Symbol("}"),
         "let" => Token::Symbol("let"),
@@ -77,6 +80,11 @@ Definition: DefId =
 PairPattern: PatId = <l:@L> "(" <x:Pattern> "," <y:Pattern> ")" <r:@R> =>?
     arena.pattern(l..r, Pat::Pair(x, y)).map_err(Into::into);
 Pattern: PatId = {
+    <l:@L> "[" "]" <r:@R> =>? arena.pattern(l..r, Pat::EmptyList).map_err(Into::into),
+    <l:@L> "[" <heads:Comma<Pattern>> <tail:("," ".." <Bind>)?> "]" <r:@R> =>? {
+        let rest = tail.map(|b| arena.pattern(b.span.clone(),Pat::Bind(b))).transpose()?;
+        arena.list_pattern(l..r,heads,rest).map_err(Into::into)
+    },
     <b:Bind> =>? arena.pattern(b.span.clone(), Pat::Bind(b)).map_err(Into::into),
     <l:@L> "None" <r:@R> =>? arena.pattern(l..r, Pat::None).map_err(Into::into),
     <l:@L> "Some" <x:Pattern> <r:@R> =>? arena.pattern(l..r, Pat::Some(x)).map_err(Into::into),
@@ -138,7 +146,18 @@ Atom: ExprId = {
     Primary,
     <x:DecimalArgument> "integer" => x,
 };
+Comma<T>: Vec<T> = {
+    <at:@L> <item:T> =>? parser::append(Vec::new(), item, at),
+    <items:Comma<T>> "," <at:@L> <item:T> =>? parser::append(items, item, at),
+};
+
 Primary: ExprId = {
+    <l:@L> "[" "]" <r:@R> =>? arena.push(l..r, Node::List(Vec::new(),false)).map_err(Into::into),
+    <l:@L> "[" <items:Comma<Expr>> "]" <r:@R> =>? arena.push(l..r,Node::List(items,false)).map_err(Into::into),
+    <l:@L> "[" <items:Comma<Expr>> "," <at:@L> ".." <tail:Expr> "]" <r:@R> =>? {
+        let items = parser::append(items,tail,at)?;
+        arena.push(l..r,Node::List(items,true)).map_err(Into::into)
+    },
     <l:@L> "Some" <x:Atom> <r:@R> =>? arena.push(l..r, Node::OptionSome(x)).map_err(Into::into),
     <l:@L> "None" <r:@R> =>? arena.push(l..r, Node::OptionNone).map_err(Into::into),
     <l:@L> "true" <r:@R> =>? arena.push(l..r, Node::Bool(true)).map_err(Into::into),

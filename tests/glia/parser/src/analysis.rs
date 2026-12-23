@@ -98,6 +98,44 @@ pub fn run(src: &str, mode: u8) -> Sample {
     let verdict = match result {
         Ok(analysis) => {
             let verdict = match case {
+                Some("lists") => {
+                    let graph = analysis.graph();
+                    let mut defs = analysis.definitions();
+                    let (links, binding) = defs.next().unwrap();
+                    let ty = graph.initializer(binding.id).unwrap().0.ty;
+                    let (input, output) = pure_arrow(graph, ty, &mut work);
+                    let Shape::List(element) = graph.resolve(output, &mut work).unwrap().1 else {
+                        panic!()
+                    };
+                    assert_eq!(graph.resolve(input, &mut work).unwrap().1, Shape::String);
+                    assert_eq!(graph.resolve(element, &mut work).unwrap().1, Shape::String);
+                    let Expression::If(_, home, _) = links.body.kind() else {
+                        panic!()
+                    };
+                    let mut items = analysis.list(home).unwrap();
+                    assert_eq!(items.len(), 5);
+                    assert_eq!(
+                        Some(items.next_back().unwrap().prefix),
+                        analysis.effect(home)
+                    );
+                    let prepend = defs.next().unwrap().0;
+                    let tail = analysis.list(prepend.body).unwrap().next_back().unwrap();
+                    assert!(tail.is_tail);
+                    assert_eq!(Some(tail.prefix), analysis.effect(prepend.body));
+                    let first = defs.next().unwrap().0;
+                    let Expression::Match(subject, arms) = first.body.kind() else {
+                        panic!()
+                    };
+                    let (case, _) = arms.iter().next_back().unwrap();
+                    let glia_frontend::PatternKind::Cons(_, tail) = case.kind() else {
+                        panic!()
+                    };
+                    assert_eq!(
+                        analysis.pattern(tail).unwrap().ty,
+                        analysis.fact(subject).unwrap().judgment.ty
+                    );
+                    "checked"
+                }
                 Some("bump") => {
                     let graph = analysis.graph();
                     let (bump, binding) = analysis.definitions().next().unwrap();
@@ -208,6 +246,7 @@ pub fn run(src: &str, mode: u8) -> Sample {
                 "conflict"
             }
             Failure::NonExhaustive(_) => "incomplete",
+            Failure::Parse { .. } if case == Some("index") => "index",
             Failure::Parse { .. } if case == Some("refutable") => "refutable",
             Failure::Conflict(c) if case == Some("arm") => {
                 let cmd = src.rsplit_once('\0').unwrap().1;

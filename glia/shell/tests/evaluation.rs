@@ -613,6 +613,8 @@ fn patterns_distinguish_incomplete_coverage_from_unsupported_execution() {
         "Some n",
         "match None { case Some n -> n case None -> 0 }",
         "let (n, _) = (0, n) in n",
+        "[n]",
+        "match [n] { case [] -> 0 case [x, .._] -> x }",
     ] {
         let result = d.run(source);
         assert_eq!(result.outcome, Outcome::Rejected);

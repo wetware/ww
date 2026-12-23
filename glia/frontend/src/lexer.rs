@@ -35,7 +35,7 @@ impl Token<'_> {
             ))
             || self.decimal()
             || self.value.starts_with('"')
-            || self.value == "("
+            || matches!(self.value, "(" | "[")
     }
 }
 
@@ -74,6 +74,7 @@ pub(crate) fn next(source: &str, offset: usize) -> Token<'_> {
             end
         }
         Some('=' | '!' | '<' | '>') if tail.as_bytes().get(1) == Some(&b'=') => 2,
+        Some('.') if tail.starts_with("..") => 2,
         Some(':') if tail.starts_with("::") => 2,
         Some('-') if tail.starts_with("->") => 2,
         Some('!')

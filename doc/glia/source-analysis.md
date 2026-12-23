@@ -11,8 +11,8 @@ and replay policy with full capture discovery.
 The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32, string and Boolean literals,
 wrapping arithmetic, comparisons, expression-valued conditionals, grouping,
-binary products, local pair patterns, Option constructors, exhaustive matches,
-function literals,
+binary products, local pair patterns, immutable lists, Option constructors,
+exhaustive matches, function literals,
 grouped parameters, explicit `!pure` requirements, staged calls and
 operations from a selected prelude. Callers can also select ordinary pair projections,
 byte conversions and option elimination independently.
@@ -30,7 +30,7 @@ no language verdict.
 The [outgoing-link probe](../../glia/frontend/tests/fixtures/links.glia)
 keeps the path predicates from [Learn Glia](https://github.com/wetware/ww/blob/5d7d7157d5874256543f667729bb9b5d124d455a/docs/glia/tutorials/frontier/index.md#L10-L14).
 It replaces the lists with their lengths, so `links` infers
-`string -> i32`. The unmodified program requires list construction.
+`string -> i32`. The [list probe](#immutable-lists) keeps the original lists.
 
 Ordering constrains the left operand to i32 before checking the right.
 Equality checks both expressions. Either side can determine the scalar
@@ -56,6 +56,71 @@ at the whole span. Both joins survive physical row reuse. They describe
 possible effects, including effects in an unselected literal branch.
 They do not instruct a consumer to run both arms. Function results keep
 their latent effects until application.
+
+## Immutable lists
+
+The [crawler fixture](../../glia/frontend/tests/fixtures/list-links.glia)
+checks the original `links` definition as `string -> list<string>`, including
+duplicate paths and the empty default. The same file uses `prepend` and
+`first` independently at `string` and `i32`. These are ordinary source
+functions.
+
+`[]` introduces a fresh element type. For a nonempty list the first
+element determines the shared type. Check each subsequent element
+against that type before visiting the next expression. Unify the final
+spread with the entire list type. The occurs check rejects `[x, ..x]`.
+Generalize a list value only when every element and the optional tail
+are nonexpansive. Preserve captured weak variables in the scheme.
+Constructing a list of functions leaves their body effects latent.
+
+`Analysis::list` and `Checked::list` reject foreign expressions and lend
+an allocation-free, double-ended iterator with an exact remaining length.
+Each `ListItem` retains the expression, tail flag, judgment, original
+effect occurrence and cumulative effect. The first prefix is the first
+operand's effect. Each subsequent prefix joins the previous prefix with
+the next operand, even for equal rows. A spread contributes one operand.
+The final prefix agrees with the enclosing list effect. An empty list
+has no operands.
+
+The parser represents `[a, b]` as two cons patterns ending in an empty
+pattern. In `[a, b, ..rest]` the final binder has the subject's list type.
+The coverage check splits an empty list from a cons with two fields,
+preserving correlations between heads and tails. A wildcard covers both
+constructors. Both planners agreed with direct enumeration for all 63
+nonempty subsets of six Boolean list patterns. The patterns inspect at
+most two heads, so lengths zero through three cover all distinctions.
+
+Persistent tests retain polymorphic empty lists and check rollback of
+weak element refinements after a failed check or rejected admission.
+The command IR and scalar shell reject executable list forms as
+`Unsupported`. No test here establishes runtime list representation,
+evaluation order or execution of the crawler.
+
+### List qualification
+
+The 485-byte list fixture checked nine application stages in an ordinary
+P3 Cell. Both planners used 18 pages and peaked at 44,397 requested bytes.
+
+| Planner | Charged work | Fuel lower bound |
+|---|---:|---:|
+| Full | 1,333 | 974,147 |
+| Guarded | 999 | 888,485 |
+
+Compared with the Option probe at `8d18bd02`, all 1,077 prior cases kept
+their outcomes and reported checker counters. The 18 additions cover
+the list fixture and eight rejections under each planner. The metered
+probe grew from 537,601 to 558,023 bytes. Fifteen previous cases used
+one more page and the products parse used seven fewer. Peak requests
+increased in 34 cases, by at most 131,072 bytes on the partial parse.
+Fuel lower bounds rose by up to 18.54% on the unfinished input with
+65,534 open groups. These are cross-build observations. See the
+[parser bounds](parser.md#requested-storage) for the wider state indices.
+
+Checker fault injection under both planners and all five replay policies
+covered 1,452 allocation attempts and 18,085 work cutoffs. Seventy
+allocation failures truncated optional evidence. The mandatory conflict
+and exact-budget retries remained intact. The small-stack controls
+checked a 4,096-head pattern and a 4,096-element literal.
 
 ## Options and local patterns
 
@@ -91,7 +156,7 @@ lowering that selects just the first matching arm.
 
 The [coverage check](../../glia/frontend/src/analysis/check/patterns.rs)
 starts with one row per arm. Each column describes one remaining field.
-Decompose pairs together and split Boolean and Option columns by
+Decompose pairs together and split Boolean, Option and list columns by
 constructor. Carry binders into every compatible branch. A row of binders
 covers its domain. An empty matrix leaves a gap. This preserves correlations
 such as the missing `(Some _, None)` in `(None, _)` and `(_, Some _)`.

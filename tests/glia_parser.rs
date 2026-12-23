@@ -294,6 +294,45 @@ async fn parser_cell() {
     let links = include_str!("../glia/frontend/tests/fixtures/links.glia");
     for mode in *b"KL" {
         run(
+            "source-lists",
+            mode,
+            &format!(
+                "lists\0\0{}",
+                include_str!("../glia/frontend/tests/fixtures/list-links.glia")
+            ),
+            "checked",
+        )
+        .await;
+        for (case, source, verdict) in [
+            (
+                "empty-only",
+                "let f xs = match xs {case [] -> ()} let main () = ()",
+                "incomplete",
+            ),
+            (
+                "cons-only",
+                "let f xs = match xs {case [x, .._] -> x} let main () = ()",
+                "incomplete",
+            ),
+            ("mixed", "let main () = let _ = [1, true] in ()", "mismatch"),
+            ("tail", "let main () = let _ = [1, ..2] in ()", "mismatch"),
+            ("self", "let f x = [x, ..x] let main () = ()", "infinite"),
+            (
+                "refutable",
+                "let main () = let [x, .._] = [()] in x",
+                "refutable",
+            ),
+            ("index", "let main () = first[1]", "index"),
+            (
+                "arm",
+                "let main () !pure = let _ = [(), ..[perform emit 7]] in ()",
+                "conflict",
+            ),
+        ] {
+            let input = format!("{case}\0operation emit : i32 -> unit !{{output}}\0{source}");
+            run(&format!("source-list-{case}"), mode, &input, verdict).await;
+        }
+        run(
             "source-bump",
             mode,
             &format!(

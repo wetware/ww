@@ -59,6 +59,22 @@ impl<'f> Checker<'_, 'f, '_> {
                         push(&mut names, (b, p.index()))?;
                     }
                 }
+                P::Cons(_, _) | P::EmptyList => {
+                    let element = match self.tx.pattern_shape(ty)? {
+                        Shape::List(t) => t,
+                        _ => {
+                            let t = self.tx.alloc(Shape::Variable)?;
+                            let list = self.tx.alloc(Shape::List(t))?;
+                            self.tx.unify(list, ty, self.origin(p.span()))?;
+                            t
+                        }
+                    };
+                    if let P::Cons(head, tail) = p.kind() {
+                        // The remaining suffix has the subject's exact type.
+                        push(&mut pending, (tail, ty))?;
+                        push(&mut pending, (head, element))?;
+                    }
+                }
                 P::Pair(x, y) => {
                     let (left, right) = match self.tx.pattern_shape(ty)? {
                         Shape::Pair(l, r) => (l, r),
@@ -232,7 +248,14 @@ fn exhaustive(tx: &mut Transaction<'_>, arms: Arms<'_>) -> Result<()> {
         // Type checking guarantees every constructor in a column belongs
         // to the same family. Products have just one constructor.
         let pair = matches!(head.kind(), P::Pair(..));
-        let option = matches!(head.kind(), P::None | P::Some(_));
+        // The second alternative exposes zero fields for true, one
+        // for Some and two for cons. A wildcard covers every such field.
+        let fields = match head.kind() {
+            P::None | P::Some(_) => 1,
+            P::EmptyList | P::Cons(..) => 2,
+            P::Pair(..) | P::Bool(_) => 0,
+            P::Bind(_) => unreachable!(),
+        };
         let mut left = Vec::new();
         let mut right = Vec::new();
         for mut row in rows {
@@ -246,7 +269,12 @@ fn exhaustive(tx: &mut Transaction<'_>, arms: Arms<'_>) -> Result<()> {
                     push(&mut row, test(child))?;
                     push(&mut right, row)?;
                 }
-                Some(P::None | P::Bool(false)) => push(&mut left, row)?,
+                Some(P::Cons(head, tail)) => {
+                    push(&mut row, test(tail))?;
+                    push(&mut row, test(head))?;
+                    push(&mut right, row)?;
+                }
+                Some(P::EmptyList | P::None | P::Bool(false)) => push(&mut left, row)?,
                 Some(P::Bool(true)) => push(&mut right, row)?,
                 None if pair => {
                     push(&mut row, None)?;
@@ -254,14 +282,12 @@ fn exhaustive(tx: &mut Transaction<'_>, arms: Arms<'_>) -> Result<()> {
                     push(&mut left, row)?;
                 }
                 None => {
-                    tx.charge(row.len() + 1)?;
+                    tx.charge(row.len() + 1 + fields)?;
                     let mut copy = Vec::new();
-                    copy.try_reserve_exact(row.len() + usize::from(option))
+                    copy.try_reserve_exact(row.len() + fields)
                         .map_err(|_| Error::Allocation)?;
                     copy.extend_from_slice(&row);
-                    if option {
-                        copy.push(None);
-                    }
+                    copy.resize(row.len() + fields, None);
                     push(&mut right, copy)?;
                     push(&mut left, row)?;
                 }

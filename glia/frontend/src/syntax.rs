@@ -139,6 +139,15 @@ impl<'a> Expr<'a> {
         use Expression::*;
         let arena = self.arena;
         match &arena[self.id].value {
+            Node::List(items, spread) => {
+                let (args, tail) = if *spread {
+                    let (&last, prefix) = items.split_last().unwrap();
+                    (prefix, Some(arena.expr(last)))
+                } else {
+                    (items.as_slice(), None)
+                };
+                List(Arguments { arena, args }, tail)
+            }
             Node::OptionNone => OptionNone,
             Node::OptionSome(child) => OptionSome(arena.expr(*child)),
             Node::Match(value, arms) => Match(arena.expr(*value), Arms { arena, arms }),
@@ -174,6 +183,8 @@ impl<'a> Expr<'a> {
 }
 
 pub enum Expression<'a> {
+    /// Explicit elements in evaluation order and optional final spread.
+    List(Arguments<'a>, Option<Expr<'a>>),
     OptionNone,
     OptionSome(Expr<'a>),
     Match(Expr<'a>, Arms<'a>),
@@ -207,6 +218,8 @@ pub struct Pattern<'a> {
 }
 
 pub enum PatternKind<'a> {
+    EmptyList,
+    Cons(Pattern<'a>, Pattern<'a>),
     Bind(&'a Binder),
     Pair(Pattern<'a>, Pattern<'a>),
     None,
@@ -231,13 +244,15 @@ impl<'a> Pattern<'a> {
             Pat::Bind(b) => PatternKind::Bind(b),
             Pat::Pair(x, y) => PatternKind::Pair(child(*x), child(*y)),
             Pat::Some(x) => PatternKind::Some(child(*x)),
+            Pat::EmptyList => PatternKind::EmptyList,
+            Pat::Cons(head, tail) => PatternKind::Cons(child(*head), child(*tail)),
             Pat::None => PatternKind::None,
             Pat::Bool(v) => PatternKind::Bool(*v),
         }
     }
 
-    // Patterns contain no expressions. The parser appends every subtree
-    // contiguously in postorder, with binders in source order.
+    // A complete pattern occupies one contiguous interval. Irrefutable
+    // pair patterns use postorder, with binders in source order.
     pub(crate) fn postorder_from(self, first: Self) -> impl Iterator<Item = Self> {
         (first.id.0..=self.id.0).map(move |i| Self {
             arena: self.arena,

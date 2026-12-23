@@ -665,3 +665,68 @@ fn match_and_pair_scopes_are_tentative_and_never_publish_their_leaves() {
         assert!(s.graph.initializer(n).is_ok());
     }
 }
+
+#[test]
+fn lists_share_only_weak_refinements_across_submissions() {
+    for planning in [Planning::Guarded, Planning::Full] {
+        let mut s = State {
+            planning,
+            ..State::default()
+        };
+        bind(
+            &mut s,
+            "let first xs = match xs {case [] -> None case [x, .._] -> Some x}",
+        );
+        bind(&mut s, "let prepend x xs = [x, ..xs]");
+        bind(&mut s, "let empty = []");
+        for text in [
+            "first (prepend 1 empty)",
+            r#"first (prepend "/docs" empty)"#,
+        ] {
+            assert!(matches!(submit(&mut s, text), Ok((None, Shape::Option(_)))));
+        }
+        let weak = bind(&mut s, "let weak = (func x -> x) []");
+        let text = "[1, ..weak]";
+        let parsed = parse_phrase(text).unwrap();
+        let other = parse_phrase(text).unwrap();
+        let rev = s.revision.unwrap() + 1;
+        let mut budget = 10000;
+        let mut stale = None;
+        let attempt = s.prepare(&parsed, rev, &mut budget, |v, _| {
+            let Phrase::Expression(expr) = parsed.root() else {
+                panic!()
+            };
+            let Phrase::Expression(foreign) = other.root() else {
+                panic!()
+            };
+            assert!(v.list(foreign).is_none());
+            let mut list = v.list(expr).unwrap();
+            assert_eq!(list.len(), 2);
+            let tail = list.next_back().unwrap();
+            assert!(tail.is_tail);
+            assert_eq!(tail.prefix, v.effect);
+            assert_eq!(reference(v, tail.expression), weak);
+            stale = Some(v.judgment.ty);
+            Err::<(), _>(())
+        });
+        assert!(matches!(attempt, Err(Rejected::Admission(()))));
+        drop(attempt);
+        assert!(matches!(
+            submit(&mut s, "([1, ..weak], [1,true])"),
+            Err(Rejected::Check(Failure::Mismatch { .. }))
+        ));
+        assert!(matches!(
+            submit(&mut s, "[true, ..weak]"),
+            Ok((None, Shape::List(_)))
+        ));
+        assert_eq!(
+            s.graph.resolve(stale.unwrap(), &mut 1000),
+            Err(Error::InvalidHandle)
+        );
+        assert!(matches!(
+            submit(&mut s, text),
+            Err(Rejected::Check(Failure::Mismatch { .. }))
+        ));
+        assert!(submit(&mut s, "first [false, ..weak]").is_ok());
+    }
+}

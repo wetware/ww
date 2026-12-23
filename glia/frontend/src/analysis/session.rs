@@ -159,6 +159,16 @@ impl<V> Checked<'_, V> {
         self.tables.stages(expr)
     }
 
+    /// Ordered elements followed by the optional spread, without allocation.
+    pub fn list<'a>(
+        &'a self,
+        expr: Expr<'a>,
+    ) -> Option<
+        impl ExactSizeIterator<Item = crate::analysis::ListItem<'a>> + DoubleEndedIterator + 'a,
+    > {
+        self.tables.list(expr, self.fact(expr)?, self.graph.joins())
+    }
+
     pub fn arithmetic<'a>(&'a self, expr: Expr<'a>) -> Option<ArithmeticSteps<'a>> {
         self.tables
             .arithmetic(expr, self.fact(expr)?, self.graph.joins())

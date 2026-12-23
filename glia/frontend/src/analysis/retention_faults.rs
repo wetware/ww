@@ -328,3 +328,27 @@ fn patterns_faults_and_exact_retry() {
         ],
     );
 }
+
+#[test]
+fn list_faults_and_exact_retry() {
+    sweep(
+        "lists",
+        &[
+            (
+                "let inspect xs !pure = match xs {
+          case [] -> [] case [None, .._] -> [1]
+          case [Some x, ..rest] -> [x, 2, ..[3]] }
+          let main () = let _ = inspect [Some 4, None] in ()",
+                true,
+                false,
+            ),
+            (
+                "let writer x = perform emit 7
+          let choose fs !pure = match fs {case [] -> () case [f, .._] -> f 1}
+          let main () = choose [writer]",
+                true,
+                true,
+            ),
+        ],
+    );
+}

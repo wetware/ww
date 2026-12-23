@@ -531,6 +531,7 @@ impl Transaction<'_> {
                         Shape::Pair(self.find(left)?.0, self.find(right)?.0)
                     }
                     Shape::Option(t) => Shape::Option(self.find(t)?.0),
+                    Shape::List(t) => Shape::List(self.find(t)?.0),
                     Shape::Arrow {
                         argument,
                         latent,
@@ -556,7 +557,7 @@ impl Transaction<'_> {
                 push(&mut self.visits, (id, true))?;
             }
             match node.shape {
-                Shape::Option(t) => push(&mut self.visits, (t, false))?,
+                Shape::Option(t) | Shape::List(t) => push(&mut self.visits, (t, false))?,
                 Shape::Pair(left, right) => {
                     push(&mut self.visits, (right, false))?;
                     push(&mut self.visits, (left, false))?;
@@ -725,6 +726,7 @@ impl Transaction<'_> {
             let fresh = self.alloc(match shape {
                 Shape::Pair(left, right) => Shape::Pair(ty(left), ty(right)),
                 Shape::Option(t) => Shape::Option(ty(t)),
+                Shape::List(t) => Shape::List(ty(t)),
                 Shape::Arrow {
                     argument,
                     latent,

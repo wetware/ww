@@ -10,6 +10,8 @@ mod arithmetic;
 #[cfg(test)]
 mod branching_tests;
 mod check;
+#[cfg(test)]
+mod list_tests;
 mod operations;
 mod ordinary;
 #[cfg(test)]
@@ -225,6 +227,7 @@ enum Detail {
     Literal(Parameters),
     Perform(usize),
     Infix(usize),
+    List { start: usize, nonexpansive: bool },
 }
 
 /// Join construction is independent of capture planning and scheme replay.
@@ -248,11 +251,41 @@ struct Tables {
     patterns: Vec<Option<PatternFact>>,
     parameters: Vec<ParameterFact>,
     stages: Vec<Application>,
-    // One index into Graph::joins per binary operator, grouped by expression.
-    infix: Vec<u32>,
+    // Ordered cumulative joins for flat infix chains and list literals.
+    join_indices: Vec<u32>,
 }
 
 impl Tables {
+    fn list<'a>(
+        &'a self,
+        expr: Expr<'a>,
+        fact: &Fact,
+        joins: &'a [crate::types::Join],
+    ) -> Option<impl ExactSizeIterator<Item = ListItem<'a>> + DoubleEndedIterator + 'a> {
+        let (Expression::List(elements, tail), Detail::List { start, .. }) =
+            (expr.kind(), fact.detail)
+        else {
+            return None;
+        };
+        let count = elements.iter().len();
+        Some((0..count + usize::from(tail.is_some())).map(move |i| {
+            let expression = elements.get(i).or(tail).unwrap();
+            let item = self.facts[expression.index()].unwrap();
+            let prefix = if i == 0 {
+                item.effect
+            } else {
+                joins[self.join_indices[start + i - 1] as usize].result
+            };
+            ListItem {
+                expression,
+                is_tail: i == count,
+                judgment: item.judgment,
+                effect: item.effect,
+                prefix,
+            }
+        }))
+    }
+
     fn pattern(
         &self,
         arena: &crate::syntax::arena::Arena,
@@ -263,6 +296,16 @@ impl Tables {
         }
         self.patterns[pattern.index()]
     }
+}
+
+/// One original list operand. A final spread contributes its tail once.
+pub struct ListItem<'a> {
+    pub expression: Expr<'a>,
+    pub is_tail: bool,
+    pub judgment: Judgment,
+    pub effect: JoinOperand,
+    /// Static evaluation through this item, including identity folds.
+    pub prefix: JoinOperand,
 }
 
 pub struct Analysis<'s> {
@@ -353,6 +396,16 @@ impl<'s> Analysis<'s> {
     /// Exact occurrence, even if a join reused a child's physical row.
     pub fn effect(&self, expr: Expr<'_>) -> Option<JoinOperand> {
         self.fact(expr).map(|fact| fact.effect)
+    }
+
+    /// Ordered elements followed by the optional spread, without allocation.
+    pub fn list<'a>(
+        &'a self,
+        expr: Expr<'a>,
+    ) -> Option<
+        impl ExactSizeIterator<Item = crate::analysis::ListItem<'a>> + DoubleEndedIterator + 'a,
+    > {
+        self.tables.list(expr, self.fact(expr)?, self.graph.joins())
     }
 
     /// Pattern identities are local to this parse, including discarded fields.

@@ -118,6 +118,7 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
     }
     let mut offset = 0;
     let mut member = false;
+    let mut adjacent_index = false;
     let mut remaining = TOKEN_BUDGET;
     Ok(std::iter::from_fn(move || {
         let token = lexer::next(source, offset);
@@ -129,11 +130,19 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
             return Some(Err(Failure::Tokens(token.span)));
         }
         remaining -= 1;
+        // Preserve the reserved postfix reading of f[0]. A separated
+        // bracket starts a list argument. Never reinterpret an index.
+        if !prelude && adjacent_index && token.value == "[" && offset == token.span.start {
+            return Some(Err(Failure::Syntax(
+                token.span,
+                "a gap before a list argument (indexing is unsupported)",
+            )));
+        }
         offset = token.span.end;
         // Adjacent f"..." is reserved for interpolation. Never silently
         // change it into an ordinary application of a binding named f.
         if !prelude && token.value == "f" && source[offset..].starts_with('"') {
-            return Some(Err(Failure::StringSyntax(
+            return Some(Err(Failure::Syntax(
                 token.span.start..offset + 1,
                 "a gap before a string argument (interpolation is unsupported)",
             )));
@@ -159,6 +168,13 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
                 _ => Token::Symbol(token.value),
             }
         };
+        adjacent_index = matches!(
+            kind,
+            Token::Identifier(_)
+                | Token::Integer
+                | Token::Text
+                | Token::Symbol(")" | "]" | "}" | "true" | "false" | "None" | "Some")
+        );
         Some(Ok((token.span.start, kind, offset)))
     }))
 }
@@ -241,19 +257,14 @@ fn string_literal(source: &str, span: Span, arena: &mut Arena) -> Result<ExprId,
                 Some((_, 't')) => '\t',
                 Some((_, c @ ('"' | '\\'))) => c,
                 Some((_, c)) => {
-                    return Err(Failure::StringSyntax(
+                    return Err(Failure::Syntax(
                         start..start + 1 + c.len_utf8(),
                         r#"a string escape (\\, \", \n, \r or \t)"#,
                     ))
                 }
                 None => return Err(Failure::UnclosedString(span.end)),
             },
-            '\n' | '\r' => {
-                return Err(Failure::StringSyntax(
-                    start..start + 1,
-                    "an escaped line break",
-                ))
-            }
+            '\n' | '\r' => return Err(Failure::Syntax(start..start + 1, "an escaped line break")),
             c => c,
         });
     }
@@ -306,7 +317,7 @@ fn report(
                 span,
                 "an i32 literal in -2147483648..=2147483647",
             ),
-            Failure::StringSyntax(span, expected) => (Syntax, span, expected),
+            Failure::Syntax(span, expected) => (Syntax, span, expected),
             Failure::UnclosedString(at) => (Syntax, at..at, "a closing double quote"),
             Failure::Tokens(span) => (TokenLimit, span, "at most 65534 source tokens"),
         },
@@ -350,6 +361,15 @@ fn at_outer_definition(prefix: &str) -> bool {
 // terminal lists escape through Diagnostic.
 fn source_hint(expected: &[String], phrase_prefix: Option<&str>) -> &'static str {
     let has = |s: &str| expected.iter().any(|e| e.trim_matches('"') == s);
+    if has("]") {
+        return if has(",") {
+            "another list item or `]`"
+        } else if has("identifier") {
+            "a list item or `]`"
+        } else {
+            "`]` to close the list"
+        };
+    }
     if has("{") {
         return "`{` before the match cases";
     }

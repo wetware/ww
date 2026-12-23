@@ -66,10 +66,11 @@ The [table regression test](../../glia/frontend/tests/lr_bound.rs) checks
 all actions, including EOF, against the unmodified generator's simulated
 reductions. Popping k symbols and pushing one changes length by 1−k.
 Every zero-pop reduction must shift the same lookahead immediately or
-accept at EOF. The main table has 123 states and 32 terminals, with 24
-such actions. The prelude has 32 states and 12 terminals, with two.
+accept at EOF. The main table has 143 states and 35 terminals, with 27
+such actions. Its state index now occupies two bytes. The prelude has
+32 states and 12 terminals, two such actions and a one-byte state index.
 The lexer carries the six comparison operators in one terminal with
-a typed payload. This keeps the grammar within 32 terminals. On wasm32
+a typed payload. On wasm32
 the file and phrase LR triples still occupy 36 bytes and an expression
 occupies 28 bytes. A comparison stores the operator's byte offset and
 kind. Its fixed ASCII spelling supplies the length.
@@ -91,19 +92,20 @@ of at most 131,072 and can overlap their previous half-size allocation.
 | Allocation | Bound including transient growth | MiB, rounded up |
 |---|---|---:|
 | Source, buffering and identifier text | 4 × 1 MiB | 4 |
-| LR states and one diagnostic simulation copy | 196,608 one-byte states plus 3 × 131,072 bytes | 0.57 |
-| Diagnostic text and headers | At most 32 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
+| LR states and one diagnostic simulation copy | (196,608 + 3 × 131,072) indices | 1.13 file/phrase, 0.57 prelude |
+| Diagnostic text and headers | At most 35 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
 | File/phrase LR triples | 196,608 × 36 bytes | 6.75 |
 | Expressions | (6N+4) × 28 bytes | 10.51 |
 | Names and patterns together | (3N+4) × 40 bytes | 7.51 |
 | Definitions | (N+4) × 56 bytes | 3.51 |
 | Parameters, arguments, signs, infix terms, cases and roots | 4N × 20 bytes | 5 |
+| List operands and temporary list pattern IDs | 4N × 4 bytes | 1 |
 | Prelude LR triples | 196,608 × 140 bytes | 26.25 |
 | Operations | (3N/9 rounded up + 4) × 132 bytes | 2.76 |
 | Effects | 4N × 48 bytes | 12 |
 
 The first three rows apply to either parser. Files and phrases request
-under 38 MiB. Preludes request under 46 MiB. The two tables never run
+under 40 MiB. Preludes request under 46 MiB. The two tables never run
 together. These bounds cover requested payloads, excluding allocator
 metadata and inaccessible free space.
 
@@ -112,7 +114,10 @@ at most one application node per argument's first token. A definition
 uses at least `let`, its binder and `=`. Names and patterns share a
 40-byte slot. Charge each name to its first identifier and each pattern
 to a distinct binder, literal, constructor or opening pair parenthesis.
-Each list item has a distinct parameter, argument, sign, `case`,
+Charge a list pattern's first cons to `[`, subsequent cons nodes to
+commas and an implicit empty tail to `]`. Each list operand or temporary
+pattern ID has a distinct opening bracket or comma in its enclosing list.
+Each other sequence item has a distinct parameter, argument, sign, `case`,
 binary operator or top-level `let` token. An operation needs nine tokens
 and each effect needs an identifier. This accounting includes unfinished
 lists and unreachable nodes after a failed reduction.

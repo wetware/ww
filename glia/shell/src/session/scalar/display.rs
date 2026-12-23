@@ -79,6 +79,7 @@ fn name(c: Constructor) -> &'static str {
         Constructor::String => "string",
         Constructor::Bool => "bool",
         Constructor::Option => "option",
+        Constructor::List => "list",
         Constructor::Pair => "pair",
         Constructor::Function => "function",
     }

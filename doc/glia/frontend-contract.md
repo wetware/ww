@@ -23,8 +23,9 @@ expr       = definition "in" expr | "func" parameter { parameter } "->" expr
            | "if" expr "then" expr "else" expr | sum [ comparison sum ]
 arm        = "case" pattern "->" expr
 pattern    = binder | "None" | "Some" pattern | "true" | "false"
-           | pair_pat | "(" pattern ")"
+           | pair_pat | list_pat | "(" pattern ")"
 pair_pat   = "(" pattern "," pattern ")"
+list_pat   = "[" [ pattern { "," pattern } [ "," ".." binder ] ] "]"
 comparison = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum        = product { ("+" | "-") product }
 product    = unary { "*" unary }
@@ -32,6 +33,7 @@ unary      = "-" unary | apply
 apply      = ( atom | "perform" name atom ) { atom }
 atom       = "None" | "Some" atom
            | name | decimal | string_literal | "true" | "false"
+           | "[" [ expr { "," expr } [ "," ".." expr ] ] "]"
            | "(" [ expr [ "," expr ] ] ")"
 name       = identifier [ "::" identifier ]
 
@@ -76,6 +78,14 @@ only names, discards and nested pairs. Pattern names start with a
 lowercase letter and must be unique within one pattern. Evaluate the
 initializer once. Both fields become visible in the body together.
 Top-level definitions still require a single binder.
+
+An immutable list has one element type. Evaluate the elements once in
+source order, followed by the optional tail. In `[x, y, ..xs]`, the tail
+`xs` must be a list of the same element type. Write `first [1]` with a
+gap. The adjacent form `first[1]` is reserved for indexing and rejected.
+List patterns without a tail require an exact length. A final `..name`
+binds the remaining list and `.._` discards it. Require at least one
+head before a tail. List patterns are refutable and require a match.
 
 A match evaluates its subject once and executes only the first matching
 arm. Check all arms against a common result type. Include the subject
