@@ -923,8 +923,7 @@ fn offer_path(home: &Path) -> Result<bool> {
         io::{IsTerminal, Read, Write},
         os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     };
-    if env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .any(|p| p == home.join(".ww/bin"))
+    if env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == home.join(".ww/bin"))
     {
         return Ok(true);
     }
