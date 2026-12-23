@@ -276,8 +276,8 @@ retain their registered ordinary declaration. The planner checks each
 instance against its original declaration. `Byte::to_i32` still stops
 planning even in dormant definitions. A read in an unreachable function
 requires no stream. Calls to effectful named helpers remain unsupported.
-`Byte` and `Option Byte` are local logical values. Neither changes the
-four scalar function signatures.
+`Byte` and `Option Byte` are local logical values. Neither enters a
+function signature.
 
 The plan evaluates a unit fallback, a closed unary callback literal and
 the option expression in order. `Byte::of_i32` gives `None` outside
@@ -1349,9 +1349,11 @@ conservative. No inventory control triggered planner fallback.
 
 Installing all five adds 22 type nodes and one flexible row, without
 adding equalities or joins. The checker pays for every selected scheme.
-Under both planners, five unused declarations added 360 requested bytes
-to the specialization plan and 120 bytes to emitter scratch for both
-R06 and R13. Planning and emission each used five additional work units.
+In the original inventory measurements, five unused declarations added
+360 requested bytes to planning and 120 bytes to emitter scratch for
+both R06 and R13. With the sparse signature index and static string
+ranges, the corresponding arm64 macOS costs are 240 and 160 bytes.
+Both planners and the emitter still charge five extra work units each.
 The [prefix test](../../glia/frontend/src/ir/command/tests.rs) checks
 identical WAT per source with zero, two and five registered declarations.
 It retries at the exact storage and work limits after testing each limit

@@ -401,3 +401,30 @@ fn unused_strings_require_no_output_or_memory_import() {
     let text = emit(&p, &mut 4096, LIMITS).unwrap();
     assert!(!text.contains("import") && !text.contains("silent"));
 }
+
+#[test]
+fn unsupported_string_calls_stop_before_emission_even_when_discarded() {
+    for source in [
+        r#"let id x = x let main () = perform IO::write_string (id "x")"#,
+        r#"let id x = x let main () = let _ = id "x" in ()"#,
+        r#"let id x = x let _ = id "x" let main () = ()"#,
+    ] {
+        for planner in [Full, Guarded] {
+            let a = check(source, planner, &mut 4096);
+            let error = core_wat(
+                &a,
+                &mut 4096,
+                SpecializationLimits::default(),
+                Limits {
+                    output_bytes: 0,
+                    ..LIMITS
+                },
+            )
+            .unwrap_err();
+            let Failure::Specialization(SpecializationFailure::Unsupported(origin)) = error else {
+                panic!("{error:?}")
+            };
+            assert_eq!(&source[origin.span], r#"id "x""#);
+        }
+    }
+}

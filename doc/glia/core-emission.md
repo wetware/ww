@@ -56,8 +56,23 @@ The syntax arena owns decoded UTF-8. The IR borrows the literal and
 records the selected declaration, original argument, operation judgment
 and effect occurrence. The planner evaluates groups, local bindings
 and references in order. String values can flow through direct aliases
-in the same activation and callback scope. String arguments and results
-of user functions, captures and interpolation remain outside this subset.
+in the same activation and callback scope.
+
+The [logical planner](../../glia/frontend/src/ir/specialize.rs) also
+specializes closed, pure unary functions over unit, i32 and string.
+The key uses the original declaration and both concrete types. An alias
+of `id` shares its string body with `id`. Each call retains its own
+instance, argument evaluation and result. The first signature needs
+no fork. Each additional signature for that declaration adds one
+scratch fork. Lookup charges each visited fork, tests at most 16 bits
+and checks the complete key before reuse. Body and operation limits
+apply independently of the lookup bound.
+
+The command path returns `Unsupported` at the first planned call with
+a string argument or result before emitting WAT, even for discarded
+calls. The [plan tests](../../glia/frontend/src/ir/specialize/tests/strings.rs)
+exercise this wider logical domain. Captures, string fields in pairs
+and interpolation remain outside the command subset.
 
 In [the binding example](../../glia/frontend/tests/fixtures/emission/string-bindings.glia),
 initializing `path` writes the prefix once. Each use writes the same seven

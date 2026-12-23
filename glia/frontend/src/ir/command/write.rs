@@ -152,7 +152,7 @@ impl Emitter<'_> {
                 self.instruction("    local.get ", temp.into())?;
                 Some(OptionByte)
             }
-            WriteStringOrFail(site) if *top == Some(String) => {
+            WriteStringOrFail(site) if *top == Some(ValueKind::TEXT) => {
                 let Op::Perform {
                     operation: ByteOperation::WriteString,
                     argument,

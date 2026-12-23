@@ -17,7 +17,7 @@ impl Emitter<'_> {
         action: usize,
     ) -> Result<Storage> {
         let invalid = || InvalidPlan { action };
-        let Some(Action::Value(producer, ValueKind::String)) =
+        let Some(Action::Value(producer, ValueKind::TEXT)) =
             plan.ops.get(action.checked_sub(1).ok_or_else(invalid)?)
         else {
             return Err(invalid());
@@ -76,7 +76,7 @@ impl Emitter<'_> {
             return Err(InvalidPlan { action: split });
         }
         for i in (split..plan.ops.len()).chain(0..split) {
-            if let Action::Value(node, ValueKind::String) = plan.ops[i] {
+            if let Action::Value(node, ValueKind::TEXT) = plan.ops[i] {
                 if let Op::String(text) = node.op {
                     self.string_bytes(text)?;
                 }

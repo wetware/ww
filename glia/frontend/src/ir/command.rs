@@ -70,6 +70,16 @@ pub fn core_wat(
         return Err(Failure::Ir(IrFailure::Unsupported(site.clone())));
     }
     let plan = Plan::build(&ir, work, specialization).map_err(Failure::Specialization)?;
+    // The logical plan admits more signatures than the command emitter.
+    // Reject even discarded calls before producing any WAT.
+    if let Some(span) = plan.first_text_call {
+        return Err(Failure::Specialization(SpecializationFailure::Unsupported(
+            crate::types::Origin {
+                source: ir.revision,
+                span: span.clone(),
+            },
+        )));
+    }
     emit(&plan, work, limits).map_err(Failure::Emission)
 }
 
@@ -87,7 +97,7 @@ enum Storage {
 }
 
 fn machine_value(kind: ValueKind) -> bool {
-    !matches!(kind, ValueKind::Scalar(Unit) | ValueKind::String)
+    !matches!(kind, ValueKind::Scalar(Unit) | ValueKind::TEXT)
 }
 
 struct Emitter<'a> {
@@ -155,14 +165,14 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
             | Action::Bind(_, ValueKind::Pair(_))
             | Action::SaveLeft(_)
             | Action::FinishPair(..) => return Err(invalid),
-            Action::Value(node, ValueKind::String) => {
+            Action::Value(node, ValueKind::TEXT) => {
                 if let Op::String(text) = node.op {
                     need.literal_bytes = need
                         .literal_bytes
                         .checked_add(text.len())
                         .ok_or(OutputLimit)?;
                 }
-                (Some(ValueKind::String), 0)
+                (Some(ValueKind::TEXT), 0)
             }
             Action::Value(_, kind) => (Some(kind), usize::from(machine_value(kind))),
             Action::Bind(_, kind) => (None, usize::from(machine_value(kind))),
@@ -588,8 +598,8 @@ impl Emitter<'_> {
                 }
                 // The consumer checks the exact producer and resolves its
                 // static range. String values use no Wasm operands or locals.
-                Action::Value(_, ValueKind::String) if top.is_none() => {
-                    top = Some(ValueKind::String);
+                Action::Value(_, ValueKind::TEXT) if top.is_none() => {
+                    top = Some(ValueKind::TEXT);
                 }
                 Action::Value(node, repr)
                     if top.is_none() && !matches!(repr, ValueKind::Pair(_)) =>
@@ -619,7 +629,7 @@ impl Emitter<'_> {
                     if top == Some(repr) && !matches!(def.kind, Initializer::Function { .. }) =>
                 {
                     top = None;
-                    if repr == ValueKind::String {
+                    if repr == ValueKind::TEXT {
                         let value = self.string_value(plan, scope, def.body, i)?;
                         if !def.discard {
                             self.bind(scope, def.binding, value, i)?;

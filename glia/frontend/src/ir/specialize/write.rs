@@ -193,7 +193,7 @@ impl<'p> Builder<'p, '_> {
                 (unit, "output", "WriteError", ByteAction::WriteOrFail(site))
             }
             ByteOperation::WriteString => {
-                if self.value_kind(self.program.node(argument))? != ValueKind::String {
+                if self.value_kind(self.program.node(argument))? != ValueKind::TEXT {
                     return Err(Failure::InconsistentAnalysis);
                 }
                 (

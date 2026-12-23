@@ -24,6 +24,7 @@ mod tests;
 pub(crate) enum Scalar {
     Unit,
     I32,
+    Text,
 }
 
 /// Local values only. A function key always has a scalar argument and result.
@@ -33,7 +34,10 @@ pub(crate) enum ValueKind {
     Pair([Scalar; 2]),
     Byte,
     OptionByte,
-    String,
+}
+
+impl ValueKind {
+    pub(super) const TEXT: Self = Self::Scalar(Scalar::Text);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +74,8 @@ pub(crate) struct Plan<'p> {
     pub bodies: Vec<Body<'p>>,
     pub ops: Vec<Action<'p>>,
     pub usage: Usage,
+    // Preserve the first reached occurrence for command profile admission.
+    pub first_text_call: Option<&'p Span>,
 }
 
 pub(crate) struct Body<'p> {
@@ -171,6 +177,7 @@ struct Builder<'p, 'w> {
     budget: Budget<'w>,
     bindings: Vec<Binding<'p>>,
     forks: Vec<Fork>,
+    first_text_call: Option<&'p Span>,
     tasks: Vec<Task<'p>>,
     ops: Vec<Action<'p>>,
     // The body vector is also the FIFO. Entries before next have been
@@ -205,6 +212,7 @@ impl<'p> Plan<'p> {
             program,
             bindings,
             forks: Vec::new(),
+            first_text_call: None,
             tasks: Vec::new(),
             ops: Vec::new(),
             bodies: Vec::new(),
@@ -234,6 +242,7 @@ impl<'p> Plan<'p> {
             bodies: b.bodies,
             ops: b.ops,
             usage: b.budget.usage,
+            first_text_call: b.first_text_call,
         })
     }
 }
@@ -272,6 +281,7 @@ impl<'p> Builder<'p, '_> {
         match shape {
             Shape::Unit => Ok(Scalar::Unit),
             Shape::I32 => Ok(Scalar::I32),
+            Shape::String => Ok(Scalar::Text),
             Shape::Variable => {
                 if let Some(frame) = &self.frame {
                     if root == frame.argument {
@@ -290,15 +300,20 @@ impl<'p> Builder<'p, '_> {
     fn value_kind(&mut self, node: &Node<'_>) -> Result<ValueKind> {
         let (root, shape) = self.resolve(node.judgment.ty)?;
         match shape {
-            Shape::String => Ok(ValueKind::String),
             Shape::Byte => Ok(ValueKind::Byte),
             Shape::Option(inner) if self.resolve(inner)?.1 == Shape::Byte => {
                 Ok(ValueKind::OptionByte)
             }
-            Shape::Pair(left, right) => Ok(ValueKind::Pair([
-                self.scalar(left, &node.span)?,
-                self.scalar(right, &node.span)?,
-            ])),
+            Shape::Pair(left, right) => {
+                let fields = [
+                    self.scalar(left, &node.span)?,
+                    self.scalar(right, &node.span)?,
+                ];
+                if fields.contains(&Scalar::Text) {
+                    return Err(self.unsupported(&node.span));
+                }
+                Ok(ValueKind::Pair(fields))
+            }
             _ => self
                 .resolved_scalar(root, shape, &node.span)
                 .map(ValueKind::Scalar),
@@ -553,7 +568,10 @@ impl<'p> Builder<'p, '_> {
             if child.scope != node.scope || self.resolve(ty)?.0 != root {
                 return Err(Failure::InconsistentAnalysis);
             }
-            self.resolved_scalar(root, shape, &child.span)
+            match self.resolved_scalar(root, shape, &child.span)? {
+                Scalar::Text => Err(self.unsupported(&child.span)),
+                field => Ok(field),
+            }
         };
         let fields = [field(left, a)?, field(right, b)?];
         // LIFO. Each saved field has a pending completion, even across a
@@ -583,10 +601,10 @@ impl<'p> Builder<'p, '_> {
                 Err(self.unsupported(&node.span))
             }
             Op::String(_) => {
-                if self.value_kind(node)? != ValueKind::String {
+                if self.value_kind(node)? != ValueKind::TEXT {
                     return Err(Failure::InconsistentAnalysis);
                 }
-                self.emit(Action::Value(node, ValueKind::String))
+                self.emit(Action::Value(node, ValueKind::TEXT))
             }
             Op::Unit | Op::Integer(_) => {
                 let scalar = self.scalar(node.judgment.ty, &node.span)?;
@@ -699,6 +717,9 @@ impl<'p> Builder<'p, '_> {
             argument: self.scalar(argument, &site.span)?,
             result: self.scalar(result, &site.span)?,
         };
+        if key.argument == Scalar::Text || key.result == Scalar::Text {
+            self.first_text_call.get_or_insert(&site.span);
+        }
         self.budget.call()?;
         let target = self.register(key)?;
         self.emit(Action::Call {

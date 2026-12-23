@@ -8,6 +8,7 @@ use Scalar::{Unit as U, I32 as I};
 
 mod arithmetic;
 mod pairs;
+pub(super) mod strings;
 
 const PLANNERS: [Planning; 2] = [Planning::Guarded, Planning::Full];
 const UNIT: &str = include_str!("../../../../../tests/glia/conformance/m1/unit-main.glia");
