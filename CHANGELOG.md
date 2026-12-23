@@ -53,6 +53,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and `CandidateSink`. The P3 fixture uses the shared schema. Stock discovery
   remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
 
+- Record the verified `/bin` directory CID during kernel preparation for each
+  effective FHS root. An absent `/bin` leaves authentication unchanged
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
+
 - **Breaking** — `Runtime.load` now accepts `Executable` and returns a
   pipelineable `Executor` and typed `LoadOutcome`. General Runtime grants
   cover bytecode, verified raw blocks and UnixFS files by CID or rooted path.
