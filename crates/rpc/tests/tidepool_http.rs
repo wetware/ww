@@ -1,7 +1,9 @@
 //! Reference-server qualification for the Tidepool bounded-fetch workload.
 //!
 //! These tests use the production `EpochGuardedHttpProxy` and a loopback HTTP
-//! reference server. They do not boot an installed Wetware Host.
+//! reference server. They do not boot an installed Wetware Host. The 64 KiB
+//! bound is an application-level limit enforced by `fetch_bounded`; the
+//! runtime `ResponseBody` keeps its existing 16 MiB per-response limit.
 
 use authority::{http_capnp::http_client, Epoch, EpochGuard};
 use capnp_rpc::{rpc_twoparty_capnp::Side, twoparty::VatNetwork, RpcSystem};
@@ -10,13 +12,18 @@ use rpc::{
     outbound::{with_origin, EffectLimits, OutboundRegistry},
 };
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
+    sync::Notify,
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 const TOTAL_LIMIT: usize = 64 * 1024;
+/// Mirrors the RPC per-read cap in
+/// `crates/rpc/src/http_client/response_body.rs` (`MAX_READ_BYTES`).
+const MAX_READ_BYTES: usize = 64 * 1024;
 
 const INDEX: &[u8] = include_bytes!("../../../tests/fixtures/tidepool/index.html");
 const ABOUT: &[u8] = include_bytes!("../../../tests/fixtures/tidepool/about.html");
@@ -39,12 +46,16 @@ fn response(path: &str) -> (&'static [u8], u16) {
     fixture(path).unwrap_or((MISSING, 404))
 }
 
-async fn serve_reference(listener: TcpListener, closed: std::sync::Arc<tokio::sync::Notify>) {
+/// Serves the canonical fixture on loopback. `observed_close` is notified only
+/// after the reference server independently observes the client's early TCP
+/// close on the chunked oversize route. `upgrade_docs` serves `/docs` with an
+/// extra `/missing` link for the upgrade traversal.
+async fn serve_reference(listener: TcpListener, observed_close: Arc<Notify>, upgrade_docs: bool) {
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
             return;
         };
-        let closed = std::sync::Arc::clone(&closed);
+        let observed_close = Arc::clone(&observed_close);
         tokio::spawn(async move {
             let mut reader = BufReader::new(&mut socket);
             let mut request = String::new();
@@ -76,8 +87,12 @@ async fn serve_reference(listener: TcpListener, closed: std::sync::Arc<tokio::sy
                 let _ = socket.write_all(&chunk).await;
                 let _ = socket.write_all(b"\r\n").await;
                 let _ = socket.write_all(b"1\r\ny\r\n").await;
-                let _ = closed.notified().await;
-                let _ = socket.write_all(b"0\r\n\r\n").await;
+                // Observe the client's early close on this socket. A read of 0
+                // is EOF, which only occurs when the peer closed the connection.
+                let mut probe = [0u8; 1];
+                if matches!(socket.read(&mut probe).await, Ok(0)) {
+                    observed_close.notify_one();
+                }
                 let _ = socket.shutdown().await;
                 return;
             }
@@ -85,6 +100,10 @@ async fn serve_reference(listener: TcpListener, closed: std::sync::Arc<tokio::sy
                 (vec![b'x'; TOTAL_LIMIT], 200)
             } else if path == "/over-limit" {
                 (vec![b'x'; TOTAL_LIMIT + 1], 200)
+            } else if path == "/docs" && upgrade_docs {
+                let mut body = DOCS.to_vec();
+                body.extend_from_slice(b"<a href='/missing'>Missing</a>");
+                (body, 200)
             } else {
                 let (bytes, status) = response(&path);
                 (bytes.to_vec(), status)
@@ -99,6 +118,23 @@ async fn serve_reference(listener: TcpListener, closed: std::sync::Arc<tokio::sy
             let _ = socket.shutdown().await;
         });
     }
+}
+
+/// Accepts one connection, reads the request, then closes without sending a
+/// valid HTTP response. This is a deterministic transport failure.
+async fn serve_transport_failure(listener: TcpListener) {
+    let Ok((mut socket, _)) = listener.accept().await else {
+        return;
+    };
+    let mut reader = BufReader::new(&mut socket);
+    let mut request = String::new();
+    loop {
+        let count = reader.read_line(&mut request).await.unwrap_or(0);
+        if count == 0 || request.ends_with("\r\n\r\n") {
+            break;
+        }
+    }
+    let _ = socket.shutdown().await;
 }
 
 fn grants_for(urls: &[&str]) -> HttpDialGrants {
@@ -154,6 +190,10 @@ fn proxy_client(
     proxy_client_with_grants(&[url], registry)
 }
 
+/// Fetches one URL and enforces the 64 KiB application-level response bound.
+/// Each read requests the remaining budget plus one detection byte, clamped to
+/// the RPC's maximum read size. A chunk that crosses the bound closes the body
+/// and returns an error.
 async fn fetch_bounded(client: &http_client::Client, url: &str) -> capnp::Result<(u16, Vec<u8>)> {
     let mut request = client.get_request();
     request.get().set_url(url);
@@ -164,8 +204,10 @@ async fn fetch_bounded(client: &http_client::Client, url: &str) -> capnp::Result
     let body = result.get_body()?;
     let mut bytes = Vec::new();
     loop {
+        let remaining = TOTAL_LIMIT.saturating_sub(bytes.len());
+        let max = remaining.saturating_add(1).min(MAX_READ_BYTES) as u32;
         let mut read = body.read_request();
-        read.get().set_max_bytes(TOTAL_LIMIT as u32);
+        read.get().set_max_bytes(max);
         let chunk = read.send().promise.await?.get()?.get_data()?.to_vec();
         if chunk.is_empty() {
             break;
@@ -190,32 +232,37 @@ fn extract(html: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn walk(mut fetch: impl FnMut(&str) -> Option<Vec<(u16, String)>>) -> (usize, usize, Vec<String>) {
-    let mut seen = HashSet::from(["/".to_string()]);
-    let mut waiting = VecDeque::from(["/".to_string()]);
+/// Demand-driven crawl through `fetch_bounded`. Starts at `/`, discovers
+/// destinations from each fetched document, fetches each discovered destination
+/// on demand, counts every extracted link, records non-200 destinations as
+/// missing, and never enqueues a duplicate.
+async fn crawl(
+    client: &http_client::Client,
+    base: &str,
+) -> capnp::Result<(usize, usize, Vec<String>)> {
+    let mut seen: HashSet<String> = HashSet::from(["/".to_string()]);
+    let mut waiting: VecDeque<String> = VecDeque::from(["/".to_string()]);
     let mut successful = 0;
     let mut total = 0;
-    let mut missing = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
     while let Some(path) = waiting.pop_front() {
+        let (status, body) = fetch_bounded(client, &format!("{base}{path}")).await?;
+        if status != 200 {
+            missing.push(path);
+            continue;
+        }
         successful += 1;
-        let Some(links) = fetch(&path) else {
-            break;
-        };
-        for (status, next) in links {
+        for next in extract(&body) {
             total += 1;
-            if status == 200 {
-                if seen.insert(next.clone()) {
-                    waiting.push_back(next);
-                }
-            } else {
-                missing.push(next);
+            if seen.insert(next.clone()) {
+                waiting.push_back(next);
             }
         }
     }
-    (successful, total, missing)
+    Ok((successful, total, missing))
 }
 
-async fn registry(total: usize) -> OutboundRegistry {
+fn registry(total: usize) -> OutboundRegistry {
     OutboundRegistry::new(EffectLimits {
         max_owners: 4,
         max_effects_per_cell: total,
@@ -227,14 +274,11 @@ async fn registry(total: usize) -> OutboundRegistry {
 async fn fixture_bodies_and_links_match_canonical_pages() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_reference(
-        listener,
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    ));
+    let server = tokio::spawn(serve_reference(listener, Arc::new(Notify::new()), false));
     let base = format!("http://{addr}");
     tokio::task::LocalSet::new()
         .run_until(async {
-            let registry = registry(8).await;
+            let registry = registry(8);
             let (client, owner) = proxy_client(&base, &registry);
             for path in ["/", "/about", "/docs", "/contact", "/missing"] {
                 let (status, body) = tokio::time::timeout(
@@ -258,14 +302,11 @@ async fn fixture_bodies_and_links_match_canonical_pages() {
 async fn bounded_reader_accepts_limit_and_rejects_one_extra_byte() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_reference(
-        listener,
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    ));
+    let server = tokio::spawn(serve_reference(listener, Arc::new(Notify::new()), false));
     let base = format!("http://{addr}");
     tokio::task::LocalSet::new()
         .run_until(async {
-            let registry = registry(2).await;
+            let registry = registry(2);
             let (client, owner) = proxy_client(&base, &registry);
             let (status, body) = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -297,12 +338,16 @@ async fn bounded_reader_accepts_limit_and_rejects_one_extra_byte() {
 async fn chunked_oversize_response_closes_before_final_chunk() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let closed = std::sync::Arc::new(tokio::sync::Notify::new());
-    let server = tokio::spawn(serve_reference(listener, std::sync::Arc::clone(&closed)));
+    let observed_close = Arc::new(Notify::new());
+    let server = tokio::spawn(serve_reference(
+        listener,
+        Arc::clone(&observed_close),
+        false,
+    ));
     let base = format!("http://{addr}");
     tokio::task::LocalSet::new()
         .run_until(async {
-            let registry = registry(1).await;
+            let registry = registry(1);
             let (client, owner) = proxy_client(&base, &registry);
             let error = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -314,7 +359,14 @@ async fn chunked_oversize_response_closes_before_final_chunk() {
             assert!(error
                 .to_string()
                 .contains(&format!("exceeds {TOTAL_LIMIT} bytes")));
-            closed.notify_one();
+            // The reference server must observe the client's early close on its
+            // own socket, not a test-driven signal. This wait is shorter than
+            // the proxy's 5 s `RESPONSE_TIMEOUT`, so a client that fails to
+            // close early fails here before the proxy's own timeout could close
+            // the connection and mask the regression with a vacuous EOF.
+            tokio::time::timeout(std::time::Duration::from_secs(2), observed_close.notified())
+                .await
+                .expect("reference server did not observe the early connection close");
             owner.close();
         })
         .await;
@@ -325,19 +377,13 @@ async fn chunked_oversize_response_closes_before_final_chunk() {
 async fn disallowed_destination_is_denied() {
     let allowed = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let allowed_addr = allowed.local_addr().unwrap();
-    let allowed_server = tokio::spawn(serve_reference(
-        allowed,
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    ));
+    let allowed_server = tokio::spawn(serve_reference(allowed, Arc::new(Notify::new()), false));
     let denied = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let denied_addr = denied.local_addr().unwrap();
-    let denied_server = tokio::spawn(serve_reference(
-        denied,
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    ));
+    let denied_server = tokio::spawn(serve_reference(denied, Arc::new(Notify::new()), false));
     tokio::task::LocalSet::new()
         .run_until(async {
-            let registry = registry(2).await;
+            let registry = registry(2);
             let (client, owner) = proxy_client(&format!("http://{allowed_addr}"), &registry);
             let error = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -356,24 +402,21 @@ async fn disallowed_destination_is_denied() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn transport_failure_is_distinguishable_from_http_error() {
-    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unused_addr = unused.local_addr().unwrap();
-    drop(unused);
+    let failure = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let failure_addr = failure.local_addr().unwrap();
+    let failure_server = tokio::spawn(serve_transport_failure(failure));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_reference(
-        listener,
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    ));
+    let server = tokio::spawn(serve_reference(listener, Arc::new(Notify::new()), false));
     tokio::task::LocalSet::new()
         .run_until(async {
-            let registry = registry(2).await;
-            let unused_url = format!("http://{unused_addr}/");
+            let registry = registry(4);
+            let failure_url = format!("http://{failure_addr}/");
             let server_url = format!("http://{addr}/");
-            let (client, owner) = proxy_client_with_grants(&[&unused_url, &server_url], &registry);
+            let (client, owner) = proxy_client_with_grants(&[&failure_url, &server_url], &registry);
             let transport = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                fetch_bounded(&client, &unused_url),
+                fetch_bounded(&client, &failure_url),
             )
             .await
             .unwrap()
@@ -394,70 +437,42 @@ async fn transport_failure_is_distinguishable_from_http_error() {
             owner.close();
         })
         .await;
+    failure_server.abort();
     server.abort();
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn traversal_counts_eight_links_and_upgrade_counts_nine() {
+async fn demand_driven_traversal_counts_baseline_and_upgrade() {
+    // Baseline: the reference server serves the canonical fixture.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_reference(
-        listener,
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    ));
+    let server = tokio::spawn(serve_reference(listener, Arc::new(Notify::new()), false));
     let base = format!("http://{addr}");
     tokio::task::LocalSet::new()
         .run_until(async {
-            let registry = registry(16).await;
+            let registry = registry(16);
             let (client, owner) = proxy_client(&base, &registry);
-            let mut cache = std::collections::HashMap::new();
-            for path in ["/", "/about", "/docs", "/contact", "/missing"] {
-                let (status, body) = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    fetch_bounded(&client, &format!("{base}{path}")),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-                cache.insert(path, (status, body));
-            }
-            let baseline = walk(|path| {
-                cache.get(path).map(|(_, body)| {
-                    extract(body)
-                        .into_iter()
-                        .map(|next| {
-                            let status =
-                                cache.get(next.as_str()).map_or(404, |(status, _)| *status);
-                            (status, next)
-                        })
-                        .collect()
-                })
-            });
-            assert_eq!(baseline.0, 4);
-            assert_eq!(baseline.1, 8);
-            assert!(baseline.2.is_empty());
+            let baseline = crawl(&client, &base).await.unwrap();
+            // Four successful pages, eight links including the home page's
+            // duplicate /about and /docs, and no missing destinations.
+            assert_eq!(baseline, (4, 8, Vec::new()));
+            owner.close();
+        })
+        .await;
+    server.abort();
 
-            let mut upgraded = cache.clone();
-            let (_docs_status, docs_body) = upgraded.get_mut("/docs").unwrap();
-            let mut docs = std::str::from_utf8(docs_body).unwrap().to_string();
-            docs.push_str("<a href='/missing'>Missing</a>");
-            *docs_body = docs.into_bytes();
-            let upgrade = walk(|path| {
-                upgraded.get(path).map(|(_, body)| {
-                    extract(body)
-                        .into_iter()
-                        .map(|next| {
-                            let status = upgraded
-                                .get(next.as_str())
-                                .map_or(404, |(status, _)| *status);
-                            (status, next)
-                        })
-                        .collect()
-                })
-            });
-            assert_eq!(upgrade.0, 4);
-            assert_eq!(upgrade.1, 9);
-            assert_eq!(upgrade.2, vec!["/missing".to_string()]);
+    // Upgraded: the reference server serves /docs with an extra /missing link.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_reference(listener, Arc::new(Notify::new()), true));
+    let base = format!("http://{addr}");
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = registry(16);
+            let (client, owner) = proxy_client(&base, &registry);
+            let upgrade = crawl(&client, &base).await.unwrap();
+            // Still four successful pages, but nine links and one missing path.
+            assert_eq!(upgrade, (4, 9, vec!["/missing".to_string()]));
             owner.close();
         })
         .await;
@@ -468,42 +483,17 @@ async fn traversal_counts_eight_links_and_upgrade_counts_nine() {
 async fn deterministic_replay_matches_first_run() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(serve_reference(
-        listener,
-        std::sync::Arc::new(tokio::sync::Notify::new()),
-    ));
+    let server = tokio::spawn(serve_reference(listener, Arc::new(Notify::new()), false));
     let base = format!("http://{addr}");
     tokio::task::LocalSet::new()
         .run_until(async {
-            async fn crawl(base: String) -> (usize, usize, Vec<String>) {
-                let registry = registry(16).await;
-                let (client, owner) = proxy_client(&base, &registry);
-                let mut cache = std::collections::HashMap::new();
-                for path in ["/", "/about", "/docs", "/contact", "/missing"] {
-                    let (status, body) = fetch_bounded(&client, &format!("{base}{path}"))
-                        .await
-                        .unwrap();
-                    cache.insert(path, (status, body));
-                }
-                let result = walk(|path| {
-                    cache.get(path).map(|(_, body)| {
-                        extract(body)
-                            .into_iter()
-                            .map(|next| {
-                                let status =
-                                    cache.get(next.as_str()).map_or(404, |(status, _)| *status);
-                                (status, next)
-                            })
-                            .collect()
-                    })
-                });
-                owner.close();
-                result
-            }
-            let first = crawl(base.clone()).await;
-            let second = crawl(base).await;
+            let registry = registry(16);
+            let (client, owner) = proxy_client(&base, &registry);
+            let first = crawl(&client, &base).await.unwrap();
+            let second = crawl(&client, &base).await.unwrap();
             assert_eq!(first, second);
             assert_eq!(first, (4, 8, Vec::new()));
+            owner.close();
         })
         .await;
     server.abort();
