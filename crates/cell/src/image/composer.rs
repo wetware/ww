@@ -160,19 +160,30 @@ pub(super) async fn inspect_path(
     components: &[String],
     budget: &mut InspectionBudget,
 ) -> Result<FrozenSource> {
-    let (selected, _) = inspect_path_with_sibling(source, root, components, None, budget).await?;
-    Ok(selected)
+    Ok(
+        inspect_path_with_sibling(source, root, components, None, None, budget)
+            .await?
+            .selected,
+    )
+}
+
+pub(super) struct PathInspection {
+    pub selected: FrozenSource,
+    pub sibling: Option<FrozenSource>,
+    pub root_directory: Option<Cid>,
 }
 
 /// Inspect an optional sibling in the same verified parent directory. Only a
-/// missing entry denotes absence. Failed reads of a linked block propagate.
+/// missing entry denotes sibling absence. Optionally report a direct child
+/// directory of the root. Failed reads of a linked block propagate.
 pub(super) async fn inspect_path_with_sibling(
     source: &impl BlockSource,
     root: Cid,
     components: &[String],
     sibling: Option<&str>,
+    root_directory_name: Option<&str>,
     budget: &mut InspectionBudget,
-) -> Result<(FrozenSource, Option<FrozenSource>)> {
+) -> Result<PathInspection> {
     let mut inspector = Composer::new(
         source,
         Limits {
@@ -187,6 +198,7 @@ pub(super) async fn inspect_path_with_sibling(
         let mut selected = root;
         let mut selected_size = None;
         let mut sibling_link = None;
+        let mut root_directory = None;
         for (depth, component) in components.iter().enumerate() {
             inspector.charge_work(1)?;
             let node = inspector
@@ -198,6 +210,20 @@ pub(super) async fn inspect_path_with_sibling(
                 ))
                 .into());
             };
+            // load() already classified the root's children. Do not follow
+            // symlinks or fetch opaque raw children to determine their kind.
+            if depth == 0 {
+                if let Some(link) = root_directory_name.and_then(|name| directory.entries.get(name))
+                {
+                    let child = inspector
+                        .nodes
+                        .get(&link.cid)
+                        .context("uninspected root child")?;
+                    if matches!(child.kind, CachedKind::Directory(_)) {
+                        root_directory = Some(link.cid);
+                    }
+                }
+            }
             let link = directory.entries.get(component).ok_or_else(|| {
                 CompositionError::MissingPath(format!(
                     "immutable source has no entry {component:?}"
@@ -222,7 +248,11 @@ pub(super) async fn inspect_path_with_sibling(
             ),
             None => None,
         };
-        Ok((inspected, sibling))
+        Ok(PathInspection {
+            selected: inspected,
+            sibling,
+            root_directory,
+        })
     }
     .await;
     budget.nodes += inspector.nodes.len();
