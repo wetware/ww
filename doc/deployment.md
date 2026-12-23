@@ -51,6 +51,13 @@ statically validates the component with the canonical Wasmtime engine.
 validated component alongside the prepared root's head and retention ownership.
 Preparation does not execute PID0 or publish active identity.
 
+Kernel selection also records the CID of the immediate `/bin` directory in
+`PreparedKernel::bin_directory()`. Composer already verified the directory
+during inspection of the effective root. A missing entry, a file or a symlink
+yields `None` without changing the authentication requirement. Verification
+failures still propagate. The effective root retains the directory. No separate
+pin or login-time lookup is required.
+
 Typed `CompositionError` failures, including target obstruction, leave the
 accepted epoch unrooted. A later valid head can recover using the same frozen
 operations. Missing or invalid selected paths, symlinks, malformed or incompatible
