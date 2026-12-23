@@ -11,6 +11,23 @@ const POLICY: &str = "boot/auth.wasm";
 
 const COMMAND: &str = "command.executor";
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Program {
+    Denied,
+    Fixed(Cid),
+    Accepted,
+}
+
+impl Program {
+    fn select(pin: Option<&str>, accepted: Option<&str>) -> Self {
+        match (pin, accepted) {
+            (None, Some("1")) => Self::Accepted,
+            (Some(_), None) => program_pin(pin).map_or(Self::Denied, Self::Fixed),
+            _ => Self::Denied,
+        }
+    }
+}
+
 // A trusted build may approve one exact program independently of compilation.
 // Neither a compiler result nor a caller-selected locator supplies this pin.
 fn program_pin(pin: Option<&str>) -> Option<Cid> {
@@ -58,8 +75,10 @@ pub(crate) async fn configure(
             return inputs;
         }
     };
-    let program =
-        program_pin(option_env!("WW_GLIA_PROGRAM_CID")).filter(|id| !installed.contains_image(*id));
+    let mut program = Program::select(
+        option_env!("WW_GLIA_PROGRAM_CID"),
+        option_env!("WW_GLIA_RUN_ACCEPTED"),
+    );
     let mut images = PATHS
         .iter()
         .map(|name| installed.image(name))
@@ -67,35 +86,44 @@ pub(crate) async fn configure(
         .unwrap_or_default();
     let shell = shell::approved(installed, option_env!("WW_GLIA_SHELL_SHA256"));
     images.extend(shell);
-    images.extend(program);
+    if let Program::Fixed(id) = program {
+        if installed.contains_image(id) {
+            program = Program::Denied;
+        } else {
+            images.push(id);
+        }
+    }
+    // Only the opt-in binding can request a private loader. The registrar
+    // still intersects this request with both Host and PID0 ceilings.
+    let ceiling = if program == Program::Accepted {
+        ExecutionCeiling::general(Default::default())
+    } else {
+        ExecutionCeiling::images(images, Default::default())
+    };
     let installed = installed.clone();
-    inputs.with_policy_binding(
-        guard,
-        ExecutionCeiling::images(images, Default::default()),
-        move |guard, owner| {
-            let source = SourcePolicy {
-                installed: installed.clone(),
-                guard,
-                root,
-                descriptor,
-                recipient,
-            };
-            capnp_rpc::new_client(Development {
-                source,
-                owner,
-                program,
-                shell,
-                generation: generation.clone(),
-            })
-        },
-    )
+    inputs.with_policy_binding(guard, ceiling, move |guard, owner| {
+        let source = SourcePolicy {
+            installed: installed.clone(),
+            guard,
+            root,
+            descriptor,
+            recipient,
+        };
+        capnp_rpc::new_client(Development {
+            source,
+            owner,
+            program,
+            shell,
+            generation: generation.clone(),
+        })
+    })
 }
 
 struct Development {
     source: SourcePolicy,
     owner: auth_policy::Client,
     generation: Generation,
-    program: Option<Cid>,
+    program: Program,
     shell: Option<Cid>,
 }
 
@@ -149,7 +177,15 @@ impl auth_policy::Server for Development {
         let base = grant.get_session()?;
         let mut grants = Vec::new();
         match self.source.bind(params).await {
-            Ok(bound) => grants.push((GRANT, bound)),
+            Ok(mut bound) => {
+                if self.program == Program::Accepted {
+                    match program::issue(&mut bound, &self.source, params).await {
+                        Ok(command) => grants.push((COMMAND, command)),
+                        Err(error) => tracing::warn!(%error, "Accepted program withheld"),
+                    }
+                }
+                grants.push((GRANT, capnp_rpc::new_client(bound)));
+            }
             Err(error) => tracing::warn!(%error, "Installed source grant withheld"),
         }
         if let Some(cid) = self.shell {
@@ -158,7 +194,7 @@ impl auth_policy::Server for Development {
                 Err(error) => tracing::warn!(%error, "Signed shell withheld"),
             }
         }
-        if let Some(cid) = self.program {
+        if let Program::Fixed(cid) = self.program {
             match self.command(params, cid).await {
                 Ok(command) => grants.push((COMMAND, command)),
                 Err(error) => tracing::warn!(%error, "Approved command withheld"),
@@ -207,6 +243,21 @@ impl membrane::Server for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_permission_is_explicit_and_exclusive() {
+        let cid = cell::routing_key::derive(b"fixed");
+        let text = cid.to_string();
+        assert_eq!(Program::select(None, None), Program::Denied);
+        assert_eq!(Program::select(Some(&text), None), Program::Fixed(cid));
+        assert_eq!(Program::select(None, Some("1")), Program::Accepted);
+        for value in ["", "0", "true", "1 "] {
+            assert_eq!(Program::select(None, Some(value)), Program::Denied);
+        }
+        for pin in ["", "bad", &text] {
+            assert_eq!(Program::select(Some(pin), Some("1")), Program::Denied);
+        }
+    }
 
     #[test]
     fn only_a_canonical_program_identity_enables_the_grant() {
