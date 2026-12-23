@@ -8966,6 +8966,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "futures",
  "glia-frontend",
+ "glia-shell",
  "hex",
  "indicatif",
  "ipfs",
