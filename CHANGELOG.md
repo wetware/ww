@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Report proposed CI integration coverage in an advisory pull request summary
+  ([#1252](https://github.com/wetware/ww/issues/1252)).
+
 - Regenerate standalone standard-library bindings after a CI cache restore.
   Keep unrelated compiled dependencies available ([#1250](https://github.com/wetware/ww/issues/1250)).
 
