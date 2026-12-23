@@ -107,7 +107,16 @@ impl Control {
         &mut self,
         protocol: StreamProtocol,
     ) -> Result<IncomingStreams, AlreadyRegistered> {
-        self.inbound.accept(protocol)
+        self.inbound.accept(protocol, false)
+    }
+
+    /// Bind the sole reserved registration until the returned handle drops.
+    /// Only [`crate::Behaviour::with_reserved_inbound_slot`] sets capacity aside.
+    pub fn accept_reserved(
+        &mut self,
+        protocol: StreamProtocol,
+    ) -> Result<IncomingStreams, AlreadyRegistered> {
+        self.inbound.accept(protocol, true)
     }
 }
 

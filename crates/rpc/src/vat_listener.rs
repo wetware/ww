@@ -21,6 +21,7 @@ use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use futures::StreamExt;
 use tracing::Instrument;
 
+use crate::connection_budget::{VatBudget, VatPermit};
 use crate::observability::EventCode;
 
 use crate::{inbound_connection_budget, terminal_login_timeout, ConnectionBudget};
@@ -62,7 +63,7 @@ impl VatRegistration<auth_capnp::opaque_session::Client> {
 pub struct VatListenerImpl {
     stream_control: libp2p_stream::Control,
     guard: EpochGuard,
-    budget: ConnectionBudget,
+    budget: VatBudget,
     login_timeout: Duration,
     command_gate: Option<Arc<authority::KernelReadyGate>>,
 }
@@ -79,13 +80,17 @@ impl crate::NetworkState {
 
 impl VatListenerImpl {
     pub fn new(stream_control: libp2p_stream::Control, guard: EpochGuard) -> Self {
-        Self::new_with_budget(stream_control, guard, inbound_connection_budget())
+        Self::new_with_budget(
+            stream_control,
+            guard,
+            VatBudget::new(inbound_connection_budget(), 0),
+        )
     }
 
     fn new_with_budget(
         stream_control: libp2p_stream::Control,
         guard: EpochGuard,
-        budget: ConnectionBudget,
+        budget: VatBudget,
     ) -> Self {
         Self {
             stream_control,
@@ -105,7 +110,7 @@ impl VatListenerImpl {
     }
 
     pub fn with_budget(mut self, budget: ConnectionBudget) -> Self {
-        self.budget = budget;
+        self.budget = VatBudget::new(budget, 0);
         self
     }
 
@@ -181,18 +186,8 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                             service = %protocol_name,
                         ).entered();
                         tracing::debug!("incoming vat connection");
-                        let permit = match budget.try_acquire() {
-                            Ok(permit) => permit,
-                            Err(error) => {
-                                tracing::warn!(
-                                    event_code = EventCode::RpcRejected as u16,
-                                    capacity = error.capacity,
-                                    active = budget.active(),
-                                    "rejecting vat connection: service connection budget exhausted"
-                                );
-                                drop(stream);
-                                continue;
-                            }
+                        let Some(permit) = budget.try_application() else {
+                            continue;
                         };
                         let Ok(cap) = registration.admit() else { break };
                         let protocol = protocol_name.clone();
@@ -202,8 +197,7 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                             service = protocol.as_str(),
                         );
                         tokio::task::spawn_local(async move {
-                            let _permit = permit;
-                            if let Err(e) = handle_vat_connection_serve(cap, stream, &protocol).await {
+                            if let Err(e) = serve_raw_connection(cap, stream, &protocol, Some(permit)).await {
                                 tracing::error!(
                                     event_code = EventCode::RpcFailed as u16,
                                     error = &e as &dyn std::error::Error,
@@ -297,18 +291,8 @@ impl system_capnp::vat_listener::Server for VatListenerImpl {
                         let Some(deadline) = login_deadline(arrived, login_timeout) else {
                             continue;
                         };
-                        let permit = match budget.try_acquire() {
-                            Ok(permit) => permit,
-                            Err(error) => {
-                                tracing::warn!(
-                                    event_code = EventCode::RpcRejected as u16,
-                                    capacity = error.capacity,
-                                    active = budget.active(),
-                                    "rejecting authenticated vat connection: service connection budget exhausted"
-                                );
-                                drop(stream);
-                                continue;
-                            }
+                        let Some(permit) = budget.try_application() else {
+                            continue;
                         };
 
                         let (granted_tx, granted_rx) = tokio::sync::oneshot::channel();
@@ -396,7 +380,7 @@ pub(crate) async fn handle_authenticated_vat_connection(
     protocol: &str,
     mut granted_rx: tokio::sync::oneshot::Receiver<()>,
     deadline: tokio::time::Sleep,
-    permit: crate::ConnectionPermit,
+    permit: VatPermit,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> AuthenticatedConnectionOutcome {
     let rpc_system = RpcSystem::new(network, Some(bootstrap_cap));
@@ -438,11 +422,17 @@ pub async fn handle_vat_connection_serve(
     stream: impl AsyncRead + AsyncWrite + 'static,
     protocol: &str,
 ) -> Result<(), capnp::Error> {
-    let (reader, writer) = Box::pin(stream).split();
-    let network = VatNetwork::new(reader, writer, Side::Server, Default::default());
-    let peer_rpc = RpcSystem::new(Box::new(network), Some(bootstrap_cap));
+    serve_raw_connection(bootstrap_cap, stream, protocol, None).await
+}
 
-    let _ = crate::managed_rpc::ManagedRpc::spawn(peer_rpc).await;
+async fn serve_raw_connection(
+    bootstrap_cap: capnp::capability::Client,
+    stream: impl AsyncRead + AsyncWrite + 'static,
+    protocol: &str,
+    permit: Option<VatPermit>,
+) -> Result<(), capnp::Error> {
+    let peer_rpc = RpcSystem::new(server_network(stream), Some(bootstrap_cap));
+    let _ = crate::managed_rpc::ManagedRpc::spawn_with_permit(peer_rpc, permit).await;
     tracing::debug!(protocol, "vat peer disconnected");
 
     Ok(())
@@ -454,6 +444,36 @@ mod tests {
     use authority::Epoch;
     use tokio::sync::{oneshot, watch};
     use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    #[tokio::test]
+    async fn cancelling_raw_supervisor_keeps_both_charges_until_driver_exit() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let scope = crate::local_tasks::LocalTaskScope::enter();
+                let budget = VatBudget::new(ConnectionBudget::new(3).unwrap(), 2);
+                let guard = EpochGuard::fixed(Epoch::zero());
+                let bootstrap = authority::membrane_client(guard.receiver, b"test-peer");
+                let (server, peer) = tokio::io::duplex(64);
+                let mut supervisor = Box::pin(serve_raw_connection(
+                    bootstrap.client,
+                    server.compat(),
+                    "raw",
+                    Some(budget.try_application().unwrap()),
+                ));
+                // Drop the supervisor before the local worker gets its first poll.
+                assert!(futures::poll!(&mut supervisor).is_pending());
+                drop(supervisor);
+                assert_eq!(budget.usage(), (1, 1));
+                assert!(budget.try_application().is_none());
+                drop(peer);
+                scope.shutdown();
+                tokio::time::timeout(Duration::from_secs(5), scope.wait())
+                    .await
+                    .unwrap();
+                assert_eq!(budget.usage(), (0, 0));
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn queue_residence_consumes_login_time_before_live_admission() {
@@ -548,7 +568,9 @@ mod tests {
                     "deadline-tie",
                     granted_rx,
                     tokio::time::sleep(Duration::ZERO),
-                    ConnectionBudget::new(1).unwrap().try_acquire().unwrap(),
+                    VatBudget::new(ConnectionBudget::new(1).unwrap(), 0)
+                        .try_application()
+                        .unwrap(),
                     std::future::pending(),
                 )
                 .await;
