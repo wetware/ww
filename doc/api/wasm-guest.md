@@ -140,7 +140,11 @@ and non-empty in every successful result. Capability fields are nullable.
 | `extras` | `List(system_capnp::export)` | Application-defined named capabilities. |
 | `commandPath` | `List(CID)` | Ordered UnixFS directory CIDs in canonical binary form. Defaults to empty. |
 
-`system::command_path` copies the directory locators. A parent can use
+The native `authority::command_path` and guest `system::command_path` readers
+accept at most 128 entries. Each entry must be a canonical CIDv0 or CIDv1
+DAG-PB locator with SHA2-256. The readers and writers reject the entire list
+on error and preserve order and duplicates on success. Verifying the UnixFS
+directory kind requires reading the block. A parent can use
 `system::set_command_path` to disclose a selection on a child grant.
 Children receive no implicit search path. These locators grant no retrieval
 or execution authority and do not set a process environment variable.

@@ -127,7 +127,7 @@ async fn exercise(
         let response = session.graft_request().send().promise.await?;
         let grant = response.get()?;
         ensure!(grant.has_runtime() && grant.has_stat() && !grant.has_identity());
-        ensure!(grant.get_command_path()?.is_empty());
+        ensure!(authority::command_path(grant)?.is_empty());
         let extras = grant.get_extras()?;
         ensure!(extras.len() == 1);
         let _: fixture_capnp::service::Client = authority::get_extra(&extras, "service")?;
@@ -146,10 +146,10 @@ async fn exercise(
             let response = session.graft_request().send().promise.await?;
             let grant = response.get()?;
             ensure!(!grant.has_runtime() && !grant.has_identity() && !grant.has_authority());
-            let path = grant.get_command_path()?;
-            ensure!(path.len() as usize == expected_path.len());
-            for (entry, expected) in path.iter().zip(expected_path) {
-                ensure!(entry.get_bytes()? == expected.to_bytes());
+            let path = authority::command_path(grant)?;
+            ensure!(path.len() == expected_path.len());
+            for (entry, expected) in path.into_iter().zip(expected_path) {
+                ensure!(entry == expected.to_bytes());
             }
         }
         let reader = open(&session, false, &peer.to_bytes()).await?;

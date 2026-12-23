@@ -556,10 +556,7 @@ impl GraftBuilder for KernelRootGraftBuilder {
         self.inner
             .build_graft(&intended_guard, builder.reborrow(), command_gate)?;
         if let Some(bin) = self.bin_directory {
-            builder
-                .init_command_path(1)
-                .get(0)
-                .set_bytes(&bin.to_bytes());
+            authority::set_command_path(builder, &[bin.to_bytes()])?;
         }
         self.readiness_gate.bind_generation(self.intended_seq);
         drop(live_epoch);

@@ -69,6 +69,10 @@ pub mod discovery_capnp {
 #[path = "../../../capnp/socket_address.rs"]
 mod socket_address;
 
+#[path = "../../../capnp/command_path.rs"]
+mod command_path_wire;
+pub use command_path_wire::{command_path, set_command_path, MAX_COMMAND_PATH_ENTRIES};
+
 #[allow(
     dead_code,
     clippy::extra_unused_type_parameters,
@@ -76,34 +80,6 @@ mod socket_address;
 )]
 pub mod topic_capnp {
     include!(concat!(env!("OUT_DIR"), "/topic_capnp.rs"));
-}
-
-/// Copy immutable directory locators without retaining the graft or its capabilities.
-/// The caller selects which entries, if any, to disclose on another Membrane.
-pub fn command_path(
-    graft: system_capnp::membrane::graft_results::Reader<'_>,
-) -> capnp::Result<Vec<Vec<u8>>> {
-    graft
-        .get_command_path()?
-        .iter()
-        .map(|cid| Ok(cid.get_bytes()?.to_vec()))
-        .collect()
-}
-
-/// Explicitly disclose an ordered selection of binary directory CIDs.
-pub fn set_command_path(
-    graft: system_capnp::membrane::graft_results::Builder<'_>,
-    path: &[Vec<u8>],
-) -> capnp::Result<()> {
-    if !path.is_empty() || graft.has_command_path() {
-        let count = u32::try_from(path.len())
-            .map_err(|_| capnp::Error::failed("too many command directories".into()))?;
-        let mut entries = graft.init_command_path(count);
-        for (index, cid) in (0..count).zip(path) {
-            entries.reborrow().get(index).set_bytes(cid);
-        }
-    }
-    Ok(())
 }
 
 /// Load supplied component bytes through a general Runtime grant.
@@ -863,19 +839,6 @@ mod graft_tests {
     use std::task::Poll;
 
     use super::*;
-
-    #[test]
-    fn command_path_defaults_to_empty_and_can_be_withheld_after_selection() -> capnp::Result<()> {
-        let mut message = capnp::message::Builder::new_default();
-        let mut grant = message.init_root::<system_capnp::membrane::graft_results::Builder<'_>>();
-        assert!(command_path(grant.reborrow_as_reader())?.is_empty());
-        let cid = [vec![1, 0x70, 0x12, 32], vec![7; 32]].concat();
-        set_command_path(grant.reborrow(), std::slice::from_ref(&cid))?;
-        assert_eq!(command_path(grant.reborrow_as_reader())?, [cid]);
-        set_command_path(grant.reborrow(), &[])?;
-        assert!(command_path(grant.into_reader())?.is_empty());
-        Ok(())
-    }
 
     fn failed(message: &str) -> capnp::Error {
         capnp::Error::failed(message.to_string())
