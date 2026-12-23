@@ -308,16 +308,18 @@ async fn load_executor(
     wasm: &[u8],
 ) -> system_capnp::executor::Client {
     let mut request = runtime.load_request();
-    request.get().set_wasm(wasm);
-    request
-        .send()
-        .promise
-        .await
-        .expect("runtime.load probe")
-        .get()
-        .expect("load results")
-        .get_executor()
-        .expect("probe executor")
+    request.get().init_executable().set_bytecode(wasm);
+    cell::executable::loaded_bytecode(
+        wasm,
+        request
+            .send()
+            .promise
+            .await
+            .expect("runtime.load probe")
+            .get()
+            .expect("load results"),
+    )
+    .expect("probe executor")
 }
 
 #[derive(Clone)]
@@ -760,6 +762,25 @@ impl system_capnp::http_listener::Server for RecordingHttpListener {
     }
 }
 
+fn reply_probe_load(
+    params: system_capnp::runtime::LoadParams,
+    mut results: system_capnp::runtime::LoadResults,
+    executor: system_capnp::executor::Client,
+) -> capnp::Result<()> {
+    let system_capnp::executable::Bytecode(bytes) = params.get()?.get_executable()?.which()? else {
+        return Err(capnp::Error::failed("expected probe bytecode".into()));
+    };
+    let cid = cell::routing_key::derive(bytes?);
+    results
+        .get()
+        .init_outcome()
+        .init_loaded()
+        .init_bytecode_cid()
+        .set_bytes(&cid.to_bytes());
+    results.get().set_executor(executor);
+    Ok(())
+}
+
 struct CountingRuntime {
     calls: Rc<Cell<u32>>,
     executor_calls: Rc<Cell<u32>>,
@@ -770,15 +791,15 @@ struct CountingRuntime {
 impl system_capnp::runtime::Server for CountingRuntime {
     fn load(
         self: capnp::capability::Rc<Self>,
-        _params: system_capnp::runtime::LoadParams,
-        mut results: system_capnp::runtime::LoadResults,
+        params: system_capnp::runtime::LoadParams,
+        results: system_capnp::runtime::LoadResults,
     ) -> Promise<(), capnp::Error> {
         self.calls.set(self.calls.get() + 1);
         let executor: system_capnp::executor::Client = capnp_rpc::new_client(BytecodeCidExecutor {
             bytecode_cid: self.bytecode_cid.clone(),
             calls: self.executor_calls.clone(),
         });
-        results.get().set_executor(executor);
+        capnp_rpc::pry!(reply_probe_load(params, results, executor));
         Promise::ok(())
     }
 }
@@ -1090,8 +1111,8 @@ impl Drop for GatedDropTrackedRuntime {
 impl system_capnp::runtime::Server for GatedDropTrackedRuntime {
     async fn load(
         self: capnp::capability::Rc<Self>,
-        _params: system_capnp::runtime::LoadParams,
-        mut results: system_capnp::runtime::LoadResults,
+        params: system_capnp::runtime::LoadParams,
+        results: system_capnp::runtime::LoadResults,
     ) -> Result<(), capnp::Error> {
         self.started.notify_one();
         self.release.notified().await;
@@ -1099,8 +1120,7 @@ impl system_capnp::runtime::Server for GatedDropTrackedRuntime {
             bytecode_cid: "record-pinned".into(),
             calls: Rc::default(),
         });
-        results.get().set_executor(executor);
-        Ok(())
+        reply_probe_load(params, results, executor)
     }
 }
 
@@ -1631,7 +1651,7 @@ fn typed_runtime_and_executor_extra_remain_distinct() {
         let report = probe_report_with_authority(
             &harness.executor,
             "trusted-lattice",
-            &[("WW_PROBE_IMAGE", "runtime-selected-image")],
+            &[],
             FixedAuthority {
                 runtime: Some(runtime),
                 ..FixedAuthority::default()

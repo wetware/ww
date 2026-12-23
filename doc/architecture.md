@@ -129,7 +129,7 @@ validation on the R2 Host.
 The spawn lattice is deliberately small:
 
 ```
-Runtime ──load(WASM bytes)──> Executor ──spawn(args, env, Membrane)──> Process
+Runtime ──load(Executable)──> Executor ──spawn(args, env, Membrane)──> Process
 ```
 
 `Runtime` authorizes selecting and loading arbitrary code. `Executor` is

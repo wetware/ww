@@ -212,7 +212,15 @@ pub(super) fn verify_cid(cid: &Cid, bytes: &[u8]) -> Result<()> {
             "Composer v1 block exceeds 1048576 bytes"
         ));
     }
-    if cid.hash().code() != 0x12 || cid.hash().size() != 32 {
+    verify_sha256(cid, bytes)
+}
+
+pub(super) fn is_sha256(cid: &Cid) -> bool {
+    cid.hash().code() == 0x12 && cid.hash().size() == 32
+}
+
+pub(super) fn verify_sha256(cid: &Cid, bytes: &[u8]) -> Result<()> {
+    if !is_sha256(cid) {
         bail!("Composer v1 supports only sha2-256 CIDs");
     }
     if cid.hash().digest() != Sha256::digest(bytes).as_slice() {

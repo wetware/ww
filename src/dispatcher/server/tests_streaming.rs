@@ -79,16 +79,17 @@ impl RealRoute {
             },
         ));
         let mut load = runtime.load_request();
-        load.get().set_wasm(&wasm);
-        let executor = load
-            .send()
-            .promise
-            .await
-            .expect("load real WAGI probe")
-            .get()
-            .expect("load response")
-            .get_executor()
-            .expect("probe executor");
+        load.get().init_executable().set_bytecode(&wasm);
+        let executor = cell::executable::loaded_bytecode(
+            &wasm,
+            load.send()
+                .promise
+                .await
+                .expect("load real WAGI probe")
+                .get()
+                .expect("load response"),
+        )
+        .expect("probe executor");
         compile_shutdown_tx.send_replace(());
         compiler
             .join()

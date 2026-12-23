@@ -163,12 +163,9 @@ impl Generation {
     async fn load(&self, bytes: Vec<u8>) -> Result<executor::Client> {
         let expected = cell::routing_key::derive(&bytes);
         let mut load = self.runtime.load_request();
-        load.get().set_wasm(&bytes);
-        let tool = self
-            .checked(|| load.send().promise)
-            .await?
-            .get()?
-            .get_executor()?;
+        load.get().init_executable().set_bytecode(&bytes);
+        let reply = self.checked(|| load.send().promise).await?;
+        let tool = cell::executable::loaded_bytecode(&bytes, reply.get()?)?;
         self.verify_executor(&tool, expected).await?;
         if self.binding.profile == DriverProfile::Command {
             // Same per-process fuel ceiling as the command-driver stage suite.

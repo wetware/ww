@@ -44,9 +44,7 @@ impl membrane::Server for AnchorGrant {
 
 async fn load(runtime: &runtime::Client, path: &str) -> capnp::Result<executor::Client> {
     let bytes = std::fs::read(path).map_err(failed)?;
-    let mut load = runtime.load_request();
-    load.get().set_wasm(&bytes);
-    load.send().promise.await?.get()?.get_executor()
+    system::load_bytecode(runtime, &bytes).await
 }
 
 pub(super) async fn supervise(

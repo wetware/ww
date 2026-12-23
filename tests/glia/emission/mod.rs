@@ -112,16 +112,9 @@ impl Pipeline<'_> {
     ) -> (u128, u128, Vec<u8>) {
         let start = std::time::Instant::now();
         let mut request = self.runtime.load_request();
-        request.get().set_wasm(component);
-        let command = request
-            .send()
-            .promise
-            .await
-            .unwrap()
-            .get()
-            .unwrap()
-            .get_executor()
-            .unwrap();
+        request.get().init_executable().set_bytecode(component);
+        let reply = request.send().promise.await.unwrap();
+        let command = ::cell::executable::loaded_bytecode(component, reply.get().unwrap()).unwrap();
         let loaded = std::time::Instant::now();
         let (status, out, err) =
             timeout(Duration::from_secs(30), invoke(&command, None, &[], false))

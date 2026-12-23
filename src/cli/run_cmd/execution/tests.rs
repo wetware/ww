@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{watch, Notify};
 use ww::launcher::issuance::{ExecutionCeiling, ExecutionFactory};
-use ww::system_capnp::{auth_policy, membrane};
+use ww::system_capnp::{auth_policy, executable, membrane};
 
 const COMMAND: &str = include_str!("../../../../tests/fixtures/counted-start-component.wat");
 const SPIN: &str = include_str!("../../../../tests/fixtures/spinning-component.wat");
@@ -22,6 +22,11 @@ enum Case {
     RefuseLoad,
     Retire,
     Substitute,
+    WrongOutcome,
+    UnexpectedSource,
+    AbsentOutcome,
+    Missing,
+    Directory,
     CancelBeforeLoad,
     CancelLoad,
     CancelInspect,
@@ -201,7 +206,10 @@ impl runtime::Server for Loader {
         mut results: runtime::LoadResults,
     ) -> capnp::Result<()> {
         self.calls.loads.set(self.calls.loads.get() + 1);
-        let bytes = params.get()?.get_wasm()?;
+        let executable::Bytecode(bytes) = params.get()?.get_executable()?.which()? else {
+            panic!("expected inline bytecode");
+        };
+        let bytes = bytes?;
         assert_eq!(bytes, self.calls.signals.accepted.get().unwrap());
         let mut load = self.issued.load_request();
         match self.case {
@@ -214,11 +222,49 @@ impl runtime::Server for Loader {
                 self.calls.signals.connection.get().unwrap().shutdown();
                 return std::future::pending().await;
             }
-            Case::Substitute => load.get().set_wasm(&wat::parse_str(SPIN).unwrap()),
-            _ => load.get().set_wasm(bytes),
+            Case::AbsentOutcome => return Ok(()),
+            Case::Missing => {
+                results.get().init_outcome().set_missing(());
+                return Ok(());
+            }
+            Case::Directory => {
+                let directory = cid::Cid::new_v1(0x70, *cell::routing_key::derive(bytes).hash());
+                results
+                    .get()
+                    .init_outcome()
+                    .init_directory()
+                    .set_bytes(&directory.to_bytes());
+                return Ok(());
+            }
+            Case::Substitute => load
+                .get()
+                .init_executable()
+                .set_bytecode(&wat::parse_str(SPIN).unwrap()),
+            _ => load.get().init_executable().set_bytecode(bytes),
         }
         let response = load.send().promise.await?;
-        let issued = response.get()?.get_executor()?;
+        let reply = response.get()?;
+        let issued = reply.get_executor()?;
+        match self.case {
+            // Exercise the two independent identities. A matching outcome
+            // cannot authorize a different Executor, or vice versa.
+            Case::Substitute | Case::WrongOutcome | Case::UnexpectedSource => {
+                let cid = if self.case == Case::WrongOutcome {
+                    cell::routing_key::derive(&wat::parse_str(SPIN).unwrap())
+                } else {
+                    cell::routing_key::derive(bytes)
+                };
+                let mut loaded = results.get().init_outcome().init_loaded();
+                loaded
+                    .reborrow()
+                    .init_bytecode_cid()
+                    .set_bytes(&cid.to_bytes());
+                if self.case == Case::UnexpectedSource {
+                    loaded.init_source_file().set_bytes(&cid.to_bytes());
+                }
+            }
+            _ => results.get().set_outcome(reply.get_outcome()?)?,
+        }
         let probe = capnp_rpc::new_client(AdmissionProbe {
             issued,
             calls: self.calls.clone(),
@@ -612,6 +658,10 @@ impl Case {
             Self::RefuseSpawn => "policy refused spawn",
             Self::Retire => "epoch",
             Self::Substitute => "does not match",
+            Self::WrongOutcome => "wrong bytecode identity",
+            Self::UnexpectedSource => "inconsistent executable source",
+            Self::Missing | Self::AbsentOutcome => "invalid load outcome",
+            Self::Directory => "inconsistent directory",
             Self::CancelBeforeLoad
             | Self::CancelLoad
             | Self::CancelInspect
@@ -671,6 +721,11 @@ async fn exact_bytes_require_independent_live_execution() {
         Case::RefuseSpawn,
         Case::Retire,
         Case::Substitute,
+        Case::WrongOutcome,
+        Case::UnexpectedSource,
+        Case::AbsentOutcome,
+        Case::Missing,
+        Case::Directory,
     ] {
         timeout(SETUP_TIMEOUT, case.run())
             .await
