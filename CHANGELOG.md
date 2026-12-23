@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Create missing optional CID inputs in the native Cargo target before Fast P3
+  native builds. This avoids repeated compilation of `ww` test and CLI
+  executables in the same job ([#1253](https://github.com/wetware/ww/issues/1253)).
+
 - Add the canonical Tidepool HTTP test fixture with five pinned response
   bodies, a SHA-256 manifest and the expected crawl graph under
   `tests/fixtures/tidepool/` ([#1272](https://github.com/wetware/ww/pull/1272)).
