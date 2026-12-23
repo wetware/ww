@@ -560,6 +560,8 @@ where
                     .map(|global| (local, global))
             });
         let Ok(proof_permits) = permits else {
+            // EventCode::RpcProofOverloaded. Authority cannot depend on RPC.
+            tracing::warn!(target: "rpc::terminal", event_code = 406u16);
             set_login_outcome(
                 &mut results,
                 auth_capnp::LoginStatus::Overloaded,
