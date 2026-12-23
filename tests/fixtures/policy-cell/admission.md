@@ -1,14 +1,105 @@
 # Inbound application stream qualification
 
+[Run the regressions](README.md#inbound-admission) ·
+[Original recovery workload](recovery.md#qualification-findings-at-28307d43) ·
+[Host events](../../../doc/logging.md#inbound-admission)
+
+## Checkpoint 2 — Terminal reservations
+
+The Host held one pending slot and two of 64 live VAT permits for the
+user Terminal. Across three mixed trials, a raw service and a fresh
+signed Terminal login both succeeded in all 101 TCP and 100 QUIC rounds.
+The [reservation contract](../../../doc/dependencies/libp2p-stream.md#user-terminal-reservation)
+describes the limits and the behavior of small budgets.
+
+### One versus two live permits
+
+The [memory comparison](../../../crates/rpc/src/vat_listener/replacement_tests.rs)
+offered 64 authenticated application connections before binding the user
+Terminal. It held every successful connection open across two Terminal
+generations. Each generation received three signed login attempts.
+Every successful session completed a graft and remained connected until
+epoch retirement. The results were identical in both generations.
+
+| Reserved live permits | Application sessions | Application refusals | Terminal sessions | Terminal refusals | Peak live |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 63 | 1 | 1 | 2 | 64 |
+| 2 | 62 | 2 | 2 | 1 | 64 |
+
+Two permits allow a second login while a first session stays open at
+application saturation. The cost is one fewer concurrent application VAT
+than with a single permit. The reservation protects the service. Existing
+Terminal clients can occupy both permits. Proof overload, policy denial,
+queue expiry and independent connection limits can still prevent login.
+
+The [pending regression](../../inbound_admission.rs) held 95 distinct
+ordinary registrations at one stream each. No displacement was possible.
+An ordinary registration using the actual Terminal protocol could not
+consume the last slot. Only the protected registration could do so.
+Rebinding discarded the old queue and preserved the reservation during
+the gap. The unreserved control below retains the original 96-stream case.
+
+### Sustained mixed load
+
+The [loopback test](../../policy_cell/tcp.rs) used the checkpoint 1
+schedule below with 62 raw VAT connections on a service named `terminal`.
+One more application connection closed at the ordinary limit. One signed
+user session stayed open. A removed credential received a denial. Each
+round held the second successful user login through a grant read and
+checked aggregate occupancy of 64 before disconnecting that client.
+
+The Full column counts rounds with 95 ordinary streams pending before
+the probe pair. Offers/s counts the 96 stalled offers per round. Pair time includes
+the slower probe, grant read and client RPC shutdown. Percentiles use
+nearest rank. No probe failed or timed out.
+
+| Trial | Transport | Pairs passed | Full | Offers/s | Pair p50 ms | Pair p95 ms | Max ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | TCP | 30/30 | 27 | 852 | 11.31 | 17.50 | 21.90 |
+| 1 | QUIC | 30/30 | 28 | 871 | 11.03 | 18.74 | 18.80 |
+| 2 | TCP | 35/35 | 35 | 1005 | 5.67 | 12.10 | 18.62 |
+| 2 | QUIC | 36/36 | 36 | 1026 | 3.95 | 9.56 | 9.69 |
+| 3 | TCP | 36/36 | 36 | 1034 | 3.84 | 9.00 | 36.71 |
+| 3 | QUIC | 34/34 | 34 | 963 | 7.26 | 14.01 | 34.38 |
+
+All six runs reached 96 pending streams. Dropping the stalled listeners
+left zero pending. Advancing the epoch invalidated the held grant before
+the client disconnected. Both listener names became available again.
+The raw drivers retained 62 live permits until disconnect and then
+released all charges. The Host reconciled admission and disposal counts.
+
+Trials 1 and 3 ran the prebuilt debug test binary under macOS
+`/usr/bin/time -l` with `stock::tcp --ignored --nocapture --test-threads=1`.
+Peak RSS was 214.84 and 211.86 MiB. User plus system CPU time was 63.71
+and 55.81 seconds. Each process included both loopback tests, compilation
+services, Hosts, clients and teardown. Trial 2 ran in the full policy
+Cell suite. The machine was shared. These process measurements cannot
+isolate the cost of the reservations or bound QUIC payload retention.
+
+### Burst and replacement controls
+
+Each TCP trial delivered 48 staged, 48 established and 12 fresh decisions.
+At 48 fresh dials, all 32 failures matched Host connection-limit events.
+The three stalled queues settled at 32, 32 and 31. Each run recorded
+31 evictions, 63 closes, 32 expirations and two pending reservation
+refusals. The final accounting was 252 accepted and 126 delivered.
+
+Synchronized memory recovery after policy replacement issued 47 grants
+and denied the removed credential once. All 48 attempts started within
+100 ms. Login p95 was 89.04 ms. No attempt timed out or disconnected.
+A separate one-permit startup control rejected the authenticated Host
+before readiness with the minimum required ceiling of two.
+
+## Checkpoint 1 — Original admission trials
+
+The following measurements predate the Terminal reservations. They
+describe the original workload and the unchanged transport settings.
+
 With a first-come aggregate queue, two stalled registrations repeatedly
 filled all 96 slots before either the user Terminal or a raw service could
 accept a stream. After [the admission correction](../../../doc/dependencies/libp2p-stream.md#contention-at-the-host-limit),
 both services completed every probe across 101 TCP and 91 QUIC rounds.
 A separate memory test shows where this rule stops working.
-
-[Run the regressions](README.md#inbound-admission) ·
-[Original recovery workload](recovery.md#qualification-findings-at-28307d43) ·
-[Host events](../../../doc/logging.md#inbound-admission)
 
 ## Contention on a disposable Host
 
@@ -71,13 +162,12 @@ Event 117 (`aggregate_full`) counts arrivals that never entered the queue.
 The peer sees ordinary stream closure or a transport error. No new wire
 message conveys the cause. A disconnect cannot authorize replay.
 
-**Remaining limit.** With 96 distinct registrations each holding one
+**Original limit.** With 96 distinct registrations each holding one
 stream, no queue can yield its only slot. A new Terminal stream can be
 refused until capacity returns. The memory regression uses a longer
 deadline to isolate that case from expiration. A reserved live permit
-alone cannot admit the stream. The next checkpoint must protect both
-pending admission and active VAT capacity for the Host-controlled
-Terminal within the existing aggregate ceilings.
+alone cannot admit the stream. Checkpoint 2 protects both pending and live
+capacity within the existing aggregate ceilings.
 
 ## Burst controls
 

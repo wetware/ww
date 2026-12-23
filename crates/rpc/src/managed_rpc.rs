@@ -126,7 +126,7 @@ impl ManagedRpc {
     /// teardown, even if the connection supervisor drops its handle.
     pub(crate) fn spawn_with_permit<VatId: 'static>(
         system: ManagedRpcSystem<VatId>,
-        permit: Option<crate::ConnectionPermit>,
+        permit: Option<crate::connection_budget::VatPermit>,
     ) -> Self {
         let ManagedRpcSystem { rpc, bootstrap } = system;
         // Capture before spawning, including before the worker's first poll.
@@ -522,7 +522,10 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let scope = crate::local_tasks::LocalTaskScope::enter();
-                let budget = crate::ConnectionBudget::new(1).unwrap();
+                let budget = crate::connection_budget::VatBudget::new(
+                    crate::ConnectionBudget::new(3).unwrap(),
+                    2,
+                );
                 let (finish, done) = oneshot::channel();
                 let network = ControlledNetwork(Some(Box::pin(async move {
                     done.await.unwrap();
@@ -541,19 +544,21 @@ mod tests {
                         rpc,
                         bootstrap: Some(bootstrap),
                     },
-                    Some(budget.try_acquire().unwrap()),
+                    Some(budget.try_application().unwrap()),
                 );
 
                 drop(owner);
                 watchdog(clearing).await.unwrap();
+                assert_eq!(budget.usage(), (1, 1));
                 assert!(
-                    budget.try_acquire().is_err(),
+                    budget.try_application().is_none(),
                     "disconnect still owns the slot"
                 );
                 finish.send(()).unwrap();
                 scope.shutdown();
                 watchdog(scope.wait()).await;
-                assert!(budget.try_acquire().is_ok());
+                assert_eq!(budget.usage(), (0, 0));
+                assert!(budget.try_application().is_some());
             })
             .await;
     }

@@ -33,6 +33,7 @@ pub enum EventCode {
     StreamStale = 120,
     StreamActivity = 121,
     StreamEvicted = 122,
+    StreamReservedFull = 123,
     CellExited = 200,
     CellFailed = 201,
     CellCleanupFailed = 202,
@@ -52,6 +53,7 @@ pub enum EventCode {
     RpcLoginTimedOut = 404,
     RpcCleanupTimedOut = 405,
     RpcProofOverloaded = 406,
+    RpcApplicationFull = 407,
     HttpRouteRegistered = 500,
     HttpRouteUnregistered = 501,
     DeploymentEpochAdvanced = 600,
@@ -191,6 +193,13 @@ pub fn contract(code: u64) -> Option<Contract> {
             "discarded",
             "pending_evicted",
             "Pending stream displaced by a shorter queue",
+        ),
+        123 => (
+            "host",
+            "accept_stream",
+            "rejected",
+            "application_pending_full",
+            "Application pending stream allocation exhausted",
         ),
         100 => (
             "host",
@@ -401,6 +410,13 @@ pub fn contract(code: u64) -> Option<Contract> {
             "rejected",
             "proof_capacity_exhausted",
             "Terminal proof capacity exhausted",
+        ),
+        407 => (
+            "rpc",
+            "accept",
+            "rejected",
+            "application_vat_full",
+            "Application VAT allocation exhausted",
         ),
         500 => (
             "rpc",
