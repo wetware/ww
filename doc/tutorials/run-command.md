@@ -29,12 +29,12 @@ beyond the standard command grant.
 Use a fresh preview installation with Kubo running. The public
 [v0.2.0 release](first-host.md) needs the [local file walkthrough](#get-the-demo-cell).
 
-On macOS with Zsh, enable the preview installer prompt with
-`WW_CONFIGURE_PATH=1 sh` on the receiving side of the installer pipeline.
-At `Add Wetware to your shell PATH? [y/N]`, type `y` and press Enter.
+The R3 preview installer offers [PATH setup](../installation.md) in eligible
+terminals. At `Add Wetware to your shell PATH? [y/N]`, type `y` and press Enter.
 Wait for the installer to finish. Open a new terminal and run
 
 ```sh
+ww --version
 ww boot
 ```
 

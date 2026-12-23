@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Offer PATH setup by default in eligible interactive R3 installations.
+  The prompt defaults to No and closes after 15 seconds without input.
+  Set `WW_CONFIGURE_PATH=0` to skip it.
+  The installer can append to eligible existing Linux startup files
+  after consent ([#1028](https://github.com/wetware/ww/issues/1028)).
+
 - Add `ww image materialize` for Stem publishers. Compose an explicit FHS base
   and ordered overlays, consume whiteouts, and print the recursively retained
   image CID after static PID0 validation ([#1178](https://github.com/wetware/ww/issues/1178)).

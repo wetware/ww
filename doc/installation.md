@@ -56,6 +56,33 @@ private ownership receipt. It creates `~/.ww/identity` only for a fresh
 installation. Existing valid identity remains unchanged; malformed identity or
 missing identity in a recorded installation causes refusal.
 
+The R3 preview bootstrap offers to add `~/.ww/bin` to PATH when you run
+the installer in an eligible foreground terminal. At
+`Add Wetware to your shell PATH? [y/N]`, type `y` or `yes` to accept.
+Press Enter to decline. The prompt expires after 15 seconds.
+
+The installer uses `~/.zshrc` for `/bin/zsh` when `ZDOTDIR` is unset,
+and `~/.bashrc` for `/bin/bash` on Linux. It can append to eligible
+existing files and preserves their contents, ownership, and permissions.
+Bash login shells use `~/.bashrc` only if their login configuration
+sources it. Other shell configurations require manual setup.
+
+To disable the R3 prompt, set `WW_CONFIGURE_PATH=0` on the receiving side
+of the pipeline (`| WW_CONFIGURE_PATH=0 sh`). `WW_CONFIGURE_PATH=1` remains
+compatible. CI and noninteractive sessions skip the prompt.
+
+After accepting, open a new terminal and run `ww --version` and `ww boot`.
+If PATH setup is unavailable or you decline, run the installed binary directly.
+
+```sh
+~/.ww/bin/ww --version
+~/.ww/bin/ww boot
+```
+
+For manual PATH setup in Bash or Zsh, add
+`export PATH="$HOME/.ww/bin:$PATH"` to the startup file your terminal reads.
+For other shells, use the shell's syntax to add `~/.ww/bin` to PATH.
+
 The preview installer creates a separate private Ed25519 caller key at
 `~/.ww/command-recipient` and saves its absolute path in `~/.ww/command-identity`.
 New files have mode 0600. A repeat installation reuses the configured key.

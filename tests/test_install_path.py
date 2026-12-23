@@ -20,14 +20,15 @@ INSTALLER = Path(__file__).resolve().parents[1] / 'scripts/install.sh'
 PROMPT = b'Add Wetware to your shell PATH? [y/N]'
 
 
-def piped_terminal(environment, answer=None, interactive_caller=True, timeout=5, columns=100, caller='/bin/bash'):
-    """Pipe INSTALL_TEST into sh with an independent controlling terminal."""
+def piped_terminal(environment, answer=None, interactive_caller=True, timeout=5, columns=100,
+                   caller='/bin/bash', command='cat "$INSTALL_TEST" | /bin/sh'):
+    """Run a command with an independent controlling terminal."""
     pid, master = pty.fork()
     if pid == 0:
         fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack('HHHH', 24, columns, 0, 0))
         flag = '-ic' if interactive_caller else '-c'
         options = ['--noprofile', '--norc'] if caller == '/bin/bash' else ['-f']
-        os.execve(caller, [caller, *options, flag, 'cat "$INSTALL_TEST" | /bin/sh'], environment)
+        os.execve(caller, [caller, *options, flag, command], environment)
     output = bytearray()
     deadline = time.monotonic() + timeout
     try:
