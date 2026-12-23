@@ -85,23 +85,23 @@ Run the same command. Expect `3`. Feed it an empty file and expect `0`. The seco
 Back in the shell, ask a more interesting question. Which pages did we link to twice?
 
 ```
-let increment previous =
+let increment_count previous =
   match previous {
     case None -> Some 1
     case Some n -> Some (n + 1)
   }
 ```
 
-A missing key has no count. The first visit supplies one. Try `increment None` and `increment (Some 1)`. Expect `Some 1` and `Some 2`.
+A missing key has no count. The first visit supplies one. Try `increment_count None` and `increment_count (Some 1)`. Expect `Some 1` and `Some 2`.
 
 ```
-let record counts path =
-  counts | Map::update path increment
+let increment counts path =
+  counts | Map::update path increment_count
 ```
 
 ```
-let once = record {} "/docs"
-let twice_seen = record once "/docs"
+let once = increment {} "/docs"
+let twice_seen = increment once "/docs"
 ```
 
 ```
@@ -110,20 +110,20 @@ let twice_seen = record once "/docs"
 
 Expected `(Some 1, Some 2)`. Both tables still exist. You can start a different experiment from `once` whenever you like.
 
-`Map::update` calls `increment` exactly once, even when the key is absent. Returning `None` from that callback would remove the key.
+`Map::update` calls `increment_count` exactly once, even when the key is absent. Returning `None` from that callback would remove the key.
 
 ## 8. Give the loop a name
 
 ```
 let frequencies items =
-  items | List::fold record {}
+  items | List::fold increment {}
 ```
 
 ```
 let totals = frequencies paths
 ```
 
-A fold carries a running answer. It starts with the empty map, calls `record` with that map and the first path, then passes the returned map to the next call. The running answer always comes first.
+A fold carries a running answer. It starts with the empty map, calls `increment` with that map and the first path, then passes the returned map to the next call. The running answer always comes first.
 
 ```
 let repeated entry =

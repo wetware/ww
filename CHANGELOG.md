@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Regenerate standalone standard-library bindings after a CI cache restore.
+  Keep unrelated compiled dependencies available ([#1250](https://github.com/wetware/ww/issues/1250)).
+
 - Add `Membrane.graft.commandPath` for policy-selected directory CIDs. The
   stock owner session discloses the effective generation's `/bin` directory
   when present. Disclosure grants no execution authority
