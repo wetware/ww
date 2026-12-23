@@ -110,7 +110,12 @@ async fn client_swarm(
     }
 }
 
-async fn exercise(address: Multiaddr, peer: PeerId, mode: &str) -> Result<()> {
+async fn exercise(
+    address: Multiaddr,
+    peer: PeerId,
+    mode: &str,
+    expected_path: &[cid::Cid],
+) -> Result<()> {
     let mut swarm = client_swarm(address, peer).await?;
     let mut control = swarm.behaviour().new_control();
     let _driver = tokio::task::spawn_local(async move { while swarm.next().await.is_some() {} });
@@ -122,6 +127,7 @@ async fn exercise(address: Multiaddr, peer: PeerId, mode: &str) -> Result<()> {
         let response = session.graft_request().send().promise.await?;
         let grant = response.get()?;
         ensure!(grant.has_runtime() && grant.has_stat() && !grant.has_identity());
+        ensure!(grant.get_command_path()?.is_empty());
         let extras = grant.get_extras()?;
         ensure!(extras.len() == 1);
         let _: fixture_capnp::service::Client = authority::get_extra(&extras, "service")?;
@@ -135,6 +141,17 @@ async fn exercise(address: Multiaddr, peer: PeerId, mode: &str) -> Result<()> {
         // open checks that Bob receives only the service, without Runtime or other extras.
         let bob = terminal(&mut control, peer).await?;
         let session = login(&bob.bootstrap, peer, 5).await.expect("Bob admitted");
+        ensure!(expected_path.len() == 2 && expected_path[0] != expected_path[1]);
+        for _ in 0..2 {
+            let response = session.graft_request().send().promise.await?;
+            let grant = response.get()?;
+            ensure!(!grant.has_runtime() && !grant.has_identity() && !grant.has_authority());
+            let path = grant.get_command_path()?;
+            ensure!(path.len() as usize == expected_path.len());
+            for (entry, expected) in path.iter().zip(expected_path) {
+                ensure!(entry.get_bytes()? == expected.to_bytes());
+            }
+        }
         let reader = open(&session, false, &peer.to_bytes()).await?;
         ensure!(read(&reader).await? == 7);
         return Ok(());
@@ -207,13 +224,32 @@ async fn run(mode: &str) -> Result<()> {
     if !exit {
         options.http_addr = Some(unused_addr().await);
     }
-    let _config_layer = mount_config(&mut options, mode)?;
+    let config_layer = mount_config(&mut options, mode)?;
+    let mut expected_path = Vec::new();
+    if mode == "general" {
+        let priority = tempfile::tempdir()?;
+        std::fs::write(
+            priority.path().join("tool.wasm"),
+            required_artifact(STATUS_WASM_PATH),
+        )?;
+        let directory: cid::Cid = ww::ipfs::HttpClient::new(format!("http://{kubo}"))
+            .add_dir(priority.path())
+            .await?
+            .parse()?;
+        std::fs::write(
+            config_layer.path().join("etc/priority"),
+            directory.to_bytes(),
+        )?;
+        expected_path.push(directory);
+    }
     let mut node = RunningNode::spawn(home.path(), admin, kubo, &options);
     wait_for_ready(&client, &format!("http://{admin}/readyz"), &mut node).await;
     if let Some(http) = options.http_addr {
         assert_status_route(&client, http, &node).await;
     }
     if mode == "general" {
+        let root = activated_root(&client, admin, 0).await;
+        expected_path.push(immutable_path_cid(&client, kubo, &root, "bin").await);
         // The Host's own key has no enrollment in this replacement policy.
         cli(
             home.path(),
@@ -226,7 +262,7 @@ async fn run(mode: &str) -> Result<()> {
     let address = format!("/ip4/127.0.0.1/tcp/{}", listen.port()).parse()?;
     tokio::time::timeout(
         EXIT_TIMEOUT,
-        tokio::task::LocalSet::new().run_until(exercise(address, pin, mode)),
+        tokio::task::LocalSet::new().run_until(exercise(address, pin, mode, &expected_path)),
     )
     .await
     .context("Terminal RPC timeout")

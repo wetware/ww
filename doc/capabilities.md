@@ -552,6 +552,16 @@ Without an offer the session omits Runtime. A failed request fails login.
 The session omits `Identity` and all extras. Keep the persistent identity
 outside the image and all mounts.
 
+Stock PID0 copies the effective generation's verified `/bin` directory CID
+into the policy bootstrap. The owner policy discloses that list as
+`commandPath` on each successful session graft. If no directory was selected,
+the list is empty. A replacement policy can withhold the list, reorder entries
+or supply its own immutable directory CIDs, independently of execution grants.
+
+A disclosed CID can identify part of a Host's deployment even when the content
+is public. Retirement closes the old session but cannot revoke copied metadata.
+The Host does not look up or pin policy-selected paths at login.
+
 Existing installations require explicit migration. Before activating this
 kernel, review any selected `/boot/auth.wasm` for how it handles execution
 offers. Selecting the new owner policy with this kernel grants the Host
@@ -568,6 +578,7 @@ different grant.
 | Root graft field | Stock policy Cell |
 | --- | --- |
 | `peerId`, `stat` | Copied peer metadata and the live `Stat` capability |
+| `commandPath` | The prepared generation's optional `/bin` directory as a zero- or one-entry list |
 | `network.stream` | `StreamListener` and `StreamDialer` |
 | `network.vat` | `VatListener` and `VatClient`, including raw service publication |
 | `network.http` | `HttpListener` and `HttpClient` independently when present. The dialer retains the configured destination limits. |
@@ -617,6 +628,7 @@ establishment and on redirects. See [boot options](cli.md#options).
 | **authority** | Construct a policy-bound `Terminal` over one explicit capability |
 | **identity** | Host-side Ed25519 signing; the private key never enters WASM |
 | **extras** | Dynamically named application-defined capability references |
+| **commandPath** | Ordered immutable UnixFS directory CIDs. Empty unless explicitly disclosed. |
 
 `routing.finder` and `routing.announcer` are separate references. Delegating
 one does not delegate the other. Canonical routing-key derivation is the

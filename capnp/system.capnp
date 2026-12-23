@@ -58,7 +58,10 @@ interface Membrane @0xdb52c25106bc2c5e {
     authority :AuthSchema.Authority,
     identity  :AuthSchema.Identity,
 
-    extras :List(Export)
+    extras :List(Export),
+    commandPath :List(CID)
+    # Ordered immutable UnixFS directory CIDs disclosed by this Membrane.
+    # Empty by default. Disclosure grants no execution or retrieval authority.
   );
   # Having a Membrane reference is authorization. Every successful graft has
   # a non-empty peerId. A withheld capability is a null capability pointer.
