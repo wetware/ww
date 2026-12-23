@@ -25,7 +25,7 @@ const NAMES: [&str; 2] = ["glia.frontend", "glia.assembler"];
 pub(super) static LAUNCHES: Semaphore = Semaphore::const_new(3);
 type Slot = SemaphorePermit<'static>;
 
-struct Charge(Option<Slot>);
+pub(super) struct Charge(pub(super) Option<Slot>);
 impl Drop for Charge {
     fn drop(&mut self) {
         if let Some(slot) = self.0.take() {
@@ -228,7 +228,7 @@ fn denied() -> capnp::Error {
     capnp::Error::failed("scoped launch refused".into())
 }
 
-pub(super) struct Bound(pub(super) Rc<Tools>);
+pub(super) struct Bound(pub(super) Rc<Tools>, pub(super) super::program::Receipt);
 impl executor::Server for Bound {
     async fn bytecode_cid(
         self: Rc<Self>,
@@ -272,7 +272,8 @@ impl executor::Server for Bound {
             .map_err(|_| denied())?;
         let _live = self.0.generation.live().map_err(|_| denied())?;
         r.get().init_instance_id().set_bytes(id.as_bytes());
-        r.get().set_process(delivery::project(scope, driver, kill));
+        r.get()
+            .set_process(delivery::project(scope, driver, kill, self.1.clone()));
         Ok(())
     }
 }

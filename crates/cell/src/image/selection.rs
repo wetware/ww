@@ -1,4 +1,4 @@
-//! Verified immutable kernel-file selection. The caller retains the selected root.
+//! Verified immutable file selection. The caller retains the selected root.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -191,6 +191,101 @@ async fn select_from(
     }
     .await
     .map_err(KernelFileError::selection)
+}
+
+/// A verified content selection. Compilation and execution require separate authority.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExecutableSelection {
+    File { source_file: Cid, bytes: Vec<u8> },
+    Missing,
+    Directory(Cid),
+}
+
+/// Read a CID directly (empty components) or follow literal relative UnixFS names.
+/// Only an absent edge in a verified directory yields Missing. No symlinks,
+/// mutable names or implicit entry points. Dropping the future cancels retrieval.
+pub async fn select_executable(
+    client: &ipfs::HttpClient,
+    root: Cid,
+    components: &[String],
+) -> Result<ExecutableSelection> {
+    tokio::time::timeout(
+        ipfs::transfer::TOTAL_TIMEOUT,
+        executable_from(client, root, components),
+    )
+    .await
+    .map_err(|_| ipfs::KuboOperationTimeout::total("executable selection"))?
+}
+
+async fn executable_from(
+    source: &impl BlockSource,
+    root: Cid,
+    components: &[String],
+) -> Result<ExecutableSelection> {
+    ensure!(
+        components.len() <= crate::mount::MAX_SOURCE_COMPONENTS,
+        "executable path too deep"
+    );
+    let mut remaining = crate::mount::MAX_MOUNT_ARGUMENT_BYTES - components.len().saturating_sub(1);
+    for name in components {
+        remaining = remaining
+            .checked_sub(name.len())
+            .context("executable path too long")?;
+        codec::validate_name(name)?;
+    }
+    let selected = match composer::select_path(source, root, components).await {
+        Ok(selected) => selected,
+        Err(error)
+            if !components.is_empty()
+                && matches!(
+                    error.downcast_ref::<CompositionError>(),
+                    Some(CompositionError::MissingPath(_))
+                ) =>
+        {
+            return Ok(ExecutableSelection::Missing);
+        }
+        Err(error) => return Err(error),
+    };
+    let source_file = selected.cid;
+    let bytes = if source_file.codec() == 0x55 {
+        // A standalone raw image may fill the component allowance. The
+        // Composer per-block and SHA-256 rules still apply inside UnixFS files.
+        let canonical = crate::routing_key::is_canonical(&source_file);
+        ensure!(
+            canonical || codec::is_sha256(&source_file),
+            "unsupported raw executable hash"
+        );
+        let allowance = selected.remaining_bytes().min(MAX_COMPONENT_BYTES);
+        let size = selected.expected_size.unwrap_or(allowance as u64);
+        ensure!(
+            size <= allowance as u64,
+            "raw executable exceeds byte limit"
+        );
+        let bytes = source.get_capture(&source_file, size as usize).await?;
+        ensure!(
+            bytes.len() <= allowance
+                && selected
+                    .expected_size
+                    .is_none_or(|n| n == bytes.len() as u64),
+            "invalid raw executable length"
+        );
+        if canonical {
+            ensure!(
+                crate::routing_key::derive(&bytes) == source_file,
+                "raw executable CID mismatch"
+            );
+        } else {
+            codec::verify_sha256(&source_file, &bytes)?;
+        }
+        bytes
+    } else {
+        let file = selected.capture().await?;
+        if file.source.kind() == SourceKind::Directory {
+            return Ok(ExecutableSelection::Directory(source_file));
+        }
+        assemble_captured(&file, MAX_COMPONENT_BYTES).await?
+    };
+    Ok(ExecutableSelection::File { source_file, bytes })
 }
 
 /// Read a regular file at an immutable root or relative UnixFS path.
@@ -516,6 +611,91 @@ mod tests {
 
     fn kind(error: KernelFileError) -> KernelFileFailure {
         error.kind()
+    }
+
+    #[tokio::test]
+    async fn executable_directory_and_absence_require_verified_edges() {
+        let mut store = Store::default();
+        let file = store.file(b"inline", &[], true);
+        let directory = store.dir(&[("main.wasm", &file)]);
+        let root = store.dir(&[("app", &directory)]);
+        let path = ["app".into()];
+        store.blocks.remove(&file.cid);
+        assert!(executable_from(&store, file.cid, &[]).await.is_err());
+        store.reads.lock().unwrap().clear();
+        assert_eq!(
+            executable_from(&store, root.cid, &path).await.unwrap(),
+            ExecutableSelection::Directory(directory.cid)
+        );
+        assert_eq!(*store.reads.lock().unwrap(), [root.cid, directory.cid]);
+        assert_eq!(
+            executable_from(&store, directory.cid, &["missing".into()])
+                .await
+                .unwrap(),
+            ExecutableSelection::Missing
+        );
+        assert!(
+            executable_from(&store, directory.cid, &["main.wasm".into()])
+                .await
+                .is_err()
+        );
+        let mut wrong_size = directory.clone();
+        wrong_size.dag_size += 1;
+        let malformed = store.dir(&[("app", &wrong_size)]);
+        assert!(executable_from(&store, malformed.cid, &path).await.is_err());
+        store.blocks.insert(directory.cid, vec![]);
+        assert!(executable_from(&store, root.cid, &path).await.is_err());
+        assert!(executable_from(&store, directory.cid, &["missing".into()])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn executable_raw_supports_exact_component_limit_and_canonical_identity() {
+        let mut store = Store::default();
+        let bytes = vec![3; MAX_COMPONENT_BYTES];
+        let raw = store.raw(&bytes);
+        let canonical = crate::routing_key::derive(&bytes);
+        store.blocks.insert(canonical, bytes.clone());
+        for cid in [raw.cid, canonical] {
+            let result = executable_from(&store, cid, &[]).await.unwrap();
+            assert_eq!(
+                result,
+                ExecutableSelection::File {
+                    source_file: cid,
+                    bytes: bytes.clone()
+                }
+            );
+            store.blocks.get_mut(&cid).unwrap()[0] ^= 1;
+            assert!(executable_from(&store, cid, &[]).await.is_err());
+        }
+        let oversized = store.raw(&vec![4; MAX_COMPONENT_BYTES + 1]);
+        assert!(executable_from(&store, oversized.cid, &[]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn executable_assembles_only_verified_chunks_under_component_limit() {
+        let mut store = Store::default();
+        let chunk = store.raw(&vec![42; codec::MAX_BLOCK_BYTES]);
+        let chunks = vec![chunk.clone(); MAX_COMPONENT_BYTES / codec::MAX_BLOCK_BYTES];
+        let at_limit = store.file(&[], &chunks, false);
+        let over = store.file(b"x", &chunks, false);
+        let root = store.dir(&[("app", &at_limit)]);
+        let path = ["app".into()];
+        assert_eq!(
+            executable_from(&store, root.cid, &path).await.unwrap(),
+            ExecutableSelection::File {
+                source_file: at_limit.cid,
+                bytes: vec![42; MAX_COMPONENT_BYTES]
+            }
+        );
+        assert_eq!(
+            *store.reads.lock().unwrap(),
+            [root.cid, at_limit.cid, chunk.cid]
+        );
+        assert!(executable_from(&store, over.cid, &[]).await.is_err());
+        store.blocks.get_mut(&chunk.cid).unwrap()[0] ^= 1;
+        assert!(executable_from(&store, root.cid, &path).await.is_err());
     }
 
     // Value: protects=explicit CID reads accept only bounded regular-file paths; fails_when=directory selection or oversized paths reach materialization; why_new=this API and file-only traversal are new; seam=none

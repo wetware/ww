@@ -5,7 +5,40 @@ use super::*;
 use authority::UserId;
 use ww::{kernel::RuntimeInputs, launcher::issuance::ExecutionCeiling};
 
+mod shell;
+
 const POLICY: &str = "boot/auth.wasm";
+
+const COMMAND: &str = "command.executor";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Program {
+    Denied,
+    Fixed(Cid),
+    Accepted,
+}
+
+impl Program {
+    fn select(pin: Option<&str>, accepted: Option<&str>) -> Self {
+        match (pin, accepted) {
+            (None, Some("1")) => Self::Accepted,
+            (Some(_), None) => program_pin(pin).map_or(Self::Denied, Self::Fixed),
+            _ => Self::Denied,
+        }
+    }
+}
+
+// A trusted build may approve one exact program independently of compilation.
+// Neither a compiler result nor a caller-selected locator supplies this pin.
+fn program_pin(pin: Option<&str>) -> Option<Cid> {
+    let text = pin?;
+    let cid = ipfs::cid_identity::parse_cid(text).ok()?;
+    (cid.to_string() == text
+        && cid.codec() == 0x55
+        && cid.hash().code() == 0x1e
+        && cid.hash().size() == 32)
+        .then_some(cid)
+}
 
 pub(crate) async fn configure(
     inputs: RuntimeInputs,
@@ -35,37 +68,84 @@ pub(crate) async fn configure(
         recipient,
         paths: ["boot/kernel.wasm", POLICY],
     };
-    if let Err(error) = installed.select(approval, &recipient).await {
-        tracing::warn!(%error, "Installed policy binding unavailable");
-        return inputs;
-    }
-    let Some(images) = PATHS
+    let generation = match installed.select(approval, &recipient).await {
+        Ok(selected) => selected.generation,
+        Err(error) => {
+            tracing::warn!(%error, "Installed policy binding unavailable");
+            return inputs;
+        }
+    };
+    let mut program = Program::select(
+        option_env!("WW_GLIA_PROGRAM_CID"),
+        option_env!("WW_GLIA_RUN_ACCEPTED"),
+    );
+    let mut images = PATHS
         .iter()
         .map(|name| installed.image(name))
         .collect::<Option<Vec<_>>>()
-    else {
-        return inputs;
+        .unwrap_or_default();
+    let shell = shell::approved(installed, option_env!("WW_GLIA_SHELL_SHA256"));
+    images.extend(shell);
+    if let Program::Fixed(id) = program {
+        if installed.contains_image(id) {
+            program = Program::Denied;
+        } else {
+            images.push(id);
+        }
+    }
+    // Only the opt-in binding can request a private loader. The registrar
+    // still intersects this request with both Host and PID0 ceilings.
+    let ceiling = if program == Program::Accepted {
+        ExecutionCeiling::general(Default::default())
+    } else {
+        ExecutionCeiling::images(images, Default::default())
     };
     let installed = installed.clone();
-    inputs.with_policy_binding(
-        guard,
-        ExecutionCeiling::images(images, Default::default()),
-        move |guard, owner| {
-            let source = SourcePolicy {
-                installed: installed.clone(),
-                guard,
-                root,
-                descriptor,
-                recipient,
-            };
-            capnp_rpc::new_client(Development { source, owner })
-        },
-    )
+    inputs.with_policy_binding(guard, ceiling, move |guard, owner| {
+        let source = SourcePolicy {
+            installed: installed.clone(),
+            guard,
+            root,
+            descriptor,
+            recipient,
+        };
+        capnp_rpc::new_client(Development {
+            source,
+            owner,
+            program,
+            shell,
+            generation: generation.clone(),
+        })
+    })
 }
 
 struct Development {
     source: SourcePolicy,
     owner: auth_policy::Client,
+    generation: Generation,
+    program: Program,
+    shell: Option<Cid>,
+}
+
+impl Development {
+    async fn command(
+        &self,
+        params: auth_policy::authorize_params::Reader<'_>,
+        cid: Cid,
+    ) -> Result<executor::Client> {
+        ensure!(params.has_execution(), "execution withheld");
+        let offer = params.get_execution()?;
+        let _slot = ACQUISITION.try_acquire().context("image selection busy")?;
+        // Never let a missing optional block stall the rest of the login.
+        let bytes = self
+            .generation
+            .until_retired(async {
+                tokio::time::timeout(Duration::from_secs(1), self.source.installed.program(cid))
+                    .await?
+            })
+            .await?;
+        Ok(stage_image(&self.generation, &offer, bytes).await?.client)
+    }
 }
 
 impl auth_policy::Server for Development {
@@ -95,14 +175,36 @@ impl auth_policy::Server for Development {
             return Ok(());
         }
         let base = grant.get_session()?;
-        let session = match self.source.bind(params).await {
-            Ok(bound) => capnp_rpc::new_client(Session { base, bound }),
-            Err(error) => {
-                // A failed set never escapes. Keep the policy's Stat grant.
-                tracing::warn!(%error, "Installed source grant withheld");
-                base
+        let mut grants = Vec::new();
+        match self.source.bind(params).await {
+            Ok(mut bound) => {
+                if self.program == Program::Accepted {
+                    match program::issue(&mut bound, &self.source, params).await {
+                        Ok(command) => grants.push((COMMAND, command)),
+                        Err(error) => tracing::warn!(%error, "Accepted program withheld"),
+                    }
+                }
+                grants.push((GRANT, capnp_rpc::new_client(bound)));
             }
-        };
+            Err(error) => tracing::warn!(%error, "Installed source grant withheld"),
+        }
+        if let Some(cid) = self.shell {
+            match self.shell(params, cid).await {
+                Ok(shell) => grants.push((shell::NAME, shell)),
+                Err(error) => tracing::warn!(%error, "Signed shell withheld"),
+            }
+        }
+        if let Program::Fixed(cid) = self.program {
+            match self.command(params, cid).await {
+                Ok(command) => grants.push((COMMAND, command)),
+                Err(error) => tracing::warn!(%error, "Approved command withheld"),
+            }
+        }
+        let _live = self
+            .generation
+            .live()
+            .map_err(|_| capnp::Error::failed("retired policy".into()))?;
+        let session = capnp_rpc::new_client(Session { base, grants });
         let mut out = r.get().init_decision().init_granted();
         out.reborrow().init_user_id().set_bytes(&user.to_bytes());
         out.set_session(session);
@@ -112,7 +214,7 @@ impl auth_policy::Server for Development {
 
 struct Session {
     base: membrane::Client,
-    bound: executor::Client,
+    grants: Vec<(&'static str, executor::Client)>,
 }
 
 impl membrane::Server for Session {
@@ -126,11 +228,50 @@ impl membrane::Server for Session {
         let mut out = r.get();
         out.set_peer_id(base.get_peer_id()?);
         out.set_stat(base.get_stat()?);
-        let mut entry = out.init_extras(1).get(0);
-        entry.set_name(GRANT);
-        entry
-            .init_cap()
-            .set_as_capability(self.bound.client.clone().hook);
+        let mut extras = out.init_extras(self.grants.len() as u32);
+        for (i, (name, client)) in self.grants.iter().enumerate() {
+            let mut entry = extras.reborrow().get(i as u32);
+            entry.set_name(*name);
+            entry
+                .init_cap()
+                .set_as_capability(client.client.clone().hook);
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_permission_is_explicit_and_exclusive() {
+        let cid = cell::routing_key::derive(b"fixed");
+        let text = cid.to_string();
+        assert_eq!(Program::select(None, None), Program::Denied);
+        assert_eq!(Program::select(Some(&text), None), Program::Fixed(cid));
+        assert_eq!(Program::select(None, Some("1")), Program::Accepted);
+        for value in ["", "0", "true", "1 "] {
+            assert_eq!(Program::select(None, Some(value)), Program::Denied);
+        }
+        for pin in ["", "bad", &text] {
+            assert_eq!(Program::select(Some(pin), Some("1")), Program::Denied);
+        }
+    }
+
+    #[test]
+    fn only_a_canonical_program_identity_enables_the_grant() {
+        let id = cell::routing_key::derive(b"approved");
+        assert_eq!(program_pin(Some(&id.to_string())), Some(id));
+        let other_codec = Cid::new_v1(0x70, *id.hash());
+        for pin in [
+            None,
+            Some(""),
+            Some("command.executor"),
+            Some(&format!("/ipfs/{id}")),
+            Some(&other_codec.to_string()),
+        ] {
+            assert!(program_pin(pin).is_none());
+        }
     }
 }

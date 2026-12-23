@@ -44,6 +44,24 @@ impl Installed {
             .map(|f| f.sha256)
     }
 
+    pub(crate) fn contains_image(&self, cid: Cid) -> bool {
+        self.capture.images.values().any(|id| *id == cid)
+    }
+
+    /// The program is independently selected by policy. It is not part of
+    /// the authenticated installation. Treat the block provider as untrusted.
+    pub(crate) async fn program(&self, approved: Cid) -> Result<Vec<u8>> {
+        let bytes = self
+            .client
+            .block_get(&approved, MAX_COMPONENT_BYTES)
+            .await?;
+        ensure!(
+            !bytes.is_empty() && cell::routing_key::derive(&bytes) == approved,
+            "program identity mismatch"
+        );
+        Ok(bytes)
+    }
+
     pub(crate) fn trace(&self) {
         self.capture.trace();
     }
@@ -71,6 +89,11 @@ pub(crate) struct Generation {
 }
 
 impl Generation {
+    #[cfg(test)]
+    pub(crate) fn for_test(guard: EpochGuard, root: Cid) -> Self {
+        Self { guard, root }
+    }
+
     pub(crate) fn live(&self) -> Result<watch::Ref<'_, Epoch>> {
         let current = self.guard.receiver.borrow();
         ensure!(

@@ -168,9 +168,7 @@ pub(super) async fn install(
             "WW_COMMAND_IMAGE exceeds the 8 MiB component limit".into(),
         ));
     }
-    let mut load = runtime.load_request();
-    load.get().set_wasm(&bytes);
-    let executor = load.send().promise.await?.get()?.get_executor()?;
+    let executor = system::load_bytecode(&runtime, &bytes).await?;
     let grant: Membrane = capnp_rpc::new_client(CommandGrant {
         command: policy.command.clone(),
         peer_id: peer_id.to_vec(),

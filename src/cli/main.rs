@@ -2007,7 +2007,7 @@ system::export!({iface_name}Guest);
                 cache_policy,
                 pinset_cache,
                 std::sync::Arc::clone(&filesystem_resources),
-            );
+            ).with_content_client(ipfs_client.clone());
         #[cfg(unix)]
         let inputs = glia_cmd::configure(inputs, provenance.as_ref(), authority::EpochGuard {
             issued_seq: rooted_epoch.seq,

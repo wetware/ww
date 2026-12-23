@@ -46,7 +46,7 @@ pub(super) fn root_export(
 
 impl Registrar {
     fn issuer(&self, ceiling: ExecutionCeiling) -> Rc<dyn ExecutionIssuer> {
-        Rc::new(ExecutionFactory::new(
+        let factory = ExecutionFactory::new(
             self.runtime.wasm_debug,
             self.guard.clone(),
             self.runtime.runtime_engine.clone(),
@@ -56,7 +56,11 @@ impl Registrar {
             Some(self.runtime.pinset_cache.clone()),
             self.registry.clone(),
             ceiling,
-        ))
+        );
+        Rc::new(match &self.runtime.content_client {
+            Some(client) => factory.with_content_client(client.clone()),
+            None => factory,
+        })
     }
 }
 

@@ -43,14 +43,34 @@ struct Tools {
     assembler: Tool,
 }
 
+// Stage under the login's existing aggregate grant, byte and fuel ceilings.
+// The issuer binds these pending Executors to the committed user.
+async fn stage_image(
+    generation: &Generation,
+    offer: &ww::system_capnp::execution_offer::Client,
+    bytes: Vec<u8>,
+) -> Result<Tool> {
+    let expected = cell::routing_key::derive(&bytes);
+    let mut request = offer.executor_request();
+    request.get().set_wasm(&bytes);
+    request.get().init_lifetime().set_restrict_to(FUEL);
+    drop(bytes);
+    let client = generation
+        .until_retired(async { Ok(request.send().promise.await?.get()?.get_executor()?) })
+        .await?;
+    Ok(Tool { client, expected })
+}
+
 impl SourcePolicy {
     // Expose only the constrained composition to the granting policy.
     async fn bind(
         &self,
         params: auth_policy::authorize_params::Reader<'_>,
-    ) -> Result<executor::Client> {
-        let tools = self.stage(params).await?;
-        Ok(capnp_rpc::new_client(binding::Bound(Rc::new(tools))))
+    ) -> Result<binding::Bound> {
+        Ok(binding::Bound(
+            Rc::new(self.stage(params).await?),
+            Default::default(),
+        ))
     }
 
     /// Called within AuthPolicy.authorize. Terminal supplies both the
@@ -78,17 +98,7 @@ impl SourcePolicy {
             )
             .await?;
         let generation = selected.generation;
-        let stage = async |bytes: Vec<u8>| -> Result<Tool> {
-            let expected = cell::routing_key::derive(&bytes);
-            let mut request = offer.executor_request();
-            request.get().set_wasm(&bytes);
-            request.get().init_lifetime().set_restrict_to(FUEL);
-            drop(bytes);
-            let client = generation
-                .until_retired(async { Ok(request.send().promise.await?.get()?.get_executor()?) })
-                .await?;
-            Ok(Tool { client, expected })
-        };
+        let stage = async |bytes| stage_image(&generation, &offer, bytes).await;
         let [driver, frontend, assembler] = selected.images;
         let driver = stage(driver).await?;
         let frontend = stage(frontend).await?;
@@ -103,23 +113,29 @@ impl SourcePolicy {
     }
 }
 
+impl Tool {
+    async fn verify(&self, generation: &Generation) -> Result<()> {
+        generation
+            .until_retired(async {
+                let response = self.client.bytecode_cid_request().send().promise.await?;
+                let id = response.get()?;
+                ensure!(
+                    id.get_supports_piped_stderr()
+                        && id.get_cid()?.to_str()? == self.expected.to_string(),
+                    "unexpected installed Executor"
+                );
+                Ok(())
+            })
+            .await
+    }
+}
+
 impl Tools {
     // All three are pending during authorize. Check only on first use
     // after user commitment and before any launch.
     async fn verify(&self) -> Result<()> {
         for tool in [&self.driver, &self.frontend, &self.assembler] {
-            self.generation
-                .until_retired(async {
-                    let response = tool.client.bytecode_cid_request().send().promise.await?;
-                    let id = response.get()?;
-                    ensure!(
-                        id.get_supports_piped_stderr()
-                            && id.get_cid()?.to_str()? == tool.expected.to_string(),
-                        "unexpected installed Executor"
-                    );
-                    Ok(())
-                })
-                .await?;
+            tool.verify(&self.generation).await?;
         }
         Ok(())
     }
@@ -127,6 +143,7 @@ impl Tools {
 
 mod binding;
 pub(crate) mod policy;
+mod program;
 
 const SOURCE_LIMIT: usize = 1 << 20;
 const DIAGNOSTICS: usize = 16 * 1024;

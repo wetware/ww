@@ -280,6 +280,7 @@ struct Binding {
 #[derive(Clone)]
 pub struct RuntimeInputs {
     binding: Option<Binding>,
+    content_client: Option<ipfs::HttpClient>,
     wasm_debug: bool,
     runtime_engine: cell::engine::RuntimeEngine,
     compile_tx: mpsc::Sender<CompileRequest>,
@@ -305,6 +306,12 @@ impl RuntimeInputs {
         self
     }
 
+    /// Use the same retrieval facility for PID0 and issued Runtime grants.
+    pub fn with_content_client(mut self, client: ipfs::HttpClient) -> Self {
+        self.content_client = Some(client);
+        self
+    }
+
     pub fn new(
         wasm_debug: bool,
         runtime_engine: cell::engine::RuntimeEngine,
@@ -315,6 +322,7 @@ impl RuntimeInputs {
     ) -> Self {
         Self {
             binding: None,
+            content_client: None,
             wasm_debug,
             runtime_engine,
             compile_tx,
@@ -702,6 +710,7 @@ impl Generation {
             Some(runtime_inputs.pinset_cache),
             runtime_inputs.filesystem_resources,
             outbound_registry.clone(),
+            runtime_inputs.content_client,
         );
         let rpc_system = rpc::graft::build_kernel_membrane_rpc_owned(
             reader,

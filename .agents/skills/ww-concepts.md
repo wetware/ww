@@ -83,10 +83,10 @@ Present one row at a time, explain each, check in.
 | Unix | Wetware | Key difference |
 |------|---------|---------------|
 | process | Cell | Cell = WASM binary in a sandbox. No ambient env, host filesystem, or sockets. The linker provides only declared P3 interfaces. A process can do anything the OS allows; a Cell can only do what its capabilities permit. |
-| fork/exec | `runtime.load(wasm)` → `executor.spawn()` | Parent explicitly passes one `Membrane` to the child. No inheritance of open fds, env vars, or fs access occurs. The child's graft exposes only the selected typed fields and `extras`. |
+| fork/exec | `runtime.load(executable)` → `executor.spawn()` | Parent explicitly passes one `Membrane` to the child. No inheritance of open fds, env vars, or fs access occurs. The child's graft exposes only the selected typed fields and `extras`. |
 | file descriptor | Cap'n Proto client | Both are opaque handles.  But Unix fds live in a global namespace (paths) — any process can `open("/etc/passwd")`.  A capnp client is unforgeable and can only be obtained by explicit handoff. |
 | syscall table | Membrane → `graft()` | Both are the interface to kernel services. `graft()` returns statically named typed fields. PID0 and children receive different implementations of the same interface. |
-| `ioctl(fd, ...)` | method call on cap | Both operate on a handle. Cap'n Proto calls are typed, async, and pipelined. A caller can pipeline `Executor.spawn()` on the result of `Runtime.load(wasm)`. |
+| `ioctl(fd, ...)` | method call on cap | Both operate on a handle. Cap'n Proto calls are typed, async, and pipelined. A caller can pipeline `Executor.spawn()` on the result of `Runtime.load(executable)`. |
 | filesystem | WASI VFS over IPFS + `$WW_ROOT` | The immutable image root is read through the P3 virtual filesystem. A private writable `/tmp` is the only writable preopen. Content is content-addressed, not ambient host filesystem access. |
 | `open()` returns fd | `graft()` returns typed fields | `graft()` returns metadata, value structs, and capability references. Withheld capability fields are null. Application-defined capabilities can use `extras`. |
 | signals | epoch lifecycle | Unix signals are fire-and-forget. An epoch advance makes host-issued capabilities stale. The Host terminates the old PID0 and starts a fresh PID0 for the new generation. |
@@ -129,7 +129,7 @@ Then show what capnp adds on top:
    wrap one granted interface to allow only selected methods.
 3. **Async pipelining.**  Every fd `read()`/`write()` is a
    blocking round-trip.  Capnp lets you chain calls on promises:
-   pipeline `Executor.spawn()` on the result of `Runtime.load(wasm)`.
+   pipeline `Executor.spawn()` on the result of `Runtime.load(executable)`.
 4. **Network-transparent.**  A capnp client can point at a local
    object or a remote peer.  Same API, same types.  Passing an
    fd across machines requires bespoke plumbing.
@@ -181,7 +181,7 @@ own concurrency contract.
 
 **Pipelining** is the key trick: instead of waiting for a result
 before making the next call, you can chain calls on *promises*.
-Pipelining `Executor.spawn()` on `Runtime.load(wasm)` avoids waiting for the
+Pipelining `Executor.spawn()` on `Runtime.load(executable)` avoids waiting for the
 load response before sending the spawn call. This expresses ordering without
 an intermediate blocking wait.
 
