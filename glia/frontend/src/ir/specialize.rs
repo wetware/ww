@@ -20,6 +20,7 @@ mod controls;
 mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum Scalar {
     Unit,
     I32,
@@ -43,9 +44,22 @@ pub(crate) struct Key {
 }
 
 impl Key {
-    fn slot(self) -> usize {
-        self.argument as usize * 2 + self.result as usize
+    // Used only to choose a fork. Equality always checks the full key.
+    fn signature(self) -> u16 {
+        u16::from_be_bytes([self.argument as u8, self.result as u8])
     }
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Vacant,
+    Body(usize),
+    Split(usize),
+}
+
+struct Fork {
+    mask: u16,
+    branches: [Target; 2],
 }
 
 pub(crate) struct Plan<'p> {
@@ -117,12 +131,12 @@ impl From<Error> for Failure {
 
 type Result<T> = std::result::Result<T, Failure>;
 
-// Index by original binding, then by the four possible scalar signatures.
-// The command graph assigns dense binding indices within this one program.
+// A declaration's first body lives directly in its slot. Only additional
+// signatures need forks. No signature index survives plan construction.
 #[derive(Clone, Copy)]
 enum Binding<'p> {
     Vacant,
-    Function(&'p Definition, [Option<usize>; 4]),
+    Function(&'p Definition, Target),
     Alias,
     Ordinary(BindingId, crate::analysis::Ordinary<'p>),
     Data {
@@ -156,6 +170,7 @@ struct Builder<'p, 'w> {
     program: &'p Program<'p>,
     budget: Budget<'w>,
     bindings: Vec<Binding<'p>>,
+    forks: Vec<Fork>,
     tasks: Vec<Task<'p>>,
     ops: Vec<Action<'p>>,
     // The body vector is also the FIFO. Entries before next have been
@@ -183,12 +198,13 @@ impl<'p> Plan<'p> {
         let mut bindings = budget.table(count, Binding::Vacant)?;
         for def in &program.definitions {
             if matches!(def.kind, Initializer::Function { .. }) {
-                bindings[def.binding.index as usize] = Binding::Function(def, [None; 4]);
+                bindings[def.binding.index as usize] = Binding::Function(def, Target::Vacant);
             }
         }
         let mut b = Builder {
             program,
             bindings,
+            forks: Vec::new(),
             tasks: Vec::new(),
             ops: Vec::new(),
             bodies: Vec::new(),
@@ -293,7 +309,7 @@ impl<'p> Builder<'p, '_> {
         self.budget.charge(1)?;
         // Correspondence returns the original declaration, not the alias at
         // the call site. Require the exact source function before sharing code.
-        let Some(Binding::Function(def, targets)) =
+        let Some(Binding::Function(def, root)) =
             self.bindings.get_mut(key.declaration.index as usize)
         else {
             return Err(Failure::InconsistentAnalysis);
@@ -301,26 +317,66 @@ impl<'p> Builder<'p, '_> {
         if def.binding != key.declaration {
             return Err(Failure::InconsistentAnalysis);
         }
-        let cell = &mut targets[key.slot()];
-        if let Some(number) = *cell {
-            return Ok(number);
+        let bits = key.signature();
+        let mut edge = *root;
+        let mut parent = None;
+        // A split distinguishes two keys that agreed at every ancestor.
+        // Its bit is therefore new on this path. At most 16 visits.
+        while let Target::Split(index) = edge {
+            self.budget.charge(1)?;
+            let fork = &self.forks[index];
+            let side = usize::from(bits & fork.mask != 0);
+            parent = Some((index, side));
+            edge = fork.branches[side];
         }
+        let split = if let Target::Body(previous) = edge {
+            let old = self.bodies[previous].key;
+            if old == key {
+                return Ok(previous);
+            }
+            let diff = old.signature() ^ bits;
+            if diff == 0 {
+                return Err(Failure::InconsistentAnalysis);
+            }
+            Some(1u16 << diff.trailing_zeros())
+        } else {
+            None
+        };
         let number = self.bodies.len();
         if number >= self.budget.limits.bodies {
             return Err(Failure::BodyLimit);
         }
         self.budget.pending(number - self.next, self.tasks.len())?;
-        *cell = Some(number);
+        // Register before enqueueing. Body numbers follow discovery order,
+        // never tree order. A failed allocation discards the entire builder.
+        let replacement = if let Some(mask) = split {
+            let mut branches = [edge; 2];
+            branches[usize::from(bits & mask != 0)] = Target::Body(number);
+            let index = self.forks.len();
+            self.budget.push(&mut self.forks, Fork { mask, branches })?;
+            Target::Split(index)
+        } else {
+            Target::Body(number)
+        };
+        if let Some((index, side)) = parent {
+            self.forks[index].branches[side] = replacement;
+        } else {
+            *root = replacement;
+        }
         let body = Body {
             def,
             key,
             ops: 0..0,
         };
-        // The FIFO must already be addressable by key at enqueue time,
-        // including when another call discovers it before the first dequeue.
         #[cfg(test)]
-        assert!(matches!(self.bindings[body.key.declaration.index as usize],
-            Binding::Function(_, slots) if slots[body.key.slot()] == Some(self.bodies.len())));
+        {
+            let mut target = *root;
+            while let Target::Split(index) = target {
+                let fork = &self.forks[index];
+                target = fork.branches[usize::from(bits & fork.mask != 0)];
+            }
+            assert!(matches!(target, Target::Body(n) if n == number));
+        }
         self.budget.push(&mut self.bodies, body)?;
         Ok(number)
     }

@@ -500,3 +500,49 @@ fn measure_pairs() {
         }
     }
 }
+
+#[test]
+fn sparse_signature_index_distinguishes_both_axes_and_reuses_leaves() {
+    // Exercise the index directly. No single inferred function needs to
+    // inhabit this Cartesian product. Body IDs must survive every split.
+    let a = analyze_with_planning(UNIT, 1, &mut 4096, Planning::Full).unwrap();
+    let ir = Program::build(&a, &mut 4096).unwrap();
+    let def = &ir.roots()[0];
+    let mut work = 4096;
+    let mut b = Builder {
+        program: &ir,
+        budget: Budget::new(&mut work, Limits::default()),
+        bindings: vec![Binding::Vacant; def.binding.index as usize + 1],
+        forks: Vec::new(),
+        tasks: Vec::new(),
+        ops: Vec::new(),
+        bodies: Vec::new(),
+        next: 0,
+        frame: None,
+        callback: None,
+        equalities: Vec::new(),
+    };
+    b.bindings[def.binding.index as usize] = Binding::Function(def, Target::Vacant);
+    let mut oracle = Vec::new();
+    let kinds = [Scalar::Unit, Scalar::I32];
+    for argument in kinds {
+        for result in kinds {
+            let key = Key {
+                declaration: def.binding,
+                argument,
+                result,
+            };
+            assert_eq!(b.register(key), Ok(oracle.len()));
+            oracle.push(key);
+            assert_eq!(b.forks.len(), oracle.len() - 1);
+            let requested = b.budget.usage.requested;
+            for (expected, &old) in oracle.iter().enumerate().rev() {
+                let before = *b.budget.work;
+                assert_eq!(b.register(old), Ok(expected));
+                assert!(before - *b.budget.work <= 17);
+            }
+            assert_eq!(b.budget.usage.requested, requested);
+            assert_eq!(b.bodies.len(), oracle.len());
+        }
+    }
+}
