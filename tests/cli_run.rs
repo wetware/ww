@@ -179,17 +179,16 @@ fn host_runtime(
     )
 }
 
+// Runtime.load compiles the component. Executor.spawn must still reject
+// a matching component whose imports the Host cannot satisfy.
+fn unlinkable_component() -> Vec<u8> {
+    wat::parse_str(r#"(component (import "absent" (func)))"#).unwrap()
+}
+
 async fn load(runtime: &runtime::Client, bytes: &[u8]) -> executor::Client {
     let mut request = runtime.load_request();
-    request.get().set_wasm(bytes);
-    request
-        .send()
-        .promise
-        .await
-        .unwrap()
-        .get()
-        .unwrap()
-        .get_executor()
+    request.get().init_executable().set_bytecode(bytes);
+    cell::executable::loaded_bytecode(bytes, request.send().promise.await.unwrap().get().unwrap())
         .unwrap()
 }
 
@@ -291,7 +290,8 @@ async fn run_requires_a_matching_live_grant() {
             let runtime = host_runtime(&pool, support::filesystem_resources());
             let bytes = wat::parse_str(include_str!("fixtures/spinning-component.wat")).unwrap();
             std::fs::write(dir.path().join("spin.wasm"), &bytes).unwrap();
-            std::fs::write(dir.path().join("other.wasm"), b"invalid wasm").unwrap();
+            let other = unlinkable_component();
+            std::fs::write(dir.path().join("other.wasm"), &other).unwrap();
             let executor = load(&runtime, &bytes).await;
             // A matching CID must still use the exact capability that was granted.
             let mut request = executor.with_limits_request();
@@ -307,7 +307,7 @@ async fn run_requires_a_matching_live_grant() {
                 .unwrap();
             let output = invoke(dir.path(), "./spin.wasm", &[], Some(view), b"").await;
             assert_refused(output, "spawn");
-            let invalid = load(&runtime, b"invalid wasm").await;
+            let invalid = load(&runtime, &other).await;
             // An inconsistent name binding must not retarget the grant.
             let (_, epoch) = watch::channel(authority::Epoch::zero());
             let mismatched = capnp_rpc::new_client(authority::MembraneServer::new(
@@ -365,11 +365,12 @@ async fn command_streams_and_lifecycle() {
             let wasm = std::fs::read(std::env::var_os("WW_COMMAND_FIXTURE").unwrap()).unwrap();
             let path = dir.path().join("program.wasm");
             std::fs::write(&path, &wasm).unwrap();
-            std::fs::write(dir.path().join("other.wasm"), b"wrong component").unwrap();
+            let other = unlinkable_component();
+            std::fs::write(dir.path().join("other.wasm"), &other).unwrap();
             std::fs::create_dir_all(dir.path().join("apps/demo")).unwrap();
             std::fs::write(dir.path().join("apps/demo/main.wasm"), &wasm).unwrap();
             std::fs::create_dir(dir.path().join("invalid")).unwrap();
-            std::fs::write(dir.path().join("invalid/main.wasm"), b"wrong component").unwrap();
+            std::fs::write(dir.path().join("invalid/main.wasm"), &other).unwrap();
             let kubo = ww::ipfs::HttpClient::new(std::env::var("IPFS_API").unwrap());
             let cid = kubo.add_bytes(&wasm).await.unwrap();
             let root = kubo.add_dir(dir.path()).await.unwrap();
@@ -419,7 +420,7 @@ async fn command_streams_and_lifecycle() {
                 assert_eq!(output.stderr.len(), stderr.len());
                 assert!(output.stderr == stderr, "{source}: corrupted stderr");
             }
-            let mismatched = load(&runtime, b"wrong component").await;
+            let mismatched = load(&runtime, &other).await;
             for source in [&directory, &entry] {
                 assert_refused(
                     invoke(dir.path(), source, &[], None, b"").await,

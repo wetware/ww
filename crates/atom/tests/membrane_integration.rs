@@ -77,9 +77,16 @@ async fn load_executor(
     runtime: &system_capnp::runtime::Client,
 ) -> Result<system_capnp::executor::Client, capnp::Error> {
     let mut request = runtime.load_request();
-    request.get().set_wasm(b"\0asm\x01\0\0\0");
+    request
+        .get()
+        .init_executable()
+        .set_bytecode(b"\0asm\x0d\0\x01\0");
     let response = request.send().promise.await?;
     let results = response.get()?;
+    assert!(matches!(
+        results.get_outcome().unwrap().which().unwrap(),
+        system_capnp::load_outcome::Loaded(_)
+    ));
     assert!(results.has_executor(), "load must return an Executor");
     results.get_executor()
 }

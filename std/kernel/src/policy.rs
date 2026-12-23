@@ -106,9 +106,7 @@ pub(super) async fn activate(
             "policy exceeds the 8 MiB component limit".into(),
         ));
     }
-    let mut load = root.get_runtime()?.load_request();
-    load.get().set_wasm(&wasm);
-    let executor = load.send().promise.await?.get()?.get_executor()?;
+    let executor = system::load_bytecode(&root.get_runtime()?, &wasm).await?;
     let mut spawn = executor.spawn_request();
     spawn
         .get()

@@ -141,6 +141,7 @@ ipfs = { path = "crates/ipfs", features = ["test-support"] }
 walkdir = "2"
 sha2 = "0.10"
 membrane = { package = "wetware-membrane", path = "crates/membrane" }
+system = { path = "std/system" }
 cell = { path = "crates/cell", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 wasmparser = { version = "=0.254.2", default-features = false, features = ["std", "validate", "component-model"] }
