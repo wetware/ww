@@ -305,3 +305,26 @@ fn branching_faults_and_exact_retry() {
         ],
     );
 }
+
+#[test]
+fn patterns_faults_and_exact_retry() {
+    sweep(
+        "patterns",
+        &[
+            (
+                "let check entry !pure = let (pass, x) = (func i -> i, entry) in
+          match x { case Some (true, _) -> pass () case Some (_, _) -> () case None -> () }
+          let main () = check (Some (false, 1))",
+                true,
+                false,
+            ),
+            (
+                "let writer x = perform emit 7
+          let choose f !pure = match None { case Some n -> f n case None -> () }
+          let main () = choose writer",
+                true,
+                true,
+            ),
+        ],
+    );
+}

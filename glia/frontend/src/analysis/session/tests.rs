@@ -594,3 +594,74 @@ fn branching_across_submissions_preserves_captures_and_tentative_refinements() {
         ));
     }
 }
+
+#[test]
+fn match_and_pair_scopes_are_tentative_and_never_publish_their_leaves() {
+    for planning in [Planning::Guarded, Planning::Full] {
+        let mut s = State {
+            planning,
+            ..State::default()
+        };
+        let n = bind(&mut s, "let n = 21");
+        bind(
+            &mut s,
+            "let bump prev = match prev {case None -> Some 1 case Some n -> Some (n+1)}",
+        );
+        bind(&mut s, "let repeated entry = let (_, n) = entry in n > 1");
+        for text in ["bump None", "bump (Some 1)"] {
+            assert!(matches!(submit(&mut s, text), Ok((None, Shape::Option(_)))));
+        }
+        for text in [r#"repeated ("/docs", 2)"#, "repeated (true,1)"] {
+            assert_eq!(submit(&mut s, text).unwrap(), (None, Shape::Bool));
+        }
+        bind(&mut s, "let weak = (func x -> x) None");
+        let text = "match weak {case Some x -> x + 1 case None -> 0}";
+        let parsed = parse_phrase(text).unwrap();
+        let other = parse_phrase(text).unwrap();
+        let rev = s.revision.unwrap() + 1;
+        let mut stale = None;
+        let mut budget = 10000;
+        let result = s.prepare(&parsed, rev, &mut budget, |v, _| {
+            let Phrase::Expression(expr) = parsed.root() else {
+                panic!()
+            };
+            let Phrase::Expression(foreign) = other.root() else {
+                panic!()
+            };
+            let Expression::Match(_, arms) = expr.kind() else {
+                panic!()
+            };
+            let Expression::Match(_, other) = foreign.kind() else {
+                panic!()
+            };
+            let (root, _) = arms.iter().next().unwrap();
+            assert!(v.pattern(other.iter().next().unwrap().0).is_none());
+            let crate::PatternKind::Some(payload) = root.kind() else {
+                panic!()
+            };
+            stale = v.pattern(payload).unwrap().binding;
+            Err::<(), _>(())
+        });
+        assert!(matches!(result, Err(Rejected::Admission(()))));
+        drop(result);
+        assert!(matches!(
+            submit(&mut s, "match weak {case Some x -> x + 1}"),
+            Err(Rejected::Check(Failure::NonExhaustive(_)))
+        ));
+        assert_eq!(
+            submit(
+                &mut s,
+                "match weak {case Some x -> if x then true else false case None -> false}"
+            )
+            .unwrap(),
+            (None, Shape::Bool)
+        );
+        assert!(s.graph.initializer(stale.unwrap()).is_err());
+        assert_eq!(
+            submit(&mut s, "let (n, _) = (true, n) in n").unwrap(),
+            (None, Shape::Bool)
+        );
+        assert_eq!(submit(&mut s, "n").unwrap(), (None, Shape::I32));
+        assert!(s.graph.initializer(n).is_ok());
+    }
+}

@@ -9,6 +9,17 @@ pub(crate) struct DefId(usize);
 pub(crate) struct ExprId(pub(super) usize);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NameId(usize);
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PatId(pub(super) usize);
+
+#[derive(Debug)]
+pub(crate) enum Pat {
+    Bind(Binder),
+    Pair(PatId, PatId),
+    None,
+    Some(PatId),
+    Bool(bool),
+}
 
 #[derive(Debug)]
 pub(crate) enum Root {
@@ -27,6 +38,10 @@ pub(crate) struct Def {
 
 #[derive(Debug)]
 pub(crate) enum Node {
+    OptionNone,
+    OptionSome(ExprId),
+    Match(ExprId, Vec<(PatId, ExprId)>),
+    Destructure(PatId, ExprId, ExprId),
     Name(NameId),
     Integer(i32),
     Bool(bool),
@@ -44,6 +59,15 @@ pub(crate) enum Node {
     Infix(ExprId, Vec<(Spanned<Operator>, ExprId)>),
 }
 
+// A name and a pattern each consume a distinct token and fit in the
+// existing name slot. Sharing storage keeps a parsed shell submission
+// inline without adding a fourth Vec. Only patterns need checker facts.
+#[derive(Debug)]
+enum Auxiliary {
+    Name(Name),
+    Pattern(Spanned<Pat>, u32),
+}
+
 // Only the tables own nodes. Abandoning a partial parse drops the same flat
 // buffers as dropping a finished file, even for nodes without a root yet.
 #[derive(Debug, Default)]
@@ -52,7 +76,8 @@ pub(crate) struct Arena {
     // Include local declarations, even those checked after an earlier RHS.
     pub(crate) has_pure: bool,
     pub(super) expressions: Vec<Spanned<Node>>,
-    names: Vec<Name>,
+    auxiliary: Vec<Auxiliary>,
+    pub(crate) pattern_count: u32,
 }
 
 impl Arena {
@@ -75,12 +100,36 @@ impl Arena {
         Ok(id)
     }
 
+    pub(super) fn pattern_at(&self, id: PatId) -> (&Spanned<Pat>, usize) {
+        let Auxiliary::Pattern(p, index) = &self.auxiliary[id.0] else {
+            unreachable!()
+        };
+        (p, *index as usize)
+    }
+
+    pub(crate) fn pattern(&mut self, span: Span, value: Pat) -> Result<PatId, Failure> {
+        self.auxiliary
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation(span.start))?;
+        let id = PatId(self.auxiliary.len());
+        self.auxiliary.push(Auxiliary::Pattern(
+            Spanned { span, value },
+            self.pattern_count,
+        ));
+        // At most one pattern per source token.
+        const {
+            assert!(crate::TOKEN_BUDGET < u32::MAX as usize);
+        }
+        self.pattern_count += 1;
+        Ok(id)
+    }
+
     pub(crate) fn name(&mut self, name: Name) -> Result<NameId, Failure> {
-        self.names
+        self.auxiliary
             .try_reserve(1)
             .map_err(|_| Failure::Allocation(name.member.span.start))?;
-        let id = NameId(self.names.len());
-        self.names.push(name);
+        let id = NameId(self.auxiliary.len());
+        self.auxiliary.push(Auxiliary::Name(name));
         Ok(id)
     }
 }
@@ -102,6 +151,9 @@ impl std::ops::Index<ExprId> for Arena {
 impl std::ops::Index<NameId> for Arena {
     type Output = Name;
     fn index(&self, id: NameId) -> &Name {
-        &self.names[id.0]
+        let Auxiliary::Name(name) = &self.auxiliary[id.0] else {
+            unreachable!()
+        };
+        name
     }
 }

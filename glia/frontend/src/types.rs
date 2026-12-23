@@ -460,6 +460,18 @@ impl<'a> Transaction<'a> {
         })
     }
 
+    // A matched component can carry its own latent arrow occurrence.
+    // Prefer original children even if another constructor won a merge.
+    pub(crate) fn pattern_shape(&mut self, ty: Ty) -> Result<Shape, Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            match tx.node(ty)?.shape {
+                Shape::Variable => Ok(tx.find(ty)?.1.shape),
+                shape => Ok(shape),
+            }
+        })
+    }
+
     pub fn resolve(&mut self, ty: Ty) -> Result<(Ty, Shape), Error> {
         self.attempt(|tx| tx.find(ty).map(|(root, node)| (root, node.shape)))
     }

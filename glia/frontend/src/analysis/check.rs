@@ -9,6 +9,8 @@ use crate::types::{
 };
 use crate::{Definition, Expr, Expression, File, Parameter, Span};
 
+mod patterns;
+
 type Scope = Option<BindingId>;
 type Result<T> = std::result::Result<T, Problem>;
 
@@ -35,6 +37,10 @@ enum Rhs<'f> {
 // cannot change the scope saved for a sibling or enclosing expression.
 enum Task<'f> {
     Eval(Expr<'f>, Scope, Position),
+    OptionSome(Expr<'f>),
+    Destructure(Expr<'f>, Vec<Declaration>),
+    Tail(Expr<'f>),
+    Match(Expr<'f>, usize, Option<JoinOperand>),
     Group(Expr<'f>, Expr<'f>),
     Condition(Expr<'f>),
     Branches(Expr<'f>),
@@ -113,7 +119,7 @@ pub(super) fn command(
     let mut checker = start(
         tx,
         Context::Command(source),
-        file.expression_count(),
+        (file.expression_count(), file.arena.pattern_count as usize),
         revision,
         span,
         declarations.selection,
@@ -139,12 +145,17 @@ pub(super) fn command(
 fn start<'a, 'f, 'g>(
     tx: &'a mut Transaction<'g>,
     context: Context<'a, 'f>,
-    count: usize,
+    (count, pattern_count): (usize, usize),
     revision: u32,
     span: &'a mut Span,
     selection: super::Selection<'_>,
 ) -> Result<Checker<'a, 'f, 'g>> {
-    tx.charge(count)?;
+    tx.charge(count + pattern_count)?;
+    let mut patterns = Vec::new();
+    patterns
+        .try_reserve_exact(pattern_count)
+        .map_err(|_| Error::Allocation)?;
+    patterns.resize(pattern_count, None);
     let mut facts = Vec::new();
     facts
         .try_reserve_exact(count)
@@ -173,6 +184,7 @@ fn start<'a, 'f, 'g>(
         tasks: Vec::new(),
         tables: Tables {
             facts,
+            patterns,
             first_binding,
             ordinary,
             ..Tables::default()
@@ -196,7 +208,10 @@ pub(super) fn phrase(
             previous,
             names: Vec::new(),
         },
-        parsed.expression_count(),
+        (
+            parsed.expression_count(),
+            parsed.arena.pattern_count as usize,
+        ),
         revision,
         span,
         super::Selection::Empty,
@@ -218,7 +233,10 @@ impl Fact {
     fn nonexpansive(&self) -> bool {
         matches!(
             self.detail,
-            Detail::Atom | Detail::Literal(_) | Detail::NonexpansiveProduct
+            Detail::Atom
+                | Detail::Literal(_)
+                | Detail::NonexpansiveProduct
+                | Detail::NonexpansiveOption
         )
     }
 
@@ -490,10 +508,10 @@ impl<'f> Checker<'_, 'f, '_> {
                 (id, BindingKind::Function { parameters }, body.effect)
             }
             Rhs::Value(mark) => {
-                let kind = if matches!(body.detail, Detail::NonexpansiveProduct) {
-                    Initializer::NonexpansiveProduct
-                } else {
-                    Initializer::Other
+                let kind = match body.detail {
+                    Detail::NonexpansiveProduct => Initializer::NonexpansiveProduct,
+                    Detail::NonexpansiveOption => Initializer::NonexpansivePattern,
+                    _ => Initializer::Other,
                 };
                 let id = self.tx.freeze(mark, kind, body.judgment, site)?;
                 (id, BindingKind::Value, body.effect)
@@ -537,6 +555,29 @@ impl<'f> Checker<'_, 'f, '_> {
             Task::Eval(expr, scope, position) => {
                 *self.span = expr.span();
                 let fact = match expr.kind() {
+                    Expression::OptionNone => {
+                        let inner = self.tx.alloc(Shape::Variable)?;
+                        Fact::new(scope, self.tx.alloc(Shape::Option(inner))?, self.empty)
+                    }
+                    Expression::OptionSome(child) => {
+                        push(&mut self.tasks, Task::OptionSome(expr))?;
+                        push(&mut self.tasks, Task::Eval(child, scope, position))?;
+                        return Ok(());
+                    }
+                    Expression::Match(value, _) => {
+                        push(&mut self.tasks, Task::Match(expr, 0, None))?;
+                        push(
+                            &mut self.tasks,
+                            Task::Eval(value, scope, Position::Ordinary),
+                        )?;
+                        return Ok(());
+                    }
+                    Expression::Destructure(pattern, rhs, _) => {
+                        let marks = self.pattern_marks(pattern)?;
+                        push(&mut self.tasks, Task::Destructure(expr, marks))?;
+                        push(&mut self.tasks, Task::Eval(rhs, scope, Position::Ordinary))?;
+                        return Ok(());
+                    }
                     Expression::Bool(_) => {
                         Fact::new(scope, self.tx.alloc(Shape::Bool)?, self.empty)
                     }
@@ -644,8 +685,53 @@ impl<'f> Checker<'_, 'f, '_> {
                 };
                 // Only literals and resolved names finish here.
                 let mut atom = self.leaf(expr, fact, position)?;
-                atom.detail = Detail::Atom;
+                atom.detail = if matches!(expr.kind(), Expression::OptionNone) {
+                    Detail::NonexpansiveOption
+                } else {
+                    Detail::Atom
+                };
                 (expr, atom)
+            }
+            Task::OptionSome(expr) => {
+                let Expression::OptionSome(child) = expr.kind() else {
+                    unreachable!()
+                };
+                let payload = self.fact(child);
+                *self.span = expr.span();
+                let mut fact = Fact::new(
+                    payload.scope,
+                    self.tx.alloc(Shape::Option(payload.judgment.ty))?,
+                    payload.effect,
+                );
+                if payload.nonexpansive() {
+                    fact.detail = Detail::NonexpansiveOption;
+                }
+                (expr, fact)
+            }
+            Task::Destructure(expr, marks) => {
+                let Expression::Destructure(pattern, rhs, tail) = expr.kind() else {
+                    unreachable!()
+                };
+                let scope = self.bind_pattern(pattern, self.fact(rhs), Some(marks))?;
+                push(&mut self.tasks, Task::Tail(expr))?;
+                push(&mut self.tasks, Task::Eval(tail, scope, Position::Ordinary))?;
+                return Ok(());
+            }
+            Task::Tail(expr) => {
+                let Expression::Destructure(_, rhs, tail) = expr.kind() else {
+                    unreachable!()
+                };
+                let value = self.fact(rhs);
+                let body = self.fact(tail);
+                *self.span = expr.span();
+                let effect = self.join(value.effect, body.effect, self.origin(expr.span()))?;
+                (expr, Fact::new(value.scope, body.judgment.ty, effect))
+            }
+            Task::Match(expr, index, prefix) => {
+                let Some(fact) = self.match_arm(expr, index, prefix)? else {
+                    return Ok(());
+                };
+                (expr, fact)
             }
             Task::Group(expr, child) => {
                 let child = self.fact(child);

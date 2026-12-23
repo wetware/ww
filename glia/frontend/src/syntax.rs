@@ -139,6 +139,14 @@ impl<'a> Expr<'a> {
         use Expression::*;
         let arena = self.arena;
         match &arena[self.id].value {
+            Node::OptionNone => OptionNone,
+            Node::OptionSome(child) => OptionSome(arena.expr(*child)),
+            Node::Match(value, arms) => Match(arena.expr(*value), Arms { arena, arms }),
+            Node::Destructure(p, value, body) => Destructure(
+                Pattern { arena, id: *p },
+                arena.expr(*value),
+                arena.expr(*body),
+            ),
             Node::Name(n) => Name(&arena[*n]),
             Node::Integer(i) => Integer(*i),
             Node::Bool(value) => Bool(*value),
@@ -166,6 +174,10 @@ impl<'a> Expr<'a> {
 }
 
 pub enum Expression<'a> {
+    OptionNone,
+    OptionSome(Expr<'a>),
+    Match(Expr<'a>, Arms<'a>),
+    Destructure(Pattern<'a>, Expr<'a>, Expr<'a>),
     Name(&'a Name),
     Integer(i32),
     Bool(bool),
@@ -186,6 +198,79 @@ pub enum Expression<'a> {
     Negate(&'a [Span], Expr<'a>),
     /// Left fold at one precedence level.
     Infix(Expr<'a>, Terms<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub struct Pattern<'a> {
+    pub(crate) arena: &'a Arena,
+    id: PatId,
+}
+
+pub enum PatternKind<'a> {
+    Bind(&'a Binder),
+    Pair(Pattern<'a>, Pattern<'a>),
+    None,
+    Some(Pattern<'a>),
+    Bool(bool),
+}
+
+impl<'a> Pattern<'a> {
+    pub(crate) fn index(self) -> usize {
+        self.arena.pattern_at(self.id).1
+    }
+    pub fn span(self) -> Span {
+        self.arena.pattern_at(self.id).0.span.clone()
+    }
+
+    pub fn kind(self) -> PatternKind<'a> {
+        let child = |id| Self {
+            arena: self.arena,
+            id,
+        };
+        match &self.arena.pattern_at(self.id).0.value {
+            Pat::Bind(b) => PatternKind::Bind(b),
+            Pat::Pair(x, y) => PatternKind::Pair(child(*x), child(*y)),
+            Pat::Some(x) => PatternKind::Some(child(*x)),
+            Pat::None => PatternKind::None,
+            Pat::Bool(v) => PatternKind::Bool(*v),
+        }
+    }
+
+    // Patterns contain no expressions. The parser appends every subtree
+    // contiguously in postorder, with binders in source order.
+    pub(crate) fn postorder_from(self, first: Self) -> impl Iterator<Item = Self> {
+        (first.id.0..=self.id.0).map(move |i| Self {
+            arena: self.arena,
+            id: PatId(i),
+        })
+    }
+}
+
+pub struct Arms<'a> {
+    arena: &'a Arena,
+    arms: &'a [(PatId, ExprId)],
+}
+
+impl<'a> Arms<'a> {
+    pub(crate) fn get(&self, index: usize) -> Option<(Pattern<'a>, Expr<'a>)> {
+        self.arms.get(index).map(|&(id, e)| {
+            (
+                Pattern {
+                    arena: self.arena,
+                    id,
+                },
+                self.arena.expr(e),
+            )
+        })
+    }
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (Pattern<'a>, Expr<'a>)> + DoubleEndedIterator + 'a {
+        let arena = self.arena;
+        self.arms
+            .iter()
+            .map(move |&(id, e)| (Pattern { arena, id }, arena.expr(e)))
+    }
 }
 
 pub struct Arguments<'a> {

@@ -13,11 +13,26 @@ impl Token<'_> {
     }
 
     pub fn branch_keyword(&self) -> bool {
-        matches!(self.value, "if" | "then" | "else" | "true" | "false")
+        matches!(
+            self.value,
+            "if" | "then"
+                | "else"
+                | "true"
+                | "false"
+                | "match"
+                | "case"
+                | "record"
+                | "Some"
+                | "None"
+        )
     }
 
     pub fn starts_atom(&self) -> bool {
-        (self.identifier() && !matches!(self.value, "if" | "then" | "else"))
+        (self.identifier()
+            && !matches!(
+                self.value,
+                "if" | "then" | "else" | "match" | "case" | "record"
+            ))
             || self.decimal()
             || self.value.starts_with('"')
             || self.value == "("

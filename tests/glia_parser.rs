@@ -294,6 +294,66 @@ async fn parser_cell() {
     let links = include_str!("../glia/frontend/tests/fixtures/links.glia");
     for mode in *b"KL" {
         run(
+            "source-bump",
+            mode,
+            &format!(
+                "bump\0\0{}",
+                include_str!("../glia/frontend/tests/fixtures/bump.glia")
+            ),
+            "checked",
+        )
+        .await;
+        for (case, source, verdict) in [
+            (
+                "some-only",
+                "let main () = match None {case Some _ -> ()}",
+                "incomplete",
+            ),
+            (
+                "none-only",
+                "let main () = match None {case None -> ()}",
+                "incomplete",
+            ),
+            (
+                "different",
+                "let main () = match None {case None -> () case Some _ -> 1}",
+                "mismatch",
+            ),
+            (
+                "refutable",
+                "let main () = let Some x = Some () in x",
+                "refutable",
+            ),
+            (
+                "nonint",
+                r#"let repeated p = let (_,n) = p in n > 1 let main () = let _ = repeated ("/docs", true) in ()"#,
+                "mismatch",
+            ),
+            (
+                "none-writes",
+                "let main () !pure = match Some 1 {case Some _ -> () case None -> perform emit 7}",
+                "conflict",
+            ),
+            (
+                "some-writes",
+                "let main () !pure = match None {case Some n -> perform emit 7 case None -> ()}",
+                "conflict",
+            ),
+            (
+                "callback",
+                "let visit f x = match x {case None -> () case Some n -> f n} let main () !pure = visit (func n -> perform emit 7) None",
+                "conflict",
+            ),
+        ] {
+            let name = if verdict == "conflict" { "arm" } else { case };
+            run(
+                &format!("source-match-{case}"),
+                mode,
+                &format!("{name}\0operation emit : i32 -> unit !{{output}}\0{source}"),
+                verdict,
+            ).await;
+        }
+        run(
             "source-links",
             mode,
             &format!("links\0\0{links}"),

@@ -12,6 +12,8 @@ mod branching_tests;
 mod check;
 mod operations;
 mod ordinary;
+#[cfg(test)]
+mod pattern_tests;
 use ordinary::Selection;
 mod retention;
 pub mod session;
@@ -32,6 +34,9 @@ pub enum Failure {
     Entry(Origin),
     DuplicateOperation(Origin),
     Unresolved(Origin),
+    NonExhaustive(Origin),
+    RefutablePattern(Origin),
+    DuplicateBinder(Origin),
     /// The callee prefix and its resolved outer constructor at the failed stage.
     NotCallable {
         site: Origin,
@@ -69,6 +74,9 @@ enum Problem {
     DuplicateOperation(Origin),
     UnsupportedType(Origin),
     Unresolved,
+    NonExhaustive,
+    RefutablePattern,
+    DuplicateBinder,
     NotCallable(Constructor),
     Unsupported,
     Solver(Error),
@@ -87,6 +95,9 @@ impl Problem {
             Self::UnsupportedType(origin) => Failure::Unsupported(origin),
             Self::Entry => Failure::Entry(site),
             Self::Unresolved => Failure::Unresolved(site),
+            Self::NonExhaustive => Failure::NonExhaustive(site),
+            Self::RefutablePattern => Failure::RefutablePattern(site),
+            Self::DuplicateBinder => Failure::DuplicateBinder(site),
             Self::NotCallable(actual) => Failure::NotCallable { site, actual },
             Self::Unsupported => Failure::Unsupported(site),
             Self::Solver(Error::Mismatch { expected, actual }) => Failure::Mismatch {
@@ -121,6 +132,16 @@ impl Parameters {
     fn range(self) -> std::ops::Range<usize> {
         self.start..self.start + self.len
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatternFact {
+    /// On a case root, the ordered static join through this arm, starting
+    /// with the scrutinee. Only the selected arm runs at evaluation time.
+    pub arm_effect: Option<JoinOperand>,
+    pub ty: crate::types::Ty,
+    /// Only a named leaf extends the lexical scope.
+    pub binding: Option<BindingId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,6 +221,7 @@ enum Detail {
     Ordinary,
     Atom,
     NonexpansiveProduct,
+    NonexpansiveOption,
     Literal(Parameters),
     Perform(usize),
     Infix(usize),
@@ -223,10 +245,24 @@ struct Tables {
     operations: Option<operations::Operations>,
     bindings: Vec<Binding>,
     facts: Vec<Option<Fact>>,
+    patterns: Vec<Option<PatternFact>>,
     parameters: Vec<ParameterFact>,
     stages: Vec<Application>,
     // One index into Graph::joins per binary operator, grouped by expression.
     infix: Vec<u32>,
+}
+
+impl Tables {
+    fn pattern(
+        &self,
+        arena: &crate::syntax::arena::Arena,
+        pattern: crate::Pattern<'_>,
+    ) -> Option<PatternFact> {
+        if !std::ptr::eq(pattern.arena, arena) {
+            return None;
+        }
+        self.patterns[pattern.index()]
+    }
 }
 
 pub struct Analysis<'s> {
@@ -317,6 +353,11 @@ impl<'s> Analysis<'s> {
     /// Exact occurrence, even if a join reused a child's physical row.
     pub fn effect(&self, expr: Expr<'_>) -> Option<JoinOperand> {
         self.fact(expr).map(|fact| fact.effect)
+    }
+
+    /// Pattern identities are local to this parse, including discarded fields.
+    pub fn pattern(&self, pattern: crate::Pattern<'_>) -> Option<PatternFact> {
+        self.tables.pattern(&self.file.arena, pattern)
     }
 
     /// Reject expressions borrowed from another parse, even at identical spans.

@@ -24,6 +24,7 @@ enum Token<'a> {
     Identifier(&'a str),
     Integer,
     Text,
+    Compare(crate::Comparison),
     Symbol(&'a str),
 }
 
@@ -147,7 +148,16 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
         } else if !keyword && token.identifier() && !(prelude && token.value == "Option") {
             Token::Identifier(token.value)
         } else {
-            Token::Symbol(token.value)
+            use crate::Comparison::*;
+            match token.value {
+                "==" => Token::Compare(Equal),
+                "!=" => Token::Compare(NotEqual),
+                "<" => Token::Compare(Less),
+                "<=" => Token::Compare(LessEqual),
+                ">" => Token::Compare(Greater),
+                ">=" => Token::Compare(GreaterEqual),
+                _ => Token::Symbol(token.value),
+            }
         };
         Some(Ok((token.span.start, kind, offset)))
     }))
@@ -318,7 +328,7 @@ fn report(
 // Scan the accepted prefix on this error path only, without building syntax.
 fn at_outer_definition(prefix: &str) -> bool {
     let first = lexer::next(prefix, 0);
-    if first.value != "let" {
+    if first.value != "let" || lexer::next(prefix, first.span.end).value == "(" {
         return false;
     }
     let mut offset = first.span.end;
@@ -340,6 +350,19 @@ fn at_outer_definition(prefix: &str) -> bool {
 // terminal lists escape through Diagnostic.
 fn source_hint(expected: &[String], phrase_prefix: Option<&str>) -> &'static str {
     let has = |s: &str| expected.iter().any(|e| e.trim_matches('"') == s);
+    if has("{") {
+        return "`{` before the match cases";
+    }
+    if has("case") {
+        return if has("}") {
+            "another `case` or `}`"
+        } else {
+            "a match case"
+        };
+    }
+    if has("None") && has("_") {
+        return "a pattern";
+    }
     if has("then") {
         return "`then` after the condition";
     }
@@ -366,11 +389,15 @@ fn source_hint(expected: &[String], phrase_prefix: Option<&str>) -> &'static str
         };
     }
     if has("->") {
-        return "`->` after function parameters";
+        return if has("(") {
+            "`->` after function parameters"
+        } else {
+            "`->` after the pattern"
+        };
     }
     if has("_") {
         return if has("(") {
-            "a function parameter"
+            "an identifier, `_` or a parenthesized parameter or pattern"
         } else {
             "an identifier or `_`"
         };

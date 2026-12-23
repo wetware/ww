@@ -43,6 +43,8 @@ pub enum Initializer {
     Function,
     /// A product whose fields are syntactic values, recursively.
     NonexpansiveProduct,
+    /// A constructor value or a component bound by an irrefutable value pattern.
+    NonexpansivePattern,
     PartialApplication,
     Effectful,
     Other,
@@ -300,7 +302,9 @@ impl Transaction<'_> {
             let joins = start.joins..tx.graph.schemes.joins.len() as u32;
             let plan = if matches!(
                 kind,
-                Initializer::Function | Initializer::NonexpansiveProduct
+                Initializer::Function
+                    | Initializer::NonexpansiveProduct
+                    | Initializer::NonexpansivePattern
             ) {
                 if kind == Initializer::NonexpansiveProduct
                     && !matches!(tx.find(rhs.ty)?.1.shape, Shape::Pair(..))

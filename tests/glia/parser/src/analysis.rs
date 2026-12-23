@@ -98,6 +98,27 @@ pub fn run(src: &str, mode: u8) -> Sample {
     let verdict = match result {
         Ok(analysis) => {
             let verdict = match case {
+                Some("bump") => {
+                    let graph = analysis.graph();
+                    let (bump, binding) = analysis.definitions().next().unwrap();
+                    let ty = graph.initializer(binding.id).unwrap().0.ty;
+                    let (input, output) = pure_arrow(graph, ty, &mut work);
+                    for t in [input, output] {
+                        let Shape::Option(child) = graph.resolve(t, &mut work).unwrap().1 else {
+                            panic!()
+                        };
+                        assert_eq!(graph.resolve(child, &mut work).unwrap().1, Shape::I32);
+                    }
+                    let Expression::Match(_, arms) = bump.body.kind() else {
+                        panic!()
+                    };
+                    let (last, _) = arms.iter().next_back().unwrap();
+                    assert_eq!(
+                        analysis.pattern(last).unwrap().arm_effect,
+                        analysis.effect(bump.body)
+                    );
+                    "checked"
+                }
                 Some("links") => {
                     let graph = analysis.graph();
                     let (links, binding) = analysis.definitions().next().unwrap();
@@ -184,6 +205,14 @@ pub fn run(src: &str, mode: u8) -> Sample {
                 let cmd = src.rsplit_once('\0').unwrap().1;
                 assert_eq!(proof.required.source, 1);
                 assert_eq!(&cmd[proof.required.span], "perform IO::write_i32 9");
+                "conflict"
+            }
+            Failure::NonExhaustive(_) => "incomplete",
+            Failure::Parse { .. } if case == Some("refutable") => "refutable",
+            Failure::Conflict(c) if case == Some("arm") => {
+                let cmd = src.rsplit_once('\0').unwrap().1;
+                assert_eq!(&cmd[c.required.span.clone()], "perform emit 7");
+                assert_eq!(&cmd[c.pin().unwrap().origin.span.clone()], "!pure");
                 "conflict"
             }
             Failure::Unresolved(_) => "unresolved",

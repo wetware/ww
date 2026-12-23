@@ -118,6 +118,10 @@ impl<V> Checked<'_, V> {
         self.tables.facts[expr.index()].as_ref()
     }
 
+    pub fn pattern(&self, pattern: crate::Pattern<'_>) -> Option<super::PatternFact> {
+        self.tables.pattern(&self.parsed.arena, pattern)
+    }
+
     /// Includes a discarded top-level definition even when target is absent.
     pub fn definition(&self) -> Option<&Binding> {
         self.tables.definition()

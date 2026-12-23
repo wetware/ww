@@ -11,7 +11,8 @@ and replay policy with full capture discovery.
 The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32, string and Boolean literals,
 wrapping arithmetic, comparisons, expression-valued conditionals, grouping,
-binary products, function literals,
+binary products, local pair patterns, Option constructors, exhaustive matches,
+function literals,
 grouped parameters, explicit `!pure` requirements, staged calls and
 operations from a selected prelude. Callers can also select ordinary pair projections,
 byte conversions and option elimination independently.
@@ -55,6 +56,73 @@ at the whole span. Both joins survive physical row reuse. They describe
 possible effects, including effects in an unselected literal branch.
 They do not instruct a consumer to run both arms. Function results keep
 their latent effects until application.
+
+## Options and local patterns
+
+The [crawler fixture](../../glia/frontend/tests/fixtures/bump.glia)
+checks `bump : Option i32 → Option i32` and
+`repeated : ('a * i32) → bool`. The two calls to `repeated` use a string
+and a Boolean in the first field. The library inventory reserves
+`increment` for the map helper. Maps and their callbacks remain separate.
+
+`None` introduces a fresh element type. `Some` preserves the exact
+payload evaluation occurrence. Both use the same `Shape::Option` as
+`Byte::of_i32` and `Option::fold`. A constructor is nonexpansive if
+its payload is nonexpansive. A match is expansive. Each arm binds one
+monomorphic instance of the subject. Arm bindings stay local.
+
+A local pair pattern opens a declaration mark per name at the same
+boundary before checking the single initializer. Match the complete
+pattern before freezing any field. Close the marks in reverse order.
+Each field of a nonexpansive initializer can generalize its local
+variables. Captured weak variables remain shared. An expansive initializer
+keeps all fields monomorphic. The enclosing expression accounts for
+initializer effects once. Reading a field does not run the initializer.
+
+`Expression::Match` retains the subject and ordered pattern/body pairs.
+`Expression::Destructure` retains the pattern, initializer and body.
+`Analysis::pattern` and `Checked::pattern` validate arena identity and
+return the original type handle and optional source binding ID. Follow
+`PatternKind` children for the payload or specific field. On each case
+root, `PatternFact::arm_effect` identifies the cumulative join through
+that arm. The final join agrees with the enclosing expression even
+when several calls share one physical row. Execution still requires
+lowering that selects just the first matching arm.
+
+The [coverage check](../../glia/frontend/src/analysis/check/patterns.rs)
+starts with one row per arm. Each column describes one remaining field.
+Decompose pairs together and split Boolean and Option columns by
+constructor. Carry binders into every compatible branch. A row of binders
+covers its domain. An empty matrix leaves a gap. This preserves correlations
+such as the missing `(Some _, None)` in `(None, _)` and `(_, Some _)`.
+Every split reduces the remaining constructor count along that path.
+Nested matches use explicit work stacks. Coverage can take exponential
+work across independent fields. Duplicate-name checks and repeated field
+planning can take quadratic work. Charge visits, spelling comparisons and
+row copies against the current transaction. Allocation and work failures
+return a resource error. The checker reports missing coverage, refutable
+local components and repeated names as source errors. Redundant arms
+are still checked and contribute effects.
+
+### Qualification
+
+The ordinary Cell replay of `bump.glia` checks four applications. Each
+mode used 18 pages with a peak of 30,420 requested bytes.
+
+| Planner | Charged work | Fuel lower bound |
+|---|---:|---:|
+| Full | 680 | 618,062 |
+| Guarded | 590 | 590,751 |
+
+Compared with the branching probe at `c81ce506`, all 1,059 previous
+cases kept their outcomes and reported checker counters. The 18 new
+cases cover the fixture and eight rejections under each planner.
+The metered probe grew from 513,214 to 537,601 bytes. Twelve existing
+cases used one more page. Six syntax rejection cases requested 168 more
+peak bytes. Fuel lower bounds changed by −2.80% to +17.84%. The largest
+increase occurred on 65,534 open groups at EOF. These are cross-build
+observations from `make test-glia-parser`. They establish no production
+fuel guarantee or executable pattern behavior.
 
 ## Observing a failure (2e.1)
 

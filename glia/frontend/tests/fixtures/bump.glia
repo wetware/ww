@@ -1,0 +1,10 @@
+let bump previous =
+    match previous {
+        case None -> Some 1
+        case Some n -> Some (n + 1)
+    }
+let repeated entry =
+    let (_, n) = entry in n > 1
+let main () =
+    let _ = (bump None, bump (Some 1)) in
+    let _ = (repeated ("/docs", 2), repeated (true, 1)) in ()
