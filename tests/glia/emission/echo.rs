@@ -40,16 +40,9 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     }
     for (case, input) in [("00", &[0][..]), ("ff", &[255][..]), ("eof", &[][..])] {
         let mut load = p.runtime.load_request();
-        load.get().set_wasm(&bytes);
-        let image = load
-            .send()
-            .promise
-            .await
-            .unwrap()
-            .get()
-            .unwrap()
-            .get_executor()
-            .unwrap();
+        load.get().init_executable().set_bytecode(&bytes);
+        let reply = load.send().promise.await.unwrap();
+        let image = cell::executable::loaded_bytecode(&bytes, reply.get().unwrap()).unwrap();
         // invoke awaits the process reply before pipes::transfer opens stdin.
         let (status, out, err) = invoke(&image, None, input, false).await.unwrap();
         assert_eq!((status, out.as_slice(), err.len()), (0, input, 0));

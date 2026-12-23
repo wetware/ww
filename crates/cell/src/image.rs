@@ -34,8 +34,8 @@ pub use resolution::{
 };
 pub(crate) use selection::read_verified_file;
 pub use selection::{
-    read_verified_path, read_verified_path_bounded, select_kernel_file, KernelFileError,
-    KernelFileFailure, VerifiedKernelFile,
+    read_verified_path, read_verified_path_bounded, select_executable, select_kernel_file,
+    ExecutableSelection, KernelFileError, KernelFileFailure, VerifiedKernelFile,
 };
 pub use snapshot::{PublishedSources, SnapshotPublicationFailure};
 pub use whiteout::{encode_whiteout_layer, WHITEOUT_PROFILE};

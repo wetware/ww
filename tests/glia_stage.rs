@@ -35,13 +35,13 @@ impl authority::GraftBuilder for Tool {
     }
 }
 
-async fn load(runtime: &runtime::Client, name: &str) -> capnp::Result<executor::Client> {
+async fn load(runtime: &runtime::Client, name: &str) -> anyhow::Result<executor::Client> {
     let bytes = fs::read(format!("target/glia/{name}.wasm")).expect("make glia-stage-fixtures");
     eprintln!("{name}: {} / {MAX_COMPONENT_BYTES} bytes", bytes.len());
     assert!(bytes.len() <= MAX_COMPONENT_BYTES, "{name}");
     let mut load = runtime.load_request();
-    load.get().set_wasm(&bytes);
-    load.send().promise.await?.get()?.get_executor()
+    load.get().init_executable().set_bytecode(&bytes);
+    cell::executable::loaded_bytecode(&bytes, load.send().promise.await?.get()?)
 }
 
 async fn invoke(

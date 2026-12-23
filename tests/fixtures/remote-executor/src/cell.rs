@@ -36,9 +36,7 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
                 println!("missing Runtime grant");
                 return Ok(());
             }
-            let mut load = grant.get_runtime()?.load_request();
-            load.get().set_wasm(&bytes);
-            let worker = load.send().promise.await?.get()?.get_executor()?;
+            let worker = system::load_bytecode(&grant.get_runtime()?, &bytes).await?;
             let child = spawn_worker(&worker).await?;
             check_output(&child, b"remote worker\x00\xff\n", 37).await?;
             println!("worker stdout and exit 37 verified");

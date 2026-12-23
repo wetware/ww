@@ -1,7 +1,7 @@
 //! Integration test: discovery cell spawn + Greeter RPC round-trip.
 //!
 //! Validates the host-side chain that VatListener uses internally:
-//!   runtime.load(wasm) → executor.spawn() → process.bootstrap() → Greeter cap → greet()
+//!   runtime.load(Executable.bytecode) → executor.spawn() → process.bootstrap() → Greeter cap → greet()
 //!
 //! No args = cell mode (default). No libp2p networking required.
 //! Uses in-memory RPC over duplex streams, with the WASM cell running on an
@@ -78,9 +78,10 @@ async fn spawn_greeter_on_pool(
 
                 // Load WASM via runtime to get an Executor.
                 let mut load_req = runtime.load_request();
-                load_req.get().set_wasm(&wasm);
+                load_req.get().init_executable().set_bytecode(&wasm);
                 let load_resp = load_req.send().promise.await.unwrap();
-                let executor = load_resp.get().unwrap().get_executor().unwrap();
+                let executor =
+                    cell::executable::loaded_bytecode(&wasm, load_resp.get().unwrap()).unwrap();
 
                 // Spawn the cell in cell mode (no args = default).
                 let mut req = executor.spawn_request();
@@ -202,16 +203,17 @@ async fn spawn_manual_oneshot_greeter(
     );
 
     let mut load = runtime.load_request();
-    load.get().set_wasm(&wasm);
-    let executor = load
-        .send()
-        .promise
-        .await
-        .expect("load one-shot discovery guest")
-        .get()
-        .expect("load results")
-        .get_executor()
-        .expect("one-shot Executor");
+    load.get().init_executable().set_bytecode(&wasm);
+    let executor = cell::executable::loaded_bytecode(
+        &wasm,
+        load.send()
+            .promise
+            .await
+            .expect("load one-shot discovery guest")
+            .get()
+            .expect("load results"),
+    )
+    .expect("one-shot Executor");
 
     let mut spawn = executor.spawn_request();
     spawn
