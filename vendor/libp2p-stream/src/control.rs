@@ -1,23 +1,15 @@
 use core::fmt;
-use std::{
-    io,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
-};
-
-use futures::{
-    StreamExt as _,
-    channel::{mpsc, oneshot},
-};
+use futures::channel::oneshot;
 use libp2p_identity::PeerId;
 use libp2p_swarm::{Stream, StreamProtocol};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
 
 use crate::{
-    AlreadyRegistered, WithdrawalGroup, WithdrawalHandle,
-    handler::NewStream,
-    queue::lock,
-    shared::{Inbound, Shared},
+    AlreadyRegistered, InboundStats, IncomingStreams, WithdrawalGroup, WithdrawalHandle,
+    handler::NewStream, inbound::Inbound, shared::Shared,
 };
 
 /// A (remote) control for opening new streams and registration of inbound protocols.
@@ -26,11 +18,11 @@ use crate::{
 #[derive(Clone)]
 pub struct Control {
     shared: Arc<Mutex<Shared>>,
-    inbound: Arc<Mutex<Inbound>>,
+    inbound: Arc<Inbound>,
 }
 
 impl Control {
-    pub(crate) fn new(shared: Arc<Mutex<Shared>>, inbound: Arc<Mutex<Inbound>>) -> Self {
+    pub(crate) fn new(shared: Arc<Mutex<Shared>>, inbound: Arc<Inbound>) -> Self {
         Self { shared, inbound }
     }
 
@@ -102,14 +94,20 @@ impl Control {
         })
     }
 
+    /// Snapshot of the inbound handoff across all registrations.
+    pub fn inbound_stats(&self) -> InboundStats {
+        self.inbound.stats()
+    }
+
     /// Accept inbound streams for the provided protocol.
     ///
     /// To stop accepting streams, simply drop the returned [`IncomingStreams`] handle.
+    /// After shutdown this returns the same error as a duplicate registration.
     pub fn accept(
         &mut self,
         protocol: StreamProtocol,
     ) -> Result<IncomingStreams, AlreadyRegistered> {
-        lock(&self.inbound).accept(protocol)
+        self.inbound.accept(protocol)
     }
 }
 
@@ -154,25 +152,5 @@ impl std::error::Error for OpenStreamError {
             Self::Io(error) => Some(error),
             _ => None,
         }
-    }
-}
-
-/// A handle to inbound streams for a particular protocol.
-#[must_use = "Streams do nothing unless polled."]
-pub struct IncomingStreams {
-    receiver: mpsc::Receiver<(PeerId, Stream)>,
-}
-
-impl IncomingStreams {
-    pub(crate) fn new(receiver: mpsc::Receiver<(PeerId, Stream)>) -> Self {
-        Self { receiver }
-    }
-}
-
-impl futures::Stream for IncomingStreams {
-    type Item = (PeerId, Stream);
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.receiver.poll_next_unpin(cx)
     }
 }
