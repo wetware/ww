@@ -15,6 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   snapshot reads. Stock discovery remains inactive
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 
+- Regenerate standalone standard-library bindings after a CI cache restore.
+  Keep unrelated compiled dependencies available ([#1250](https://github.com/wetware/ww/issues/1250)).
+
 - Add `ww image materialize` for Stem publishers. Compose an explicit FHS base
   and ordered overlays, consume whiteouts, and print the recursively retained
   image CID after static PID0 validation ([#1178](https://github.com/wetware/ww/issues/1178)).
@@ -61,6 +64,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add shared native and guest bindings for IPv4 `SocketAddress`, `Datagram`
   and `CandidateSink`. The P3 fixture uses the shared schema. Stock discovery
   remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Record the verified `/bin` directory CID during kernel preparation for each
+  effective FHS root. An absent `/bin` leaves authentication unchanged
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
 
 - **Breaking** — `Runtime.load` now accepts `Executable` and returns a
   pipelineable `Executor` and typed `LoadOutcome`. General Runtime grants
@@ -492,6 +499,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   pending authenticated selection, compatibility, and native restart admission.
 
 ### Fixed
+
+- Reserve one pending stream and two live VAT permits for the Host-controlled
+  user Terminal within the existing limits. With a two-permit ceiling, reserve
+  one live permit. An authenticated generation requires at least two permits.
+  Keep raw VAT permits charged through RPC driver teardown
+  ([#1204](https://github.com/wetware/ww/issues/1204)).
+
+- Bound pending inbound application streams per registration and Host.
+  At capacity, shorter queues can claim space from longer queues. Expire
+  stalled streams and discard work when a listener retires. Report
+  stream and connection rejection reasons separately
+  ([#1204](https://github.com/wetware/ww/issues/1204)).
 
 - Fix Fast CI owner-policy startup timeouts by sharing compiled Wasmtime
   components within the job. Keep a separate release-profile check that starts

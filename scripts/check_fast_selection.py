@@ -28,7 +28,7 @@ DEFERRED_TARGETS = {
             canonical_package child_authority_confinement cli_daemon_integration
             cli_image_contract cli_image_update cli_lifecycle_contract cli_run
             discovery_integration executor_liveness executor_overhead finite_wagi_output
-            fuel_overhead gate2b_cell_sessions image_check installation_mutation
+            fuel_overhead gate2b_cell_sessions image_check inbound_admission installation_mutation
             ipfs_integration ipns_kubo_interop kad_integration kernel_preparation
             lifecycle_observed lifecycle_overhead lifecycle_service logging_contract
             logging_output logging_volume metrics_http observability_incident pid0_e2e policy_cell remote_executor

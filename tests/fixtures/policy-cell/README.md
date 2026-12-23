@@ -2,8 +2,8 @@
 
 The [native harness](../../policy_cell.rs) runs a test PID0, an ordinary
 Rust policy Cell and an ordinary delegate Cell. The Host generation tests
-use libp2p memory streams. The other tests call native `Terminal.login`
-in process. Calls between Cells and the Host use the existing P3 transport.
+use libp2p memory streams or authenticated TCP and QUIC loopback. The other tests
+call native `Terminal.login` in process. Calls between Cells and the Host use the existing P3 transport.
 A loopback server supplies read-only UnixFS blocks
 and size metadata to `CidTree`. The test needs no Kubo daemon.
 
@@ -27,6 +27,54 @@ test confirms that login failed and PID0 stopped.
 
 See [concurrent reauthentication](recovery.md) for the two-generation
 workload, recovery schedules and resource measurements.
+
+## Inbound admission
+
+See [qualification results](admission.md) for the contention schedules,
+eviction accounting, QUIC memory measurements and Terminal reservation limits.
+
+The [memory tests](../../inbound_admission.rs) run without Wasm probes.
+The [TCP and QUIC tests](../../policy_cell/tcp.rs) require the probes above. Use
+the default connection, proof and login limits for qualification.
+
+```sh
+cargo test --locked -p libp2p-stream
+cargo test --locked -p ww --test inbound_admission
+cargo test --locked -p rpc --lib -- vat_listener::replacement_tests --nocapture
+cargo test --locked -p ww --test policy_cell -- tcp_inbound_stream_admission --ignored --nocapture
+cargo test --locked -p ww --test policy_cell -- sustained_stream_contention --ignored --nocapture
+WW_TEST_CLIENTS=48 WW_TEST_RECOVERY=sync cargo test --locked -p ww --test policy_cell -- concurrent_reauthentication --ignored --nocapture
+```
+
+The TCP test runs one generation with the rotated policy on a disposable
+Host. Each client pins the Host PeerId and signs each login. The test
+stages streams serially, opens streams over established connections
+together, then dials two fresh cohorts. Each fresh cohort finishes dialing
+before opening streams. Compare transport failures with Host event 115.
+The printed decision times exclude dialing. Staged times also exclude
+stream opening. Each issued grant must open and read the expected Leaf.
+
+The mixed phase stalls a raw listener, checks a signed Terminal login and
+fills the remaining pending capacity with a second protocol. The test
+sends 16 KiB on each of the 47 admitted streams of the second protocol.
+A third stalled listener claims 31 slots. The test checks tail eviction, overflow,
+deregistration, replacement, idle expiry and the final Host event counts.
+
+`sustained_stream_contention` runs each transport separately. It keeps two
+listeners stalled, 62 raw VAT connections open and one issued Terminal
+session live. It offers 48 streams to each stalled listener per round
+and checks a raw reply and a fresh signed login with a grant read. The
+probes use established connections. Each trial spans multiple queue
+deadlines. The test requires repeated saturation, eviction, expiration and
+zero pending charges after listener teardown. The Host retires the epoch
+before clients disconnect. The first grant must fail immediately and the
+raw drivers must retain their charges until disconnect. All charges must
+return to zero. Both loopback tests
+compare the Host's accumulated discard events with its final counters. The reported
+`pair_us` includes the slower of the two probes and RPC shutdown.
+
+The memory recovery command separately exercises two generations and
+the original synchronized workload. See the [admission contract](../../../doc/dependencies/libp2p-stream.md#inbound-admission).
 
 ## Stock PID0
 
