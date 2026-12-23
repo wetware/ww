@@ -96,13 +96,29 @@ impl<A> Report<A> {
     }
 }
 
-async fn finish(
-    args: &CompileArgs,
-    mut report: Report<impl AcceptedArtifact + Send + 'static>,
-    stdout: &impl AsFd,
+/// Compile the already classified file inside the launcher's live session.
+/// No program stream or destination participates in the artifact handoff.
+pub(crate) async fn compile_local(
+    grant: membrane::graft_results::Reader<'_>,
+    path: &std::path::Path,
+    interrupt: Interrupt<'_>,
+) -> Result<Vec<u8>> {
+    let mut interrupt = std::pin::pin!(interrupt.fuse());
+    let input = super::input::read_source(path, interrupt.as_mut()).await?;
+    let report = super::compile::source(grant, input, interrupt.as_mut()).await;
+    if interrupt.is_terminated() {
+        report.accepted()?;
+        anyhow::bail!("compilation interrupted");
+    }
+    let artifact = diagnose(report, &io::stderr(), interrupt.as_mut()).await?;
+    super::output::checked(Ok(artifact)).map_err(delivery_error)
+}
+
+async fn diagnose<A>(
+    mut report: Report<A>,
     stderr: &impl AsFd,
-    mut interrupt: Interrupt<'_>,
-) -> Result<()> {
+    interrupt: Interrupt<'_>,
+) -> Result<A> {
     let mut diagnostics = std::mem::take(&mut report.diagnostics);
     ensure!(
         diagnostics.len() <= DIAGNOSTIC_LIMIT,
@@ -111,18 +127,28 @@ async fn finish(
     if report.truncated {
         diagnostics.extend_from_slice(b"\n[truncated]\n");
     }
-    let diagnostic_result = native::stream(stderr, diagnostics, interrupt.as_mut())
+    let diagnostic_result = native::stream(stderr, diagnostics, interrupt)
         .await
         .map_err(delivery_error);
-    let artifact = match (report.accepted(), diagnostic_result) {
+    match (report.accepted(), diagnostic_result) {
         (Err(build), Err(write)) => {
-            return Err(build.context(format!("write compiler diagnostics failed: {write:#}")))
+            Err(build.context(format!("write compiler diagnostics failed: {write:#}")))
         }
         (result, write) => {
             write.context("write compiler diagnostics")?;
-            result?
+            result
         }
-    };
+    }
+}
+
+async fn finish(
+    args: &CompileArgs,
+    report: Report<impl AcceptedArtifact + Send + 'static>,
+    stdout: &impl AsFd,
+    stderr: &impl AsFd,
+    mut interrupt: Interrupt<'_>,
+) -> Result<()> {
+    let artifact = diagnose(report, stderr, interrupt.as_mut()).await?;
     native::deliver(artifact, args.destination(stdout), interrupt)
         .await
         .map_err(delivery_error)

@@ -107,7 +107,7 @@ mod tests;
 #[cfg(unix)]
 pub(super) mod native;
 
-fn checked(result: anyhow::Result<impl AcceptedArtifact>) -> Result<Vec<u8>, Failure> {
+pub(super) fn checked(result: anyhow::Result<impl AcceptedArtifact>) -> Result<Vec<u8>, Failure> {
     let bytes = result.map_err(Failure::Compilation)?.into_bytes();
     if bytes.is_empty() || bytes.len() > MAX_COMPONENT_BYTES {
         return Err(Failure::Transfer(io::Error::new(

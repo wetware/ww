@@ -1,5 +1,4 @@
-//! Local operands for the user Terminal. Public dispatch stays on the
-//! existing route until named commands and legacy retirement are ready.
+//! The authenticated Terminal path for classified local files.
 use super::{CommandIo, Execution, RunArgs};
 use crate::auth_cmd::{interruptible, Interrupt, LocalHost, UserSession};
 use anyhow::{ensure, Context, Result};
@@ -72,8 +71,9 @@ impl RunArgs {
     /// Internal entry point for a local file. The compiler hook must finish
     /// its own cleanup and return only the accepted component. An inherited
     /// descriptor bypasses login entirely and cannot supply compiler grants.
-    pub(crate) fn execute_local(
+    pub(super) fn execute_local(
         self,
+        local: LocalOperand,
         host: LocalHost,
         compile_local: impl AsyncFnOnce(
             membrane::graft_results::Reader<'_>,
@@ -84,7 +84,6 @@ impl RunArgs {
         use std::io::IsTerminal;
 
         let socket = super::inherited_socket()?;
-        let local = LocalOperand::classify(self.argv.first().context("missing command source")?)?;
         let inherited = if let Some(socket) = socket {
             ensure!(
                 matches!(local, LocalOperand::Component(_)),
