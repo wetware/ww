@@ -5,6 +5,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORKFLOW="${1:-$ROOT_DIR/.github/workflows/rust.yml}"
 FAST_WORKFLOW="${2:-$ROOT_DIR/.github/workflows/fast.yml}"
+FAST_PUSH_WORKFLOW="${3:-$ROOT_DIR/.github/workflows/fast-push.yml}"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -203,8 +204,36 @@ for old, new in mutations:
 print(f'PASS: producer artifact contract and {len(mutations)} mutation controls')
 PYGUARD
 
+# Pin the workflow-level queues and the push caller's permission ceiling.
+ruby -ryaml - "$WORKFLOW" "$FAST_WORKFLOW" "$FAST_PUSH_WORKFLOW" <<'RUBY'
+release, fast, push = ARGV.map { |file| YAML.safe_load(File.read(file)) }
+pr = "github.event_name == 'pull_request' && github.workflow == 'Fast CI'"
+expected_fast = {
+  'group' => "\${{ #{pr} && format('ww-fast-pr-{0}', github.event.pull_request.number) || format('ww-fast-{0}', github.run_id) }}",
+  'cancel-in-progress' => "\${{ #{pr} }}"
+}
+expected_release = {
+  'group' => 'ww-release-${{ github.ref }}',
+  'cancel-in-progress' => false,
+  'queue' => 'max'
+}
+abort 'Fast CI must cancel only within a direct PR group and isolate reusable calls' unless
+  fast['name'] == 'Fast CI' && fast['concurrency'] == expected_fast
+abort 'push and dispatch must keep the same non-canceling per-ref queue' unless
+  push['concurrency'] == expected_release && release['concurrency'] == expected_release
+expected_checks = {
+  'uses' => './.github/workflows/fast.yml',
+  'permissions' => {
+    'contents' => 'read', 'pull-requests' => 'read', 'pages' => 'write', 'id-token' => 'write'
+  }
+}
+abort 'the push queue must cover all Fast CI jobs with the required permissions' unless
+  push['jobs'] == { 'checks' => expected_checks }
+puts 'PASS: Fast CI concurrency and push caller'
+RUBY
+
 # Execute the workflow's actual join gate, including failure and partial reruns.
-python3 - "$WORKFLOW" "$FAST_WORKFLOW" <<'PYQUALIFICATION'
+python3 - "$WORKFLOW" "$FAST_WORKFLOW" "$FAST_PUSH_WORKFLOW" <<'PYQUALIFICATION'
 import json
 from itertools import product
 from pathlib import Path
@@ -244,11 +273,14 @@ def events(workflow):
 
 text = Path(sys.argv[1]).read_text()
 fast = Path(sys.argv[2]).read_text()
+push = Path(sys.argv[3]).read_text()
 jobs, fast_jobs = jobs_of(text), jobs_of(fast)
 
 require(events(text) == {'workflow_dispatch'}, 'the producer must require a manual dispatch')
-require(events(fast) == {'push', 'pull_request', 'workflow_call'}, 'fast checks must run for PRs, pushes and producer calls')
-require(fast.count('branches: [ "master", "staging" ]') == 2, 'both fast triggers must cover master and staging')
+require(events(fast) == {'pull_request', 'workflow_call'}, 'fast checks must run directly for PRs and accept callers')
+require(events(push) == {'push'}, 'only pushes enter the Fast CI release queue')
+for workflow in (fast, push):
+    require('branches: [ "master", "staging" ]' in workflow, 'fast triggers must cover master and staging')
 for job, name in {'fmt': 'Check formatting', 'clippy': 'Clippy', 'solidity': 'Solidity (Foundry)'}.items():
     require(f'    name: {name}\n' in fast_jobs[job], 'required PR check renamed: ' + name)
 require('\npermissions:\n  contents: read\n\n' in fast, 'shared checks must default to read-only')
