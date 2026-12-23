@@ -1,0 +1,9 @@
+let mark n =
+  let _ = perform Fixture::mark n in
+  n
+let stage () =
+  let _ = perform Fixture::stage () in
+  func x -> let _ = perform Fixture::call x in x
+let main () =
+  let _ = mark 1 | stage () in
+  ()

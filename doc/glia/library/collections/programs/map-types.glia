@@ -1,0 +1,8 @@
+let paths = ["/about", "/docs"]
+let values = [1, 2, 3]
+let main () =
+  let names = List::map (func path -> path) paths in
+  let doubled = List::map (func n -> n * 2) values in
+  let _ = names in
+  let _ = doubled in
+  ()

@@ -1,0 +1,3 @@
+let main () =
+  let _ = List::fold (func acc n -> acc + n) "seed" [1] in
+  ()

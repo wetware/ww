@@ -1,0 +1,57 @@
+{
+  "version": "collections-0.1.0",
+  "purpose": "Pinned #1101 collection acceptance corpus and prelude fixtures. Structural proposal only; no checker, lowering or installed qualification is claimed.",
+  "base_inventory": "0.1.0-draft.2",
+  "base_commit": "fbd1f447db67ff2b90deff05a8e71a44bc9d2dcc",
+  "observed_integration": "fe69e10909555b758130e9257b5cee4c157c3aae",
+  "profile": "collections-v1",
+  "duplicate_keys": "unspecified",
+  "ordinary_bootstrap": [
+    "Pair::first",
+    "Pair::second",
+    "Byte::of_i32",
+    "Byte::to_i32",
+    "Option::fold"
+  ],
+  "prelude": "doc/glia/library/collections/preludes/collections.prelude",
+  "prelude_revision": 9,
+  "prelude_operations": [
+    "Fixture::mark",
+    "Fixture::stage",
+    "Fixture::build",
+    "Fixture::value",
+    "Fixture::call",
+    "Fixture::step",
+    "Fixture::risky"
+  ],
+  "schemes": "doc/glia/library/collections/preludes/collections.schemes.tsv",
+  "expected_schemes": {
+    "List::map": "('a -> 'b !e) -> list<'a> -> list<'b> !e",
+    "List::fold": "('s -> 'a -> 's !e) -> 's -> list<'a> -> 's !e",
+    "Map::get": "string -> map<'v> -> option<'v>",
+    "Map::update": "string -> (option<'v> -> option<'v> !e) -> map<'v> -> map<'v> !e"
+  },
+  "tables": {
+    "checker": "doc/glia/library/collections/checker.tsv",
+    "executable": "doc/glia/library/collections/executable.tsv",
+    "installed": "doc/glia/library/collections/installed.tsv",
+    "blockers": "doc/glia/library/collections/blockers.tsv"
+  },
+  "baseline_sha256": {
+    "doc/glia/library/README.md": "cfc585bee9f679c5c6e56efc389eff2c9b03f7f04c7bce83066e4a3123f33b2e",
+    "doc/glia/library/cases.tsv": "2f1ee3ed020411196e6e5738a994a9c155bf4cdec80b1453b3db4630859507bc",
+    "doc/glia/library/gates.tsv": "a0cbb3e68873bf33fcb136ec05ca756d9c2a2ed3d2e275864746ae66d4bbf509",
+    "doc/glia/library/inventory.tsv": "edc224288ae1f44e88131ce24cbb860dcb447180008cf7893e880ffe12e39b06",
+    "doc/glia/library/manifest.json": "447edf79eed5bd392ca34042ee15dcfa5b3085153096dff869d5eaa3e8ec68b9",
+    "doc/glia/library/validate.py": "0323491ab9b6b44b918f20fa72b4c1e2aa03f2abd8a7dac3ac6c9ee9c281a861",
+    "glia/frontend/tests/fixtures/ordinary.prelude": "41062be3cb0dcbb5b34a8e2a0126a2a4f64d85545421a297d5d40d939ed89d4b",
+    "glia/frontend/tests/fixtures/ordinary-shadow.prelude": "27dee28d28b61223ab920f46cb18c16a9d87e23bc246a12ef9e4f1f9862462ff",
+    "glia/frontend/tests/fixtures/ordinary.tsv": "03cad0b06cfde772999a4ff1db158d61fac3958ac1360e2cc92c8a19955862b4",
+    "glia/frontend/tests/fixtures/ordinary_cases.rs": "73ee414efb171e6695424068f5eeb2d9cea4b9bfefaa46cc758b87e8886b8628",
+    "glia/frontend/tests/fixtures/ordinary_checks.rs": "b7163f5f4aff9f4fc6a0a515ef8cd579b271c7465a40e023fa7380e06ec2dae9"
+  },
+  "baseline_programs": {
+    "count": 54,
+    "sha256": "240481eb9d78b4f9303c1549a40503ca669a31d60b243b1fd1fb8c86ecb78bea"
+  }
+}
