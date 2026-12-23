@@ -527,3 +527,70 @@ fn a_forgotten_guard_cannot_expose_tentative_graph_state() {
 mod qualification;
 
 mod names;
+
+#[test]
+fn branching_across_submissions_preserves_captures_and_tentative_refinements() {
+    for planning in [Planning::Guarded, Planning::Full] {
+        let mut s = State {
+            planning,
+            ..State::default()
+        };
+        let home = bind(&mut s, r#"let home = "/""#);
+        let parsed = parse_phrase("let links p = if p == home then 5 else 0").unwrap();
+        let mut work = 10000;
+        let ready = s
+            .prepare(&parsed, 2, &mut work, |v, w| {
+                let Phrase::Definition(def) = v.parsed.root() else {
+                    panic!()
+                };
+                let Expression::If(test, _, _) = def.body.kind() else {
+                    panic!()
+                };
+                let Expression::Compare(_, _, path) = test.kind() else {
+                    panic!()
+                };
+                assert_eq!(reference(v, path), home);
+                assert_eq!(v.published(home, w)?.unwrap().value, &1);
+                assert_eq!(
+                    v.graph.resolve(v.fact(test).unwrap().judgment.ty, w)?.1,
+                    Shape::Bool
+                );
+                assert_eq!(
+                    v.effect(test).unwrap().row(),
+                    v.fact(test).unwrap().judgment.evaluation
+                );
+                Ok::<_, Error>(v.fact(path).unwrap().reference.unwrap())
+            })
+            .unwrap();
+        let (captured, started) = ready.begin_evaluation();
+        started.publish(2).unwrap();
+        bind(&mut s, "let home = true");
+        assert_eq!(s.graph.instance(captured).unwrap().binding, home);
+        assert_eq!(
+            submit(&mut s, "links home"),
+            Err(Rejected::Check(Failure::Mismatch {
+                site: Origin {
+                    source: 4,
+                    span: 6..10
+                },
+                expected: Constructor::String,
+                actual: Constructor::Bool,
+            }))
+        );
+        assert_eq!(submit(&mut s, r#"links "/" > 0"#).unwrap().1, Shape::Bool);
+
+        bind(&mut s, "let keep ignored x = x");
+        bind(&mut s, "let id = keep ()");
+        assert!(matches!(
+            submit(&mut s, "if id true then 1 else ()"),
+            Err(Rejected::Check(Failure::Mismatch { .. }))
+        ));
+        let p = parse_phrase("if id true then 1 else 0").unwrap();
+        drop(s.prepare(&p, 9, &mut work, |_, _| Ok::<_, ()>(())).unwrap());
+        assert_eq!(submit(&mut s, "id 3").unwrap().1, Shape::I32);
+        assert!(matches!(
+            submit(&mut s, "id false"),
+            Err(Rejected::Check(Failure::Mismatch { .. }))
+        ));
+    }
+}

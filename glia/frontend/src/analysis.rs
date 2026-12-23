@@ -7,6 +7,8 @@ use crate::types::{
 use crate::{parse_file, DiagnosticKind, Expr, Expression, File, Span};
 
 mod arithmetic;
+#[cfg(test)]
+mod branching_tests;
 mod check;
 mod operations;
 mod ordinary;
@@ -310,6 +312,11 @@ impl<'s> Analysis<'s> {
     /// A surrounding group has no construction of its own.
     pub fn pair<'a>(&'a self, expr: Expr<'a>) -> Option<PairConstruction<'a>> {
         self.tables.pair(expr, self.fact(expr)?)
+    }
+
+    /// Exact occurrence, even if a join reused a child's physical row.
+    pub fn effect(&self, expr: Expr<'_>) -> Option<JoinOperand> {
+        self.fact(expr).map(|fact| fact.effect)
     }
 
     /// Reject expressions borrowed from another parse, even at identical spans.

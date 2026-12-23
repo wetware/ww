@@ -12,8 +12,15 @@ impl Token<'_> {
         self.value.starts_with(|c: char| c.is_ascii_digit())
     }
 
+    pub fn branch_keyword(&self) -> bool {
+        matches!(self.value, "if" | "then" | "else" | "true" | "false")
+    }
+
     pub fn starts_atom(&self) -> bool {
-        self.identifier() || self.decimal() || self.value.starts_with('"') || self.value == "("
+        (self.identifier() && !matches!(self.value, "if" | "then" | "else"))
+            || self.decimal()
+            || self.value.starts_with('"')
+            || self.value == "("
     }
 }
 
@@ -51,6 +58,7 @@ pub(crate) fn next(source: &str, offset: usize) -> Token<'_> {
             }
             end
         }
+        Some('=' | '!' | '<' | '>') if tail.as_bytes().get(1) == Some(&b'=') => 2,
         Some(':') if tail.starts_with("::") => 2,
         Some('-') if tail.starts_with("->") => 2,
         Some('!')

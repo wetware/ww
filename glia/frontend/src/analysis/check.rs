@@ -36,6 +36,10 @@ enum Rhs<'f> {
 enum Task<'f> {
     Eval(Expr<'f>, Scope, Position),
     Group(Expr<'f>, Expr<'f>),
+    Condition(Expr<'f>),
+    Branches(Expr<'f>),
+    CompareLeft(Expr<'f>),
+    CompareRight(Expr<'f>),
     Pair(Expr<'f>),
     Apply(Expr<'f>, usize),
     Arithmetic(Expr<'f>),
@@ -533,6 +537,22 @@ impl<'f> Checker<'_, 'f, '_> {
             Task::Eval(expr, scope, position) => {
                 *self.span = expr.span();
                 let fact = match expr.kind() {
+                    Expression::Bool(_) => {
+                        Fact::new(scope, self.tx.alloc(Shape::Bool)?, self.empty)
+                    }
+                    Expression::If(condition, _, _) => {
+                        push(&mut self.tasks, Task::Condition(expr))?;
+                        push(
+                            &mut self.tasks,
+                            Task::Eval(condition, scope, Position::Ordinary),
+                        )?;
+                        return Ok(());
+                    }
+                    Expression::Compare(left, _, _) => {
+                        push(&mut self.tasks, Task::CompareLeft(expr))?;
+                        push(&mut self.tasks, Task::Eval(left, scope, Position::Ordinary))?;
+                        return Ok(());
+                    }
                     Expression::Unit => Fact::new(scope, self.tx.alloc(Shape::Unit)?, self.empty),
                     Expression::String(_) => {
                         self.tx.charge(expr.span().len())?;
@@ -622,7 +642,7 @@ impl<'f> Checker<'_, 'f, '_> {
                         return self.define(def, scope, Some((expr, tail)))
                     }
                 };
-                // Only unit, integer literals and resolved names finish here.
+                // Only literals and resolved names finish here.
                 let mut atom = self.leaf(expr, fact, position)?;
                 atom.detail = Detail::Atom;
                 (expr, atom)
@@ -636,6 +656,75 @@ impl<'f> Checker<'_, 'f, '_> {
                     group.detail = child.detail;
                 }
                 (expr, group)
+            }
+            Task::Condition(expr) => {
+                let Expression::If(condition, yes, no) = expr.kind() else {
+                    unreachable!()
+                };
+                let boolean = self.tx.alloc(Shape::Bool)?;
+                let scope = self.operand(condition, boolean)?.scope;
+                // Both arms start in the incoming scope. Check even a statically
+                // unselected arm for type errors and explicit purity obligations.
+                push(&mut self.tasks, Task::Branches(expr))?;
+                push(&mut self.tasks, Task::Eval(no, scope, Position::Ordinary))?;
+                push(&mut self.tasks, Task::Eval(yes, scope, Position::Ordinary))?;
+                return Ok(());
+            }
+            Task::Branches(expr) => {
+                let Expression::If(condition, yes, no) = expr.kind() else {
+                    unreachable!()
+                };
+                let c = self.fact(condition);
+                let t = self.fact(yes);
+                let f = self.operand(no, t.judgment.ty)?;
+                *self.span = expr.span();
+                // Static may-effects in source order. The two arms are alternatives.
+                let prefix = self.join(
+                    c.effect,
+                    t.effect,
+                    self.origin(expr.span().start..yes.span().end),
+                )?;
+                let effect = self.join(prefix, f.effect, self.origin(expr.span()))?;
+                (expr, Fact::new(c.scope, t.judgment.ty, effect))
+            }
+            Task::CompareLeft(expr) => {
+                let Expression::Compare(left, op, right) = expr.kind() else {
+                    unreachable!()
+                };
+                if !op.value.is_equality() {
+                    let integer = self.tx.alloc(Shape::I32)?;
+                    self.operand(left, integer)?;
+                }
+                let scope = self.fact(left).scope;
+                push(&mut self.tasks, Task::CompareRight(expr))?;
+                push(
+                    &mut self.tasks,
+                    Task::Eval(right, scope, Position::Ordinary),
+                )?;
+                return Ok(());
+            }
+            Task::CompareRight(expr) => {
+                let Expression::Compare(left, op, right) = expr.kind() else {
+                    unreachable!()
+                };
+                let x = self.fact(left);
+                if op.value.is_equality() {
+                    // Let either operand supply the scalar type. Do not equate
+                    // latent rows of functions or default two unknown operands.
+                    *self.span = op.span;
+                    let mut shape = self.tx.resolve(x.judgment.ty)?.1;
+                    if shape == Shape::Variable {
+                        shape = self.tx.resolve(self.fact(right).judgment.ty)?.1;
+                    }
+                    if !matches!(shape, Shape::I32 | Shape::String) {
+                        return Err(Problem::Unsupported);
+                    }
+                }
+                let y = self.operand(right, x.judgment.ty)?;
+                *self.span = expr.span();
+                let ty = self.tx.alloc(Shape::Bool)?;
+                let effect = self.join(x.effect, y.effect, self.origin(expr.span()))?;
+                (expr, Fact::new(x.scope, ty, effect))
             }
             Task::Pair(expr) => {
                 let Expression::Pair(left, right) = expr.kind() else {
@@ -680,12 +769,12 @@ impl<'f> Checker<'_, 'f, '_> {
                 match expr.kind() {
                     Expression::Negate(signs, child) => {
                         self.tx.charge(signs.len())?;
-                        let x = self.integer_operand(child, ty)?;
+                        let x = self.operand(child, ty)?;
                         (expr, Fact::new(x.scope, ty, x.effect))
                     }
                     Expression::Infix(first, terms) => {
                         // Check the left operand before visiting even the first RHS.
-                        let x = self.integer_operand(first, ty)?;
+                        let x = self.operand(first, ty)?;
                         let count = terms.iter().len();
                         self.tx.charge(count)?;
                         // Child expressions can append their own joins. Reserve the
@@ -725,7 +814,7 @@ impl<'f> Checker<'_, 'f, '_> {
                     unreachable!()
                 };
                 let (_, right) = terms.get(index).unwrap();
-                let x = self.integer_operand(right, ty)?;
+                let x = self.operand(right, ty)?;
                 *self.span = expr.span().start..right.span().end;
                 let effect = self.join(effect, x.effect, self.origin(self.span.clone()))?;
                 let JoinSource::Join { index: join, .. } = effect.source() else {
@@ -783,7 +872,7 @@ impl<'f> Checker<'_, 'f, '_> {
         Ok(())
     }
 
-    fn integer_operand(&mut self, expr: Expr<'_>, ty: Ty) -> Result<Fact> {
+    fn operand(&mut self, expr: Expr<'_>, ty: Ty) -> Result<Fact> {
         let fact = self.fact(expr);
         *self.span = expr.span();
         self.tx

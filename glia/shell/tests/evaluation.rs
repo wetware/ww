@@ -584,3 +584,15 @@ fn a_failed_completion_frame_after_publication_invalidates_the_owner() {
         Err(Fault::Protocol)
     );
 }
+
+#[test]
+fn bool_mismatch_preserves_scalar_bindings() {
+    let mut d = Driver::new();
+    d.succeeds("let double x = x * 2", Scalar::Function);
+    assert_eq!(d.run("double true").outcome, Outcome::Rejected);
+    assert_eq!(
+        d.client.take_display().unwrap().text,
+        "revision 2, bytes 7..11: expected i32, found bool"
+    );
+    d.succeeds("double 21", Scalar::I32(42));
+}

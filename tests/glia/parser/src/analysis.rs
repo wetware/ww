@@ -98,6 +98,25 @@ pub fn run(src: &str, mode: u8) -> Sample {
     let verdict = match result {
         Ok(analysis) => {
             let verdict = match case {
+                Some("links") => {
+                    let graph = analysis.graph();
+                    let (links, binding) = analysis.definitions().next().unwrap();
+                    let ty = graph.initializer(binding.id).unwrap().0.ty;
+                    let (input, output) = pure_arrow(graph, ty, &mut work);
+                    assert_eq!(graph.resolve(input, &mut work).unwrap().1, Shape::String);
+                    assert_eq!(graph.resolve(output, &mut work).unwrap().1, Shape::I32);
+                    let mut expr = links.body;
+                    for _ in 0..3 {
+                        let Expression::If(test, _, next) = expr.kind() else {
+                            panic!()
+                        };
+                        let ty = analysis.fact(test).unwrap().judgment.ty;
+                        assert_eq!(graph.resolve(ty, &mut work).unwrap().1, Shape::Bool);
+                        expr = next;
+                    }
+                    assert!(matches!(expr.kind(), Expression::Integer(0)));
+                    "checked"
+                }
                 Some(name) if name.starts_with("ordinary-") => {
                     ordinary_checks::success(&analysis, name[9..].trim_end());
                     "checked"

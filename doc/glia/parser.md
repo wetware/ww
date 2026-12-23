@@ -66,8 +66,12 @@ The [table regression test](../../glia/frontend/tests/lr_bound.rs) checks
 all actions, including EOF, against the unmodified generator's simulated
 reductions. Popping k symbols and pushing one changes length by 1−k.
 Every zero-pop reduction must shift the same lookahead immediately or
-accept at EOF. The main table has 76 states and 19 terminals, with 15
+accept at EOF. The main table has 94 states and 31 terminals, with 19
 such actions. The prelude has 32 states and 12 terminals, with two.
+The branching grammar fits the existing 32-terminal bound. On wasm32
+the file and phrase LR triples still occupy 36 bytes and an expression
+occupies 28 bytes. A comparison stores the operator's byte offset and
+kind. Its fixed ASCII spelling supplies the length.
 The test rejects recovery, unknown table forms and nonconstant gotos for
 these actions. Only tests read private output. On upgrades recheck that
 simulation and actual reductions use the same production lengths, the
