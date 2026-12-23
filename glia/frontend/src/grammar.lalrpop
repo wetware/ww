@@ -38,6 +38,7 @@ extern {
         "*" => Token::Symbol("*"),
         "->" => Token::Symbol("->"),
         "::" => Token::Symbol("::"),
+        "|" => Token::Symbol("|"),
         "_" => Token::Symbol("_"),
     }
 }
@@ -80,6 +81,11 @@ Expr: ExprId = {
         arena.push(l..arena[body].span.end, Node::Func(params, body)).map_err(Into::into),
     <l:@L> "if" <c:Expr> "then" <t:Expr> "else" <f:Expr> =>?
         arena.push(l..arena[f].span.end, Node::If(c, t, f)).map_err(Into::into),
+    <x:CompareExpr> <rest:List<(Pipe CompareExpr)>> =>?
+        parser::pipeline(arena, x, rest).map_err(Into::into),
+};
+Pipe: Span = <l:@L> "|" <r:@R> => l..r;
+CompareExpr: ExprId = {
     Sum,
     <x:Sum> <at:@L> <op:Compare> <y:Sum> =>?
         arena.push(arena[x].span.start..arena[y].span.end, Node::Compare(x, op, at, y)).map_err(Into::into),
