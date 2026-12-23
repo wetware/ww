@@ -52,8 +52,29 @@ enum Probe {
 async fn execute(runtime: authority::system_capnp::runtime::Client, pin: PeerId) -> Result<()> {
     let wasm = wat::parse_str(include_str!("../fixtures/counted-start-component.wat"))?;
     let mut load = runtime.load_request();
-    load.get().set_wasm(&wasm);
-    let executor = load.send().promise.await?.get()?.get_executor()?;
+    load.get().init_executable().set_bytecode(&wasm);
+    let executor = cell::executable::loaded_bytecode(&wasm, load.send().promise.await?.get()?)?;
+    // The same authenticated grant can ask the Host to retrieve immutable content.
+    // The source CID from Kubo and the canonical bytecode identity are distinct.
+    let (kubo, _) = require_kubo().await;
+    let source: cid::Cid = ww::ipfs::HttpClient::new(format!("http://{kubo}"))
+        .add_bytes(&wasm)
+        .await?
+        .parse()?;
+    let mut fetch = runtime.load_request();
+    fetch
+        .get()
+        .init_executable()
+        .init_cid()
+        .set_bytes(&source.to_bytes());
+    let reply = fetch.send().promise.await?;
+    let cell::executable::LoadOutcome::Loaded { bytecode_cid, .. } =
+        cell::executable::Executable::Cid(source).read_outcome(reply.get()?)?
+    else {
+        bail!("expected the owner Runtime to load the selected component");
+    };
+    ensure!(bytecode_cid == cell::routing_key::derive(&wasm));
+
     let mut limits = executor.with_limits_request();
     limits.get().init_lifetime().set_restrict_to(1_000_000);
     let restricted = limits.send().promise.await?.get()?.get_executor()?;

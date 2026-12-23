@@ -175,7 +175,7 @@ async fn aborted_and_stale_attempts_never_load_or_reopen() {
     let grant = runtime(&offer).await.unwrap();
     let try_load = || {
         let mut req = grant.load_request();
-        req.get().set_wasm(&bytes);
+        req.get().init_executable().set_bytecode(&bytes);
         req.send().promise
     };
     assert!(
@@ -243,7 +243,7 @@ async fn retirement_during_compilation_rejects_load_and_image_spawn() {
                         assert!(first.is_err() && second.is_err());
                     } else {
                         let mut request = general.load_request();
-                        request.get().set_wasm(&bytes);
+                        request.get().init_executable().set_bytecode(&bytes);
                         assert!(request.send().promise.await.is_err());
                     }
                 };
@@ -302,7 +302,7 @@ async fn pipelined_calls_fail_while_pending_and_resolved_grants_work_after_commi
 
             let general = offer.runtime_request().send();
             let mut req = general.pipeline.get_runtime().load_request();
-            req.get().set_wasm(&bytes);
+            req.get().init_executable().set_bytecode(&bytes);
             let loaded = req.send();
             let mut dependent = loaded.pipeline.get_executor().spawn_request();
             dependent.get().set_membrane(child.clone());

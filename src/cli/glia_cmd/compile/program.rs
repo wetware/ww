@@ -108,8 +108,8 @@ fn denied() -> capnp::Error {
 
 async fn load(loader: &runtime::Client, bytes: &[u8]) -> Result<executor::Client> {
     let mut request = loader.load_request();
-    request.get().set_wasm(bytes);
-    Ok(request.send().promise.await?.get()?.get_executor()?)
+    request.get().init_executable().set_bytecode(bytes);
+    cell::executable::loaded_bytecode(bytes, request.send().promise.await?.get()?)
 }
 
 impl executor::Server for Command {

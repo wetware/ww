@@ -186,6 +186,17 @@ mod tests {
             mut results: system_capnp::runtime::LoadResults,
         ) -> Promise<(), capnp::Error> {
             self.calls.set(self.calls.get() + 1);
+            // CIDv1/raw/BLAKE3-256 of the test's empty Wasm component.
+            let cid = hex::decode(
+                "01551e2048d3a2e8a9b0cde6293ba7f68824a97d069d096f44335a9e86aee55238dcdcb8",
+            )
+            .unwrap();
+            results
+                .get()
+                .init_outcome()
+                .init_loaded()
+                .init_bytecode_cid()
+                .set_bytes(&cid);
             results
                 .get()
                 .set_executor(capnp_rpc::new_client(ExecutorStub));
@@ -199,9 +210,16 @@ mod tests {
 
     async fn load_executor(runtime: &system_capnp::runtime::Client) {
         let mut request = runtime.load_request();
-        request.get().set_wasm(b"\0asm\x01\0\0\0");
+        request
+            .get()
+            .init_executable()
+            .set_bytecode(b"\0asm\x0d\0\x01\0");
         let response = request.send().promise.await.expect("load RPC");
         let results = response.get().expect("load results");
+        assert!(matches!(
+            results.get_outcome().unwrap().which().unwrap(),
+            system_capnp::load_outcome::Loaded(_)
+        ));
         assert!(results.has_executor(), "load must return an Executor");
         results.get_executor().expect("executor capability");
     }
@@ -491,7 +509,12 @@ mod tests {
         let runtime: system_capnp::runtime::Client = capnp_rpc::new_client(PendingRuntime {
             calls: calls.clone(),
         });
-        let response = runtime.load_request().send();
+        let mut request = runtime.load_request();
+        request
+            .get()
+            .init_executable()
+            .set_bytecode(b"\0asm\x0d\0\x01\0");
+        let response = request.send();
         let executor = response.pipeline.get_executor();
         let _response_promise = response.promise;
         let when_resolved_calls = Rc::new(Cell::new(0));
@@ -536,7 +559,12 @@ mod tests {
     #[test]
     fn broken_pipelined_capability_remains_broken() {
         let runtime: system_capnp::runtime::Client = capnp_rpc::new_client(RejectingRuntime);
-        let response = runtime.load_request().send();
+        let mut request = runtime.load_request();
+        request
+            .get()
+            .init_executable()
+            .set_bytecode(b"\0asm\x0d\0\x01\0");
+        let response = request.send();
         let executor = response.pipeline.get_executor();
         let local = tokio::task::LocalSet::new();
         local.block_on(&tokio::runtime::Runtime::new().unwrap(), async move {

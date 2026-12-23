@@ -29,10 +29,19 @@ impl runtime::Server for Backend {
         p: runtime::LoadParams,
         mut r: runtime::LoadResults,
     ) -> capnp::Result<()> {
-        assert_eq!(p.get()?.get_wasm()?, ARTIFACT);
+        let ww::system_capnp::executable::Bytecode(bytes) = p.get()?.get_executable()?.which()?
+        else {
+            return Err(denied());
+        };
+        assert_eq!(bytes?, ARTIFACT);
         self.0.loads.set(self.0.loads.get() + 1);
         self.0.loading.notify_one();
         self.0.loaded.notified().await;
+        r.get()
+            .init_outcome()
+            .init_loaded()
+            .init_bytecode_cid()
+            .set_bytes(&cell::routing_key::derive(ARTIFACT).to_bytes());
         r.get()
             .set_executor(capnp_rpc::new_client(self.as_ref().clone()));
         Ok(())

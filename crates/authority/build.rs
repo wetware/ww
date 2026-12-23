@@ -1,7 +1,7 @@
-use std::path::PathBuf;
+use std::path::Path;
 
 fn main() {
-    let capnp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../capnp");
+    let capnp_dir = Path::new("../../capnp");
 
     capnpc::CompilerCommand::new()
         .src_prefix("../../")
