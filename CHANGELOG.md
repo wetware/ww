@@ -487,6 +487,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Reserve one pending stream and two live VAT permits for the Host-controlled
+  user Terminal within the existing limits. With a two-permit ceiling, reserve
+  one live permit. An authenticated generation requires at least two permits.
+  Keep raw VAT permits charged through RPC driver teardown
+  ([#1204](https://github.com/wetware/ww/issues/1204)).
+
 - Bound pending inbound application streams per registration and Host.
   At capacity, shorter queues can claim space from longer queues. Expire
   stalled streams and discard work when a listener retires. Report
