@@ -10,6 +10,7 @@ pub use super::specialize::{Failure as SpecializationFailure, Limits as Speciali
 pub use super::Failure as IrFailure;
 
 mod read;
+mod strings;
 mod write;
 use write::{Fold, Phase};
 
@@ -85,6 +86,7 @@ struct Emitter<'a> {
     limits: Limits,
     locals: Vec<Option<Local>>,
     text: String,
+    literal_cursor: usize,
 }
 
 fn charge(work: &mut u32, cost: usize) -> Result<()> {
@@ -108,6 +110,7 @@ struct Requirements {
     read: bool,
     write: bool,
     entry_io: bool,
+    literal_bytes: usize,
 }
 
 impl Requirements {
@@ -163,7 +166,9 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
                     regions = regions.checked_sub(1).ok_or(invalid)?;
                     (Some(ValueKind::Scalar(Unit)), 1)
                 }
-                ByteAction::ReadOrFail(_) | ByteAction::WriteOrFail(_) => {
+                ByteAction::ReadOrFail(_)
+                | ByteAction::WriteOrFail(_)
+                | ByteAction::WriteStringOrFail { .. } => {
                     if entry.ops.contains(&i) {
                         need.entry_io = true;
                     } else if !plan.init.contains(&i) {
@@ -173,6 +178,12 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
                     if matches!(op, ByteAction::ReadOrFail(_)) {
                         need.read = true;
                         (Some(ValueKind::OptionByte), 9)
+                    } else if let ByteAction::WriteStringOrFail { literal, .. } = op {
+                        need.write = true;
+                        let len = strings::literal(plan, literal, i)?.len();
+                        need.literal_bytes =
+                            need.literal_bytes.checked_add(len).ok_or(OutputLimit)?;
+                        (Some(ValueKind::Scalar(Unit)), 7)
                     } else {
                         need.write = true;
                         (Some(ValueKind::Scalar(Unit)), 11)
@@ -297,6 +308,7 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         limits,
         locals,
         text: String::new(),
+        literal_cursor: strings::START,
     };
     e.put("(module\n")?;
     if need.write {
@@ -306,7 +318,7 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         e.put(read::IMPORT)?;
     }
     if need.read || need.write {
-        e.put(write::MEMORY)?;
+        e.memory(plan, need.literal_bytes)?;
     }
     if need.read {
         charge(e.work, 1)?;
@@ -333,6 +345,9 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         return Err(InvalidPlan { action: next });
     }
     e.function(plan, count, &mut suspended, &mut folds, &need)?;
+    if e.literal_cursor - strings::START != need.literal_bytes {
+        return Err(InvalidPlan { action: next });
+    }
     e.put(")\n")?;
     Ok(e.text)
 }
@@ -365,12 +380,16 @@ impl Emitter<'_> {
     }
 
     fn instruction(&mut self, op: &str, value: i64) -> Result<()> {
+        self.number(op, value, "\n")
+    }
+
+    fn number(&mut self, op: &str, value: i64, suffix: &str) -> Result<()> {
         self.put(op)?;
-        // Even i64::MIN fits with its sign and a trailing newline.
-        const WIDTH: usize = 21;
+        // Even i64::MIN fits with its sign and the longest static suffix.
+        const WIDTH: usize = 24;
         let mut buf = [0; WIDTH];
         let mut dst = &mut buf[..];
-        writeln!(dst, "{value}").expect("bounded decimal operand");
+        write!(dst, "{value}{suffix}").expect("bounded decimal operand");
         let len = WIDTH - dst.len();
         self.put(std::str::from_utf8(&buf[..len]).unwrap())
     }
