@@ -4,6 +4,7 @@ use std::fs;
 use wasmtime::{Caller, Engine, Func, Instance, Memory, Module, Store};
 
 const BINDINGS: &str = fixture!("emission/string-bindings");
+const CALLS: &str = fixture!("emission/string-calls");
 const HELLO: &str = fixture!("emission/hello-world");
 const IMPORTS: &[&str] = &["wasi:cli/types@0.3.0", "wasi:cli/stdout@0.3.0"];
 
@@ -44,6 +45,7 @@ async fn case(p: &Pipeline<'_>, source: &str, expected: &[&[u8]]) -> Vec<u8> {
     let artifact = match source {
         HELLO => Some("hello-world"),
         BINDINGS => Some("string-bindings"),
+        CALLS => Some("string-calls"),
         _ => None,
     };
     let (load, execute, out) = p.capture_command(&component, artifact).await;
@@ -108,6 +110,56 @@ pub(super) async fn test(p: &Pipeline<'_>) {
         let obs = check(p.pool.runtime_engine(), &bound, Outcome::Failure, mode).await;
         assert_eq!(obs.bytes, prefix);
     }
+    let calls = case(p, CALLS, &[b"prefix", b"/about", b"/docs"]).await;
+    for (mode, prefix) in [
+        (FailTransfer(1), &b""[..]),
+        (FailCompletion(2), &b"prefix/about"[..]),
+        (FailTransfer(3), &b"prefix/about"[..]),
+        (FailCompletion(3), &b"prefix/about/docs"[..]),
+    ] {
+        let obs = check(p.pool.runtime_engine(), &calls, Outcome::Failure, mode).await;
+        assert_eq!(obs.bytes, prefix);
+    }
+    case(
+        p,
+        r#"let id x = x
+        let main () =
+          let empty = id "" in
+          let text = id "λé" in
+          let _ = perform IO::write_string empty in
+          perform IO::write_string text"#,
+        &[b"", "λe\u{301}".as_bytes()],
+    )
+    .await;
+    case(
+        p,
+        r#"let id x = x
+        let main () =
+          let name = id "outer" in
+          let first = id name in
+          let name = id "inner" in
+          let _ = perform IO::write_string first in
+          perform IO::write_string name"#,
+        &[b"outer", b"inner"],
+    )
+    .await;
+    let pure_source = r#"let id x = x let main () = let _ = id "silent" in ()"#;
+    let pure = p.production.build("source", pure_source.as_bytes()).await;
+    let (_, _, out) = p.capture_command(&pure, None).await;
+    assert!(out.is_empty());
+    let sample = p.frontend.run(pure_source.as_bytes()).await;
+    let pure_text = sample.output.unwrap();
+    assert_eq!(pure_text, compile(pure_source));
+    let (pure_core, _) = p.verify_imports(&pure_text, &pure, &[]).await;
+    let module = Module::from_binary(&p.engine, &pure_core).unwrap();
+    assert_eq!(module.imports().count(), 0);
+    let mut store = Store::new(&p.engine, ());
+    store.set_fuel(10_000_000).unwrap();
+    let instance = Instance::new(&mut store, &module, &[]).unwrap();
+    let main = instance
+        .get_typed_func::<(), i32>(&mut store, "glia_main_v2")
+        .unwrap();
+    assert_eq!(main.call(&mut store, ()).unwrap(), 0);
     case(
         p,
         r#"let main () =
@@ -230,10 +282,6 @@ pub(super) async fn test(p: &Pipeline<'_>) {
         (
             r#"let main () !pure = perform IO::write_string """#,
             "check Conflict",
-        ),
-        (
-            r#"let id x = x let main () = perform IO::write_string (id "x")"#,
-            "specialization Unsupported",
         ),
         (
             r#"let name = "x" let main () = perform IO::write_string name"#,

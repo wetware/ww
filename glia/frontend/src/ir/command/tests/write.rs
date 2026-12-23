@@ -402,29 +402,166 @@ fn unused_strings_require_no_output_or_memory_import() {
     assert!(!text.contains("import") && !text.contains("silent"));
 }
 
+const STRING_CALLS: &str = r#"
+let id x = x
+let via x = let saved = id x in saved
+let route () = "/docs"
+let main () =
+  let a = via (let _ = perform IO::write_string "prefix" in "/about") in
+  let b = via (route ()) in
+  let _ = perform IO::write_string a in
+  perform IO::write_string b
+"#;
+
 #[test]
-fn unsupported_string_calls_stop_before_emission_even_when_discarded() {
-    for source in [
-        r#"let id x = x let main () = perform IO::write_string (id "x")"#,
-        r#"let id x = x let main () = let _ = id "x" in ()"#,
-        r#"let id x = x let _ = id "x" let main () = ()"#,
+fn string_calls_share_code_and_emit_ordered_ranges_and_results() {
+    let mut baseline = None;
+    for planner in [Full, Guarded] {
+        let mut work = u32::MAX;
+        let a = check(STRING_CALLS, planner, &mut work);
+        let ir = Program::build(&a, &mut work).unwrap();
+        let p = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
+        assert!(p.text_calls);
+        assert_eq!(p.bodies.len(), 4);
+        let need = requirements(&p, &mut 65536).unwrap();
+        assert!(need.write && need.entry_io && !need.read);
+        assert_eq!(need.literal_bytes, 17);
+        let before = work;
+        let text = emit(&p, &mut work, LIMITS).unwrap();
+        let cost = before - work;
+        assert_eq!(baseline.get_or_insert_with(|| text.clone()), &text);
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("    ")).count(),
+            need.instructions
+        );
+        assert!(text.contains("(param i32 i32)"));
+        assert!(text.contains("(result i32 i32)"));
+        assert_eq!(text.lines().filter(|l| l.starts_with("  (func")).count(), 5);
+        assert_eq!(text.matches("    call 0\n").count(), 3);
+        let data = text.split("(data (i32.const 4128) \"").nth(1).unwrap();
+        assert!(data.contains("prefix") && data.contains("/about") && data.contains("/docs"));
+        let exact = Limits {
+            functions: p.bodies.len() + 1 + need.first_body(),
+            locals: 4,
+            operations: p.ops.len(),
+            scratch_bytes: scratch_bytes(a.bindings())
+                + need.folds * size_of::<Fold>()
+                + need.suspended * size_of::<&Step>(),
+            output_bytes: text.len(),
+        };
+        assert_eq!(emit(&p, &mut { cost }, exact).unwrap(), text);
+        for (limits, failure) in [
+            (
+                Limits {
+                    functions: exact.functions - 1,
+                    ..exact
+                },
+                FunctionLimit,
+            ),
+            (
+                Limits {
+                    locals: exact.locals - 1,
+                    ..exact
+                },
+                LocalLimit,
+            ),
+            (
+                Limits {
+                    operations: exact.operations - 1,
+                    ..exact
+                },
+                OperationLimit,
+            ),
+            (
+                Limits {
+                    scratch_bytes: exact.scratch_bytes - 1,
+                    ..exact
+                },
+                ScratchLimit,
+            ),
+            (
+                Limits {
+                    output_bytes: exact.output_bytes - 1,
+                    ..exact
+                },
+                OutputLimit,
+            ),
+        ] {
+            assert_eq!(emit(&p, &mut { cost }, limits), Err(failure));
+        }
+        let baseline = trial(&p, &text, cost, 0);
+        assert_eq!(baseline.0, Ok(()));
+        assert_eq!(trial(&p, &text, cost - 1, 0).0, Err(WorkLimit));
+        for fail in 1..=baseline.2 {
+            assert_eq!(trial(&p, &text, cost, fail).0, Err(Allocation));
+            assert_eq!(trial(&p, &text, cost, 0), baseline);
+        }
+        eprintln!(
+            "string-calls {planner:?} bodies={} ops={} emit={cost} wat={} {need:?}",
+            p.bodies.len(),
+            p.ops.len(),
+            text.len()
+        );
+    }
+}
+
+#[test]
+fn pure_string_calls_need_no_io_import_and_handle_empty_values() {
+    for (source, bytes) in [
+        (r#"let id x = x let main () = let _ = id "silent" in ()"#, 6),
+        (
+            r#"let route () = "" let main () = let _ = route () in ()"#,
+            0,
+        ),
+        (
+            r#"let id x = x let main () = let _ = id "λé" in ()"#,
+            "λe\u{301}".len(),
+        ),
     ] {
         for planner in [Full, Guarded] {
-            let a = check(source, planner, &mut 4096);
-            let error = core_wat(
-                &a,
-                &mut 4096,
-                SpecializationLimits::default(),
-                Limits {
-                    output_bytes: 0,
-                    ..LIMITS
-                },
-            )
-            .unwrap_err();
-            let Failure::Specialization(SpecializationFailure::Unsupported(origin)) = error else {
-                panic!("{error:?}")
-            };
-            assert_eq!(&source[origin.span], r#"id "x""#);
+            let mut work = 4096;
+            let a = check(source, planner, &mut work);
+            let ir = Program::build(&a, &mut work).unwrap();
+            let p = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
+            let need = requirements(&p, &mut 4096).unwrap();
+            assert_eq!(need.literal_bytes, bytes);
+            assert!(!need.write && !need.read);
+            let text = emit(&p, &mut work, LIMITS).unwrap();
+            assert!(!text.contains("import"));
+            assert!(!text.contains("(memory "));
+            assert_eq!(
+                text.lines().filter(|l| l.starts_with("    ")).count(),
+                need.instructions
+            );
         }
+    }
+}
+
+#[test]
+fn string_calls_keep_shadowed_bindings_and_distinct_instances() {
+    let source = r#"let id x = x
+        let main () =
+          let name = id "outer" in
+          let first = id name in
+          let name = id "inner" in
+          let _ = perform IO::write_string first in
+          perform IO::write_string name"#;
+    let mut baseline = None;
+    for planner in [Full, Guarded] {
+        let mut work = 64_000;
+        let a = check(source, planner, &mut work);
+        let ir = Program::build(&a, &mut work).unwrap();
+        let p = Plan::build(&ir, &mut work, SpecializationLimits::default()).unwrap();
+        let text = emit(&p, &mut work, LIMITS).unwrap();
+        assert_eq!(baseline.get_or_insert_with(|| text.clone()), &text);
+        assert_eq!(p.bodies.len(), 2);
+        assert_eq!(p.bodies[0].key.argument, Scalar::Unit);
+        assert_eq!(p.bodies[1].key.argument, Scalar::Text);
+        assert_eq!(p.bodies[1].key.result, Scalar::Text);
+        assert_eq!(
+            text.matches("(func (param i32 i32) (result i32 i32)")
+                .count(),
+            1
+        );
     }
 }

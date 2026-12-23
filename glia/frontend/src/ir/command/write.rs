@@ -161,12 +161,15 @@ impl Emitter<'_> {
                 else {
                     return Err(invalid());
                 };
-                let Storage::Text { start, len } = self.string_value(plan, *scope, argument, i)?
-                else {
-                    return Err(invalid());
-                };
-                self.instruction("    i32.const ", start.into())?;
-                self.instruction("    i32.const ", len.into())?;
+                if !self.text_machine {
+                    let Storage::Text { start, len } =
+                        self.string_value(plan, *scope, argument, i)?
+                    else {
+                        return Err(invalid());
+                    };
+                    self.instruction("    i32.const ", start.into())?;
+                    self.instruction("    i32.const ", len.into())?;
+                }
                 self.put("    call 0\n    if\n      i32.const 1\n      return\n    end\n")?;
                 unit
             }

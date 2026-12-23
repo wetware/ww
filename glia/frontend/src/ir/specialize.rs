@@ -74,8 +74,8 @@ pub(crate) struct Plan<'p> {
     pub bodies: Vec<Body<'p>>,
     pub ops: Vec<Action<'p>>,
     pub usage: Usage,
-    // Preserve the first reached occurrence for command profile admission.
-    pub first_text_call: Option<&'p Span>,
+    // Reached calls whose argument or result is string-valued.
+    pub text_calls: bool,
 }
 
 pub(crate) struct Body<'p> {
@@ -177,7 +177,7 @@ struct Builder<'p, 'w> {
     budget: Budget<'w>,
     bindings: Vec<Binding<'p>>,
     forks: Vec<Fork>,
-    first_text_call: Option<&'p Span>,
+    text_calls: bool,
     tasks: Vec<Task<'p>>,
     ops: Vec<Action<'p>>,
     // The body vector is also the FIFO. Entries before next have been
@@ -212,7 +212,7 @@ impl<'p> Plan<'p> {
             program,
             bindings,
             forks: Vec::new(),
-            first_text_call: None,
+            text_calls: false,
             tasks: Vec::new(),
             ops: Vec::new(),
             bodies: Vec::new(),
@@ -242,7 +242,7 @@ impl<'p> Plan<'p> {
             bodies: b.bodies,
             ops: b.ops,
             usage: b.budget.usage,
-            first_text_call: b.first_text_call,
+            text_calls: b.text_calls,
         })
     }
 }
@@ -718,7 +718,7 @@ impl<'p> Builder<'p, '_> {
             result: self.scalar(result, &site.span)?,
         };
         if key.argument == Scalar::Text || key.result == Scalar::Text {
-            self.first_text_call.get_or_insert(&site.span);
+            self.text_calls = true;
         }
         self.budget.call()?;
         let target = self.register(key)?;

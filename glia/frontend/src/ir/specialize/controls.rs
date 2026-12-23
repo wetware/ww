@@ -18,7 +18,7 @@ const PAIR: &str = "let mark x = x let main () =
 pub(super) fn same_plan(a: &Plan<'_>, b: &Plan<'_>) {
     use std::ptr::eq;
     assert!(eq(a.program, b.program));
-    assert_eq!(a.first_text_call, b.first_text_call);
+    assert_eq!(a.text_calls, b.text_calls);
     assert_eq!((&a.init, a.entry), (&b.init, b.entry));
     assert_eq!(a.bodies.len(), b.bodies.len());
     for (x, y) in a.bodies.iter().zip(&b.bodies) {
@@ -517,7 +517,7 @@ fn sparse_signature_index_distinguishes_both_axes_and_reuses_leaves() {
         budget: Budget::new(&mut work, Limits::default()),
         bindings: vec![Binding::Vacant; def.binding.index as usize + 1],
         forks: Vec::new(),
-        first_text_call: None,
+        text_calls: false,
         tasks: Vec::new(),
         ops: Vec::new(),
         bodies: Vec::new(),
