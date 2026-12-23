@@ -282,6 +282,7 @@ fn enter_after_correction(running: &Running) -> Result<()> {
             // Even after the text fits on one line, Enter must only edit.
             s.send(format!("{prefix}{definition}{suffix}\r\r\r\r").as_bytes())?;
             s.expect("let double x = x*2\\n\\n\\n\\n")?;
+            s.expect("Ctrl-G submit")?;
             s.discard()?;
             // Neither the binding nor a submission revision was consumed.
             s.phrase("double 21", "revision 3, bytes 0..6: unbound name")?;
@@ -325,9 +326,13 @@ fn transcript(running: &Running) -> Result<()> {
     let mut c = Session::open("C", running, false)?;
     c.send(b"let x = 7\r")?;
     c.expect("  let x = 7\\n")?;
+    c.expect("Ctrl-G submit")?;
     c.discard()?;
+    // The unconfirmed session stays explicit-mode after discarding a draft.
+    c.expect("Ctrl-G submit")?;
     c.send(b"6 * 7\r")?;
     c.expect("  6 * 7\\n")?;
+    c.expect("Ctrl-G submit")?;
     c.send(b"\x07")?;
     c.expect(&format!("\r\n{ANSWER}\r\n"))?;
     c.expect(PROMPT)?;
