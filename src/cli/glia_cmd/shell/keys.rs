@@ -31,6 +31,7 @@ pub(super) struct Keys {
     queue: VecDeque<Key>,
     bytes: usize,
     escape: Vec<u8>,
+    escape_emitted: bool,
     paste: Option<Vec<u8>>,
     partial: Vec<u8>,
     reliable: bool,
@@ -83,9 +84,10 @@ impl Keys {
     }
 
     pub(super) fn flush_escape(&mut self) -> Result<()> {
-        if self.lone_escape() {
-            self.escape.clear();
+        if self.lone_escape() && !self.escape_emitted {
             self.emit(Key::Escape)?;
+            // Keep the pending ESC so a delayed CSI or paste opener still decodes.
+            self.escape_emitted = true;
         }
         Ok(())
     }
@@ -115,17 +117,25 @@ impl Keys {
                 self.bytes = 0;
                 self.partial.clear();
                 self.escape.clear();
+                self.escape_emitted = false;
                 continue;
             }
             if !self.escape.is_empty() {
                 // A lone Escape must never consume the next paste opener.
                 if b == 27 {
+                    // A new Escape starts a fresh pending prefix, even if an
+                    // earlier lone Escape was already emitted after timeout.
+                    self.escape_emitted = false;
                     self.escape.truncate(1);
                     continue;
                 }
                 if self.escape.as_slice() == [27] && b != b'[' && b != b'O' {
+                    let emitted = self.escape_emitted;
                     self.escape.clear();
-                    self.emit(Key::Escape)?;
+                    self.escape_emitted = false;
+                    if !emitted {
+                        self.emit(Key::Escape)?;
+                    }
                     // Process the following byte normally instead of dropping it.
                 } else {
                     ensure!(self.escape.len() < 32, "invalid terminal escape");
@@ -153,6 +163,7 @@ impl Keys {
                             _ => None,
                         };
                         self.escape.clear();
+                        self.escape_emitted = false;
                         if let Some(key) = key {
                             self.emit(key)?;
                         }
@@ -265,16 +276,50 @@ mod tests {
         k.feed(b"\x1b").unwrap();
         assert!(k.lone_escape());
         k.flush_escape().unwrap();
-        assert!(!k.lone_escape());
+        assert!(k.lone_escape());
         assert_eq!(k.pop(), Some(Key::Escape));
-
-        k.feed(b"\x1bx").unwrap();
-        assert_eq!(k.pop(), Some(Key::Escape));
+        k.feed(b"x").unwrap();
         assert_eq!(k.pop(), Some(Key::Insert("x".into())));
+        assert_eq!(k.pop(), None);
+
+        let mut direct = Keys::default();
+        direct.feed(b"\x1bx").unwrap();
+        assert_eq!(direct.pop(), Some(Key::Escape));
+        assert_eq!(direct.pop(), Some(Key::Insert("x".into())));
 
         k.feed(b"\x1b[A").unwrap();
         assert_eq!(k.pop(), Some(Key::Older));
         k.feed(b"\x1b[200~let x\x1b[201~").unwrap();
         assert_eq!(k.pop(), Some(Key::Paste("let x".into())));
+    }
+
+    #[test]
+    fn lone_escape_timeout_keeps_pending_paste_opener_and_never_submits() {
+        let mut k = Keys::default();
+        k.feed(b"\x1b").unwrap();
+        assert!(k.lone_escape());
+        k.flush_escape().unwrap();
+        assert_eq!(k.pop(), Some(Key::Escape));
+        assert!(k.lone_escape());
+        k.feed(b"[200~6 * 7\r\x1b[201~").unwrap();
+        assert_eq!(k.pop(), Some(Key::Paste("6 * 7\r".into())));
+        assert_eq!(k.pop(), None);
+
+        k.feed(b"\x1b").unwrap();
+        k.flush_escape().unwrap();
+        k.flush_escape().unwrap();
+        assert_eq!(k.pop(), Some(Key::Escape));
+        assert_eq!(k.pop(), None);
+        k.feed(b"x").unwrap();
+        assert_eq!(k.pop(), Some(Key::Insert("x".into())));
+        assert_eq!(k.pop(), None);
+
+        k.feed(b"\x1b").unwrap();
+        k.flush_escape().unwrap();
+        assert_eq!(k.pop(), Some(Key::Escape));
+        k.feed(b"\x1b").unwrap();
+        k.flush_escape().unwrap();
+        assert_eq!(k.pop(), Some(Key::Escape));
+        assert_eq!(k.pop(), None);
     }
 }

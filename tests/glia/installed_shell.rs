@@ -349,7 +349,21 @@ fn transcript(running: &Running) -> Result<()> {
     c.close()?;
     enter_after_correction(running)?;
     unicode_edit(running)?;
-    history_search(running)
+    history_search(running)?;
+    delayed_paste_opener(running)
+}
+
+fn delayed_paste_opener(running: &Running) -> Result<()> {
+    let mut s = Session::open("delayed", running, true)?;
+    s.send(b"\x1b")?;
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    s.send(b"[200~6 * 7\r\x1b[201~")?;
+    s.expect("  6 * 7\\r")?;
+    s.discard()?;
+    s.phrase("6 * 7", "- : i32 = 42")?;
+    s.close()?;
+    eprintln!("split paste opener after Escape timeout stayed paste-only and did not submit");
+    Ok(())
 }
 
 fn unicode_edit(running: &Running) -> Result<()> {
