@@ -1,0 +1,2 @@
+let same x = x == "a"
+let main () = let _ = 1 | same in ()

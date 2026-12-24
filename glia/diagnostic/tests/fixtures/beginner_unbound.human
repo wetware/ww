@@ -1,0 +1,6 @@
+error: this name is not defined in this scope
+  --> source revision 11, line 1, column 14
+   |
+ 1 | let square = x * x
+   |              ^
+  = help: Check the spelling, or define the name before using it.

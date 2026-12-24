@@ -92,7 +92,7 @@ impl<'a> Program<'a> {
             let inconsistent = || Failure::InconsistentAnalysis(site());
             let fact = analysis.fact(expr).ok_or_else(inconsistent)?;
             let op = match expr.kind() {
-                Expression::Pipe(..) => {
+                Expression::Pipe(..) | Expression::ShortCircuit(..) => {
                     return Err(Failure::Unsupported(site()));
                 }
                 Expression::Bool(value) => Op::Bool(value),

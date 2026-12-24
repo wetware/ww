@@ -1,0 +1,1 @@
+let render n = f"{Int::to_string n} links"

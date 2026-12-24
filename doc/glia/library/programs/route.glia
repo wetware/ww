@@ -1,0 +1,4 @@
+let root p = if p == "/" then 1 else 0
+let main () =
+  if root "/" == 1 then perform IO::write_string "home"
+  else perform IO::write_string "other"

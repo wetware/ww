@@ -1,0 +1,2 @@
+let errors input = input | Text::lines | Stream::filter (String::contains "error")
+let main () = stdin | errors | Stream::each (IO::println stdout)

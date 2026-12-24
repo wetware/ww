@@ -1,0 +1,1 @@
+let address path = f"https://field.example{path}"

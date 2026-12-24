@@ -1,0 +1,14 @@
+let bump old =
+  match old {
+    case None -> Some 1
+    case Some n -> Some (n + 1)
+  }
+let clear old = None
+let main () =
+  let updated = Map::update "n" bump {"n": 1} in
+  let nested = {"stored": None, "other": Some 1} in
+  let cleared = Map::update "other" clear nested in
+  let _ = Map::get "n" updated in
+  let _ = Map::get "other" cleared in
+  let _ = Map::get "stored" nested in
+  ()

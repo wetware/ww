@@ -1,0 +1,2 @@
+let choose n !pure = Option::fold 0 (func b -> 1) (Byte::of_i32 n)
+let main () = let _ = choose 255 in ()
