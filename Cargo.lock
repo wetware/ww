@@ -8992,6 +8992,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
+ "unicode-width",
  "walkdir",
  "wasmparser 0.254.2",
  "wasmtime",

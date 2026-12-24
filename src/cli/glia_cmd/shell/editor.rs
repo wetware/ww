@@ -7,6 +7,15 @@ use glia_shell::{
 };
 use std::fmt::Write;
 use std::ops::Range;
+use unicode_segmentation::GraphemeCursor;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Debug, PartialEq, Eq)]
+enum EofPlan {
+    Close,
+    Delete(Range<usize>),
+    Noop,
+}
 
 #[derive(Default)]
 pub(super) struct Editor {
@@ -18,20 +27,59 @@ pub(super) struct Editor {
     pending: bool,
 }
 
-impl Editor {
-    fn left(&self) -> usize {
-        self.text[..self.cursor]
+fn previous_boundary(text: &str, at: usize) -> usize {
+    if at == 0 {
+        return 0;
+    }
+    let mut cursor = GraphemeCursor::new(at, text.len(), true);
+    match cursor.prev_boundary(text, 0) {
+        Ok(Some(at)) => at,
+        _ => text[..at]
             .char_indices()
             .next_back()
-            .map_or(0, |(at, _)| at)
+            .map_or(0, |(at, _)| at),
+    }
+}
+
+fn next_boundary(text: &str, at: usize) -> usize {
+    if at >= text.len() {
+        return text.len();
+    }
+    let mut cursor = GraphemeCursor::new(at, text.len(), true);
+    match cursor.next_boundary(text, 0) {
+        Ok(Some(at)) => at,
+        _ => at + text[at..].chars().next().map_or(0, char::len_utf8),
+    }
+}
+
+impl Editor {
+    fn left(&self) -> usize {
+        previous_boundary(&self.text, self.cursor)
     }
 
     fn right(&self) -> usize {
-        self.cursor
-            + self.text[self.cursor..]
-                .chars()
-                .next()
-                .map_or(0, char::len_utf8)
+        next_boundary(&self.text, self.cursor)
+    }
+
+    fn backspace_range(&self) -> Range<usize> {
+        self.left()..self.cursor
+    }
+
+    fn delete_range(&self) -> Range<usize> {
+        self.cursor..self.right()
+    }
+
+    // The guest Eof action keeps its one-scalar deletion contract and closes
+    // an empty draft. The shell uses ordinary Edit for a nonempty deletion so
+    // Ctrl-D removes a whole grapheme cluster without changing that protocol.
+    fn eof_plan(&self) -> EofPlan {
+        if self.text.is_empty() {
+            EofPlan::Close
+        } else if self.cursor >= self.text.len() {
+            EofPlan::Noop
+        } else {
+            EofPlan::Delete(self.delete_range())
+        }
     }
 
     pub(super) fn key(&mut self, client: &mut Client, key: Key) -> Result<()> {
@@ -71,11 +119,15 @@ impl Editor {
             }
             Key::Insert(s) | Key::Paste(s) => (at..at, s),
             Key::Clear => (0..self.text.len(), empty),
-            Key::Backspace => (self.left()..at, empty),
-            Key::Delete => (at..self.right(), empty),
+            Key::Backspace => (self.backspace_range(), empty),
+            Key::Delete => (self.delete_range(), empty),
             Key::Eof => {
-                self.edit = Some((at..self.right(), empty));
-                return protocol(client.request(Action::Eof(at)));
+                if let EofPlan::Delete(range) = self.eof_plan() {
+                    (range, empty)
+                } else {
+                    self.edit = Some((at..at, empty));
+                    return protocol(client.request(Action::Eof(at)));
+                }
             }
         };
         let request = if paste {
@@ -158,8 +210,8 @@ impl Editor {
         Ok(())
     }
 
-    // One horizontal viewport, including escaped line breaks. Never send
-    // opaque control characters or split a UTF-8 scalar at an edit offset.
+    // One horizontal viewport by display columns. Preserve grapheme clusters,
+    // escape controls, and never split source bytes at an edit offset.
     pub(super) fn draw(&self, mode: Mode, columns: usize, output: &mut String) {
         self.draw_styled(mode, columns, crate::color_allowed(), output);
     }
@@ -170,27 +222,18 @@ impl Editor {
         let width = cue.map_or(columns - 3, |(_, length, _, gap)| {
             (columns - 1 - length).saturating_sub(gap + 2).max(1)
         });
-        let start = self
-            .text
-            .floor_char_boundary(self.cursor.saturating_sub(width));
-        let left = visible(&self.text[start..self.cursor]);
-        let left = &left[left.len().saturating_sub(width)..];
-        let end = self
-            .text
-            .floor_char_boundary(self.text.len().min(self.cursor + width));
-        let right = visible(&self.text[self.cursor..end]);
-        let right = &right[..right.len().min(width - left.len())];
+        let view = viewport(&self.text, self.cursor, width);
         output.push_str("\r\x1b[2K");
         output.push_str(if mode == Mode::Multiline && !self.text.is_empty() {
             "  "
         } else {
             "# "
         });
-        output.push_str(left);
-        output.push_str(right);
+        output.push_str(&view.left);
+        output.push_str(&view.right);
         if let Some((text, length, start, _)) = cue {
-            let cursor = 2 + left.len();
-            let used = cursor + right.len();
+            let cursor = 2 + view.left_width;
+            let used = cursor + view.right_width;
             for _ in 0..start.saturating_sub(used) {
                 output.push(' ');
             }
@@ -205,8 +248,116 @@ impl Editor {
             if back > 0 {
                 write!(output, "\x1b[{back}D").unwrap();
             }
-        } else if !right.is_empty() {
-            write!(output, "\x1b[{}D", right.len()).unwrap();
+        } else if view.right_width > 0 {
+            write!(output, "\x1b[{}D", view.right_width).unwrap();
+        }
+    }
+}
+
+struct Viewport {
+    left: String,
+    right: String,
+    left_width: usize,
+    right_width: usize,
+}
+
+fn viewport(text: &str, cursor: usize, width: usize) -> Viewport {
+    let cursor = text.floor_char_boundary(cursor.min(text.len()));
+    let max_segments = width.max(1).saturating_mul(2).max(64);
+    let mut ranges = Vec::new();
+    let mut left_width = 0;
+    let mut at = cursor;
+    while at > 0 && left_width < width && ranges.len() < max_segments {
+        let start = previous_boundary(text, at);
+        if start == at {
+            break;
+        }
+        let grapheme = &text[start..at];
+        let grapheme_width = display_width(grapheme);
+        if left_width.saturating_add(grapheme_width) > width {
+            break;
+        }
+        left_width += grapheme_width;
+        ranges.push(start..at);
+        at = start;
+    }
+    let mut left = String::new();
+    for range in ranges.iter().rev() {
+        write_grapheme(&mut left, &text[range.clone()]);
+    }
+
+    let budget = width - left_width;
+    let mut right = String::new();
+    let mut right_width = 0;
+    let mut at = cursor;
+    let mut segments = 0;
+    while at < text.len() && right_width < budget && segments < max_segments {
+        let end = next_boundary(text, at);
+        if end == at {
+            break;
+        }
+        let grapheme = &text[at..end];
+        let grapheme_width = display_width(grapheme);
+        if right_width.saturating_add(grapheme_width) > budget {
+            break;
+        }
+        write_grapheme(&mut right, grapheme);
+        right_width += grapheme_width;
+        at = end;
+        segments += 1;
+    }
+    Viewport {
+        left,
+        right,
+        left_width,
+        right_width,
+    }
+}
+
+fn printable(ch: char) -> bool {
+    !ch.is_control()
+        && !matches!(
+            ch,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{061c}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+fn display_width(grapheme: &str) -> usize {
+    if grapheme.chars().all(printable) {
+        UnicodeWidthStr::width(grapheme)
+    } else {
+        grapheme
+            .chars()
+            .map(|ch| {
+                if (' '..='~').contains(&ch) {
+                    1
+                } else {
+                    ch.escape_default().count()
+                }
+            })
+            .sum()
+    }
+}
+
+fn write_grapheme(out: &mut String, grapheme: &str) {
+    if grapheme.chars().all(printable) {
+        out.push_str(grapheme);
+    } else {
+        for ch in grapheme.chars() {
+            if (' '..='~').contains(&ch) {
+                out.push(ch);
+            } else {
+                for escaped in ch.escape_default() {
+                    out.push(escaped);
+                }
+            }
         }
     }
 }
@@ -222,17 +373,6 @@ fn submit_cue(columns: usize) -> (&'static str, usize, usize, usize) {
         ("^G", 1)
     };
     (text, text.len(), columns - 1 - text.len(), gap)
-}
-
-fn visible(text: &str) -> String {
-    let mut result = String::new();
-    for ch in text.chars() {
-        match ch {
-            ' '..='~' => result.push(ch),
-            _ => result.extend(ch.escape_default()),
-        }
-    }
-    result
 }
 
 fn line(out: &mut String, text: &str, truncated: bool) {
@@ -354,5 +494,168 @@ mod tests {
             let cursor = line.len() - back.unwrap();
             assert!(cursor >= 2 && cursor < line.len() - cue.len());
         }
+    }
+
+    fn editor(text: &str, cursor: usize) -> Editor {
+        Editor {
+            text: text.into(),
+            cursor,
+            ..Editor::default()
+        }
+    }
+
+    #[test]
+    fn grapheme_boundaries_and_deletion_cover_unicode_clusters() {
+        for (text, boundaries) in [
+            ("e\u{301}x", &[0, 3, 4][..]),
+            ("👍🏽x", &[0, 8, 9][..]),
+            ("👨\u{200d}👩\u{200d}👧\u{200d}👦x", &[0, 25, 26][..]),
+            ("🇺🇸x", &[0, 8, 9][..]),
+            ("界x", &[0, 3, 4][..]),
+            ("a\u{301}\u{327}x", &[0, 5, 6][..]),
+        ] {
+            let mut e = editor(text, text.len());
+            let mut left = vec![e.cursor];
+            while e.cursor > 0 {
+                let before = e.cursor;
+                e.cursor = e.left();
+                assert!(e.cursor < before);
+                left.push(e.cursor);
+            }
+            let expected: Vec<_> = boundaries.iter().rev().copied().collect();
+            assert_eq!(left, expected, "{text:?}");
+
+            let mut right = vec![0];
+            let mut at = 0;
+            while at < text.len() {
+                at = next_boundary(text, at);
+                assert!(at > right[right.len() - 1]);
+                right.push(at);
+            }
+            assert_eq!(right, boundaries, "{text:?}");
+
+            let cluster_end = boundaries[1];
+            let mut e = editor(text, cluster_end);
+            assert_eq!(e.backspace_range(), 0..cluster_end);
+            e.text.replace_range(e.backspace_range(), "");
+            assert_eq!(e.text, "x");
+
+            let mut e = editor(text, 0);
+            assert_eq!(e.delete_range(), 0..cluster_end);
+            e.text.replace_range(e.delete_range(), "");
+            assert_eq!(e.text, "x");
+        }
+
+        let e = editor("e\u{301}", 0);
+        assert_eq!(e.right(), 3);
+        assert_eq!(e.eof_plan(), EofPlan::Delete(0..3));
+    }
+
+    #[test]
+    fn ctrl_d_plan_closes_empty_noops_at_end_and_deletes_whole_clusters() {
+        assert_eq!(Editor::default().eof_plan(), EofPlan::Close);
+        for (text, end) in [
+            ("e\u{301}x", 3),
+            ("👍🏽x", 8),
+            ("👨\u{200d}👩\u{200d}👧\u{200d}👦x", 25),
+            ("🇺🇸x", 8),
+            ("界x", 3),
+        ] {
+            assert_eq!(
+                editor(text, 0).eof_plan(),
+                EofPlan::Delete(0..end),
+                "{text:?}"
+            );
+            assert_eq!(
+                editor(text, text.len()).eof_plan(),
+                EofPlan::Noop,
+                "{text:?}"
+            );
+            assert_eq!(
+                editor(text, end).eof_plan(),
+                EofPlan::Delete(end..text.len()),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_columns_preserve_clusters_and_source_bytes() {
+        for (text, expected) in [
+            ("e\u{301}x", "# e\u{301}x"),
+            ("👍🏽x", "# 👍🏽x"),
+            (
+                "👨\u{200d}👩\u{200d}👧\u{200d}👦x",
+                "# 👨\u{200d}👩\u{200d}👧\u{200d}👦x",
+            ),
+            ("🇺🇸x", "# 🇺🇸x"),
+            ("界x", "# 界x"),
+        ] {
+            let source = text.to_owned();
+            let e = editor(text, text.len());
+            let mut out = String::new();
+            e.draw_styled(Mode::SingleLine, 20, false, &mut out);
+            let (line, back) = displayed(&out);
+            assert_eq!(line, expected, "{text:?}");
+            assert_eq!(back, None);
+            assert_eq!(e.text, source);
+            assert!(UnicodeWidthStr::width(line.as_str()) <= 19);
+        }
+
+        let e = editor("a界b", 4);
+        let mut out = String::new();
+        e.draw_styled(Mode::SingleLine, 12, false, &mut out);
+        let (line, back) = displayed(&out);
+        assert_eq!(line, "# a界b");
+        assert_eq!(back, Some(1));
+
+        let mut out = String::new();
+        e.draw_styled(Mode::Multiline, 80, true, &mut out);
+        let (line, back) = displayed(&out);
+        assert!(line.starts_with("  a界b"), "{line:?}");
+        assert!(line.ends_with("Ctrl-G submit"), "{line:?}");
+        assert_eq!(UnicodeWidthStr::width(line.as_str()), 79);
+        assert_eq!(back, Some(79 - (2 + 1 + 2)));
+    }
+
+    #[test]
+    fn narrow_viewport_drops_whole_clusters_and_escapes_controls() {
+        let e = editor("界界界x", "界界界x".len());
+        let mut out = String::new();
+        e.draw_styled(Mode::SingleLine, 8, false, &mut out);
+        let (line, back) = displayed(&out);
+        assert_eq!(line, "# 界界x");
+        assert_eq!(back, None);
+        assert_eq!(e.text, "界界界x");
+
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let text = format!("{family}{family}{family}x");
+        let e = editor(&text, text.len());
+        let mut out = String::new();
+        e.draw_styled(Mode::SingleLine, 8, false, &mut out);
+        let (line, _) = displayed(&out);
+        assert_eq!(line, format!("# {family}{family}x"));
+        assert_eq!(line.matches(family).count(), 2);
+        assert_eq!(e.text, text);
+
+        let e = editor("界", "界".len());
+        let mut out = String::new();
+        e.draw_styled(Mode::Multiline, 8, false, &mut out);
+        let (line, back) = displayed(&out);
+        assert_eq!(line, "  界 ^G");
+        assert_eq!(UnicodeWidthStr::width(line.as_str()), 7);
+        assert_eq!(back, Some(3));
+
+        let text = "a\u{1b}\u{202e}\nb";
+        let e = editor(text, text.len());
+        let mut out = String::new();
+        e.draw_styled(Mode::SingleLine, 80, false, &mut out);
+        let (line, _) = displayed(&out);
+        assert!(!line.chars().any(char::is_control));
+        assert!(!line.contains('\u{202e}'));
+        assert!(line.contains("\\u{1b}"), "{line:?}");
+        assert!(line.contains("\\u{202e}"), "{line:?}");
+        assert!(line.contains("\\n"), "{line:?}");
+        assert_eq!(e.text, text);
     }
 }
