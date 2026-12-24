@@ -1,9 +1,11 @@
 //! ABI v2 scalar and byte commands. Only complete core text crosses this boundary.
-use super::specialize::{Action, ByteAction, IfAction, Plan, Scalar, ValueKind};
-use super::{ArithmeticOperator, Id, Initializer, Node, Op, Program, Step};
+use super::specialize::{
+    Action, ByteAction, IfAction, Plan, Scalar, ShortCircuitAction, ValueKind,
+};
+use super::{ArithmeticOperator, Id, Initializer, Node, Op, PipeStage, Program, Step};
 use crate::analysis::Analysis;
 use crate::types::BindingId;
-use crate::{Comparison, Operator};
+use crate::{Comparison, Operator, ShortCircuitOperator};
 use std::io::Write;
 
 pub use super::specialize::{Failure as SpecializationFailure, Limits as SpecializationLimits};
@@ -134,6 +136,9 @@ struct Requirements {
     suspended: usize,
     compares: usize,
     ifs: usize,
+    short_circuits: usize,
+    pipes: usize,
+    callbacks: usize,
     branch_bindings: usize,
     logical: usize,
     machine: usize,
@@ -170,11 +175,45 @@ struct IfRegion<'p> {
     else_seen: bool,
 }
 
+#[derive(Clone, Copy)]
+struct ShortCircuitRegion<'p> {
+    node: &'p Node<'p>,
+    bind_start: usize,
+    suspended: usize,
+    compares: usize,
+    folds: usize,
+    pipes: usize,
+    callbacks: usize,
+    ifs: usize,
+    else_seen: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PipeFrame<'p> {
+    stage: &'p PipeStage<'p>,
+    input: ValueKind,
+}
+
+#[derive(Clone, Copy)]
+struct PipeCallbackFrame<'p> {
+    stage: &'p PipeStage<'p>,
+    outer_scope: usize,
+    result: ValueKind,
+    suspended: usize,
+    compares: usize,
+    folds: usize,
+    ifs: usize,
+    pipes: usize,
+}
+
 struct Scratch<'p> {
     suspended: Vec<&'p Step>,
     folds: Vec<Fold>,
     compares: Vec<CompareFrame<'p>>,
     ifs: Vec<IfRegion<'p>>,
+    short_circuits: Vec<ShortCircuitRegion<'p>>,
+    pipes: Vec<PipeFrame<'p>>,
+    callbacks: Vec<PipeCallbackFrame<'p>>,
 }
 
 fn compare_plan(node: &Node<'_>, kind: Scalar) -> Option<(usize, Comparison)> {
@@ -190,7 +229,7 @@ fn compare_plan(node: &Node<'_>, kind: Scalar) -> Option<(usize, Comparison)> {
 }
 
 fn requirements<'p>(plan: &Plan<'p>, work: &mut u32) -> Result<Requirements> {
-    let text_machine = plan.text_calls || plan.branching;
+    let text_machine = plan.text_calls || plan.branching || plan.pipeline;
     charge(work, plan.ops.len())?;
     // One entry call and one success tag. An effectful entry supplies that
     // tag itself so the wrapper can forward failure unchanged.
@@ -215,6 +254,9 @@ fn requirements<'p>(plan: &Plan<'p>, work: &mut u32) -> Result<Requirements> {
     let mut open_i32 = 0usize;
     let mut open_text = 0usize;
     let mut if_depth = 0usize;
+    let mut short_depth = 0usize;
+    let mut pipe_depth = 0usize;
+    let mut callback_depth = 0usize;
     let mut binds = 0usize;
     let entry = plan
         .bodies
@@ -374,6 +416,131 @@ fn requirements<'p>(plan: &Plan<'p>, work: &mut u32) -> Result<Requirements> {
                 if_depth = depth;
                 (Some(kind), 1)
             }
+            Action::ShortCircuit(ShortCircuitAction::Begin(node)) => {
+                if !matches!(node.op, Op::ShortCircuit { .. })
+                    || current != Some(ValueKind::Scalar(Scalar::Bool))
+                {
+                    return Err(invalid);
+                }
+                short_depth += 1;
+                need.short_circuits = need.short_circuits.max(short_depth);
+                (None, 1)
+            }
+            Action::ShortCircuit(ShortCircuitAction::Value(node, value)) => {
+                let Op::ShortCircuit { operator, .. } = node.op else {
+                    return Err(invalid);
+                };
+                if current.is_some()
+                    || short_depth == 0
+                    || !matches!(
+                        (operator, value),
+                        (ShortCircuitOperator::And, false) | (ShortCircuitOperator::Or, true)
+                    )
+                {
+                    return Err(invalid);
+                }
+                (Some(ValueKind::Scalar(Scalar::Bool)), 1)
+            }
+            Action::ShortCircuit(ShortCircuitAction::Else(node)) => {
+                if !matches!(node.op, Op::ShortCircuit { .. })
+                    || short_depth == 0
+                    || current != Some(ValueKind::Scalar(Scalar::Bool))
+                {
+                    return Err(invalid);
+                }
+                (None, 1)
+            }
+            Action::ShortCircuit(ShortCircuitAction::End(node)) => {
+                if !matches!(node.op, Op::ShortCircuit { .. })
+                    || current != Some(ValueKind::Scalar(Scalar::Bool))
+                {
+                    return Err(invalid);
+                }
+                let Some(depth) = short_depth.checked_sub(1) else {
+                    return Err(invalid);
+                };
+                short_depth = depth;
+                (Some(ValueKind::Scalar(Scalar::Bool)), 1)
+            }
+            Action::PipeSuspend { stage: _, input } => {
+                let width = operands(input, text_machine).ok_or(invalid)?;
+                if matches!(input, ValueKind::Pair(_)) || current != Some(input) {
+                    return Err(invalid);
+                }
+                pipe_depth += 1;
+                need.pipes = need.pipes.max(pipe_depth);
+                logical_depth = logical_depth.checked_add(1).ok_or(invalid)?;
+                machine_depth = machine_depth.checked_add(width).ok_or(invalid)?;
+                (None, 0)
+            }
+            Action::PipeCall {
+                stage: _,
+                instance: _,
+                target,
+                input,
+                result,
+            } => {
+                let in_width = operands(input, text_machine).ok_or(invalid)?;
+                if operands(result, text_machine).is_none()
+                    || matches!(input, ValueKind::Pair(_))
+                    || matches!(result, ValueKind::Pair(_))
+                    || current.is_some()
+                {
+                    return Err(invalid);
+                }
+                let Some(depth) = pipe_depth.checked_sub(1) else {
+                    return Err(invalid);
+                };
+                pipe_depth = depth;
+                logical_depth = logical_depth.checked_sub(1).ok_or(invalid)?;
+                machine_depth = machine_depth.checked_sub(in_width).ok_or(invalid)?;
+                let body = plan.bodies.get(target).ok_or(invalid)?;
+                if ValueKind::Scalar(body.key.argument) != input
+                    || ValueKind::Scalar(body.key.result) != result
+                {
+                    return Err(invalid);
+                }
+                (Some(result), 1)
+            }
+            Action::PipeCallbackBegin {
+                stage: _,
+                callback: _,
+                formal,
+                input,
+                result,
+            } => {
+                let in_width = operands(input, text_machine).ok_or(invalid)?;
+                if operands(result, text_machine).is_none()
+                    || matches!(input, ValueKind::Pair(_))
+                    || matches!(result, ValueKind::Pair(_))
+                    || current.is_some()
+                    || (formal.is_none() && input != ValueKind::Scalar(Scalar::Unit))
+                {
+                    return Err(invalid);
+                }
+                let Some(depth) = pipe_depth.checked_sub(1) else {
+                    return Err(invalid);
+                };
+                pipe_depth = depth;
+                logical_depth = logical_depth.checked_sub(1).ok_or(invalid)?;
+                machine_depth = machine_depth.checked_sub(in_width).ok_or(invalid)?;
+                callback_depth += 1;
+                need.callbacks = need.callbacks.max(callback_depth);
+                if formal.is_some() {
+                    binds += 1;
+                }
+                (None, if formal.is_some() { in_width } else { 0 })
+            }
+            Action::PipeCallbackEnd { stage: _, result } => {
+                let Some(depth) = callback_depth.checked_sub(1) else {
+                    return Err(invalid);
+                };
+                callback_depth = depth;
+                if current != Some(result) || matches!(result, ValueKind::Pair(_)) {
+                    return Err(invalid);
+                }
+                (Some(result), 0)
+            }
             Action::BeginRhs(_) => {
                 suspended_depth += 1;
                 logical_depth += 1;
@@ -423,12 +590,15 @@ fn requirements<'p>(plan: &Plan<'p>, work: &mut u32) -> Result<Requirements> {
         || open_i32 != 0
         || open_text != 0
         || if_depth != 0
+        || short_depth != 0
+        || pipe_depth != 0
+        || callback_depth != 0
     {
         return Err(InvalidPlan {
             action: plan.ops.len(),
         });
     }
-    if need.ifs != 0 {
+    if need.ifs != 0 || need.short_circuits != 0 {
         need.branch_bindings = binds;
     }
     if !text_machine && !string_output {
@@ -478,12 +648,15 @@ fn emit<'p>(plan: &Plan<'p>, work: &mut u32, limits: Limits) -> Result<String> {
         .scratch_bytes
         .checked_sub(bytes)
         .ok_or(ScratchLimit)?;
-    let text_machine = plan.text_calls || plan.branching;
+    let text_machine = plan.text_calls || plan.branching || plan.pipeline;
     let mut scratch = Scratch {
         suspended: Vec::new(),
         folds: Vec::new(),
         compares: Vec::new(),
         ifs: Vec::new(),
+        short_circuits: Vec::new(),
+        pipes: Vec::new(),
+        callbacks: Vec::new(),
     };
     let mut branch_bindings: Vec<BindingId> = Vec::new();
     let mut need = Requirements::default();
@@ -491,6 +664,7 @@ fn emit<'p>(plan: &Plan<'p>, work: &mut u32, limits: Limits) -> Result<String> {
         || plan.program.first_byte.is_some()
         || plan.text_calls
         || plan.branching
+        || plan.pipeline
     {
         need = requirements(plan, work)?;
         let functions = count
@@ -508,8 +682,23 @@ fn emit<'p>(plan: &Plan<'p>, work: &mut u32, limits: Limits) -> Result<String> {
                     .and_then(|i| v.checked_add(i))
             })
             .and_then(|v| {
+                need.short_circuits
+                    .checked_mul(size_of::<ShortCircuitRegion<'_>>())
+                    .and_then(|s| v.checked_add(s))
+            })
+            .and_then(|v| {
                 need.compares
                     .checked_mul(size_of::<CompareFrame<'_>>())
+                    .and_then(|c| v.checked_add(c))
+            })
+            .and_then(|v| {
+                need.pipes
+                    .checked_mul(size_of::<PipeFrame<'_>>())
+                    .and_then(|p| v.checked_add(p))
+            })
+            .and_then(|v| {
+                need.callbacks
+                    .checked_mul(size_of::<PipeCallbackFrame<'_>>())
                     .and_then(|c| v.checked_add(c))
             })
             .and_then(|v| {
@@ -531,6 +720,9 @@ fn emit<'p>(plan: &Plan<'p>, work: &mut u32, limits: Limits) -> Result<String> {
         charge(work, need.compares)?;
         charge(work, need.folds)?;
         charge(work, need.ifs)?;
+        charge(work, need.short_circuits)?;
+        charge(work, need.pipes)?;
+        charge(work, need.callbacks)?;
         charge(work, need.branch_bindings)?;
         scratch
             .folds
@@ -547,6 +739,18 @@ fn emit<'p>(plan: &Plan<'p>, work: &mut u32, limits: Limits) -> Result<String> {
         scratch
             .ifs
             .try_reserve_exact(need.ifs)
+            .map_err(|_| Allocation)?;
+        scratch
+            .short_circuits
+            .try_reserve_exact(need.short_circuits)
+            .map_err(|_| Allocation)?;
+        scratch
+            .pipes
+            .try_reserve_exact(need.pipes)
+            .map_err(|_| Allocation)?;
+        scratch
+            .callbacks
+            .try_reserve_exact(need.callbacks)
             .map_err(|_| Allocation)?;
         branch_bindings
             .try_reserve_exact(need.branch_bindings)
@@ -716,6 +920,9 @@ impl Emitter<'_> {
             folds,
             compares,
             ifs,
+            short_circuits,
+            pipes,
+            callbacks,
         } = &mut *scratch;
         charge(self.work, 1)?;
         let body = plan.bodies.get(owner);
@@ -797,6 +1004,9 @@ impl Emitter<'_> {
                     1
                 }
                 Action::Byte(ByteAction::IfSome { .. }) => 1,
+                Action::PipeCallbackBegin { formal, input, .. } if formal.is_some() => {
+                    operands(*input, self.text_machine).unwrap_or(0)
+                }
                 Action::Bind(d, kind) if !d.discard => {
                     // Logical products cannot reach emission. Keep their old
                     // reservation so the action loop reports their exact site.
@@ -958,6 +1168,222 @@ impl Emitter<'_> {
                     self.if_depth = self.if_depth.checked_sub(1).ok_or_else(invalid)?;
                     top = Some(kind);
                 }
+                Action::ShortCircuit(ShortCircuitAction::Begin(node))
+                    if top == Some(ValueKind::Scalar(Scalar::Bool)) =>
+                {
+                    if !matches!(node.op, Op::ShortCircuit { .. }) {
+                        return Err(invalid());
+                    }
+                    self.put("    if (result i32)\n")?;
+                    if short_circuits.len() >= short_circuits.capacity() {
+                        return Err(invalid());
+                    }
+                    short_circuits.push(ShortCircuitRegion {
+                        node,
+                        bind_start: self.branch_bindings.len(),
+                        suspended: suspended.len(),
+                        compares: compares.len(),
+                        folds: folds.len(),
+                        pipes: pipes.len(),
+                        callbacks: callbacks.len(),
+                        ifs: ifs.len(),
+                        else_seen: false,
+                    });
+                    self.if_depth = self.if_depth.checked_add(1).ok_or_else(invalid)?;
+                    top = None;
+                }
+                Action::ShortCircuit(ShortCircuitAction::Value(node, value)) if top.is_none() => {
+                    let Op::ShortCircuit { operator, .. } = node.op else {
+                        return Err(invalid());
+                    };
+                    let Some(&frame) = short_circuits.last() else {
+                        return Err(invalid());
+                    };
+                    if !std::ptr::eq(frame.node, node) {
+                        return Err(invalid());
+                    }
+                    let expected = match operator {
+                        ShortCircuitOperator::And if frame.else_seen => false,
+                        ShortCircuitOperator::Or if !frame.else_seen => true,
+                        _ => return Err(invalid()),
+                    };
+                    if value != expected {
+                        return Err(invalid());
+                    }
+                    self.instruction("    i32.const ", if value { 1 } else { 0 })?;
+                    top = Some(ValueKind::Scalar(Scalar::Bool));
+                }
+                Action::ShortCircuit(ShortCircuitAction::Else(node)) => {
+                    let Some(&frame) = short_circuits.last() else {
+                        return Err(invalid());
+                    };
+                    if !std::ptr::eq(frame.node, node)
+                        || frame.else_seen
+                        || top != Some(ValueKind::Scalar(Scalar::Bool))
+                        || suspended.len() != frame.suspended
+                        || compares.len() != frame.compares
+                        || folds.len() != frame.folds
+                        || pipes.len() != frame.pipes
+                        || callbacks.len() != frame.callbacks
+                        || ifs.len() != frame.ifs
+                    {
+                        return Err(invalid());
+                    }
+                    self.put("    else\n")?;
+                    self.rollback(frame.bind_start);
+                    let Some(frame) = short_circuits.last_mut() else {
+                        return Err(invalid());
+                    };
+                    frame.else_seen = true;
+                    top = None;
+                }
+                Action::ShortCircuit(ShortCircuitAction::End(node)) => {
+                    let Some(&frame) = short_circuits.last() else {
+                        return Err(invalid());
+                    };
+                    if !std::ptr::eq(frame.node, node)
+                        || !frame.else_seen
+                        || top != Some(ValueKind::Scalar(Scalar::Bool))
+                        || suspended.len() != frame.suspended
+                        || compares.len() != frame.compares
+                        || folds.len() != frame.folds
+                        || pipes.len() != frame.pipes
+                        || callbacks.len() != frame.callbacks
+                        || ifs.len() != frame.ifs
+                    {
+                        return Err(invalid());
+                    }
+                    self.put("    end\n")?;
+                    self.rollback(frame.bind_start);
+                    short_circuits.pop();
+                    self.if_depth = self.if_depth.checked_sub(1).ok_or_else(invalid)?;
+                    top = Some(ValueKind::Scalar(Scalar::Bool));
+                }
+                Action::PipeSuspend { stage, input } if top == Some(input) => {
+                    if matches!(input, ValueKind::Pair(_)) || pipes.len() >= pipes.capacity() {
+                        return Err(invalid());
+                    }
+                    pipes.push(PipeFrame { stage, input });
+                    top = None;
+                }
+                Action::PipeCall {
+                    stage,
+                    instance: _,
+                    target,
+                    input,
+                    result,
+                } => {
+                    if top.is_some() {
+                        return Err(invalid());
+                    }
+                    let Some(frame) = pipes.pop() else {
+                        return Err(invalid());
+                    };
+                    if !std::ptr::eq(frame.stage, stage) || frame.input != input {
+                        return Err(invalid());
+                    }
+                    let callee = plan.bodies.get(target).ok_or_else(invalid)?;
+                    if ValueKind::Scalar(callee.key.argument) != input
+                        || ValueKind::Scalar(callee.key.result) != result
+                    {
+                        return Err(invalid());
+                    }
+                    self.instruction("    call ", target as i64 + offset)?;
+                    top = Some(result);
+                }
+                Action::PipeCallbackBegin {
+                    stage,
+                    callback,
+                    formal,
+                    input,
+                    result,
+                } => {
+                    if top.is_some() {
+                        return Err(invalid());
+                    }
+                    let Some(frame) = pipes.pop() else {
+                        return Err(invalid());
+                    };
+                    if !std::ptr::eq(frame.stage, stage) || frame.input != input {
+                        return Err(invalid());
+                    }
+                    let Op::Callback {
+                        formal: expected, ..
+                    } = callback.op
+                    else {
+                        return Err(invalid());
+                    };
+                    if expected.binding != formal
+                        || matches!(input, ValueKind::Pair(_))
+                        || matches!(result, ValueKind::Pair(_))
+                    {
+                        return Err(invalid());
+                    }
+                    let width = operands(input, self.text_machine).ok_or_else(invalid)?;
+                    let new_scope = plan
+                        .bodies
+                        .len()
+                        .checked_add(1)
+                        .and_then(|v| v.checked_add(i))
+                        .ok_or_else(invalid)?;
+                    if let Some(id) = formal {
+                        match width {
+                            2 => {
+                                let offset = index;
+                                let len = offset.checked_add(1).ok_or_else(invalid)?;
+                                index = len.checked_add(1).ok_or_else(invalid)?;
+                                self.instruction("    local.set ", len.into())?;
+                                self.instruction("    local.set ", offset.into())?;
+                                self.bind(new_scope, id, Storage::Range { offset, len }, i)?;
+                            }
+                            1 => {
+                                let slot = index;
+                                index = slot.checked_add(1).ok_or_else(invalid)?;
+                                self.instruction("    local.set ", slot.into())?;
+                                self.bind(new_scope, id, Storage::Slot(input, slot), i)?;
+                            }
+                            0 => {
+                                self.bind(new_scope, id, Storage::Slot(input, 0), i)?;
+                            }
+                            _ => return Err(invalid()),
+                        }
+                    } else if width != 0 {
+                        return Err(invalid());
+                    }
+                    if callbacks.len() >= callbacks.capacity() {
+                        return Err(invalid());
+                    }
+                    callbacks.push(PipeCallbackFrame {
+                        stage,
+                        outer_scope: scope,
+                        result,
+                        suspended: suspended.len(),
+                        compares: compares.len(),
+                        folds: folds.len(),
+                        ifs: ifs.len(),
+                        pipes: pipes.len(),
+                    });
+                    scope = new_scope;
+                    top = None;
+                }
+                Action::PipeCallbackEnd { stage, result } => {
+                    let Some(&frame) = callbacks.last() else {
+                        return Err(invalid());
+                    };
+                    if !std::ptr::eq(frame.stage, stage)
+                        || frame.result != result
+                        || top != Some(result)
+                        || suspended.len() != frame.suspended
+                        || compares.len() != frame.compares
+                        || folds.len() != frame.folds
+                        || ifs.len() != frame.ifs
+                        || pipes.len() != frame.pipes
+                    {
+                        return Err(invalid());
+                    }
+                    callbacks.pop();
+                    scope = frame.outer_scope;
+                }
                 Action::BeginRhs(step)
                     if top == Some(ValueKind::Scalar(I32))
                         && matches!(step.operator, ArithmeticOperator::Infix(_))
@@ -1084,6 +1510,9 @@ impl Emitter<'_> {
             || !folds.is_empty()
             || !compares.is_empty()
             || !ifs.is_empty()
+            || !short_circuits.is_empty()
+            || !pipes.is_empty()
+            || !callbacks.is_empty()
             || self.if_depth != 0
             || !self.branch_bindings.is_empty()
             || scope != owner

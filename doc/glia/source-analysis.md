@@ -91,11 +91,17 @@ function definitions and function literals retain ordinary generalization
 and the value restriction. `!pure` constraints cover the cumulative effect.
 `Analysis::pipe` rejects foreign expressions and makes no allocation.
 `||` and `&&` are checked by [Boolean short-circuit](#boolean-short-circuit)
-below; single-bar pipelines remain lowest precedence. Checked IR and the
-scalar shell report `Unsupported` for pipeline expressions at their source
-span. No test here establishes runtime ordering, failure
-short-circuiting or once-only execution; those remain lowering and shell
-obligations.
+below; single-bar pipelines remain lowest precedence. Checked IR retains
+each stage expression, `|` span, cumulative span, ordered inner and outer
+joins and the exact application occurrence. Command specialization and
+emission execute flat pipelines over closed unary scalar/string
+transformations and closed callback literals. They preserve input-first
+once-only evaluation, exactly-once stage construction, left associativity,
+callback latent effects only at invocation and typed failure
+short-circuiting. Computed or dynamic targets, partial applications and
+captures remain `Unsupported` at the stage span. The scalar shell adapter
+still reports checked pipeline forms as `Unsupported`. Executable ordinary
+Cell probes are in [the forward-application checks](../../tests/glia/emission/pipe.rs).
 
 ### Forward application qualification
 
@@ -153,10 +159,17 @@ remain distinct. Runtime evaluation evaluates the left operand once and
 skips the right operand only when the left determines the result (`true`
 for `||`, `false` for `&&`). Expressions remain expansive; explicit
 functions and function literals keep ordinary generalization and the value
-restriction. Checked IR and scalar shell admission return `Unsupported` at
-the short-circuit expression span; runtime control flow, failure
-short-circuiting and once-only execution remain lowering obligations with
-Belmopan.
+restriction. Checked IR retains `Op::ShortCircuit` with operator kind, exact operator
+and full-node spans, original operand identities, the ordered join and both
+static effects. Command specialization and emission evaluate the left
+operand once and the right operand only when selected (`true` for `||`,
+`false` for `&&`); typed failure short-circuits without replay. Unselected
+right operands produce no runtime invocation or effects while still
+contributing static effects and purity constraints. Static effects and
+purity include both operands, and execution is left-once/right-selected
+without replay. The scalar shell adapter still reports short-circuit
+expressions as `Unsupported`. This slice makes no installed,
+collection-lowering, representation or authority claim.
 
 ### Boolean short-circuit qualification
 
@@ -165,7 +178,8 @@ comparisons tighter than both, `|` lowest), left associativity, exact
 operator/operand spans, ordered joins, nested join identity, pipe
 composition (`a || b | f` receives the short-circuit result), constant-left
 purity conflicts, mismatched operands, unresolved right operands,
-allocation-free observations and `Unsupported` IR spans. The post-parse
+allocation-free observations, retained IR identity, nested/dormant spans
+and exact work/allocation separation. The post-parse
 fault sweep across both planners and all five replay policies covered 1,112
 allocation attempts and 14,580 work cutoffs; 80 allocation failures
 truncated optional conflict evidence while mandatory evidence and exact
@@ -182,6 +196,16 @@ fuel lower bounds changed by −0.49% to +13.43%. Representative results:
 | `pipe-short-circuit` | Full / Guarded | 229 / 214 | 372,864 / 367,374 | 18 / 18 | 18,117 |
 | mismatch | Full / Guarded | 24 / 24 | 155,898 / 155,900 | 18 / 18 | 10,397 |
 | purity conflict | Full / Guarded | 201 / 202 | 258,026 / 258,142 | 18 / 18 | 15,749 |
+
+Native checked-IR, specialization and command-emission tests retain exact
+operator spans and ordered joins, validate both operand static effects,
+exercise exact work/allocation retry and reject corrupted plan action
+identity or phase. Ordinary P3 Cell probes execute skipped and selected
+right operands, nested left-associative precedence, `a || b | f` pipe
+precedence, static purity rejection and independent invocation observation:
+skipped right helpers are never called while selected helpers run once.
+The full ordinary stage suite passed with existing executable hashes
+unchanged.
 
 ## Observing a failure (2e.1)
 

@@ -52,7 +52,7 @@ pub(super) fn check_inventory(program: &Program<'_>, budget: &mut Budget<'_>) ->
 // Checker and plan visit nested callbacks in different orders. Keep one
 // scratch index for the attempt. The graph bounds equality slots by 2^17.
 pub(super) fn equality_index(program: &Program<'_>, budget: &mut Budget<'_>) -> Result<Vec<u32>> {
-    if program.folds.is_empty() {
+    if program.folds.is_empty() && program.pipes.is_empty() {
         return Ok(Vec::new());
     }
     let constraints = program.graph.constraints();
@@ -233,7 +233,7 @@ impl<'p> Builder<'p, '_> {
     // A reference to the callback arrow can win a type merge. Require the
     // actual body row or an explicit checker equality, never an assignment.
     // The site narrows the search. Only exact row identities prove the link.
-    fn callback_effect(&mut self, latent: Row, body: Row, span: &Span) -> Result<()> {
+    pub(super) fn callback_effect(&mut self, latent: Row, body: Row, span: &Span) -> Result<()> {
         if latent == body {
             return Ok(());
         }

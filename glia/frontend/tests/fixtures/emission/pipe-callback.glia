@@ -1,0 +1,7 @@
+let main () =
+    let out =
+        (let _ = perform IO::write_string "pre" in "/about")
+        | (func p -> let _ = perform IO::write_string ":" in p)
+        | (func p -> let _ = perform IO::write_string "!" in p)
+    in
+    perform IO::write_string out
