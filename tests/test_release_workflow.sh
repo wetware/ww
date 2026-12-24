@@ -266,6 +266,13 @@ def run_block(step):
         return '\n'.join(line[8:] for line in run[2:].splitlines() if line.strip())
     return run.splitlines()[0]
 
+def step_env(step, key):
+    if '\n      env:\n' not in step:
+        return None
+    env = step.split('\n      env:\n', 1)[1].split('\n      run:', 1)[0]
+    match = re.search(rf'^        {re.escape(key)}: (.+)$', env, re.M)
+    return match[1] if match else None
+
 def events(workflow):
     header = workflow.split('\non:\n', 1)[1]
     triggers = re.split(r'^[^ #\s]', header, maxsplit=1, flags=re.M)[0]
@@ -334,6 +341,29 @@ require(p3_cache < p3_preflight[0] < p3_fixture,
         'fast P3 preflight must run after cache restoration and before the first native build')
 require(fast.count('ensure_p3_cid_inputs.sh') == 1 and 'ensure_p3_cid_inputs.sh' not in text,
         'optional CID preflight must remain exclusive to Fast P3')
+p3_cache_steps = [step for step in p3_steps if 'WW_CWASM_DIR' in step]
+require({step.splitlines()[0] for step in p3_cache_steps} == {
+    'name: Test owner admission and native CLI grants through stock PID0',
+    'name: Test production and experimental Topic bindings and ordinary Cells',
+}, 'Wasmtime cache must stay scoped to audited P3 steps')
+require('WW_CWASM_DIR' not in fast.split('\njobs:\n', 1)[0], 'Wasmtime cache must not be global workflow env')
+for job, body in fast_jobs.items():
+    if job != 'fast-p3':
+        require('WW_CWASM_DIR' not in body, 'Wasmtime cache must stay out of ' + job)
+cache_dirs = [step_env(step, 'WW_CWASM_DIR') for step in p3_cache_steps]
+require(all(path and path.startswith('${{ runner.temp }}/') and 'target' not in path
+            for path in cache_dirs), 'Wasmtime cache must use fresh runner-temporary directories')
+require(len(set(cache_dirs)) == len(cache_dirs), 'Wasmtime cache directories must be isolated per step')
+require(sorted(line.strip() for line in fast.splitlines() if 'ww-cwasm' in line) == sorted([
+    'WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm-topic',
+    'WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm',
+]), 'Wasmtime cache directories must not enter caches or artifacts')
+topic_step = next(step for step in p3_steps
+                  if step.startswith('name: Test production and experimental Topic bindings and ordinary Cells\n'))
+require(step_env(topic_step, 'CARGO_TARGET_DIR') == '${{ github.workspace }}/target',
+        'Topic step must retain native Cargo target configuration')
+require(step_env(topic_step, 'WW_CWASM_DIR') == '${{ runner.temp }}/ww-cwasm-topic',
+        'Topic step must use its isolated runner-temporary Wasmtime cache')
 for body, expected_conditions in [(fast_jobs['fast-p3'], ["github.event_name != 'workflow_dispatch'"]),
                                   (jobs['build-wasm'], [])]:
     steps = re.split(r'^    - ', body, flags=re.M)[1:]

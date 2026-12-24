@@ -421,6 +421,8 @@ jobs:
       shell: bash
       env:
         CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        # Ephemeral per-runner cache for compiled Topic probe components.
+        WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm-topic
       run: |
         set -euo pipefail
         log="$RUNNER_TEMP/topic.log"
