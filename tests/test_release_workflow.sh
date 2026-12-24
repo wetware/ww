@@ -308,6 +308,23 @@ verify_needs(fast_jobs, 'fast-p3', 'lockfiles')
 # The dispatch caller executes both suites in the required WASM producer.
 # On PRs and pushes the fast job must execute both in order, on one runner.
 p3_commands = ['make test-p3-fixture', 'make test-guest-session-cancel']
+p3_steps = re.split(r'^    - ', fast_jobs['fast-p3'], flags=re.M)[1:]
+p3_cache = next(i for i, step in enumerate(p3_steps) if step.startswith('uses: Swatinem/rust-cache@'))
+p3_preflight = [i for i, step in enumerate(p3_steps) if 'bash scripts/ensure_p3_cid_inputs.sh' in step]
+require(len(p3_preflight) == 1, 'fast P3 must initialize optional native CID inputs once')
+p3_init = p3_steps[p3_preflight[0]]
+require(p3_init.startswith('name: Initialize optional native CID inputs\n'),
+        'fast P3 preflight step must remain named for ordering checks')
+require(re.findall(r'^      if: (.+)$', p3_init, re.M) == ["github.event_name != 'workflow_dispatch'"],
+        'fast P3 preflight must match native P3 step conditions')
+require('P3_TARGET_DIR' not in p3_init and 'target/p3' not in p3_init,
+        'fast P3 preflight must target native Cargo output, not Wasm components')
+require('continue-on-error:' not in p3_init, 'fast P3 preflight failures must fail the job')
+p3_fixture = next(i for i, step in enumerate(p3_steps) if '      run: make test-p3-fixture\n' in step)
+require(p3_cache < p3_preflight[0] < p3_fixture,
+        'fast P3 preflight must run after cache restoration and before the first native build')
+require(fast.count('ensure_p3_cid_inputs.sh') == 1 and 'ensure_p3_cid_inputs.sh' not in text,
+        'optional CID preflight must remain exclusive to Fast P3')
 for body, expected_conditions in [(fast_jobs['fast-p3'], ["github.event_name != 'workflow_dispatch'"]),
                                   (jobs['build-wasm'], [])]:
     steps = re.split(r'^    - ', body, flags=re.M)[1:]
