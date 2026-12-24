@@ -210,6 +210,7 @@ debug Host fixture, release Wasm, fixture virtual clock):
 
 | Variant | Jitter p50/p95/max | Advance wall p50/p95 | State / encode / publish over 32 cycles |
 | --- | --- | --- | --- |
+| 0–20 ms (default) | 12 / 20 / 20 ms | 485 / 822 µs | 355 / 352 / 5,139 µs |
 | 0–14 ms | 8 / 14 / 14 ms | 382 / 525 µs | 249 / 275 / 4,087 µs |
 | 5–20 ms | 11 / 19 / 20 ms | 343 / 423 µs | 173 / 231 / 3,398 µs |
 
@@ -219,7 +220,10 @@ advance wall and ~120–160 µs state, so absolute wall values vary with host
 load. The advance wall includes fixture command/progress RPC and Host
 publish admission; Cell state is about 5–8 µs/cycle, encode about 7–10
 µs/cycle, and the Host publish path is about 95–135 µs/cycle. These are
-fixture absolute values, not production budgets.
+fixture absolute values, not production budgets. The 0–20 ms row was
+recorded 2026-12-24 under the same three-run protocol; its jitter
+percentiles are deterministic (virtual clock, fixed seed), while its
+absolute wall values reflect that session's host load.
 
 ## Deferred slices and qualification gaps
 
