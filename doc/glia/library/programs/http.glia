@@ -1,0 +1,4 @@
+let read_page client base path =
+  let url = Url::resolve base path in
+  let body = Http::get_html client url in
+  destinations url body

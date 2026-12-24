@@ -1,0 +1,1 @@
+let main () = stdin | Stream::each (IO::write_chunk stdout)

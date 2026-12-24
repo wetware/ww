@@ -1,0 +1,1 @@
+let root p = if p == "/" then 1 else 0

@@ -1,0 +1,5 @@
+error[interrupted] (interrupted; stage emission): operation interrupted
+primary: unavailable
+explanation: The operation was interrupted before completion; no acceptance or rejection was recorded.
+action: Retry the operation when ready.
+note: source location unavailable

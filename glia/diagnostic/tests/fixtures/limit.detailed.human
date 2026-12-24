@@ -1,0 +1,5 @@
+error[check.resource.work_limit] (resource_limit; stage check): checking work limit reached
+primary: unavailable
+explanation: The checker stopped at a resource limit, so this run gives no language verdict.
+action: Reduce checking demand, then retry.
+note: source location unavailable

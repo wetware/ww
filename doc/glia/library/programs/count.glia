@@ -1,0 +1,2 @@
+let count input = input | Text::lines | Stream::count
+let main () = stdin | count | Int::to_string | IO::println stdout

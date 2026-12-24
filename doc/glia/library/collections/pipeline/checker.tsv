@@ -1,0 +1,7 @@
+probe	program	expected	status	commit	observation
+pipe-scalar	programs/pipe-scalar.glia	checked	locally-qualified	1aa03423320e421e678f5e565ef6267794be916a	Checked in local composition 1aa03423 (84edf8ba + 165c167b) under Full and Guarded planners.
+pipe-string	programs/pipe-string.glia	checked	locally-qualified	1aa03423320e421e678f5e565ef6267794be916a	Checked in local composition 1aa03423 (84edf8ba + 165c167b) under Full and Guarded planners.
+pipe-effects	programs/pipe-effects.glia	checked	locally-qualified	1aa03423320e421e678f5e565ef6267794be916a	Checked in local composition 1aa03423 (84edf8ba + 165c167b) under Full and Guarded planners.
+pipe-string-effects	programs/pipe-string-effects.glia	checked	locally-qualified	1aa03423320e421e678f5e565ef6267794be916a	Checked in local composition 1aa03423 (84edf8ba + 165c167b) under Full and Guarded planners.
+pipe-scalar-reversed	programs/pipe-scalar-reversed.glia	checked	locally-qualified	1aa03423320e421e678f5e565ef6267794be916a	Checked in local composition 1aa03423 (84edf8ba + 165c167b) under Full and Guarded planners.
+pipe-string-empty	programs/pipe-string-empty.glia	checked	locally-qualified	1aa03423320e421e678f5e565ef6267794be916a	Checked in local composition 1aa03423 (84edf8ba + 165c167b) under Full and Guarded planners.

@@ -1,0 +1,5 @@
+name	module	member	provider	selection	quantifiers	scheme	callback_row	result_row	invocation	observation
+List::map	List	map	source	pinned-prelude	a,b,e	('a -> 'b !e) -> list<'a> -> list<'b> !e	e	e	callback once per visited element in input order	Callback construction is pure; only the final application exposes e.
+List::fold	List	fold	source	pinned-prelude	s,a,e	('s -> 'a -> 's !e) -> 's -> list<'a> -> 's !e	e	e	step receives the accumulator then the element; empty input returns the seed	Step, seed and list evaluate left to right; step construction is pure.
+Map::get	Map	get	source+primitive	pinned-prelude	v	string -> map<'v> -> option<'v>	-	-	pure lookup; no callback invoked	Key then map evaluation; absence returns None; stored Some None differs from absence.
+Map::update	Map	update	source	pinned-prelude	v,e	string -> (option<'v> -> option<'v> !e) -> map<'v> -> map<'v> !e	e	e	callback invoked exactly once, including on absence	Callback construction is pure; only the final application exposes e. Some inserts or replaces; None removes; failure preserves the previous root.

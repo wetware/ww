@@ -1,0 +1,6 @@
+error: this expression has type `i32`, so it cannot be called as a function
+  --> source revision 12, line 2, column 15
+   |
+ 2 | let main () = square 2 3
+   |               ^^^^^^^^
+  = help: Check the number of arguments, or replace it with a function.

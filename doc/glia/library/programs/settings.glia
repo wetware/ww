@@ -1,0 +1,10 @@
+let add state line =
+  match state {
+    case Error reason -> Error reason
+    case Ok table ->
+      match setting line {
+        case Error reason -> Error reason
+        case Ok (key, value) -> Ok (Map::insert key value table)
+      }
+  }
+let settings lines = List::fold add (Ok {}) lines

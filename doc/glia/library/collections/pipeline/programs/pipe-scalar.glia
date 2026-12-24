@@ -1,0 +1,5 @@
+let inc x = x + 1
+let double x = x * 2
+let main () =
+  let result = 32 | inc | double in
+  Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 result)

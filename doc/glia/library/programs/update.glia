@@ -1,0 +1,7 @@
+let change old =
+  let _ = perform IO::write_string "!" in
+  match old {
+    case None -> Some 1
+    case Some _ -> None
+  }
+let edit table = Map::update "x" change table

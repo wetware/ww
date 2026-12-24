@@ -1,0 +1,2 @@
+let read reader root key = check (SharedMap::get reader root) key
+let load reader root = attempt (SharedMap::materialize reader root)
