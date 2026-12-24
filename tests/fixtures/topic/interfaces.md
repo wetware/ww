@@ -1,9 +1,9 @@
 # Dynamic discovery grants through PID0
 
-The [fixture schema](interfaces.capnp) imports the shared Topic and
-discovery schemas. The two build scripts resolve those imports to
-`authority` on the Host and `system` in the guest. The experiment adds
-no production method or boot path.
+The [shared schema](../../../capnp/discovery.capnp) generates bindings
+in `authority` on the Host and `system` in the guest. The fixture exercises
+the [production server](../../../crates/rpc/src/topic/datagram/view.rs)
+with injected interface changes and a bounded recording sink.
 
 ## Authority
 
@@ -31,7 +31,7 @@ per generation. The generation number only correlates entries across
 snapshots. The references confer authority. A recorded nomination grants
 no identity, membership or execution rights.
 
-## Fixture choices
+## Snapshot behavior
 
 | Input or event | Observable result |
 | --- | --- |
@@ -55,9 +55,9 @@ The provisional qualification limit is two entries per view. Each view
 stores one revision and permits one pending read across all aliases.
 Updates revoke removed grants before publishing the new revision. Unchanged
 entries reuse both clients. The child retains one subscription per live
-generation. The native test checks that 128 replacements without a reader
-release both the superseded recording sink and the Topic revoker and
-keep one current entry. Retained replies can keep revoked references alive.
+generation. Native tests check that 128 replacements without a reader
+release the superseded recording sinks and Topic revokers and keep one
+current entry. Retained replies can keep revoked references alive.
 They cannot restore either right. Revoking a grant does not join the
 underlying Datagram workers. The harness separately retires each owner
 after the child exits. The two-entry limit applies to the view. It excludes

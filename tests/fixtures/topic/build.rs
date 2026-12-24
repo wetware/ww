@@ -1,10 +1,4 @@
-mod interfaces_build;
-
 fn main() {
-    println!("cargo:rerun-if-changed=interfaces_build.rs");
-    if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "wasm32" {
-        interfaces_build::compile(".", "system");
-    }
     println!("cargo:rerun-if-changed=topic.capnp");
     println!("cargo:rerun-if-changed=relay.capnp");
     println!("cargo:rerun-if-changed=pressure.capnp");

@@ -1,13 +1,10 @@
 //! Two P3 roles. Only the fixture PID0 receives the child Executor.
-use crate::{
-    interfaces_capnp::interfaces,
-    lifecycle_capnp::{control, Command},
-};
+use crate::lifecycle_capnp::{control, Command};
 use capnp::capability::FromClientHook;
 use membrane::{membrane_with_guarded_handoff, MethodProfile};
 use std::{collections::BTreeMap, rc::Rc};
 use system::{
-    discovery_capnp::{candidate_sink, datagram},
+    discovery_capnp::{candidate_sink, datagram, interfaces},
     system_capnp::{executor, membrane as graft},
     topic_capnp::{consumer, publisher, subscriber, subscription, topic},
 };
