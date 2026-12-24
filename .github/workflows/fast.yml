@@ -421,6 +421,8 @@ jobs:
       shell: bash
       env:
         CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        # Ephemeral per-runner cache for compiled Topic probe components.
+        WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm-topic
       run: |
         set -euo pipefail
         log="$RUNNER_TEMP/topic.log"
@@ -492,7 +494,8 @@ jobs:
         cargo test --locked -p cell --lib whiteout
         cargo test --locked -p cell --test composer_kubo whiteout
         cargo test --locked -p ww --lib deployment::tests::
-        cargo test --locked -p ww --test image_check
+        WW_CWASM_DIR="${{ runner.temp }}/ww-cwasm-composer" \
+          cargo test --locked -p ww --test image_check
 
     - name: Test guest CID reads and cache retention with isolated Kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
