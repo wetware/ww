@@ -1010,6 +1010,46 @@ mod tests {
         assert!(e.text.is_empty());
         assert!(e.search.is_none());
         assert_eq!(e.entries.len(), HISTORY_ENTRIES);
+
+        let mut bounded = Editor::default();
+        for i in 0..3 {
+            let mut entry = "x".repeat(400_000);
+            entry.push(char::from(b'0' + i));
+            bounded.remember(entry);
+        }
+        assert_eq!(bounded.entries.len(), 2);
+        assert!(bounded.entries.iter().map(String::len).sum::<usize>() <= SOURCE_BYTES);
+        assert!(bounded.entries.front().unwrap().ends_with('2'));
+        assert!(bounded.entries.back().unwrap().ends_with('1'));
+    }
+
+    #[test]
+    fn unicode_reverse_search_uses_grapheme_geometry() {
+        let mut e = Editor::default();
+        e.remember("let 界 = 1".into());
+        e.remember("let 名 = \"👨\u{200d}👩\u{200d}👧\u{200d}👦\"".into());
+        e.begin_search();
+        e.search_insert("界");
+        assert_eq!(e.search.as_ref().unwrap().index, Some(1));
+        let mut out = String::new();
+        e.draw_styled(Mode::SingleLine, 32, false, &mut out);
+        let (line, back) = displayed(&out);
+        assert_eq!(line, "^R 界 -> let 界 = 1");
+        assert_eq!(back, None);
+        assert!(UnicodeWidthStr::width(line.as_str()) <= 31);
+
+        e.search_insert("e\u{301}");
+        assert!(e.search.as_ref().unwrap().index.is_none());
+        e.search_backspace();
+        assert_eq!(e.search.as_ref().unwrap().query, "界");
+        e.search_clear();
+        assert!(e.search.as_ref().unwrap().query.is_empty());
+        assert_eq!(e.search.as_ref().unwrap().index, Some(0));
+        let mut out = String::new();
+        e.draw_styled(Mode::SingleLine, 20, false, &mut out);
+        let (line, _) = displayed(&out);
+        assert!(line.starts_with("^R let 名"), "{line:?}");
+        assert_eq!(e.text, "");
     }
 
     #[test]
