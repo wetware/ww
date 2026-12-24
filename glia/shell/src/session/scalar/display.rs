@@ -1,11 +1,174 @@
-//! One terminal line per report. Rendering never consults a rolled-back graph.
+//! Cell-side display bounded by the reported frame. Compiler observations
+//! use the shared presentation crate; shell-owned values and failures keep the
+//! compact scalar display without fabricating compiler observations.
 use super::{EvalError, Failure, Report, Scalar};
-use crate::transport::{Display, Fault, DISPLAY_BYTES};
+use crate::transport::{Display, Fault, DISPLAY_BYTES, FRAME_BYTES};
+use glia_diagnostic::{Limits, Source};
 use glia_frontend::{
     analysis,
-    types::{Conflict, Constructor, Error, Origin},
+    diagnostic::{Detail, Observation},
+    types::{Conflict, Constructor, Error, Origin, Pin, ReplayEvidence, Step},
 };
 use std::fmt::{self, Write};
+
+/// `Kind::Reported` carries mode, outcome and truncation flag before the text.
+const REPORTED_PREFIX: usize = 3;
+const DIAGNOSTIC_BYTES: usize = DISPLAY_BYTES;
+const _: () = assert!(REPORTED_PREFIX + DIAGNOSTIC_BYTES <= FRAME_BYTES);
+
+/// Bound on distinct source revisions referenced by one retained observation.
+/// Checker conflict evidence retains at most `MAX_EVIDENCE` (16) steps.
+const MAX_SOURCE_REVISIONS: usize = 256;
+
+struct Revisions {
+    items: [u32; MAX_SOURCE_REVISIONS],
+    len: usize,
+}
+
+impl Revisions {
+    fn new() -> Self {
+        Self {
+            items: [0; MAX_SOURCE_REVISIONS],
+            len: 0,
+        }
+    }
+
+    fn add(&mut self, origin: &Origin) {
+        let revision = origin.source;
+        if self.items[..self.len].contains(&revision) {
+            return;
+        }
+        if self.len < MAX_SOURCE_REVISIONS {
+            self.items[self.len] = revision;
+            self.len += 1;
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        &self.items[..self.len]
+    }
+}
+
+fn add_pin(revisions: &mut Revisions, pin: &Pin) {
+    revisions.add(&pin.origin);
+    if let Some(replay) = &pin.replay {
+        add_replay(revisions, replay);
+    }
+}
+
+fn add_replay(revisions: &mut Revisions, replay: &ReplayEvidence) {
+    revisions.add(&replay.original);
+    revisions.add(&replay.usage);
+    revisions.add(&replay.binding_origin);
+    revisions.add(&replay.declaration_origin);
+}
+
+fn add_step(revisions: &mut Revisions, step: &Step) {
+    revisions.add(&step.origin);
+    if let Some(pin) = &step.pin {
+        add_pin(revisions, pin);
+    }
+    if let Some(replay) = &step.replay {
+        add_replay(revisions, replay);
+    }
+}
+
+fn add_conflict(revisions: &mut Revisions, proof: &Conflict) {
+    revisions.add(&proof.primary);
+    revisions.add(&proof.required);
+    if let Some(pin) = proof.pin() {
+        add_pin(revisions, pin);
+    }
+    for step in &proof.absence {
+        add_step(revisions, step);
+    }
+}
+
+fn observation_revisions(observation: &Observation<'_>, revisions: &mut Revisions) {
+    if let Some(primary) = &observation.primary {
+        revisions.add(primary);
+    }
+    match &observation.detail {
+        Detail::Conflict(effect) => {
+            revisions.add(effect.required);
+            if let Some(pin) = effect.pin {
+                add_pin(revisions, pin);
+            }
+            for step in effect.steps {
+                add_step(revisions, step);
+            }
+        }
+        Detail::Resource(Error::Conflict(proof)) => add_conflict(revisions, proof),
+        _ => {}
+    }
+}
+
+fn brief(report: glia_diagnostic::Report<'_>, sources: &[Source<'_>]) -> Result<Display, Fault> {
+    let rendered = glia_diagnostic::human(
+        &report,
+        sources,
+        Limits {
+            max_output_bytes: DIAGNOSTIC_BYTES,
+            ..Limits::default()
+        },
+    )
+    .map_err(|_| Fault::Protocol)?;
+    let text = String::from_utf8(rendered.bytes).map_err(|_| Fault::Protocol)?;
+    Ok(Display {
+        text,
+        truncated: rendered.truncated,
+    })
+}
+
+fn render_observation<'a>(
+    observation: Observation<'_>,
+    revision: u32,
+    current_source: &'a str,
+    retained: impl Fn(u32) -> Option<&'a str>,
+) -> Result<Display, Fault> {
+    let mut revisions = Revisions::new();
+    observation_revisions(&observation, &mut revisions);
+    let mut sources = Vec::new();
+    sources
+        .try_reserve_exact(revisions.len())
+        .map_err(|_| Fault::Allocation)?;
+    for &source_revision in revisions.as_slice() {
+        let text = if source_revision == revision {
+            Some(current_source)
+        } else {
+            retained(source_revision)
+        };
+        if let Some(text) = text {
+            sources.push(Source::new(source_revision, text));
+        }
+    }
+    brief(glia_diagnostic::Report::Compiler(observation), &sources)
+}
+
+pub(super) fn render<'a>(
+    report: &Report,
+    revision: u32,
+    current_source: &'a str,
+    retained: impl Fn(u32) -> Option<&'a str>,
+) -> Result<Display, Fault> {
+    match &report.result {
+        Err(EvalError::Check(failure)) => {
+            render_observation(failure.observation(), revision, current_source, retained)
+        }
+        Err(EvalError::Cancelled) => brief(
+            glia_diagnostic::Report::Interrupted {
+                stage: None,
+                primary: None,
+            },
+            &[],
+        ),
+        _ => render_scalar(report),
+    }
+}
 
 struct Line(String);
 
@@ -26,7 +189,7 @@ impl Write for Line {
     }
 }
 
-pub(super) fn render(report: &Report) -> Result<Display, Fault> {
+fn render_scalar(report: &Report) -> Result<Display, Fault> {
     let mut line = Line(String::new());
     line.0
         .try_reserve_exact(DISPLAY_BYTES)
@@ -148,27 +311,35 @@ fn graph(out: &mut Line, error: &Error) -> fmt::Result {
 mod tests {
     use super::*;
     use crate::{Outcome, Ticket};
+    use glia_frontend::DiagnosticKind;
 
-    #[test]
-    fn typed_values_and_revision_qualified_errors() {
-        let mut report = Report {
+    fn report(result: Result<Scalar, EvalError>) -> Report {
+        Report {
             ticket: Ticket {
                 owner: 1,
                 revision: 4,
             },
-            outcome: Outcome::Consumed,
-            result: Ok(Scalar::I32(42)),
-        };
-        assert_eq!(render(&report).unwrap().text, "- : i32 = 42");
+            outcome: Outcome::Rejected,
+            result,
+        }
+    }
+
+    #[test]
+    fn typed_values_and_shell_failures_keep_line_display() {
+        let mut report = report(Ok(Scalar::I32(42)));
+        report.outcome = Outcome::Consumed;
+        assert_eq!(
+            render(&report, 4, "42", |_| None).unwrap().text,
+            "- : i32 = 42"
+        );
         report.result = Err(EvalError::Fuel(Origin {
             source: 2,
             span: 15..20,
         }));
         assert_eq!(
-            render(&report).unwrap().text,
+            render(&report, 4, "42", |_| None).unwrap().text,
             "revision 2, bytes 15..20: evaluation fuel exhausted"
         );
-        report.outcome = Outcome::Rejected;
         report.result = Err(EvalError::Check(analysis::Failure::Mismatch {
             site: Origin {
                 source: 4,
@@ -177,12 +348,129 @@ mod tests {
             expected: Constructor::I32,
             actual: Constructor::Unit,
         }));
-        let line = render(&report).unwrap();
+        let display = render(&report, 4, "double ()", |_| None).unwrap();
         assert_eq!(
-            line.text,
-            "revision 4, bytes 7..9: expected i32, found unit"
+            display.text,
+            "error: this expression has type `unit`, but `i32` is required\n  --> source revision 4, line 1, column 8\n   |\n 1 | double ()\n   |        ^^\n  = help: Use an expression with type `i32`.\n"
         );
-        assert!(!line.truncated);
+        assert!(!display.truncated);
+    }
+
+    #[test]
+    fn interruption_is_explicit_brief_output() {
+        let report = report(Err(EvalError::Cancelled));
+        let display = render(&report, 4, "double ()", |_| None).unwrap();
+        assert_eq!(
+            display.text,
+            "error: the operation was interrupted before it finished\n  = help: Try again when you are ready.\n"
+        );
+        assert!(!display.truncated);
+    }
+
+    #[test]
+    fn exact_revision_sources_are_used_and_missing_sources_warn() {
+        let report = report(Err(EvalError::Check(analysis::Failure::Mismatch {
+            site: Origin {
+                source: 2,
+                span: 7..9,
+            },
+            expected: Constructor::I32,
+            actual: Constructor::Unit,
+        })));
+        let display = render(&report, 4, "newer source", |revision| {
+            (revision == 2).then_some("double ()")
+        })
+        .unwrap();
+        assert!(display.text.contains("1 | double ()"), "{}", display.text);
+        assert!(!display.text.contains("newer source"));
+        let missing = render(&report, 4, "newer source", |_| None).unwrap();
+        assert!(missing
+            .text
+            .contains("source code for revision 2 is unavailable"));
+        assert!(!missing.text.contains("newer source"));
+    }
+
+    #[test]
+    fn oversized_brief_is_bounded_with_one_marker() {
+        let report = report(Err(EvalError::Check(analysis::Failure::Parse {
+            revision: 4,
+            diagnostic: glia_frontend::Diagnostic {
+                kind: DiagnosticKind::Syntax,
+                span: 0..1,
+                line: 1,
+                column: 1,
+                expected: "token",
+                found: Some("a".repeat(10_000)),
+            },
+        })));
+        let display = render(&report, 4, "a", |_| None).unwrap();
+        assert!(display.truncated);
+        assert!(display.text.len() <= DIAGNOSTIC_BYTES);
+        assert_eq!(
+            display
+                .text
+                .matches("[diagnostic output truncated]")
+                .count()
+                + display.text.matches("[truncated]").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn syntax_error_brief_is_rendered_from_current_source() {
+        let report = report(Err(EvalError::Check(analysis::Failure::Parse {
+            revision: 4,
+            diagnostic: glia_frontend::Diagnostic {
+                kind: DiagnosticKind::Syntax,
+                span: 18..19,
+                line: 1,
+                column: 19,
+                expected: "an operand",
+                found: Some(")".into()),
+            },
+        })));
+        let display = render(&report, 4, "let main () = 1 + )", |_| None).unwrap();
+        assert_eq!(
+            display.text,
+            "error: expected an operand, but found \")\"\n  --> source revision 4, line 1, column 19\n   |\n 1 | let main () = 1 + )\n   |                   ^\n  = help: Add or correct the syntax at the marked location.\n"
+        );
+        assert!(!display.truncated);
+    }
+
+    #[test]
+    fn effect_conflict_brief_uses_compiler_observation_and_retained_source() {
+        use glia_frontend::analysis::{analyze_with_prelude, Prelude};
+        const SOURCE: &str = "let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h";
+        const PRELUDE: &str = "operation emit : i32 -> unit !{output}";
+        let mut work = 1 << 20;
+        let failure = analyze_with_prelude(
+            SOURCE,
+            1,
+            Prelude {
+                source: PRELUDE,
+                revision: 2,
+            },
+            &mut work,
+        )
+        .err()
+        .expect("expected effect conflict");
+        let report = Report {
+            ticket: Ticket {
+                owner: 1,
+                revision: 1,
+            },
+            outcome: Outcome::Rejected,
+            result: Err(EvalError::Check(failure)),
+        };
+        let display = render(&report, 1, SOURCE, |revision| {
+            (revision == 2).then_some(PRELUDE)
+        })
+        .unwrap();
+        assert_eq!(
+            display.text,
+            include_str!("../../../../diagnostic/tests/fixtures/conflict.human")
+        );
+        assert!(!display.truncated);
     }
 
     #[test]
@@ -194,5 +482,89 @@ mod tests {
         assert!(line.write_str("éé").is_err());
         assert_eq!(line.0.len(), DISPLAY_BYTES - 1);
         assert!(line.0.ends_with('é'));
+    }
+    #[test]
+    #[ignore = "measurement; run with --ignored --nocapture"]
+    fn measure_brief_rendering() {
+        use glia_frontend::analysis::{analyze_with_prelude, Prelude};
+        use std::time::Instant;
+        const SOURCE: &str = "let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h";
+        const PRELUDE: &str = "operation emit : i32 -> unit !{output}";
+        let mut work = 1 << 20;
+        let failure = analyze_with_prelude(
+            SOURCE,
+            1,
+            Prelude {
+                source: PRELUDE,
+                revision: 2,
+            },
+            &mut work,
+        )
+        .err()
+        .expect("expected effect conflict");
+        let conflict = Report {
+            ticket: Ticket {
+                owner: 1,
+                revision: 1,
+            },
+            outcome: Outcome::Rejected,
+            result: Err(EvalError::Check(failure)),
+        };
+        let mismatch = report(Err(EvalError::Check(analysis::Failure::Mismatch {
+            site: Origin {
+                source: 4,
+                span: 7..9,
+            },
+            expected: Constructor::I32,
+            actual: Constructor::Unit,
+        })));
+        let syntax = report(Err(EvalError::Check(analysis::Failure::Parse {
+            revision: 4,
+            diagnostic: glia_frontend::Diagnostic {
+                kind: DiagnosticKind::Syntax,
+                span: 18..19,
+                line: 1,
+                column: 19,
+                expected: "an operand",
+                found: Some(")".into()),
+            },
+        })));
+        let interrupted = report(Err(EvalError::Cancelled));
+        let oversized = report(Err(EvalError::Check(analysis::Failure::Parse {
+            revision: 4,
+            diagnostic: glia_frontend::Diagnostic {
+                kind: DiagnosticKind::Syntax,
+                span: 0..1,
+                line: 1,
+                column: 1,
+                expected: "token",
+                found: Some("a".repeat(10_000)),
+            },
+        })));
+        let cases: [(&str, &Report, &str, &str); 5] = [
+            ("effect_conflict", &conflict, SOURCE, PRELUDE),
+            ("type_mismatch", &mismatch, "double ()", ""),
+            ("syntax_error", &syntax, "let main () = 1 + )", ""),
+            ("interruption", &interrupted, "double ()", ""),
+            ("oversized_fallback", &oversized, "a", ""),
+        ];
+        for (name, report, source, prelude) in cases {
+            let iterations = 1_000;
+            let start = Instant::now();
+            let mut bytes = 0;
+            for _ in 0..iterations {
+                let display = render(report, report.ticket.revision(), source, |revision| {
+                    (revision == 2 && !prelude.is_empty()).then_some(prelude)
+                })
+                .unwrap();
+                bytes = display.text.len();
+            }
+            let elapsed = start.elapsed();
+            eprintln!(
+                "{name}: bytes={bytes} iterations={iterations} total_ms={:.3} ns_iter={}",
+                elapsed.as_secs_f64() * 1_000.0,
+                elapsed.as_nanos() / iterations
+            );
+        }
     }
 }

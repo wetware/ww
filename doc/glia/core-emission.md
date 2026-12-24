@@ -153,6 +153,70 @@ their static import and data requirements. The
 write ranges, actual function invocations, arguments, results, condition
 once-only evaluation, and unselected effects that never run.
 
+## Boolean short-circuit
+
+The checker represents `&&` and `||` as an explicit `Expression::ShortCircuit`
+with exact operator and operand spans. Both operands are checked as `bool`
+in source order and the result is `bool`. The effect occurrence joins the
+left operand and then the right operand at the full node span, including
+effects that a selected runtime path would skip. Checked IR retains
+`Op::ShortCircuit` with the operator kind, exact operator and full-node
+spans, original operand identities, the ordered join and both static
+effects. It never desugars short-circuit nodes into conditionals.
+
+The planner emits an explicit short-circuit region after evaluating the
+left operand once. A structured Wasm `if (result i32)` consumes that Bool:
+for `&&`, the true branch evaluates the right operand and the false branch
+pushes zero; for `||`, the true branch pushes one and the false branch
+evaluates the right operand. Both branches are statically planned and
+emitted, but only the selected branch executes. Typed failure in the left
+operand returns before the branch; failure in the selected right operand
+propagates without executing later actions or replaying prior effects.
+Nested short-circuit regions, outer conditionals and local bindings are
+tracked with exact markers and branch-binding rollback.
+
+The emitter validates operator identity, constant phase, branch baselines
+and stack types. Its charged scan reserves short-circuit regions, branch
+binding rollback capacity and emitted instructions; unselected branches
+retain their static import and data requirements. A pure Boolean
+short-circuit command remains import-free and memory-free. The
+[ordinary Cell probes](../../tests/glia/emission/short_circuit.rs) verify
+skipped and selected right operands, nested left associativity, pipe
+precedence, static purity rejection, failure prefixes and independent
+invocation observations that skipped helpers are never called.
+
+Static effects and purity include both operands even when the right branch is
+skipped; execution is left-once/right-selected without replay. This slice
+makes no installed, collection-lowering, representation or authority claim.
+
+## Forward application
+
+The [logical planner](../../glia/frontend/src/ir/specialize.rs) lowers each
+pipe stage in input-first order. It suspends the evaluated input on the
+machine stack, evaluates stage construction once, then invokes the stage
+transformation on the saved input before evaluating the next stage. Closed
+unary named functions and aliases use planned private calls with the original
+declaration and call occurrence. Closed callback literals bind their original
+formal from the suspended input and inline their body under a synthetic
+lexical scope. Callback body effects run only on invocation. A stage
+construction expression may contain local `let` initializers and effects;
+its result must resolve statically to a supported closed function or callback.
+
+Each stage keeps its exact checked `PipeStage` identity, operator and
+cumulative spans, application occurrence and inner and outer joins. Both
+planners produce identical actions. The emitter validates suspended pipe
+frames, callback formal slots, scope restoration and branch baselines. Typed
+failures from input evaluation, stage construction or a callback body return
+early and skip all later stages. Unsupported dynamic targets, partial
+applications and captures return `Unsupported` at the stage span.
+
+The charged scan accounts for suspended pipe frames, callback regions and
+branch-binding rollback capacity. Emission limits include pipe callback
+formals and locals. [Ordinary Cell probes](../../tests/glia/emission/pipe.rs)
+observe input, stage-construction and callback write ranges, actual direct
+stage calls, arguments and results, left associativity, failure prefixes and
+unselected effects that never run.
+
 ## Byte input
 
 The [reader](../../glia/frontend/src/ir/command/read.rs) adds one
@@ -181,15 +245,20 @@ over actions, formatted output bytes and possible buffer copies. The first
 pass declares locals. The second installs bindings at their stores. An
 owner index distinguishes activations in a single scratch table.
 
-For arithmetic, comparison, conditional and byte plans a charged scan counts
-instructions and peak logical and machine operands, including conversion
-temporaries and text pairs. Scratch includes suspended operands, suspended
-comparison frames, conditional regions, branch-binding rollback capacity and
-a stack of fold records. Each comparison frame checks its node and operand
-kind. Each conditional region checks its node, result kind, phase and
-baselines. Each fold record checks the fold identity, stage order and operand
-depth at the conditional join. The emitter reserves one temporary local per
-function that converts, reads or writes and one local per callback formal.
+For arithmetic, comparison, conditional, short-circuit, forward-application
+and byte plans a charged scan counts instructions and peak logical and machine
+operands, including conversion temporaries and text pairs. Scratch includes
+suspended operands, suspended comparison frames, conditional and
+short-circuit regions, suspended pipe frames, callback regions,
+branch-binding rollback capacity and a stack of fold records. Each
+comparison frame checks its node and operand kind. Each conditional region
+checks its node, result kind, phase and baselines. Each short-circuit region
+checks its node, operator phase, constant branch and baselines. Each pipe
+frame checks its stage and input kind, and each callback region checks its
+stage, result kind, scope restoration and baselines. Each fold record
+checks the fold identity, stage order and operand depth at the conditional
+join. The emitter reserves one temporary local per function that converts,
+reads or writes and one local per callback formal.
 
 Emission limits count functions including the wrapper and imports, slots per
 function including arguments, planned actions, scratch bytes and text bytes.

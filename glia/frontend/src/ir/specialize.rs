@@ -1,8 +1,11 @@
 //! A program-local plan for closed unary calls. Code is shared, values are
 //! evaluated at their source sites. No instruction here depends on a Wasm ABI.
-use super::{ArithmeticOperator, Definition, Id, Initializer, Node, Op, Program, Step};
+use super::{
+    ArithmeticOperator, Definition, Id, Initializer, Node, Op, PipeInput, PipeStage, Program, Step,
+};
+use crate::analysis::Application;
 use crate::types::{BindingId, Error, Instance, Origin, Row, RowExpr, Shape, Slot, Ty};
-use crate::{Comparison, Span};
+use crate::{Comparison, ShortCircuitOperator, Span};
 use std::ops::Range;
 
 mod budget;
@@ -79,6 +82,8 @@ pub(crate) struct Plan<'p> {
     pub text_calls: bool,
     // Reached booleans, comparisons or conditionals.
     pub branching: bool,
+    // Reached forward-application stages.
+    pub pipeline: bool,
 }
 
 pub(crate) struct Body<'p> {
@@ -112,6 +117,34 @@ pub(crate) enum Action<'p> {
     Compare(&'p Node<'p>, Scalar),
     /// Structured conditional region. The condition runs once beforehand.
     If(IfAction<'p>),
+    /// Structured short-circuit region with explicit operator identity.
+    ShortCircuit(ShortCircuitAction<'p>),
+    /// Suspend the evaluated pipe input while stage construction runs.
+    PipeSuspend {
+        stage: &'p PipeStage<'p>,
+        input: ValueKind,
+    },
+    /// Invoke a statically known closed unary stage on the suspended input.
+    PipeCall {
+        stage: &'p PipeStage<'p>,
+        instance: &'p Instance,
+        target: usize,
+        input: ValueKind,
+        result: ValueKind,
+    },
+    /// Bind the suspended input to a closed callback formal and enter its body.
+    PipeCallbackBegin {
+        stage: &'p PipeStage<'p>,
+        callback: &'p Node<'p>,
+        formal: Option<BindingId>,
+        input: ValueKind,
+        result: ValueKind,
+    },
+    /// Leave the callback body and keep its result as the next pipe input.
+    PipeCallbackEnd {
+        stage: &'p PipeStage<'p>,
+        result: ValueKind,
+    },
     /// Consume one argument and push one result. Preserve the actual use
     /// (possibly an alias) and the original call's effect occurrence.
     Call {
@@ -126,6 +159,14 @@ pub(crate) enum IfAction<'p> {
     Begin(&'p Node<'p>, ValueKind),
     Else(&'p Node<'p>, ValueKind),
     End(&'p Node<'p>, ValueKind),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ShortCircuitAction<'p> {
+    Begin(&'p Node<'p>),
+    Value(&'p Node<'p>, bool),
+    Else(&'p Node<'p>),
+    End(&'p Node<'p>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -180,6 +221,14 @@ enum Task<'p> {
     Combine(&'p Step),
     Bind(&'p Definition),
     Call(&'p Node<'p>, &'p Instance),
+    PipeStage(&'p Node<'p>, usize),
+    PipeConstruct(Id),
+    PipeInvoke(&'p Node<'p>, usize),
+    PipeCallbackEnd {
+        stage: &'p PipeStage<'p>,
+        result: ValueKind,
+        outer_callback: Option<Id>,
+    },
 }
 
 struct Frame {
@@ -196,6 +245,7 @@ struct Builder<'p, 'w> {
     forks: Vec<Fork>,
     text_calls: bool,
     branching: bool,
+    pipeline: bool,
     tasks: Vec<Task<'p>>,
     ops: Vec<Action<'p>>,
     // The body vector is also the FIFO. Entries before next have been
@@ -232,6 +282,7 @@ impl<'p> Plan<'p> {
             forks: Vec::new(),
             text_calls: false,
             branching: false,
+            pipeline: false,
             tasks: Vec::new(),
             ops: Vec::new(),
             bodies: Vec::new(),
@@ -263,6 +314,7 @@ impl<'p> Plan<'p> {
             usage: b.budget.usage,
             text_calls: b.text_calls,
             branching: b.branching,
+            pipeline: b.pipeline,
         })
     }
 }
@@ -319,24 +371,25 @@ impl<'p> Builder<'p, '_> {
     }
 
     fn value_kind(&mut self, node: &Node<'_>) -> Result<ValueKind> {
-        let (root, shape) = self.resolve(node.judgment.ty)?;
+        self.value_kind_ty(node.judgment.ty, &node.span)
+    }
+
+    fn value_kind_ty(&mut self, ty: Ty, span: &Span) -> Result<ValueKind> {
+        let (root, shape) = self.resolve(ty)?;
         match shape {
             Shape::Byte => Ok(ValueKind::Byte),
             Shape::Option(inner) if self.resolve(inner)?.1 == Shape::Byte => {
                 Ok(ValueKind::OptionByte)
             }
             Shape::Pair(left, right) => {
-                let fields = [
-                    self.scalar(left, &node.span)?,
-                    self.scalar(right, &node.span)?,
-                ];
+                let fields = [self.scalar(left, span)?, self.scalar(right, span)?];
                 if fields.contains(&Scalar::Text) {
-                    return Err(self.unsupported(&node.span));
+                    return Err(self.unsupported(span));
                 }
                 Ok(ValueKind::Pair(fields))
             }
             _ => self
-                .resolved_scalar(root, shape, &node.span)
+                .resolved_scalar(root, shape, span)
                 .map(ValueKind::Scalar),
         }
     }
@@ -537,6 +590,17 @@ impl<'p> Builder<'p, '_> {
                     self.emit(Action::Bind(def, kind))?;
                 }
                 Task::Call(site, instance) => self.invoke(site, instance)?,
+                Task::PipeStage(node, index) => self.pipe_stage(node, index)?,
+                Task::PipeConstruct(id) => self.pipe_construct(id)?,
+                Task::PipeInvoke(node, index) => self.pipe_invoke(node, index)?,
+                Task::PipeCallbackEnd {
+                    stage,
+                    result,
+                    outer_callback,
+                } => {
+                    self.emit(Action::PipeCallbackEnd { stage, result })?;
+                    self.callback = outer_callback;
+                }
             }
         }
         Ok(())
@@ -616,7 +680,9 @@ impl<'p> Builder<'p, '_> {
                 | Op::Let(..)
                 | Op::Apply { .. }
                 | Op::Compare { .. }
-                | Op::If { .. } => {}
+                | Op::ShortCircuit { .. }
+                | Op::If { .. }
+                | Op::Pipe { .. } => {}
                 _ => self.pure(node.judgment.evaluation, &node.span)?,
             }
         } else {
@@ -649,9 +715,16 @@ impl<'p> Builder<'p, '_> {
                 comparison,
                 ..
             } => self.compare(id, node, left, right, comparison),
+            Op::ShortCircuit {
+                left,
+                right,
+                operator,
+                ..
+            } => self.short_circuit(id, node, left, right, operator),
             Op::If {
                 condition, yes, no, ..
             } => self.conditional(id, node, condition, yes, no),
+            Op::Pipe { first, start, end } => self.pipe(id, node, first, start, end),
             Op::Reference(instance) => {
                 let slot = self
                     .bindings
@@ -767,6 +840,82 @@ impl<'p> Builder<'p, '_> {
         self.schedule(Task::Eval(left))
     }
 
+    fn short_circuit(
+        &mut self,
+        id: Id,
+        node: &'p Node<'p>,
+        left: Id,
+        right: Id,
+        operator: ShortCircuitOperator,
+    ) -> Result<()> {
+        if left.0 >= id.0 || right.0 >= id.0 {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        let bool_kind = ValueKind::Scalar(Scalar::Bool);
+        if self.value_kind(node)? != bool_kind {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        let Op::ShortCircuit {
+            operator: retained_operator,
+            operator_start,
+            operator_end,
+            join,
+            ..
+        } = node.op
+        else {
+            return Err(Failure::InconsistentAnalysis);
+        };
+        let left_node = self.program.node(left);
+        let right_node = self.program.node(right);
+        if retained_operator != operator
+            || operator_start >= operator_end
+            || operator_start < node.span.start
+            || operator_end > node.span.end
+            || join.origin.source != self.program.revision
+            || join.origin.span != node.span
+            || join.result.row() != node.judgment.evaluation
+            || join.left.row() != left_node.judgment.evaluation
+            || join.right.row() != right_node.judgment.evaluation
+            || left_node.scope != node.scope
+            || right_node.scope != node.scope
+            || self.value_kind(left_node)? != bool_kind
+            || self.value_kind(right_node)? != bool_kind
+        {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        self.branching = true;
+        self.schedule(Task::Action(Action::ShortCircuit(ShortCircuitAction::End(
+            node,
+        ))))?;
+        match operator {
+            ShortCircuitOperator::And => {
+                self.schedule(Task::Action(Action::ShortCircuit(
+                    ShortCircuitAction::Value(node, false),
+                )))?;
+                self.schedule(Task::Action(Action::ShortCircuit(
+                    ShortCircuitAction::Else(node),
+                )))?;
+                self.schedule(Task::Eval(right))?;
+                self.schedule(Task::Action(Action::ShortCircuit(
+                    ShortCircuitAction::Begin(node),
+                )))?;
+            }
+            ShortCircuitOperator::Or => {
+                self.schedule(Task::Eval(right))?;
+                self.schedule(Task::Action(Action::ShortCircuit(
+                    ShortCircuitAction::Else(node),
+                )))?;
+                self.schedule(Task::Action(Action::ShortCircuit(
+                    ShortCircuitAction::Value(node, true),
+                )))?;
+                self.schedule(Task::Action(Action::ShortCircuit(
+                    ShortCircuitAction::Begin(node),
+                )))?;
+            }
+        }
+        self.schedule(Task::Eval(left))
+    }
+
     fn conditional(
         &mut self,
         id: Id,
@@ -801,6 +950,234 @@ impl<'p> Builder<'p, '_> {
         self.schedule(Task::Eval(yes))?;
         self.schedule(Task::Action(Action::If(IfAction::Begin(node, kind))))?;
         self.schedule(Task::Eval(condition))
+    }
+
+    fn pipe(
+        &mut self,
+        id: Id,
+        node: &'p Node<'p>,
+        first: Id,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        let stages = self
+            .program
+            .pipes
+            .get(start..end)
+            .ok_or(Failure::InconsistentAnalysis)?;
+        if stages.is_empty() || first.0 >= id.0 {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        let first_node = self.program.node(first);
+        let mut previous: Option<&'p Application> = None;
+        for (index, stage) in stages.iter().enumerate() {
+            if stage.owner != id
+                || stage.stage.0 >= id.0
+                || stage.application.span != stage.span
+                || stage.pipe.start >= stage.pipe.end
+                || stage.pipe.start < stage.span.start
+                || stage.pipe.end > stage.span.end
+                || stage.outer.origin.source != self.program.revision
+                || stage.outer.origin.span != stage.span
+                || stage.outer.result != stage.application.effect
+                || stage.inner.origin.source != self.program.revision
+                || stage.inner.origin.span != stage.span
+                || stage.inner.result != stage.outer.left
+            {
+                return Err(Failure::InconsistentAnalysis);
+            }
+            match (index, stage.input) {
+                (0, PipeInput::First(source)) if source == first => {}
+                (i, PipeInput::Previous(prev)) if i > 0 && prev + 1 == i => {}
+                _ => return Err(Failure::InconsistentAnalysis),
+            }
+            let stage_node = self.program.node(stage.stage);
+            if stage.application.callee != stage_node.judgment {
+                return Err(Failure::InconsistentAnalysis);
+            }
+            let input_judgment = if index == 0 {
+                first_node.judgment
+            } else {
+                previous.ok_or(Failure::InconsistentAnalysis)?.result
+            };
+            if stage.application.argument != input_judgment
+                || stage.application.result.evaluation != stage.application.effect.row()
+            {
+                return Err(Failure::InconsistentAnalysis);
+            }
+            previous = Some(stage.application);
+        }
+        if previous.ok_or(Failure::InconsistentAnalysis)?.result != node.judgment {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        self.pipeline = true;
+        self.schedule(Task::PipeStage(node, 0))?;
+        self.schedule(Task::Eval(first))
+    }
+
+    fn pipe_stage(&mut self, node: &'p Node<'p>, index: usize) -> Result<()> {
+        let Op::Pipe { start, end, .. } = node.op else {
+            return Err(Failure::InconsistentAnalysis);
+        };
+        if end <= start || index >= end - start {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        let stage = self
+            .program
+            .pipes
+            .get(start + index)
+            .ok_or(Failure::InconsistentAnalysis)?;
+        let input = self.value_kind_ty(stage.application.argument.ty, &stage.span)?;
+        if matches!(input, ValueKind::Pair(_)) {
+            return Err(self.unsupported(&stage.span));
+        }
+        self.emit(Action::PipeSuspend { stage, input })?;
+        self.schedule(Task::PipeInvoke(node, index))?;
+        self.schedule(Task::PipeConstruct(stage.stage))
+    }
+
+    fn pipe_construct(&mut self, id: Id) -> Result<()> {
+        let node = self.program.node(id);
+        match node.op {
+            Op::Group(child) => self.schedule(Task::PipeConstruct(child)),
+            Op::Let(local, tail) => {
+                self.schedule(Task::PipeConstruct(tail))?;
+                self.define(self.program.local(local))
+            }
+            Op::Reference(_) | Op::Callback { .. } => Ok(()),
+            _ => Err(self.unsupported(&node.span)),
+        }
+    }
+
+    fn pipe_invoke(&mut self, node: &'p Node<'p>, index: usize) -> Result<()> {
+        let Op::Pipe { start, end, .. } = node.op else {
+            return Err(Failure::InconsistentAnalysis);
+        };
+        let count = end
+            .checked_sub(start)
+            .filter(|&count| count > 0 && index < count)
+            .ok_or(Failure::InconsistentAnalysis)?;
+        let stage = self
+            .program
+            .pipes
+            .get(start + index)
+            .ok_or(Failure::InconsistentAnalysis)?;
+        let input = self.value_kind_ty(stage.application.argument.ty, &stage.span)?;
+        let result = self.value_kind_ty(stage.application.result.ty, &stage.span)?;
+        if matches!(input, ValueKind::Pair(_)) || matches!(result, ValueKind::Pair(_)) {
+            return Err(self.unsupported(&stage.span));
+        }
+        let mut callable_id = stage.stage;
+        loop {
+            self.budget.charge(1)?;
+            let callable = self.program.node(callable_id);
+            match callable.op {
+                Op::Group(next) | Op::Let(_, next) => callable_id = next,
+                _ => break,
+            }
+        }
+        let callable = self.program.node(callable_id);
+        match callable.op {
+            Op::Reference(instance) => {
+                self.pure(stage.application.latent, &stage.span)?;
+                let mut map = self
+                    .program
+                    .graph
+                    .correspondence(instance.id, self.budget.work)?;
+                let declaration = map.declaration();
+                let Some(root) = map.root() else {
+                    return Err(self.unsupported(&stage.span));
+                };
+                if map.type_slot(root)? != Some(Slot::Fresh(instance.ty)) {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                let (
+                    _,
+                    Shape::Arrow {
+                        argument,
+                        result: result_ty,
+                        ..
+                    },
+                ) = self.resolve(instance.ty)?
+                else {
+                    return Err(Failure::InconsistentAnalysis);
+                };
+                let key = Key {
+                    declaration,
+                    argument: self.scalar(argument, &stage.span)?,
+                    result: self.scalar(result_ty, &stage.span)?,
+                };
+                if ValueKind::Scalar(key.argument) != input
+                    || ValueKind::Scalar(key.result) != result
+                {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                if key.argument == Scalar::Text || key.result == Scalar::Text {
+                    self.text_calls = true;
+                }
+                self.budget.call()?;
+                let target = self.register(key)?;
+                self.emit(Action::PipeCall {
+                    stage,
+                    instance,
+                    target,
+                    input,
+                    result,
+                })?;
+                if index + 1 < count {
+                    self.schedule(Task::PipeStage(node, index + 1))?;
+                }
+                Ok(())
+            }
+            Op::Callback { formal, body, .. } => {
+                let body_node = self.program.node(body);
+                if self.value_kind(body_node)? != result
+                    || self.value_kind_ty(formal.ty, &stage.span)? != input
+                    || (formal.binding.is_none() && input != ValueKind::Scalar(Scalar::Unit))
+                {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                if !self.io_scope() {
+                    self.pure(stage.application.latent, &stage.span)?;
+                }
+                self.callback_effect(
+                    stage.application.latent,
+                    body_node.judgment.evaluation,
+                    &stage.span,
+                )?;
+                if let Some(id) = formal.binding {
+                    let slot = self
+                        .bindings
+                        .get_mut(id.index as usize)
+                        .ok_or(Failure::InconsistentAnalysis)?;
+                    *slot = Binding::Data {
+                        id,
+                        owner: self.frame.as_ref().map(|frame| frame.number),
+                        callback: Some(callable_id),
+                        kind: input,
+                    };
+                }
+                self.emit(Action::PipeCallbackBegin {
+                    stage,
+                    callback: callable,
+                    formal: formal.binding,
+                    input,
+                    result,
+                })?;
+                if index + 1 < count {
+                    self.schedule(Task::PipeStage(node, index + 1))?;
+                }
+                let outer_callback = self.callback;
+                self.callback = Some(callable_id);
+                self.schedule(Task::PipeCallbackEnd {
+                    stage,
+                    result,
+                    outer_callback,
+                })?;
+                self.schedule(Task::Eval(body))
+            }
+            _ => Err(self.unsupported(&stage.span)),
+        }
     }
 
     fn invoke(&mut self, site: &'p Node<'p>, instance: &'p Instance) -> Result<()> {

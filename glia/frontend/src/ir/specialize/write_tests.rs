@@ -59,6 +59,9 @@ enum Event {
     WriteError(Span),
     Compare(bool),
     Condition(bool),
+    PipeSuspend(Span),
+    PipeCall(Span, usize),
+    PipeCallback(Span),
     Return,
 }
 
@@ -93,6 +96,9 @@ fn with_input<'p>(plan: &Plan<'p>, fail: usize, input: ResultInput) -> Vec<Event
     let mut active = Vec::new();
     let mut branches: Vec<Branch<'p>> = Vec::new();
     let mut compared: Vec<(&'p Node<'p>, Scalar, Value<'p>)> = Vec::new();
+    let mut pipe_saved: Vec<(&'p PipeStage<'p>, Value<'p>)> = Vec::new();
+    let mut callback_frames: Vec<(&'p PipeStage<'p>, usize)> = Vec::new();
+    let mut arithmetic_saved: Vec<(&'p Step, i32)> = Vec::new();
     let mut frames = vec![
         (plan.bodies[plan.entry].ops.clone(), 0),
         (plan.init.clone(), 0),
@@ -189,6 +195,105 @@ fn with_input<'p>(plan: &Plan<'p>, fail: usize, input: ResultInput) -> Vec<Event
                 assert!(std::ptr::eq(frame.node, node) && frame.kind == kind);
                 let value = top.take().unwrap();
                 assert_eq!(value.kind(), kind);
+                top = Some(value);
+            }
+            Action::BeginRhs(step) => {
+                let Some(Value::I32(left)) = top.take() else {
+                    panic!()
+                };
+                arithmetic_saved.push((step, left));
+                top = None;
+            }
+            Action::Arithmetic(step) => match step.operator {
+                ArithmeticOperator::Negate => {
+                    let Some(Value::I32(value)) = top.take() else {
+                        panic!()
+                    };
+                    top = Some(Value::I32(value.wrapping_neg()));
+                }
+                ArithmeticOperator::Infix(op) => {
+                    let Some(Value::I32(right)) = top.take() else {
+                        panic!()
+                    };
+                    let (begin, left) = arithmetic_saved.pop().unwrap();
+                    assert!(std::ptr::eq(begin, step));
+                    let value = match op {
+                        crate::Operator::Add => left.wrapping_add(right),
+                        crate::Operator::Subtract => left.wrapping_sub(right),
+                        crate::Operator::Multiply => left.wrapping_mul(right),
+                    };
+                    top = Some(Value::I32(value));
+                }
+            },
+            Action::PipeSuspend { stage, input } => {
+                let value = top.take().unwrap();
+                assert_eq!(value.kind(), input);
+                events.push(PipeSuspend(stage.span.clone()));
+                pipe_saved.push((stage, value));
+                top = None;
+            }
+            Action::PipeCall {
+                stage,
+                target,
+                input,
+                result,
+                ..
+            } => {
+                assert!(top.is_none());
+                let (saved, value) = pipe_saved.pop().unwrap();
+                assert!(std::ptr::eq(saved, stage));
+                assert_eq!(value.kind(), input);
+                let body = &plan.bodies[target];
+                assert_eq!(ValueKind::Scalar(body.key.argument), input);
+                assert_eq!(ValueKind::Scalar(body.key.result), result);
+                events.push(PipeCall(stage.span.clone(), target));
+                frames.push((body.ops.clone(), values.len()));
+                let Initializer::Function { parameter, .. } = body.def.kind else {
+                    panic!()
+                };
+                if let Some(id) = parameter {
+                    values.push((id, value));
+                } else {
+                    assert_eq!(value.kind(), ValueKind::Scalar(Scalar::Unit));
+                }
+                top = None;
+            }
+            Action::PipeCallbackBegin {
+                stage,
+                callback,
+                formal,
+                input,
+                result,
+                ..
+            } => {
+                assert!(top.is_none());
+                let (saved, value) = pipe_saved.pop().unwrap();
+                assert!(std::ptr::eq(saved, stage));
+                assert_eq!(value.kind(), input);
+                let Op::Callback {
+                    formal: expected, ..
+                } = callback.op
+                else {
+                    panic!()
+                };
+                assert_eq!(expected.binding, formal);
+                let _ = result;
+                events.push(PipeCallback(stage.span.clone()));
+                let base = values.len();
+                if let Some(id) = formal {
+                    values.push((id, value));
+                } else {
+                    assert_eq!(value.kind(), ValueKind::Scalar(Scalar::Unit));
+                }
+                callback_frames.push((stage, base));
+                top = None;
+            }
+            Action::PipeCallbackEnd { stage, result } => {
+                let (saved, base) = callback_frames.pop().unwrap();
+                assert!(std::ptr::eq(saved, stage));
+                let value = top.take().unwrap();
+                assert_eq!(value.kind(), result);
+                values.truncate(base);
                 top = Some(value);
             }
             Action::Call { target, site, .. } => {
@@ -296,7 +401,15 @@ fn with_input<'p>(plan: &Plan<'p>, fail: usize, input: ResultInput) -> Vec<Event
             _ => panic!("unexpected action in byte fixture"),
         }
     }
-    assert!(active.is_empty() && skip.is_none() && branches.is_empty() && compared.is_empty());
+    assert!(
+        active.is_empty()
+            && skip.is_none()
+            && branches.is_empty()
+            && compared.is_empty()
+            && pipe_saved.is_empty()
+            && callback_frames.is_empty()
+            && arithmetic_saved.is_empty()
+    );
     assert_eq!(top, Some(Value::Unit));
     events
 }
@@ -1032,6 +1145,182 @@ fn unselected_calls_remain_planned_but_never_execute() {
         assert_eq!(
             trace(plan, 0),
             [Condition(true), Invoke(call..call + "left ()".len())]
+        );
+    });
+}
+
+fn non_pipe(events: Vec<Event>) -> Vec<Event> {
+    events
+        .into_iter()
+        .filter(|event| !matches!(event, PipeSuspend(_) | PipeCall(_, _) | PipeCallback(_)))
+        .collect()
+}
+
+#[test]
+fn pipeline_runs_input_construction_and_callbacks_once_in_order() {
+    let source = r#"let inc x = x + 1
+        let main () =
+          let value =
+            (let _ = perform IO::write_string "in" in 1)
+            | (let _ = perform IO::write_string "s1" in inc)
+            | (func x -> let _ = perform IO::write_string "cb" in x + 1)
+            | (let _ = perform IO::write_string "s2" in inc)
+          in
+          Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 value)"#;
+    let span = |token: &str| {
+        let start = source.find(token).unwrap();
+        start..start + token.len()
+    };
+    let input_site = span(r#"perform IO::write_string "in""#);
+    verify(source, |plan| {
+        let events = trace(plan, 0);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, PipeSuspend(_)))
+                .count(),
+            3
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, PipeCall(_, _)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, PipeCallback(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            non_pipe(events),
+            [
+                StringRange(span(r#""in""#)),
+                StringRange(span(r#""s1""#)),
+                StringRange(span(r#""cb""#)),
+                StringRange(span(r#""s2""#)),
+                Default,
+                Literal,
+                Convert(4, Some(4)),
+                Enter(4),
+                Write(4),
+                Return,
+            ]
+        );
+        let failed_input = trace(plan, 1);
+        assert_eq!(
+            non_pipe(failed_input.clone()),
+            [StringRange(span(r#""in""#)), WriteError(input_site.clone()),]
+        );
+        assert!(!failed_input
+            .iter()
+            .any(|event| matches!(event, PipeSuspend(_) | PipeCall(..))));
+        let failed_stage = trace(plan, 2);
+        assert_eq!(
+            non_pipe(failed_stage),
+            [
+                StringRange(span(r#""in""#)),
+                StringRange(span(r#""s1""#)),
+                WriteError(span(r#"perform IO::write_string "s1""#)),
+            ]
+        );
+        let failed_callback = trace(plan, 3);
+        assert_eq!(
+            non_pipe(failed_callback),
+            [
+                StringRange(span(r#""in""#)),
+                StringRange(span(r#""s1""#)),
+                StringRange(span(r#""cb""#)),
+                WriteError(span(r#"perform IO::write_string "cb""#)),
+            ]
+        );
+        let failed_later = trace(plan, 4);
+        assert_eq!(
+            non_pipe(failed_later),
+            [
+                StringRange(span(r#""in""#)),
+                StringRange(span(r#""s1""#)),
+                StringRange(span(r#""cb""#)),
+                StringRange(span(r#""s2""#)),
+                WriteError(span(r#"perform IO::write_string "s2""#)),
+            ]
+        );
+        let failed_write = trace(plan, 5);
+        assert_eq!(
+            non_pipe(failed_write),
+            [
+                StringRange(span(r#""in""#)),
+                StringRange(span(r#""s1""#)),
+                StringRange(span(r#""cb""#)),
+                StringRange(span(r#""s2""#)),
+                Default,
+                Literal,
+                Convert(4, Some(4)),
+                Enter(4),
+                Write(4),
+                WriteError(span("perform IO::write_byte b")),
+            ]
+        );
+    });
+    let source = r#"let f x = x * 2
+        let g x = x + 3
+        let main () =
+          Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 (2 | f | g))"#;
+    verify(source, |plan| {
+        assert_eq!(
+            non_pipe(trace(plan, 0)),
+            [
+                Default,
+                Literal,
+                Convert(7, Some(7)),
+                Enter(7),
+                Write(7),
+                Return
+            ]
+        );
+    });
+}
+
+#[test]
+fn pipeline_callbacks_carry_text_values_and_effects() {
+    let source = r#"let main () =
+        let out =
+          (let _ = perform IO::write_string "pre" in "/about")
+          | (func p -> let _ = perform IO::write_string ":" in p)
+          | (func p -> let _ = perform IO::write_string "!" in p)
+        in
+        perform IO::write_string out"#;
+    let span = |token: &str| {
+        let start = source.find(token).unwrap();
+        start..start + token.len()
+    };
+    verify(source, |plan| {
+        let events = trace(plan, 0);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, PipeCallback(_)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            non_pipe(events),
+            [
+                StringRange(span(r#""pre""#)),
+                StringRange(span("\":\"")),
+                StringRange(span(r#""!""#)),
+                StringRange(span(r#""/about""#)),
+            ]
+        );
+        assert_eq!(
+            non_pipe(trace(plan, 1)),
+            [
+                StringRange(span(r#""pre""#)),
+                WriteError(span(r#"perform IO::write_string "pre""#)),
+            ]
         );
     });
 }

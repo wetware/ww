@@ -555,6 +555,9 @@ impl<'f> Checker<'_, 'f, '_> {
     }
 
     fn step(&mut self, task: Task<'f>) -> Result<()> {
+        if matches!(&task, Task::Map { .. }) {
+            return self.step_map(task);
+        }
         let (expr, fact) = match task {
             Task::Bind {
                 def,
@@ -691,38 +694,8 @@ impl<'f> Checker<'_, 'f, '_> {
                         )?;
                         return Ok(());
                     }
-                    Expression::Map(entries) => {
-                        let count = entries.len();
-                        if count == 0 {
-                            let value = self.tx.alloc(Shape::Variable)?;
-                            let map = self.tx.alloc(Shape::Map(value))?;
-                            let mut fact =
-                                self.leaf(expr, Fact::new(scope, map, self.empty), position)?;
-                            fact.detail = Detail::Map {
-                                start: 0,
-                                nonexpansive: true,
-                            };
-                            self.tables.facts[expr.index()] = Some(fact);
-                            return Ok(());
-                        }
-                        let start = self.reserve_map_joins(count - 1)?;
-                        push(
-                            &mut self.tasks,
-                            Task::Map {
-                                expr,
-                                index: 0,
-                                start,
-                                scope,
-                                ty: None,
-                                effect: None,
-                                nonexpansive: true,
-                            },
-                        )?;
-                        push(
-                            &mut self.tasks,
-                            Task::Eval(entries.get(0).unwrap().value, scope, Position::Ordinary),
-                        )?;
-                        return Ok(());
+                    Expression::Map(_) => {
+                        return self.eval_map(expr, scope, position);
                     }
                     Expression::Let(def, tail) => {
                         return self.define(def, scope, Some((expr, tail)))
@@ -953,68 +926,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 fact.detail = Detail::Infix(start);
                 (expr, fact)
             }
-            Task::Map {
-                expr,
-                index,
-                start,
-                scope,
-                ty,
-                effect,
-                nonexpansive,
-            } => {
-                let Expression::Map(entries) = expr.kind() else {
-                    unreachable!()
-                };
-                let entry = entries.get(index).expect("map entry");
-                let value = self.fact(entry.value);
-                let (ty, effect, nonexpansive) = if let (Some(ty), Some(previous)) = (ty, effect) {
-                    *self.span = entry.value.span();
-                    self.tx
-                        .unify(ty, value.judgment.ty, self.origin(entry.value.span()))?;
-                    let end = if index + 1 == entries.len() {
-                        expr.span().end
-                    } else {
-                        entry.value.span().end
-                    };
-                    *self.span = expr.span().start..end;
-                    let joined =
-                        self.join(previous, value.effect, self.origin(self.span.clone()))?;
-                    let JoinSource::Join { index: join, .. } = joined.source() else {
-                        unreachable!()
-                    };
-                    self.tables.map_joins[start + index - 1] = join;
-                    (ty, joined, nonexpansive && value.nonexpansive())
-                } else {
-                    (value.judgment.ty, value.effect, value.nonexpansive())
-                };
-                if let Some(next) = entries.get(index + 1) {
-                    push(
-                        &mut self.tasks,
-                        Task::Map {
-                            expr,
-                            index: index + 1,
-                            start,
-                            scope,
-                            ty: Some(ty),
-                            effect: Some(effect),
-                            nonexpansive,
-                        },
-                    )?;
-                    push(
-                        &mut self.tasks,
-                        Task::Eval(next.value, scope, Position::Ordinary),
-                    )?;
-                    return Ok(());
-                }
-                let map = self.tx.alloc(Shape::Map(ty))?;
-                let mut fact = Fact::new(scope, map, effect);
-                fact.detail = Detail::Map {
-                    start,
-                    nonexpansive,
-                };
-                *self.span = expr.span();
-                (expr, fact)
-            }
+            Task::Map { .. } => unreachable!(),
             Task::Apply(expr, index) => {
                 let Expression::Apply(callee, args) = expr.kind() else {
                     unreachable!()
@@ -1114,6 +1026,109 @@ impl<'f> Checker<'_, 'f, '_> {
         indices.try_reserve(count).map_err(|_| Error::Allocation)?;
         indices.resize(start + count, 0);
         Ok(start)
+    }
+
+    fn eval_map(&mut self, expr: Expr<'f>, scope: Scope, position: Position) -> Result<()> {
+        let Expression::Map(entries) = expr.kind() else {
+            unreachable!()
+        };
+        let count = entries.len();
+        if count == 0 {
+            let value = self.tx.alloc(Shape::Variable)?;
+            let map = self.tx.alloc(Shape::Map(value))?;
+            let mut fact = self.leaf(expr, Fact::new(scope, map, self.empty), position)?;
+            fact.detail = Detail::Map {
+                start: 0,
+                nonexpansive: true,
+            };
+            self.tables.facts[expr.index()] = Some(fact);
+            return Ok(());
+        }
+        let start = self.reserve_map_joins(count - 1)?;
+        push(
+            &mut self.tasks,
+            Task::Map {
+                expr,
+                index: 0,
+                start,
+                scope,
+                ty: None,
+                effect: None,
+                nonexpansive: true,
+            },
+        )?;
+        push(
+            &mut self.tasks,
+            Task::Eval(entries.get(0).unwrap().value, scope, Position::Ordinary),
+        )?;
+        Ok(())
+    }
+
+    fn step_map(&mut self, task: Task<'f>) -> Result<()> {
+        let Task::Map {
+            expr,
+            index,
+            start,
+            scope,
+            ty,
+            effect,
+            nonexpansive,
+        } = task
+        else {
+            unreachable!()
+        };
+        let Expression::Map(entries) = expr.kind() else {
+            unreachable!()
+        };
+        let entry = entries.get(index).expect("map entry");
+        let value = self.fact(entry.value);
+        let (ty, effect, nonexpansive) = if let (Some(ty), Some(previous)) = (ty, effect) {
+            *self.span = entry.value.span();
+            self.tx
+                .unify(ty, value.judgment.ty, self.origin(entry.value.span()))?;
+            let end = if index + 1 == entries.len() {
+                expr.span().end
+            } else {
+                entry.value.span().end
+            };
+            *self.span = expr.span().start..end;
+            let joined = self.join(previous, value.effect, self.origin(self.span.clone()))?;
+            let JoinSource::Join { index: join, .. } = joined.source() else {
+                unreachable!()
+            };
+            self.tables.map_joins[start + index - 1] = join;
+            (ty, joined, nonexpansive && value.nonexpansive())
+        } else {
+            (value.judgment.ty, value.effect, value.nonexpansive())
+        };
+        if let Some(next) = entries.get(index + 1) {
+            push(
+                &mut self.tasks,
+                Task::Map {
+                    expr,
+                    index: index + 1,
+                    start,
+                    scope,
+                    ty: Some(ty),
+                    effect: Some(effect),
+                    nonexpansive,
+                },
+            )?;
+            push(
+                &mut self.tasks,
+                Task::Eval(next.value, scope, Position::Ordinary),
+            )?;
+            return Ok(());
+        }
+        let map = self.tx.alloc(Shape::Map(ty))?;
+        let mut fact = Fact::new(scope, map, effect);
+        fact.detail = Detail::Map {
+            start,
+            nonexpansive,
+        };
+        *self.span = expr.span();
+        self.tables.facts[expr.index()] = Some(fact);
+        Ok(())
     }
 
     fn operand(&mut self, expr: Expr<'_>, ty: Ty) -> Result<Fact> {
