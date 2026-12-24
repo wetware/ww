@@ -4,5 +4,4 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-unicode-segmentation = "=1.13.2"
-unicode-width = "=0.2.2"
+glia-geometry = { path = "../geometry" }

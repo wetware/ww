@@ -2,8 +2,9 @@
 use crate::prepare::{
     EffectPrepared, Missing, PinPrepared, Prepared, ReplayPrepared, StepPrepared,
 };
-use crate::source::{escape_char, is_escaped, SourceStatus, SpanPrepared};
+use crate::source::{SourceStatus, SpanPrepared};
 use crate::{HumanDetail, LimitError, Limits, Rendered, SCHEMA};
+use glia_geometry::{escape_char, is_escaped};
 use std::fmt::{self, Write};
 
 struct Buffer {

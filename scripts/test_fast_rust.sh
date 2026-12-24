@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-packages=(auth wetware-user-id owner-policy routing-key wetware-authority wetware-membrane ww-cache ipfs fhs release libp2p-stream rpc system discovery glia-assembler glia-diagnostic glia-driver glia-driver-cell glia-frontend glia-frontend-cell glia-lex glia-shell glia-shell-cell glia-stage-fixture glia-stdio)
+packages=(auth wetware-user-id owner-policy routing-key wetware-authority wetware-membrane ww-cache ipfs fhs release libp2p-stream rpc system discovery glia-assembler glia-diagnostic glia-driver glia-driver-cell glia-frontend glia-frontend-cell glia-geometry glia-lex glia-shell glia-shell-cell glia-stage-fixture glia-stdio)
 python3 scripts/check_fast_selection.py inventory "${packages[@]}"
 
 package_args=()

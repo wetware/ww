@@ -1,4 +1,4 @@
-pub mod geometry;
+pub use glia_geometry as geometry;
 
 pub type Span = std::ops::Range<usize>;
 
@@ -173,8 +173,22 @@ fn classify(token: &Token<'_>) -> LexicalClass {
         LexicalClass::String
     } else if matches!(
         value,
-        "=" | "==" | "!=" | "<=" | ">=" | "<" | ">" | "+" | "-" | "*" | "/" | "->" | "::" | "!"
-            | "|" | "||" | "&&"
+        "=" | "=="
+            | "!="
+            | "<="
+            | ">="
+            | "<"
+            | ">"
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "->"
+            | "::"
+            | "!"
+            | "|"
+            | "||"
+            | "&&"
     ) {
         LexicalClass::Operator
     } else {
@@ -215,6 +229,41 @@ mod tests {
         assert_eq!(observation.tokens[2].class, LexicalClass::Keyword);
         assert_eq!(observation.tokens[4].class, LexicalClass::Keyword);
         assert_eq!(observation.tokens[5].class, LexicalClass::Keyword);
+    }
+
+    #[test]
+    fn classes_cover_pipelines_boolean_and_current_constructs() {
+        let source = "let _ = func x -> if true || false && x | perform emit 1 else 0";
+        let observation = lexical_observation(source, source.len(), 64);
+        assert!(!observation.truncated);
+        let classes: Vec<_> = observation
+            .tokens
+            .iter()
+            .map(|token| (token.class, &source[token.span.clone()]))
+            .collect();
+        assert_eq!(
+            classes,
+            vec![
+                (LexicalClass::Keyword, "let"),
+                (LexicalClass::Punctuation, "_"),
+                (LexicalClass::Operator, "="),
+                (LexicalClass::Keyword, "func"),
+                (LexicalClass::Identifier, "x"),
+                (LexicalClass::Operator, "->"),
+                (LexicalClass::Keyword, "if"),
+                (LexicalClass::Keyword, "true"),
+                (LexicalClass::Operator, "||"),
+                (LexicalClass::Keyword, "false"),
+                (LexicalClass::Operator, "&&"),
+                (LexicalClass::Identifier, "x"),
+                (LexicalClass::Operator, "|"),
+                (LexicalClass::Keyword, "perform"),
+                (LexicalClass::Identifier, "emit"),
+                (LexicalClass::Number, "1"),
+                (LexicalClass::Keyword, "else"),
+                (LexicalClass::Number, "0"),
+            ]
+        );
     }
 
     #[test]

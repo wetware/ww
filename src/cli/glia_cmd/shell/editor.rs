@@ -1,7 +1,7 @@
 //! Native display mirror. Apply an edit only after the Cell accepts it.
 use super::{keys::Key, protocol};
 use anyhow::{ensure, Context, Result};
-use glia_lex::geometry::{escape_char, is_escaped, tab_advance};
+use glia_lex::geometry::{grapheme_width, source_column, write_grapheme};
 use glia_lex::{lexical_observation, LexicalClass, LexicalObservation};
 use glia_shell::{
     transport::{Action, Change, Client, Event, SOURCE_BYTES},
@@ -11,7 +11,6 @@ use std::collections::VecDeque;
 use std::fmt::Write;
 use std::ops::Range;
 use unicode_segmentation::GraphemeCursor;
-use unicode_width::UnicodeWidthStr;
 
 const HISTORY_ENTRIES: usize = 32;
 const SEARCH_BYTES: usize = 256;
@@ -477,7 +476,8 @@ impl Editor {
             (columns - 1 - length).saturating_sub(gap + 2).max(1)
         });
         let tokens = (style && !self.text.is_empty() && self.text.len() <= HIGHLIGHT_BYTES)
-            .then(|| lexical_observation(&self.text, HIGHLIGHT_BYTES, HIGHLIGHT_TOKENS));
+            .then(|| lexical_observation(&self.text, HIGHLIGHT_BYTES, HIGHLIGHT_TOKENS))
+            .filter(|observation| !observation.truncated);
         let view = viewport(&self.text, self.cursor, width);
         output.push_str("\r\x1b[2K");
         output.push_str(if mode == Mode::Multiline && !self.text.is_empty() {
@@ -593,12 +593,33 @@ fn clip_segments(segments: &[&str], width: usize) -> (String, usize) {
                 break;
             }
             let grapheme = &segment[at..end];
-            let grapheme_width = display_width(grapheme);
-            if used.saturating_add(grapheme_width) > width {
+            let column = if grapheme == "\t" {
+                source_column(segment, at)
+            } else {
+                0
+            };
+            let cell_width = grapheme_width(grapheme, column);
+            if grapheme == "\t" {
+                let visible = cell_width.min(width.saturating_sub(used));
+                if visible == 0 {
+                    break 'outer;
+                }
+                for _ in 0..visible {
+                    output.push(' ');
+                }
+                used += visible;
+                at = end;
+                segments_seen += 1;
+                if visible < cell_width {
+                    break 'outer;
+                }
+                continue;
+            }
+            if used.saturating_add(cell_width) > width {
                 break 'outer;
             }
-            write_grapheme(&mut output, grapheme);
-            used += grapheme_width;
+            write_grapheme(&mut output, grapheme, column);
+            used += cell_width;
             at = end;
             segments_seen += 1;
         }
@@ -673,7 +694,7 @@ fn viewport(text: &str, cursor: usize, width: usize) -> Viewport {
         } else {
             0
         };
-        let full = display_width(grapheme, column);
+        let full = grapheme_width(grapheme, column);
         if grapheme == "\t" {
             let visible = full.min(width - left_width);
             if visible == 0 {
@@ -732,7 +753,7 @@ fn viewport(text: &str, cursor: usize, width: usize) -> Viewport {
         } else {
             0
         };
-        let full = display_width(grapheme, column);
+        let full = grapheme_width(grapheme, column);
         let remaining = budget - right_width;
         if grapheme == "\t" {
             let visible = full.min(remaining);
@@ -774,71 +795,6 @@ fn viewport(text: &str, cursor: usize, width: usize) -> Viewport {
     }
 }
 
-fn source_column(text: &str, offset: usize) -> usize {
-    let offset = text.floor_char_boundary(offset.min(text.len()));
-    let start = text[..offset].rfind('\n').map_or(0, |index| index + 1);
-    let mut column = 0;
-    let mut at = start;
-    while at < offset {
-        let end = next_boundary(text, at);
-        if end == at || end > offset {
-            break;
-        }
-        let grapheme = &text[at..end];
-        column += display_width(grapheme, column);
-        at = end;
-    }
-    column
-}
-
-fn display_width(grapheme: &str, column: usize) -> usize {
-    if grapheme == "\t" {
-        return tab_advance(column);
-    }
-    if grapheme.chars().any(is_escaped) {
-        let mut width = 0;
-        let mut buffer = [0u8; 4];
-        for ch in grapheme.chars() {
-            if is_escaped(ch) {
-                width += escape_char(ch).chars().count();
-            } else {
-                width += UnicodeWidthStr::width(ch.encode_utf8(&mut buffer));
-            }
-        }
-        width
-    } else {
-        UnicodeWidthStr::width(grapheme)
-    }
-}
-
-fn write_grapheme(out: &mut String, grapheme: &str, column: usize) -> usize {
-    if grapheme == "\t" {
-        let width = tab_advance(column);
-        for _ in 0..width {
-            out.push(' ');
-        }
-        return width;
-    }
-    if grapheme.chars().any(is_escaped) {
-        let mut width = 0;
-        let mut buffer = [0u8; 4];
-        for ch in grapheme.chars() {
-            if is_escaped(ch) {
-                let escaped = escape_char(ch);
-                width += escaped.chars().count();
-                out.push_str(&escaped);
-            } else {
-                width += UnicodeWidthStr::width(ch.encode_utf8(&mut buffer));
-                out.push(ch);
-            }
-        }
-        width
-    } else {
-        out.push_str(grapheme);
-        UnicodeWidthStr::width(grapheme)
-    }
-}
-
 // The cue occupies the right margin while retaining at least eight columns
 // for the draft. Narrower terminals fall back to a shorter key spelling.
 fn submit_cue(columns: usize) -> (&'static str, usize, usize, usize) {
@@ -871,6 +827,7 @@ fn line(out: &mut String, text: &str, truncated: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthStr;
 
     fn strip_sgr(line: &str) -> String {
         let mut output = String::new();
@@ -1263,6 +1220,17 @@ mod tests {
     }
 
     #[test]
+    fn search_line_expands_source_tabs_from_line_origin() {
+        let mut e = Editor::default();
+        e.remember("let\tx = 1".into());
+        e.begin_search();
+        let mut out = String::new();
+        e.draw_styled(Mode::SingleLine, 40, false, &mut out);
+        let (line, _) = displayed(&out);
+        assert_eq!(line, "^R let x = 1");
+    }
+
+    #[test]
     fn syntax_highlighting_uses_frontend_classes_and_preserves_source() {
         let text = "let value = 21 + \"界e\u{301}\"";
         let e = editor(text, text.len());
@@ -1281,6 +1249,35 @@ mod tests {
         let plain_line = plain.strip_prefix("\r\x1b[2K").unwrap();
         assert!(!plain_line.contains('\x1b'));
         assert_eq!(displayed(&plain), displayed(&styled));
+        assert_eq!(e.text, text);
+    }
+
+    #[test]
+    fn highlighting_covers_pipelines_boolean_and_current_keywords() {
+        let text = "let flag = func x -> if true || false && x | perform emit 1 else 0";
+        let e = editor(text, text.len());
+        let mut styled = String::new();
+        e.draw_styled(Mode::SingleLine, 120, true, &mut styled);
+        for marker in [
+            "\x1b[1;34mlet\x1b[0m",
+            "\x1b[1;34mfunc\x1b[0m",
+            "\x1b[1;34mif\x1b[0m",
+            "\x1b[1;34mtrue\x1b[0m",
+            "\x1b[1;34mfalse\x1b[0m",
+            "\x1b[1;34mperform\x1b[0m",
+            "\x1b[1;34melse\x1b[0m",
+            "\x1b[36m->\x1b[0m",
+            "\x1b[36m||\x1b[0m",
+            "\x1b[36m&&\x1b[0m",
+            "\x1b[36m|\x1b[0m",
+            "\x1b[35m1\x1b[0m",
+            "\x1b[35m0\x1b[0m",
+        ] {
+            assert!(styled.contains(marker), "missing {marker:?} in {styled:?}");
+        }
+        let mut plain = String::new();
+        e.draw_styled(Mode::SingleLine, 120, false, &mut plain);
+        assert_eq!(displayed(&styled), displayed(&plain));
         assert_eq!(e.text, text);
     }
 
@@ -1313,6 +1310,18 @@ mod tests {
         e.draw_styled(Mode::SingleLine, 80, true, &mut out);
         assert!(!out.contains("\x1b[1;34m"));
         assert!(!out.contains("\x1b[35m"));
+        assert_eq!(e.text, text);
+
+        let text = format!("let x = {}", "1 ".repeat(600));
+        assert!(text.len() <= HIGHLIGHT_BYTES);
+        let e = editor(&text, text.len());
+        let mut styled = String::new();
+        e.draw_styled(Mode::SingleLine, 80, true, &mut styled);
+        let mut plain = String::new();
+        e.draw_styled(Mode::SingleLine, 80, false, &mut plain);
+        assert_eq!(displayed(&styled), displayed(&plain));
+        assert!(!styled.contains("\x1b[1;34m"));
+        assert!(!styled.contains("\x1b[35m"));
         assert_eq!(e.text, text);
     }
 

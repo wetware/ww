@@ -3102,9 +3102,9 @@ name = "glia-diagnostic"
 version = "0.1.0"
 dependencies = [
  "glia-frontend",
+ "glia-geometry",
  "serde_json",
  "unicode-segmentation",
- "unicode-width",
 ]
 
 [[package]]
@@ -3150,11 +3150,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "glia-lex"
+name = "glia-geometry"
 version = "0.1.0"
 dependencies = [
  "unicode-segmentation",
  "unicode-width",
+]
+
+[[package]]
+name = "glia-lex"
+version = "0.1.0"
+dependencies = [
+ "glia-geometry",
 ]
 
 [[package]]
