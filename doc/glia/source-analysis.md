@@ -72,13 +72,16 @@ coincide. Map values generalize through `Initializer::NonexpansiveMap` only
 when every value is nonexpansive. A bound expansive map remains monomorphic.
 
 `Expression::Map(MapEntries)` exposes ordered entries with key span, decoded
-`key_text` and value expression. `Analysis::map` and `Checked::map` return an
-allocation-free double-ended iterator of `MapItem` values: key span and
-decoded bytes, value expression, judgment, exact effect occurrence and
-cumulative prefix. The last prefix agrees with `Analysis::effect`. Foreign
-expressions return None. Command IR and scalar shell admission return
-`Unsupported` at the map literal span. Lookup, update and map equality are
-not part of this checkpoint.
+`key_text` and value expression. `MapEntries::get` provides constant-time
+indexed access with exact length. `Analysis::map` and `Checked::map` return an
+allocation-free, source-ordered `MapItems` view over `MapItem` values: key
+span and decoded bytes, value expression, judgment, exact effect occurrence
+and cumulative prefix. The view supports constant-time absolute indexed
+access through `get(index)`, double-ended iteration and exact remaining
+length. The last prefix agrees with `Analysis::effect`. Foreign expressions
+return None. Command IR and scalar shell admission return `Unsupported` at
+the map literal span. Lookup, update and map equality are not part of this
+checkpoint.
 
 ### Map qualification
 

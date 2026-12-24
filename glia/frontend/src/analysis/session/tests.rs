@@ -553,7 +553,15 @@ fn map_literal_phrases_preserve_exact_keys_and_rollback() {
                 let Expression::Map(entries) = expr.kind() else {
                     panic!()
                 };
-                let items: Vec<_> = v.map(expr).unwrap().collect();
+                let view = v.map(expr).unwrap();
+                assert_eq!(view.len(), entries.len());
+                assert_eq!(view.get(0).unwrap().key_text.as_bytes(), &[0xc3, 0xa9]);
+                assert_eq!(
+                    view.get(1).unwrap().key_text.as_bytes(),
+                    &[0x65, 0xcc, 0x81]
+                );
+                assert!(view.get(2).is_none());
+                let items: Vec<_> = view.collect();
                 assert_eq!(items.len(), entries.len());
                 assert_eq!(items[0].key_text.as_bytes(), &[0xc3, 0xa9]);
                 assert_eq!(items[1].key_text.as_bytes(), &[0x65, 0xcc, 0x81]);
