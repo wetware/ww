@@ -145,7 +145,11 @@ fn map_keys_preserve_exact_decoded_utf8_bytes_without_normalization() {
         else {
             panic!()
         };
-        let entries: Vec<_> = a.map(local.body).unwrap().collect();
+        let view = a.map(local.body).unwrap();
+        assert_eq!(view.len(), 3);
+        assert_eq!(view.get(0).unwrap().key_text.as_bytes(), &[0xc3, 0xa9]);
+        assert!(view.get(3).is_none());
+        let entries: Vec<_> = view.collect();
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].key_text.as_bytes(), &[0xc3, 0xa9]);
         assert_eq!(entries[1].key_text.as_bytes(), &[0x65, 0xcc, 0x81]);
@@ -211,6 +215,17 @@ fn map_literals_require_string_literal_keys_and_colons() {
     }
     assert!(parse_phrase("{}").is_ok());
     assert!(parse_phrase("{\"a\": 1, \"b\": 2}").is_ok());
+    let parsed = parse_phrase("{\"a\": 1, \"b\": 2}").unwrap();
+    let glia_frontend::Phrase::Expression(expr) = parsed.root() else {
+        panic!()
+    };
+    let Expression::Map(entries) = expr.kind() else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.get(0).unwrap().key_text, "a");
+    assert_eq!(entries.get(1).unwrap().key_text, "b");
+    assert!(entries.get(2).is_none());
 }
 
 #[test]

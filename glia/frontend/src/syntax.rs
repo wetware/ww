@@ -268,7 +268,7 @@ pub struct MapEntry<'a> {
 }
 
 impl<'a> MapEntries<'a> {
-    pub(crate) fn get(&self, index: usize) -> Option<MapEntry<'a>> {
+    pub fn get(&self, index: usize) -> Option<MapEntry<'a>> {
         self.entries.get(index).map(|entry| MapEntry {
             key: entry.key.clone(),
             key_text: &entry.text,

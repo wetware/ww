@@ -79,9 +79,10 @@ normalization. Duplicate-key literal policy remains unspecified. A map
 literal generalizes eligible value variables when every value is
 nonexpansive. Use `Expression::Map`, `Analysis::map` or `Checked::map` for
 ordered key spans, decoded key bytes, value judgments, exact effect
-occurrences and cumulative prefixes. Command IR and the scalar shell reject
-map literals as `Unsupported`; selected lookup and update declarations grant
-no runtime behavior.
+occurrences and cumulative prefixes. Map entry views support constant-time
+indexed access and exact remaining length. Command IR and the scalar shell
+reject map literals as `Unsupported`; selected lookup and update declarations
+grant no runtime behavior.
 
 Comparisons bind less tightly than arithmetic. Reject ungrouped chains.
 The checker supports signed i32 ordering and equality, and equality of
