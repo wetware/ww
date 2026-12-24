@@ -72,6 +72,22 @@ def validate():
     require(len(programs) == manifest["baseline_programs"]["count"], "program count changed")
     require(aggregate.hexdigest() == manifest["baseline_programs"]["sha256"],
             "existing program corpus changed")
+    fixtures = manifest["collection_fixtures"]
+    collection_programs = sorted((HERE / "programs").glob("*.glia"))
+    collection_aggregate = hashlib.sha256()
+    for program in collection_programs:
+        collection_aggregate.update(program.name.encode() + b"\0" + program.read_bytes())
+    require(len(collection_programs) == fixtures["program_count"] == 33,
+            "collection fixture count changed")
+    require(collection_aggregate.hexdigest() == fixtures["programs_sha256"],
+            "collection program bytes changed")
+    for path, key in [
+        (HERE / "programs/pipe-short-circuit.glia", "pipe_short_circuit_sha256"),
+        (HERE / "preludes/collections.prelude", "prelude_sha256"),
+        (HERE / "preludes/collections.schemes.tsv", "schemes_sha256"),
+    ]:
+        require(hashlib.sha256(path.read_bytes()).hexdigest() == fixtures[key],
+                f"collection fixture bytes changed {key}")
 
     # Pinned operation prelude must match the existing prelude grammar exactly.
     prelude = repo(manifest["prelude"]).read_text(encoding="utf-8")
@@ -106,7 +122,7 @@ def validate():
 
     blockers = table(repo(manifest["tables"]["blockers"]), "id")
     for row in blockers.values():
-        require(row["owner"] and row["state"] in {"pending", "review", "local", "blocked"}
+        require(row["owner"] and row["state"] in {"pending", "review", "local", "merged", "blocked"}
                 and row["dependency"] and row["description"], "incomplete blocker")
 
     checker = table(repo(manifest["tables"]["checker"]), "id")
@@ -145,8 +161,29 @@ def validate():
         for keys in map_keys(source):
             require(len(keys) == len(set(keys)), f"{case_id}: duplicate map literal key")
 
-    # Checker table: 32 local passes and one blocked `||` case.
+    # Checker table: historical 32/33 record distinguished from composition 33/33.
     checker_qualification = manifest["qualifications"]["checker"]
+    historical = checker_qualification["historical"]
+    composition = checker_qualification["composition"]
+    require(historical["applied"] == 32 and historical["blocked"] == ["pipe-short-circuit"],
+            "historical checker result changed")
+    require(historical["outcomes"] == {
+        "checked": 17, "Mismatch": 11, "Conflict": 3, "NotCallable": 1
+    }, "historical outcomes changed")
+    require(historical["cases"] == 33 and historical["runs"] == 64,
+            "historical counts changed")
+    require(composition["cases"] == 33 and composition["applied"] == 33
+            and composition["blocked"] == [] and composition["runs"] == 66,
+            "composition counts changed")
+    require(composition["outcomes"] == {
+        "checked": 18, "Mismatch": 11, "Conflict": 3, "NotCallable": 1
+    }, "composition outcomes changed")
+    require(composition["checkpoint"] == "cf5e90f33e88ef204aace5a907bcf4331c4a5f8c",
+            "short-circuit checkpoint changed")
+    require(composition["pipe_short_circuit"]["expected"] == "checked"
+            and composition["pipe_short_circuit"]["sha256"]
+            == fixtures["pipe_short_circuit_sha256"],
+            "pipe-short-circuit fixture qualification changed")
     locally_qualified = []
     blocked_checker = []
     outcomes = {}
@@ -170,14 +207,16 @@ def validate():
             require((HERE / row["schemes"]).is_file(), f"{case_id}: missing schemes")
         check_source(case_id, program.read_text(encoding="utf-8"), row["prelude"], row["schemes"])
 
-    require(len(checker) == checker_qualification["cases"] == 33, "checker case count changed")
-    require(len(locally_qualified) == checker_qualification["applied"] == 32,
-            "local checker count mismatch")
-    require(blocked_checker == checker_qualification["blocked"] == ["pipe-short-circuit"],
-            "blocked checker cases changed")
-    require("short-circuit-disjunction" in refs(checker["pipe-short-circuit"]["blocked_by"]),
-            "pipe-short-circuit must remain blocked by ||")
-    require(outcomes == checker_qualification["outcomes"], "checker outcome counts changed")
+    require(len(checker) == composition["cases"] == 33, "checker case count changed")
+    require(len(locally_qualified) == composition["applied"] == 33,
+            "composition checker count mismatch")
+    require(blocked_checker == composition["blocked"] == [],
+            "composition blocked checker cases changed")
+    require(checker["pipe-short-circuit"]["expected"] == "checked"
+            and checker["pipe-short-circuit"]["status"] == "locally-qualified"
+            and checker["pipe-short-circuit"]["blocked_by"] == "-",
+            "pipe-short-circuit must be qualified in the composition")
+    require(outcomes == composition["outcomes"], "checker outcome counts changed")
     require(used_schemes == set(schemes), f"unused schemes {set(schemes) - used_schemes}")
     require(used_operations == set(operations),
             f"unused prelude operations {set(operations) - used_operations}")
@@ -293,7 +332,7 @@ def validate():
         require(row["program"] == f"programs/{name}.glia", f"{name}: pipeline checker path")
         require(row["expected"] == "checked", f"{name}: pipeline checker verdict")
         require(row["status"] == "locally-qualified", f"{name}: pipeline checker status")
-        require(row["commit"] == checker_qualification["commit"], f"{name}: checker commit")
+        require(row["commit"] == composition["merge_commit"], f"{name}: checker commit")
         require(row["observation"], f"{name}: missing checker observation")
 
     execution_qualification = manifest["qualifications"]["execution"]
@@ -330,7 +369,8 @@ def validate():
 
     print(
         f"{manifest['version']}: {len(schemes)} pinned schemes, {len(operations)} prelude operations, "
-        f"{len(checker)} checker cases ({len(locally_qualified)} locally-qualified, {len(blocked_checker)} blocked), "
+        f"{len(checker)} checker cases ({len(locally_qualified)} composition-qualified, "
+        f"historical {historical['applied']}/{historical['cases']}), "
         f"{len(executable)} executable-blocked, {len(installed)} installed-blocked; "
         f"{len(probes)} pipeline probes and {len(controls)} controls with {len(reference)} reference rows "
         f"({len(pipeline_execution)} execution-qualified, {len(pipeline_installed)} installed-blocked). "

@@ -48,13 +48,18 @@ The corpus keeps four layers distinct:
    `manifest.json`. It contains the success observation for each of the four
    pipeline probes and every `FailTransfer(n)`/`FailCompletion(n)` row, without
    running the checker, compiler or runtime.
-2. **Checker qualification.** Monrovia's local
-   `glia/1101-collection-prelude` at `66f86cf0` qualified 32 of 33 collection
+2. **Checker qualification.** Monrovia's historical local result at
+   `glia/1101-collection-prelude` commit `66f86cf0` applied 32 of 33 collection
    cases under both planners: 17 `checked`, 11 `Mismatch`, 3 `Conflict` and 1
-   `NotCallable` (64 runs). `pipe-short-circuit` remains blocked by
-   unimplemented `||` (`short-circuit-disjunction`). The four pipeline probes
-   and both pipeline controls also checked under both planners. The checker
-   branches are not integrated into `glia/first-command` yet.
+   `NotCallable` (64 runs), with `pipe-short-circuit` blocked by unimplemented
+   `||`. A disposable local composition of that branch at `84edf8ba` with
+   Monrovia's short-circuit branch at `165c167b` (including checkpoint
+   `cf5e90f3`) at merge `1aa03423` (tree `c3c7291b`) qualified **all 33/33**
+   cases: 18 `checked`, 11 `Mismatch`, 3 `Conflict`, 1 `NotCallable` under
+   both planners (66 runs). The exact `pipe-short-circuit.glia` fixture checked
+   under both planners, and the four pipeline probes and two controls also
+   checked. The composition is local and PR #1292 remains open; the historical
+   32/33 and composition 33/33 records are kept separately in the manifest.
 3. **Generated-component execution.** Belmopan's
    `glia/1135-forward-application-lowering` at `339a4264` (PR #1288; merges
    current integration `081fc18f`, with probe commits `57dee1bd` and
@@ -74,10 +79,13 @@ The corpus keeps four layers distinct:
 
 The 33 collection cases use [checker.tsv](checker.tsv),
 [executable.tsv](executable.tsv) and [installed.tsv](installed.tsv). All keep
-their original paths, columns, declarations, expected verdicts and origins.
-[checker.tsv](checker.tsv) now records `locally-qualified` for 32 cases and
-`blocked` for `pipe-short-circuit`. [executable.tsv](executable.tsv) and
-[installed.tsv](installed.tsv) remain blocked for all 18 positive cases.
+their original paths, columns, declarations, expected verdicts and fixture
+bytes; [manifest.json](manifest.json) now pins the collection program,
+prelude and scheme digests. [checker.tsv](checker.tsv) records
+`locally-qualified` for all 33 cases in composition `1aa03423`, while the
+manifest preserves the historical 32/33 result at `66f86cf0`.
+[executable.tsv](executable.tsv) and [installed.tsv](installed.tsv) remain
+blocked for all 18 positive cases.
 
 | Required dimension | Cases |
 |---|---|

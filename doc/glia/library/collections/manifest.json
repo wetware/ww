@@ -131,41 +131,83 @@
   "qualifications": {
     "reference": "validate.py derives pipeline/reference.tsv from pinned segment and event data without running compiler or runtime.",
     "checker": {
-      "status": "locally-qualified",
-      "branch": "glia/1101-collection-prelude",
-      "commit": "66f86cf0716e58c6896a4e300b3c0527f455a33b",
-      "cases": 33,
-      "applied": 32,
-      "blocked": [
-        "pipe-short-circuit"
-      ],
-      "outcomes": {
-        "checked": 17,
-        "Mismatch": 11,
-        "NotCallable": 1,
-        "Conflict": 3
-      },
-      "planners": [
-        "Full",
-        "Guarded"
-      ],
-      "runs": 64,
-      "pipeline_probes": {
+      "historical": {
         "status": "locally-qualified",
-        "checked": 4,
+        "branch": "glia/1101-collection-prelude",
+        "commit": "66f86cf0716e58c6896a4e300b3c0527f455a33b",
+        "cases": 33,
+        "applied": 32,
+        "blocked": [
+          "pipe-short-circuit"
+        ],
+        "outcomes": {
+          "checked": 17,
+          "Mismatch": 11,
+          "NotCallable": 1,
+          "Conflict": 3
+        },
         "planners": [
           "Full",
           "Guarded"
-        ]
+        ],
+        "runs": 64,
+        "pipeline_probes": {
+          "status": "locally-qualified",
+          "checked": 4,
+          "planners": [
+            "Full",
+            "Guarded"
+          ]
+        },
+        "controls": {
+          "status": "locally-qualified",
+          "checked": 2,
+          "planners": [
+            "Full",
+            "Guarded"
+          ]
+        },
+        "evidence": "Monrovia .context/1101-checkpoints.md; local replay of glia-frontend pinned test and pipeline probe check"
       },
-      "evidence": "Monrovia .context/1101-checkpoints.md; local replay of glia-frontend pinned test and pipeline probe check",
-      "controls": {
+      "composition": {
         "status": "locally-qualified",
-        "checked": 2,
+        "description": "Disposable local composition including short-circuit checkpoint cf5e90f3 and the collection prelude/map/pipe stack.",
+        "collection_branch": "glia/1101-collection-prelude",
+        "collection_commit": "84edf8bacc595d2b1fc06efca590fe9be3236604",
+        "short_circuit_branch": "glia/866-short-circuit",
+        "short_circuit_commit": "165c167b667c9bb9ccbe205b17a14c7369809e11",
+        "checkpoint": "cf5e90f33e88ef204aace5a907bcf4331c4a5f8c",
+        "merge_commit": "1aa03423320e421e678f5e565ef6267794be916a",
+        "tree": "c3c7291ba9e374bc7d17bdc0ccf4ae8335008ba7",
+        "cases": 33,
+        "applied": 33,
+        "blocked": [],
+        "outcomes": {
+          "checked": 18,
+          "Mismatch": 11,
+          "Conflict": 3,
+          "NotCallable": 1
+        },
         "planners": [
           "Full",
           "Guarded"
-        ]
+        ],
+        "runs": 66,
+        "pipeline_checks": {
+          "status": "locally-qualified",
+          "probes_checked": 4,
+          "controls_checked": 2,
+          "planners": [
+            "Full",
+            "Guarded"
+          ]
+        },
+        "pipe_short_circuit": {
+          "program": "doc/glia/library/collections/programs/pipe-short-circuit.glia",
+          "sha256": "6e258484e1bf2bba251e88e9fce4fbb1b0b0632e491a627deb77b340e521b882",
+          "expected": "checked"
+        },
+        "evidence": "Disposable merge 1aa03423 (84edf8ba + 165c167b); .context/1101-collections/checker-composition-replay.log"
       }
     },
     "execution": {
@@ -188,5 +230,12 @@
         "installed-library"
       ]
     }
+  },
+  "collection_fixtures": {
+    "program_count": 33,
+    "programs_sha256": "64d6e467c59ecbb88e66804b58c9cccf898f8e2581a51540b16191abd23ca5c3",
+    "pipe_short_circuit_sha256": "6e258484e1bf2bba251e88e9fce4fbb1b0b0632e491a627deb77b340e521b882",
+    "prelude_sha256": "2730b917afb69d9599a1f4d5f05cbf703ad2754c608ada00f714f65886b7db05",
+    "schemes_sha256": "aa1972c46f1bd31258baa22258ddfcb1c86935635b061efb43f1d806739118b9"
   }
 }
