@@ -15,8 +15,12 @@ The check discovers tracked `Cargo.lock` paths and resolves each sibling
 `Cargo.toml` with `cargo metadata --locked`. Every current owner declares its own
 workspace. Full metadata is required: `--no-deps` can accept stale lockfiles.
 Metadata does not compile crates or execute build scripts, but can download
-registry or Git dependencies. CI runs this check before Rust build jobs restore
-compiler caches. A cache hit cannot skip the check.
+registry or Git dependencies. The full sweep runs in the lockfiles admission job, which the Test gate
+requires. Rust build jobs enforce the workspaces they compile through
+`--locked` at resolution time, and the fuzz lane verifies its own workspace
+in-lane before cargo-fuzz builds, because cargo-fuzz 0.13.2 cannot forward
+`--locked`. A cache hit cannot skip any of these checks: restored artifacts
+do not replace resolution.
 
 ## Host toolchain
 

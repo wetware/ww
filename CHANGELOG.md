@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Run the native Fast check jobs in parallel with the lockfiles admission
+  job instead of serialized behind it. Every Rust build job keeps `--locked`
+  enforcement, the fuzz lane verifies its workspace lockfile in-lane, and
+  the Test gate still requires the full sweep
+  ([#1252](https://github.com/wetware/ww/issues/1252)).
+
 - Keep pull request Rust caches restore-only while branch pushes and release
   qualification continue saving shared base-branch caches
   ([#1253](https://github.com/wetware/ww/issues/1253)).
