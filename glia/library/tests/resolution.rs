@@ -7,12 +7,17 @@ use glia_frontend::analysis::session::{Rejected, Session};
 use glia_frontend::types::BindingId;
 use glia_frontend::{parse_file, parse_phrase, Expression, Phrase};
 use glia_library::{
-    Dependency, Module, ResolveError, ResolvedGraph, Snapshot, SnapshotIdentity, SourceFile,
-    SourceSite,
+    Dependency, Module, ResolveError, ResolvedGraph, Snapshot, SnapshotError, SnapshotIdentity,
+    SourceFile, SourceSite,
 };
 
 fn file(path: &str, source: &str) -> SourceFile {
-    SourceFile::new(path, [path.len() as u8; 32], source.as_bytes().to_vec())
+    use sha2::{Digest, Sha256};
+    SourceFile::new(
+        path,
+        Sha256::digest(source.as_bytes()).into(),
+        source.as_bytes().to_vec(),
+    )
 }
 
 fn snapshot(root: &str, leaf: &str) -> Snapshot {
@@ -363,4 +368,161 @@ fn previous_binding_identity_survives_generation_change_between_shell_phrases() 
         b"let value = Prelude::identity 2\n"
     );
     assert_same_observation(&observation_a, &compiler_observe(&graph_a));
+}
+
+#[test]
+fn duplicate_identity_and_signed_source_controls_are_rejected() {
+    let identity = SnapshotIdentity {
+        root: "root-duplicate".into(),
+        descriptor: "descriptor-duplicate".into(),
+        inventory: "inventory-duplicate".into(),
+        profile: "synthetic-v1".into(),
+    };
+    let modules = vec![
+        (
+            "Leaf".to_owned(),
+            vec![file("lib/a.glia", "let value = 1\n")],
+        ),
+        (
+            "Leaf".to_owned(),
+            vec![file("lib/b.glia", "let value = 2\n")],
+        ),
+    ];
+    assert_eq!(
+        Snapshot::new(identity.clone(), "Leaf", modules).unwrap_err(),
+        SnapshotError::DuplicateIdentity {
+            name: "Leaf".into(),
+            first_path: "lib/a.glia".into(),
+            second_path: "lib/b.glia".into(),
+        }
+    );
+    let modules = vec![
+        ("A".to_owned(), vec![file("lib/shared.glia", "let a = 1\n")]),
+        (
+            "Prelude".to_owned(),
+            vec![file("lib/shared.glia", "let identity x = x\n")],
+        ),
+    ];
+    assert_eq!(
+        Snapshot::new(identity, "Prelude", modules).unwrap_err(),
+        SnapshotError::DuplicateSource {
+            path: "lib/shared.glia".into(),
+            first_module: "A".into(),
+            second_module: "Prelude".into(),
+        }
+    );
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    snapshot: SnapshotIdentity,
+    prelude: String,
+    sources: Vec<(String, String, [u8; 32], usize)>,
+}
+
+fn cache_key(graph: &ResolvedGraph<'_>) -> CacheKey {
+    let mut sources = Vec::new();
+    for module in graph.modules() {
+        for source in module.sources() {
+            sources.push((
+                source.module.into(),
+                source.path.into(),
+                source.digest,
+                source.bytes.len(),
+            ));
+        }
+    }
+    CacheKey {
+        snapshot: graph.identity().clone(),
+        prelude: graph.prelude().into(),
+        sources,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CacheError {
+    NoEntry,
+    RetiredSnapshot,
+    SnapshotMismatch,
+    EvidenceMismatch,
+}
+
+struct CachedCompilation {
+    key: CacheKey,
+    artifact: &'static str,
+}
+
+fn cached<'a>(
+    cache: &'a [CachedCompilation],
+    requested: &CacheKey,
+    retained: Option<&Snapshot>,
+    evidence: Option<&ResolvedGraph<'_>>,
+) -> Result<&'a str, CacheError> {
+    let entry = cache
+        .iter()
+        .find(|entry| entry.key == *requested)
+        .ok_or(CacheError::NoEntry)?;
+    let Some(retained) = retained else {
+        return Err(CacheError::RetiredSnapshot);
+    };
+    if retained.identity() != &entry.key.snapshot {
+        return Err(CacheError::SnapshotMismatch);
+    }
+    if let Some(evidence) = evidence {
+        if cache_key(evidence) != entry.key {
+            return Err(CacheError::EvidenceMismatch);
+        }
+    }
+    Ok(entry.artifact)
+}
+
+#[test]
+fn cache_and_evidence_fail_closed_across_generations_and_retirement() {
+    let a = snapshot("root-a", "1");
+    let b = snapshot("root-b", "2");
+    let graph_a = resolve(&a);
+    let graph_b = resolve(&b);
+    let key_a = cache_key(&graph_a);
+    let key_b = cache_key(&graph_b);
+    assert_ne!(key_a, key_b);
+    assert_ne!(
+        graph_a.source("Leaf", "lib/leaf.glia").unwrap().digest,
+        graph_b.source("Leaf", "lib/leaf.glia").unwrap().digest
+    );
+    let cache = vec![
+        CachedCompilation {
+            key: key_a.clone(),
+            artifact: "artifact-a",
+        },
+        CachedCompilation {
+            key: key_b.clone(),
+            artifact: "artifact-b",
+        },
+    ];
+    assert_eq!(
+        cached(&cache, &key_a, Some(&a), Some(&graph_a)),
+        Ok("artifact-a")
+    );
+    assert_eq!(
+        cached(&cache, &key_b, Some(&b), Some(&graph_b)),
+        Ok("artifact-b")
+    );
+    // Without retained owned bytes, a retired snapshot cannot be re-resolved
+    // or silently mapped to the current generation's cached artifact.
+    assert_eq!(
+        cached(&cache, &key_a, None, None),
+        Err(CacheError::RetiredSnapshot)
+    );
+    assert_eq!(
+        cached(&cache, &key_b, None, None),
+        Err(CacheError::RetiredSnapshot)
+    );
+    assert_eq!(
+        cached(&cache, &key_b, Some(&a), Some(&graph_b)),
+        Err(CacheError::SnapshotMismatch)
+    );
+    assert_eq!(
+        cached(&cache, &key_a, Some(&a), Some(&graph_b)),
+        Err(CacheError::EvidenceMismatch)
+    );
 }

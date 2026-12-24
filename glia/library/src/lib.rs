@@ -719,6 +719,7 @@ fn find_cycle<'a>(adjacency: &Edges<'a>, snapshot: &'a Snapshot) -> Option<Vec<C
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn identity(root: &str, profile: &str) -> SnapshotIdentity {
         SnapshotIdentity {
@@ -730,7 +731,7 @@ mod tests {
     }
 
     fn file(path: &str, bytes: &[u8]) -> SourceFile {
-        SourceFile::new(path, [path.len() as u8; 32], bytes.to_vec())
+        SourceFile::new(path, Sha256::digest(bytes).into(), bytes.to_vec())
     }
 
     fn snapshot(root: &str, modules: &[(&str, &str, &str)]) -> Snapshot {
