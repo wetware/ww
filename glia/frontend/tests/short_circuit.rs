@@ -236,6 +236,16 @@ fn both_operands_contribute_ordered_effects_and_keep_occurrences() {
             assert_eq!(outer.origin.span, expr.span());
             assert_eq!(outer.left, a.effect(left).unwrap());
             assert_eq!(outer.right, a.effect(right).unwrap());
+            let left_use = a.performed(left).unwrap();
+            let right_use = a.performed(right).unwrap();
+            assert_eq!(&source[left_use.span.clone()], "perform Test::left ()");
+            assert_eq!(&source[right_use.span.clone()], "perform Test::right ()");
+            assert_eq!(left_use.result, a.fact(left).unwrap().judgment);
+            assert_eq!(right_use.result, a.fact(right).unwrap().judgment);
+            assert_eq!(left_use.effect, a.effect(left).unwrap());
+            assert_eq!(right_use.effect, a.effect(right).unwrap());
+            assert_ne!(left_use.declaration, right_use.declaration);
+            assert_ne!(left_use.effect, right_use.effect);
             let steps = a.short_circuit(expr).unwrap();
             assert_eq!(steps.len(), 1);
             let step = steps.get(0).unwrap();
