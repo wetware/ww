@@ -196,7 +196,9 @@ coincide. Map values generalize through `Initializer::NonexpansiveMap` only
 when every value is nonexpansive. A bound expansive map remains monomorphic.
 
 `Expression::Map(MapEntries)` exposes ordered entries with key span, decoded
-`key_text` and value expression. `MapEntries::get` provides constant-time
+`key_text` and value expression. Every source entry occurrence is retained in
+source order, including repeated keys and equal-row joins; the observation
+does not apply a duplicate-key policy. `MapEntries::get` provides constant-time
 indexed access with exact length. `Analysis::map` and `Checked::map` return an
 allocation-free, source-ordered `MapItems` view over `MapItem` values: key
 span and decoded bytes, value expression, judgment, exact effect occurrence
@@ -215,12 +217,12 @@ checked in an ordinary P3 Cell under both planners.
 
 | Planner | Charged work | Fuel lower bound | Pages | Peak requested bytes |
 |---|---:|---:|---:|---:|
-| Full | 92 | 219,325 | 18 | 12,539 |
-| Guarded | 83 | 215,532 | 18 | 12,539 |
+| Full | 92 | 219,373 | 18 | 12,539 |
+| Guarded | 83 | 215,580 | 18 | 12,539 |
 
 The 51-byte `map-literal-mixed` fixture reported `Mismatch` under both
-planners (fuel lower bounds 162,713 and 162,715). The ordinary P3 parser
-Cell passed 1,063 cases, including four map cases. Earlier 1,059 cases
+planners (fuel lower bounds 162,808 and 162,810). The ordinary P3 parser
+Cell passed 1,063 cases (component 522,862 bytes), including four map cases. Earlier 1,059 cases
 retained outcomes and reported checker counters; twelve used one additional
 page, six syntax-error diagnostics increased peak requested bytes by 162,
 and fuel lower bounds changed by −2.89% to +8.81%. Native map fault injection
