@@ -1,6 +1,8 @@
 mod interfaces;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod multicast;
+mod survey;
+mod survey_v1;
 
 use super::*;
 use crate::{
@@ -29,6 +31,10 @@ fn recorder() -> Rc<Recorder> {
         second: Cell::new(0),
         attempts: Cell::default(),
         records: RefCell::default(),
+        record_limit: RECORDS,
+        attempts_per_second: ATTEMPTS_PER_SECOND,
+        accepted_times: RefCell::default(),
+        notify: tokio::sync::Notify::new(),
     })
 }
 

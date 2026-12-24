@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add fixture-local Survey v1 protocol and ordinary P3 discovery Cell
+  qualification. Packed Cap'n Proto carries request eligibility in the root
+  data word with optional PeerID/transport suffixes. The Cell covers
+  multi-interface snapshots, active/passive connectivity, overload counters
+  and warnings, cancellation, epoch retirement and partition recovery.
+  Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Add a fixture-local Survey protocol and discovery Cell experiment with
+  deterministic timing, suppression, bounded parsing and packed Cap'n Proto
+  and compact framing. Ordinary P3 Cells exercise controlled and loopback
+  multicast Topics. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Add `Interfaces.watch` and a bounded Host capability server for discovery
   snapshots. Retiring a generation revokes its grants independently of
   snapshot reads. Stock discovery remains inactive

@@ -1,0 +1,209 @@
+# Survey v1 protocol and discovery Cell checkpoint
+
+This fixture implements the ratified Survey v1 wire contract and ordinary P3
+Cell behavior. It supersedes the wiring comparison in [survey-wire-review.md](survey-wire-review.md)
+for the protocol contract; the compact framing experiment remains as
+comparative research evidence. No stock discovery activation, Host
+integration, interface-scoped QUIC dialing or PeerStore changes are included.
+
+## Wire contract
+
+Full packed Cap'n Proto uses the standard bounded decoder
+(`traversal_limit_in_words = 128`, `nesting_limit = 4`, maximum frame 512
+bytes, trailing data and truncation rejected). The schema is also recorded in
+[survey_v1_fixture.capnp](survey_v1_fixture.capnp) for this fixture; promotion
+to the production schema occurs with the Host integration slice.
+
+```capnp
+struct Advertisement {
+  peerId @0 :Data;
+  transports @1 :List(Data);
+}
+
+struct Packet {
+  request @0 :Bool;
+  distance @1 :UInt8 = 32;
+  origin @2 :UInt32;
+  advertisement @3 :Advertisement;
+}
+```
+
+The root struct has one data word and one pointer word (verified by
+`root_layout() == (1, 1)`). The request indicator, distance and 32-bit origin
+share that first data word. The optional advertisement is behind a separate
+pointer.
+
+- The multicast group and port select the namespace; no namespace field is
+  carried on the wire.
+- `distance = 32` is ordinary full-coverage Survey. Responders accept
+  `0..=32` and test `((local_origin XOR requester_origin) >> d) == 0`,
+  or true for `d = 32`. Origins are independent random 32-bit values,
+  stable throughout a sweep. The origin is independent of the PeerID.
+- Message shapes are request-only (`request = true`, no advertisement),
+  advertisement-only (`request = false`, advertisement present), and combined
+  (`request = true`, advertisement present). Request-only has no PeerID and
+  no TCP/QUIC port; self request reflection is suppressed by matching origin.
+- `Advertisement.peerId` is a stable binary PeerID (2–64 bytes).
+  `transports` is a nonempty bounded list (at most 8, each at most 16 bytes)
+  of binary multiaddr suffixes. Accepted suffixes are exactly
+  `/tcp/<nonzero port>` (`06` + u16 big-endian) and
+  `/udp/<nonzero port>/quic-v1` (`91 02` + u16 big-endian + `cd 03`).
+  A suffix cannot contain a host, zone or `/p2p` identity. The Cell combines
+  the observed UDP source IP with each suffix port; the observed UDP source
+  port is not used. The Host sink fixes interface generation, transport
+  eligibility and dial authority.
+- The standard decoder still unpacks the complete frame. Keeping request,
+  distance and origin together lets the Cell check eligibility and presence
+  of the advertisement pointer before traversing the advertisement fields.
+  Request-only ineligible packets return before advertisement traversal;
+  combined packets always validate and process their advertisement for passive
+  nomination and suppression and skip only reply scheduling when ineligible.
+  Future bounded prefix unpacking is a documented opportunity, not implemented.
+
+### Wire vectors
+
+Sample request-only (`request = true`, distance 32, origin `0x01020304`,
+no advertisement), 13 bytes:
+
+```text
+1003500101f101040302010000
+```
+
+Sample advertisement-only (request false, distance 32, origin `0x01020304`,
+PeerID `12 20 02×32`, `/tcp/2025`), 63 bytes:
+
+```text
+100c500101f00403020140023105120111150eff12200202020202020302020202020202020202020202020202020202020202020203020211011a070607e9
+```
+
+Sample combined (request true, distance 24, origin `0x01020304`, PeerID
+`12 20 03×32`, `/tcp/2025` and `/udp/2026/quic-v1`), 75 bytes:
+
+```text
+100e500101f3013804030201400231051201111516ff12200303030303030303030303030303030303030303030303030303030303030303030311051a110532070607e93f910207eacd03
+```
+
+Suffix decoding examples: `/tcp/2025` = `06 07 e9`; `/udp/2025/quic-v1`
+= `91 02 07 e9 cd 03`.
+
+## Cell behavior
+
+The ordinary P3 Cell receives only fixture `interfaces`, `connectivity`,
+`config` and `control` extras. It has no Router, socket, Runtime, network,
+routing, identity or stat capability. `interfaces.watch()` supplies complete
+revisioned snapshots with generation, `Topic(Datagram)`, `SurveySink`, and
+`listenSuffixes`; `connectivity.watch()` supplies the Host-wide connected
+Boolean. The fixture's `SurveySink` submits PeerID, transport (TCP or QUIC
+v1), and destination socket address; production `CandidateSink` transport
+extension belongs to the Host integration slice.
+
+| Event or input | Behavior |
+| --- | --- |
+| Snapshot generation added | Subscribe immediately, preserve listen-first behavior, schedule startup timer. |
+| Snapshot generation existing | Listener-only changes update advertisement inputs; existing grant and subscription are preserved. |
+| Snapshot generation removed | Cancel and await subscription cleanup; late events are ignored. |
+| Startup timer | At end of jitter (default 0–14 ms; configurable 5–20 ms variant), recheck mode and listeners. No outbound packet is sent before startup completes. |
+| Passive (connected true) startup | Send advertisement-only when eligible; stay silent and listening when `listenSuffixes` is empty. |
+| Active (connected false) startup | Send combined request/advertisement when eligible; request-only without an eligible listener. |
+| Active retries | Bounded offsets relative to activation (`[100, 250, 500, 1000, 2000, 4000]` ms default), coalesced on late clocks; stop immediately on connected=true; restart on false. |
+| Periodic refresh | Advertisement-only every 15–30 s per eligible generation, independent of requests and mode. |
+| Request received | If started, eligible, listener nonempty and no reply pending, schedule advertisement after random 0–40 ms. Duplicate requests while pending coalesce. |
+| Advertisement received | Nominate every suffix transport using source IP + suffix port. Count distinct PeerID advertisements received while a reply is pending; cancel after three. Self packets are ignored. |
+| Combined ineligible request | Advertisement still validated, counted for suppression and nominated; no reply scheduled. |
+| Capacity exhaustion | `Topic.publish` and `SurveySink.submit` return explicit `Overloaded` immediately. Cell drops that work, counts saturation, emits rate-limited warnings, and does not retry immediately. |
+| Revocation/epoch | `TargetRevoked`/`StaleEpoch` classified separately from saturation/invalid input. Topic revocation stops further publication; sink revocation stops nominations while receive continues. |
+| Shutdown | Explicit subscription `cancel()` and `wait()` per live generation, metrics report on measure mode, clean exit. |
+
+Counters are fixed-cardinality aggregates (inbound valid/malformed/ineligible/
+self, requests scheduled, replies suppressed, publish and sink attempts/
+admitted/saturated/revoked/invalid/failed, warnings emitted, subscriptions
+started/cancelled). Saturation warnings are rate-limited by a configurable
+interval (default 1000 ms virtual time) and include the number of dropped
+operations since the previous warning. No routine per-packet logs exist.
+
+## Qualification
+
+Native tests in [survey_v1_tests.rs](src/survey_v1_tests.rs) cover schema
+layout, wire vectors, bounds and malformed frames, early eligibility,
+origin XOR distances, startup variants, active/passive startup, reply delay
+and three-distinct suppression, duplicate/self advertisements, TCP/QUIC
+suffix nominations, retries/resume, listener updates, overload counters and
+warnings, revocation and malformed isolation.
+
+Controlled P3 tests in [survey_v1.rs](host/datagram/tests/survey_v1.rs)
+launch the compiled component with multiple interface snapshots and
+connectivity updates. They verify:
+
+- multi-interface passive advertisements and active combined/request-only
+  packets with per-interface suffix lists;
+- listener-only changes preserve both subscriptions (`subscriptionsStarted=2`,
+  `subscriptionsCancelled=0`), update advertisement replies, and handle
+  additions/withdrawals and empty listener lists;
+- TCP and QUIC v1 candidates derive destination IPs from the observed source
+  IP and stay on the receiving interface generation;
+- generation removal cancels only the removed subscription; the healthy one
+  continues;
+- publish queue saturation, sink capacity saturation, rate-limited warnings,
+  recovery, invalid destination rejection and revocation stay distinct;
+- reply suppression after three distinct advertisements and duplicate
+  advertisements; and
+- two internally connected passive groups recover across a 40 s virtual
+  partition via independent refresh advertisements without requests or PeX.
+
+Measurements are separated from simulation. Native engine simulation
+(1,000 seeds per case, virtual milliseconds, no network/auth/dial cost)
+produced:
+
+| Scenario | Jitter | First send p50/p95/p99 | Candidate p50/p95/p99 | Mutual p95 | Frames | Bytes | Requests |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| Cold start | 0–14 ms | 10 / 14 / 14 | 10 / 14 / 14 | 14 | 2.03 | 132.2 | 2.0 |
+| Cold start | 5–20 ms | 16 / 20 / 20 | 16 / 20 / 20 | 20 | 2.01 | 131.3 | 2.0 |
+| Join established | 0–14 ms | 7 / 14 / 14 | 27 / 47 / 52 | 47 | 2.00 | 129.5 | 1.0 |
+| Join established | 5–20 ms | 13 / 20 / 20 | 32 / 54 / 58 | 54 | 2.00 | 129.5 | 1.0 |
+
+The 0–14 ms variant gives lower candidate/mutual times while both variants
+meet the 20 ms first-send reference. Join times include the randomized 0–40 ms
+reply delay; compatible-contact authentication/dialing latency is not modeled.
+
+Actual compiled P3 Cell scheduler measurement (32 generations per variant,
+debug Host fixture, release Wasm, fixture virtual clock):
+
+| Variant | Jitter p50/p95/max | Advance wall p50/p95 | State / encode / publish over 32 cycles |
+| --- | --- | --- | --- |
+| 0–14 ms | 8 / 14 / 14 ms | 299.6 / 341.0 µs | 159.3 / 195.1 / 2850.7 µs |
+| 5–20 ms | 11 / 19 / 20 ms | 284.1 / 303.9 µs | 120.6 / 183.3 / 2719.6 µs |
+
+The advance wall includes fixture command/progress RPC and Host publish
+admission; Cell state is about 4–5 µs/cycle and encode about 6 µs/cycle,
+with ~85 µs/cycle in the Host publish path. These are fixture absolute
+values, not production budgets.
+
+## Deferred slices and qualification gaps
+
+- Production schema promotion, Host `Interfaces.watch` listener suffixes,
+  `CandidateSink` transport field, connectivity capability wiring and PID0
+  delegation are deferred to the Host integration slice.
+- Interface-scoped TCP and QUIC v1 dialing, QUIC preference/fallback timing,
+  overlapping physical networks and transport isolation are deferred to the
+  transport integration slice. This fixture verifies both suffixes are
+  advertised and nominated; it does not dial either transport.
+- Stock `/boot/discovery.wasm`, `WW_DISCOVER`/`--discover` resolution,
+  default activation and opt-out are deferred to the activation slice.
+- Physical disconnected-LAN acceptance remains open under #1050. This
+  fixture's controlled Topics and loopback tests are not physical evidence.
+- Numerical limits and timings remain provisional. Application counters
+  exclude transport, allocator and Wasm memory retention.
+
+## Reproduction
+
+```sh
+make -f Makefile -f tests/fixtures/topic/probe.mk topic-probe
+cargo test --locked --manifest-path tests/fixtures/topic/Cargo.toml --lib
+TOPIC_WASM="$PWD/target/wasip3/wasm32-wasip3/release/topic_probe.wasm"
+manifest=tests/fixtures/topic/host/Cargo.toml
+cargo test --locked --manifest-path "$manifest" --test fanout \
+  datagram::tests::survey_v1:: -- --test-threads=1
+cargo test --locked --manifest-path "$manifest" --test fanout \
+  datagram::tests::survey_v1::v1_p3_scheduler_timing_measurement \
+  -- --ignored --exact --nocapture --test-threads=1
+```
