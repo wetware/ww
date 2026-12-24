@@ -207,20 +207,30 @@ def validate():
     pipeline = manifest["pipeline"]
     pipeline_dir = HERE / "pipeline"
     probes = pipeline["probes"]
+    controls = pipeline["controls"]
     require(list(probes) == [
         "pipe-scalar", "pipe-string", "pipe-effects", "pipe-string-effects"
     ], "pipeline probe set changed")
+    require(list(controls) == [
+        "pipe-scalar-reversed", "pipe-string-empty"
+    ], "pipeline control set changed")
+    require(pipeline["failure_matrix_probe"] == "pipe-effects",
+            "failure matrix probe changed")
     hex_pat = re.compile(r"^[0-9a-f]+$")
-    for name, probe in probes.items():
-        source_path = repo(probe["program"])
+    for name, item in {**probes, **controls}.items():
+        source_path = repo(item["program"])
         require(source_path.is_file(), f"{name}: missing pipeline source")
-        require(hashlib.sha256(source_path.read_bytes()).hexdigest() == probe["sha256"],
+        require(hashlib.sha256(source_path.read_bytes()).hexdigest() == item["sha256"],
                 f"{name}: pipeline source digest changed")
-        require(probe["segments_hex"], f"{name}: empty segments")
-        for segment in probe["segments_hex"]:
-            require(len(segment) % 2 == 0 and hex_pat.fullmatch(segment),
-                    f"{name}: invalid segment hex {segment}")
-        require(probe["events"], f"{name}: missing events")
+        if item.get("empty_ranges"):
+            require(name == "pipe-string-empty" and item["empty_ranges"] == 1
+                    and item["segments_hex"] == [], f"{name}: empty control shape")
+        else:
+            require(item["segments_hex"], f"{name}: empty segments")
+            for segment in item["segments_hex"]:
+                require(len(segment) % 2 == 0 and hex_pat.fullmatch(segment),
+                        f"{name}: invalid segment hex {segment}")
+        require(item["events"], f"{name}: missing events")
         check_source(name, source_path.read_text(encoding="utf-8"), "-", "-")
 
     reference_header = [
@@ -230,35 +240,53 @@ def validate():
     reference = read_tsv(repo(pipeline["tables"]["reference"]))
     require(list(reference[0].keys()) == reference_header, "reference header changed")
     expected_reference = []
+
+    def joined(parts, separator=""):
+        return separator.join(parts) if parts else "-"
+
     for name, probe in probes.items():
         segments = probe["segments_hex"]
-
-        def joined(parts, separator=""):
-            return separator.join(parts) if parts else "-"
-
         expected_reference.append({
             "probe": name, "injection": "-", "outcome": "ok",
             "stdout_hex": joined(segments), "ranges_hex": joined(segments, "|"),
             "attempts": str(len(segments)), "flushes": str(len(segments)),
             "events": probe["events"],
         })
-        for n in range(1, len(segments) + 1):
+    for name, control in controls.items():
+        if control.get("empty_ranges"):
             expected_reference.append({
-                "probe": name, "injection": f"FailTransfer({n})", "outcome": "Failure",
-                "stdout_hex": joined(segments[:n - 1]),
-                "ranges_hex": joined(segments[:n - 1], "|"),
-                "attempts": str(n), "flushes": str(n - 1), "events": "-",
+                "probe": name, "injection": "-", "outcome": "ok",
+                "stdout_hex": "-", "ranges_hex": "empty",
+                "attempts": "-", "flushes": "-", "events": control["events"],
             })
+        else:
+            segments = control["segments_hex"]
             expected_reference.append({
-                "probe": name, "injection": f"FailCompletion({n})", "outcome": "Failure",
-                "stdout_hex": joined(segments[:n]),
-                "ranges_hex": joined(segments[:n], "|"),
-                "attempts": str(n), "flushes": str(n), "events": "-",
+                "probe": name, "injection": "-", "outcome": "ok",
+                "stdout_hex": joined(segments), "ranges_hex": joined(segments, "|"),
+                "attempts": str(len(segments)), "flushes": str(len(segments)),
+                "events": control["events"],
             })
+    matrix_probe = pipeline["failure_matrix_probe"]
+    segments = probes[matrix_probe]["segments_hex"]
+    for n in range(1, len(segments) + 1):
+        expected_reference.append({
+            "probe": matrix_probe, "injection": f"FailTransfer({n})", "outcome": "Failure",
+            "stdout_hex": joined(segments[:n - 1]),
+            "ranges_hex": joined(segments[:n - 1], "|"),
+            "attempts": str(n), "flushes": str(n - 1), "events": "-",
+        })
+        expected_reference.append({
+            "probe": matrix_probe, "injection": f"FailCompletion({n})", "outcome": "Failure",
+            "stdout_hex": joined(segments[:n]),
+            "ranges_hex": joined(segments[:n], "|"),
+            "attempts": str(n), "flushes": str(n), "events": "-",
+        })
     require(reference == expected_reference, "pipeline reference matrix mismatch")
 
+    order = list(probes) + list(controls)
     pipeline_checker = table(repo(pipeline["tables"]["checker"]), "probe")
-    require(list(pipeline_checker) == list(probes), "pipeline checker probe set mismatch")
+    require(list(pipeline_checker) == order, "pipeline checker probe set mismatch")
     for name, row in pipeline_checker.items():
         require(row["program"] == f"programs/{name}.glia", f"{name}: pipeline checker path")
         require(row["expected"] == "checked", f"{name}: pipeline checker verdict")
@@ -267,23 +295,26 @@ def validate():
         require(row["observation"], f"{name}: missing checker observation")
 
     execution_qualification = manifest["qualifications"]["execution"]
+    expected_execution = {
+        "pipe-scalar": "Generated component stdout 42; ranges 42; write-range failure control qualified.",
+        "pipe-string": "Generated component stdout 2f646f6373; ranges 2f646f6373; write-range failure control qualified.",
+        "pipe-effects": "Generated component stdout 494161426216; ranges 49|41|61|42|62|16; full 12-row FailTransfer/FailCompletion matrix qualified.",
+        "pipe-string-effects": "Generated component stdout 49432f646f6373; ranges 49|43|2f646f6373; write-range failure controls qualified.",
+        "pipe-scalar-reversed": "Generated component stdout 41; ranges 41; reversed scalar control qualified.",
+        "pipe-string-empty": "Generated component stdout empty; one empty range; empty-string control qualified.",
+    }
     pipeline_execution = table(repo(pipeline["tables"]["execution"]), "probe")
-    require(list(pipeline_execution) == list(probes), "pipeline execution probe set mismatch")
+    require(list(pipeline_execution) == order, "pipeline execution probe set mismatch")
     for name, row in pipeline_execution.items():
-        segments = probes[name]["segments_hex"]
         require(row["program"] == f"programs/{name}.glia", f"{name}: pipeline execution path")
         require(row["status"] == "locally-qualified", f"{name}: execution status")
         require(row["commit"] == execution_qualification["commit"], f"{name}: execution commit")
         require(row["harness"] == "tests/glia/emission/pipe.rs (Belmopan-owned)",
                 f"{name}: harness ownership")
-        expected = (
-            f'Generated component stdout {"".join(segments)}; ranges {"|".join(segments)}; '
-            f'{2 * len(segments)} failure rows qualified.'
-        )
-        require(row["observation"] == expected, f"{name}: execution observation")
+        require(row["observation"] == expected_execution[name], f"{name}: execution observation")
 
     pipeline_installed = table(repo(pipeline["tables"]["installed"]), "probe")
-    require(list(pipeline_installed) == list(probes), "pipeline installed probe set mismatch")
+    require(list(pipeline_installed) == order, "pipeline installed probe set mismatch")
     for name, row in pipeline_installed.items():
         require(row["profile"] == manifest["profile"], f"{name}: pipeline installed profile")
         require(row["expected"] == f"same as reference:{name}", f"{name}: installed expectation")
@@ -299,7 +330,7 @@ def validate():
         f"{manifest['version']}: {len(schemes)} pinned schemes, {len(operations)} prelude operations, "
         f"{len(checker)} checker cases ({len(locally_qualified)} locally-qualified, {len(blocked_checker)} blocked), "
         f"{len(executable)} executable-blocked, {len(installed)} installed-blocked; "
-        f"{len(probes)} pipeline probes with {len(reference)} reference rows "
+        f"{len(probes)} pipeline probes and {len(controls)} controls with {len(reference)} reference rows "
         f"({len(pipeline_execution)} execution-qualified, {len(pipeline_installed)} installed-blocked). "
         "Structural and reference checks only; duplicate-key semantics remain unspecified."
     )

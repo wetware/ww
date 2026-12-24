@@ -3,3 +3,5 @@ pipe-scalar	programs/pipe-scalar.glia	checked	locally-qualified	66f86cf0716e58c6
 pipe-string	programs/pipe-string.glia	checked	locally-qualified	66f86cf0716e58c6896a4e300b3c0527f455a33b	Checked with command prelude revision 4 under Full and Guarded planners at 66f86cf0.
 pipe-effects	programs/pipe-effects.glia	checked	locally-qualified	66f86cf0716e58c6896a4e300b3c0527f455a33b	Checked with command prelude revision 4 under Full and Guarded planners at 66f86cf0.
 pipe-string-effects	programs/pipe-string-effects.glia	checked	locally-qualified	66f86cf0716e58c6896a4e300b3c0527f455a33b	Checked with command prelude revision 4 under Full and Guarded planners at 66f86cf0.
+pipe-scalar-reversed	programs/pipe-scalar-reversed.glia	checked	locally-qualified	66f86cf0716e58c6896a4e300b3c0527f455a33b	Checked with command prelude revision 4 under Full and Guarded planners at 66f86cf0.
+pipe-string-empty	programs/pipe-string-empty.glia	checked	locally-qualified	66f86cf0716e58c6896a4e300b3c0527f455a33b	Checked with command prelude revision 4 under Full and Guarded planners at 66f86cf0.

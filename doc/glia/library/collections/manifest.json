@@ -102,6 +102,24 @@
         "events": "input I; route /about -> /docs; callback C; output /docs",
         "sha256": "4f1bca39ba66768bcaf60ae36964ccca4f815478130003775c02bf71b6347dee"
       }
+    },
+    "failure_matrix_probe": "pipe-effects",
+    "controls": {
+      "pipe-scalar-reversed": {
+        "program": "doc/glia/library/collections/pipeline/programs/pipe-scalar-reversed.glia",
+        "segments_hex": [
+          "41"
+        ],
+        "events": "double 32 -> 64; inc 64 -> 65; output 41",
+        "sha256": "8729e3ec43ecb274d31d42b6d1ab69aad8eeae26371a885b5a8ac5ca7813fc5c"
+      },
+      "pipe-string-empty": {
+        "program": "doc/glia/library/collections/pipeline/programs/pipe-string-empty.glia",
+        "segments_hex": [],
+        "empty_ranges": 1,
+        "events": "keep empty -> empty; output empty range",
+        "sha256": "3ed92c69f8ac0866d353640483a4dbb9307cc2cd81fbf57785e885bea5f0bf44"
+      }
     }
   },
   "qualifications": {
@@ -134,17 +152,27 @@
           "Guarded"
         ]
       },
-      "evidence": "Monrovia .context/1101-checkpoints.md; local replay of glia-frontend pinned test and pipeline probe check"
+      "evidence": "Monrovia .context/1101-checkpoints.md; local replay of glia-frontend pinned test and pipeline probe check",
+      "controls": {
+        "status": "locally-qualified",
+        "checked": 2,
+        "planners": [
+          "Full",
+          "Guarded"
+        ]
+      }
     },
     "execution": {
       "status": "locally-qualified",
-      "branch": "glia/866-string-functions",
-      "commit": "57dee1bd2c17534682765517abe68c2e4cc64456",
+      "branch": "glia/1135-forward-application-lowering",
+      "commit": "76f1fa7e1f35529fb1092ac89da52ff00359e26c",
       "harness": "tests/glia/emission/pipe.rs",
       "owner": "Belmopan",
       "probes": 4,
-      "failure_matrix": "all FailTransfer/FailCompletion rows per probe",
-      "evidence": "Belmopan .context/string-functions/stage-pipe3.log; local replay of glia_stage real_cell_stage"
+      "failure_matrix": "FailTransfer/FailCompletion rows 1..=6 on pipe-effects; write-range failure controls on scalar, string and string-effects probes",
+      "evidence": "Belmopan .context/string-functions/stage-pipe3.log; independent replay at 76f1fa7e",
+      "pr": "https://github.com/wetware/ww/pull/1288",
+      "controls": 2
     },
     "installed": {
       "status": "blocked",

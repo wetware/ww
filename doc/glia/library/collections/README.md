@@ -53,18 +53,21 @@ The corpus keeps four layers distinct:
    cases under both planners: 17 `checked`, 11 `Mismatch`, 3 `Conflict` and 1
    `NotCallable` (64 runs). `pipe-short-circuit` remains blocked by
    unimplemented `||` (`short-circuit-disjunction`). The four pipeline probes
-   also checked under both planners. The checker branches are not integrated
-   into `glia/first-command` yet.
-3. **Generated-component execution.** Belmopan's local
-   `glia/866-string-functions` at `57dee1bd` owns lowering and the
-   `tests/glia/emission/pipe.rs` Cell harness. It qualified the four pipeline
-   probes and their complete write failure matrix through production Cells.
+   and both pipeline controls also checked under both planners. The checker
+   branches are not integrated into `glia/first-command` yet.
+3. **Generated-component execution.** Belmopan's
+   `glia/1135-forward-application-lowering` at `76f1fa7e` (PR #1288; merges
+   current integration `081fc18f`, with probe commit `57dee1bd` as ancestor)
+   owns lowering and the `tests/glia/emission/pipe.rs` Cell harness. It
+   qualified the four pipeline probes, reversed scalar and empty-string
+   controls, and the full 12-row write failure matrix on `pipe-effects`.
    Bandung supplies the reusable source and reference fixtures here and does
    not add a second harness.
-4. **Installed qualification.** All 18 collection executable cases and all
-   four pipeline probes remain blocked by authenticated source-profile
-   selection, integration of the checker/lowering branches and installed
-   compiler/shell replay (`#1120/#1121/#868/#871`). No installed claim is made.
+4. **Installed qualification.** All 18 collection executable cases, the four
+   pipeline probes and both controls remain blocked by authenticated
+   source-profile selection, integration of the checker/lowering branches and
+   installed compiler/shell replay (`#1120/#1121/#868/#871`). No installed
+   claim is made.
 
 ## Collection cases
 
@@ -89,12 +92,14 @@ their original paths, columns, declarations, expected verdicts and origins.
 
 ## Executable pipeline probes
 
-[pipeline/README.md](pipeline/README.md) records the four reusable probes.
-Their sources live in `pipeline/programs/`, their checker, execution and
-installed records in `pipeline/{checker,execution,installed}.tsv`, and their
-full reference matrix in [pipeline/reference.tsv](pipeline/reference.tsv).
-`validate.py` pins each source digest and derives the 26 reference rows from
-the segment/event data.
+[pipeline/README.md](pipeline/README.md) records the four reusable probes and
+two controls. Their unindented source files live in `pipeline/programs/`,
+their checker, execution and installed records in
+`pipeline/{checker,execution,installed}.tsv`, and their reference matrix in
+[pipeline/reference.tsv](pipeline/reference.tsv). `validate.py` pins each
+source digest and derives the 18 reference rows from the segment/event data,
+including the full 12-row `FailTransfer`/`FailCompletion` matrix for
+`pipe-effects`.
 
 [blockers.tsv](blockers.tsv) records owner, local or review state and
 dependency for every remaining blocker.

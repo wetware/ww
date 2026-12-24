@@ -1,0 +1,2 @@
+let keep x = x
+let main () = perform IO::write_string ("" | keep)

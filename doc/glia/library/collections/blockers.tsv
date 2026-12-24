@@ -5,7 +5,7 @@ option-patterns	Monrovia #866	review	#1266	Option constructors, exhaustive match
 immutable-lists	Monrovia #866	review	#1274	Immutable list literals, spreads and list patterns.
 pinned-declarations	Monrovia #866	local	glia/1101-collection-prelude 66f86cf0	Caller-selected pinned prelude/source declarations outside the five ordinary bootstrap entries; locally qualified with 32/33 corpus cases.
 map-type-literals	Monrovia #866	local	glia/1101-map-types 213ccabf	Map value type plus empty and string-key map literals. Duplicate-key policy remains unspecified.
-pipe-lowering	Belmopan #869/#870	local	glia/866-string-functions 57dee1bd	Checked IR, specialization and emission preserving input, stage construction and invocation order; four probes and failure matrix locally qualified.
+pipe-lowering	Belmopan #869/#870	local	glia/1135-forward-application-lowering 76f1fa7e (PR #1288)	Checked IR, specialization and emission preserving input, stage construction and invocation order; four probes, two controls and the effects-probe failure matrix locally qualified.
 list-map-lowering	Belmopan #869/#870	blocked	#869/#870	List::map callback traversal, order, cardinality and immutable list representation.
 list-fold-lowering	Belmopan #869/#870	blocked	#869/#870	List::fold step, seed and list order, accumulator traversal and empty result.
 map-get-update-lowering	Belmopan #869/#870	blocked	#869/#870	Resident map representation, persistent Map::get and Map::update, and one callback invocation.
