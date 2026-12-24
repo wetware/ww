@@ -1,0 +1,6 @@
+error: this expression has type `unit`, but `i32` is required
+  --> source revision 13, line 2, column 22
+   |
+ 2 | let main () = double ()
+   |                      ^^
+  = help: Use an expression with type `i32`.
