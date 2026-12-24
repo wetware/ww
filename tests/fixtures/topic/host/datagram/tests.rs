@@ -9,7 +9,7 @@ use crate::{
     executor,
     production::{launch, Probe},
 };
-use authority::Epoch;
+use authority::{discovery_capnp::Transport, Epoch};
 use capnp::capability::FromClientHook;
 use enforcement::{call_failure_code, CallFailureCode};
 use topic_probe::lifecycle_capnp::{control, Command};
@@ -128,11 +128,27 @@ async fn submit(
     ip: Ipv4Addr,
     port: u16,
 ) -> capnp::Result<()> {
+    submit_with(sink, peer, ip, port, None).await
+}
+
+async fn submit_with(
+    sink: &candidate_sink::Client,
+    peer: &[u8],
+    ip: Ipv4Addr,
+    port: u16,
+    transport: Option<Transport>,
+) -> capnp::Result<()> {
     let mut request = sink.submit_request();
-    request.get().set_peer_id(peer);
-    let mut dest = request.get().init_destination();
-    dest.set_ipv4(ip.into());
-    dest.set_port(port);
+    {
+        let mut proposal = request.get();
+        proposal.set_peer_id(peer);
+        if let Some(transport) = transport {
+            proposal.set_transport(transport);
+        }
+        let mut dest = proposal.init_destination();
+        dest.set_ipv4(ip.into());
+        dest.set_port(port);
+    }
     request.send().promise.await?;
     Ok(())
 }
@@ -610,4 +626,42 @@ async fn socket_task_cannot_extend_grants_after_owner_drop() {
             expect_failure(pending.port.check(), CallFailureCode::TargetRevoked);
         })
         .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn candidate_submission_distinguishes_tcp_and_quic_v1() {
+    check(async |executor| {
+        let recorder = recorder();
+        let host = Host::new(EpochGuard::fixed(Epoch::zero()), recorder.clone())?;
+        let (sink, _) = host.sink();
+        let peer = peer(3).to_bytes();
+        let ip = *SOURCE.ip();
+        // TCP port 43145 requires QUIC v1. An omitted transport remains TCP.
+        assert_eq!(
+            submit(&sink, &peer, ip, 43145).await.unwrap_err().kind,
+            capnp::ErrorKind::Failed
+        );
+        assert_eq!(
+            submit_with(&sink, &peer, ip, 43144, Some(Transport::QuicV1))
+                .await
+                .unwrap_err()
+                .kind,
+            capnp::ErrorKind::Failed
+        );
+        submit_with(&sink, &peer, ip, 43145, Some(Transport::QuicV1)).await?;
+        // An explicit TCP grant and an omitted transport are equivalent.
+        submit(&sink, &peer, ip, 43144).await?;
+        {
+            let records = recorder.records.borrow();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].transport, Transport::QuicV1);
+            assert_eq!(records[0].address, SocketAddrV4::new(ip, 43145));
+            assert_eq!(records[1].transport, Transport::Tcp);
+            assert_eq!(records[1].address, SocketAddrV4::new(ip, 43144));
+        }
+        let _ = executor;
+        host.retire().await;
+        Ok(())
+    })
+    .await;
 }

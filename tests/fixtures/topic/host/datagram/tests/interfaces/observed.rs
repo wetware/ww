@@ -1,12 +1,15 @@
 //! Exercise the Host publication path through injected and live observations.
 use super::*;
+use authority::discovery_capnp::connectivity;
 use tokio::sync::mpsc;
 use ww::host::interfaces::{Assignment, Change, InterfaceManager, Observer, Reconciled};
+use ww::rpc::discovery::ConnectivityView;
 
 async fn launch_discovery(
     executor: executor::Client,
     epoch: &EpochGuard,
     view: interfaces::Client,
+    connectivity: connectivity::Client,
 ) -> capnp::Result<(Rc<Control>, mpsc::Sender<Command>, process::Client)> {
     let (control, commands) = Control::new(true);
     let driver: control::Client = capnp_rpc::new_client_from_rc(control.clone());
@@ -16,6 +19,7 @@ async fn launch_discovery(
         "pid0",
         [
             ("discovery.interfaces", view.client),
+            ("discovery.connectivity", connectivity.client),
             ("executor", executor.clone().client),
             ("control", driver.client),
         ],
@@ -26,7 +30,8 @@ async fn launch_discovery(
 }
 
 async fn finish(
-    view: &InterfaceView,
+    view: &Rc<InterfaceView>,
+    connectivity: &Rc<ConnectivityView>,
     control: &Control,
     commands: mpsc::Sender<Command>,
     pid0: process::Client,
@@ -34,6 +39,7 @@ async fn finish(
     park(control, view).await;
     commands.send(Command::Cancel).await.unwrap();
     waiter(view, false).await;
+    conn_waiter(connectivity, false).await;
     commands.send(Command::Exit).await.unwrap();
     check_exit("PID0", &pid0).await
 }
@@ -72,7 +78,9 @@ async fn observer_recovery_keeps_one_cell_and_joins_owners() {
     check(async |executor| {
         let epoch = EpochGuard::fixed(Epoch::zero());
         let view = view_for(epoch.clone());
-        let (control, commands, pid0) = launch_discovery(executor, &epoch, view.client()).await?;
+        let connectivity = ConnectivityView::new(epoch.clone());
+        let (control, commands, pid0) =
+            launch_discovery(executor, &epoch, view.client(), connectivity.client()).await?;
         let new_manager =
             || InterfaceManager::new(epoch.clone(), 8.try_into().unwrap(), 2.try_into().unwrap());
         let mut manager = new_manager();
@@ -103,7 +111,7 @@ async fn observer_recovery_keeps_one_cell_and_joins_owners() {
                         .try_send((host.scope.clone(), Rc::downgrade(&sink)))
                         .unwrap();
                     grants
-                        .serve(generation, view, host.topic(), sink)
+                        .serve(generation, view, host.topic(), sink, &[])
                         .await
                         .unwrap();
                     host.retire().await;
@@ -223,7 +231,7 @@ async fn observer_recovery_keeps_one_cell_and_joins_owners() {
         manager.shutdown().await.unwrap();
         assert!(recovered.check().is_err());
         applied(&control, &pid0, snapshot.revision + 1, 6, 0).await;
-        finish(&view, &control, commands, pid0).await
+        finish(&view, &connectivity, &control, commands, pid0).await
     })
     .await
 }
@@ -244,7 +252,9 @@ async fn namespace() {
         let manager =
             InterfaceManager::new(epoch.clone(), 32.try_into().unwrap(), 2.try_into().unwrap());
         let view = view_for(epoch.clone());
-        let (control, commands, pid0) = launch_discovery(executor, &epoch, view.client()).await?;
+        let connectivity = ConnectivityView::new(epoch.clone());
+        let (control, commands, pid0) =
+            launch_discovery(executor, &epoch, view.client(), connectivity.client()).await?;
         let stop = ww::rpc::local_tasks::shutdown_token();
         let mut run = std::pin::pin!(manager.watch_multicast(
             stop.clone(),
@@ -283,7 +293,7 @@ async fn namespace() {
         stop.cancel();
         run.await.unwrap();
         applied(&control, &pid0, 7, 3, 0).await;
-        finish(&view, &control, commands, pid0).await
+        finish(&view, &connectivity, &control, commands, pid0).await
     })
     .await;
 }
@@ -307,7 +317,9 @@ async fn passive() {
             1.try_into().unwrap(),
         );
         let view = view_for(epoch.clone());
-        let (control, commands, pid0) = launch_discovery(executor, &epoch, view.client()).await?;
+        let connectivity = ConnectivityView::new(epoch.clone());
+        let (control, commands, pid0) =
+            launch_discovery(executor, &epoch, view.client(), connectivity.client()).await?;
         park(&control, &view).await;
         let stop = ww::rpc::local_tasks::shutdown_token();
         let grants = manager.grants();
@@ -317,7 +329,7 @@ async fn passive() {
                 // Real Darwin observer, no multicast joins on the operator's links.
                 let topic = DatagramTopic::new("passive", GROUP, epoch, limits()).unwrap();
                 grants
-                    .serve(generation, view, &topic, Rc::new(Reject))
+                    .serve(generation, view, &topic, Rc::new(Reject), &[])
                     .await
                     .unwrap();
                 topic.shutdown().await;
@@ -331,7 +343,7 @@ async fn passive() {
         stop.cancel();
         run.await.unwrap();
         applied(&control, &pid0, 3, 1, 0).await;
-        finish(&view, &control, commands, pid0).await
+        finish(&view, &connectivity, &control, commands, pid0).await
     })
     .await;
 }

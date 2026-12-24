@@ -9,16 +9,17 @@ with injected interface changes and a bounded recording sink.
 
 The [native harness](host/datagram/tests/interfaces.rs) launches an
 ordinary P3 Cell in the [PID0 role](src/interfaces.rs). Its root
-`Membrane` provides three extras. Only PID0 receives the test Executor.
-PID0 passes `discovery.interfaces` and the harness barrier `control`
-through a child bootstrap `Membrane`. It spawns one discovery Cell and
-holds its owning `Process` through exit. Neither the root membrane nor
-the Executor goes to discovery. The child checks that it has no Runtime,
-network or routing grants.
+`Membrane` provides four extras. Only PID0 receives the test Executor.
+PID0 passes `discovery.interfaces`, `discovery.connectivity` and the
+harness barrier `control` through a child bootstrap `Membrane`. It spawns
+one discovery Cell and holds its owning `Process` through exit. Neither
+the root membrane nor the Executor goes to discovery. The child checks
+that it has no Runtime, network or routing grants.
 
-The direct path forwards the same `Interfaces` capability. The custom
-PID0 implements `Interfaces` itself and omits the first generation from
-each result. It forwards the Host revision, so hidden changes can wake
+The direct path forwards the same `Interfaces` and `Connectivity`
+capabilities. The custom PID0 implements `Interfaces` itself, omits the
+first generation from each result and removes QUIC v1 suffixes from
+visible rows. It forwards the Host revision, so hidden changes can wake
 the child. At revision 2 the filtered list is still empty. The wakeup
 discloses change timing, and revision differences reveal how many Host
 updates occurred. A custom kernel can keep its own revision counter,
@@ -50,6 +51,16 @@ and comparison. It reads the final revision and copies the entries in one
 synchronous turn. A pending call holds a channel receiver and an epoch
 guard. It holds no strong reference to the view. Dropping the call drops
 the receiver and frees the slot.
+
+Each row also carries bounded `listenSuffixes :List(Data)`. Native
+tests exercise listener addition, withdrawal, the empty request-only
+list, distinct lists on multiple interfaces and a custom PID0 suffix
+filter. `listeners_and_connectivity_through_pid0` checks that a
+listener-only update advances the revision without replacing generation
+keys, grants or subscriptions. The child keeps delivering through its
+existing subscription after each update. The same test drives
+`ConnectivityView` transitions and cancels its pending watch while both
+P3 connections remain open.
 
 The provisional qualification limit is two entries per view. Each view
 stores one revision and permits one pending read across all aliases.

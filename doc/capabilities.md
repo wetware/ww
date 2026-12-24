@@ -145,11 +145,16 @@ publication belongs to the Host. RPC, allocator and Wasm memory are
 outside these limits.
 
 A separate `CandidateSink` grant accepts a binary PeerID and proposed TCP
-destination without requiring a previous datagram. The sink fixes the
-interface generation. Acknowledgement means local admission only. A
-nomination establishes no authenticated identity, membership or execution
-authority. Only the [fixture](../tests/fixtures/topic/datagram.md)
-currently supplies these grants.
+or QUIC v1 destination without requiring a previous datagram. `Transport`
+defines `tcp @0` and `quicV1 @1`. `submit` appends `transport :Transport`
+after the existing parameters, so older TCP callers that omit the field
+still read `tcp`. Unknown transport ordinals fail with `Failed` and never
+select `tcp`. The sink fixes the interface generation. Acknowledgement
+means local admission only. A nomination establishes no authenticated
+identity, membership or execution authority. The
+[fixture](../tests/fixtures/topic/datagram.md) supplies a recording sink;
+production transport dialing belongs to the interface-scoped QUIC
+integration.
 
 On Linux and macOS, the Host can explicitly open a
 [`MulticastTopic`](../src/host/multicast.rs) for one IPv4 interface generation.
@@ -220,9 +225,48 @@ changes may coalesce. A custom PID0 can filter entries. Forwarding Host
 revisions discloses the timing and count of hidden updates. An independent
 counter and local generation keys can avoid that disclosure.
 
+Each entry carries `listenSuffixes :List(Data)`. Each suffix is an
+eligible binary multiaddr transport suffix: exactly `/tcp/<nonzero port>`
+or `/udp/<nonzero port>/quic-v1`. A suffix cannot supply a host, zone
+identifier or peer identity. The shared `discovery_types` helpers reject
+invalid suffixes and bound the list to eight entries of at most 16 bytes.
+An empty list permits request-only discovery. The list is data only.
+
+`InterfaceView::publish` supplies the initial suffix list for a
+generation. `InterfaceView::update_listeners` refreshes metadata for one
+live generation. An identical list is a no-op. A changed list advances
+the snapshot revision and preserves the generation key, both grant
+clients and established subscriptions. Invalid metadata fails with
+`Failed`; capacity exhaustion fails with `Overloaded`; a withdrawn or
+stale generation fails with `TargetRevoked` or `StaleEpoch`.
+`InterfaceGrants::update_listeners` refreshes one live interface by index
+and prunes retired generations before reporting revocation.
+
 The view retains only the current inventory up to a configurable limit
 and one pending call across aliases. The fixture uses two entries.
 These provisional bounds exclude caller-held replies and transport buffers.
+
+### Discovery connectivity
+
+[`rpc::discovery::ConnectivityView`](../crates/rpc/src/discovery.rs)
+serves the Host-wide `Connectivity.watch(after)` capability. Its reply
+contains `revision` and `connected`. Zero returns the current snapshot.
+An older revision returns the latest snapshot immediately. The current
+revision waits for a change without polling. A future revision fails.
+One pending call is permitted across aliases; another call fails with
+`Overloaded`. Dropping a call cancels its wait. Changes may coalesce.
+Owner release disconnects pending and future calls. Epoch retirement
+rejects pending and future calls with `StaleEpoch`. Revision exhaustion
+closes the view without reusing a revision.
+
+`ConnectivityView::set` advances the revision only when the Boolean
+changes. Repeating the current value is a no-op and does not wake a
+pending watch. The Boolean is true while the Host has at least one
+authenticated, protocol-compatible Wetware connection. A nomination or
+pending dial does not qualify. Stock discovery does not yet provide the
+Host event producer or PID0 activation. The
+[fixture](../tests/fixtures/topic/interfaces.md) exercises transitions
+and watch cancellation through PID0.
 
 ### Publication
 

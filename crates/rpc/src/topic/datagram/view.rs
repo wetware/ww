@@ -1,7 +1,10 @@
 //! Host-owned, read-only snapshot capability. The observer retains the
 //! owner and explicitly withdraws grants before asynchronous teardown.
 use super::{datagram, topic, DatagramTopic, EpochGuard, Error, Revoker};
-use authority::discovery_capnp::{candidate_sink, interfaces};
+use authority::{
+    discovery_capnp::{candidate_sink, interfaces},
+    discovery_types::validate_listen_suffixes,
+};
 use membrane::{membrane_with_guarded_handoff, CallGuard, GuardedPolicy, MethodProfile};
 use std::{
     cell::RefCell,
@@ -16,6 +19,7 @@ struct Entry {
     revoke_topic: Rc<Revoker>,
     sink: candidate_sink::Client,
     revoke_sink: Rc<Revoker>,
+    listen_suffixes: Vec<Vec<u8>>,
     // Only the entry owns the native target. Retained replies hold a weak proxy.
     _sink_owner: Rc<dyn std::any::Any>,
 }
@@ -128,7 +132,9 @@ impl InterfaceView {
         replace: Option<u64>,
         topic: &DatagramTopic,
         target: Rc<S>,
+        listen_suffixes: &[Vec<u8>],
     ) -> capnp::Result<u64> {
+        validate_listen_suffixes(listen_suffixes)?;
         let next = self.next()?;
         topic.port().check()?;
         self.check_epoch(&topic.endpoint.epoch)?;
@@ -165,9 +171,40 @@ impl InterfaceView {
                 revoke_topic,
                 sink,
                 revoke_sink,
+                listen_suffixes: listen_suffixes.to_vec(),
                 _sink_owner: target,
             },
         );
+        self.revision.send_replace(next);
+        Ok(next)
+    }
+
+    /// Refresh listener metadata without replacing the generation or grants.
+    /// An identical list is a no-op. Returns the current revision on success.
+    pub fn update_listeners(
+        &self,
+        generation: u64,
+        listen_suffixes: &[Vec<u8>],
+    ) -> capnp::Result<u64> {
+        validate_listen_suffixes(listen_suffixes)?;
+        self.check()?;
+        let unchanged = self
+            .entries
+            .borrow()
+            .get(&generation)
+            .map(|entry| entry.listen_suffixes.as_slice() == listen_suffixes);
+        let Some(unchanged) = unchanged else {
+            return Err(membrane::revoked_error("interface retired"));
+        };
+        if unchanged {
+            return Ok(*self.revision.borrow());
+        }
+        let next = self.next()?;
+        let mut entries = self.entries.borrow_mut();
+        let Some(entry) = entries.get_mut(&generation) else {
+            return Err(membrane::revoked_error("interface retired"));
+        };
+        entry.listen_suffixes = listen_suffixes.to_vec();
         self.revision.send_replace(next);
         Ok(next)
     }
@@ -235,6 +272,10 @@ impl interfaces::Server for Server {
             row.set_generation(generation);
             row.set_topic(entry.topic.clone());
             row.set_sink(entry.sink.clone());
+            let mut suffixes = row.init_listen_suffixes(entry.listen_suffixes.len() as u32);
+            for (index, suffix) in entry.listen_suffixes.iter().enumerate() {
+                suffixes.set(index as u32, suffix);
+            }
         }
         Ok(())
     }
@@ -278,7 +319,7 @@ mod tests {
             let started = Rc::new(tokio::sync::Notify::new());
             let target = Rc::new(Blocked(started.clone()));
             let weak = Rc::downgrade(&target);
-            let id = view.publish(None, &topic, target)?;
+            let id = view.publish(None, &topic, target, &[])?;
             let response = view.client().watch_request().send().promise.await?;
             let retained = response.get()?.get_interfaces()?.get(0).get_sink()?;
             let (result, ()) = tokio::join!(retained.submit_request().send().promise, async {
@@ -297,6 +338,151 @@ mod tests {
         .await;
     }
 
+    fn tcp(port: u16) -> Vec<u8> {
+        authority::discovery_types::encode_listen_suffix(
+            authority::discovery_capnp::Transport::Tcp,
+            port,
+        )
+        .unwrap()
+    }
+
+    fn quic(port: u16) -> Vec<u8> {
+        authority::discovery_types::encode_listen_suffix(
+            authority::discovery_capnp::Transport::QuicV1,
+            port,
+        )
+        .unwrap()
+    }
+
+    async fn rows(view: &Rc<InterfaceView>, after: u64) -> capnp::Result<Vec<(u64, Vec<Vec<u8>>)>> {
+        let mut call = view.client().watch_request();
+        call.get().set_after(after);
+        let reply = call.send().promise.await?;
+        let snapshot = reply.get()?;
+        let mut rows = Vec::new();
+        for row in snapshot.get_interfaces()? {
+            rows.push((row.get_generation(), row.validated_listen_suffixes()?));
+        }
+        Ok(rows)
+    }
+
+    #[tokio::test]
+    async fn listener_updates_preserve_identity_grants_and_subscriptions() {
+        use authority::topic_capnp::publisher;
+        use capnp::capability::FromClientHook;
+        use membrane::{call_failure_code, CallFailureCode};
+        run(async {
+            let topic = owner()?;
+            let view = InterfaceView::new(topic.endpoint.epoch.clone(), 2.try_into().unwrap());
+            let sink = Rc::new(Sink);
+            assert_eq!(
+                view.publish(None, &topic, sink.clone(), &[vec![0x06, 0, 0]])
+                    .unwrap_err()
+                    .kind,
+                capnp::ErrorKind::Failed
+            );
+            assert_eq!(*view.revision.borrow(), 1);
+            let id = view.publish(None, &topic, sink.clone(), &[tcp(2025)])?;
+            assert_eq!(rows(&view, 0).await?, vec![(id, vec![tcp(2025)])]);
+            // An identical list does not advance the revision or wake watchers.
+            assert_eq!(view.update_listeners(id, &[tcp(2025)])?, id);
+            assert_eq!(rows(&view, 0).await?, vec![(id, vec![tcp(2025)])]);
+
+            let retained = view.entries.borrow()[&id].sink.clone();
+            let retained_topic = view.entries.borrow()[&id].topic.clone();
+            let next = view.update_listeners(id, &[tcp(2025), quic(2026)]).unwrap();
+            assert_eq!(next, id + 1);
+            assert_eq!(
+                rows(&view, 0).await?,
+                vec![(id, vec![tcp(2025), quic(2026)])]
+            );
+            // The same generation and clients remain usable after the change.
+            retained.submit_request().send().promise.await?;
+            let mut publish = retained_topic
+                .clone()
+                .cast_to::<publisher::Client>()
+                .publish_request();
+            publish.get().set_msg(b"live");
+            publish.send().promise.await?;
+            assert_eq!(view.entries.borrow()[&id].listen_suffixes.len(), 2);
+
+            // An empty list is valid and keeps request-only operation.
+            assert_eq!(view.update_listeners(id, &[])?, next + 1);
+            assert_eq!(rows(&view, 0).await?, vec![(id, vec![])]);
+            retained.submit_request().send().promise.await?;
+
+            // Invalid metadata is rejected without changing the revision or grants.
+            let before = *view.revision.borrow();
+            for invalid in [
+                vec![vec![0x04, 192, 0, 2, 1]],
+                vec![vec![0x06, 0, 0]],
+                vec![tcp(1); authority::discovery_types::MAX_LISTEN_SUFFIXES + 1],
+            ] {
+                assert_eq!(
+                    view.update_listeners(id, &invalid).unwrap_err().kind,
+                    capnp::ErrorKind::Failed
+                );
+            }
+            assert_eq!(*view.revision.borrow(), before);
+            retained.submit_request().send().promise.await?;
+
+            // An invalid replacement leaves the existing generation and grants intact.
+            assert_eq!(
+                view.publish(Some(id), &topic, sink.clone(), &[vec![0x06, 0, 0]])
+                    .unwrap_err()
+                    .kind,
+                capnp::ErrorKind::Failed
+            );
+            assert_eq!(*view.revision.borrow(), before);
+            retained.submit_request().send().promise.await?;
+            // Replacement allocates a fresh generation and revokes the old grants.
+            let fresh = view.publish(Some(id), &topic, sink.clone(), &[quic(2027)])?;
+            assert!(fresh > id);
+            assert_eq!(rows(&view, 0).await?, vec![(fresh, vec![quic(2027)])]);
+            assert!(retained.submit_request().send().promise.await.is_err());
+            let mut late = retained_topic
+                .clone()
+                .cast_to::<publisher::Client>()
+                .publish_request();
+            late.get().set_msg(b"late");
+            assert!(late.send().promise.await.is_err());
+            // Stale cleanup cannot withdraw its successor.
+            let before = *view.revision.borrow();
+            view.withdraw(id)?;
+            assert_eq!(*view.revision.borrow(), before);
+            assert_eq!(rows(&view, 0).await?, vec![(fresh, vec![quic(2027)])]);
+            let error = view.update_listeners(id, &[tcp(9)]).unwrap_err();
+            assert_eq!(
+                call_failure_code(&error),
+                Some(CallFailureCode::TargetRevoked)
+            );
+            // Distinct interfaces keep independent listener lists.
+            let second = view.publish(None, &topic, Rc::new(Sink), &[])?;
+            assert_eq!(
+                rows(&view, 0).await?,
+                vec![(fresh, vec![quic(2027)]), (second, vec![])]
+            );
+            assert_eq!(view.update_listeners(fresh, &[tcp(1)])?, second + 1);
+            assert_eq!(rows(&view, 0).await?.len(), 2);
+            // Capacity saturation and invalid input are distinct failures.
+            assert_eq!(
+                view.publish(None, &topic, sink.clone(), &[tcp(7)])
+                    .unwrap_err()
+                    .kind,
+                capnp::ErrorKind::Overloaded
+            );
+            assert_eq!(
+                view.publish(None, &topic, sink, &[vec![0x06, 0, 0]])
+                    .unwrap_err()
+                    .kind,
+                capnp::ErrorKind::Failed
+            );
+            topic.shutdown().await;
+            Ok(())
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn replacement_is_atomic_and_exhaustion_fails_closed() {
         run(async {
@@ -304,15 +490,17 @@ mod tests {
             let unrelated = owner()?;
             let view = InterfaceView::new(topic.endpoint.epoch.clone(), NonZeroU16::MIN);
             let sink = Rc::new(Sink);
-            let mut id = view.publish(None, &topic, sink.clone())?;
+            let mut id = view.publish(None, &topic, sink.clone(), &[])?;
             // Equal epoch numbers from independent channels do not share retirement.
-            assert!(view.publish(Some(id), &unrelated, sink.clone()).is_err());
+            assert!(view
+                .publish(Some(id), &unrelated, sink.clone(), &[])
+                .is_err());
             let retained = view.entries.borrow()[&id].sink.clone();
             retained.submit_request().send().promise.await?;
             let queued = retained.submit_request().send();
             for _ in 0..128 {
                 let old = Rc::downgrade(&view.entries.borrow()[&id].revoke_topic);
-                id = view.publish(Some(id), &topic, sink.clone())?;
+                id = view.publish(Some(id), &topic, sink.clone(), &[])?;
                 assert!(old.upgrade().is_none());
             }
             assert!(
@@ -327,7 +515,7 @@ mod tests {
             assert!(view.withdraw(id).is_err());
             assert!(view.entries.borrow().is_empty());
             assert!(view.client().watch_request().send().promise.await.is_err());
-            assert!(view.publish(None, &topic, sink).is_err());
+            assert!(view.publish(None, &topic, sink, &[]).is_err());
             topic.shutdown().await;
             unrelated.shutdown().await;
             Ok(())

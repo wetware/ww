@@ -498,3 +498,157 @@ fn discovery_ipv6_validates_network_octets_in_both_bindings() -> capnp::Result<(
     }
     Ok(())
 }
+
+#[test]
+fn discovery_transport_defaults_to_tcp_and_rejects_unknown_values() -> capnp::Result<()> {
+    use authority::discovery_capnp::{candidate_sink, Transport};
+    use capnp::{message, serialize};
+
+    let mut msg = message::Builder::new_default();
+    {
+        let mut params = msg.init_root::<candidate_sink::submit_params::Builder>();
+        params.set_peer_id(b"peer");
+        params.init_destination().set_port(2025);
+    }
+    let params = msg.get_root_as_reader::<candidate_sink::submit_params::Reader>()?;
+    // Existing submissions omit transport and retain the TCP interpretation.
+    assert_eq!(params.require_transport()?, Transport::Tcp);
+
+    let mut bytes = Vec::new();
+    serialize::write_message(&mut bytes, &msg)?;
+    bytes[16] = 2;
+    let unknown = serialize::read_message(&bytes[..], message::ReaderOptions::new())?;
+    let params = unknown.get_root::<candidate_sink::submit_params::Reader>()?;
+    assert_eq!(
+        params.require_transport().unwrap_err().kind,
+        capnp::ErrorKind::Failed
+    );
+    assert!(Transport::try_from(2).is_err());
+
+    // Pre-change callers encoded zero data words and two pointer slots.
+    let legacy = [
+        0, 0, 0, 0, 3, 0, 0, 0, // one segment, three words
+        0, 0, 0, 0, 0, 0, 2, 0, // root: offset 0, data 0, pointers 2
+        0, 0, 0, 0, 0, 0, 0, 0, // peerId
+        0, 0, 0, 0, 0, 0, 0, 0, // destination
+    ];
+    let old = serialize::read_message(&legacy[..], message::ReaderOptions::new())?;
+    let params = old.get_root::<candidate_sink::submit_params::Reader>()?;
+    assert_eq!(params.require_transport()?, Transport::Tcp);
+    Ok(())
+}
+
+#[test]
+fn discovery_listen_suffixes_are_bounded_transport_metadata() -> capnp::Result<()> {
+    use authority::discovery_capnp as host;
+    use authority::discovery_types::{
+        encode_listen_suffix, parse_listen_suffix, validate_listen_suffixes, MAX_LISTEN_SUFFIXES,
+    };
+    use capnp::{message, serialize};
+    use system::discovery_capnp as cell;
+
+    let tcp = encode_listen_suffix(host::Transport::Tcp, 2025).unwrap();
+    let quic = encode_listen_suffix(host::Transport::QuicV1, 2026).unwrap();
+    assert_eq!(tcp, [0x06, 0x07, 0xe9]);
+    assert_eq!(quic, [0x91, 0x02, 0x07, 0xea, 0xcd, 0x03]);
+    assert_eq!(
+        parse_listen_suffix(&tcp),
+        Some((host::Transport::Tcp, 2025))
+    );
+    assert_eq!(
+        parse_listen_suffix(&quic),
+        Some((host::Transport::QuicV1, 2026))
+    );
+    assert!(encode_listen_suffix(host::Transport::Tcp, 0).is_none());
+    for invalid in [
+        &[0x04, 192, 0, 2, 1][..],
+        &[0x06, 0, 0],
+        &[0x06, 0x07, 0xe9, 0x00],
+        &[0x91, 0x02, 0, 0, 0xcd, 0x03],
+    ] {
+        assert!(parse_listen_suffix(invalid).is_none(), "{invalid:?}");
+        assert!(validate_listen_suffixes(&[invalid.to_vec()]).is_err());
+    }
+    assert!(validate_listen_suffixes(&vec![tcp.clone(); MAX_LISTEN_SUFFIXES + 1]).is_err());
+
+    let mut msg = message::Builder::new_default();
+    {
+        let mut row = msg.init_root::<host::interface::Builder>();
+        row.set_generation(7);
+        let mut list = row.init_listen_suffixes(2);
+        list.set(0, &tcp);
+        list.set(1, &quic);
+    }
+    let host_row = msg.get_root_as_reader::<host::interface::Reader>()?;
+    let cell_row = msg.get_root_as_reader::<cell::interface::Reader>()?;
+    assert_eq!(
+        host_row.validated_listen_suffixes()?,
+        vec![tcp.clone(), quic.clone()]
+    );
+    assert_eq!(
+        cell_row.validated_listen_suffixes()?,
+        vec![tcp.clone(), quic.clone()]
+    );
+
+    // Older snapshots omit the pointer; an empty list stays request-only.
+    let mut msg = message::Builder::new_default();
+    msg.init_root::<host::interface::Builder>()
+        .set_generation(8);
+    let row = msg.get_root_as_reader::<cell::interface::Reader>()?;
+    assert!(row.validated_listen_suffixes()?.is_empty());
+
+    let mut msg = message::Builder::new_default();
+    {
+        let mut row = msg.init_root::<host::interface::Builder>();
+        row.set_generation(9);
+        row.init_listen_suffixes(2).set(0, &[0x04, 192, 0, 2, 1]);
+    }
+    let invalid = msg.get_root_as_reader::<host::interface::Reader>()?;
+    assert_eq!(
+        invalid.validated_listen_suffixes().unwrap_err().kind,
+        capnp::ErrorKind::Failed
+    );
+    let invalid = msg.get_root_as_reader::<cell::interface::Reader>()?;
+    assert!(invalid.validated_listen_suffixes().is_err());
+
+    let mut msg = message::Builder::new_default();
+    {
+        let mut row = msg.init_root::<host::interface::Builder>();
+        row.set_generation(10);
+        let mut list = row.init_listen_suffixes((MAX_LISTEN_SUFFIXES + 1) as u32);
+        for index in 0..=MAX_LISTEN_SUFFIXES {
+            list.set(index as u32, &tcp);
+        }
+    }
+    let mut bytes = Vec::new();
+    serialize::write_message(&mut bytes, &msg)?;
+    let decoded = serialize::read_message(&bytes[..], message::ReaderOptions::new())?;
+    assert!(decoded
+        .get_root::<host::interface::Reader>()?
+        .validated_listen_suffixes()
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn connectivity_bindings_share_method_keys() {
+    use authority::discovery_capnp as host;
+    use system::discovery_capnp as cell;
+
+    assert_eq!(
+        <host::connectivity::Client as HasTypeId>::TYPE_ID,
+        0xd7c2_b5a9_e4f1_736c
+    );
+    let watch = capture(host::connectivity::Client::watch_request);
+    assert_eq!(watch, capture(cell::connectivity::Client::watch_request));
+    assert_eq!(
+        watch,
+        MethodKey::new(host::connectivity::Client::TYPE_ID, 0)
+    );
+    assert_eq!(u16::from(host::Transport::Tcp), 0);
+    assert_eq!(u16::from(host::Transport::QuicV1), 1);
+    assert_eq!(
+        u16::from(cell::Transport::QuicV1),
+        u16::from(host::Transport::QuicV1)
+    );
+}

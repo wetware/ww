@@ -60,6 +60,7 @@ impl InterfaceGrants {
         view: Rc<InterfaceView>,
         topic: &DatagramTopic,
         sink: Rc<S>,
+        listen_suffixes: &[Vec<u8>],
     ) -> capnp::Result<()> {
         let index = generation.interface.index;
         let stop = topic.cancellation_token();
@@ -76,7 +77,7 @@ impl InterfaceGrants {
                     "interface already published".into(),
                 ));
             }
-            let key = view.publish(None, topic, sink)?;
+            let key = view.publish(None, topic, sink, listen_suffixes)?;
             active.insert(
                 index,
                 Publication {
@@ -93,6 +94,29 @@ impl InterfaceGrants {
             _ = stop.cancelled() => {},
         }
         Ok(())
+    }
+
+    /// Refresh listener metadata for one live interface without replacing
+    /// its grants. Returns the revision after the visible list changes.
+    pub fn update_listeners(
+        &self,
+        index: NonZeroU32,
+        listen_suffixes: &[Vec<u8>],
+    ) -> capnp::Result<u64> {
+        let active = self.active.borrow();
+        if let Some(publication) = active.get(&index) {
+            publication
+                .view
+                .check_epoch(&publication.generation.epoch)?;
+            if publication.generation.is_live() {
+                return publication
+                    .view
+                    .update_listeners(publication.key, listen_suffixes);
+            }
+        }
+        drop(active);
+        self.prune();
+        Err(rpc::revoked_error("interface retired"))
     }
 }
 
@@ -134,7 +158,10 @@ impl InterfaceManager {
                     }
                 };
                 let sink = make_sink(generation.clone());
-                if let Err(error) = grants.serve(generation, view, link.topic(), sink).await {
+                if let Err(error) = grants
+                    .serve(generation, view, link.topic(), sink, &[])
+                    .await
+                {
                     tracing::warn!(?interface, %error, "cannot publish discovery grants");
                 }
                 if let Err(error) = link.shutdown().await {

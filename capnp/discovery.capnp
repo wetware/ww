@@ -17,11 +17,18 @@ struct Datagram @0xdaef941cacaf24c9 {
   source @1 :SocketAddress;  # Observed UDP sender. Ordinary data, no authority.
 }
 
+enum Transport {
+  tcp @0;
+  quicV1 @1;
+}
+
 interface CandidateSink @0x903644046d2ae01c {
-  submit @0 (peerId :Data, destination :SocketAddress) -> ();
-  # Propose a binary libp2p PeerID and TCP destination. The sink fixes the
-  # interface generation. No prior datagram is required. Success acknowledges
-  # local admission only. A hint confers no identity, membership or execution rights.
+  submit @0 (peerId :Data, destination :SocketAddress, transport :Transport) -> ();
+  # Propose a binary libp2p PeerID and a TCP or QUIC v1 destination. The sink
+  # fixes the interface generation. No prior datagram is required. Success
+  # acknowledges local admission only. A hint confers no identity, membership
+  # or execution rights. Existing callers that omit transport select tcp.
+  # Unknown transport values are rejected and never select tcp.
 }
 
 using Topic = import "topic.capnp".Topic;
@@ -32,6 +39,11 @@ struct Interface @0xf4320f697ef5b254 {
   generation @0 :UInt64;
   topic @1 :Topic(Datagram);
   sink @2 :CandidateSink;
+  # Eligible binary multiaddr transport suffixes for this interface. Each
+  # entry is exactly /tcp/<nonzero port> or /udp/<nonzero port>/quic-v1.
+  # These are data only. An empty list permits request-only discovery.
+  # Listener-only updates advance the revision without replacing grants.
+  listenSuffixes @3 :List(Data);
 }
 
 interface Interfaces @0xc8affed2ac097d5a {
@@ -40,4 +52,14 @@ interface Interfaces @0xc8affed2ac097d5a {
   # return the latest snapshot. The current revision waits for a change.
   # Future revisions fail. Use one outstanding call per view across aliases.
   # Changes may coalesce. Retirement revokes grants independently of reads.
+}
+
+interface Connectivity @0xd7c2b5a9e4f1736c {
+  watch @0 (after :UInt64) -> (revision :UInt64, connected :Bool);
+  # Zero returns the current snapshot. Older revisions return the latest.
+  # The current revision waits for a change without polling. Future revisions
+  # fail. Use one outstanding call per capability across aliases. Changes may
+  # coalesce. connected is true while at least one authenticated,
+  # protocol-compatible Wetware connection is established. Nominations and
+  # pending dials do not qualify. Dropping the call cancels the wait.
 }

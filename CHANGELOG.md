@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Promote the discovery interface schema and bindings: bounded listener
+  suffixes, TCP/QUIC v1 candidate transports and a watchable Host-wide
+  connectivity Boolean. Listener-only updates preserve generations and
+  grants. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Connect Linux and macOS interface observation to opt-in multicast grants.
   The Host withdraws retired grants before joining workers. Stock discovery
   remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
