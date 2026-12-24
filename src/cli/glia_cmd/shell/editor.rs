@@ -152,6 +152,7 @@ impl Editor {
         &mut self,
         client: &mut Client,
         event: Event,
+        columns: usize,
         output: &mut String,
     ) -> Result<()> {
         match event {
@@ -198,7 +199,11 @@ impl Editor {
             Event::Finished(_, outcome) => {
                 let display = client.take_display().context("missing shell result")?;
                 ensure!(self.pending, "unexpected shell result");
-                line(output, &display.text, display.truncated);
+                if display.text.contains('\n') {
+                    display_block(output, &display.text, columns, crate::color_allowed());
+                } else {
+                    line(output, &display.text, display.truncated);
+                }
                 if outcome == Outcome::Rejected {
                     self.pending = false;
                 } else {
@@ -267,23 +272,51 @@ fn viewport(text: &str, cursor: usize, width: usize) -> Viewport {
     let mut ranges = Vec::new();
     let mut left_width = 0;
     let mut at = cursor;
-    while at > 0 && left_width < width && ranges.len() < max_segments {
+    let mut segments = 0;
+    while at > 0 && left_width < width && segments < max_segments {
         let start = previous_boundary(text, at);
         if start == at {
             break;
         }
         let grapheme = &text[start..at];
-        let grapheme_width = display_width(grapheme);
-        if left_width.saturating_add(grapheme_width) > width {
+        let column = if grapheme == "\t" {
+            source_column(text, start)
+        } else {
+            0
+        };
+        let full = display_width(grapheme, column);
+        if grapheme == "\t" {
+            let visible = full.min(width - left_width);
+            if visible == 0 {
+                break;
+            }
+            left_width += visible;
+            ranges.push((start..at, column, visible));
+            at = start;
+            segments += 1;
+            if visible < full {
+                break;
+            }
+            continue;
+        }
+        if left_width.saturating_add(full) > width {
             break;
         }
-        left_width += grapheme_width;
-        ranges.push(start..at);
+        left_width += full;
+        ranges.push((start..at, column, full));
         at = start;
+        segments += 1;
     }
     let mut left = String::new();
-    for range in ranges.iter().rev() {
-        write_grapheme(&mut left, &text[range.clone()]);
+    for (range, column, visible) in ranges.into_iter().rev() {
+        let grapheme = &text[range];
+        if grapheme == "\t" {
+            for _ in 0..visible {
+                left.push(' ');
+            }
+        } else {
+            write_grapheme(&mut left, grapheme, column);
+        }
     }
 
     let budget = width - left_width;
@@ -297,12 +330,34 @@ fn viewport(text: &str, cursor: usize, width: usize) -> Viewport {
             break;
         }
         let grapheme = &text[at..end];
-        let grapheme_width = display_width(grapheme);
-        if right_width.saturating_add(grapheme_width) > budget {
+        let column = if grapheme == "\t" {
+            source_column(text, at)
+        } else {
+            0
+        };
+        let full = display_width(grapheme, column);
+        let remaining = budget - right_width;
+        if grapheme == "\t" {
+            let visible = full.min(remaining);
+            if visible == 0 {
+                break;
+            }
+            for _ in 0..visible {
+                right.push(' ');
+            }
+            right_width += visible;
+            segments += 1;
+            at = end;
+            if visible < full {
+                break;
+            }
+            continue;
+        }
+        if full > remaining {
             break;
         }
-        write_grapheme(&mut right, grapheme);
-        right_width += grapheme_width;
+        write_grapheme(&mut right, grapheme, column);
+        right_width += full;
         at = end;
         segments += 1;
     }
@@ -314,51 +369,94 @@ fn viewport(text: &str, cursor: usize, width: usize) -> Viewport {
     }
 }
 
-fn printable(ch: char) -> bool {
-    !ch.is_control()
-        && !matches!(
+fn tab_advance(column: usize) -> usize {
+    4 - (column % 4)
+}
+
+fn is_escaped(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
             ch,
-            '\u{2028}'
-                | '\u{2029}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{061c}'
-                | '\u{202a}'..='\u{202e}'
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
-                | '\u{feff}'
+                | '\u{FEFF}'
         )
 }
 
-fn display_width(grapheme: &str) -> usize {
-    if grapheme.chars().all(printable) {
-        UnicodeWidthStr::width(grapheme)
-    } else {
-        grapheme
-            .chars()
-            .map(|ch| {
-                if (' '..='~').contains(&ch) {
-                    1
-                } else {
-                    ch.escape_default().count()
-                }
-            })
-            .sum()
+fn escape_char(ch: char) -> String {
+    match ch {
+        '\n' => "\\n".into(),
+        '\r' => "\\r".into(),
+        '\t' => "\\t".into(),
+        '\0' => "\\0".into(),
+        other => format!("\\u{{{:x}}}", other as u32),
     }
 }
 
-fn write_grapheme(out: &mut String, grapheme: &str) {
-    if grapheme.chars().all(printable) {
-        out.push_str(grapheme);
-    } else {
+fn source_column(text: &str, offset: usize) -> usize {
+    let offset = text.floor_char_boundary(offset.min(text.len()));
+    let start = text[..offset].rfind('\n').map_or(0, |index| index + 1);
+    let mut column = 0;
+    let mut at = start;
+    while at < offset {
+        let end = next_boundary(text, at);
+        if end == at || end > offset {
+            break;
+        }
+        let grapheme = &text[at..end];
+        column += display_width(grapheme, column);
+        at = end;
+    }
+    column
+}
+
+fn display_width(grapheme: &str, column: usize) -> usize {
+    if grapheme == "\t" {
+        return tab_advance(column);
+    }
+    if grapheme.chars().any(is_escaped) {
+        let mut width = 0;
+        let mut buffer = [0u8; 4];
         for ch in grapheme.chars() {
-            if (' '..='~').contains(&ch) {
-                out.push(ch);
+            if is_escaped(ch) {
+                width += escape_char(ch).chars().count();
             } else {
-                for escaped in ch.escape_default() {
-                    out.push(escaped);
-                }
+                width += UnicodeWidthStr::width(ch.encode_utf8(&mut buffer));
             }
         }
+        width
+    } else {
+        UnicodeWidthStr::width(grapheme)
+    }
+}
+
+fn write_grapheme(out: &mut String, grapheme: &str, column: usize) -> usize {
+    if grapheme == "\t" {
+        let width = tab_advance(column);
+        for _ in 0..width {
+            out.push(' ');
+        }
+        return width;
+    }
+    if grapheme.chars().any(is_escaped) {
+        let mut width = 0;
+        let mut buffer = [0u8; 4];
+        for ch in grapheme.chars() {
+            if is_escaped(ch) {
+                let escaped = escape_char(ch);
+                width += escaped.chars().count();
+                out.push_str(&escaped);
+            } else {
+                width += UnicodeWidthStr::width(ch.encode_utf8(&mut buffer));
+                out.push(ch);
+            }
+        }
+        width
+    } else {
+        out.push_str(grapheme);
+        UnicodeWidthStr::width(grapheme)
     }
 }
 
@@ -375,15 +473,83 @@ fn submit_cue(columns: usize) -> (&'static str, usize, usize, usize) {
     (text, text.len(), columns - 1 - text.len(), gap)
 }
 
+fn display_line(out: &mut String, line: &str, max_columns: usize) {
+    let mut column: usize = 0;
+    let mut total: usize = 0;
+    let mut at = 0;
+    while at < line.len() {
+        let end = next_boundary(line, at);
+        if end == at {
+            break;
+        }
+        let grapheme = &line[at..end];
+        let width = display_width(grapheme, column);
+        total += width;
+        column += width;
+        at = end;
+    }
+    let limit = if total > max_columns {
+        max_columns.saturating_sub(3)
+    } else {
+        max_columns
+    };
+    let mut at = 0;
+    let mut column: usize = 0;
+    let mut used: usize = 0;
+    while at < line.len() {
+        let end = next_boundary(line, at);
+        if end == at {
+            break;
+        }
+        let grapheme = &line[at..end];
+        let width = display_width(grapheme, column);
+        if used.saturating_add(width) > limit {
+            break;
+        }
+        write_grapheme(out, grapheme, column);
+        used += width;
+        column += width;
+        at = end;
+    }
+    if total > max_columns {
+        out.push_str("...");
+    }
+}
+
+fn display_block(out: &mut String, text: &str, columns: usize, style: bool) {
+    let columns = columns.max(8);
+    let max_columns = columns.saturating_sub(1).max(1);
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for line_text in body.split('\n') {
+        let code = if line_text.starts_with("error:") || line_text.starts_with("error[") {
+            Some("\x1b[1;31m")
+        } else if line_text.starts_with("  = help:") || line_text.starts_with("= help:") {
+            Some("\x1b[2;36m")
+        } else if line_text.starts_with("  = warning:") || line_text.starts_with("= warning:") {
+            Some("\x1b[1;33m")
+        } else {
+            None
+        };
+        if style {
+            if let Some(code) = code {
+                out.push_str(code);
+            }
+        }
+        display_line(out, line_text, max_columns);
+        if style && code.is_some() {
+            out.push_str("\x1b[0m");
+        }
+        out.push_str("\r\n");
+    }
+}
+
 fn line(out: &mut String, text: &str, truncated: bool) {
     for ch in text.chars() {
-        out.push(
-            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-                char::REPLACEMENT_CHARACTER
-            } else {
-                ch
-            },
-        );
+        if is_escaped(ch) {
+            out.push_str(&escape_char(ch));
+        } else {
+            out.push(ch);
+        }
     }
     if truncated {
         out.push_str(" [truncated]");
@@ -657,5 +823,122 @@ mod tests {
         assert!(line.contains("\\u{202e}"), "{line:?}");
         assert!(line.contains("\\n"), "{line:?}");
         assert_eq!(e.text, text);
+    }
+
+    #[test]
+    fn source_tabs_and_escapes_match_shared_geometry() {
+        for (source, expected) in [
+            ("a\tb", "# a   b"),
+            ("ab\tc", "# ab  c"),
+            ("abcd\tc", "# abcd    c"),
+            ("ab\n\tc", "# ab\\n    c"),
+            ("a\u{202e}b", "# a\\u{202e}b"),
+            ("a\u{feff}b", "# a\\u{feff}b"),
+            ("界\t😀e\u{301}x", "# 界  😀e\u{301}x"),
+        ] {
+            let e = editor(source, source.len());
+            let mut out = String::new();
+            e.draw_styled(Mode::SingleLine, 80, false, &mut out);
+            let (line, back) = displayed(&out);
+            assert_eq!(line, expected, "{source:?}");
+            assert_eq!(back, None);
+            assert_eq!(e.text, source);
+        }
+        let e = editor("abcdef\tg", "abcdef\tg".len());
+        let mut out = String::new();
+        e.draw_styled(Mode::SingleLine, 10, false, &mut out);
+        let (line, _) = displayed(&out);
+        assert_eq!(line, "# cdef  g");
+    }
+
+    #[test]
+    fn diagnostic_blocks_preserve_placement_style_and_shared_geometry() {
+        use glia_diagnostic::{geometry, human_observation, Limits, Source};
+        use glia_frontend::{analysis, types::Origin};
+        assert_eq!(geometry::text_width("a\tb"), 5);
+        assert_eq!(geometry::text_width("界"), 2);
+        assert_eq!(geometry::text_width("e\u{301}"), 1);
+        assert_eq!(geometry::text_width("😀"), 2);
+        assert_eq!(geometry::text_width("👍🏽"), 2);
+        assert_eq!(geometry::text_width("🇺🇳"), 2);
+        for (source, expected, width) in [
+            ("a\tb", "a   b", 5),
+            ("界\t😀e\u{301}x", "界  😀e\u{301}x", 8),
+            ("a\u{202e}b", "a\\u{202e}b", 10),
+            ("a\u{feff}b", "a\\u{feff}b", 10),
+        ] {
+            let mut line = String::new();
+            display_line(&mut line, source, 80);
+            assert_eq!(line, expected);
+            assert_eq!(geometry::text_width(&line), width);
+        }
+
+        let source = "界\t😀e\u{301}x";
+        let failure = analysis::Failure::Unsupported(Origin {
+            source: 1,
+            span: 11..12,
+        });
+        let rendered = human_observation(
+            failure.observation(),
+            &[Source::new(1, source)],
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(!rendered.truncated);
+        let brief = String::from_utf8(rendered.bytes).unwrap();
+        assert!(
+            brief.starts_with("error: this language feature is not supported here\n"),
+            "{brief:?}"
+        );
+        assert!(brief.contains(" 1 | 界  😀e\u{301}x\n"), "{brief:?}");
+        assert!(brief.contains("  = help:"), "{brief:?}");
+        let mut styled = String::new();
+        display_block(&mut styled, &brief, 80, true);
+        assert!(styled.starts_with("\x1b[1;31merror:"), "{styled:?}");
+        assert!(styled.contains("\x1b[2;36m  = help:"), "{styled:?}");
+        let expected = brief.replace('\n', "\r\n");
+        let stripped = styled
+            .replace("\x1b[1;31m", "")
+            .replace("\x1b[2;36m", "")
+            .replace("\x1b[1;33m", "")
+            .replace("\x1b[0m", "");
+        assert_eq!(stripped, expected);
+        let mut plain = String::new();
+        display_block(&mut plain, &brief, 80, false);
+        assert!(!plain.contains('\x1b'));
+        assert_eq!(plain, expected);
+
+        let bidi_source = "a\u{202e}b界界界界界界界界";
+        let failure = analysis::Failure::Unsupported(Origin {
+            source: 2,
+            span: 0..1,
+        });
+        let brief2 = String::from_utf8(
+            human_observation(
+                failure.observation(),
+                &[Source::new(2, bidi_source)],
+                Limits::default(),
+            )
+            .unwrap()
+            .bytes,
+        )
+        .unwrap();
+        assert!(!brief2.contains('\u{202e}'));
+        assert!(brief2.contains("\\u{202e}"));
+        let mut narrow = String::new();
+        display_block(&mut narrow, &brief2, 12, false);
+        for line in narrow.split("\r\n").filter(|line| !line.is_empty()) {
+            assert!(UnicodeWidthStr::width(line) <= 11, "{line:?}");
+            assert!(!line.contains('\u{202e}'));
+        }
+
+        let marked = "error: operation interrupted\n  = help: Try again when you are ready.\n[diagnostic output truncated]\n";
+        let mut truncated = String::new();
+        display_block(&mut truncated, marked, 80, false);
+        assert_eq!(
+            truncated.matches("[diagnostic output truncated]").count(),
+            1
+        );
+        assert!(!truncated.contains("[truncated]"));
     }
 }
