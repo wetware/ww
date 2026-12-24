@@ -165,8 +165,11 @@ static effects. Command specialization and emission evaluate the left
 operand once and the right operand only when selected (`true` for `||`,
 `false` for `&&`); typed failure short-circuits without replay. Unselected
 right operands produce no runtime invocation or effects while still
-contributing static effects and purity constraints. The scalar shell adapter
-still reports short-circuit expressions as `Unsupported`.
+contributing static effects and purity constraints. Static effects and
+purity include both operands, and execution is left-once/right-selected
+without replay. The scalar shell adapter still reports short-circuit
+expressions as `Unsupported`. This slice makes no installed,
+collection-lowering, representation or authority claim.
 
 ### Boolean short-circuit qualification
 
@@ -175,7 +178,8 @@ comparisons tighter than both, `|` lowest), left associativity, exact
 operator/operand spans, ordered joins, nested join identity, pipe
 composition (`a || b | f` receives the short-circuit result), constant-left
 purity conflicts, mismatched operands, unresolved right operands,
-allocation-free observations and `Unsupported` IR spans. The post-parse
+allocation-free observations, retained IR identity, nested/dormant spans
+and exact work/allocation separation. The post-parse
 fault sweep across both planners and all five replay policies covered 1,112
 allocation attempts and 14,580 work cutoffs; 80 allocation failures
 truncated optional conflict evidence while mandatory evidence and exact

@@ -185,6 +185,10 @@ skipped and selected right operands, nested left associativity, pipe
 precedence, static purity rejection, failure prefixes and independent
 invocation observations that skipped helpers are never called.
 
+Static effects and purity include both operands even when the right branch is
+skipped; execution is left-once/right-selected without replay. This slice
+makes no installed, collection-lowering, representation or authority claim.
+
 ## Forward application
 
 The [logical planner](../../glia/frontend/src/ir/specialize.rs) lowers each
