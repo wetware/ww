@@ -8,16 +8,22 @@ it. The **owner** Cell receives the full `Dictionary` capability. The
 **client** Cell receives the same dictionary through a runtime membrane
 allowlist that permits `Dictionary.lookup` and `Entry.read` only.
 
-## Run
+## Prerequisites and run
 
-Set up the pinned P3 toolchain from [the CLI reference](../../doc/cli.md#native-wasi-p3-toolchain),
-then run:
+From a clean checkout, have the repository's Rust toolchain (`1.99.1` from
+`rust-toolchain.toml`) and the Cap'n Proto compiler (`capnp`). Set up the P3
+toolchain from [the CLI reference](../../doc/cli.md#native-wasi-p3-toolchain):
+Rust nightly `nightly-2026-08-30` with `rust-src`, WASI SDK 34.0 at
+`WASI_SDK_PATH`, and `wasm-tools` 1.258.0 at `WASM_TOOLS` or on `PATH`.
+
+Then run from the repository root:
 
 ```sh
 make dictionary-demo
 ```
 
-The command writes this transcript to stdout:
+No Host daemon, Kubo daemon, network service or model is required. The command
+writes this transcript to stdout:
 
 ```text
 UNTRUSTED DICTIONARY DEMONSTRATION
@@ -44,12 +50,22 @@ Run the automated assertions:
 make dictionary-test
 ```
 
-## Capability distribution
+## Application dictionary and Wetware machinery
 
-The dictionary implementation belongs to the example application in
-`proof/dictionary_demo.rs`. `ww` does not contain dictionary code. Two
-ordinary P3 Cells, spawned through `Runtime.load` and `Executor.spawn`,
-receive only `Membrane.extras["dictionary"]` and no platform authority.
+The dictionary implementation is application code in
+`proof/dictionary_demo.rs`: `DictionaryData`, `DictionaryServer` and
+`EntryServer` own the entries and implement `lookup`, `read` and `update`.
+The native Wetware `ww` Host and runtime crates contain no dictionary types or
+behavior.
+
+The example uses existing Wetware machinery unchanged. `Runtime.load` and
+`Executor.spawn` start two ordinary P3 Cells. `GraftBuilder` and
+`MembraneServer` export the application capability through
+`Membrane.extras["dictionary"]`. `NamedCapabilities` and `encode_exports`
+carry it across the Cell boundary. `MethodProfile` and
+`membrane_with_guarded_handoff` enforce the client's method allowlist and
+recursively wrap returned capabilities. Both Cells receive only the
+`dictionary` extra and no platform authority.
 
 | Holder | Capability crossing the boundary | Runtime policy |
 | --- | --- | --- |
@@ -59,8 +75,10 @@ receive only `Membrane.extras["dictionary"]` and no platform authority.
 The client Cell does not check its authority before calling `Entry.update`.
 It invokes the generated RPC method through its capability. The runtime
 membrane denies the call with `PermissionDenied` for `Entry.update` before the
-dictionary server executes it. The owner Cell independently reads the
-unchanged value, then updates the same entry through its retained capability.
+dictionary server executes it. The demonstration asserts that the dictionary
+implementation's update counter stays at zero until the owner update. The
+owner Cell independently reads the unchanged value, then updates the same
+entry through its retained capability.
 
 ## Relation to the single-entry illustration
 
