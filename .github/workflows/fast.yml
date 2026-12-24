@@ -538,6 +538,19 @@ jobs:
           --exact "$case_name" --format pretty --color never | tee "$RUNNER_TEMP/http-stream.log"
         grep -Fxq "test $case_name ... ok" "$RUNNER_TEMP/http-stream.log"
 
+  # Advisory native aggregate. Direct PR runs only, so it cannot add a release
+  # failure mode; Test remains the required gate.
+  fast:
+    name: Fast
+    needs: [lockfiles, fmt, clippy, solidity, test-architecture-map, fuzz-corpus, test-stdlib, fast-rust]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+    - name: Require all native fast checks
+      env:
+        RESULTS: ${{ toJSON(needs) }}
+      run: jq -e 'length == 8 and all(.[]; .result == "success")' <<< "$RESULTS"
+
   test:
     name: Test
     needs: [lockfiles, fmt, clippy, solidity, fast-rust, fast-p3, fuzz-corpus, test-stdlib, test-architecture-map]
