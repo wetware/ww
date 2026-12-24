@@ -1,0 +1,14 @@
+let main () =
+    let name = "outer" in
+    let chosen =
+        if true then
+            let name = "inner" in
+            let _ = perform IO::write_string name in
+            "then"
+        else
+            let name = "other" in
+            let _ = perform IO::write_string name in
+            "else"
+    in
+    let _ = perform IO::write_string chosen in
+    perform IO::write_string name

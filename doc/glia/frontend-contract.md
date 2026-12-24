@@ -149,9 +149,13 @@ These are [source checking rules](source-analysis.md#branching),
 [map rules](source-analysis.md#map-types-and-literals),
 [option and pattern rules](source-analysis.md#options-and-local-patterns) and
 [pinned collection declarations](source-analysis.md#pinned-collection-declarations).
-The scalar shell adapter and command IR do not yet execute these forms;
-they reject list, map, match, destructuring, pipeline and short-circuit
-expressions as `Unsupported`.
+Checked IR and command specialization preserve comparison/conditional spans
+and ordered joins, and the command emitter executes scalar comparisons and
+expression conditionals. Checked pipeline, short-circuit, list, map, match
+and destructuring expressions remain `Unsupported` in command IR at their
+source spans. The scalar shell adapter still rejects checked comparison,
+conditional, pipeline, short-circuit, list, map, match and destructuring
+forms as `Unsupported`.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin

@@ -2,7 +2,7 @@
 //! evaluated at their source sites. No instruction here depends on a Wasm ABI.
 use super::{ArithmeticOperator, Definition, Id, Initializer, Node, Op, Program, Step};
 use crate::types::{BindingId, Error, Instance, Origin, Row, RowExpr, Shape, Slot, Ty};
-use crate::Span;
+use crate::{Comparison, Span};
 use std::ops::Range;
 
 mod budget;
@@ -25,6 +25,7 @@ pub(crate) enum Scalar {
     Unit,
     I32,
     Text,
+    Bool,
 }
 
 /// Local values only. A function key always has a scalar argument and result.
@@ -76,6 +77,8 @@ pub(crate) struct Plan<'p> {
     pub usage: Usage,
     // Reached calls whose argument or result is string-valued.
     pub text_calls: bool,
+    // Reached booleans, comparisons or conditionals.
+    pub branching: bool,
 }
 
 pub(crate) struct Body<'p> {
@@ -103,6 +106,12 @@ pub(crate) enum Action<'p> {
     BeginRhs(&'p Step),
     /// Apply wrapping negation or combine with the matching suspended i32.
     Arithmetic(&'p Step),
+    /// Suspend the evaluated left comparison operand while right runs.
+    CompareLeft(&'p Node<'p>, Scalar),
+    /// Combine the suspended left operand and current right into a bool.
+    Compare(&'p Node<'p>, Scalar),
+    /// Structured conditional region. The condition runs once beforehand.
+    If(IfAction<'p>),
     /// Consume one argument and push one result. Preserve the actual use
     /// (possibly an alias) and the original call's effect occurrence.
     Call {
@@ -110,6 +119,13 @@ pub(crate) enum Action<'p> {
         instance: &'p Instance,
         target: usize,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum IfAction<'p> {
+    Begin(&'p Node<'p>, ValueKind),
+    Else(&'p Node<'p>, ValueKind),
+    End(&'p Node<'p>, ValueKind),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -154,6 +170,7 @@ enum Binding<'p> {
 }
 
 enum Task<'p> {
+    Action(Action<'p>),
     Byte(ByteAction),
     EndFold(Id, Option<Id>),
     Eval(Id),
@@ -178,6 +195,7 @@ struct Builder<'p, 'w> {
     bindings: Vec<Binding<'p>>,
     forks: Vec<Fork>,
     text_calls: bool,
+    branching: bool,
     tasks: Vec<Task<'p>>,
     ops: Vec<Action<'p>>,
     // The body vector is also the FIFO. Entries before next have been
@@ -213,6 +231,7 @@ impl<'p> Plan<'p> {
             bindings,
             forks: Vec::new(),
             text_calls: false,
+            branching: false,
             tasks: Vec::new(),
             ops: Vec::new(),
             bodies: Vec::new(),
@@ -243,6 +262,7 @@ impl<'p> Plan<'p> {
             ops: b.ops,
             usage: b.budget.usage,
             text_calls: b.text_calls,
+            branching: b.branching,
         })
     }
 }
@@ -282,6 +302,7 @@ impl<'p> Builder<'p, '_> {
             Shape::Unit => Ok(Scalar::Unit),
             Shape::I32 => Ok(Scalar::I32),
             Shape::String => Ok(Scalar::Text),
+            Shape::Bool => Ok(Scalar::Bool),
             Shape::Variable => {
                 if let Some(frame) = &self.frame {
                     if root == frame.argument {
@@ -493,6 +514,7 @@ impl<'p> Builder<'p, '_> {
         while let Some(task) = self.tasks.pop() {
             self.budget.charge(1)?;
             match task {
+                Task::Action(action) => self.emit(action)?,
                 Task::Eval(id) => self.eval(id)?,
                 Task::Byte(op) => self.byte(op)?,
                 Task::EndFold(fold, outer) => {
@@ -590,7 +612,11 @@ impl<'p> Builder<'p, '_> {
             match node.op {
                 Op::Perform { .. } => return self.perform(id, node),
                 Op::Fold { .. } => return self.fold(id, node),
-                Op::Group(_) | Op::Let(..) | Op::Apply { .. } => {}
+                Op::Group(_)
+                | Op::Let(..)
+                | Op::Apply { .. }
+                | Op::Compare { .. }
+                | Op::If { .. } => {}
                 _ => self.pure(node.judgment.evaluation, &node.span)?,
             }
         } else {
@@ -610,6 +636,22 @@ impl<'p> Builder<'p, '_> {
                 let scalar = self.scalar(node.judgment.ty, &node.span)?;
                 self.emit(Action::Value(node, ValueKind::Scalar(scalar)))
             }
+            Op::Bool(_) => {
+                if self.value_kind(node)? != ValueKind::Scalar(Scalar::Bool) {
+                    return Err(Failure::InconsistentAnalysis);
+                }
+                self.branching = true;
+                self.emit(Action::Value(node, ValueKind::Scalar(Scalar::Bool)))
+            }
+            Op::Compare {
+                left,
+                right,
+                comparison,
+                ..
+            } => self.compare(id, node, left, right, comparison),
+            Op::If {
+                condition, yes, no, ..
+            } => self.conditional(id, node, condition, yes, no),
             Op::Reference(instance) => {
                 let slot = self
                     .bindings
@@ -689,6 +731,76 @@ impl<'p> Builder<'p, '_> {
                 self.schedule(Task::Eval(argument))
             }
         }
+    }
+
+    fn compare(
+        &mut self,
+        id: Id,
+        node: &'p Node<'p>,
+        left: Id,
+        right: Id,
+        comparison: Comparison,
+    ) -> Result<()> {
+        if left.0 >= id.0 || right.0 >= id.0 {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        if self.value_kind(node)? != ValueKind::Scalar(Scalar::Bool) {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        let left_node = self.program.node(left);
+        let right_node = self.program.node(right);
+        if left_node.scope != node.scope || right_node.scope != node.scope {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        let kind = self.scalar(left_node.judgment.ty, &left_node.span)?;
+        if self.scalar(right_node.judgment.ty, &right_node.span)? != kind {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        match (comparison.is_equality(), kind) {
+            (true, Scalar::I32 | Scalar::Text) | (false, Scalar::I32) => {}
+            _ => return Err(Failure::InconsistentAnalysis),
+        }
+        self.branching = true;
+        self.schedule(Task::Action(Action::Compare(node, kind)))?;
+        self.schedule(Task::Eval(right))?;
+        self.schedule(Task::Action(Action::CompareLeft(node, kind)))?;
+        self.schedule(Task::Eval(left))
+    }
+
+    fn conditional(
+        &mut self,
+        id: Id,
+        node: &'p Node<'p>,
+        condition: Id,
+        yes: Id,
+        no: Id,
+    ) -> Result<()> {
+        if condition.0 >= id.0 || yes.0 >= id.0 || no.0 >= id.0 {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        let kind = self.value_kind(node)?;
+        let condition_node = self.program.node(condition);
+        let yes_node = self.program.node(yes);
+        let no_node = self.program.node(no);
+        if condition_node.scope != node.scope
+            || yes_node.scope != node.scope
+            || no_node.scope != node.scope
+        {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        if self.value_kind(condition_node)? != ValueKind::Scalar(Scalar::Bool)
+            || self.value_kind(yes_node)? != kind
+            || self.value_kind(no_node)? != kind
+        {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        self.branching = true;
+        self.schedule(Task::Action(Action::If(IfAction::End(node, kind))))?;
+        self.schedule(Task::Eval(no))?;
+        self.schedule(Task::Action(Action::If(IfAction::Else(node, kind))))?;
+        self.schedule(Task::Eval(yes))?;
+        self.schedule(Task::Action(Action::If(IfAction::Begin(node, kind))))?;
+        self.schedule(Task::Eval(condition))
     }
 
     fn invoke(&mut self, site: &'p Node<'p>, instance: &'p Instance) -> Result<()> {
