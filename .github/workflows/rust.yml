@@ -214,6 +214,7 @@ jobs:
         test -s target/routing-key-probe/wasm32-wasip3/release/routing_key_probe.wasm
         test -s examples/echo/bin/echo.wasm
         test -s examples/discovery/bin/discovery.wasm
+        test -s examples/dictionary/bin/dictionary.wasm
         test -s target/native-p3-fixture/wasm32-wasip3/release/native_p3_fixture.wasm
         test -s target/native-p3-fixture/kernel/wasm32-wasip3/release/native_p3_fixture.wasm
         test -s target/authority-probe/wasm32-wasip3/release/authority_probe.wasm

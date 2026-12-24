@@ -12,6 +12,7 @@ command_artifacts=(
   examples/welcome/bin/welcome.wasm
   examples/chess/bin/chess-demo.wasm
   examples/counter/bin/counter.wasm
+  examples/dictionary/bin/dictionary.wasm
   examples/discovery/bin/discovery.wasm
   examples/echo/bin/echo.wasm
   examples/oracle/bin/oracle.wasm
