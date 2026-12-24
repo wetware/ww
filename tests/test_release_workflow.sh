@@ -286,11 +286,26 @@ for job, expected in expected_rust_caches.items():
         'uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 '),
         f'{job} Rust cache action pin changed')
     require(expected in caches[0], f'{job} Rust cache inputs or save policy changed')
+    if job == 'clippy':
+        require(re.search(r'^        (?:shared-key|key|prefix-key):', caches[0], re.M) is None,
+                'Clippy must keep the default GITHUB_JOB-based Rust cache key')
 require(fast.count('uses: Swatinem/rust-cache@') == len(expected_rust_caches),
         'unexpected Rust cache invocation in Fast CI')
 require(fast.count(f'save-if: {cache_policy}') == len(expected_rust_caches),
         'PR Rust caches must be restore-only')
 require('save-if:' not in text, 'release workflow Rust cache behavior must remain unchanged')
+def save_enabled(event_name):
+    match = re.fullmatch(r"\$\{\{\s*github\.event_name != '([^']+)'\s*\}\}", cache_policy)
+    require(match is not None, 'save-if must compare github.event_name')
+    return event_name != match.group(1)
+# Glia Fast CI runs directly for push and PR; reusable calls from the
+# release workflow inherit the caller's workflow_dispatch event context.
+require(events(text) == {'workflow_dispatch'} and
+        'uses: ./.github/workflows/fast.yml' in jobs['checks'],
+        'release qualification caller must inherit workflow_dispatch event context')
+for event_name, expected_save in [('pull_request', False), ('push', True), ('workflow_dispatch', True)]:
+    require(save_enabled(event_name) == expected_save,
+            f'save-if must evaluate to {expected_save} for {event_name}')
 # Both jobs start from lockfiles and provision their own runner. Dispatch
 # retains its existing P3 producer targets and skips the fast steps.
 non_dispatch = "github.event_name != 'workflow_dispatch'"
