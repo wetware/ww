@@ -10,9 +10,10 @@ qualification gaps. It is a tracked resumption artifact; the workspace-local
 - Synchronized base: `f12eb916` (`origin/master`, PR #1280).
 - Tested PR revision: `6b6c1bdf` on
   `lthibault/chiang-mai---executor-ownership`.
+- Initial audit revision: `9a37c97c` on the same branch.
 - PR: https://github.com/wetware/ww/pull/1282
-- This audit follows `6b6c1bdf` on the same branch. Resolve the exact audit
-  revision with `git rev-parse HEAD` after checkout.
+- This status update follows `9a37c97c`. Resolve the exact audit revision
+  with `git rev-parse HEAD` after checkout.
 
 The PR adds two regression tests and this audit document; no production code
 changed.
@@ -110,10 +111,11 @@ unchanged.
   passed.
 - `cargo fmt --all -- --check` and `git diff --check`: passed.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
-- Hosted CI for head `6b6c1bdf`: Check formatting, Clippy, Fast Rust tests,
-  lockfiles, architecture map, changelog, fuzz corpus and standalone standard
-  library passed. `WASI P3 component tests` was still running when this audit
-  was prepared; monitor the PR before merge.
+- Hosted Fast CI for audit revision `9a37c97c` completed successfully. All
+  required checks passed, including Check formatting, Clippy, Fast Rust tests,
+  WASI P3 component tests, lockfiles, architecture map, changelog, fuzz
+  corpus and standalone standard library. The WASI P3 job includes the
+  isolated-Kubo Runtime and stock-PID0 owner-policy steps.
 
 Not validated locally: the full `tests/test_owner_policy.py` stock-PID0 and
 disposable-Kubo workflow, `make remote-executor-probes`, the ignored two-peer
