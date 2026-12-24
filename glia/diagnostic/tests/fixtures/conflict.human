@@ -1,14 +1,8 @@
-error[check.effect_conflict] (source_rejected; stage check): effect output conflict
-primary: revision 1, bytes 105..106, line 1, column 106
-  1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
-    |                                                                                                          ^
-related[required_operation]: revision 1, bytes 11..25, line 1, column 12
-  1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
-    |            ^^^^^^^^^^^^^^
-related[selected_pin]: revision 1, bytes 53..58, line 1, column 54 [multiple: false]
-  1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
-    |                                                      ^^^^^
-explanation: The operation produces effect `output`, but the selected `!pure` restriction forbids it.
-action: Remove the conflicting effectful use, or remove `!pure` if that effect is intended.
-note: brief view; detailed rendering and structured output retain 6 proof steps and 11 replay links.
-note: proof step replay evidence unavailable
+error: this call can perform the effect `output`, but the function is marked `!pure`
+  --> source revision 1, line 1, column 106
+   |
+ 1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
+   |            ^^^^^^^^^^^^^^ produces `output`
+   |                                                      ^^^^^ `!pure` restriction
+   |                                                                                                          ^ conflicting use
+  = help: Remove the effectful call, or remove `!pure` if the effect is intended.

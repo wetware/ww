@@ -112,15 +112,21 @@ separators, bidi controls and BOM never reach a viewport.
 
 Human output has two levels:
 
-- **Brief (default).** Shows what failed, the primary span and excerpt, the
-  most useful related evidence, an evidence-backed explanation and action,
-  a count of retained detailed evidence, and missing-evidence notes. For
-  effect conflicts it shows the requiring operation and selected `!pure` pin
-  when those spans add information. Human brief output is about 1.2 KiB for
-  the `q h` conflict versus about 7.5 KiB detailed.
-- **Detailed.** Shows every bounded related span, proof step, pin and replay
-  link with full excerpts, all missing-evidence notes, and the same
-  explanation and action. It remains subject to the output limit.
+- **Brief (default).** Leads with `error: <plain-language description>`,
+  followed by annotated source excerpts, essential warnings and optional
+  `= help:`. Brief suppresses internal stage names, classification codes,
+  byte offsets, proof counts and unavailable optional-evidence notes. It
+  preserves the source revision, line and column. Related spans on the same
+  source line are combined into one excerpt with labeled marker rows when
+  their normalized lines match; otherwise each span renders separately.
+  Warnings remain for truncated proofs, unavailable or invalid source and
+  line-limited excerpts. Help appears only when it adds useful action or
+  classification guidance and does not repeat the headline. The `q h`
+  conflict is about 589 bytes in Brief versus 7474 bytes in Detailed.
+- **Detailed.** Retains the full bounded evidence view: internal
+  stage/class code, revision and byte ranges, every related span, proof step,
+  pin and replay link with excerpts, all missing-evidence notes, and the
+  existing explanation and action. It remains subject to the output limit.
 
 JSON carries complete bounded evidence plus optional `explanation` and
 `action` strings. Guidance is derived only from recorded detail:
@@ -139,18 +145,20 @@ JSON carries complete bounded evidence plus optional `explanation` and
 - Interruption states that no acceptance or rejection was recorded.
 
 No guidance invents a missing prior use, namespace, component type, source
-site or causal step. Missing evidence remains explicit.
+site or causal step. Missing evidence remains explicit in Detailed and JSON;
+Brief keeps essential warnings.
 
 ## Source revision and span rules
 
-Each rendered span always shows its revision and byte range. When a matching
-source is supplied, the renderer validates the range and both UTF-8
-boundaries before computing line, column and an excerpt. If no source matches
-the revision, the span has source status `unavailable`. If other revisions
-are supplied but the exact revision is absent, the status is
-`revision_mismatch`; newer source is never sliced for an older span. Invalid
-ranges and non-boundary offsets give `invalid_span`. Oversized source and
-exhausted scan budget give `source_too_large` and `scan_limit`.
+Detailed and JSON spans always show their revision and byte range. Brief
+shows revision, line and column without byte offsets. When a matching source
+is supplied, the renderer validates the range and both UTF-8 boundaries
+before computing line, column and an excerpt. If no source matches the
+revision, the span has source status `unavailable`. If other revisions are
+supplied but the exact revision is absent, the status is `revision_mismatch`;
+newer source is never sliced for an older span. Invalid ranges and
+non-boundary offsets give `invalid_span`. Oversized source and exhausted scan
+budget give `source_too_large` and `scan_limit`.
 
 Repeated spans keep their roles and metadata. The first occurrence includes
 the excerpt; later duplicate spans omit it and mark `excerpt_omitted:
@@ -175,8 +183,10 @@ is represented by `pin: null`, not fabricated evidence.
 
 ### Missing evidence identifiers
 
-Every report includes an `unavailable` array and matching human `note` lines
-in both brief and detailed renderings.
+Every JSON report includes an `unavailable` array; Detailed human output
+renders every matching `note` line. Brief suppresses unavailable optional
+evidence and keeps only essential warnings: truncated proof, unavailable or
+invalid source, and line-limited excerpts.
 
 | Identifier | Meaning |
 |---|---|

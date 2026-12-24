@@ -1,5 +1,7 @@
 //! Deterministic bounded human and JSON rendering.
-use crate::prepare::{EffectPrepared, PinPrepared, Prepared, ReplayPrepared, StepPrepared};
+use crate::prepare::{
+    EffectPrepared, Missing, PinPrepared, Prepared, ReplayPrepared, StepPrepared,
+};
 use crate::source::{escape_char, is_escaped, SourceStatus, SpanPrepared};
 use crate::{HumanDetail, LimitError, Limits, Rendered, SCHEMA};
 use std::fmt::{self, Write};
@@ -91,8 +93,14 @@ fn first_excerpt(seen: &mut SeenSpans, span: &SpanPrepared) -> bool {
 }
 
 fn write_human(out: &mut Buffer, prepared: &Prepared, detail: HumanDetail) {
+    match detail {
+        HumanDetail::Detailed => write_detailed_human(out, prepared),
+        HumanDetail::Brief => write_brief_human(out, prepared),
+    }
+}
+
+fn write_detailed_human(out: &mut Buffer, prepared: &Prepared) {
     let mut seen = SeenSpans::new();
-    let mut selected = SeenSpans::new();
     let stage = prepared.stage.unwrap_or("unavailable");
     let _ = write!(
         out,
@@ -102,19 +110,11 @@ fn write_human(out: &mut Buffer, prepared: &Prepared, detail: HumanDetail) {
     write_safe(out, &prepared.message);
     out.write("\n");
     match &prepared.primary {
-        Some(span) => {
-            write_span_block(out, &mut seen, "primary", span, None);
-            selected.push(span_key(span));
-        }
+        Some(span) => write_span_block(out, &mut seen, "primary", span, None),
         None => out.write("primary: unavailable\n"),
     }
     if let Some(effect) = &prepared.effect {
-        match detail {
-            HumanDetail::Brief => {
-                write_effect_brief(out, &mut seen, &mut selected, effect);
-            }
-            HumanDetail::Detailed => write_effect(out, &mut seen, effect),
-        }
+        write_effect(out, &mut seen, effect);
     }
     if let Some(explanation) = &prepared.explanation {
         out.write("explanation: ");
@@ -126,11 +126,6 @@ fn write_human(out: &mut Buffer, prepared: &Prepared, detail: HumanDetail) {
         write_safe(out, action);
         out.write("\n");
     }
-    if detail == HumanDetail::Brief {
-        if let Some(effect) = &prepared.effect {
-            write_brief_summary(out, effect);
-        }
-    }
     for missing in &prepared.unavailable {
         out.write("note: ");
         out.write(missing.message());
@@ -138,95 +133,292 @@ fn write_human(out: &mut Buffer, prepared: &Prepared, detail: HumanDetail) {
     }
 }
 
+struct BriefAnnotation<'a> {
+    span: &'a SpanPrepared,
+    label: Option<String>,
+}
+
+enum BriefBlock<'a> {
+    Combined {
+        revision: u32,
+        line: usize,
+        text: &'a str,
+        indices: Vec<usize>,
+    },
+    Separate(usize),
+}
+
 fn span_key(span: &SpanPrepared) -> (u32, usize, usize) {
     (span.revision, span.start, span.end)
 }
 
-fn select_brief(selected: &mut SeenSpans, span: &SpanPrepared) -> bool {
+fn push_brief_annotation<'a>(
+    annotations: &mut Vec<BriefAnnotation<'a>>,
+    seen: &mut Vec<(u32, usize, usize)>,
+    span: &'a SpanPrepared,
+    label: Option<String>,
+    primary: bool,
+) {
     let key = span_key(span);
-    if selected.contains(&key) {
-        return false;
+    if !primary && (seen.contains(&key) || span.source != SourceStatus::Available) {
+        return;
     }
-    selected.push(key);
-    true
+    annotations.push(BriefAnnotation { span, label });
+    if !seen.contains(&key) {
+        seen.push(key);
+    }
 }
 
-fn write_effect_brief(
-    out: &mut Buffer,
-    seen: &mut SeenSpans,
-    selected: &mut SeenSpans,
-    effect: &EffectPrepared,
-) {
-    if select_brief(selected, &effect.required_operation) {
-        write_span_block(
-            out,
-            seen,
-            "related[required_operation]",
-            &effect.required_operation,
-            None,
-        );
+fn effect_label(effect: &EffectPrepared) -> String {
+    match &effect.label_argument {
+        Some(argument) => format!("{}({argument})", effect.label_name),
+        None => effect.label_name.clone(),
     }
-    if let Some(pin) = &effect.pin {
-        if select_brief(selected, &pin.span) {
-            let extra = format!(" [multiple: {}]", pin.multiple);
-            write_span_block(out, seen, "related[selected_pin]", &pin.span, Some(&extra));
+}
+
+fn brief_annotations<'a>(prepared: &'a Prepared) -> Vec<BriefAnnotation<'a>> {
+    let mut annotations = Vec::new();
+    let mut seen = Vec::new();
+    if let Some(primary) = &prepared.primary {
+        let label = prepared.effect.as_ref().map(|effect| {
+            let key = span_key(primary);
+            if key == span_key(&effect.required_operation) {
+                format!("produces `{}`", effect_label(effect))
+            } else if effect
+                .pin
+                .as_ref()
+                .is_some_and(|pin| key == span_key(&pin.span))
+            {
+                "`!pure` restriction".into()
+            } else {
+                "conflicting use".into()
+            }
+        });
+        push_brief_annotation(&mut annotations, &mut seen, primary, label, true);
+    }
+    if let Some(effect) = &prepared.effect {
+        let label = effect_label(effect);
+        push_brief_annotation(
+            &mut annotations,
+            &mut seen,
+            &effect.required_operation,
+            Some(format!("produces `{label}`")),
+            false,
+        );
+        if let Some(pin) = &effect.pin {
+            push_brief_annotation(
+                &mut annotations,
+                &mut seen,
+                &pin.span,
+                Some("`!pure` restriction".into()),
+                false,
+            );
         }
     }
-    if effect.pin.is_none() {
-        for step in &effect.steps {
-            if select_brief(selected, &step.span) {
-                let role = format!("related[proof_step[{}]]", step.index);
-                let extra = format!(" [reason: {}, derived: {}]", step.reason, step.derived);
-                write_span_block(out, seen, &role, &step.span, Some(&extra));
-                break;
+    annotations
+}
+
+fn write_brief_human(out: &mut Buffer, prepared: &Prepared) {
+    out.write("error: ");
+    write_safe(out, &prepared.brief.title);
+    out.write("\n");
+    let annotations = brief_annotations(prepared);
+    write_brief_blocks(out, &annotations);
+    if let Some(primary) = &prepared.primary {
+        if primary.source != SourceStatus::Available {
+            if let (Some(line), Some(column)) = (primary.line, primary.column) {
+                write_brief_location(out, primary.revision, line, Some(column));
+            }
+            if let Some(warning) = source_warning(primary) {
+                write_brief_line(out, "warning", &warning);
             }
         }
     }
-}
-
-fn replay_count(effect: &EffectPrepared) -> usize {
-    let mut count = 0;
-    if effect.pin.as_ref().is_some_and(|pin| pin.replay.is_some()) {
-        count += 1;
+    if prepared.unavailable.contains(&Missing::ProofSteps) {
+        write_brief_line(
+            out,
+            "warning",
+            "the compiler truncated the supporting proof; some related evidence may be missing.",
+        );
     }
-    for step in &effect.steps {
-        if step.pin.as_ref().is_some_and(|pin| pin.replay.is_some()) {
-            count += 1;
-        }
-        if step.replay.is_some() {
-            count += 1;
+    if annotations
+        .iter()
+        .any(|ann| ann.span.source == SourceStatus::Available && ann.span.excerpt_truncated)
+    {
+        write_brief_line(
+            out,
+            "warning",
+            "the source excerpt continues beyond line limit.",
+        );
+    }
+    if let Some(help) = &prepared.brief.help {
+        if !help.is_empty() {
+            write_brief_line(out, "help", help);
         }
     }
-    count
 }
 
-fn write_count(out: &mut Buffer, count: usize, singular: &str, plural: &str) {
-    let _ = write!(
-        out,
-        "{count} {}",
-        if count == 1 { singular } else { plural }
-    );
+fn write_brief_blocks(out: &mut Buffer, annotations: &[BriefAnnotation<'_>]) {
+    let mut blocks: Vec<BriefBlock<'_>> = Vec::new();
+    for (index, annotation) in annotations.iter().enumerate() {
+        let span = annotation.span;
+        if span.source != SourceStatus::Available || span.excerpt.is_empty() {
+            continue;
+        }
+        if span.excerpt.len() == 1 {
+            let line = &span.excerpt[0];
+            let mut found = false;
+            for block in &mut blocks {
+                if let BriefBlock::Combined {
+                    revision,
+                    line: block_line,
+                    text,
+                    indices,
+                } = block
+                {
+                    if *revision == span.revision
+                        && *block_line == line.line
+                        && *text == line.text.as_str()
+                    {
+                        indices.push(index);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                blocks.push(BriefBlock::Combined {
+                    revision: span.revision,
+                    line: line.line,
+                    text: line.text.as_str(),
+                    indices: vec![index],
+                });
+            }
+        } else {
+            blocks.push(BriefBlock::Separate(index));
+        }
+    }
+    for block in blocks {
+        match block {
+            BriefBlock::Combined {
+                revision,
+                line,
+                text,
+                indices,
+            } => write_brief_combined(out, annotations, revision, line, text, &indices),
+            BriefBlock::Separate(index) => write_brief_separate(out, &annotations[index]),
+        }
+    }
 }
 
-fn write_brief_summary(out: &mut Buffer, effect: &EffectPrepared) {
-    let steps = effect.steps.len();
-    let replays = replay_count(effect);
-    if steps == 0 && replays == 0 {
+fn write_brief_location(out: &mut Buffer, revision: u32, line: usize, column: Option<usize>) {
+    let _ = write!(out, "  --> source revision {revision}, line {line}");
+    if let Some(column) = column {
+        let _ = write!(out, ", column {column}");
+    }
+    out.write("\n");
+}
+
+fn write_brief_combined(
+    out: &mut Buffer,
+    annotations: &[BriefAnnotation<'_>],
+    revision: u32,
+    line: usize,
+    text: &str,
+    indices: &[usize],
+) {
+    let column = annotations[indices[0]].span.column;
+    write_brief_location(out, revision, line, column);
+    let width = digits(line);
+    let _ = writeln!(out, " {} |", " ".repeat(width));
+    let _ = writeln!(out, " {:>width$} | {text}", line);
+    let mut order = indices.to_vec();
+    order.sort_by_key(|&index| {
+        let excerpt = &annotations[index].span.excerpt[0];
+        (excerpt.highlight_start, excerpt.highlight_end, index)
+    });
+    for index in order {
+        let annotation = &annotations[index];
+        let excerpt = &annotation.span.excerpt[0];
+        let start = excerpt.highlight_start;
+        let len = excerpt.highlight_end.saturating_sub(start).max(1);
+        let _ = write!(
+            out,
+            " {} | {}{}",
+            " ".repeat(width),
+            " ".repeat(start),
+            "^".repeat(len)
+        );
+        if let Some(label) = &annotation.label {
+            out.write(" ");
+            write_safe(out, label);
+        }
+        out.write("\n");
+    }
+}
+
+fn write_brief_separate(out: &mut Buffer, annotation: &BriefAnnotation<'_>) {
+    let span = annotation.span;
+    if span.excerpt.is_empty() {
         return;
     }
-    out.write("note: brief view; detailed rendering and structured output retain ");
-    let mut wrote = false;
-    if steps > 0 {
-        write_count(out, steps, "proof step", "proof steps");
-        wrote = true;
-    }
-    if replays > 0 {
-        if wrote {
-            out.write(" and ");
+    let width = span
+        .excerpt
+        .iter()
+        .map(|line| digits(line.line))
+        .max()
+        .unwrap_or(1);
+    write_brief_location(out, span.revision, span.excerpt[0].line, span.column);
+    let _ = writeln!(out, " {} |", " ".repeat(width));
+    for (line_index, excerpt) in span.excerpt.iter().enumerate() {
+        let _ = writeln!(out, " {:>width$} | {}", excerpt.line, excerpt.text);
+        let start = excerpt.highlight_start;
+        let len = excerpt.highlight_end.saturating_sub(start).max(1);
+        let _ = write!(
+            out,
+            " {} | {}{}",
+            " ".repeat(width),
+            " ".repeat(start),
+            "^".repeat(len)
+        );
+        if line_index == 0 {
+            if let Some(label) = &annotation.label {
+                out.write(" ");
+                write_safe(out, label);
+            }
         }
-        write_count(out, replays, "replay link", "replay links");
+        out.write("\n");
     }
-    out.write(".\n");
+}
+
+fn write_brief_line(out: &mut Buffer, kind: &str, text: &str) {
+    out.write("  = ");
+    out.write(kind);
+    out.write(": ");
+    write_safe(out, text);
+    out.write("\n");
+}
+
+fn source_warning(span: &SpanPrepared) -> Option<String> {
+    match span.source {
+        SourceStatus::Available => None,
+        SourceStatus::Unavailable => Some(format!(
+            "source code for revision {} is unavailable, so the excerpt cannot be shown.",
+            span.revision
+        )),
+        SourceStatus::RevisionMismatch => Some(format!(
+            "source revision mismatch: source code for revision {} is unavailable, so the excerpt cannot be shown.",
+            span.revision
+        )),
+        SourceStatus::InvalidSpan => Some(
+            "the recorded source location is invalid, so the excerpt cannot be shown.".into(),
+        ),
+        SourceStatus::SourceTooLarge => Some("the source is too large to display an excerpt.".into()),
+        SourceStatus::ScanLimit => Some(
+            "source scanning stopped at the diagnostic limit, so the excerpt cannot be shown."
+                .into(),
+        ),
+    }
 }
 
 fn write_span_block(

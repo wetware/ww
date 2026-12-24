@@ -363,7 +363,7 @@ fn revision_bound_prelude_and_scan_limits_are_explicit() {
     .unwrap();
     assert!(std::str::from_utf8(&human.bytes)
         .unwrap()
-        .contains("source scan budget exhausted"));
+        .contains("source scanning stopped at the diagnostic limit"));
 
     let too_large = Limits {
         max_source_bytes: 4,
@@ -446,10 +446,26 @@ fn conflict_exposes_label_operation_pin_instances_and_proof_truncation() {
         pin.replay = None;
     }
     let truncated = CheckFailure::Conflict(proof);
-    let observation = truncated.observation();
+    let report = Report::Compiler(truncated.observation());
+    let brief = render_human(
+        &report,
+        &[
+            Source::new(1, CONFLICT_SOURCE),
+            Source::new(2, CONFLICT_PRELUDE),
+        ],
+        Limits::default(),
+    )
+    .unwrap();
+    let brief = std::str::from_utf8(&brief.bytes).unwrap();
+    assert!(
+        brief.contains("warning: the compiler truncated the supporting proof"),
+        "{brief}"
+    );
+    assert!(!brief.contains("proof step"), "{brief}");
+    assert!(!brief.contains("unavailable"), "{brief}");
     let json = parsed(
         &render_json(
-            &Report::Compiler(observation),
+            &report,
             &[
                 Source::new(1, CONFLICT_SOURCE),
                 Source::new(2, CONFLICT_PRELUDE),
@@ -758,7 +774,12 @@ fn parse_limits_and_label_arguments_stay_distinct() {
     )
     .unwrap();
     let text = std::str::from_utf8(&human.bytes).unwrap();
-    assert!(text.contains("effect fail(WriteError) conflict"), "{text}");
+    assert!(
+        text.contains(
+            "this call can perform the effect `fail(WriteError)`, but the function is marked `!pure`"
+        ),
+        "{text}"
+    );
     let json = parsed(
         &render_json(
             &Report::Compiler(failure.observation()),
@@ -957,12 +978,32 @@ fn brief_disclosure_keeps_complete_evidence_in_detailed_and_json_views() {
         brief.len(),
         detailed.len()
     );
-    assert!(brief.contains("primary:"));
-    assert!(brief.contains("related[required_operation]:"));
-    assert!(brief.contains("related[selected_pin]:"));
-    assert!(brief.contains("explanation:"));
-    assert!(brief.contains("action:"));
-    assert!(brief.contains("note: brief view;"));
+    assert!(brief.starts_with(
+        "error: this call can perform the effect `output`, but the function is marked `!pure`"
+    ));
+    assert!(brief.contains("--> source revision 1, line 1, column 106"));
+    assert_eq!(brief.matches(CONFLICT_SOURCE).count(), 1);
+    assert!(brief.contains("produces `output`"));
+    assert!(brief.contains("`!pure` restriction"));
+    assert!(brief.contains("conflicting use"));
+    assert!(brief.contains("= help: Remove the effectful call"));
+    for forbidden in [
+        "primary:",
+        "related[",
+        "bytes ",
+        "stage ",
+        "source_rejected",
+        "check.effect_conflict",
+        "proof step",
+        "replay link",
+        "note:",
+        "unavailable",
+    ] {
+        assert!(
+            !brief.contains(forbidden),
+            "Brief leaked {forbidden:?}: {brief}"
+        );
+    }
     assert!(!brief.contains("related[proof_step[0]]:"));
     assert!(detailed.contains("related[proof_step[0]]:"));
     assert!(detailed.contains("related[proof_step[5]]:"));

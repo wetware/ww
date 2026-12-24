@@ -70,6 +70,7 @@ pub(crate) struct Prepared {
     pub(crate) message: String,
     pub(crate) explanation: Option<String>,
     pub(crate) action: Option<String>,
+    pub(crate) brief: BriefPrepared,
     pub(crate) primary: Option<SpanPrepared>,
     pub(crate) expected: Option<&'static str>,
     pub(crate) actual: Option<&'static str>,
@@ -85,6 +86,11 @@ impl Prepared {
             self.unavailable.push(missing);
         }
     }
+}
+
+pub(crate) struct BriefPrepared {
+    pub(crate) title: String,
+    pub(crate) help: Option<String>,
 }
 
 pub(crate) struct ParsePrepared {
@@ -163,6 +169,10 @@ pub(crate) fn prepare(report: &Report<'_>, sources: &[Source<'_>], limits: &Limi
                         .into(),
                 ),
                 action: Some("Retry the operation when ready.".into()),
+                brief: BriefPrepared {
+                    title: "the operation was interrupted before it finished".into(),
+                    help: Some("Try again when you are ready.".into()),
+                },
                 primary,
                 expected: None,
                 actual: None,
@@ -208,6 +218,10 @@ fn prepare_observation(
         message: String::new(),
         explanation: None,
         action: None,
+        brief: BriefPrepared {
+            title: String::new(),
+            help: None,
+        },
         primary,
         expected: None,
         actual: None,
@@ -291,6 +305,7 @@ fn prepare_observation(
         Detail::Emission(failure) => prepare_emission(&mut prepared, failure),
     }
     apply_guidance(&mut prepared, &observation.detail);
+    apply_brief(&mut prepared, &observation.detail);
 
     if prepared.primary.is_none() {
         prepared.missing(Missing::SourceSite);
@@ -625,6 +640,259 @@ fn prepare_derivation(derivation: Derivation, instances: &mut Instances) -> Deri
         instance: instances.ordinal(derivation.instance),
         inclusion: derivation.inclusion,
         premises: derivation.premises,
+    }
+}
+
+fn apply_brief(prepared: &mut Prepared, detail: &Detail<'_>) {
+    let (title, help) = match detail {
+        Detail::Parse(diagnostic) => parse_brief(diagnostic),
+        Detail::Entry => (
+            "the command needs a valid `main` entry point".into(),
+            Some("Define `let main () = ...` with a `unit` result.".into()),
+        ),
+        Detail::DuplicateOperation => (
+            "this operation is declared more than once".into(),
+            Some("Keep one declaration for each operation name.".into()),
+        ),
+        Detail::Unresolved => (
+            "this name is not defined in this scope".into(),
+            Some("Check the spelling, or define the name before using it.".into()),
+        ),
+        Detail::NotCallable { actual } => (
+            format!(
+                "this expression has type `{}`, so it cannot be called as a function",
+                constructor(*actual)
+            ),
+            Some("Check the number of arguments, or replace it with a function.".into()),
+        ),
+        Detail::Unsupported => (
+            "this language feature is not supported here".into(),
+            Some("Use a supported form. This is not a type or effect error.".into()),
+        ),
+        Detail::Mismatch { expected, actual } => mismatch_brief(*expected, *actual),
+        Detail::InfiniteType => (
+            "this use would make the type refer to itself".into(),
+            Some("Change how this value is applied or shared so its type stays finite.".into()),
+        ),
+        Detail::Conflict(effect) => conflict_brief(effect),
+        Detail::Resource(error) => resource_brief(error),
+        Detail::InvalidHandle => internal_failure_brief(),
+        Detail::Ir(failure) => ir_brief(failure),
+        Detail::Specialization(failure) => specialization_brief(failure),
+        Detail::Emission(failure) => emission_brief(failure),
+    };
+    prepared.brief = BriefPrepared { title, help };
+}
+
+fn parse_brief(diagnostic: &glia_frontend::Diagnostic) -> (String, Option<String>) {
+    use DiagnosticKind::*;
+    match diagnostic.kind {
+        Syntax => {
+            let title = match &diagnostic.found {
+                Some(found) => format!("expected {}, but found {found:?}", diagnostic.expected),
+                None => format!("expected {}", diagnostic.expected),
+            };
+            (
+                title,
+                Some("Add or correct the syntax at the marked location.".into()),
+            )
+        }
+        LiteralOutOfRange => (
+            "this integer literal is outside the `i32` range".into(),
+            Some("Use a signed 32-bit integer literal.".into()),
+        ),
+        SourceLimit => (
+            "the source is too large to parse".into(),
+            Some("Reduce the input size and try again.".into()),
+        ),
+        TokenLimit => (
+            "the source has too many tokens to parse".into(),
+            Some("Reduce the source size or complexity and try again.".into()),
+        ),
+        AllocationFailure => (
+            "the parser ran out of memory".into(),
+            Some("Try again with a smaller input or more available memory.".into()),
+        ),
+    }
+}
+
+fn mismatch_brief(expected: Constructor, actual: Constructor) -> (String, Option<String>) {
+    (
+        format!(
+            "this expression has type `{}`, but `{}` is required",
+            constructor(actual),
+            constructor(expected)
+        ),
+        Some(expected_action(expected).into()),
+    )
+}
+
+fn conflict_brief(effect: &Effect<'_>) -> (String, Option<String>) {
+    let label = match effect.label.argument() {
+        Some(argument) => format!("{}({argument})", effect.label.name()),
+        None => effect.label.name().to_owned(),
+    };
+    if effect.pin.is_some() {
+        (
+            format!(
+                "this call can perform the effect `{label}`, but the function is marked `!pure`"
+            ),
+            Some("Remove the effectful call, or remove `!pure` if the effect is intended.".into()),
+        )
+    } else {
+        (
+            format!(
+                "this call can perform the effect `{label}`, which conflicts with the effect constraints"
+            ),
+            Some(
+                "Check which effectful operation reaches this call, or adjust the effect constraints."
+                    .into(),
+            ),
+        )
+    }
+}
+
+fn resource_brief(error: &Error) -> (String, Option<String>) {
+    match error {
+        Error::Mismatch { expected, actual } => mismatch_brief(*expected, *actual),
+        Error::InfiniteType => (
+            "this use would make the type refer to itself".into(),
+            Some(
+                "Change how this value is applied or shared so its type stays finite.".into(),
+            ),
+        ),
+        Error::Allocation => (
+            "the compiler ran out of memory while checking this program".into(),
+            Some(
+                "This is not a type or effect error. Try a smaller program or more available memory."
+                    .into(),
+            ),
+        ),
+        Error::InvalidHandle => internal_failure_brief(),
+        Error::WorkLimit => (
+            "the compiler ran out of checking work".into(),
+            Some(
+                "This is not a type or effect error. Try a smaller or simpler program.".into(),
+            ),
+        ),
+        Error::RowLimit | Error::EqualityLimit => (
+            "effect checking reached a complexity limit".into(),
+            Some(
+                "This is not a type or effect error. Try a smaller or simpler program.".into(),
+            ),
+        ),
+        Error::LabelLimit | Error::LabelSizeLimit => (
+            "effect checking reached a label limit".into(),
+            Some(
+                "This is not a type or effect error. Try a smaller or simpler program.".into(),
+            ),
+        ),
+        Error::IdentityLimit | Error::NodeLimit | Error::SchemeLimit => (
+            "type checking reached a complexity limit".into(),
+            Some(
+                "This is not a type or effect error. Try a smaller or simpler program.".into(),
+            ),
+        ),
+        Error::Conflict(_) => (
+            "effect checking found a conflict".into(),
+            Some(
+                "Check which effectful operation reaches this call, or adjust the effect constraints."
+                    .into(),
+            ),
+        ),
+    }
+}
+
+fn internal_failure_brief() -> (String, Option<String>) {
+    (
+        "the compiler encountered an internal checking error".into(),
+        Some(
+            "This is a compiler failure, not a problem in your source. Try again from a fresh session."
+                .into(),
+        ),
+    )
+}
+
+fn ir_brief(failure: &IrFailure) -> (String, Option<String>) {
+    match failure {
+        IrFailure::Unsupported(_) => (
+            "this source form is not yet supported by command compilation".into(),
+            Some(
+                "The source passed type and effect checking. Use a supported form to compile a command."
+                    .into(),
+            ),
+        ),
+        IrFailure::InconsistentAnalysis(_) => (
+            "the compiler could not use its analysis of this source".into(),
+            Some(
+                "This is a compiler failure, not a problem in your source. Try again from a fresh compilation."
+                    .into(),
+            ),
+        ),
+        IrFailure::WorkLimit => (
+            "the compiler ran out of work while preparing the command".into(),
+            Some("The source passed checking. Try a smaller program or retry.".into()),
+        ),
+        IrFailure::Allocation => (
+            "the compiler ran out of memory while preparing the command".into(),
+            Some(
+                "The source passed checking. Try a smaller program or more available memory."
+                    .into(),
+            ),
+        ),
+    }
+}
+
+fn specialization_brief(failure: &SpecializationFailure) -> (String, Option<String>) {
+    match failure {
+        SpecializationFailure::Unsupported(_) => (
+            "this source form is not yet supported by command compilation".into(),
+            Some(
+                "The source passed type and effect checking. Use a supported form to compile a command."
+                    .into(),
+            ),
+        ),
+        SpecializationFailure::InconsistentAnalysis => (
+            "the compiler could not prepare a valid command plan".into(),
+            Some(
+                "This is a compiler failure, not a problem in your source. Try again from a fresh compilation."
+                    .into(),
+            ),
+        ),
+        SpecializationFailure::Allocation => (
+            "the compiler ran out of memory while preparing the command".into(),
+            Some(
+                "The source passed checking. Try a smaller program or more available memory."
+                    .into(),
+            ),
+        ),
+        _ => (
+            "the compiler reached a limit while preparing the command".into(),
+            Some("The source passed checking. Try a smaller program or retry.".into()),
+        ),
+    }
+}
+
+fn emission_brief(failure: &EmitFailure) -> (String, Option<String>) {
+    match failure {
+        EmitFailure::InvalidPlan { .. } => (
+            "the compiler failed while generating the command".into(),
+            Some(
+                "This is a compiler failure, not a problem in your source. Retry compilation; if it repeats, report the failure."
+                    .into(),
+            ),
+        ),
+        EmitFailure::Allocation => (
+            "the compiler ran out of memory while generating the command".into(),
+            Some(
+                "The source passed checking. Try a smaller program or more available memory."
+                    .into(),
+            ),
+        ),
+        _ => (
+            "the compiler reached a limit while generating the command".into(),
+            Some("The source passed checking. Try a smaller program or retry.".into()),
+        ),
     }
 }
 

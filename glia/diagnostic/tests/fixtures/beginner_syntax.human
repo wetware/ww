@@ -1,6 +1,6 @@
-error[parse.syntax] (source_rejected; stage parse): expected an operand (name, integer, bool, string or parenthesized expression), found ")"
-primary: revision 14, bytes 18..19, line 1, column 19
-  1 | let main () = 1 + )
-    |                   ^
-explanation: The source does not match the grammar here; the parser expected an operand (name, integer, bool, string or parenthesized expression).
-action: Add or correct the syntax near this location so the parser accepts an operand (name, integer, bool, string or parenthesized expression).
+error: expected an operand (name, integer, bool, string or parenthesized expression), but found ")"
+  --> source revision 14, line 1, column 19
+   |
+ 1 | let main () = 1 + )
+   |                   ^
+  = help: Add or correct the syntax at the marked location.
