@@ -7,6 +7,7 @@ use crate::types::{JoinSource, Planning};
 use Scalar::{Unit as U, I32 as I};
 
 mod arithmetic;
+pub(super) mod branching;
 mod pairs;
 pub(super) mod strings;
 
@@ -38,6 +39,11 @@ enum Event {
     Call(crate::Span, usize, usize),
     BeginRhs(crate::Span),
     Arithmetic(ArithmeticOperator, crate::Span, crate::Span),
+    CompareLeft(crate::Span, Scalar),
+    Compare(crate::Span, crate::Comparison, Scalar),
+    IfBegin(crate::Span, ValueKind),
+    IfElse(crate::Span, ValueKind),
+    IfEnd(crate::Span, ValueKind),
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -98,6 +104,16 @@ fn events(plan: &Plan<'_>) -> Vec<Event> {
             Action::Arithmetic(step) => {
                 Event::Arithmetic(step.operator, step.operator_span.clone(), step.span.clone())
             }
+            Action::CompareLeft(node, kind) => Event::CompareLeft(node.span.clone(), kind),
+            Action::Compare(node, kind) => {
+                let Op::Compare { comparison, .. } = node.op else {
+                    panic!()
+                };
+                Event::Compare(node.span.clone(), comparison, kind)
+            }
+            Action::If(IfAction::Begin(node, kind)) => Event::IfBegin(node.span.clone(), kind),
+            Action::If(IfAction::Else(node, kind)) => Event::IfElse(node.span.clone(), kind),
+            Action::If(IfAction::End(node, kind)) => Event::IfEnd(node.span.clone(), kind),
             Action::Call {
                 site,
                 instance,
@@ -248,6 +264,7 @@ fn execute(
                 let v = match node.op {
                     Op::Unit => Datum::Scalar(None),
                     Op::Integer(i) => Datum::Scalar(Some(i)),
+                    Op::Bool(_) => panic!("boolean in shallow fixture"),
                     Op::Reference(r) => values.iter().find(|(id, _)| *id == r.binding).unwrap().1,
                     _ => panic!(),
                 };
@@ -270,6 +287,9 @@ fn execute(
                 if !def.discard {
                     values.push((def.binding, v));
                 }
+            }
+            Action::CompareLeft(..) | Action::Compare(..) | Action::If(_) => {
+                panic!("branch in shallow fixture")
             }
             Action::Call { target, .. } => {
                 let arg = top.take().unwrap().scalar();

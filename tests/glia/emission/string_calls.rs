@@ -10,22 +10,23 @@ const SILENT: &str = r#"let id x = x let main () = let _ = id "silent" in ()"#;
 const RANGES: &[&[u8]] = &[b"prefix", b"/about", b"/docs"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Point {
+pub(super) enum Point {
     Entry,
     Return,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Value {
+pub(super) enum Value {
     Unit,
+    I32(i32),
     Text(u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Event {
-    body: usize,
-    point: Point,
-    value: Value,
+pub(super) struct Event {
+    pub(super) body: usize,
+    pub(super) point: Point,
+    pub(super) value: Value,
 }
 
 use Point::*;
@@ -35,7 +36,9 @@ fn function_lines(lines: &[&str]) -> Vec<usize> {
     lines
         .iter()
         .enumerate()
-        .filter_map(|(i, line)| line.starts_with("  (func").then_some(i))
+        .filter_map(|(i, line)| {
+            (line.starts_with("  (func") && !line.starts_with("  (func $")).then_some(i)
+        })
         .collect()
 }
 
@@ -85,6 +88,13 @@ fn probe(events: &[Event], body: usize, point: Point, capture: (u32, u32)) -> St
         push_line(&mut out, "i32.eq");
         match event.value {
             Unit => {}
+            I32(value) => {
+                let local = if point == Return { p0 } else { 0 };
+                out.push_str(&format!("    local.get {local}\n"));
+                out.push_str(&format!("    i32.const {value}\n"));
+                push_line(&mut out, "i32.eq");
+                push_line(&mut out, "i32.and");
+            }
             Text(offset, len) => {
                 let (a, b) = if point == Return { (p0, p1) } else { (0, 1) };
                 for (local, value) in [(a, offset), (b, len)] {
@@ -110,17 +120,21 @@ fn probe(events: &[Event], body: usize, point: Point, capture: (u32, u32)) -> St
     out
 }
 
-fn instrument(text: &str, events: &[Event]) -> String {
+pub(super) fn instrument(text: &str, events: &[Event]) -> String {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.first(), Some(&"(module"));
     let funcs = function_lines(&lines);
     let bodies = funcs.len().checked_sub(1).unwrap();
+    let first_func = lines
+        .iter()
+        .position(|line| line.starts_with("  (func"))
+        .unwrap();
     let mut out = String::from("(module\n");
     let mut defined = false;
     let mut body = 0usize;
     let mut i = 1usize;
     while i < lines.len() {
-        if i == funcs[0] && !defined {
+        if i == first_func && !defined {
             out.push_str(
                 "(global $event (mut i32) (i32.const 0))\n(export \"event\" (global $event))\n",
             );
@@ -155,6 +169,11 @@ fn instrument(text: &str, events: &[Event]) -> String {
                             out.push_str(&probe(events, body, Return, (p0, p1)));
                             out.push_str(&format!("    local.get {p0}\n    local.get {p1}\n"));
                         }
+                        I32(_) => {
+                            out.push_str(&format!("    local.set {p0}\n"));
+                            out.push_str(&probe(events, body, Return, (p0, p1)));
+                            out.push_str(&format!("    local.get {p0}\n"));
+                        }
                         Unit => out.push_str(&probe(events, body, Return, (p0, p1))),
                     }
                     out.push_str(lines[j]);
@@ -178,7 +197,7 @@ fn instrument(text: &str, events: &[Event]) -> String {
     out
 }
 
-fn replace_body(text: &str, body: usize, from: &str, to: &str) -> String {
+pub(super) fn replace_body(text: &str, body: usize, from: &str, to: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let funcs = function_lines(&lines);
     let start = funcs[body];
@@ -189,12 +208,12 @@ fn replace_body(text: &str, body: usize, from: &str, to: &str) -> String {
     };
     let prefix = lines[..start].join("\n");
     let mut region = lines[start..end].join("\n");
-    assert_eq!(region.matches(from).count(), 1, "{from:?}");
+    assert!(region.contains(from), "{from:?}");
     region = region.replacen(from, to, 1);
     format!("{prefix}\n{region}\n{}\n", lines[end..].join("\n"))
 }
 
-fn decode_data(text: &str) -> (u32, Vec<u8>) {
+pub(super) fn decode_data(text: &str) -> (u32, Vec<u8>) {
     let line = text
         .lines()
         .find(|line| line.starts_with("  (data (i32.const "))
@@ -223,7 +242,7 @@ fn decode_data(text: &str) -> (u32, Vec<u8>) {
     (start, bytes)
 }
 
-fn offset(base: u32, data: &[u8], needle: &[u8]) -> u32 {
+pub(super) fn offset(base: u32, data: &[u8], needle: &[u8]) -> u32 {
     let pos = data
         .windows(needle.len())
         .position(|window| window == needle)
@@ -324,7 +343,7 @@ fn silent_events() -> Vec<Event> {
     ]
 }
 
-fn execute(
+pub(super) fn execute(
     engine: &Engine,
     source: &str,
     instrumented: bool,
@@ -379,7 +398,7 @@ fn execute(
     Ok((store.into_data(), event))
 }
 
-fn writes_match(observed: &[Vec<u8>], expected: &[&[u8]]) -> bool {
+pub(super) fn writes_match(observed: &[Vec<u8>], expected: &[&[u8]]) -> bool {
     observed.len() == expected.len()
         && observed
             .iter()

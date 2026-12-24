@@ -25,10 +25,24 @@ fn check<'a>(src: &'a str, planner: Planning, work: &mut u32) -> Analysis<'a> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Value<'a> {
     Unit,
-    Text(&'a Span),
+    Text(&'a Span, &'a str),
     I32(i32),
+    Bool(bool),
     Byte(u8),
     OptionByte(Option<u8>),
+}
+
+impl Value<'_> {
+    fn kind(self) -> ValueKind {
+        match self {
+            Self::Unit => ValueKind::Scalar(Scalar::Unit),
+            Self::Text(_, _) => ValueKind::TEXT,
+            Self::I32(_) => ValueKind::Scalar(Scalar::I32),
+            Self::Bool(_) => ValueKind::Scalar(Scalar::Bool),
+            Self::Byte(_) => ValueKind::Byte,
+            Self::OptionByte(_) => ValueKind::OptionByte,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -43,6 +57,8 @@ enum Event {
     StringRange(Span),
     Invoke(Span),
     WriteError(Span),
+    Compare(bool),
+    Condition(bool),
     Return,
 }
 
@@ -56,14 +72,27 @@ fn trace(plan: &Plan<'_>, fail: usize) -> Vec<Event> {
 
 type ResultInput = std::result::Result<Option<u8>, ()>;
 
-fn with_input(plan: &Plan<'_>, fail: usize, input: ResultInput) -> Vec<Event> {
+fn with_input<'p>(plan: &Plan<'p>, fail: usize, input: ResultInput) -> Vec<Event> {
+    #[derive(Clone, Copy)]
+    enum Skip<'p> {
+        Fold(Id),
+        IfElse(&'p Node<'p>),
+        IfEnd(&'p Node<'p>),
+    }
+    struct Branch<'p> {
+        node: &'p Node<'p>,
+        kind: ValueKind,
+        saved: Option<Value<'p>>,
+    }
     let ir = plan.program;
     let mut values = Vec::new();
     let mut events = Vec::new();
-    let mut top = None;
+    let mut top: Option<Value<'p>> = None;
     let mut writes = 0;
-    let mut skip = None;
+    let mut skip: Option<Skip<'p>> = None;
     let mut active = Vec::new();
+    let mut branches: Vec<Branch<'p>> = Vec::new();
+    let mut compared: Vec<(&'p Node<'p>, Scalar, Value<'p>)> = Vec::new();
     let mut frames = vec![
         (plan.bodies[plan.entry].ops.clone(), 0),
         (plan.init.clone(), 0),
@@ -75,15 +104,93 @@ fn with_input(plan: &Plan<'_>, fail: usize, input: ResultInput) -> Vec<Event> {
             continue;
         };
         let op = plan.ops[i];
-        if let Some(id) = skip {
-            if matches!(op, Action::Byte(End(f)) if f == id) {
-                skip = None;
-                top = Some(Value::Unit);
+        if let Some(target) = skip {
+            match (target, op) {
+                (Skip::Fold(id), Action::Byte(End(f))) if f == id => {
+                    skip = None;
+                    top = Some(Value::Unit);
+                }
+                (Skip::IfElse(node), Action::If(IfAction::Else(other, _)))
+                    if std::ptr::eq(node, other) =>
+                {
+                    skip = None;
+                    top = None;
+                }
+                (Skip::IfEnd(node), Action::If(IfAction::End(other, _)))
+                    if std::ptr::eq(node, other) =>
+                {
+                    skip = None;
+                    let frame = branches.pop().unwrap();
+                    top = frame.saved;
+                }
+                _ => {}
             }
             continue;
         }
         match op {
             Action::Declare(_) => {}
+            Action::CompareLeft(node, kind) => {
+                let left = top.take().unwrap();
+                assert_eq!(left.kind(), ValueKind::Scalar(kind));
+                compared.push((node, kind, left));
+            }
+            Action::Compare(node, kind) => {
+                let right = top.take().unwrap();
+                assert_eq!(right.kind(), ValueKind::Scalar(kind));
+                let (begin, saved, left) = compared.pop().unwrap();
+                assert!(std::ptr::eq(begin, node) && saved == kind);
+                let Op::Compare { comparison, .. } = node.op else {
+                    panic!()
+                };
+                let result = match (left, right) {
+                    (Value::I32(a), Value::I32(b)) => match comparison {
+                        crate::Comparison::Equal => a == b,
+                        crate::Comparison::NotEqual => a != b,
+                        crate::Comparison::Less => a < b,
+                        crate::Comparison::LessEqual => a <= b,
+                        crate::Comparison::Greater => a > b,
+                        crate::Comparison::GreaterEqual => a >= b,
+                    },
+                    (Value::Text(_, a), Value::Text(_, b)) => match comparison {
+                        crate::Comparison::Equal => a.as_bytes() == b.as_bytes(),
+                        crate::Comparison::NotEqual => a.as_bytes() != b.as_bytes(),
+                        _ => panic!(),
+                    },
+                    _ => panic!(),
+                };
+                events.push(Compare(result));
+                top = Some(Value::Bool(result));
+            }
+            Action::If(IfAction::Begin(node, kind)) => {
+                let Some(Value::Bool(condition)) = top.take() else {
+                    panic!()
+                };
+                events.push(Condition(condition));
+                branches.push(Branch {
+                    node,
+                    kind,
+                    saved: None,
+                });
+                top = None;
+                if !condition {
+                    skip = Some(Skip::IfElse(node));
+                }
+            }
+            Action::If(IfAction::Else(node, kind)) => {
+                let frame = branches.last_mut().unwrap();
+                assert!(std::ptr::eq(frame.node, node) && frame.kind == kind);
+                let value = top.take().unwrap();
+                assert_eq!(value.kind(), kind);
+                frame.saved = Some(value);
+                skip = Some(Skip::IfEnd(node));
+            }
+            Action::If(IfAction::End(node, kind)) => {
+                let frame = branches.pop().unwrap();
+                assert!(std::ptr::eq(frame.node, node) && frame.kind == kind);
+                let value = top.take().unwrap();
+                assert_eq!(value.kind(), kind);
+                top = Some(value);
+            }
             Action::Call { target, site, .. } => {
                 let body = &plan.bodies[target];
                 let argument = top.take().unwrap();
@@ -100,8 +207,9 @@ fn with_input(plan: &Plan<'_>, fail: usize, input: ResultInput) -> Vec<Event> {
             Action::Value(node, _) => {
                 let v = match node.op {
                     Op::Unit => Value::Unit,
-                    Op::String(_) => Value::Text(&node.span),
+                    Op::String(text) => Value::Text(&node.span, text),
                     Op::Integer(i) => Value::I32(i),
+                    Op::Bool(value) => Value::Bool(value),
                     Op::Reference(instance) => values
                         .iter()
                         .find_map(|&(id, v)| (id == instance.binding).then_some(v))
@@ -144,7 +252,7 @@ fn with_input(plan: &Plan<'_>, fail: usize, input: ResultInput) -> Vec<Event> {
                     active.push(fold);
                     events.push(Enter(byte));
                 } else {
-                    skip = Some(fold);
+                    skip = Some(Skip::Fold(fold));
                 }
             }
             Action::Byte(ReadOrFail(site)) => {
@@ -157,7 +265,7 @@ fn with_input(plan: &Plan<'_>, fail: usize, input: ResultInput) -> Vec<Event> {
                 top = Some(Value::OptionByte(byte));
             }
             Action::Byte(WriteStringOrFail(site)) => {
-                let Some(Value::Text(span)) = top.take() else {
+                let Some(Value::Text(span, _)) = top.take() else {
                     panic!()
                 };
                 events.push(StringRange(span.clone()));
@@ -188,7 +296,7 @@ fn with_input(plan: &Plan<'_>, fail: usize, input: ResultInput) -> Vec<Event> {
             _ => panic!("unexpected action in byte fixture"),
         }
     }
-    assert!(active.is_empty() && skip.is_none());
+    assert!(active.is_empty() && skip.is_none() && branches.is_empty() && compared.is_empty());
     assert_eq!(top, Some(Value::Unit));
     events
 }
@@ -713,6 +821,217 @@ fn string_calls_evaluate_arguments_before_invocation_and_return_original_values(
                 prefix,
                 WriteError(span(r#"perform IO::write_string "prefix""#))
             ]
+        );
+    });
+}
+
+#[test]
+fn conditionals_evaluate_the_condition_once_and_skip_unselected_effects() {
+    let source = r#"let main () =
+        if (let _ = perform IO::write_string "cond" in true) then
+          perform IO::write_string "yes"
+        else
+          perform IO::write_string "no""#;
+    let span = |token: &str| {
+        let start = source.find(token).unwrap();
+        start..start + token.len()
+    };
+    let cond = span(r#""cond""#);
+    let cond_site = span(r#"perform IO::write_string "cond""#);
+    let yes = span(r#""yes""#);
+    let yes_site = span(r#"perform IO::write_string "yes""#);
+    verify(source, |plan| {
+        assert_eq!(
+            plan.ops
+                .iter()
+                .filter(|a| matches!(a, Action::Byte(WriteStringOrFail(_))))
+                .count(),
+            3
+        );
+        assert_eq!(
+            trace(plan, 0),
+            [
+                StringRange(cond.clone()),
+                Condition(true),
+                StringRange(yes.clone())
+            ]
+        );
+        assert_eq!(
+            trace(plan, 1),
+            [StringRange(cond.clone()), WriteError(cond_site.clone())]
+        );
+        assert_eq!(
+            trace(plan, 2),
+            [
+                StringRange(cond.clone()),
+                Condition(true),
+                StringRange(yes.clone()),
+                WriteError(yes_site.clone())
+            ]
+        );
+        assert_eq!(trace(plan, 3), trace(plan, 0));
+    });
+    let source = r#"let main () = if false then perform IO::write_string "yes" else perform IO::write_string "no""#;
+    let span = |token: &str| {
+        let start = source.find(token).unwrap();
+        start..start + token.len()
+    };
+    verify(source, |plan| {
+        assert_eq!(
+            plan.ops
+                .iter()
+                .filter(|a| matches!(a, Action::Byte(WriteStringOrFail(_))))
+                .count(),
+            2
+        );
+        assert_eq!(
+            trace(plan, 0),
+            [Condition(false), StringRange(span(r#""no""#))]
+        );
+    });
+}
+
+#[test]
+fn comparison_operands_evaluate_left_to_right_and_once() {
+    let source = r#"let main () =
+        if (let _ = perform IO::write_string "L" in "x") == (let _ = perform IO::write_string "R" in "x") then
+          perform IO::write_string "T"
+        else perform IO::write_string "F""#;
+    let span = |token: &str| {
+        let start = source.find(token).unwrap();
+        start..start + token.len()
+    };
+    verify(source, |plan| {
+        assert_eq!(
+            trace(plan, 0),
+            [
+                StringRange(span(r#""L""#)),
+                StringRange(span(r#""R""#)),
+                Compare(true),
+                Condition(true),
+                StringRange(span(r#""T""#)),
+            ]
+        );
+    });
+    let source = r#"let main () =
+        if (let _ = perform IO::write_string "L" in "x") == (let _ = perform IO::write_string "R" in "y") then
+          perform IO::write_string "T"
+        else perform IO::write_string "F""#;
+    let span = |token: &str| {
+        let start = source.find(token).unwrap();
+        start..start + token.len()
+    };
+    verify(source, |plan| {
+        assert_eq!(
+            trace(plan, 0),
+            [
+                StringRange(span(r#""L""#)),
+                StringRange(span(r#""R""#)),
+                Compare(false),
+                Condition(false),
+                StringRange(span(r#""F""#)),
+            ]
+        );
+    });
+}
+
+#[test]
+fn string_bool_and_i32_functions_execute_selected_results() {
+    let source = r#"let is_root p = "/" == p
+        let main () =
+          let _ = if is_root "/" then perform IO::write_string "R1" else perform IO::write_string "M1" in
+          if is_root "/about" then perform IO::write_string "R2" else perform IO::write_string "M2""#;
+    let span = |token: &str| {
+        let start = source.find(token).unwrap();
+        start..start + token.len()
+    };
+    verify(source, |plan| {
+        assert_eq!(
+            trace(plan, 0),
+            [
+                Invoke(span(r#"is_root "/""#)),
+                Compare(true),
+                Condition(true),
+                StringRange(span(r#""R1""#)),
+                Invoke(span(r#"is_root "/about""#)),
+                Compare(false),
+                Condition(false),
+                StringRange(span(r#""M2""#)),
+            ]
+        );
+    });
+    let source = r#"let pick x = if x == 0 then 72 else 105
+        let main () =
+          let _ = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 (pick 0)) in
+          Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 (pick 1))"#;
+    let span = |token: &str| {
+        let start = source.find(token).unwrap();
+        start..start + token.len()
+    };
+    verify(source, |plan| {
+        assert_eq!(
+            trace(plan, 0),
+            [
+                Default,
+                Literal,
+                Invoke(span("pick 0")),
+                Compare(true),
+                Condition(true),
+                Convert(72, Some(72)),
+                Enter(72),
+                Write(72),
+                Return,
+                Default,
+                Literal,
+                Invoke(span("pick 1")),
+                Compare(false),
+                Condition(false),
+                Convert(105, Some(105)),
+                Enter(105),
+                Write(105),
+                Return,
+            ]
+        );
+    });
+    let source = r#"let flip b = if b then false else true
+        let main () = if flip (1 == 1) then perform IO::write_string "yes" else perform IO::write_string "no""#;
+    let span = |token: &str| {
+        let start = source.find(token).unwrap();
+        start..start + token.len()
+    };
+    verify(source, |plan| {
+        assert_eq!(
+            trace(plan, 0),
+            [
+                Compare(true),
+                Invoke(span("flip (1 == 1)")),
+                Condition(true),
+                Condition(false),
+                StringRange(span(r#""no""#)),
+            ]
+        );
+    });
+}
+
+#[test]
+fn unselected_calls_remain_planned_but_never_execute() {
+    let source = r#"let left () = 1
+        let right () = 2
+        let main () = let _ = if true then left () else right () in ()"#;
+    verify(source, |plan| {
+        let calls: Vec<_> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Action::Call { target, .. } => Some(*target),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [1, 2]);
+        let call = source.rfind("left ()").unwrap();
+        assert_eq!(
+            trace(plan, 0),
+            [Condition(true), Invoke(call..call + "left ()".len())]
         );
     });
 }
