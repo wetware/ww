@@ -144,7 +144,15 @@ impl Shell {
         let result = state
             .run(&mut shell.endpoint, &input, &mut work, fuel, &mut service)
             .await?;
-        let display = super::display::render(&result)?;
+        let display = {
+            let state = shell.state.as_ref().ok_or(Fault::Protocol)?;
+            super::display::render(
+                &result,
+                input.ticket().revision(),
+                input.source(),
+                |revision| state.source(revision),
+            )?
+        };
         shell
             .endpoint
             .complete(input, result.outcome, Some(display))
