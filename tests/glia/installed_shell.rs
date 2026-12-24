@@ -197,12 +197,18 @@ impl Session {
         }
     }
 
+    fn expect_result(&mut self, result: &str) -> Result<()> {
+        let rendered = result.replace('\n', "\r\n");
+        self.expect(&format!("\r\n{rendered}"))?;
+        self.expect(PROMPT)
+    }
+
     fn phrase(&mut self, keys: &str, result: &str) -> Result<()> {
         self.send(keys.as_bytes())?;
         self.send(b"\r")?;
-        self.expect(&format!("\r\n{result}\r\n"))?;
-        eprintln!("{} {keys:?} => {result}", self.name);
-        self.expect(PROMPT)
+        self.expect_result(result)?;
+        eprintln!("{} {keys:?} => {result:?}", self.name);
+        Ok(())
     }
 
     fn discard(&mut self) -> Result<()> {
@@ -231,7 +237,10 @@ impl Session {
         self.expect("let x = grow x")?;
         self.expect("\r\n")?;
         self.send(b"\x03")?;
-        self.expect("interrupted\r\n")?;
+        let rendered =
+            "error: the operation was interrupted before it finished\n  = help: Try again when you are ready.\n"
+                .replace('\n', "\r\n");
+        self.expect(&rendered)?;
         self.expect(PROMPT)?;
         eprintln!("{} Ctrl-C interrupted the pending initializer", self.name);
         self.phrase("double x", ANSWER)
@@ -270,6 +279,30 @@ impl Session {
     }
 }
 
+fn unbound(revision: u32, source: &str, column: usize, carets: &str) -> String {
+    format!(
+        "error: this name is not defined in this scope\n  --> source revision {revision}, line 1, column {column}\n   |\n 1 | {source}\n   | {}{}\n  = help: Check the spelling, or define the name before using it.\n",
+        " ".repeat(column - 1),
+        carets
+    )
+}
+
+fn mismatch(
+    revision: u32,
+    source: &str,
+    actual: &str,
+    expected: &str,
+    column: usize,
+    carets: &str,
+    help: &str,
+) -> String {
+    format!(
+        "error: this expression has type `{actual}`, but `{expected}` is required\n  --> source revision {revision}, line 1, column {column}\n   |\n 1 | {source}\n   | {}{}\n  = help: {help}\n",
+        " ".repeat(column - 1),
+        carets
+    )
+}
+
 fn enter_after_correction(running: &Running) -> Result<()> {
     for (name, prefix, suffix) in [
         ("typed", "", ""),
@@ -279,7 +312,7 @@ fn enter_after_correction(running: &Running) -> Result<()> {
         let mut s = Session::open(name, running, true)?;
         s.phrase(
             "let square = x * x",
-            "revision 1, bytes 13..14: unbound name",
+            &unbound(1, "let square = x * x", 14, "^"),
         )?;
         s.expect("let square = x * x")?;
         // Insert the missing parameter into the rejected draft, then Ctrl-E, Enter.
@@ -294,7 +327,7 @@ fn enter_after_correction(running: &Running) -> Result<()> {
             s.expect("Ctrl-G submit")?;
             s.discard()?;
             // Neither the binding nor a submission revision was consumed.
-            s.phrase("double 21", "revision 3, bytes 0..6: unbound name")?;
+            s.phrase("double 21", &unbound(3, "double 21", 1, "^^^^^^"))?;
             s.discard()?;
         }
         s.phrase(definition, FUNCTION)?;
@@ -311,14 +344,22 @@ fn transcript(running: &Running) -> Result<()> {
     a.phrase("double x", ANSWER)?;
     a.phrase(
         "double ()",
-        "revision 4, bytes 7..9: expected i32, found unit",
+        &mismatch(
+            4,
+            "double ()",
+            "unit",
+            "i32",
+            8,
+            "^^",
+            "Use an expression with type `i32`.",
+        ),
     )?;
     // The failed draft must stay editable. Replace just the two parentheses.
     a.phrase("\x7f\x7fx", ANSWER)?;
     eprintln!("INSTALLED SESSION PASSED: 42, rejection, 42 after correcting double () to double x");
 
     let mut b = Session::open("B", running, true)?;
-    b.phrase("x", "revision 1, bytes 0..1: unbound name")?;
+    b.phrase("x", &unbound(1, "x", 1, "^"))?;
     b.discard()?;
     b.phrase("let x = 7", "- : i32 = 7")?;
     a.send(b"let x = 0")?;
@@ -347,6 +388,14 @@ fn transcript(running: &Running) -> Result<()> {
     c.expect(PROMPT)?;
     eprintln!("C unconfirmed paste mode, Enter edited after reset, Ctrl-G submitted 42");
     c.close()?;
+
+    let mut syntax = Session::open("syntax", running, true)?;
+    syntax.send(b"1 + )\r")?;
+    syntax.expect("bytes 4..5:")?;
+    syntax.expect(PROMPT)?;
+    syntax.phrase("\x7f2", "- : i32 = 3")?;
+    syntax.close()?;
+    eprintln!("syntax error remained editable and corrected to 3");
     enter_after_correction(running)?;
     unicode_edit(running)
 }
