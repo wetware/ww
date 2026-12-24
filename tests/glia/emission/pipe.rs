@@ -152,6 +152,41 @@ fn initializer_events() -> Vec<Event> {
     ]
 }
 
+async fn matrix(p: &Pipeline<'_>, component: &[u8], ranges: &[&[u8]]) {
+    let success = check(
+        p.pool.runtime_engine(),
+        component,
+        Outcome::Unit,
+        Inject::Accept,
+    )
+    .await;
+    assert_eq!(success.bytes, ranges.concat());
+    assert_eq!(
+        (success.attempts, success.flushes),
+        (ranges.len(), ranges.len())
+    );
+    for n in 1..=ranges.len() {
+        let transfer = check(
+            p.pool.runtime_engine(),
+            component,
+            Outcome::Failure,
+            Inject::FailTransfer(n),
+        )
+        .await;
+        assert_eq!(transfer.bytes, ranges[..n - 1].concat());
+        assert_eq!((transfer.attempts, transfer.flushes), (n, n - 1));
+        let completion = check(
+            p.pool.runtime_engine(),
+            component,
+            Outcome::Failure,
+            Inject::FailCompletion(n),
+        )
+        .await;
+        assert_eq!(completion.bytes, ranges[..n].concat());
+        assert_eq!((completion.attempts, completion.flushes), (n, n));
+    }
+}
+
 pub(super) async fn test(p: &Pipeline<'_>) {
     let scalar_ranges: &[&[u8]] = &[b"a", b"b", b"d", b"c\n"];
     let (_, text, _) = case(p, SCALAR, scalar_ranges, Some("pipe-scalar")).await;
@@ -251,30 +286,44 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     let text = super::compile(PURE_TEXT);
     let (writes, _) = execute(&p.engine, &text, false).unwrap();
     assert!(writes.is_empty());
-    // Bandung's requested executable probes.
+    // Bandung's canonical executable probes. Keep these bytes in parity with
+    // doc/glia/library/collections/pipeline/programs/*.glia.
     let bandung_scalar = r#"let inc x = x + 1
-        let double x = x * 2
-        let main () =
-          let result = 32 | inc | double in
-          Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 result)"#;
+let double x = x * 2
+let main () =
+  let result = 32 | inc | double in
+  Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 result)
+"#;
     let bandung_scalar_ranges: &[&[u8]] = &[b"\x42"];
-    case(
+    let (component, _, _) = case(
         p,
         bandung_scalar,
         bandung_scalar_ranges,
         Some("pipe-bandung-scalar"),
     )
     .await;
+    matrix(p, &component, bandung_scalar_ranges).await;
     let reversed = bandung_scalar.replace("inc | double", "double | inc");
     assert_ne!(bandung_scalar, reversed);
-    case(p, &reversed, &[b"\x41"], None).await;
+    let reversed_ranges: &[&[u8]] = &[b"\x41"];
+    let (component, _, _) = case(p, &reversed, reversed_ranges, None).await;
+    matrix(p, &component, reversed_ranges).await;
 
     let bandung_string = r#"let keep x = x
-        let route x = if x == "/about" then "/docs" else "/"
-        let main () =
-          let path = "/about" | keep | route in
-          perform IO::write_string path"#;
-    case(p, bandung_string, &[b"/docs"], Some("pipe-bandung-string")).await;
+let route x = if x == "/about" then "/docs" else "/"
+let main () =
+  let path = "/about" | keep | route in
+  perform IO::write_string path
+"#;
+    let string_ranges: &[&[u8]] = &[b"/docs"];
+    let (component, _, _) = case(
+        p,
+        bandung_string,
+        string_ranges,
+        Some("pipe-bandung-string"),
+    )
+    .await;
+    matrix(p, &component, string_ranges).await;
     case(
         p,
         r#"let keep x = x let main () = perform IO::write_string ("" | keep)"#,
@@ -284,14 +333,15 @@ pub(super) async fn test(p: &Pipeline<'_>) {
     .await;
 
     let bandung_effects = r#"let main () =
-        let result =
-          (let _ = perform IO::write_string "I" in 10)
-            | (let _ = perform IO::write_string "A" in
-               func x -> let _ = perform IO::write_string "a" in x + 1)
-            | (let _ = perform IO::write_string "B" in
-               func x -> let _ = perform IO::write_string "b" in x * 2)
-        in
-        Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 result)"#;
+  let result =
+    (let _ = perform IO::write_string "I" in 10)
+      | (let _ = perform IO::write_string "A" in
+         func x -> let _ = perform IO::write_string "a" in x + 1)
+      | (let _ = perform IO::write_string "B" in
+         func x -> let _ = perform IO::write_string "b" in x * 2)
+  in
+  Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 result)
+"#;
     let bandung_effects_ranges: &[&[u8]] = &[b"I", b"A", b"a", b"B", b"b", b"\x16"];
     let (component, _, _) = case(
         p,
@@ -300,42 +350,26 @@ pub(super) async fn test(p: &Pipeline<'_>) {
         Some("pipe-bandung-effects"),
     )
     .await;
-    for n in 1..=bandung_effects_ranges.len() {
-        let obs = check(
-            p.pool.runtime_engine(),
-            &component,
-            Outcome::Failure,
-            Inject::FailTransfer(n),
-        )
-        .await;
-        assert_eq!(obs.bytes, bandung_effects_ranges[..n - 1].concat());
-        assert_eq!((obs.attempts, obs.flushes), (n, n - 1));
-        let obs = check(
-            p.pool.runtime_engine(),
-            &component,
-            Outcome::Failure,
-            Inject::FailCompletion(n),
-        )
-        .await;
-        assert_eq!(obs.bytes, bandung_effects_ranges[..n].concat());
-        assert_eq!((obs.attempts, obs.flushes), (n, n));
-    }
+    matrix(p, &component, bandung_effects_ranges).await;
 
     let bandung_string_effects = r#"let route x = if x == "/about" then "/docs" else "/"
-        let main () =
-          let path =
-            (let _ = perform IO::write_string "I" in "/about")
-              | route
-              | (func x -> let _ = perform IO::write_string "C" in x)
-          in
-          perform IO::write_string path"#;
-    case(
+let main () =
+  let path =
+    (let _ = perform IO::write_string "I" in "/about")
+      | route
+      | (func x -> let _ = perform IO::write_string "C" in x)
+  in
+  perform IO::write_string path
+"#;
+    let string_effects_ranges: &[&[u8]] = &[b"I", b"C", b"/docs"];
+    let (component, _, _) = case(
         p,
         bandung_string_effects,
-        &[b"I", b"C", b"/docs"],
+        string_effects_ranges,
         Some("pipe-bandung-string-effects"),
     )
     .await;
+    matrix(p, &component, string_effects_ranges).await;
 
     for (source, reason) in [
         ("let main () = 1 | 2", "check NotCallable"),
