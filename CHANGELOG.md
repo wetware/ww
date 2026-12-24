@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Reuse compiled Wasmtime components within the Fast P3 Topic/Datagram
+  integration step using an isolated runner-temporary cache
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
+- Reuse compiled Wasmtime components for the Fast P3 Composer `image_check`
+  tests using an isolated runner-temporary cache
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
 - Add an untrusted dictionary example with ordinary P3 Cells. The owner Cell
   retains full dictionary authority; a client Cell receives a runtime membrane
   allowlist that refuses updates at the capability boundary
