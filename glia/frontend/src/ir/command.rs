@@ -1,14 +1,15 @@
 //! ABI v2 scalar and byte commands. Only complete core text crosses this boundary.
-use super::specialize::{Action, ByteAction, Plan, Scalar, ValueKind};
-use super::{ArithmeticOperator, Id, Initializer, Op, Program, Step};
+use super::specialize::{Action, ByteAction, IfAction, Plan, Scalar, ValueKind};
+use super::{ArithmeticOperator, Id, Initializer, Node, Op, Program, Step};
 use crate::analysis::Analysis;
 use crate::types::BindingId;
-use crate::Operator;
+use crate::{Comparison, Operator};
 use std::io::Write;
 
 pub use super::specialize::{Failure as SpecializationFailure, Limits as SpecializationLimits};
 pub use super::Failure as IrFailure;
 
+mod equal;
 mod read;
 mod strings;
 mod write;
@@ -41,7 +42,7 @@ pub enum Failure {
     Emission(EmitFailure),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmitFailure {
     WorkLimit,
     FunctionLimit,
@@ -99,7 +100,9 @@ fn operands(kind: ValueKind, text_machine: bool) -> Option<usize> {
     match kind {
         ValueKind::Scalar(Scalar::Unit) => Some(0),
         ValueKind::Scalar(Scalar::Text) => Some(if text_machine { 2 } else { 0 }),
-        ValueKind::Scalar(Scalar::I32) | ValueKind::Byte | ValueKind::OptionByte => Some(1),
+        ValueKind::Scalar(Scalar::I32 | Scalar::Bool) | ValueKind::Byte | ValueKind::OptionByte => {
+            Some(1)
+        }
         ValueKind::Pair(_) => None,
     }
 }
@@ -108,6 +111,8 @@ struct Emitter<'a> {
     work: &'a mut u32,
     limits: Limits,
     text_machine: bool,
+    if_depth: usize,
+    branch_bindings: Vec<BindingId>,
     locals: Vec<Option<Local>>,
     text: String,
     literal_cursor: Option<usize>,
@@ -127,25 +132,65 @@ fn charge(work: &mut u32, cost: usize) -> Result<()> {
 #[derive(Default, Debug)]
 struct Requirements {
     suspended: usize,
+    compares: usize,
+    ifs: usize,
+    branch_bindings: usize,
     logical: usize,
     machine: usize,
     instructions: usize,
     folds: usize,
     read: bool,
     write: bool,
+    equal: bool,
     entry_io: bool,
     literal_bytes: usize,
 }
 
 impl Requirements {
-    // All function imports precede the private reader and planned bodies.
+    // All function imports and private helpers precede the planned bodies.
     fn first_body(&self) -> usize {
-        usize::from(self.write) + 2 * usize::from(self.read)
+        usize::from(self.write) + 2 * usize::from(self.read) + usize::from(self.equal)
     }
 }
 
-fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
-    let text_machine = plan.text_calls;
+#[derive(Clone, Copy)]
+struct CompareFrame<'p> {
+    node: &'p Node<'p>,
+    kind: Scalar,
+}
+
+#[derive(Clone, Copy)]
+struct IfRegion<'p> {
+    node: &'p Node<'p>,
+    kind: ValueKind,
+    bind_start: usize,
+    suspended: usize,
+    compares: usize,
+    folds: usize,
+    else_seen: bool,
+}
+
+struct Scratch<'p> {
+    suspended: Vec<&'p Step>,
+    folds: Vec<Fold>,
+    compares: Vec<CompareFrame<'p>>,
+    ifs: Vec<IfRegion<'p>>,
+}
+
+fn compare_plan(node: &Node<'_>, kind: Scalar) -> Option<(usize, Comparison)> {
+    let Op::Compare { comparison, .. } = node.op else {
+        return None;
+    };
+    let width = operands(ValueKind::Scalar(kind), true)?;
+    let valid = matches!(
+        (comparison.is_equality(), kind),
+        (true, Scalar::I32 | Scalar::Text) | (false, Scalar::I32)
+    );
+    valid.then_some((width, comparison))
+}
+
+fn requirements<'p>(plan: &Plan<'p>, work: &mut u32) -> Result<Requirements> {
+    let text_machine = plan.text_calls || plan.branching;
     charge(work, plan.ops.len())?;
     // One entry call and one success tag. An effectful entry supplies that
     // tag itself so the wrapper can forward failure unchanged.
@@ -154,11 +199,23 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
         machine: 1,
         ..Default::default()
     };
+    let if_width = |kind: ValueKind| {
+        if kind == ValueKind::TEXT && !text_machine {
+            None
+        } else {
+            operands(kind, text_machine)
+        }
+    };
+    let mut current: Option<ValueKind> = None;
     let mut logical_depth = 0usize;
     let mut machine_depth = 0usize;
     let mut suspended_depth = 0usize;
     let mut regions = 0usize;
     let mut string_output = false;
+    let mut open_i32 = 0usize;
+    let mut open_text = 0usize;
+    let mut if_depth = 0usize;
+    let mut binds = 0usize;
     let entry = plan
         .bodies
         .get(plan.entry)
@@ -187,6 +244,7 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
             }
             Action::Bind(_, kind) => {
                 let width = operands(kind, text_machine).ok_or(invalid)?;
+                binds += 1;
                 (None, width)
             }
             Action::Byte(op) => match op {
@@ -239,6 +297,83 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
                 )),
                 1,
             ),
+            Action::CompareLeft(node, kind) => {
+                let Some((width, _)) = compare_plan(node, kind) else {
+                    return Err(invalid);
+                };
+                if current != Some(ValueKind::Scalar(kind)) {
+                    return Err(invalid);
+                }
+                match kind {
+                    Scalar::I32 => open_i32 += 1,
+                    Scalar::Text => open_text += 1,
+                    _ => return Err(invalid),
+                }
+                need.compares = need.compares.max(open_i32 + open_text);
+                logical_depth = logical_depth.checked_add(1).ok_or(invalid)?;
+                machine_depth = machine_depth.checked_add(width).ok_or(invalid)?;
+                (None, 0)
+            }
+            Action::Compare(node, kind) => {
+                let Some((width, comparison)) = compare_plan(node, kind) else {
+                    return Err(invalid);
+                };
+                if current != Some(ValueKind::Scalar(kind)) {
+                    return Err(invalid);
+                }
+                let instructions = match kind {
+                    Scalar::I32 => {
+                        let Some(open) = open_i32.checked_sub(1) else {
+                            return Err(invalid);
+                        };
+                        open_i32 = open;
+                        1
+                    }
+                    Scalar::Text => {
+                        let Some(open) = open_text.checked_sub(1) else {
+                            return Err(invalid);
+                        };
+                        open_text = open;
+                        need.equal = true;
+                        if comparison == Comparison::NotEqual {
+                            2
+                        } else {
+                            1
+                        }
+                    }
+                    _ => return Err(invalid),
+                };
+                logical_depth = logical_depth.checked_sub(1).ok_or(invalid)?;
+                machine_depth = machine_depth.checked_sub(width).ok_or(invalid)?;
+                (Some(ValueKind::Scalar(Scalar::Bool)), instructions)
+            }
+            Action::If(IfAction::Begin(node, kind)) => {
+                if !matches!(node.op, Op::If { .. })
+                    || if_width(kind).is_none()
+                    || current != Some(ValueKind::Scalar(Scalar::Bool))
+                {
+                    return Err(invalid);
+                }
+                if_depth += 1;
+                need.ifs = need.ifs.max(if_depth);
+                (None, 1)
+            }
+            Action::If(IfAction::Else(_, kind)) => {
+                if if_depth == 0 || if_width(kind).is_none() || current != Some(kind) {
+                    return Err(invalid);
+                }
+                (None, 1)
+            }
+            Action::If(IfAction::End(_, kind)) => {
+                let Some(depth) = if_depth.checked_sub(1) else {
+                    return Err(invalid);
+                };
+                if if_width(kind).is_none() || current != Some(kind) {
+                    return Err(invalid);
+                }
+                if_depth = depth;
+                (Some(kind), 1)
+            }
             Action::BeginRhs(_) => {
                 suspended_depth += 1;
                 logical_depth += 1;
@@ -279,11 +414,22 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
             .instructions
             .checked_add(instructions)
             .ok_or(OperationLimit)?;
+        current = next;
     }
-    if logical_depth != 0 || machine_depth != 0 || suspended_depth != 0 || regions != 0 {
+    if logical_depth != 0
+        || machine_depth != 0
+        || suspended_depth != 0
+        || regions != 0
+        || open_i32 != 0
+        || open_text != 0
+        || if_depth != 0
+    {
         return Err(InvalidPlan {
             action: plan.ops.len(),
         });
+    }
+    if need.ifs != 0 {
+        need.branch_bindings = binds;
     }
     if !text_machine && !string_output {
         need.literal_bytes = 0;
@@ -297,10 +443,17 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
             .ok_or(OperationLimit)?;
         need.machine = need.machine.max(3);
     }
+    if need.equal {
+        need.instructions = need
+            .instructions
+            .checked_add(equal::INSTRUCTIONS)
+            .ok_or(OperationLimit)?;
+        need.machine = need.machine.max(equal::MACHINE);
+    }
     Ok(need)
 }
 
-fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
+fn emit<'p>(plan: &Plan<'p>, work: &mut u32, limits: Limits) -> Result<String> {
     let count = plan.bodies.len();
     if count >= limits.functions || count >= u32::MAX as usize {
         return Err(FunctionLimit);
@@ -325,11 +478,20 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         .scratch_bytes
         .checked_sub(bytes)
         .ok_or(ScratchLimit)?;
-    let text_machine = plan.text_calls;
-    let mut suspended = Vec::new();
-    let mut folds = Vec::new();
+    let text_machine = plan.text_calls || plan.branching;
+    let mut scratch = Scratch {
+        suspended: Vec::new(),
+        folds: Vec::new(),
+        compares: Vec::new(),
+        ifs: Vec::new(),
+    };
+    let mut branch_bindings: Vec<BindingId> = Vec::new();
     let mut need = Requirements::default();
-    if !plan.program.steps.is_empty() || plan.program.first_byte.is_some() || plan.text_calls {
+    if !plan.program.steps.is_empty()
+        || plan.program.first_byte.is_some()
+        || plan.text_calls
+        || plan.branching
+    {
         need = requirements(plan, work)?;
         let functions = count
             .checked_add(1 + need.first_body())
@@ -337,13 +499,26 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         if functions > limits.functions || functions > u32::MAX as usize {
             return Err(FunctionLimit);
         }
-        let remaining = remaining
-            .checked_sub(
-                need.folds
-                    .checked_mul(size_of::<Fold>())
-                    .ok_or(ScratchLimit)?,
-            )
+        let fixed = need
+            .folds
+            .checked_mul(size_of::<Fold>())
+            .and_then(|v| {
+                need.ifs
+                    .checked_mul(size_of::<IfRegion<'_>>())
+                    .and_then(|i| v.checked_add(i))
+            })
+            .and_then(|v| {
+                need.compares
+                    .checked_mul(size_of::<CompareFrame<'_>>())
+                    .and_then(|c| v.checked_add(c))
+            })
+            .and_then(|v| {
+                need.branch_bindings
+                    .checked_mul(size_of::<BindingId>())
+                    .and_then(|b| v.checked_add(b))
+            })
             .ok_or(ScratchLimit)?;
+        let remaining = remaining.checked_sub(fixed).ok_or(ScratchLimit)?;
         if need.suspended > remaining / size_of::<&Step>() {
             return Err(ScratchLimit);
         }
@@ -353,12 +528,28 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         charge(work, need.logical)?;
         charge(work, need.machine)?;
         charge(work, need.suspended)?;
+        charge(work, need.compares)?;
         charge(work, need.folds)?;
-        folds
+        charge(work, need.ifs)?;
+        charge(work, need.branch_bindings)?;
+        scratch
+            .folds
             .try_reserve_exact(need.folds)
             .map_err(|_| Allocation)?;
-        suspended
+        scratch
+            .suspended
             .try_reserve_exact(need.suspended)
+            .map_err(|_| Allocation)?;
+        scratch
+            .compares
+            .try_reserve_exact(need.compares)
+            .map_err(|_| Allocation)?;
+        scratch
+            .ifs
+            .try_reserve_exact(need.ifs)
+            .map_err(|_| Allocation)?;
+        branch_bindings
+            .try_reserve_exact(need.branch_bindings)
             .map_err(|_| Allocation)?;
     }
     charge(work, slots)?;
@@ -369,6 +560,8 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         work,
         limits,
         text_machine,
+        if_depth: 0,
+        branch_bindings,
         locals,
         text: String::new(),
         literal_cursor: (need.literal_bytes != 0).then_some(strings::START),
@@ -382,10 +575,16 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
     }
     if need.read || need.write {
         e.memory(plan, need.literal_bytes, true)?;
+    } else if need.equal {
+        e.memory(plan, need.literal_bytes, false)?;
     }
     if need.read {
         charge(e.work, 1)?;
         e.put(read::READER)?;
+    }
+    if need.equal {
+        charge(e.work, 1)?;
+        e.put(equal::HELPER)?;
     }
     let mut next = plan.init.end;
     if plan.init.start != 0
@@ -402,12 +601,12 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
             return Err(InvalidPlan { action: next });
         }
         next = body.ops.end;
-        e.function(plan, number, &mut suspended, &mut folds, &need)?;
+        e.function(plan, number, &mut scratch, &need)?;
     }
     if next != plan.ops.len() {
         return Err(InvalidPlan { action: next });
     }
-    e.function(plan, count, &mut suspended, &mut folds, &need)?;
+    e.function(plan, count, &mut scratch, &need)?;
     if e.literal_cursor.unwrap_or(strings::START) - strings::START != need.literal_bytes {
         return Err(InvalidPlan { action: next });
     }
@@ -486,17 +685,38 @@ impl Emitter<'_> {
             owner,
             storage,
         });
+        if self.if_depth != 0 {
+            if self.branch_bindings.len() >= self.branch_bindings.capacity() {
+                return Err(InvalidPlan { action });
+            }
+            self.branch_bindings.push(binding);
+        }
         Ok(())
+    }
+
+    fn rollback(&mut self, start: usize) {
+        for i in start..self.branch_bindings.len() {
+            let binding = self.branch_bindings[i];
+            if let Some(slot) = self.locals.get_mut(binding.index as usize) {
+                *slot = None;
+            }
+        }
+        self.branch_bindings.truncate(start);
     }
 
     fn function<'p>(
         &mut self,
         plan: &Plan<'p>,
         owner: usize,
-        suspended: &mut Vec<&'p Step>,
-        folds: &mut Vec<Fold>,
+        scratch: &mut Scratch<'p>,
         need: &Requirements,
     ) -> Result<()> {
+        let Scratch {
+            suspended,
+            folds,
+            compares,
+            ifs,
+        } = &mut *scratch;
         charge(self.work, 1)?;
         let body = plan.bodies.get(owner);
         let range = body.map_or_else(|| plan.init.clone(), |b| b.ops.clone());
@@ -630,6 +850,114 @@ impl Emitter<'_> {
                     )?;
                 }
                 Action::Declare(d) if top.is_none() && !matches!(d.kind, Initializer::Value) => {}
+                Action::CompareLeft(node, kind)
+                    if top == Some(ValueKind::Scalar(kind))
+                        && compare_plan(node, kind).is_some()
+                        && compares.len() < compares.capacity() =>
+                {
+                    compares.push(CompareFrame { node, kind });
+                    top = None;
+                }
+                Action::Compare(node, kind) if top == Some(ValueKind::Scalar(kind)) => {
+                    let Some((_, comparison)) = compare_plan(node, kind) else {
+                        return Err(invalid());
+                    };
+                    let Some(frame) = compares.pop() else {
+                        return Err(invalid());
+                    };
+                    if !std::ptr::eq(frame.node, node) || frame.kind != kind {
+                        return Err(invalid());
+                    }
+                    match (kind, comparison) {
+                        (Scalar::I32, Comparison::Equal) => self.put("    i32.eq\n")?,
+                        (Scalar::I32, Comparison::NotEqual) => self.put("    i32.ne\n")?,
+                        (Scalar::I32, Comparison::Less) => self.put("    i32.lt_s\n")?,
+                        (Scalar::I32, Comparison::LessEqual) => self.put("    i32.le_s\n")?,
+                        (Scalar::I32, Comparison::Greater) => self.put("    i32.gt_s\n")?,
+                        (Scalar::I32, Comparison::GreaterEqual) => self.put("    i32.ge_s\n")?,
+                        (Scalar::Text, Comparison::Equal) => self.put("    call $bytes_equal\n")?,
+                        (Scalar::Text, Comparison::NotEqual) => {
+                            self.put("    call $bytes_equal\n    i32.eqz\n")?
+                        }
+                        _ => return Err(invalid()),
+                    }
+                    top = Some(ValueKind::Scalar(Scalar::Bool));
+                }
+                Action::If(IfAction::Begin(node, kind))
+                    if top == Some(ValueKind::Scalar(Scalar::Bool)) =>
+                {
+                    if !matches!(node.op, Op::If { .. })
+                        || (kind == ValueKind::TEXT && !self.text_machine)
+                    {
+                        return Err(invalid());
+                    }
+                    let width = operands(kind, self.text_machine).ok_or_else(invalid)?;
+                    let result = match width {
+                        0 => "",
+                        1 => " (result i32)",
+                        2 => " (result i32 i32)",
+                        _ => return Err(invalid()),
+                    };
+                    self.put("    if")?;
+                    self.put(result)?;
+                    self.put("\n")?;
+                    if ifs.len() >= ifs.capacity() {
+                        return Err(invalid());
+                    }
+                    ifs.push(IfRegion {
+                        node,
+                        kind,
+                        bind_start: self.branch_bindings.len(),
+                        suspended: suspended.len(),
+                        compares: compares.len(),
+                        folds: folds.len(),
+                        else_seen: false,
+                    });
+                    self.if_depth = self.if_depth.checked_add(1).ok_or_else(invalid)?;
+                    top = None;
+                }
+                Action::If(IfAction::Else(node, kind)) => {
+                    let Some(&frame) = ifs.last() else {
+                        return Err(invalid());
+                    };
+                    if !std::ptr::eq(frame.node, node)
+                        || frame.kind != kind
+                        || frame.else_seen
+                        || top != Some(kind)
+                        || suspended.len() != frame.suspended
+                        || compares.len() != frame.compares
+                        || folds.len() != frame.folds
+                    {
+                        return Err(invalid());
+                    }
+                    self.put("    else\n")?;
+                    self.rollback(frame.bind_start);
+                    let Some(frame) = ifs.last_mut() else {
+                        return Err(invalid());
+                    };
+                    frame.else_seen = true;
+                    top = None;
+                }
+                Action::If(IfAction::End(node, kind)) => {
+                    let Some(&frame) = ifs.last() else {
+                        return Err(invalid());
+                    };
+                    if !std::ptr::eq(frame.node, node)
+                        || frame.kind != kind
+                        || !frame.else_seen
+                        || top != Some(kind)
+                        || suspended.len() != frame.suspended
+                        || compares.len() != frame.compares
+                        || folds.len() != frame.folds
+                    {
+                        return Err(invalid());
+                    }
+                    self.put("    end\n")?;
+                    self.rollback(frame.bind_start);
+                    ifs.pop();
+                    self.if_depth = self.if_depth.checked_sub(1).ok_or_else(invalid)?;
+                    top = Some(kind);
+                }
                 Action::BeginRhs(step)
                     if top == Some(ValueKind::Scalar(I32))
                         && matches!(step.operator, ArithmeticOperator::Infix(_))
@@ -686,6 +1014,9 @@ impl Emitter<'_> {
                     match node.op {
                         Op::Integer(n) if repr == ValueKind::Scalar(I32) => {
                             self.instruction("    i32.const ", n.into())?
+                        }
+                        Op::Bool(value) if repr == ValueKind::Scalar(Scalar::Bool) => {
+                            self.instruction("    i32.const ", if value { 1 } else { 0 })?
                         }
                         Op::Unit if repr == ValueKind::Scalar(Unit) => {}
                         Op::Reference(r) => {
@@ -751,6 +1082,10 @@ impl Emitter<'_> {
         }
         if !suspended.is_empty()
             || !folds.is_empty()
+            || !compares.is_empty()
+            || !ifs.is_empty()
+            || self.if_depth != 0
+            || !self.branch_bindings.is_empty()
             || scope != owner
             || top != body.map(|b| ValueKind::Scalar(b.key.result))
             || slots != index

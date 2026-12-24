@@ -4,7 +4,7 @@ use super::{Definition, Failure, Id, Initializer, Local, Node, Op, Program, Step
 use crate::analysis::{
     Analysis, ArithmeticOperand, ArithmeticOperator, Binding, BindingKind, Ordinary,
 };
-use crate::types::{BindingId, JoinSource, Judgment, Origin};
+use crate::types::{BindingId, Graph, Join, JoinOperand, JoinSource, Judgment, Origin};
 use crate::{Expr, Expression, Parameter, Span};
 
 fn reserve<T>(count: usize) -> Result<Vec<T>, Failure> {
@@ -92,13 +92,94 @@ impl<'a> Program<'a> {
             let inconsistent = || Failure::InconsistentAnalysis(site());
             let fact = analysis.fact(expr).ok_or_else(inconsistent)?;
             let op = match expr.kind() {
-                Expression::Map(..)
-                | Expression::Pipe(..)
-                | Expression::Bool(_)
-                | Expression::Compare(..)
-                | Expression::ShortCircuit(..)
-                | Expression::If(..) => {
+                Expression::Map(..) | Expression::Pipe(..) | Expression::ShortCircuit(..) => {
                     return Err(Failure::Unsupported(site()));
+                }
+                Expression::Bool(value) => Op::Bool(value),
+                Expression::Compare(left, op, right) => {
+                    charge(work, 2)?;
+                    let effect = analysis.effect(expr).ok_or_else(inconsistent)?;
+                    if effect.row() != fact.judgment.evaluation
+                        || left.index() >= nodes.len()
+                        || right.index() >= nodes.len()
+                    {
+                        return Err(inconsistent());
+                    }
+                    let left_fact = analysis.fact(left).ok_or_else(inconsistent)?;
+                    let right_fact = analysis.fact(right).ok_or_else(inconsistent)?;
+                    let left_effect = analysis.effect(left).ok_or_else(inconsistent)?;
+                    let right_effect = analysis.effect(right).ok_or_else(inconsistent)?;
+                    if left_fact.judgment.evaluation != left_effect.row()
+                        || right_fact.judgment.evaluation != right_effect.row()
+                    {
+                        return Err(inconsistent());
+                    }
+                    let origin = site();
+                    let join = checked_join(graph, effect, &origin, fact.judgment.evaluation)
+                        .ok_or_else(inconsistent)?;
+                    if join.left != left_effect || join.right != right_effect {
+                        return Err(inconsistent());
+                    }
+                    Op::Compare {
+                        left: index(left),
+                        right: index(right),
+                        comparison: op.value,
+                        operator_start: op.span.start,
+                        operator_end: op.span.end,
+                        join,
+                    }
+                }
+                Expression::If(condition, yes, no) => {
+                    charge(work, 3)?;
+                    let effect = analysis.effect(expr).ok_or_else(inconsistent)?;
+                    if effect.row() != fact.judgment.evaluation
+                        || condition.index() >= nodes.len()
+                        || yes.index() >= nodes.len()
+                        || no.index() >= nodes.len()
+                    {
+                        return Err(inconsistent());
+                    }
+                    let condition_fact = analysis.fact(condition).ok_or_else(inconsistent)?;
+                    let yes_fact = analysis.fact(yes).ok_or_else(inconsistent)?;
+                    let no_fact = analysis.fact(no).ok_or_else(inconsistent)?;
+                    let condition_effect = analysis.effect(condition).ok_or_else(inconsistent)?;
+                    let yes_effect = analysis.effect(yes).ok_or_else(inconsistent)?;
+                    let no_effect = analysis.effect(no).ok_or_else(inconsistent)?;
+                    if condition_fact.judgment.evaluation != condition_effect.row()
+                        || yes_fact.judgment.evaluation != yes_effect.row()
+                        || no_fact.judgment.evaluation != no_effect.row()
+                    {
+                        return Err(inconsistent());
+                    }
+                    let origin = site();
+                    let outer = checked_join(graph, effect, &origin, fact.judgment.evaluation)
+                        .ok_or_else(inconsistent)?;
+                    if outer.right != no_effect {
+                        return Err(inconsistent());
+                    }
+                    let JoinSource::Join { index: slot, .. } = outer.left.source() else {
+                        return Err(inconsistent());
+                    };
+                    let prefix = graph.joins().get(slot as usize).ok_or_else(inconsistent)?;
+                    if prefix.result != outer.left
+                        || prefix.origin.source != revision
+                        || prefix.origin.span != (expr.span().start..yes.span().end)
+                        || prefix.left != condition_effect
+                        || prefix.right != yes_effect
+                        || fact.judgment.ty != yes_fact.judgment.ty
+                        || condition_fact.scope != fact.scope
+                        || yes_fact.scope != fact.scope
+                        || no_fact.scope != fact.scope
+                    {
+                        return Err(inconsistent());
+                    }
+                    Op::If {
+                        condition: index(condition),
+                        yes: index(yes),
+                        no: index(no),
+                        prefix,
+                        join: outer,
+                    }
                 }
                 Expression::Unit => Op::Unit,
                 Expression::Integer(i) => Op::Integer(i),
@@ -241,6 +322,21 @@ impl<'a> Program<'a> {
             first_pair,
         })
     }
+}
+
+fn checked_join<'a>(
+    graph: &'a Graph,
+    effect: JoinOperand,
+    site: &Origin,
+    row: crate::types::Row,
+) -> Option<&'a Join> {
+    let JoinSource::Join { index, .. } = effect.source() else {
+        return None;
+    };
+    graph
+        .joins()
+        .get(index as usize)
+        .filter(|join| join.result == effect && join.origin == *site && join.result.row() == row)
 }
 
 fn arithmetic<'a>(

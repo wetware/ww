@@ -1,6 +1,6 @@
 use super::{
-    build, check, check_embedded, check_interface, executor, invoke, runtime, timeout, Duration,
-    Inject, Outcome, TickedExecutor,
+    build, check, check_embedded, check_interface_memory, executor, invoke, runtime, timeout,
+    Duration, Inject, Outcome, TickedExecutor,
 };
 use glia_frontend::{
     command::{core_wat, STAGE_LIMIT},
@@ -41,6 +41,7 @@ fn compile(source: &str) -> String {
 }
 
 mod arithmetic;
+mod branching;
 mod echo;
 mod qualification;
 mod string_calls;
@@ -69,13 +70,24 @@ impl Pipeline<'_> {
         component: &[u8],
         imports: &[&str],
     ) -> (Vec<u8>, Vec<u8>) {
+        self.verify_imports_memory(text, component, imports, !imports.is_empty())
+            .await
+    }
+
+    async fn verify_imports_memory(
+        &self,
+        text: &str,
+        component: &[u8],
+        imports: &[&str],
+        memory: bool,
+    ) -> (Vec<u8>, Vec<u8>) {
         let wrapped = build(self.driver, self.assembler, "wrap", text)
             .await
             .unwrap();
         assert_eq!(wat::parse_bytes(&wrapped).unwrap(), component);
         let core = wat::parse_str(text).unwrap();
         check_embedded(component, &core);
-        check_interface(component, imports);
+        check_interface_memory(component, imports, memory);
         (core, wrapped)
     }
 
@@ -341,6 +353,7 @@ pub async fn test(
     p.production.controls(runtime).await;
     strings::test(&p).await;
     string_calls::test(&p).await;
+    branching::test(&p).await;
     timeout(Duration::from_secs(90), echo::test(&p))
         .await
         .expect("echo completion or cleanup");

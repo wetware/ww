@@ -57,6 +57,12 @@ possible effects, including effects in an unselected literal branch.
 They do not instruct a consumer to run both arms. Function results keep
 their latent effects until application.
 
+Checked IR retains the operator span, ordered operand identities and exact
+join occurrences for comparisons and both conditional joins. Command
+specialization and emission execute scalar comparisons and expression
+conditionals. The scalar shell adapter still reports these forms as
+`Unsupported`.
+
 ## Forward application
 
 `Expression::Pipe(first, links)` represents one flat left-associative chain.

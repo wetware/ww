@@ -75,10 +75,7 @@ fn crawler_checks_each_condition_and_each_result_without_executing() {
             expr = no;
         }
         assert!(matches!(expr.kind(), Expression::Integer(0)));
-        assert!(matches!(
-            ir::Program::build(&a, &mut 10000),
-            Err(ir::Failure::Unsupported(_))
-        ));
+        assert!(ir::Program::build(&a, &mut 10000).is_ok());
     }
 }
 

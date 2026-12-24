@@ -113,8 +113,12 @@ result because `|` remains lowest precedence.
 These are [source checking rules](source-analysis.md#branching),
 [forward application rules](source-analysis.md#forward-application) and
 [Boolean short-circuit rules](source-analysis.md#boolean-short-circuit).
-The scalar shell adapter and command IR do not yet execute these forms;
-they reject checked pipeline and short-circuit expressions as `Unsupported`.
+Checked IR and command specialization preserve comparison/conditional spans
+and ordered joins, and the command emitter executes scalar comparisons and
+expression conditionals. Checked pipeline and short-circuit expressions
+remain `Unsupported` in command IR at their source spans until their
+lowering slices land. The scalar shell adapter still rejects checked
+comparison, conditional, pipeline and short-circuit forms as `Unsupported`.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin
