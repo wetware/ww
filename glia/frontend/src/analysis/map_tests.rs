@@ -159,3 +159,37 @@ fn map_literals_return_unsupported_at_their_full_brace_span_everywhere() {
         }
     }
 }
+
+#[test]
+fn map_observation_retains_repeated_keys_and_equal_row_joins() {
+    let source = "let main () !pure = let _ = {\"a\": true, \"a\": false} in ()";
+    for planner in [Planning::Full, Planning::Guarded] {
+        let a = analyze_with_planning(source, 1, &mut (1 << 21), planner).unwrap();
+        let map = a
+            .file()
+            .expressions()
+            .find(|e| matches!(e.kind(), Expression::Map(_)))
+            .unwrap();
+        let fact = a.fact(map).unwrap();
+        let view = a.map(map).unwrap();
+        assert_eq!(view.len(), 2);
+        let first = view.get(0).unwrap();
+        let second = view.get(1).unwrap();
+        assert_eq!((first.key_text, second.key_text), ("a", "a"));
+        assert_ne!(first.key.start, second.key.start);
+        assert_eq!(&source[first.key.clone()], "\"a\"");
+        assert_eq!(&source[second.key.clone()], "\"a\"");
+        assert_eq!(first.effect.row(), second.effect.row());
+        let JoinSource::Join { index, .. } = second.prefix.source() else {
+            panic!()
+        };
+        let join = &a.graph().joins()[index as usize];
+        assert_eq!(join.left, first.effect);
+        assert_eq!(join.right, second.effect);
+        assert_eq!(join.origin.span, map.span());
+        assert_eq!(second.prefix, fact.effect);
+        let entries: Vec<_> = a.map(map).unwrap().collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].prefix, fact.effect);
+    }
+}
