@@ -23,6 +23,13 @@ pub(super) enum Action {
     /// Edit and evaluate Glia phrases in an installed interactive session.
     Shell(crate::auth_cmd::LocalHost),
     /// Compile Glia source to a WebAssembly component.
+    ///
+    /// The component replaces the `-o` destination atomically only after final
+    /// validation; failure or cancellation before the commit preserves the
+    /// previous file. Omit `-o` to write the component to binary standard
+    /// output. Compiler diagnostics stay on standard error. Compilation
+    /// confers no authority to run the result; executing the bytes requires a
+    /// separate authorization.
     Compile {
         #[command(flatten)]
         host: crate::auth_cmd::LocalHost,

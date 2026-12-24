@@ -259,6 +259,15 @@ enum Commands {
     },
 
     /// Run a command Cell using a provisioned Executor on a running Host.
+    ///
+    /// A bare name selects a Host command. A local `.glia` path compiles with
+    /// the installed toolchain and runs the accepted bytes. Any other operand
+    /// (component path, UnixFS path or CID) resolves as a component. Arguments
+    /// after the source go to the program unchanged, including flag-like
+    /// arguments, and standard input belongs to the program. Compiler
+    /// diagnostics stay on standard error and the program's exit status is
+    /// forwarded. A saved component runs only when an independently provisioned
+    /// Executor matches its exact bytes.
     Run(run_cmd::RunArgs),
 
     /// Probe a running node's localhost admin endpoint.
