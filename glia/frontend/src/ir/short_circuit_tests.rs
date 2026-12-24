@@ -110,6 +110,16 @@ fn short_circuit_ir_retains_operator_spans_joins_and_static_effects() {
             assert_eq!(join.right.row(), a.fact(right).unwrap().judgment.evaluation);
             assert_eq!(a.fact(left).unwrap().scope, fact.scope);
             assert_eq!(a.fact(right).unwrap().scope, fact.scope);
+            let observed = a.short_circuit(expr).unwrap();
+            assert_eq!(observed.len(), 1);
+            let step = observed.get(0).unwrap();
+            assert!(ptr::eq(join, step.join));
+            assert_eq!(step.prefix, effect);
+            assert_eq!(step.kind, operator);
+            assert_eq!(step.operator_span, op.span);
+            assert_eq!(step.left_effect, join.left);
+            assert_eq!(step.right_effect, join.right);
+            assert_eq!(step.result, node.judgment);
             let mut found = Vec::new();
             labels(a.graph(), join.left.row(), &mut found);
             assert!(!found.is_empty());
