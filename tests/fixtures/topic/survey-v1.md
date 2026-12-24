@@ -102,7 +102,11 @@ extension belongs to the Host integration slice.
 | Snapshot generation added | Subscribe immediately, preserve listen-first behavior, schedule startup timer. |
 | Snapshot generation existing | Listener-only changes update advertisement inputs; existing grant and subscription are preserved. |
 | Snapshot generation removed | Cancel and await subscription cleanup; late events are ignored. |
-| Startup timer | At end of jitter (default 0–14 ms; configurable 5–20 ms variant), recheck mode and listeners. No outbound packet is sent before startup completes. |
+| Invalid listen suffix, fresh generation | Row is dropped before subscribing; no subscription churn; the Cell continues. |
+| Invalid listen suffix, existing generation | Update is dropped; previous suffixes and grants are preserved; the Cell continues. |
+| Pending reply, listener withdrawn before deadline | The deadline recheck drops the pending reply; no advertisement with empty transports is emitted. |
+| Watch/control failure | Terminal failure cancels live subscriptions and exits cleanly. Transient failure (e.g. Overloaded) re-arms from the last known revision — a stale revision answers immediately, so no update is lost; four consecutive failures shut down cleanly. |
+| Startup timer | At end of jitter (ratified provisional default 0–20 ms, 2026-12-24; measured comparison variants 0–14 ms and 5–20 ms), recheck mode and listeners. No outbound packet is sent before startup completes. |
 | Passive (connected true) startup | Send advertisement-only when eligible; stay silent and listening when `listenSuffixes` is empty. |
 | Active (connected false) startup | Send combined request/advertisement when eligible; request-only without an eligible listener. |
 | Active retries | Bounded offsets relative to activation (`[100, 250, 500, 1000, 2000, 4000]` ms default), coalesced on late clocks; stop immediately on connected=true; restart on false. |
@@ -128,7 +132,10 @@ layout, wire vectors, bounds and malformed frames, early eligibility,
 origin XOR distances, startup variants, active/passive startup, reply delay
 and three-distinct suppression, duplicate/self advertisements, TCP/QUIC
 suffix nominations, retries/resume, listener updates, overload counters and
-warnings, revocation and malformed isolation.
+warnings, revocation and malformed isolation. The three published wire
+vectors are pinned with exact assertions. The startup/deadline recheck drops
+a pending reply when the listener is withdrawn before the deadline, and a
+contrast run shows the retained listener sending the reply.
 
 Controlled P3 tests in [survey_v1.rs](host/datagram/tests/survey_v1.rs)
 launch the compiled component with multiple interface snapshots and
@@ -148,7 +155,32 @@ connectivity updates. They verify:
 - reply suppression after three distinct advertisements and duplicate
   advertisements; and
 - two internally connected passive groups recover across a 40 s virtual
-  partition via independent refresh advertisements without requests or PeX.
+  partition via independent refresh advertisements without requests or PeX;
+- a submission suspended at the sink boundary is rejected by the epoch
+  retirement, completed admissions remain final, and receiving continues;
+- snapshot replacement with a fresh generation cancels the old generation and
+  adopts the new one without a Cell restart;
+- invalid listen suffixes are isolated (fresh rows dropped before
+  subscribing; listener-only updates preserve previous suffixes) without
+  killing the Cell;
+- retirement under load drops pending replies and retry sequences while the
+  healthy peer keeps its own schedule; and
+- a transient watch failure (Overloaded) re-arms from the last known revision
+  without losing the update or the subscription.
+
+The receive inbox is a bounded fixture queue (32 events, drop-on-full,
+counted in measure mode); deterministic saturation through the RPC path is
+not qualified, and engine/RPC boundedness is covered by the decode limits
+and the overload tests.
+
+The generation contract is ratified (2026-12-24): listener-only updates
+preserve the generation and grants; capability replacement requires a fresh
+generation; recovery after revocation requires a fresh generation; revoked
+authority never silently reactivates. Same-generation capability replacement
+is not implemented and is contractually unreachable: the production server
+never reuses a generation key
+(`InterfaceView::next()`), and replacement issues a fresh pair in one
+revision.
 
 Measurements are separated from simulation. Native engine simulation
 (1,000 seeds per case, virtual milliseconds, no network/auth/dial cost)
@@ -156,14 +188,22 @@ produced:
 
 | Scenario | Jitter | First send p50/p95/p99 | Candidate p50/p95/p99 | Mutual p95 | Frames | Bytes | Requests |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| Cold start | 0–20 ms (default) | 14 / 20 / 20 | 14 / 20 / 20 | 20 | 2.02 | 131.6 | 2.0 |
+| Join established | 0–20 ms (default) | 10 / 20 / 20 | 30 / 51 / 57 | 51 | 2.00 | 129.5 | 1.0 |
 | Cold start | 0–14 ms | 10 / 14 / 14 | 10 / 14 / 14 | 14 | 2.03 | 132.2 | 2.0 |
 | Cold start | 5–20 ms | 16 / 20 / 20 | 16 / 20 / 20 | 20 | 2.01 | 131.3 | 2.0 |
 | Join established | 0–14 ms | 7 / 14 / 14 | 27 / 47 / 52 | 47 | 2.00 | 129.5 | 1.0 |
 | Join established | 5–20 ms | 13 / 20 / 20 | 32 / 54 / 58 | 54 | 2.00 | 129.5 | 1.0 |
 
-The 0–14 ms variant gives lower candidate/mutual times while both variants
-meet the 20 ms first-send reference. Join times include the randomized 0–40 ms
-reply delay; compatible-contact authentication/dialing latency is not modeled.
+The ratified 0–20 ms default meets the 20 ms first-send reference; the
+0–14 ms variant gives lower candidate/mutual times. Join times include the
+randomized 0–40 ms reply delay. Requests avoided (mean `replies_suppressed`)
+is 0.00 in this two-peer simulation — the three-distinct suppression
+threshold is unreachable with two peers; suppression itself is qualified by
+the dedicated native and P3 tests. Peak single-round traffic: 3 frames /
+197 bytes (cold start), 2 frames / 130 bytes (join). Compatible-contact p95
+(200 ms target) is not modeled here: authentication/dialing latency is
+measured in the transport and physical qualification slices.
 
 Actual compiled P3 Cell scheduler measurement (32 generations per variant,
 debug Host fixture, release Wasm, fixture virtual clock):

@@ -29,6 +29,11 @@ type Sink = survey_sink::Client;
 
 const INBOX_CAPACITY: usize = 32;
 
+/// Consecutive non-terminal watch/control failures tolerated before the Cell
+/// shuts down cleanly. Transient failures (e.g. Overloaded) re-arm from the
+/// last known revision and must not kill the Cell.
+const WATCH_FAILURE_LIMIT: u32 = 4;
+
 struct Inbound {
     generation: u64,
     bytes: Vec<u8>,
@@ -194,6 +199,38 @@ fn config_error(error: ConfigError) -> capnp::Error {
 
 fn terminal(error: &capnp::Error) -> bool {
     membrane::call_failure_code(error).is_some() || error.kind == capnp::ErrorKind::Disconnected
+}
+
+/// Cancel one subscription and await its settling. Terminal errors mean the
+/// target is already gone. The counter records settled cancellations only.
+async fn cancel_subscription(
+    runtime: &InterfaceRuntime,
+    metrics: &PhaseMetrics,
+) -> capnp::Result<()> {
+    let cancelled = runtime.handle.cancel_request().send().promise.await;
+    let settled = match cancelled {
+        Ok(_) => match runtime.handle.wait_request().send().promise.await {
+            Ok(_) => true,
+            Err(error) if terminal(&error) => true,
+            Err(error) => return Err(error),
+        },
+        Err(error) if terminal(&error) => true,
+        Err(error) => return Err(error),
+    };
+    if settled {
+        PhaseMetrics::inc(&metrics.subscriptions_cancelled);
+    }
+    Ok(())
+}
+
+/// Best-effort cancellation of every live subscription on clean-exit paths.
+async fn cancel_all(
+    runtimes: &BTreeMap<u64, InterfaceRuntime>,
+    metrics: &PhaseMetrics,
+) {
+    for runtime in runtimes.values() {
+        let _ = cancel_subscription(runtime, metrics).await;
+    }
 }
 
 fn classify_error(error: &capnp::Error) -> OpResult {
@@ -458,24 +495,26 @@ async fn reconcile(
     for generation in removed {
         engine.remove_interface(generation);
         if let Some(runtime) = runtimes.remove(&generation) {
-            PhaseMetrics::inc(&metrics.subscriptions_cancelled);
-            let cancelled = runtime.handle.cancel_request().send().promise.await;
-            match cancelled {
-                Ok(_) => match runtime.handle.wait_request().send().promise.await {
-                    Ok(_) => {}
-                    Err(error) if terminal(&error) => {}
-                    Err(error) => return Err(error),
-                },
-                Err(error) if terminal(&error) => {}
-                Err(error) => return Err(error),
-            }
+            cancel_subscription(&runtime, metrics).await?;
         }
     }
     for row in snapshot.rows {
         if runtimes.contains_key(&row.generation) {
-            engine
+            // Listener metadata is data only. An invalid update drops the
+            // affected work and preserves the previous suffixes and grants;
+            // it must not kill the Cell.
+            if engine
                 .listen_suffixes_changed(row.generation, row.listen_suffixes)
-                .map_err(|_| capnp::Error::failed("invalid listen suffix".into()))?;
+                .is_err()
+            {
+                continue;
+            }
+            continue;
+        }
+        // A replacement gets a fresh generation (ratified 2026-12-24).
+        // Validate the suffix whitelist before subscribing so an invalid row
+        // is dropped without creating or leaking a subscription.
+        if !Engine::valid_listen_suffixes(&row.listen_suffixes) {
             continue;
         }
         let policy = MethodProfile::new()
@@ -499,18 +538,22 @@ async fn reconcile(
         match subscribe.send().promise.await {
             Ok(reply) => match reply.get()?.get_subscription() {
                 Ok(handle) => {
-                    engine
+                    let runtime = InterfaceRuntime {
+                        handle,
+                        publisher: row.topic.cast_to(),
+                        sink: row.sink,
+                    };
+                    if engine
                         .add_interface(row.generation, row.listen_suffixes, now_ms)
-                        .map_err(|_| capnp::Error::failed("invalid listen suffix".into()))?;
+                        .is_err()
+                    {
+                        // Unreachable after pre-validation; keep the no-leak
+                        // invariant if the contract ever changes.
+                        cancel_subscription(&runtime, metrics).await?;
+                        continue;
+                    }
                     PhaseMetrics::inc(&metrics.subscriptions_started);
-                    runtimes.insert(
-                        row.generation,
-                        InterfaceRuntime {
-                            handle,
-                            publisher: row.topic.cast_to(),
-                            sink: row.sink,
-                        },
-                    );
+                    runtimes.insert(row.generation, runtime);
                 }
                 Err(error) if terminal(&error) => {}
                 Err(error) => return Err(error),
@@ -534,13 +577,17 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
     let config_client: config_capnp::Client = system::get_extra(&extras, "config")?;
     let control: control::Client = system::get_extra(&extras, "control")?;
     let (config, measure, progress) = load_config(config_client).await?;
-    let (connection_revision, connected) = watch_connectivity(connectivity.clone(), 0).await?;
+    let (mut connection_revision, connected) =
+        watch_connectivity(connectivity.clone(), 0).await?;
     let mut engine = Engine::new(config, connected).map_err(config_error)?;
     let metrics = Rc::new(PhaseMetrics::default());
     let (sender, mut inbox) = mpsc::channel(INBOX_CAPACITY);
     let mut runtimes = BTreeMap::new();
     let initial = watch_interfaces(interfaces.clone(), 0).await?;
-    let interface_revision = initial.revision;
+    let mut interface_revision = initial.revision;
+    let mut iface_watch_failures = 0u32;
+    let mut conn_watch_failures = 0u32;
+    let mut command_failures = 0u32;
     let mut actions = Vec::new();
     reconcile(
         initial,
@@ -583,10 +630,29 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
                         execute_actions(actions.into(), &runtimes, &mut engine, &control, &metrics, measure, now).await?;
                         tick += 1;
                         report(&control, tick, engine.next_deadline()).await?;
+                        interface_revision = revision;
+                        iface_watch_failures = 0;
                         iface_watch = watch_interfaces(interfaces.clone(), revision).fuse();
                     }
-                    Err(error) if terminal(&error) => return Ok(()),
-                    Err(error) => return Err(error),
+                    Err(error) if terminal(&error) => {
+                        // Clean shutdown: cancel live subscriptions first.
+                        cancel_all(&runtimes, &metrics).await;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        // Transient watch failures (e.g. Overloaded) must not
+                        // kill the Cell. Re-arm from the last known revision;
+                        // the server answers immediately for stale revisions,
+                        // so no update is lost. Persistent failure shuts down
+                        // cleanly after a bound.
+                        iface_watch_failures += 1;
+                        if iface_watch_failures >= WATCH_FAILURE_LIMIT {
+                            cancel_all(&runtimes, &metrics).await;
+                            return Ok(());
+                        }
+                        iface_watch =
+                            watch_interfaces(interfaces.clone(), interface_revision).fuse();
+                    }
                 }
             }
             result = conn_watch => {
@@ -601,15 +667,48 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
                         execute_actions(actions.into(), &runtimes, &mut engine, &control, &metrics, measure, now).await?;
                         tick += 1;
                         report(&control, tick, engine.next_deadline()).await?;
+                        connection_revision = revision;
+                        conn_watch_failures = 0;
                         conn_watch = watch_connectivity(connectivity.clone(), revision).fuse();
                     }
-                    Err(error) if terminal(&error) => return Ok(()),
-                    Err(error) => return Err(error),
+                    Err(error) if terminal(&error) => {
+                        cancel_all(&runtimes, &metrics).await;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        conn_watch_failures += 1;
+                        if conn_watch_failures >= WATCH_FAILURE_LIMIT {
+                            cancel_all(&runtimes, &metrics).await;
+                            return Ok(());
+                        }
+                        conn_watch =
+                            watch_connectivity(connectivity.clone(), connection_revision).fuse();
+                    }
                 }
             }
             result = command => {
-                match result {
-                    Ok(Command::Advance(delta)) => {
+                let cmd = match result {
+                    Ok(command) => {
+                        command_failures = 0;
+                        command
+                    }
+                    Err(error) if terminal(&error) => {
+                        // Clean shutdown: cancel live subscriptions first.
+                        cancel_all(&runtimes, &metrics).await;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        command_failures += 1;
+                        if command_failures >= WATCH_FAILURE_LIMIT {
+                            cancel_all(&runtimes, &metrics).await;
+                            return Ok(());
+                        }
+                        command = next_command(control.clone()).fuse();
+                        continue;
+                    }
+                };
+                match cmd {
+                    Command::Advance(delta) => {
                         now = now.saturating_add(delta);
                         let mut actions = Vec::new();
                         let start = measure.then(Instant::now);
@@ -622,33 +721,23 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
                         report(&control, tick, engine.next_deadline()).await?;
                         command = next_command(control.clone()).fuse();
                     }
-                    Ok(Command::Exit) => {
+                    Command::Exit => {
                         for runtime in runtimes.values() {
-                            PhaseMetrics::inc(&metrics.subscriptions_cancelled);
-                            let cancelled = runtime.handle.cancel_request().send().promise.await;
-                            match cancelled {
-                                Ok(_) => match runtime.handle.wait_request().send().promise.await {
-                                    Ok(_) => {}
-                                    Err(error) if terminal(&error) => {}
-                                    Err(error) => return Err(error),
-                                },
-                                Err(error) if terminal(&error) => {}
-                                Err(error) => return Err(error),
-                            }
+                            cancel_subscription(runtime, &metrics).await?;
                         }
                         if measure {
                             let _ = report_metrics(&control, &metrics, &engine).await;
                         }
                         return Ok(());
                     }
-                    Ok(Command::ResetMetrics) => {
+                    Command::ResetMetrics => {
                         metrics.reset();
                         engine.reset_counters();
                         tick += 1;
                         report(&control, tick, engine.next_deadline()).await?;
                         command = next_command(control.clone()).fuse();
                     }
-                    Ok(Command::ReportMetrics) => {
+                    Command::ReportMetrics => {
                         if measure {
                             let _ = report_metrics(&control, &metrics, &engine).await;
                         }
@@ -656,8 +745,6 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
                         report(&control, tick, engine.next_deadline()).await?;
                         command = next_command(control.clone()).fuse();
                     }
-                    Err(error) if terminal(&error) => return Ok(()),
-                    Err(error) => return Err(error),
                 }
             }
             item = incoming => {

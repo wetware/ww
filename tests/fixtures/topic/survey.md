@@ -140,6 +140,13 @@ revocation and epoch retirement.
 
 ## Decisions for architectural review
 
+> **Superseded (2026-12-24).** The wire-encoding recommendation below was
+> not adopted. The ratified decision ([#1043](https://github.com/wetware/ww/issues/1043),
+> "Survey v1 wire decision") selects packed Cap'n Proto for the entire
+> datagram with the standard bounded decoder; the compact codec is retained
+> as comparison evidence. See [survey-v1.md](survey-v1.md). The original
+> recommendation is preserved below for historical reference.
+
 1. **Wire encoding.** Recommend compact binary with the explicit version
    field and bounded parser for the fixed Survey message. Keep packed Cap'n
    Proto as comparison evidence unless schema evolution justifies its larger

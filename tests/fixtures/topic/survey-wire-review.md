@@ -371,6 +371,13 @@ refresh schedule; wall time is processing after restoration.
 
 ## 4. Recommendation and uncertainties
 
+> **Superseded (2026-12-24).** This recommendation was not adopted. The
+> ratified decision ([#1043](https://github.com/wetware/ww/issues/1043),
+> "Survey v1 wire decision") selects packed Cap'n Proto for the entire
+> datagram with the standard bounded decoder; compact framing is retained as
+> comparison evidence. See [survey-v1.md](survey-v1.md). The original
+> recommendation is preserved below for historical reference.
+
 Recommend **compact binary with an extensible fixed header** as the
 production wire candidate: retain the compact v2 layout's seven-byte
 header, flags, explicit version/distance and bounded parser, and keep a v1

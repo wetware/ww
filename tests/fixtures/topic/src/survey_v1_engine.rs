@@ -23,8 +23,10 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Self {
+            // Ratified provisional default (2026-12-24, #1043). The 0-14 ms
+            // and 5-20 ms variants remain measured comparison evidence.
             startup_jitter_min_ms: 0,
-            startup_jitter_max_ms: 14,
+            startup_jitter_max_ms: 20,
             reply_delay_max_ms: 40,
             refresh_min_ms: 15_000,
             refresh_max_ms: 30_000,
@@ -241,6 +243,12 @@ impl Engine {
             ^ generation
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 .rotate_left(17)
+    }
+
+    /// Public form of the suffix whitelist. The Cell wiring uses it to drop
+    /// invalid rows before creating any subscription.
+    pub fn valid_listen_suffixes(suffixes: &[Vec<u8>]) -> bool {
+        Self::valid_suffixes(suffixes)
     }
 
     fn valid_suffixes(suffixes: &[Vec<u8>]) -> bool {

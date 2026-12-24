@@ -59,7 +59,16 @@ fn v1_layout_bounds_and_wire_vectors() {
     assert_eq!(parse_transport(&[0x04, 1, 2, 3, 4]), None);
     assert_eq!(parse_transport(&[0x06, 0, 0]), None);
 
-    for packet in [
+    // Published wire vectors (survey-v1.md "Wire vectors") verified
+    // 2026-12-24 against the upstream-identical packed encoder. Pinned so an
+    // encoding change cannot silently stale the specification. Do not alter
+    // the hex without re-deriving the vectors and updating survey-v1.md.
+    const PUBLISHED_VECTORS: [&str; 3] = [
+        "1003500101f101040302010000",
+        "100c500101f00403020140023105120111150eff12200202020202020302020202020202020202020202020202020202020202020203020211011a070607e9",
+        "100e500101f3013804030201400231051201111516ff12200303030303030303030303030303030303030303030303030303030303030303030311051a110532070607e93f910207eacd03",
+    ];
+    for (index, packet) in [
         Packet {
             request: true,
             distance: 32,
@@ -81,11 +90,19 @@ fn v1_layout_bounds_and_wire_vectors() {
                 &[(Transport::Tcp, 2025), (Transport::QuicV1, 2026)],
             )),
         },
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let bytes = encode(&packet).unwrap();
         assert!(bytes.len() <= MAX_PACKET_BYTES);
         assert_eq!(decode(&bytes).unwrap(), packet);
         let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            PUBLISHED_VECTORS[index],
+            "published wire vector {index} mismatch"
+        );
         println!(
             "SURVEY_V1_WIRE request={} distance={} bytes={} hex={hex}",
             packet.request,
@@ -208,7 +225,17 @@ fn v1_origin_eligibility_full_coverage_and_monotonicity() {
 
 #[test]
 fn v1_active_passive_startup_and_jitter_variants() {
-    for (min, max) in [(0, 14), (5, 20)] {
+    // Ratified provisional default (2026-12-24); the 0-14 and 5-20 variants
+    // remain measured comparison evidence.
+    let default = Timing::default();
+    assert_eq!(
+        (
+            default.startup_jitter_min_ms,
+            default.startup_jitter_max_ms
+        ),
+        (0, 20)
+    );
+    for (min, max) in [(0, 20), (0, 14), (5, 20)] {
         let mut cfg = config();
         cfg.timing.startup_jitter_min_ms = min;
         cfg.timing.startup_jitter_max_ms = max;
@@ -417,6 +444,92 @@ fn v1_reply_delay_suppression_and_transport_nominations() {
         .unwrap();
     assert!(actions.is_empty());
     assert_eq!(engine.counters().inbound_self, 1);
+}
+
+#[test]
+fn v1_pending_reply_dropped_when_listener_withdrawn_before_deadline() {
+    // Ratified deadline recheck: a reply scheduled while the listener was
+    // present must be dropped when the listener is withdrawn before the reply
+    // deadline, and no advertisement-only packet with empty transports may be
+    // emitted (it would violate the wire contract).
+    let request = Packet {
+        request: true,
+        distance: 32,
+        origin: 0x6666_0001,
+        advertisement: None,
+    };
+    let bytes = encode(&request).unwrap();
+
+    // Seed search: select a seed whose reply-delay draw is greater than zero
+    // so the reply is scheduled instead of emitted synchronously. The engine
+    // RNG is seeded, so the search is deterministic.
+    let selected = (1..=64u64)
+        .find(|seed| {
+            let mut cfg = config();
+            cfg.seed = *seed;
+            let mut engine = Engine::new(cfg, true).unwrap();
+            engine.add_interface(1, vec![tcp_suffix(2025)], 0).unwrap();
+            let due = engine.next_deadline().unwrap();
+            let mut actions = Vec::new();
+            engine.advance_to(due, &mut actions);
+            actions.clear();
+            engine
+                .receive(due, 1, &bytes, source(22), &mut actions)
+                .unwrap();
+            actions.is_empty()
+        })
+        .expect("a seed with a nonzero reply-delay draw");
+
+    // Withdrawn before the deadline: the pending reply is dropped silently.
+    let mut cfg = config();
+    cfg.seed = selected;
+    let mut engine = Engine::new(cfg, true).unwrap();
+    engine.add_interface(1, vec![tcp_suffix(2025)], 0).unwrap();
+    let due = engine.next_deadline().unwrap();
+    let mut actions = Vec::new();
+    engine.advance_to(due, &mut actions);
+    actions.clear();
+    engine
+        .receive(due, 1, &bytes, source(22), &mut actions)
+        .unwrap();
+    assert!(actions.is_empty());
+    let reply_due = engine.next_deadline().unwrap();
+    assert!(reply_due > due && reply_due <= due + 40);
+    engine.listen_suffixes_changed(1, vec![]).unwrap();
+    assert!(engine.listen_suffixes(1).unwrap().is_empty());
+    actions.clear();
+    engine.advance_to(reply_due + 1, &mut actions);
+    assert!(
+        actions.is_empty(),
+        "withdrawn listener must drop the pending reply"
+    );
+
+    // Contrast: with the listener retained, the same seed sends the reply.
+    let mut cfg = config();
+    cfg.seed = selected;
+    let mut engine = Engine::new(cfg, true).unwrap();
+    engine.add_interface(1, vec![tcp_suffix(2025)], 0).unwrap();
+    let due = engine.next_deadline().unwrap();
+    let mut actions = Vec::new();
+    engine.advance_to(due, &mut actions);
+    actions.clear();
+    engine
+        .receive(due, 1, &bytes, source(22), &mut actions)
+        .unwrap();
+    assert!(actions.is_empty());
+    let reply_due = engine.next_deadline().unwrap();
+    actions.clear();
+    engine.advance_to(reply_due, &mut actions);
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            Action::Publish {
+                packet: Packet { request: false, .. },
+                ..
+            }
+        )),
+        "retained listener must send the reply"
+    );
 }
 
 #[test]
@@ -660,6 +773,14 @@ struct PairResult {
     frames: u64,
     bytes: u64,
     requests: u64,
+    /// Replies suppressed by the three-distinct-advertisement rule (the
+    /// requests avoided in this simulation). A two-peer simulation cannot
+    /// reach the three-distinct threshold, so this stays zero here;
+    /// suppression itself is qualified by the dedicated tests.
+    suppressed: u64,
+    /// Largest traffic burst in a single simulation round.
+    peak_round_frames: u64,
+    peak_round_bytes: u64,
 }
 
 fn simulate_pair(join: bool, jitter: (u64, u64), seed: u64) -> PairResult {
@@ -702,6 +823,8 @@ fn simulate_pair(join: bool, jitter: (u64, u64), seed: u64) -> PairResult {
     let mut candidate = [None, None];
     for _ in 0..100 {
         let next = a.next_deadline().unwrap().min(b.next_deadline().unwrap());
+        let frames_before = result.frames;
+        let bytes_before = result.bytes;
         let mut actions_a = Vec::new();
         let mut actions_b = Vec::new();
         a.advance_to(next, &mut actions_a);
@@ -776,6 +899,10 @@ fn simulate_pair(join: bool, jitter: (u64, u64), seed: u64) -> PairResult {
                 &mut queue,
             );
         }
+        result.peak_round_frames =
+            result.peak_round_frames.max(result.frames - frames_before);
+        result.peak_round_bytes =
+            result.peak_round_bytes.max(result.bytes - bytes_before);
         if candidate[0].is_some() && candidate[1].is_some() {
             result.first_send_max = if join {
                 first_send[1].unwrap() - start
@@ -784,6 +911,8 @@ fn simulate_pair(join: bool, jitter: (u64, u64), seed: u64) -> PairResult {
             };
             result.candidate_max = candidate[0].unwrap().max(candidate[1].unwrap()) - start;
             result.mutual = next - start;
+            result.suppressed =
+                a.counters().replies_suppressed + b.counters().replies_suppressed;
             return result;
         }
     }
@@ -797,7 +926,9 @@ fn pct(values: &mut [u64], p: usize) -> u64 {
 
 #[test]
 fn v1_jitter_comparison_simulation() {
-    for (label, jitter) in [("0_14", (0, 14)), ("5_20", (5, 20))] {
+    // The ratified provisional default (0-20) first; the previously measured
+    // 0-14 and 5-20 variants remain comparative evidence.
+    for (label, jitter) in [("0_20", (0, 20)), ("0_14", (0, 14)), ("5_20", (5, 20))] {
         for join in [false, true] {
             let mut first_send = Vec::new();
             let mut candidate = Vec::new();
@@ -805,6 +936,9 @@ fn v1_jitter_comparison_simulation() {
             let mut frames = Vec::new();
             let mut bytes = Vec::new();
             let mut requests = Vec::new();
+            let mut suppressed = Vec::new();
+            let mut peak_frames = Vec::new();
+            let mut peak_bytes = Vec::new();
             for seed in 0..1_000 {
                 let result = simulate_pair(join, jitter, seed);
                 first_send.push(result.first_send_max);
@@ -813,6 +947,9 @@ fn v1_jitter_comparison_simulation() {
                 frames.push(result.frames);
                 bytes.push(result.bytes);
                 requests.push(result.requests);
+                suppressed.push(result.suppressed);
+                peak_frames.push(result.peak_round_frames);
+                peak_bytes.push(result.peak_round_bytes);
             }
             let scenario = if join {
                 "join_established"
@@ -820,7 +957,7 @@ fn v1_jitter_comparison_simulation() {
                 "cold_start"
             };
             println!(
-                "V1_JITTER scenario={scenario} variant={label} first_send_p50={} first_send_p95={} first_send_p99={} candidate_p50={} candidate_p95={} candidate_p99={} mutual_p50={} mutual_p95={} mutual_p99={} frames_mean={:.2} bytes_mean={:.1} requests_mean={:.2}",
+                "V1_JITTER scenario={scenario} variant={label} first_send_p50={} first_send_p95={} first_send_p99={} candidate_p50={} candidate_p95={} candidate_p99={} mutual_p50={} mutual_p95={} mutual_p99={} frames_mean={:.2} bytes_mean={:.1} requests_mean={:.2} suppressed_mean={:.2} peak_round_frames_max={} peak_round_bytes_max={}",
                 pct(&mut first_send.clone(), 50),
                 pct(&mut first_send.clone(), 95),
                 pct(&mut first_send.clone(), 99),
@@ -833,6 +970,9 @@ fn v1_jitter_comparison_simulation() {
                 frames.iter().sum::<u64>() as f64 / frames.len() as f64,
                 bytes.iter().sum::<u64>() as f64 / bytes.len() as f64,
                 requests.iter().sum::<u64>() as f64 / requests.len() as f64,
+                suppressed.iter().sum::<u64>() as f64 / suppressed.len() as f64,
+                peak_frames.iter().max().unwrap(),
+                peak_bytes.iter().max().unwrap(),
             );
             assert!(pct(&mut first_send.clone(), 95) <= 20);
             assert!(pct(&mut candidate.clone(), 95) <= 75);

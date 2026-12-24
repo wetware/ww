@@ -85,12 +85,20 @@ impl V1Recorder {
     }
 }
 
+#[derive(Default)]
+struct SubmitHold {
+    armed: Cell<bool>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 struct V1Sink {
     generation: u64,
     local: Ipv4Addr,
     port: DatagramPort,
     recorder: Rc<V1Recorder>,
     revoked: Rc<Cell<bool>>,
+    hold: Rc<SubmitHold>,
 }
 
 impl survey_sink::Server for V1Sink {
@@ -99,6 +107,12 @@ impl survey_sink::Server for V1Sink {
         params: survey_sink::SubmitParams,
         _: survey_sink::SubmitResults,
     ) -> capnp::Result<()> {
+        // Test-only suspension point: hold one submission in flight so a
+        // retirement can land while it is suspended.
+        if self.hold.armed.replace(false) {
+            self.hold.entered.notify_one();
+            self.hold.release.notified().await;
+        }
         if self.revoked.get() {
             return Err(enforcement::revoked_error("fixture sink revoked"));
         }
@@ -159,6 +173,7 @@ struct V1Link {
     sink_revoked: Rc<Cell<bool>>,
     recorder: Rc<V1Recorder>,
     listen_suffixes: Vec<Vec<u8>>,
+    hold: Rc<SubmitHold>,
     _sink: Rc<V1Sink>,
 }
 
@@ -177,12 +192,14 @@ impl V1Link {
         let (topic_client, topic_revoker) = owner.combined();
         let recorder = V1Recorder::new(record_limit);
         let sink_revoked = Rc::new(Cell::new(false));
+        let hold = Rc::new(SubmitHold::default());
         let sink = Rc::new(V1Sink {
             generation,
             local,
             port: port.clone(),
             recorder: recorder.clone(),
             revoked: sink_revoked.clone(),
+            hold: hold.clone(),
         });
         let sink_client: survey_sink::Client = capnp_rpc::new_client_from_rc(sink.clone());
         Ok(Self {
@@ -196,6 +213,7 @@ impl V1Link {
             sink_revoked,
             recorder,
             listen_suffixes,
+            hold,
             _sink: sink,
         })
     }
@@ -233,6 +251,21 @@ impl V1Link {
         self.sink_revoked.set(true);
     }
 
+    /// Suspend the next submission at the sink boundary.
+    fn arm_submit_hold(&self) {
+        self.hold.armed.set(true);
+    }
+
+    /// Wait until the held submission has entered the suspension point.
+    async fn wait_submit_held(&self) {
+        self.hold.entered.notified().await;
+    }
+
+    /// Release the held submission.
+    fn release_submit_hold(&self) {
+        self.hold.release.notify_one();
+    }
+
     async fn shutdown(self) {
         self.owner.shutdown().await;
     }
@@ -251,6 +284,7 @@ struct InterfacesState {
     sender: watch::Sender<u64>,
     entries: RefCell<Vec<InterfaceGrant>>,
     pending: Cell<bool>,
+    fail_next_wake: Cell<bool>,
 }
 
 impl InterfacesState {
@@ -261,6 +295,7 @@ impl InterfacesState {
             sender,
             entries: RefCell::new(entries),
             pending: Cell::new(false),
+            fail_next_wake: Cell::new(false),
         })
     }
 
@@ -273,6 +308,11 @@ impl InterfacesState {
         *self.entries.borrow_mut() = entries;
         self.revision.set(next);
         self.sender.send_replace(next);
+    }
+
+    /// Fail the next pending watch wake once with a transient Overloaded.
+    fn arm_watch_failure(&self) {
+        self.fail_next_wake.set(true);
     }
 }
 
@@ -296,6 +336,9 @@ impl interfaces::Server for InterfacesState {
             rx.wait_for(|revision| *revision > after)
                 .await
                 .map_err(|_| capnp::Error::disconnected("interfaces view closed".into()))?;
+            if self.fail_next_wake.replace(false) {
+                return Err(capnp::Error::overloaded("transient watch failure".into()));
+            }
         }
         let revision = self.revision.get();
         let entries = self.entries.borrow().clone();
@@ -1326,7 +1369,7 @@ fn percentile(values: &mut [u64], p: usize) -> u64 {
 async fn v1_p3_scheduler_timing_measurement() {
     check(async |executor| {
         let epoch = EpochGuard::fixed(Epoch::zero());
-        for (label, jitter) in [("0_14", (0, 14)), ("5_20", (5, 20))] {
+        for (label, jitter) in [("0_20", (0, 20)), ("0_14", (0, 14)), ("5_20", (5, 20))] {
             let link = V1Link::new(
                 epoch.clone(),
                 1,
@@ -1385,6 +1428,401 @@ async fn v1_p3_scheduler_timing_measurement() {
             harness.exit().await?;
             link.shutdown().await;
         }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_transient_watch_failure_does_not_kill_the_cell() {
+    check(async |executor| {
+        let epoch = EpochGuard::fixed(Epoch::zero());
+        let link = V1Link::new(
+            epoch.clone(),
+            1,
+            Ipv4Addr::new(192, 0, 2, 1),
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 44), 49_001),
+            vec![tcp_suffix(2025)],
+            16,
+            16,
+        )?;
+        let mut harness = launch_cell(
+            &executor,
+            &epoch,
+            config(99, 7),
+            vec![link.grant()],
+            true,
+            true,
+            true,
+        )
+        .await?;
+        harness.advance(20).await?;
+        assert_eq!(link.drain_packets().len(), 1);
+
+        // The next watch wake fails once with a transient Overloaded.
+        harness.interfaces.arm_watch_failure();
+        harness
+            .set_interfaces(vec![link
+                .grant_with_suffixes(vec![tcp_suffix(2025), quic_v1_suffix(2026)])])
+            .await?;
+
+        // The Cell re-armed from the last known revision, applied the update
+        // without losing it, and kept its single subscription.
+        let metrics = harness.report_metrics().await?;
+        assert_eq!(metrics.subscriptions_started, 1);
+        assert_eq!(metrics.subscriptions_cancelled, 0);
+        let request = wire(&Packet {
+            request: true,
+            distance: 32,
+            origin: 0xBBBB_0001,
+            advertisement: None,
+        })?;
+        harness.inject(&link, &request, link.source).await?;
+        harness.advance(40).await?;
+        let replies = link.drain_packets();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0].advertisement.as_ref().unwrap().transports,
+            vec![tcp_suffix(2025), quic_v1_suffix(2026)]
+        );
+        harness.exit().await?;
+        link.shutdown().await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_epoch_retirement_rejects_suspended_nomination_and_preserves_admissions() {
+    check(async |executor| {
+        let (epochs, receiver) = watch::channel(Epoch::zero());
+        let epoch = EpochGuard {
+            issued_seq: 0,
+            receiver,
+        };
+        let link = V1Link::new(
+            epoch.clone(),
+            1,
+            Ipv4Addr::new(192, 0, 2, 1),
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 44), 49_001),
+            vec![tcp_suffix(2025)],
+            16,
+            16,
+        )?;
+        let mut cfg = config(99, 15);
+        cfg.timing.startup_jitter_min_ms = 0;
+        cfg.timing.startup_jitter_max_ms = 0;
+        cfg.timing.refresh_min_ms = 15_000;
+        cfg.timing.refresh_max_ms = 15_000;
+        cfg.timing.retry_offsets_ms = vec![];
+        let mut harness = launch_cell(
+            &executor,
+            &epoch,
+            cfg,
+            vec![link.grant()],
+            false,
+            true,
+            true,
+        )
+        .await?;
+        harness.advance(0).await?;
+        // The startup combined request is admitted before retirement.
+        assert_eq!(link.drain_packets().len(), 1);
+
+        // A completed admission stays final.
+        let first = wire(&advertisement_packet(2, 0x7777_0002, vec![tcp_suffix(4040)]))?;
+        harness.inject(&link, &first, link.source).await?;
+        assert_eq!(link.recorder.len(), 1);
+
+        // Suspend the next nomination at the sink boundary, then retire the
+        // epoch while the submission is suspended.
+        link.arm_submit_hold();
+        let second = wire(&advertisement_packet(3, 0x7777_0003, vec![tcp_suffix(4040)]))?;
+        link.observe(&second, link.source).await?;
+        link.wait_submit_held().await;
+        epochs.send_modify(|epoch| epoch.seq += 1);
+        link.release_submit_hold();
+
+        // The settled submission is rejected by the retired scope; the Cell
+        // keeps receiving and does not retry.
+        harness.wait_progress(harness.progress_len() + 1).await;
+        let metrics = harness.report_metrics().await?;
+        assert_eq!(metrics.sink_revoked, 1);
+        assert_eq!(metrics.sink_attempted, 2);
+        assert_eq!(metrics.sink_admitted, 1);
+        {
+            let records = link.recorder.records.borrow();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].peer_id, peer_id(2));
+            assert_eq!(records[0].generation, 1);
+        }
+        assert!(metrics.inbound_valid >= 2);
+        harness.exit().await?;
+        link.shutdown().await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_snapshot_replacement_with_fresh_generation_cancels_old_and_adopts_new() {
+    check(async |executor| {
+        let epoch = EpochGuard::fixed(Epoch::zero());
+        let link_a = V1Link::new(
+            epoch.clone(),
+            1,
+            Ipv4Addr::new(192, 0, 2, 1),
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 44), 49_001),
+            vec![tcp_suffix(2025)],
+            16,
+            16,
+        )?;
+        let link_c = V1Link::new(
+            epoch.clone(),
+            3,
+            Ipv4Addr::new(192, 0, 2, 1),
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 46), 49_003),
+            vec![quic_v1_suffix(3030)],
+            16,
+            16,
+        )?;
+        let mut harness = launch_cell(
+            &executor,
+            &epoch,
+            config(99, 7),
+            vec![link_a.grant()],
+            true,
+            true,
+            true,
+        )
+        .await?;
+        harness.advance(20).await?;
+        assert_eq!(link_a.drain_packets().len(), 1);
+
+        // Replacement = remove the old generation and add a fresh generation
+        // with fresh capabilities in one revision (the publish(Some(k))
+        // shape). The Cell cancels the old subscription and adopts the new
+        // generation without a restart.
+        harness.set_interfaces(vec![link_c.grant()]).await?;
+        let metrics = harness.report_metrics().await?;
+        assert_eq!(metrics.subscriptions_cancelled, 1);
+        assert_eq!(metrics.subscriptions_started, 2);
+
+        // The old generation's inbound is dead: its subscription was
+        // cancelled, so nominations never reach the Cell again.
+        let remote_a =
+            wire(&advertisement_packet(2, 0x8888_0002, vec![tcp_suffix(4040)]))?;
+        let _ = link_a.observe(&remote_a, link_a.source).await;
+        tokio::task::yield_now().await;
+        assert_eq!(link_a.recorder.len(), 0);
+
+        // The fresh generation adopts nominations without a Cell restart.
+        let remote_c =
+            wire(&advertisement_packet(4, 0x8888_0004, vec![tcp_suffix(5050)]))?;
+        harness.inject(&link_c, &remote_c, link_c.source).await?;
+        {
+            let records = link_c.recorder.records.borrow();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].generation, 3);
+            assert_eq!(records[0].peer_id, peer_id(4));
+            assert_eq!(records[0].transport, FixtureTransport::Tcp);
+            assert_eq!(
+                records[0].destination,
+                SocketAddr::new(IpAddr::V4(*link_c.source.ip()), 5050)
+            );
+        }
+        harness.exit().await?;
+        assert_eq!(
+            harness
+                .control
+                .measurement
+                .borrow()
+                .unwrap()
+                .subscriptions_cancelled,
+            2
+        );
+        link_a.shutdown().await;
+        link_c.shutdown().await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_invalid_listen_suffix_is_isolated_without_killing_the_cell() {
+    check(async |executor| {
+        let epoch = EpochGuard::fixed(Epoch::zero());
+        let link_a = V1Link::new(
+            epoch.clone(),
+            1,
+            Ipv4Addr::new(192, 0, 2, 1),
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 44), 49_001),
+            vec![tcp_suffix(2025)],
+            16,
+            16,
+        )?;
+        let link_b = V1Link::new(
+            epoch.clone(),
+            2,
+            Ipv4Addr::new(192, 0, 2, 1),
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 45), 49_002),
+            vec![tcp_suffix(2025)],
+            16,
+            16,
+        )?;
+        let mut harness = launch_cell(
+            &executor,
+            &epoch,
+            config(99, 7),
+            vec![link_a.grant()],
+            true,
+            true,
+            true,
+        )
+        .await?;
+        harness.advance(20).await?;
+        let _ = link_a.drain_packets();
+
+        // A fresh generation with an invalid suffix (zero port) is dropped
+        // before subscribing: no subscription churn and no Cell death.
+        let invalid = link_b.grant_with_suffixes(vec![vec![0x06, 0x00, 0x00]]);
+        harness
+            .set_interfaces(vec![link_a.grant(), invalid])
+            .await?;
+        let metrics = harness.report_metrics().await?;
+        assert_eq!(metrics.subscriptions_started, 1);
+        assert_eq!(metrics.subscriptions_cancelled, 0);
+
+        // The healthy interface keeps serving replies with its suffixes.
+        let request = wire(&Packet {
+            request: true,
+            distance: 32,
+            origin: 0x9999_0001,
+            advertisement: None,
+        })?;
+        harness.inject(&link_a, &request, link_a.source).await?;
+        harness.advance(40).await?;
+        let replies = link_a.drain_packets();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0].advertisement.as_ref().unwrap().transports,
+            vec![tcp_suffix(2025)]
+        );
+
+        // An invalid listener-only update preserves the previous suffixes.
+        harness
+            .set_interfaces(vec![link_a
+                .grant_with_suffixes(vec![vec![0x06, 0x00, 0x00]])])
+            .await?;
+        harness.inject(&link_a, &request, link_a.source).await?;
+        harness.advance(40).await?;
+        let replies = link_a.drain_packets();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0].advertisement.as_ref().unwrap().transports,
+            vec![tcp_suffix(2025)]
+        );
+
+        // A later valid update for the same generation applies.
+        harness
+            .set_interfaces(vec![link_a
+                .grant_with_suffixes(vec![quic_v1_suffix(2026)])])
+            .await?;
+        harness.inject(&link_a, &request, link_a.source).await?;
+        harness.advance(40).await?;
+        let replies = link_a.drain_packets();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0].advertisement.as_ref().unwrap().transports,
+            vec![quic_v1_suffix(2026)]
+        );
+        harness.exit().await?;
+        link_a.shutdown().await;
+        link_b.shutdown().await;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v1_retirement_under_load_drops_pending_work_and_preserves_peer() {
+    check(async |executor| {
+        let epoch = EpochGuard::fixed(Epoch::zero());
+        let link_a = V1Link::new(
+            epoch.clone(),
+            1,
+            Ipv4Addr::new(192, 0, 2, 1),
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 44), 49_001),
+            vec![tcp_suffix(2025)],
+            16,
+            16,
+        )?;
+        let link_b = V1Link::new(
+            epoch.clone(),
+            2,
+            Ipv4Addr::new(192, 0, 2, 1),
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 45), 49_002),
+            vec![quic_v1_suffix(2026)],
+            16,
+            16,
+        )?;
+        let mut cfg = config(99, 7);
+        cfg.timing.refresh_min_ms = 15_000;
+        cfg.timing.refresh_max_ms = 15_000;
+        let mut harness = launch_cell(
+            &executor,
+            &epoch,
+            cfg,
+            vec![link_a.grant(), link_b.grant()],
+            false,
+            true,
+            true,
+        )
+        .await?;
+        harness.advance(20).await?;
+        // Active startup solicitations on both interfaces.
+        assert_eq!(link_a.drain_packets().len(), 1);
+        assert_eq!(link_b.drain_packets().len(), 1);
+
+        // Load on A: a pending reply and an admitted nomination.
+        let request = wire(&Packet {
+            request: true,
+            distance: 32,
+            origin: 0xAAAA_0001,
+            advertisement: None,
+        })?;
+        harness.inject(&link_a, &request, link_a.source).await?;
+        let ad = wire(&advertisement_packet(2, 0xAAAA_0002, vec![tcp_suffix(4040)]))?;
+        harness.inject(&link_a, &ad, link_a.source).await?;
+        assert_eq!(link_a.recorder.len(), 1);
+
+        // Retire A under load: the pending reply and retry sequence are
+        // dropped with the generation; B is untouched.
+        harness.set_interfaces(vec![link_b.grant()]).await?;
+        let metrics = harness.report_metrics().await?;
+        assert_eq!(metrics.subscriptions_cancelled, 1);
+
+        // Past the reply deadline and the first retry offset: A is silent.
+        harness.advance(60).await?;
+        assert!(link_a.drain_packets().is_empty());
+        assert!(link_b.drain_packets().is_empty());
+
+        // B keeps its own schedule: its retry plus the reply to a new
+        // request (a zero-delay reply may land during injection).
+        harness.inject(&link_b, &request, link_b.source).await?;
+        let mut packets = link_b.drain_packets();
+        harness.advance(40).await?;
+        packets.extend(link_b.drain_packets());
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets.iter().filter(|p| p.request).count(), 1);
+        let reply = packets.iter().find(|p| !p.request).unwrap();
+        assert_eq!(
+            reply.advertisement.as_ref().unwrap().transports,
+            vec![quic_v1_suffix(2026)]
+        );
+        harness.exit().await?;
+        link_a.shutdown().await;
+        link_b.shutdown().await;
         Ok(())
     })
     .await;
