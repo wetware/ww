@@ -7,7 +7,9 @@ use crate::types::{JoinSource, Planning};
 use Scalar::{Unit as U, I32 as I};
 
 mod arithmetic;
+pub(super) mod branching;
 mod pairs;
+pub(super) mod pipe;
 pub(super) mod strings;
 
 const PLANNERS: [Planning; 2] = [Planning::Guarded, Planning::Full];
@@ -38,6 +40,19 @@ enum Event {
     Call(crate::Span, usize, usize),
     BeginRhs(crate::Span),
     Arithmetic(ArithmeticOperator, crate::Span, crate::Span),
+    CompareLeft(crate::Span, Scalar),
+    Compare(crate::Span, crate::Comparison, Scalar),
+    IfBegin(crate::Span, ValueKind),
+    IfElse(crate::Span, ValueKind),
+    IfEnd(crate::Span, ValueKind),
+    ShortCircuitBegin(crate::Span, crate::ShortCircuitOperator),
+    ShortCircuitValue(crate::Span, bool),
+    ShortCircuitElse(crate::Span),
+    ShortCircuitEnd(crate::Span),
+    PipeSuspend(crate::Span, ValueKind),
+    PipeCall(crate::Span, usize, ValueKind, ValueKind),
+    PipeCallbackBegin(crate::Span, ValueKind, ValueKind),
+    PipeCallbackEnd(crate::Span, ValueKind),
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -97,6 +112,48 @@ fn events(plan: &Plan<'_>) -> Vec<Event> {
             Action::BeginRhs(step) => Event::BeginRhs(step.operator_span.clone()),
             Action::Arithmetic(step) => {
                 Event::Arithmetic(step.operator, step.operator_span.clone(), step.span.clone())
+            }
+            Action::CompareLeft(node, kind) => Event::CompareLeft(node.span.clone(), kind),
+            Action::Compare(node, kind) => {
+                let Op::Compare { comparison, .. } = node.op else {
+                    panic!()
+                };
+                Event::Compare(node.span.clone(), comparison, kind)
+            }
+            Action::If(IfAction::Begin(node, kind)) => Event::IfBegin(node.span.clone(), kind),
+            Action::If(IfAction::Else(node, kind)) => Event::IfElse(node.span.clone(), kind),
+            Action::If(IfAction::End(node, kind)) => Event::IfEnd(node.span.clone(), kind),
+            Action::ShortCircuit(ShortCircuitAction::Begin(node)) => {
+                let Op::ShortCircuit { operator, .. } = node.op else {
+                    panic!()
+                };
+                Event::ShortCircuitBegin(node.span.clone(), operator)
+            }
+            Action::ShortCircuit(ShortCircuitAction::Value(node, value)) => {
+                Event::ShortCircuitValue(node.span.clone(), value)
+            }
+            Action::ShortCircuit(ShortCircuitAction::Else(node)) => {
+                Event::ShortCircuitElse(node.span.clone())
+            }
+            Action::ShortCircuit(ShortCircuitAction::End(node)) => {
+                Event::ShortCircuitEnd(node.span.clone())
+            }
+            Action::PipeSuspend { stage, input } => Event::PipeSuspend(stage.span.clone(), input),
+            Action::PipeCall {
+                stage,
+                target,
+                input,
+                result,
+                ..
+            } => Event::PipeCall(stage.span.clone(), target, input, result),
+            Action::PipeCallbackBegin {
+                stage,
+                input,
+                result,
+                ..
+            } => Event::PipeCallbackBegin(stage.span.clone(), input, result),
+            Action::PipeCallbackEnd { stage, result } => {
+                Event::PipeCallbackEnd(stage.span.clone(), result)
             }
             Action::Call {
                 site,
@@ -248,6 +305,7 @@ fn execute(
                 let v = match node.op {
                     Op::Unit => Datum::Scalar(None),
                     Op::Integer(i) => Datum::Scalar(Some(i)),
+                    Op::Bool(_) => panic!("boolean in shallow fixture"),
                     Op::Reference(r) => values.iter().find(|(id, _)| *id == r.binding).unwrap().1,
                     _ => panic!(),
                 };
@@ -271,6 +329,14 @@ fn execute(
                     values.push((def.binding, v));
                 }
             }
+            Action::CompareLeft(..)
+            | Action::Compare(..)
+            | Action::If(_)
+            | Action::ShortCircuit(_) => panic!("branch in shallow fixture"),
+            Action::PipeSuspend { .. }
+            | Action::PipeCall { .. }
+            | Action::PipeCallbackBegin { .. }
+            | Action::PipeCallbackEnd { .. } => panic!("pipe in shallow fixture"),
             Action::Call { target, .. } => {
                 let arg = top.take().unwrap().scalar();
                 if interrupt == Some(i) {

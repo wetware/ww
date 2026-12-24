@@ -15,10 +15,23 @@ const PAIR: &str = "let mark x = x let main () =
 
 // Compare the original occurrences, including the exact borrowed call node.
 // Use no heap storage inside the allocation trial.
+fn same_if(a: IfAction<'_>, b: IfAction<'_>) -> bool {
+    use std::ptr::eq;
+    use IfAction::*;
+    match (a, b) {
+        (Begin(x, k), Begin(y, l)) | (Else(x, k), Else(y, l)) | (End(x, k), End(y, l)) => {
+            eq(x, y) && k == l
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn same_plan(a: &Plan<'_>, b: &Plan<'_>) {
     use std::ptr::eq;
     assert!(eq(a.program, b.program));
     assert_eq!(a.text_calls, b.text_calls);
+    assert_eq!(a.branching, b.branching);
+    assert_eq!(a.pipeline, b.pipeline);
     assert_eq!((&a.init, a.entry), (&b.init, b.entry));
     assert_eq!(a.bodies.len(), b.bodies.len());
     for (x, y) in a.bodies.iter().zip(&b.bodies) {
@@ -36,6 +49,54 @@ pub(super) fn same_plan(a: &Plan<'_>, b: &Plan<'_>) {
             (SaveLeft(n), SaveLeft(m)) => eq(n, m),
             (FinishPair(n, s), FinishPair(m, t)) => eq(n, m) && s == t,
             (BeginRhs(s), BeginRhs(t)) | (Arithmetic(s), Arithmetic(t)) => eq(s, t),
+            (CompareLeft(s, k), CompareLeft(t, l)) | (Compare(s, k), Compare(t, l)) => {
+                eq(s, t) && k == l
+            }
+            (If(x), If(y)) => same_if(x, y),
+            (PipeSuspend { stage: s, input: a }, PipeSuspend { stage: t, input: b }) =>
+                eq(s, t) && a == b,
+            (
+                PipeCall {
+                    stage: s,
+                    instance: i,
+                    target: k,
+                    input: a,
+                    result: b,
+                },
+                PipeCall {
+                    stage: t,
+                    instance: j,
+                    target: l,
+                    input: c,
+                    result: d,
+                },
+            ) => eq(s, t) && eq(i, j) && k == l && a == c && b == d,
+            (
+                PipeCallbackBegin {
+                    stage: s,
+                    callback: c,
+                    formal: f,
+                    input: a,
+                    result: b,
+                },
+                PipeCallbackBegin {
+                    stage: t,
+                    callback: d,
+                    formal: g,
+                    input: e,
+                    result: h,
+                },
+            ) => eq(s, t) && eq(c, d) && f == g && a == e && b == h,
+            (
+                PipeCallbackEnd {
+                    stage: s,
+                    result: a,
+                },
+                PipeCallbackEnd {
+                    stage: t,
+                    result: b,
+                },
+            ) => eq(s, t) && a == b,
             (
                 Call {
                     site,
@@ -85,6 +146,8 @@ fn every_cutoff_and_failed_allocation_permits_exact_retry() {
         ORDER,
         ARITHMETIC,
         PAIR,
+        tests::branching::BRANCHING,
+        tests::pipe::PIPE,
         &tests::doubling(12),
     ] {
         for planner in PLANNERS {
@@ -518,6 +581,8 @@ fn sparse_signature_index_distinguishes_both_axes_and_reuses_leaves() {
         bindings: vec![Binding::Vacant; def.binding.index as usize + 1],
         forks: Vec::new(),
         text_calls: false,
+        branching: false,
+        pipeline: false,
         tasks: Vec::new(),
         ops: Vec::new(),
         bodies: Vec::new(),
@@ -528,7 +593,7 @@ fn sparse_signature_index_distinguishes_both_axes_and_reuses_leaves() {
     };
     b.bindings[def.binding.index as usize] = Binding::Function(def, Target::Vacant);
     let mut oracle = Vec::new();
-    let kinds = [Scalar::Unit, Scalar::I32, Scalar::Text];
+    let kinds = [Scalar::Unit, Scalar::I32, Scalar::Text, Scalar::Bool];
     for argument in kinds {
         for result in kinds {
             let key = Key {
@@ -548,5 +613,138 @@ fn sparse_signature_index_distinguishes_both_axes_and_reuses_leaves() {
             assert_eq!(b.budget.usage.requested, requested);
             assert_eq!(b.bodies.len(), oracle.len());
         }
+    }
+}
+
+#[test]
+fn branching_plans_report_exact_limits_and_retry() {
+    for planner in PLANNERS {
+        let mut work = u32::MAX;
+        let analysis =
+            analyze_with_planning(tests::branching::BRANCHING, 1, &mut work, planner).unwrap();
+        let ir = Program::build(&analysis, &mut work).unwrap();
+        let expected = Plan::build(&ir, &mut work, Limits::default()).unwrap();
+        let operations = expected.ops.len();
+        let bodies = expected.bodies.len();
+        let pending = expected.usage.peak_pending;
+        let calls = expected.usage.calls;
+        let bytes = expected.usage.requested;
+        let exact = Limits {
+            bodies,
+            pending,
+            operations,
+            calls,
+            bytes,
+        };
+        for (limits, failure) in [
+            (
+                Limits {
+                    operations: operations - 1,
+                    ..exact
+                },
+                Failure::OperationLimit,
+            ),
+            (
+                Limits {
+                    bodies: bodies - 1,
+                    ..exact
+                },
+                Failure::BodyLimit,
+            ),
+            (
+                Limits {
+                    pending: pending - 1,
+                    ..exact
+                },
+                Failure::PendingLimit,
+            ),
+            (
+                Limits {
+                    calls: calls - 1,
+                    ..exact
+                },
+                Failure::CallLimit,
+            ),
+            (
+                Limits {
+                    bytes: bytes - 1,
+                    ..exact
+                },
+                Failure::StorageLimit,
+            ),
+        ] {
+            assert_eq!(
+                Plan::build(&ir, &mut 1_000_000, limits).err(),
+                Some(failure)
+            );
+        }
+        let retry = Plan::build(&ir, &mut 1_000_000, exact).unwrap();
+        same_plan(&expected, &retry);
+    }
+}
+
+#[test]
+fn pipeline_plans_report_exact_limits_and_retry() {
+    for planner in PLANNERS {
+        let mut work = u32::MAX;
+        let analysis = analyze_with_planning(tests::pipe::PIPE, 1, &mut work, planner).unwrap();
+        let ir = Program::build(&analysis, &mut work).unwrap();
+        let expected = Plan::build(&ir, &mut work, Limits::default()).unwrap();
+        let operations = expected.ops.len();
+        let bodies = expected.bodies.len();
+        let pending = expected.usage.peak_pending;
+        let calls = expected.usage.calls;
+        let bytes = expected.usage.requested;
+        let exact = Limits {
+            bodies,
+            pending,
+            operations,
+            calls,
+            bytes,
+        };
+        for (limits, failure) in [
+            (
+                Limits {
+                    operations: operations - 1,
+                    ..exact
+                },
+                Failure::OperationLimit,
+            ),
+            (
+                Limits {
+                    bodies: bodies - 1,
+                    ..exact
+                },
+                Failure::BodyLimit,
+            ),
+            (
+                Limits {
+                    pending: pending - 1,
+                    ..exact
+                },
+                Failure::PendingLimit,
+            ),
+            (
+                Limits {
+                    calls: calls - 1,
+                    ..exact
+                },
+                Failure::CallLimit,
+            ),
+            (
+                Limits {
+                    bytes: bytes - 1,
+                    ..exact
+                },
+                Failure::StorageLimit,
+            ),
+        ] {
+            assert_eq!(
+                Plan::build(&ir, &mut 1_000_000, limits).err(),
+                Some(failure)
+            );
+        }
+        let retry = Plan::build(&ir, &mut 1_000_000, exact).unwrap();
+        same_plan(&expected, &retry);
     }
 }

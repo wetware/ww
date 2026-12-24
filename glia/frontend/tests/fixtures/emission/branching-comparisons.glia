@@ -1,0 +1,11 @@
+let main () =
+    let _ = if -2147483648 < 0 then perform IO::write_string "a" else perform IO::write_string "!" in
+    let _ = if 2147483647 > 0 then perform IO::write_string "b" else perform IO::write_string "!" in
+    let _ = if 1 <= 1 then perform IO::write_string "c" else perform IO::write_string "!" in
+    let _ = if 2 >= 1 then perform IO::write_string "d" else perform IO::write_string "!" in
+    let _ = if 1 == 1 then perform IO::write_string "e" else perform IO::write_string "!" in
+    let _ = if 1 != 2 then perform IO::write_string "f" else perform IO::write_string "!" in
+    let _ = if "é" == "é" then perform IO::write_string "g" else perform IO::write_string "!" in
+    let _ = if "é" != "é" then perform IO::write_string "h" else perform IO::write_string "!" in
+    let _ = if "" == "" then perform IO::write_string "i" else perform IO::write_string "!" in
+    if "λ" == "λ" then perform IO::write_string "j\n" else perform IO::write_string "!\n"
