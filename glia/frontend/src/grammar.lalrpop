@@ -1,4 +1,4 @@
-use crate::{Binder, Comparison, Identifier, Operator, Parameter, Span, Spanned};
+use crate::{Binder, Comparison, Identifier, Operator, Parameter, ShortCircuitOperator, Span, Spanned};
 use crate::parser::{self, Failure, Parsed, Token};
 use crate::syntax::arena::{Arena, Def, DefId, ExprId, MapField, NameId, Node, Root};
 
@@ -41,6 +41,9 @@ extern {
         "*" => Token::Symbol("*"),
         "->" => Token::Symbol("->"),
         "::" => Token::Symbol("::"),
+        "|" => Token::Symbol("|"),
+        "&&" => Token::Symbol("&&"),
+        "||" => Token::Symbol("||"),
         "_" => Token::Symbol("_"),
     }
 }
@@ -83,6 +86,19 @@ Expr: ExprId = {
         arena.push(l..arena[body].span.end, Node::Func(params, body)).map_err(Into::into),
     <l:@L> "if" <c:Expr> "then" <t:Expr> "else" <f:Expr> =>?
         arena.push(l..arena[f].span.end, Node::If(c, t, f)).map_err(Into::into),
+    <x:Or> <rest:List<(Pipe Or)>> =>?
+        parser::pipeline(arena, x, rest).map_err(Into::into),
+};
+Pipe: Span = <l:@L> "|" <r:@R> => l..r;
+Or: ExprId = <x:And> <rest:List<(OrOp And)>> =>?
+    parser::short_circuit(arena, x, rest).map_err(Into::into);
+OrOp: Spanned<ShortCircuitOperator> =
+    <l:@L> "||" <r:@R> => Spanned { span: l..r, value: ShortCircuitOperator::Or };
+And: ExprId = <x:CompareExpr> <rest:List<(AndOp CompareExpr)>> =>?
+    parser::short_circuit(arena, x, rest).map_err(Into::into);
+AndOp: Spanned<ShortCircuitOperator> =
+    <l:@L> "&&" <r:@R> => Spanned { span: l..r, value: ShortCircuitOperator::And };
+CompareExpr: ExprId = {
     Sum,
     <x:Sum> <at:@L> <op:Compare> <y:Sum> =>?
         arena.push(arena[x].span.start..arena[y].span.end, Node::Compare(x, op, at, y)).map_err(Into::into),

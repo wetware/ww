@@ -4,7 +4,7 @@ use glia_frontend::{
     analysis::{
         analyze, analyze_with_ordinary, analyze_with_planning, analyze_with_prelude,
         analyze_with_prelude_and_planning, analyze_with_projections, analyze_with_retention,
-        Analysis, Failure, Prelude, Retention,
+        Analysis, Failure, PipeOperand, Prelude, Retention,
     },
     types::{Graph, Planning, RowExpr, SchemeStats, Shape, Ty},
     Expression,
@@ -98,6 +98,64 @@ pub fn run(src: &str, mode: u8) -> Sample {
     let verdict = match result {
         Ok(analysis) => {
             let verdict = match case {
+                Some("short") => {
+                    let graph = analysis.graph();
+                    let main = analysis.file().definitions().next_back().unwrap().body;
+                    let Expression::Let(local, _) = main.kind() else {
+                        panic!()
+                    };
+                    let Expression::Pipe(first, links) = local.body.kind() else {
+                        panic!()
+                    };
+                    assert!(matches!(first.kind(), Expression::ShortCircuit(..)));
+                    assert_eq!(links.len(), 1);
+                    let step = analysis.pipe(local.body).unwrap().next().unwrap();
+                    assert_eq!(
+                        step.application.argument,
+                        analysis.fact(first).unwrap().judgment
+                    );
+                    assert_eq!(
+                        graph
+                            .resolve(step.application.result.ty, &mut work)
+                            .unwrap()
+                            .1,
+                        Shape::I32
+                    );
+                    "checked"
+                }
+                Some("pipe") => {
+                    let graph = analysis.graph();
+                    let run = analysis
+                        .definitions()
+                        .find(|(d, _)| d.binder.value.as_deref() == Some("run"))
+                        .unwrap()
+                        .0;
+                    let Expression::Pipe(first, links) = run.body.kind() else {
+                        panic!()
+                    };
+                    assert_eq!(links.len(), 2);
+                    let mut steps = analysis.pipe(run.body).unwrap();
+                    assert_eq!(steps.len(), 2);
+                    let first_step = steps.next().unwrap();
+                    assert!(matches!(
+                        first_step.input,
+                        PipeOperand::Expression(input) if input.span() == first.span()
+                    ));
+                    let second = steps.next().unwrap();
+                    assert_eq!(second.application.argument, first_step.application.result);
+                    assert_eq!(
+                        second.application.result,
+                        analysis.fact(run.body).unwrap().judgment
+                    );
+                    assert_eq!(
+                        graph
+                            .resolve(second.application.result.ty, &mut work)
+                            .unwrap()
+                            .1,
+                        Shape::I32
+                    );
+                    "checked"
+                }
                 Some("map") => {
                     let graph = analysis.graph();
                     let table = analysis
@@ -208,6 +266,13 @@ pub fn run(src: &str, mode: u8) -> Sample {
                 let cmd = src.rsplit_once('\0').unwrap().1;
                 assert_eq!(proof.required.source, 1);
                 assert_eq!(&cmd[proof.required.span], "perform IO::write_i32 9");
+                "conflict"
+            }
+            Failure::Conflict(proof) if case == Some("short-conflict") => {
+                let cmd = src.rsplit_once('\0').unwrap().1;
+                assert_eq!(proof.required.source, 1);
+                assert_eq!(&cmd[proof.required.span.clone()], "perform Test::left ()");
+                assert_eq!(&cmd[proof.pin().unwrap().origin.span.clone()], "!pure");
                 "conflict"
             }
             Failure::Unresolved(_) => "unresolved",

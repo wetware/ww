@@ -14,6 +14,12 @@ mod check;
 mod map_tests;
 mod operations;
 mod ordinary;
+mod pipe;
+#[cfg(test)]
+mod pipe_tests;
+mod short_circuit;
+#[cfg(test)]
+mod short_circuit_tests;
 use ordinary::Selection;
 mod retention;
 pub mod session;
@@ -22,6 +28,8 @@ pub use operations::{OperationId, OperationUse, Prelude};
 pub use ordinary::{
     Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
 };
+pub use pipe::{PipeOperand, PipeStep, PipeSteps};
+pub use short_circuit::{ShortCircuitStep, ShortCircuitSteps};
 
 /// Retain the parser diagnostic and the solver's owned conflict record.
 /// Resource failures give no language verdict.
@@ -210,6 +218,8 @@ enum Detail {
     Literal(Parameters),
     Perform(usize),
     Infix(usize),
+    Pipe(usize),
+    ShortCircuit,
 }
 
 /// Join construction is independent of capture planning and scheme replay.
@@ -234,35 +244,10 @@ struct Tables {
     stages: Vec<Application>,
     // One index into Graph::joins per binary operator, grouped by expression.
     infix: Vec<u32>,
+    // One index into Application stages per forward stage, grouped by expression.
+    pipes: Vec<u32>,
     // Ordered cumulative joins for map literal values.
     map_joins: Vec<u32>,
-}
-
-impl Tables {
-    fn map<'a>(
-        &'a self,
-        expr: Expr<'a>,
-        fact: &Fact,
-        joins: &'a [crate::types::Join],
-    ) -> Option<MapItems<'a>> {
-        let (Expression::Map(entries), Detail::Map { start, .. }) = (expr.kind(), fact.detail)
-        else {
-            return None;
-        };
-        let count = entries.len();
-        let indices = if count <= 1 {
-            &[][..]
-        } else {
-            self.map_joins.get(start..start + count - 1)?
-        };
-        Some(MapItems {
-            entries,
-            facts: &self.facts,
-            joins,
-            indices,
-            remaining: 0..count,
-        })
-    }
 }
 
 /// One string-key entry in source order with its static evaluation prefix.
@@ -415,20 +400,31 @@ impl<'s> Analysis<'s> {
         self.tables.stages.len()
     }
 
+    /// Ordered forward stages, including input-first evaluation joins.
+    pub fn pipe<'a>(&'a self, expr: Expr<'a>) -> Option<PipeSteps<'a>> {
+        self.tables.pipe(expr, self.fact(expr)?)
+    }
+
+    /// Checked short-circuit operator view with exact operand and join identity.
+    pub fn short_circuit<'a>(&'a self, expr: Expr<'a>) -> Option<ShortCircuitSteps<'a>> {
+        self.tables
+            .short_circuit(expr, self.fact(expr)?, self.graph.joins())
+    }
+
     /// Constant-time, allocation-free access to a pair in this analysis.
     /// A surrounding group has no construction of its own.
     pub fn pair<'a>(&'a self, expr: Expr<'a>) -> Option<PairConstruction<'a>> {
         self.tables.pair(expr, self.fact(expr)?)
     }
 
-    /// Exact occurrence, even if a join reused a child's physical row.
-    pub fn effect(&self, expr: Expr<'_>) -> Option<JoinOperand> {
-        self.fact(expr).map(|fact| fact.effect)
-    }
-
     /// Ordered string-key entries without allocation, including key bytes.
     pub fn map<'a>(&'a self, expr: Expr<'a>) -> Option<MapItems<'a>> {
         self.tables.map(expr, self.fact(expr)?, self.graph.joins())
+    }
+
+    /// Exact occurrence, even if a join reused a child's physical row.
+    pub fn effect(&self, expr: Expr<'_>) -> Option<JoinOperand> {
+        self.fact(expr).map(|fact| fact.effect)
     }
 
     /// Reject expressions borrowed from another parse, even at identical spans.
@@ -454,6 +450,31 @@ impl Tables {
             let index = self.facts[arg.index()].as_ref().unwrap().stage.unwrap();
             (arg, &self.stages[index])
         }))
+    }
+
+    fn map<'a>(
+        &'a self,
+        expr: Expr<'a>,
+        fact: &Fact,
+        joins: &'a [crate::types::Join],
+    ) -> Option<MapItems<'a>> {
+        let (Expression::Map(entries), Detail::Map { start, .. }) = (expr.kind(), fact.detail)
+        else {
+            return None;
+        };
+        let count = entries.len();
+        let indices = if count <= 1 {
+            &[][..]
+        } else {
+            self.map_joins.get(start..start + count - 1)?
+        };
+        Some(MapItems {
+            entries,
+            facts: &self.facts,
+            joins,
+            indices,
+            remaining: 0..count,
+        })
     }
 
     fn pair<'a>(&self, expr: Expr<'a>, parent: &Fact) -> Option<PairConstruction<'a>> {

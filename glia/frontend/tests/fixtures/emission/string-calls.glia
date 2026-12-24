@@ -1,0 +1,8 @@
+let id x = x
+let via x = let saved = id x in saved
+let route () = "/docs"
+let main () =
+  let a = via (let _ = perform IO::write_string "prefix" in "/about") in
+  let b = via (route ()) in
+  let _ = perform IO::write_string a in
+  perform IO::write_string b

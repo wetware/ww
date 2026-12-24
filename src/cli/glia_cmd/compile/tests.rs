@@ -91,7 +91,18 @@ async fn no_compilation_from_ambient_or_program_authority() -> Result<()> {
         std::pin::pin!(std::future::pending()),
     )
     .await;
-    assert!(report.result.is_err());
+    let Err(error) = report.result else {
+        panic!("expected a denial without the installed source grant");
+    };
+    // The client cannot attribute the withheld grant to a missing tool or an
+    // owner policy from the session alone, so it reports the absence, not a
+    // cause. Distinguishing the causes needs issuer-side support.
+    assert!(
+        error
+            .to_string()
+            .contains("session lacks installed source grant"),
+        "{error:#}"
+    );
     assert_eq!(report.cleanup, Cleanup::NotDispatched);
     Ok(())
 }

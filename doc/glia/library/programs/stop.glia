@@ -1,0 +1,3 @@
+let step acc n =
+  if n == 3 then Stop acc else Continue (acc + n)
+let result = List::fold_until step 0 [1, 2, 3, 100]

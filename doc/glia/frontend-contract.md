@@ -18,7 +18,11 @@ definition = "let" binder [ parameter { parameter } [ "!pure" ] ] "=" expr
 binder     = identifier | "_"
 parameter  = binder | "(" ")"
 expr       = definition "in" expr | "func" parameter { parameter } "->" expr
-           | "if" expr "then" expr "else" expr | sum [ comparison sum ]
+           | "if" expr "then" expr "else" expr | pipe
+pipe       = or { "|" or }
+or         = and { "||" and }
+and        = compare { "&&" compare }
+compare    = sum [ comparison sum ]
 comparison = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum        = product { ("+" | "-") product }
 product    = unary { "*" unary }
@@ -79,8 +83,38 @@ Check both arms against the same result type. Evaluate the condition
 once and run only the selected arm. Use parentheses around a conditional
 as an application or arithmetic operand.
 
-These are [source checking rules](source-analysis.md#branching).
-The scalar shell adapter and command IR do not yet execute these forms.
+A single forward bar `|` is left-associative and binds less tightly than
+application, arithmetic and comparisons. Evaluate the left expression once,
+then evaluate the right stage once, then invoke its result on the saved left
+value before evaluating a following stage. In `x | f a | g`, the stage
+`f a` finishes ordinary staged application before the pipe invokes the
+resulting function on `x`. Retain both operand spans, the pipe span, stage
+judgments and ordered effect joins. Use `Analysis::pipe` or `Checked::pipe`
+for ordered `PipeStep` values; each stage reuses an `Application` with the
+input judgment as argument and the stage judgment as callee. A type mismatch
+reports the incompatible stage span using the preceding result and expected
+input. The pipe belongs inside a binding's right-hand side. Keep inline and
+leading-bar multiline forms equivalent.
+
+Short-circuit Boolean operators `&&` and `||` bind more tightly than `|`
+and less tightly than comparisons, arithmetic and application. Both are
+left-associative and `&&` binds more tightly than `||`. Both operands must
+be `bool` and the result is `bool`. Evaluate the left operand once; evaluate
+the right operand only when the left does not determine the result (`true`
+for `||`, `false` for `&&`). Static checking still checks both operands in
+source order and joins both operand effects in that order, so `!pure`
+constraints include a potentially skipped right operand. Use
+`Expression::ShortCircuit` and `ShortCircuitOperator::{And, Or}` to inspect
+both operands and the exact operator span; `Analysis::short_circuit` and
+`Checked::short_circuit` expose the checked operand, join and effect view. A type mismatch points to the
+offending operand span. In `a || b | f`, `f` receives the short-circuit
+result because `|` remains lowest precedence.
+
+These are [source checking rules](source-analysis.md#branching),
+[forward application rules](source-analysis.md#forward-application) and
+[Boolean short-circuit rules](source-analysis.md#boolean-short-circuit).
+The scalar shell adapter and command IR do not yet execute these forms;
+they reject checked pipeline and short-circuit expressions as `Unsupported`.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin

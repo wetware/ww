@@ -1,0 +1,3 @@
+let main () =
+  let (pages, total) = result in
+  IO::println stdout f"{Int::to_string pages} pages, {Int::to_string total} links"

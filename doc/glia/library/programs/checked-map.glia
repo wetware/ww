@@ -1,0 +1,2 @@
+let step acc key n = Arithmetic::checked_add acc n
+let sum entries = attempt (entries | Map::fold step 0)

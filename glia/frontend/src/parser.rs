@@ -1,7 +1,7 @@
 use crate::syntax::arena::*;
 use crate::{
     lexer, Diagnostic, DiagnosticKind, Failure, File, Identifier, Name, Operation, Operator,
-    ParsedPhrase, Span, Spanned,
+    ParsedPhrase, ShortCircuitOperator, Span, Spanned,
 };
 use lalrpop_util::{lalrpop_mod, ParseError};
 
@@ -290,6 +290,33 @@ fn infix(
             Node::Infix(first, rest),
         ),
     }
+}
+
+fn pipeline(
+    arena: &mut Arena,
+    first: ExprId,
+    rest: Vec<(Span, ExprId)>,
+) -> Result<ExprId, Failure> {
+    match rest.last() {
+        None => Ok(first),
+        Some((_, last)) => arena.push(
+            arena[first].span.start..arena[*last].span.end,
+            Node::Pipe(first, rest),
+        ),
+    }
+}
+
+fn short_circuit(
+    arena: &mut Arena,
+    first: ExprId,
+    rest: Vec<(Spanned<ShortCircuitOperator>, ExprId)>,
+) -> Result<ExprId, Failure> {
+    let mut expr = first;
+    for (op, right) in rest {
+        let span = arena[expr].span.start..arena[right].span.end;
+        expr = arena.push(span, Node::ShortCircuit(expr, op.value, op.span, right))?;
+    }
+    Ok(expr)
 }
 
 fn report(

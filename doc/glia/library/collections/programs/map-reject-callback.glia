@@ -1,0 +1,1 @@
+let main () = let _ = List::map 1 ["a"] in ()

@@ -294,6 +294,48 @@ async fn parser_cell() {
     let links = include_str!("../glia/frontend/tests/fixtures/links.glia");
     for mode in *b"KL" {
         run(
+            "source-pipe",
+            mode,
+            "pipe\0\0let inc x = x + 1 let run () = 1 | inc | inc let main () = let _ = run () in ()",
+            "checked",
+        )
+        .await;
+        run(
+            "source-pipe-mismatch",
+            mode,
+            "pipe\0\0let same x = x == \"a\" let main () = 1 | same",
+            "mismatch",
+        )
+        .await;
+        run(
+            "source-pipe-not-callable",
+            mode,
+            "pipe\0\0let main () = 1 | 2",
+            "not_callable",
+        )
+        .await;
+        run(
+            "source-pipe-short-circuit",
+            mode,
+            "short\0operation Test::left : unit -> bool !{input}\noperation Test::right : unit -> bool !{suspend}\0let choose b = if b then 1 else 0 let main () = let _ = perform Test::left () || perform Test::right () | choose in ()",
+            "checked",
+        )
+        .await;
+        run(
+            "source-short-circuit-mismatch",
+            mode,
+            "short-mismatch\0\0let main () = let _ = true || 1 in ()",
+            "mismatch",
+        )
+        .await;
+        run(
+            "source-short-circuit-conflict",
+            mode,
+            "short-conflict\0operation Test::left : unit -> bool !{input}\0let main () !pure = let _ = true || perform Test::left () in ()",
+            "conflict",
+        )
+        .await;
+        run(
             "source-map",
             mode,
             "map\0\0let table = {\"é\": 1, \"e\u{301}\": 2} let main () = let _ = table in ()",

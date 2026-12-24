@@ -1,0 +1,2 @@
+page : string -> string
+let page path = address path

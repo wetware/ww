@@ -5,7 +5,7 @@ mod names;
 
 use super::{
     check, Application, ArithmeticSteps, Binding, BindingKind, Detail, Fact, Failure, MapItems,
-    PairConstruction, ParameterFact, Tables,
+    PairConstruction, ParameterFact, PipeSteps, ShortCircuitSteps, Tables,
 };
 use crate::types::{self, BindingId, Error, Graph, JoinOperand, Judgment, Origin, Planning};
 use crate::{Expr, ParsedPhrase, Phrase};
@@ -160,12 +160,21 @@ impl<V> Checked<'_, V> {
             .arithmetic(expr, self.fact(expr)?, self.graph.joins())
     }
 
-    pub fn map<'a>(&'a self, expr: Expr<'a>) -> Option<MapItems<'a>> {
-        self.tables.map(expr, self.fact(expr)?, self.graph.joins())
+    pub fn pipe<'a>(&'a self, expr: Expr<'a>) -> Option<PipeSteps<'a>> {
+        self.tables.pipe(expr, self.fact(expr)?)
+    }
+
+    pub fn short_circuit<'a>(&'a self, expr: Expr<'a>) -> Option<ShortCircuitSteps<'a>> {
+        self.tables
+            .short_circuit(expr, self.fact(expr)?, self.graph.joins())
     }
 
     pub fn pair<'a>(&'a self, expr: Expr<'a>) -> Option<PairConstruction<'a>> {
         self.tables.pair(expr, self.fact(expr)?)
+    }
+
+    pub fn map<'a>(&'a self, expr: Expr<'a>) -> Option<MapItems<'a>> {
+        self.tables.map(expr, self.fact(expr)?, self.graph.joins())
     }
 
     /// Published entries remain sorted by graph slot, with gaps for locals

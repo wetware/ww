@@ -1,0 +1,2 @@
+error: the compiler ran out of checking work
+  = help: This is not a type or effect error. Try a smaller or simpler program.

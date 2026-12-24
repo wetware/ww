@@ -1,0 +1,8 @@
+error: this call can perform the effect `output`, but the function is marked `!pure`
+  --> source revision 1, line 1, column 106
+   |
+ 1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
+   |            ^^^^^^^^^^^^^^ produces `output`
+   |                                                      ^^^^^ `!pure` restriction
+   |                                                                                                          ^ conflicting use
+  = help: Remove the effectful call, or remove `!pure` if the effect is intended.

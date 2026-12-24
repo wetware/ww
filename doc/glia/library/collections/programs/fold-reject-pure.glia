@@ -1,0 +1,5 @@
+let main () !pure =
+  let _ = List::fold
+    (func acc n -> let _ = perform Fixture::call n in acc + n)
+    0 [1] in
+  ()

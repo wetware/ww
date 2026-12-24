@@ -154,6 +154,14 @@ impl<'a> Expr<'a> {
                 },
                 arena.expr(*r),
             ),
+            Node::ShortCircuit(l, op, span, r) => ShortCircuit(
+                arena.expr(*l),
+                Spanned {
+                    span: span.clone(),
+                    value: *op,
+                },
+                arena.expr(*r),
+            ),
             Node::If(c, t, f) => If(arena.expr(*c), arena.expr(*t), arena.expr(*f)),
             Node::String(s) => String(s),
             Node::Unit => Unit,
@@ -165,6 +173,7 @@ impl<'a> Expr<'a> {
             Node::Apply(f, args) => Apply(arena.expr(*f), Arguments { arena, args }),
             Node::Negate(signs, e) => Negate(signs, arena.expr(*e)),
             Node::Infix(first, rest) => Infix(arena.expr(*first), Terms { arena, rest }),
+            Node::Pipe(first, links) => Pipe(arena.expr(*first), PipeStages { arena, links }),
         }
     }
 }
@@ -176,6 +185,9 @@ pub enum Expression<'a> {
     Integer(i32),
     Bool(bool),
     Compare(Expr<'a>, Spanned<Comparison>, Expr<'a>),
+    /// Short-circuit Boolean operator. Evaluate left once; evaluate right only
+    /// when left does not determine the result.
+    ShortCircuit(Expr<'a>, Spanned<ShortCircuitOperator>, Expr<'a>),
     /// Condition, true arm, false arm. Only the selected arm runs.
     If(Expr<'a>, Expr<'a>, Expr<'a>),
     /// Decoded UTF-8 content. The expression span includes both quotes.
@@ -192,6 +204,40 @@ pub enum Expression<'a> {
     Negate(&'a [Span], Expr<'a>),
     /// Left fold at one precedence level.
     Infix(Expr<'a>, Terms<'a>),
+    /// Left-associative input-first forward stages. The first expression
+    /// supplies the initial input; each later expression is a transformation.
+    Pipe(Expr<'a>, PipeStages<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub struct PipeStages<'a> {
+    arena: &'a Arena,
+    links: &'a [(Span, ExprId)],
+}
+
+impl<'a> PipeStages<'a> {
+    pub(crate) fn get(&self, index: usize) -> Option<(Span, Expr<'a>)> {
+        self.links
+            .get(index)
+            .map(|(pipe, id)| (pipe.clone(), self.arena.expr(*id)))
+    }
+
+    pub fn len(&self) -> usize {
+        self.links.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.links.is_empty()
+    }
+
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (Span, Expr<'a>)> + DoubleEndedIterator + 'a {
+        let arena = self.arena;
+        self.links
+            .iter()
+            .map(move |(pipe, id)| (pipe.clone(), arena.expr(*id)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -296,6 +342,21 @@ impl Comparison {
             Self::LessEqual => "<=",
             Self::Greater => ">",
             Self::GreaterEqual => ">=",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortCircuitOperator {
+    And,
+    Or,
+}
+
+impl ShortCircuitOperator {
+    pub fn spelling(self) -> &'static str {
+        match self {
+            Self::And => "&&",
+            Self::Or => "||",
         }
     }
 }

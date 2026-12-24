@@ -40,6 +40,8 @@ enum Task<'f> {
     Branches(Expr<'f>),
     CompareLeft(Expr<'f>),
     CompareRight(Expr<'f>),
+    ShortCircuitLeft(Expr<'f>),
+    ShortCircuitRight(Expr<'f>, Ty),
     Pair(Expr<'f>),
     Apply(Expr<'f>, usize),
     Map {
@@ -50,6 +52,18 @@ enum Task<'f> {
         ty: Option<Ty>,
         effect: Option<JoinOperand>,
         nonexpansive: bool,
+    },
+    Pipe {
+        expr: Expr<'f>,
+        index: usize,
+        start: usize,
+        scope: Scope,
+    },
+    PipeInvoke {
+        expr: Expr<'f>,
+        index: usize,
+        start: usize,
+        scope: Scope,
     },
     Arithmetic(Expr<'f>),
     Infix {
@@ -570,6 +584,11 @@ impl<'f> Checker<'_, 'f, '_> {
                         push(&mut self.tasks, Task::Eval(left, scope, Position::Ordinary))?;
                         return Ok(());
                     }
+                    Expression::ShortCircuit(left, _, _) => {
+                        push(&mut self.tasks, Task::ShortCircuitLeft(expr))?;
+                        push(&mut self.tasks, Task::Eval(left, scope, Position::Ordinary))?;
+                        return Ok(());
+                    }
                     Expression::Unit => Fact::new(scope, self.tx.alloc(Shape::Unit)?, self.empty),
                     Expression::String(_) => {
                         self.tx.charge(expr.span().len())?;
@@ -655,6 +674,23 @@ impl<'f> Checker<'_, 'f, '_> {
                         )?;
                         return Ok(());
                     }
+                    Expression::Pipe(first, links) => {
+                        let start = self.reserve_pipes(links.len())?;
+                        push(
+                            &mut self.tasks,
+                            Task::Pipe {
+                                expr,
+                                index: 0,
+                                start,
+                                scope,
+                            },
+                        )?;
+                        push(
+                            &mut self.tasks,
+                            Task::Eval(first, scope, Position::Ordinary),
+                        )?;
+                        return Ok(());
+                    }
                     Expression::Map(entries) => {
                         let count = entries.len();
                         if count == 0 {
@@ -736,6 +772,31 @@ impl<'f> Checker<'_, 'f, '_> {
                 )?;
                 let effect = self.join(prefix, f.effect, self.origin(expr.span()))?;
                 (expr, Fact::new(c.scope, t.judgment.ty, effect))
+            }
+            Task::ShortCircuitLeft(expr) => {
+                let Expression::ShortCircuit(left, _, right) = expr.kind() else {
+                    unreachable!()
+                };
+                let boolean = self.tx.alloc(Shape::Bool)?;
+                let x = self.operand(left, boolean)?;
+                push(&mut self.tasks, Task::ShortCircuitRight(expr, boolean))?;
+                push(
+                    &mut self.tasks,
+                    Task::Eval(right, x.scope, Position::Ordinary),
+                )?;
+                return Ok(());
+            }
+            Task::ShortCircuitRight(expr, boolean) => {
+                let Expression::ShortCircuit(left, _, right) = expr.kind() else {
+                    unreachable!()
+                };
+                let x = self.fact(left);
+                let y = self.operand(right, boolean)?;
+                *self.span = expr.span();
+                let effect = self.join(x.effect, y.effect, self.origin(expr.span()))?;
+                let mut fact = Fact::new(x.scope, boolean, effect);
+                fact.detail = Detail::ShortCircuit;
+                (expr, fact)
             }
             Task::CompareLeft(expr) => {
                 let Expression::Compare(left, op, right) = expr.kind() else {
@@ -979,6 +1040,66 @@ impl<'f> Checker<'_, 'f, '_> {
                 }
                 (expr, result)
             }
+            Task::Pipe {
+                expr,
+                index,
+                start,
+                scope,
+            } => {
+                let Expression::Pipe(_, links) = expr.kind() else {
+                    unreachable!()
+                };
+                let (_, stage) = links.get(index).expect("pipeline stage");
+                push(
+                    &mut self.tasks,
+                    Task::PipeInvoke {
+                        expr,
+                        index,
+                        start,
+                        scope,
+                    },
+                )?;
+                push(
+                    &mut self.tasks,
+                    Task::Eval(stage, scope, Position::Ordinary),
+                )?;
+                return Ok(());
+            }
+            Task::PipeInvoke {
+                expr,
+                index,
+                start,
+                scope,
+            } => {
+                let Expression::Pipe(first, links) = expr.kind() else {
+                    unreachable!()
+                };
+                let (_, stage_expr) = links.get(index).expect("pipeline stage");
+                let stage = self.fact(stage_expr);
+                let input = if index == 0 {
+                    self.fact(first)
+                } else {
+                    let prior = self.tables.pipes[start + index - 1] as usize;
+                    let application = &self.tables.stages[prior];
+                    Fact::new(scope, application.result.ty, application.effect)
+                };
+                let result = self.pipe_stage(expr, stage_expr, input, stage, index, start)?;
+                if index + 1 < links.len() {
+                    push(
+                        &mut self.tasks,
+                        Task::Pipe {
+                            expr,
+                            index: index + 1,
+                            start,
+                            scope,
+                        },
+                    )?;
+                    return Ok(());
+                }
+                let mut fact = result;
+                fact.detail = Detail::Pipe(start);
+                (expr, fact)
+            }
         };
         self.tables.facts[expr.index()] = Some(fact);
         Ok(())
@@ -1001,6 +1122,17 @@ impl<'f> Checker<'_, 'f, '_> {
         self.tx
             .unify(ty, fact.judgment.ty, self.origin(expr.span()))?;
         Ok(fact)
+    }
+
+    // Nested operands may record their own applications. Reserve this
+    // expression's complete stage interval before descending into a pipe.
+    fn reserve_pipes(&mut self, count: usize) -> Result<usize> {
+        self.tx.charge(count)?;
+        let indices = &mut self.tables.pipes;
+        let start = indices.len();
+        indices.try_reserve(count).map_err(|_| Error::Allocation)?;
+        indices.resize(start + count, 0);
+        Ok(start)
     }
 
     fn leaf(&mut self, expr: Expr<'_>, mut fact: Fact, position: Position) -> Result<Fact> {
@@ -1113,6 +1245,71 @@ impl<'f> Checker<'_, 'f, '_> {
             },
         )?;
         self.tables.facts[arg.index()].as_mut().unwrap().stage = Some(stage);
+        Ok(fact)
+    }
+
+    fn pipe_stage(
+        &mut self,
+        expr: Expr<'_>,
+        stage_expr: Expr<'_>,
+        input: Fact,
+        stage: Fact,
+        index: usize,
+        start: usize,
+    ) -> Result<Fact> {
+        let stage_span = stage_expr.span();
+        let span = expr.span().start..stage_span.end;
+        *self.span = stage_span.clone();
+        let (root, shape) = self.tx.resolve(stage.judgment.ty)?;
+        let (latent, result) = match shape {
+            Shape::Arrow {
+                argument,
+                latent,
+                result,
+            } => {
+                *self.span = stage_span.clone();
+                self.tx
+                    .unify(argument, input.judgment.ty, self.origin(stage_span.clone()))?;
+                (latent, result)
+            }
+            Shape::Variable => {
+                let latent = self.tx.unknown()?;
+                let result = self.tx.alloc(Shape::Variable)?;
+                let arrow = self.tx.alloc(Shape::Arrow {
+                    argument: input.judgment.ty,
+                    latent,
+                    result,
+                })?;
+                self.tx
+                    .unify(root, arrow, self.origin(stage_span.clone()))?;
+                (latent, result)
+            }
+            other => return Err(Problem::NotCallable(other.constructor())),
+        };
+        *self.span = span.clone();
+        let site = self.origin(span.clone());
+        // Forward evaluation is input first, then stage construction, then
+        // the resulting invocation. Keep both joins distinct and ordered.
+        let evaluated = self.join(input.effect, stage.effect, site.clone())?;
+        let call = match stage.reference {
+            Some(id) => self.tx.call_operand(id, Some(latent))?,
+            None => latent.into(),
+        };
+        let effect = self.join(evaluated, call, site)?;
+        let fact = Fact::new(input.scope, result, effect);
+        let stage_index = self.tables.stages.len();
+        push(
+            &mut self.tables.stages,
+            Application {
+                span,
+                result: fact.judgment,
+                effect,
+                callee: stage.judgment,
+                argument: input.judgment,
+                latent: call.row(),
+            },
+        )?;
+        self.tables.pipes[start + index] = stage_index as u32;
         Ok(fact)
     }
 }

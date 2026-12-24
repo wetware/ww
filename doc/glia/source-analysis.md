@@ -10,8 +10,9 @@ and replay policy with full capture discovery.
 
 The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32, string and Boolean literals,
-wrapping arithmetic, comparisons, expression-valued conditionals, grouping,
-string-key map literals, binary products, function literals,
+wrapping arithmetic, comparisons, expression-valued conditionals,
+left-associative forward pipelines, short-circuit Boolean conjunction and
+disjunction, grouping, string-key map literals, binary products, function literals,
 grouped parameters, explicit `!pure` requirements, staged calls and
 operations from a selected prelude. Callers can also select ordinary pair projections,
 byte conversions and option elimination independently.
@@ -56,6 +57,126 @@ possible effects, including effects in an unselected literal branch.
 They do not instruct a consumer to run both arms. Function results keep
 their latent effects until application.
 
+## Forward application
+
+`Expression::Pipe(first, links)` represents one flat left-associative chain.
+Each link retains its `|` span and stage expression. The parser places `|`
+below application, arithmetic and comparisons. A local `let ... in` body
+owns its pipeline, so bindings remain in scope for stages. Inline and
+leading-bar multiline forms produce the same token sequence and AST.
+
+The checker evaluates `first` once, then each stage expression once, then
+invokes the stage result on the saved input before evaluating a following
+stage. `Analysis::pipe` and `Checked::pipe` return ordered `PipeStep` values:
+each has the pipe span, cumulative span, stage expression, a `PipeOperand`
+(`Expression` for the initial input or `Previous` stage index), and a borrowed
+`Application`. The stage reuses application judgments: `Application.argument`
+is the input judgment, `callee` is the stage judgment, `latent` is the
+invoked row, `result` is the resulting judgment and `effect` is the cumulative
+effect occurrence. The inner join retains the input effect then the stage
+construction effect. The outer join appends the invocation. Direct named
+stages retain `JoinSource::Call` identity; partial application stages finish
+construction before invocation. A mismatch points at the incompatible stage
+span using the preceding result and expected input; generated temporaries
+never enter diagnostics.
+
+Pipelines are expansive. A bound pipeline remains monomorphic; explicit
+function definitions and function literals retain ordinary generalization
+and the value restriction. `!pure` constraints cover the cumulative effect.
+`Analysis::pipe` rejects foreign expressions and makes no allocation.
+`||` and `&&` are checked by [Boolean short-circuit](#boolean-short-circuit)
+below; single-bar pipelines remain lowest precedence. Checked IR and the
+scalar shell report `Unsupported` for pipeline expressions at their source
+span. No test here establishes runtime ordering, failure
+short-circuiting or once-only execution; those remain lowering and shell
+obligations.
+
+### Forward application qualification
+
+The 85-byte fixture below checked three application stages in an ordinary P3
+Cell under both planners.
+
+```text
+let inc x = x + 1 let run () = 1 | inc | inc let main () = let _ = run () in ()
+```
+
+| Planner | Charged work | Fuel lower bound | Pages | Peak requested bytes |
+|---|---:|---:|---:|---:|
+| Full | 258 | 312,367 | 18 | 17,242 |
+| Guarded | 198 | 294,658 | 18 | 17,242 |
+
+The ordinary P3 parser Cell passed 1,065 cases, including six pipeline cases
+(two planners times the checked fixture plus mismatch and non-callable
+controls). The earlier 1,059 cases retained their outcomes and reported
+checker counters; ten used one additional page and peak requested bytes were
+unchanged. Fuel lower bounds changed by −2.88% to +6.79%. Native fault
+injection covered 1,167 allocation attempts and 14,764 work cutoffs across
+both planners and all five replay policies; 70 allocation failures truncated
+optional evidence. Both production P3 frontend builds validated.
+
+## Boolean short-circuit
+
+`Expression::ShortCircuit(left, op, right)` represents one binary `&&` or
+`||` occurrence. `op` is a `Spanned<ShortCircuitOperator>` with the exact
+operator span and `ShortCircuitOperator::{And, Or}`.
+`Analysis::short_circuit` and `Checked::short_circuit` return an
+allocation-free, arena-checked, exact-length `ShortCircuitSteps` view with
+constant-time absolute `get(index)` for each binary occurrence.
+`ShortCircuitStep` exposes the original expression and enclosing span,
+operator kind and token span, original left/right operands, both child
+judgments and exact effect occurrences, the ordered `Join` record, the Bool
+result judgment and the cumulative `prefix` equal to
+`Analysis::effect(expr)`. Nested chains are separate nested nodes with
+their own records; foreign, non-short-circuit, missing or stale-fact
+expressions return None. Application and stage observations on operands
+remain unchanged. `|` binds less tightly
+than both operators, `&&` binds more tightly than `||`, and comparisons,
+arithmetic and application bind more tightly still. Both operators associate
+to the left, so a chain is a left-nested sequence of binary nodes with spans
+covering each prefix. Inline and grouped forms preserve the same operands
+and operator occurrences.
+
+Both operands are checked in source order against `bool` regardless of a
+literal left value; a mismatch points to the offending operand span. The
+result is `bool` with an ordered effect join of the left operand and then
+the right operand at the full node span. Both possible effects are included
+even when a constant left operand would skip the right side at runtime, so
+`!pure` obligations and conflict proofs include the potentially skipped
+effect; exact operand effects, call occurrences and nested prefix joins
+remain distinct. Runtime evaluation evaluates the left operand once and
+skips the right operand only when the left determines the result (`true`
+for `||`, `false` for `&&`). Expressions remain expansive; explicit
+functions and function literals keep ordinary generalization and the value
+restriction. Checked IR and scalar shell admission return `Unsupported` at
+the short-circuit expression span; runtime control flow, failure
+short-circuiting and once-only execution remain lowering obligations with
+Belmopan.
+
+### Boolean short-circuit qualification
+
+Native tests under both planners cover precedence (`&&` tighter than `||`,
+comparisons tighter than both, `|` lowest), left associativity, exact
+operator/operand spans, ordered joins, nested join identity, pipe
+composition (`a || b | f` receives the short-circuit result), constant-left
+purity conflicts, mismatched operands, unresolved right operands,
+allocation-free observations and `Unsupported` IR spans. The post-parse
+fault sweep across both planners and all five replay policies covered 1,112
+allocation attempts and 14,580 work cutoffs; 80 allocation failures
+truncated optional conflict evidence while mandatory evidence and exact
+retries matched.
+
+The ordinary P3 parser Cell passed 1,071 cases (component 532,490 bytes),
+including six new short-circuit runs (checked pipe composition, mismatch and
+purity conflict under both planners). All 1,065 previous outcomes were
+preserved; two cases used one additional page, peaks were unchanged, and
+fuel lower bounds changed by −0.49% to +13.43%. Representative results:
+
+| Case | Planner | Work | Fuel lower bound | Pages | Peak bytes |
+|---|---|---:|---:|---:|---:|
+| `pipe-short-circuit` | Full / Guarded | 229 / 214 | 372,864 / 367,374 | 18 / 18 | 18,117 |
+| mismatch | Full / Guarded | 24 / 24 | 155,898 / 155,900 | 18 / 18 | 10,397 |
+| purity conflict | Full / Guarded | 201 / 202 | 258,026 / 258,142 | 18 / 18 | 15,749 |
+
 ## Map types and literals
 
 `Shape::Map(Ty)` is an immutable resident map with fixed string keys and one
@@ -92,18 +213,16 @@ checked in an ordinary P3 Cell under both planners.
 
 | Planner | Charged work | Fuel lower bound | Pages | Peak requested bytes |
 |---|---:|---:|---:|---:|
-| Full | 92 | 219,373 | 18 | 12,539 |
-| Guarded | 83 | 215,580 | 18 | 12,539 |
+| Full | 92 | 229,374 | 18 | 12,539 |
+| Guarded | 83 | 225,581 | 18 | 12,539 |
 
 The 51-byte `map-literal-mixed` fixture reported `Mismatch` under both
-planners (fuel lower bounds 162,808 and 162,810). The ordinary P3 parser
-Cell passed 1,063 cases (component 522,862 bytes), including four map cases. Earlier 1,059 cases
-retained outcomes and reported checker counters; twelve used one additional
-page, six syntax-error diagnostics increased peak requested bytes by 162,
-and fuel lower bounds changed by −2.89% to +8.81%. Native map fault injection
-covered 1,172 allocation attempts and 14,670 work cutoffs across both
-planners and all five replay policies; 80 allocation failures truncated
-optional evidence. Both production P3 frontend builds validated.
+planners (fuel lower bounds 171,504 and 171,506; 18 pages; peak 10,273).
+The ordinary P3 parser Cell passed 1,075 cases (component 542,225 bytes),
+including four map runs (`source-map` checked and mixed mismatch under both
+planners). Native map fault injection covered 1,172 allocation attempts and
+14,670 work cutoffs across both planners and all five replay policies; 80
+allocation failures truncated optional evidence.
 
 ## Observing a failure (2e.1)
 
@@ -163,7 +282,9 @@ to the exact revision and validate byte ranges and UTF-8 boundaries.
 Report missing proof detail separately from display truncation.
 The Rust enums and transaction IDs do not specify stable report codes,
 severity, JSON encoding or process status. Text rendering, source scans
-and output limits remain separate from observation.
+and output limits remain separate from observation. The provisional
+presentation module and integration contract are in
+[diagnostics](diagnostics.md).
 
 The current mismatch has no prior-use site. `Unresolved` lacks the
 lookup namespace. Do not infer those facts from spelling or explanatory
@@ -358,8 +479,8 @@ retain their registered ordinary declaration. The planner checks each
 instance against its original declaration. `Byte::to_i32` still stops
 planning even in dormant definitions. A read in an unreachable function
 requires no stream. Calls to effectful named helpers remain unsupported.
-`Byte` and `Option Byte` are local logical values. Neither changes the
-four scalar function signatures.
+`Byte` and `Option Byte` are local logical values. Neither enters a
+function signature.
 
 The plan evaluates a unit fallback, a closed unary callback literal and
 the option expression in order. `Byte::of_i32` gives `None` outside
@@ -1431,9 +1552,11 @@ conservative. No inventory control triggered planner fallback.
 
 Installing all five adds 22 type nodes and one flexible row, without
 adding equalities or joins. The checker pays for every selected scheme.
-Under both planners, five unused declarations added 360 requested bytes
-to the specialization plan and 120 bytes to emitter scratch for both
-R06 and R13. Planning and emission each used five additional work units.
+In the original inventory measurements, five unused declarations added
+360 requested bytes to planning and 120 bytes to emitter scratch for
+both R06 and R13. With the sparse signature index and static string
+ranges, the corresponding arm64 macOS costs are 240 and 160 bytes.
+Both planners and the emitter still charge five extra work units each.
 The [prefix test](../../glia/frontend/src/ir/command/tests.rs) checks
 identical WAT per source with zero, two and five registered declarations.
 It retries at the exact storage and work limits after testing each limit

@@ -1,0 +1,34 @@
+{
+  "version": "0.1.0-draft.2",
+  "purpose": "Candidate APIs and workloads for #1101. No release commitment or authenticated source profile.",
+  "tutorial": "cff2f17d6c2706d40fa3f0c2e550a49e486affaa",
+  "frontend": "82486666705e8b3939a656b46173587da034ea08",
+  "ops2": [
+    "IO::read_byte",
+    "IO::write_byte"
+  ],
+  "ordinary3": [
+    "Byte::of_i32",
+    "Byte::to_i32",
+    "Option::fold"
+  ],
+  "ops4_additions": [
+    "IO::write_string"
+  ],
+  "optional_checker_ordinary": [
+    "Pair::first",
+    "Pair::second",
+    "Byte::of_i32",
+    "Byte::to_i32",
+    "Option::fold"
+  ],
+  "synthetic-v1": [
+    "bafkreiauttkqujhhzpejxkrsj64a26bm6qr65xq3xeilktltpkcwyhkmfu",
+    "bafkreihr72yxrtpna7727tchaevyqgn6dwpujsgljfyebhnnsqas4shciu"
+  ],
+  "existing_sources": {
+    "hello": "glia/frontend/tests/fixtures/emission/hello-world.glia",
+    "echo": "tests/glia/conformance/m1/echo-byte.glia",
+    "checked": "tests/glia/conformance/later/checked.glia"
+  }
+}

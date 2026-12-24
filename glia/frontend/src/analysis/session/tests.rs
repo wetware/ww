@@ -7,8 +7,8 @@ use super::*;
 use crate::{
     faults::TRIAL,
     parse_phrase,
-    types::{Constructor, Shape, Ty},
-    Expression,
+    types::{Constructor, JoinSource, Shape, Ty},
+    Expression, ShortCircuitOperator,
 };
 
 // Values are opaque publication tokens. These tests never execute a phrase.
@@ -529,6 +529,67 @@ mod qualification;
 mod names;
 
 #[test]
+fn pipeline_phrases_observe_stages_and_preserve_rollback() {
+    for planning in [Planning::Guarded, Planning::Full] {
+        let source = "21 | double";
+        let mut s = State {
+            planning,
+            ..State::default()
+        };
+        let double = bind(&mut s, "let double x = x * 2");
+        let parsed = parse_phrase(source).unwrap();
+        let other = parse_phrase(source).unwrap();
+        let rev = s.revision.unwrap() + 1;
+        let mut budget = 10000;
+        let prepared = s
+            .prepare(&parsed, rev, &mut budget, |v, w| {
+                let Phrase::Expression(expr) = parsed.root() else {
+                    panic!()
+                };
+                let Phrase::Expression(foreign) = other.root() else {
+                    panic!()
+                };
+                assert!(v.fact(foreign).is_none());
+                assert!(v.pipe(foreign).is_none());
+                let Expression::Pipe(first, links) = expr.kind() else {
+                    panic!()
+                };
+                assert_eq!(links.len(), 1);
+                let steps = v.pipe(expr).unwrap();
+                let step = steps.get(0).unwrap();
+                assert_eq!(step.application.result, v.judgment);
+                assert_eq!(step.application.effect, v.effect);
+                assert_eq!(&source[step.pipe.clone()], "|");
+                assert!(matches!(
+                    step.input,
+                    crate::analysis::PipeOperand::Expression(input) if input.span() == first.span()
+                ));
+                assert_eq!(reference(v, step.stage), double);
+                assert_eq!(v.graph.resolve(v.judgment.ty, w)?.1, Shape::I32);
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        drop(prepared.begin_evaluation());
+
+        assert_eq!(submit(&mut s, source).unwrap().1, Shape::I32);
+        let next = s.revision.unwrap() + 1;
+        let rejected = submit(&mut s, "true | double");
+        assert_eq!(
+            rejected,
+            Err(Rejected::Check(Failure::Mismatch {
+                site: Origin {
+                    source: next,
+                    span: 7..13
+                },
+                expected: Constructor::I32,
+                actual: Constructor::Bool,
+            }))
+        );
+        assert_eq!(submit(&mut s, source).unwrap().1, Shape::I32);
+    }
+}
+
+#[test]
 fn map_literal_phrases_preserve_exact_keys_and_rollback() {
     for planning in [Planning::Guarded, Planning::Full] {
         let source = "{\"é\": 1, \"e\u{301}\": 2}";
@@ -655,6 +716,61 @@ fn branching_across_submissions_preserves_captures_and_tentative_refinements() {
         assert_eq!(submit(&mut s, "id 3").unwrap().1, Shape::I32);
         assert!(matches!(
             submit(&mut s, "id false"),
+            Err(Rejected::Check(Failure::Mismatch { .. }))
+        ));
+    }
+}
+
+#[test]
+fn short_circuit_phrases_expose_ordered_observation_and_reject_foreign() {
+    for planning in [Planning::Guarded, Planning::Full] {
+        let mut s = State {
+            planning,
+            ..State::default()
+        };
+        let source = "true || false";
+        let parsed = parse_phrase(source).unwrap();
+        let other = parse_phrase("true && false").unwrap();
+        let mut budget = 10000;
+        let prepared = s
+            .prepare(&parsed, 1, &mut budget, |v, w| {
+                let Phrase::Expression(expr) = v.parsed.root() else {
+                    panic!()
+                };
+                let Phrase::Expression(foreign) = other.root() else {
+                    panic!()
+                };
+                assert!(v.short_circuit(foreign).is_none());
+                let view = v.short_circuit(expr).unwrap();
+                assert_eq!(view.len(), 1);
+                let step = view.get(0).unwrap();
+                assert_eq!(step.kind, ShortCircuitOperator::Or);
+                assert_eq!(step.operator_span, 5..7);
+                assert_eq!(&source[step.operator_span.clone()], "||");
+                assert_eq!(step.span, expr.span());
+                assert_eq!(step.result, v.judgment);
+                assert_eq!(step.prefix, v.effect);
+                assert_eq!(v.graph.resolve(step.result.ty, w)?.1, Shape::Bool);
+                let Expression::ShortCircuit(left, op, right) = expr.kind() else {
+                    panic!()
+                };
+                assert_eq!(step.left.span(), left.span());
+                assert_eq!(step.right.span(), right.span());
+                assert_eq!(step.operator_span, op.span);
+                assert_eq!(step.left_judgment, v.fact(left).unwrap().judgment);
+                assert_eq!(step.right_judgment, v.fact(right).unwrap().judgment);
+                assert_eq!(step.left_effect, v.effect(left).unwrap());
+                assert_eq!(step.right_effect, v.effect(right).unwrap());
+                let JoinSource::Join { index, .. } = v.effect(expr).unwrap().source() else {
+                    panic!()
+                };
+                assert!(std::ptr::eq(step.join, &v.graph.joins()[index as usize]));
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        drop(prepared.begin_evaluation());
+        assert!(matches!(
+            submit(&mut s, "true || 1"),
             Err(Rejected::Check(Failure::Mismatch { .. }))
         ));
     }

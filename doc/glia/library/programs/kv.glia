@@ -1,0 +1,5 @@
+let empty = {}
+let saved = empty | Map::insert "key" None
+let replaced = saved | Map::insert "key" (Some "v")
+let deleted = replaced | Map::remove "key"
+let lookup table = Map::get "key" table

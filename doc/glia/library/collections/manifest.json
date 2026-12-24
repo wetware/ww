@@ -1,0 +1,241 @@
+{
+  "version": "collections-0.1.0",
+  "purpose": "Pinned #1101 collection acceptance corpus and prelude fixtures. Structural proposal only; no checker, lowering or installed qualification is claimed.",
+  "base_inventory": "0.1.0-draft.2",
+  "base_commit": "fbd1f447db67ff2b90deff05a8e71a44bc9d2dcc",
+  "observed_integration": "fe69e10909555b758130e9257b5cee4c157c3aae",
+  "profile": "collections-v1",
+  "duplicate_keys": "unspecified",
+  "ordinary_bootstrap": [
+    "Pair::first",
+    "Pair::second",
+    "Byte::of_i32",
+    "Byte::to_i32",
+    "Option::fold"
+  ],
+  "prelude": "doc/glia/library/collections/preludes/collections.prelude",
+  "prelude_revision": 9,
+  "prelude_operations": [
+    "Fixture::mark",
+    "Fixture::stage",
+    "Fixture::build",
+    "Fixture::value",
+    "Fixture::call",
+    "Fixture::step",
+    "Fixture::risky"
+  ],
+  "schemes": "doc/glia/library/collections/preludes/collections.schemes.tsv",
+  "expected_schemes": {
+    "List::map": "('a -> 'b !e) -> list<'a> -> list<'b> !e",
+    "List::fold": "('s -> 'a -> 's !e) -> 's -> list<'a> -> 's !e",
+    "Map::get": "string -> map<'v> -> option<'v>",
+    "Map::update": "string -> (option<'v> -> option<'v> !e) -> map<'v> -> map<'v> !e"
+  },
+  "tables": {
+    "checker": "doc/glia/library/collections/checker.tsv",
+    "executable": "doc/glia/library/collections/executable.tsv",
+    "installed": "doc/glia/library/collections/installed.tsv",
+    "blockers": "doc/glia/library/collections/blockers.tsv"
+  },
+  "baseline_sha256": {
+    "doc/glia/library/README.md": "cfc585bee9f679c5c6e56efc389eff2c9b03f7f04c7bce83066e4a3123f33b2e",
+    "doc/glia/library/cases.tsv": "2f1ee3ed020411196e6e5738a994a9c155bf4cdec80b1453b3db4630859507bc",
+    "doc/glia/library/gates.tsv": "a0cbb3e68873bf33fcb136ec05ca756d9c2a2ed3d2e275864746ae66d4bbf509",
+    "doc/glia/library/inventory.tsv": "edc224288ae1f44e88131ce24cbb860dcb447180008cf7893e880ffe12e39b06",
+    "doc/glia/library/manifest.json": "447edf79eed5bd392ca34042ee15dcfa5b3085153096dff869d5eaa3e8ec68b9",
+    "doc/glia/library/validate.py": "0323491ab9b6b44b918f20fa72b4c1e2aa03f2abd8a7dac3ac6c9ee9c281a861",
+    "glia/frontend/tests/fixtures/ordinary.prelude": "41062be3cb0dcbb5b34a8e2a0126a2a4f64d85545421a297d5d40d939ed89d4b",
+    "glia/frontend/tests/fixtures/ordinary-shadow.prelude": "27dee28d28b61223ab920f46cb18c16a9d87e23bc246a12ef9e4f1f9862462ff",
+    "glia/frontend/tests/fixtures/ordinary.tsv": "03cad0b06cfde772999a4ff1db158d61fac3958ac1360e2cc92c8a19955862b4",
+    "glia/frontend/tests/fixtures/ordinary_cases.rs": "73ee414efb171e6695424068f5eeb2d9cea4b9bfefaa46cc758b87e8886b8628",
+    "glia/frontend/tests/fixtures/ordinary_checks.rs": "b7163f5f4aff9f4fc6a0a515ef8cd579b271c7465a40e023fa7380e06ec2dae9"
+  },
+  "baseline_programs": {
+    "count": 54,
+    "sha256": "240481eb9d78b4f9303c1549a40503ca669a31d60b243b1fd1fb8c86ecb78bea"
+  },
+  "pipeline": {
+    "directory": "doc/glia/library/collections/pipeline",
+    "tables": {
+      "reference": "doc/glia/library/collections/pipeline/reference.tsv",
+      "checker": "doc/glia/library/collections/pipeline/checker.tsv",
+      "execution": "doc/glia/library/collections/pipeline/execution.tsv",
+      "installed": "doc/glia/library/collections/pipeline/installed.tsv"
+    },
+    "probes": {
+      "pipe-scalar": {
+        "program": "doc/glia/library/collections/pipeline/programs/pipe-scalar.glia",
+        "segments_hex": [
+          "42"
+        ],
+        "events": "inc 32 -> 33; double 33 -> 66; output 42",
+        "sha256": "59b405771a80f60e80060ec875eba6ce43d1b039e17b750f76472e5078ecff1e"
+      },
+      "pipe-string": {
+        "program": "doc/glia/library/collections/pipeline/programs/pipe-string.glia",
+        "segments_hex": [
+          "2f646f6373"
+        ],
+        "events": "keep /about -> /about; route /about -> /docs; output /docs",
+        "sha256": "4baa0f4f8146f59f62bf4cf9abcd76e447a6b31881fe8a55f479c849c70dbda2"
+      },
+      "pipe-effects": {
+        "program": "doc/glia/library/collections/pipeline/programs/pipe-effects.glia",
+        "segments_hex": [
+          "49",
+          "41",
+          "61",
+          "42",
+          "62",
+          "16"
+        ],
+        "events": "input I; stage1 A; invoke1 a 10 -> 11; stage2 B; invoke2 b 11 -> 22; output 16",
+        "sha256": "1be02017cfcd1063c77d216c2a256be129871958e732c005d88ad24396d5a785"
+      },
+      "pipe-string-effects": {
+        "program": "doc/glia/library/collections/pipeline/programs/pipe-string-effects.glia",
+        "segments_hex": [
+          "49",
+          "43",
+          "2f646f6373"
+        ],
+        "events": "input I; route /about -> /docs; callback C; output /docs",
+        "sha256": "4f1bca39ba66768bcaf60ae36964ccca4f815478130003775c02bf71b6347dee"
+      }
+    },
+    "controls": {
+      "pipe-scalar-reversed": {
+        "program": "doc/glia/library/collections/pipeline/programs/pipe-scalar-reversed.glia",
+        "segments_hex": [
+          "41"
+        ],
+        "events": "double 32 -> 64; inc 64 -> 65; output 41",
+        "sha256": "8729e3ec43ecb274d31d42b6d1ab69aad8eeae26371a885b5a8ac5ca7813fc5c"
+      },
+      "pipe-string-empty": {
+        "program": "doc/glia/library/collections/pipeline/programs/pipe-string-empty.glia",
+        "segments_hex": [],
+        "empty_ranges": 1,
+        "events": "keep empty -> empty; output empty range",
+        "sha256": "3ed92c69f8ac0866d353640483a4dbb9307cc2cd81fbf57785e885bea5f0bf44"
+      }
+    },
+    "failure_matrix": [
+      "pipe-scalar",
+      "pipe-string",
+      "pipe-effects",
+      "pipe-string-effects",
+      "pipe-scalar-reversed"
+    ]
+  },
+  "qualifications": {
+    "reference": "validate.py derives pipeline/reference.tsv from pinned segment and event data without running compiler or runtime.",
+    "checker": {
+      "historical": {
+        "status": "locally-qualified",
+        "branch": "glia/1101-collection-prelude",
+        "commit": "66f86cf0716e58c6896a4e300b3c0527f455a33b",
+        "cases": 33,
+        "applied": 32,
+        "blocked": [
+          "pipe-short-circuit"
+        ],
+        "outcomes": {
+          "checked": 17,
+          "Mismatch": 11,
+          "NotCallable": 1,
+          "Conflict": 3
+        },
+        "planners": [
+          "Full",
+          "Guarded"
+        ],
+        "runs": 64,
+        "pipeline_probes": {
+          "status": "locally-qualified",
+          "checked": 4,
+          "planners": [
+            "Full",
+            "Guarded"
+          ]
+        },
+        "controls": {
+          "status": "locally-qualified",
+          "checked": 2,
+          "planners": [
+            "Full",
+            "Guarded"
+          ]
+        },
+        "evidence": "Monrovia .context/1101-checkpoints.md; local replay of glia-frontend pinned test and pipeline probe check"
+      },
+      "composition": {
+        "status": "locally-qualified",
+        "description": "Disposable local composition including short-circuit checkpoint cf5e90f3 and the collection prelude/map/pipe stack.",
+        "collection_branch": "glia/1101-collection-prelude",
+        "collection_commit": "84edf8bacc595d2b1fc06efca590fe9be3236604",
+        "short_circuit_branch": "glia/866-short-circuit",
+        "short_circuit_commit": "165c167b667c9bb9ccbe205b17a14c7369809e11",
+        "checkpoint": "cf5e90f33e88ef204aace5a907bcf4331c4a5f8c",
+        "merge_commit": "1aa03423320e421e678f5e565ef6267794be916a",
+        "tree": "c3c7291ba9e374bc7d17bdc0ccf4ae8335008ba7",
+        "cases": 33,
+        "applied": 33,
+        "blocked": [],
+        "outcomes": {
+          "checked": 18,
+          "Mismatch": 11,
+          "Conflict": 3,
+          "NotCallable": 1
+        },
+        "planners": [
+          "Full",
+          "Guarded"
+        ],
+        "runs": 66,
+        "pipeline_checks": {
+          "status": "locally-qualified",
+          "probes_checked": 4,
+          "controls_checked": 2,
+          "planners": [
+            "Full",
+            "Guarded"
+          ]
+        },
+        "pipe_short_circuit": {
+          "program": "doc/glia/library/collections/programs/pipe-short-circuit.glia",
+          "sha256": "6e258484e1bf2bba251e88e9fce4fbb1b0b0632e491a627deb77b340e521b882",
+          "expected": "checked"
+        },
+        "evidence": "Disposable merge 1aa03423 (84edf8ba + 165c167b); .context/1101-collections/checker-composition-replay.log"
+      }
+    },
+    "execution": {
+      "status": "locally-qualified",
+      "branch": "glia/1135-forward-application-lowering",
+      "commit": "339a4264ba06ac1a57c4f93bc95b17e9160393bd",
+      "harness": "tests/glia/emission/pipe.rs",
+      "owner": "Belmopan",
+      "probes": 4,
+      "failure_matrix": "FailTransfer/FailCompletion rows for all four probes and the reversed scalar control",
+      "evidence": "Belmopan .context/string-functions/stage-pipe3.log; independent replay at 339a4264",
+      "pr": "https://github.com/wetware/ww/pull/1288",
+      "controls": 2
+    },
+    "installed": {
+      "status": "blocked",
+      "blocked_by": [
+        "forward-application",
+        "pipe-lowering",
+        "installed-library"
+      ]
+    }
+  },
+  "collection_fixtures": {
+    "program_count": 33,
+    "programs_sha256": "64d6e467c59ecbb88e66804b58c9cccf898f8e2581a51540b16191abd23ca5c3",
+    "pipe_short_circuit_sha256": "6e258484e1bf2bba251e88e9fce4fbb1b0b0632e491a627deb77b340e521b882",
+    "prelude_sha256": "2730b917afb69d9599a1f4d5f05cbf703ad2754c608ada00f714f65886b7db05",
+    "schemes_sha256": "aa1972c46f1bd31258baa22258ddfcb1c86935635b061efb43f1d806739118b9"
+  }
+}

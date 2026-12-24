@@ -17,7 +17,7 @@ impl Emitter<'_> {
         action: usize,
     ) -> Result<Storage> {
         let invalid = || InvalidPlan { action };
-        let Some(Action::Value(producer, ValueKind::String)) =
+        let Some(Action::Value(producer, ValueKind::TEXT)) =
             plan.ops.get(action.checked_sub(1).ok_or_else(invalid)?)
         else {
             return Err(invalid());
@@ -53,19 +53,42 @@ impl Emitter<'_> {
         }
     }
 
-    pub(super) fn memory(&mut self, plan: &Plan<'_>, bytes: usize) -> Result<()> {
+    pub(super) fn literal_range(&mut self, text: &str, action: usize) -> Result<(u32, u32)> {
+        let Some(cursor) = &mut self.literal_cursor else {
+            if text.is_empty() {
+                return Ok((START as u32, 0));
+            }
+            return Err(InvalidPlan { action });
+        };
+        let start = *cursor;
+        *cursor = start.checked_add(text.len()).ok_or(OutputLimit)?;
+        Ok((
+            start.try_into().map_err(|_| OutputLimit)?,
+            text.len().try_into().map_err(|_| OutputLimit)?,
+        ))
+    }
+
+    pub(super) fn memory(&mut self, plan: &Plan<'_>, bytes: usize, import: bool) -> Result<()> {
         if bytes == 0 {
-            return self.put(write::MEMORY);
+            return self.put(if import {
+                write::MEMORY
+            } else {
+                "  (memory 1)\n"
+            });
         }
         if bytes > self.limits.output_bytes.min(STAGE_LIMIT) {
             return Err(OutputLimit);
         }
         let pages = (START + bytes).div_ceil(65536);
-        self.number(
-            "  (import \"glia.data.v2\" \"memory\" (memory ",
-            pages as i64,
-            "))\n",
-        )?;
+        if import {
+            self.number(
+                "  (import \"glia.data.v2\" \"memory\" (memory ",
+                pages as i64,
+                "))\n",
+            )?;
+        } else {
+            self.number("  (memory ", pages as i64, ")\n")?;
+        }
         self.number("  (data (i32.const ", START as i64, ") \"")?;
         // Concatenate in *emission* order: bodies, then the entry wrapper
         // containing initializers. At runtime the wrapper writes first.
@@ -76,7 +99,7 @@ impl Emitter<'_> {
             return Err(InvalidPlan { action: split });
         }
         for i in (split..plan.ops.len()).chain(0..split) {
-            if let Action::Value(node, ValueKind::String) = plan.ops[i] {
+            if let Action::Value(node, ValueKind::TEXT) = plan.ops[i] {
                 if let Op::String(text) = node.op {
                     self.string_bytes(text)?;
                 }
