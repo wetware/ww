@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   qualification continue saving shared base-branch caches
   ([#1253](https://github.com/wetware/ww/issues/1253)).
 
+- Connect Linux and macOS interface observation to opt-in multicast grants.
+  The Host withdraws retired grants before joining workers. Stock discovery
+  remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Add `Interfaces.watch` and a bounded Host capability server for discovery
   snapshots. Retiring a generation revokes its grants independently of
   snapshot reads. Stock discovery remains inactive
