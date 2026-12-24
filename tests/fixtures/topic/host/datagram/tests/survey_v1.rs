@@ -1462,8 +1462,9 @@ async fn v1_transient_watch_failure_does_not_kill_the_cell() {
         // The next watch wake fails once with a transient Overloaded.
         harness.interfaces.arm_watch_failure();
         harness
-            .set_interfaces(vec![link
-                .grant_with_suffixes(vec![tcp_suffix(2025), quic_v1_suffix(2026)])])
+            .set_interfaces(vec![
+                link.grant_with_suffixes(vec![tcp_suffix(2025), quic_v1_suffix(2026)])
+            ])
             .await?;
 
         // The Cell re-armed from the last known revision, applied the update
@@ -1530,14 +1531,22 @@ async fn v1_epoch_retirement_rejects_suspended_nomination_and_preserves_admissio
         assert_eq!(link.drain_packets().len(), 1);
 
         // A completed admission stays final.
-        let first = wire(&advertisement_packet(2, 0x7777_0002, vec![tcp_suffix(4040)]))?;
+        let first = wire(&advertisement_packet(
+            2,
+            0x7777_0002,
+            vec![tcp_suffix(4040)],
+        ))?;
         harness.inject(&link, &first, link.source).await?;
         assert_eq!(link.recorder.len(), 1);
 
         // Suspend the next nomination at the sink boundary, then retire the
         // epoch while the submission is suspended.
         link.arm_submit_hold();
-        let second = wire(&advertisement_packet(3, 0x7777_0003, vec![tcp_suffix(4040)]))?;
+        let second = wire(&advertisement_packet(
+            3,
+            0x7777_0003,
+            vec![tcp_suffix(4040)],
+        ))?;
         link.observe(&second, link.source).await?;
         link.wait_submit_held().await;
         epochs.send_modify(|epoch| epoch.seq += 1);
@@ -1610,15 +1619,21 @@ async fn v1_snapshot_replacement_with_fresh_generation_cancels_old_and_adopts_ne
 
         // The old generation's inbound is dead: its subscription was
         // cancelled, so nominations never reach the Cell again.
-        let remote_a =
-            wire(&advertisement_packet(2, 0x8888_0002, vec![tcp_suffix(4040)]))?;
+        let remote_a = wire(&advertisement_packet(
+            2,
+            0x8888_0002,
+            vec![tcp_suffix(4040)],
+        ))?;
         let _ = link_a.observe(&remote_a, link_a.source).await;
         tokio::task::yield_now().await;
         assert_eq!(link_a.recorder.len(), 0);
 
         // The fresh generation adopts nominations without a Cell restart.
-        let remote_c =
-            wire(&advertisement_packet(4, 0x8888_0004, vec![tcp_suffix(5050)]))?;
+        let remote_c = wire(&advertisement_packet(
+            4,
+            0x8888_0004,
+            vec![tcp_suffix(5050)],
+        ))?;
         harness.inject(&link_c, &remote_c, link_c.source).await?;
         {
             let records = link_c.recorder.records.borrow();
@@ -1711,8 +1726,9 @@ async fn v1_invalid_listen_suffix_is_isolated_without_killing_the_cell() {
 
         // An invalid listener-only update preserves the previous suffixes.
         harness
-            .set_interfaces(vec![link_a
-                .grant_with_suffixes(vec![vec![0x06, 0x00, 0x00]])])
+            .set_interfaces(vec![
+                link_a.grant_with_suffixes(vec![vec![0x06, 0x00, 0x00]])
+            ])
             .await?;
         harness.inject(&link_a, &request, link_a.source).await?;
         harness.advance(40).await?;
@@ -1725,8 +1741,7 @@ async fn v1_invalid_listen_suffix_is_isolated_without_killing_the_cell() {
 
         // A later valid update for the same generation applies.
         harness
-            .set_interfaces(vec![link_a
-                .grant_with_suffixes(vec![quic_v1_suffix(2026)])])
+            .set_interfaces(vec![link_a.grant_with_suffixes(vec![quic_v1_suffix(2026)])])
             .await?;
         harness.inject(&link_a, &request, link_a.source).await?;
         harness.advance(40).await?;
@@ -1792,7 +1807,11 @@ async fn v1_retirement_under_load_drops_pending_work_and_preserves_peer() {
             advertisement: None,
         })?;
         harness.inject(&link_a, &request, link_a.source).await?;
-        let ad = wire(&advertisement_packet(2, 0xAAAA_0002, vec![tcp_suffix(4040)]))?;
+        let ad = wire(&advertisement_packet(
+            2,
+            0xAAAA_0002,
+            vec![tcp_suffix(4040)],
+        ))?;
         harness.inject(&link_a, &ad, link_a.source).await?;
         assert_eq!(link_a.recorder.len(), 1);
 

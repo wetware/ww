@@ -99,8 +99,7 @@ fn v1_layout_bounds_and_wire_vectors() {
         assert_eq!(decode(&bytes).unwrap(), packet);
         let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(
-            hex,
-            PUBLISHED_VECTORS[index],
+            hex, PUBLISHED_VECTORS[index],
             "published wire vector {index} mismatch"
         );
         println!(
@@ -229,10 +228,7 @@ fn v1_active_passive_startup_and_jitter_variants() {
     // remain measured comparison evidence.
     let default = Timing::default();
     assert_eq!(
-        (
-            default.startup_jitter_min_ms,
-            default.startup_jitter_max_ms
-        ),
+        (default.startup_jitter_min_ms, default.startup_jitter_max_ms),
         (0, 20)
     );
     for (min, max) in [(0, 20), (0, 14), (5, 20)] {
@@ -899,10 +895,8 @@ fn simulate_pair(join: bool, jitter: (u64, u64), seed: u64) -> PairResult {
                 &mut queue,
             );
         }
-        result.peak_round_frames =
-            result.peak_round_frames.max(result.frames - frames_before);
-        result.peak_round_bytes =
-            result.peak_round_bytes.max(result.bytes - bytes_before);
+        result.peak_round_frames = result.peak_round_frames.max(result.frames - frames_before);
+        result.peak_round_bytes = result.peak_round_bytes.max(result.bytes - bytes_before);
         if candidate[0].is_some() && candidate[1].is_some() {
             result.first_send_max = if join {
                 first_send[1].unwrap() - start
@@ -911,8 +905,7 @@ fn simulate_pair(join: bool, jitter: (u64, u64), seed: u64) -> PairResult {
             };
             result.candidate_max = candidate[0].unwrap().max(candidate[1].unwrap()) - start;
             result.mutual = next - start;
-            result.suppressed =
-                a.counters().replies_suppressed + b.counters().replies_suppressed;
+            result.suppressed = a.counters().replies_suppressed + b.counters().replies_suppressed;
             return result;
         }
     }

@@ -224,10 +224,7 @@ async fn cancel_subscription(
 }
 
 /// Best-effort cancellation of every live subscription on clean-exit paths.
-async fn cancel_all(
-    runtimes: &BTreeMap<u64, InterfaceRuntime>,
-    metrics: &PhaseMetrics,
-) {
+async fn cancel_all(runtimes: &BTreeMap<u64, InterfaceRuntime>, metrics: &PhaseMetrics) {
     for runtime in runtimes.values() {
         let _ = cancel_subscription(runtime, metrics).await;
     }
@@ -577,8 +574,7 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
     let config_client: config_capnp::Client = system::get_extra(&extras, "config")?;
     let control: control::Client = system::get_extra(&extras, "control")?;
     let (config, measure, progress) = load_config(config_client).await?;
-    let (mut connection_revision, connected) =
-        watch_connectivity(connectivity.clone(), 0).await?;
+    let (mut connection_revision, connected) = watch_connectivity(connectivity.clone(), 0).await?;
     let mut engine = Engine::new(config, connected).map_err(config_error)?;
     let metrics = Rc::new(PhaseMetrics::default());
     let (sender, mut inbox) = mpsc::channel(INBOX_CAPACITY);
