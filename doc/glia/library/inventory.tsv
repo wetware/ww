@@ -1,0 +1,72 @@
+name	gate	provider	visibility	since	command	shell	browser	contract	effects	required authority	probe	module or domain	proposed implementation responsibility
+IO::read_byte	base	operation+adapter	operation	ops2	echo	?	?	unit -> Option Byte	input,suspend,fail(ReadError)	program stdin	echo	IO	#866 checker declarations + #866 IR / #869 representation + #1006 / #1012 I/O
+IO::write_byte	base	operation+adapter	operation	ops2	echo	?	?	Byte -> unit	output,suspend,fail(WriteError)	program stdout	echo	IO	#866 checker declarations + #866 IR / #869 representation + #1006 / #1012 I/O
+Byte::of_i32	base	ordinary+primitive	ordinary	ordinary3	emit	?	?	i32 -> Option Byte	pure	-	byte-now	Byte	#866 checker declarations + #866 IR / #869 representation
+Byte::to_i32	base	ordinary+primitive	ordinary	ordinary3	check-only	?	?	Byte -> i32	pure	-	convert	Byte	#866 checker declarations + #866 IR / #869 representation
+Option::fold	base	ordinary+primitive	ordinary	ordinary3	subset	?	?	b -> (a -> b !e) -> Option a -> b !e	strict arguments · final callback e on Some	callback only	fold-now	Option	#866 checker declarations + #866 IR / #869 representation
+Pair::first	products	ordinary+projection	optional checker	checker	not selected	?	?	pair(a,b) -> a	pure · preserve latent effects	-	pair	Pair	#866 checker declarations + #866 IR / #869 representation
+Pair::second	products	ordinary+projection	optional checker	checker	not selected	?	?	pair(a,b) -> b	pure · preserve latent effects	-	pair	Pair	#866 checker declarations + #866 IR / #869 representation
+IO::write_string	base	operation+adapter	operation	ops4	literal	?	?	string -> unit	output,suspend,fail(WriteError)	program stdout	hello	IO	#866 checker declarations + #866 IR / #869 representation + #1006 / #1012 I/O
+string	base	language+layout	type	ops4 literal use	literal	pending	?	valid UTF-8 bytes · immutable	pure value · strict initializer	-	binding	language	#866 checker declarations + #866 IR / #869 representation
+i32	base	language+primitive	type	existing	scalar	scalar	?	wrapping add/subtract/multiply/negate	pure	-	twice	language	#866 checker declarations + #866 IR / #869 representation
+bool	branch	language	type	pending	pending	pending	?	comparison and conditions	pure comparison · join both arms	-	starter	language	#866 checker declarations + #866 IR / #869 representation
+interpolation	format	language+source	syntax	pending	pending	pending	?	string holes then explicit conversion	hole effects in source order	holes only	address	language	#866 checker declarations + #1101 library + #866 IR / #869 representation
+Int::to_string	format	source+builder	module	pending	pending	pending	?	i32 -> decimal string	pure	-	format	Int	#1101 library + #866 IR / #869 representation
+stdout	handles	runtime binding	supplied	pending	pending	pending	?	destination selected by environment	value access only	explicit program sink	println	environment	#1006 / #1012 I/O
+IO::println	handles	source+adapter	module	pending	pending	pending	?	sink -> string -> unit	output,suspend,fail(WriteError) on completion	supplied sink	println	IO	#1101 library + #1006 / #1012 I/O
+Arithmetic::checked_add	result	source+primitive	module	pending	pending	pending	?	i32 -> i32 -> i32	fail(Overflow)	-	checked	Arithmetic	#1101 library + #866 IR / #869 representation
+Arithmetic::divide	result	source+primitive	module	pending	pending	pending	?	i32 -> i32 -> i32	fail(ZeroDivisor)	-	checked	Arithmetic	#1101 library + #866 IR / #869 representation
+Option	option	language+layout	type	restricted byte ABI	byte subset	pending	?	None / Some a · general construction and match pending	pure value	-	option	language	#866 checker declarations + #866 IR / #869 representation
+Result	result	language+layout	type	pending	pending	pending	?	Ok / Error as data · historical Err tracked separately	attempt catches only typed failures	operand only	config	language	#866 checker declarations + #866 IR / #869 representation
+Pair	products	language+layout	type	checker	unsupported	?	?	independent a and b	left then right	fields only	pair	language	#866 checker declarations + #866 IR / #869 representation
+List	list	language+layout	type	pending	pending	pending	?	immutable empty / cons / patterns	strict construction	-	paths	language	#866 checker declarations + #866 IR / #869 representation
+List::length	list	source	module	pending	pending	pending	?	list a -> count	pure within bounds · overflow open	-	frontier	List	#1101 library
+List::map	list	source	module	pending	pending	pending	?	transform -> list a -> list b	callback per element in order	callback only	addresses	List	#1101 library
+List::reverse	list	source	module	pending	pending	pending	?	list a -> list a	pure	-	addresses	List	#1101 library
+List::filter	list	source	module	pending	pending	pending	?	predicate -> list a -> list a	callback per element in order	callback only	repeated	List	#1101 library
+List::fold	list	source	module	pending	pending	pending	?	step -> seed -> list -> accumulator	step accumulator then element · propagate each stage	step only	frequency	List	#1101 library
+List::fold_until	list	source	module	pending	pending	pending	?	step -> seed -> list -> accumulator	Continue or successful Stop · escape skips suffix	step only	stop	List	#1101 library
+List::sort_by	entries	source	module	pending	pending	pending	?	key projection -> list -> sorted list	pure projection probe only	-	repeated	List	#1101 library
+Map	map	language+layout	type	pending	pending	pending	?	resident immutable string keys	pure local traversal · values keep identity	-	kv	language	#866 checker declarations + #866 IR / #869 representation
+Map::get	map	source+primitive	module	pending	pending	pending	?	string -> Map v -> Option v	pure	-	kv	Map	#1101 library + #866 IR / #869 representation
+Map::insert	map	source+primitive	module	pending	pending	pending	?	string -> v -> Map v -> Map v	pure	-	kv	Map	#1101 library + #866 IR / #869 representation
+Map::remove	map	source+primitive	module	pending	pending	pending	?	string -> Map v -> Map v	pure	-	kv	Map	#1101 library + #866 IR / #869 representation
+Map::update	map	source	module	pending	pending	pending	?	key -> (Option v -> Option v !e) -> Map v -> Map v !e	one invocation even for absence	callback only	frequency	Map	#1101 library
+Map::fold	map	source+primitive	module	pending	pending	pending	?	step -> seed -> map -> accumulator	step accumulator then key then value in profile order	step only	checked-map	Map	#1101 library + #866 IR / #869 representation
+Map::entries	entries	source	module	pending	pending	pending	?	map -> list of pairs	pure profile order	-	repeated	Map	#1101 library
+String::split_once	parser	source	module	pending	pending	pending	?	nonempty delimiter -> string -> optional pair	pure for fixture delimiter	-	config	String	#1101 library
+bytes	binary	layout+primitive	type	pending	pending	pending	?	immutable bounded octets	pure value · no public builder selected	-	hex	bytes	#866 IR / #869 representation
+stdin	cursor	runtime binding	supplied	pending	pending	pending	?	single program reader · no shell prompt access	input,suspend,fail(ReadError) at demand	explicit program source	copy	environment	#1136 stream
+IO::write_chunk	binary	source+adapter	module	pending	pending	pending	?	sink -> bytes -> unit	output,suspend,fail(WriteError)	supplied sink	copy	IO	#1101 library + #1006 / #1012 I/O
+Hex::encode	binary	source+builder	module	pending	pending	pending	?	bytes -> lowercase ASCII bytes	pure within checked bounds	-	hex	Hex	#1101 library + #866 IR / #869 representation
+Stream::each	cursor	source+adapter	module	pending	pending	pending	?	action -> view -> unit	consume source and action · suspend or fail	source + action	copy	Stream	#1101 library + #1136 stream
+Stream::map	cursor	source	module	pending	pending	pending	?	transform -> view -> view	defer pulls and callback	source + callback	hex	Stream	#1101 library
+Stream::filter	cursor	source	module	pending	pending	pending	?	predicate -> view -> view	defer pulls and predicate	source + predicate	filter	Stream	#1101 library
+Stream::count	cursor	source	module	pending	pending	pending	?	view -> count	consume · checked overflow proposal	source	count	Stream	#1101 library
+Stream::distinct	unique	source	module	pending	pending	pending	?	view string -> view string	defer · bound retained key set	source	distinct	Stream	#1101 library
+Stream::take	cursor	source	module	pending	pending	pending	?	nonnegative count -> view -> view	bounded demand, share cursor	source	stream-stop	Stream	#1101 library
+Text::lines	lines	source+decoder	module	pending	pending	pending	?	view bytes -> view string	demand, input, suspend, decode/read/limit failure	source	count	Text	#1101 library + #1137 text
+Text::words	lines	source+decoder	module	pending	pending	pending	?	scalar predicate -> view bytes -> view string	demand, decoding, predicate effects	source + predicate	wc	Text	#1101 library + #1137 text
+String::contains	calls	source	module	pending	pending	pending	?	needle -> string -> bool	pure literal substring	-	filter	String	#1101 library
+Url::parse	web	source	module	pending	pending	pending	?	text -> URL	typed parse failure	-	destinations	Url	#1101 library
+Url::resolve	web	source	module	pending	pending	pending	?	base -> reference -> URL	typed invalid reference	-	destinations	Url	#1101 library
+Url::without_fragment	web	source	module	pending	pending	pending	?	URL -> URL	pure	-	destinations	Url	#1101 library
+Url::same_origin	web	source	module	pending	pending	pending	?	base -> URL -> bool	pure	-	destinations	Url	#1101 library
+Url::path_and_query	web	source	module	pending	pending	pending	?	URL -> text	pure	-	destinations	Url	#1101 library
+Html::parse	web	source	module	pending	pending	pending	?	text -> bounded document	limit and parse policy open	-	destinations	Html	#1101 library
+Html::select	web	source	module	pending	pending	pending	?	selector -> document -> nodes	fixture selector only	-	destinations	Html	#1101 library
+Html::attribute	web	source	module	pending	pending	pending	?	name -> matched element -> text	absent attribute policy open	-	destinations	Html	#1101 library
+Http::get_html	http	source+service	module	pending	pending	pending	?	client -> URL -> bounded text	network,suspend,typed transport or policy failure	limited explicit client	http	Http	#1101 library + HTTP provider unassigned
+SharedMap::get	shared	source+service	module	pending	pending	pending	?	reader -> root -> key -> optional link	resolve,suspend,typed failure	version-scoped block reader	receive	SharedMap	#1101 library + #698 block reader
+SharedMap::materialize	shared	source+service	module	pending	pending	pending	?	reader -> root -> resident map	resolve,suspend,typed failure	version-scoped block reader	receive	SharedMap	#1101 library + #698 block reader
+Channel::create	worker	service	module	pending	pending	pending	?	capacity -> endpoints	allocate · resource limits	channel provider	endpoint	Channel	#1072 worker provider unassigned
+Channel::reader	worker	service	module	pending	pending	pending	?	channel -> receive end	project only	channel handle	endpoint	Channel	#1072 worker provider unassigned
+Channel::writer	worker	service	module	pending	pending	pending	?	channel -> send end	project only	channel handle	endpoint	Channel	#1072 worker provider unassigned
+Channel::receive	worker	service	module	pending	pending	pending	?	reader -> view job	demand,receive,suspend,failure	receive endpoint	worker	Channel	#1072 worker provider unassigned
+Channel::send	worker	service	module	pending	pending	pending	?	writer -> message -> unit	send,suspend,failure	send endpoint	worker	Channel	#1072 worker provider unassigned
+Executor::spawn	worker	service	module	pending	pending	pending	?	executor -> job reader -> ack writer -> result writer -> process	spawn,suspend,failure	scoped worker Executor and delegated endpoints	endpoint	Executor	#1072 worker provider unassigned
+Byte	base	language+layout	type	ops2	echo	?	?	octet 0 through 255	pure value	-	echo	language	#866 checker declarations + #866 IR / #869 representation
+Stream	cursor	source+adapter	type	pending	pending	pending	?	live advancing view	shared pending input and output	source or sink	stream-stop	Stream	#1101 library + #1136 stream
+string equality	branch	language+primitive	syntax	pending	pending	pending	?	UTF-8 byte equality	pure	-	starter	language	#866 checker declarations + #866 IR / #869 representation
+SharedVector	shared	source+service	module	pending	pending	pending	?	index and edit a pinned version · design probe only	resolution,typed failure	block reader and separate retention	vector	SharedVector	#1101 library + #698 block reader
+Map::fold_until	map	source+primitive	module	pending	pending	pending	?	step -> seed -> map -> accumulator	visit in profile order through Stop or escaping failure	step only	history	Map	#1101 library + #866 IR / #869 representation

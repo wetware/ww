@@ -1,0 +1,4 @@
+let missing previous =
+  match previous {
+    case Some n -> n + 1
+  }

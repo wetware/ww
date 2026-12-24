@@ -1,0 +1,58 @@
+id	gate	mode	prepend in order	fixture or invocation	expected observations	additional gates
+hello	base	command	-	empty input · stdout	Hello, World! LF · 1622-byte component for pinned build only	-
+echo	base	command	-	same bytes, independent post-spawn stdin 00 / ff / EOF · stdout	00 / ff / empty · no second read	-
+byte-now	base	command	-	stdout · try 255, 0, -1, 256	46 ff / 46 00 / 46 / 46 hex · fallback always runs	-
+convert	reverse-byte	command	-	stdout · 255	ff once when lowering is supported · force conversion even when unused	-
+fold-now	base	command	-	stdin 00 / ff / EOF · stdout	46 00 / 46 ff / 46 · failed prefix suppresses input · failed read leaves prefix only	-
+pure-fold	fold-result	definitions	-	choose 255 · choose 256	1 then 0 · empty residual row	-
+reject-pure	base	reject	-	check !pure with output callback	static effect conflict · no artifact	-
+reject-reuse	base	reject	-	reuse partial at Byte then i32	static mismatch at second callback · no artifact	-
+fresh-reuse	partial	command	-	explicit function in place of bound partial	accept fresh instantiations · no output	reverse-byte
+binding	locals	command	-	stdout · inject failure at writes 1 and 2	path: /about LF /about LF · exactly three ordered ranges, one initializer · failure skips suffix	-
+starter	branch	definitions	-	root "/" · root "/docs"	1 then 0 · string -> i32 pure	calls
+route	branch	command	-	stdout · change root argument to "/docs"	home then other · exactly one selected write on each run	calls
+reject-branch	branch	reject	-	invoke true with writer only in false arm · reverse arms	reject !pure in both · no callable artifact	-
+reject-arms	branch	reject	-	different branch types	reject i32 vs string at arm	-
+reject-condition	branch	reject	-	integer condition	reject non-bool	-
+address	format	definitions	-	address "/docs" · address "/about"	https://field.example/docs then https://field.example/about · no output	-
+address-command	format	command	address	stdout	both URLs in order with no delimiter · two whole values	-
+format	format	definitions	-	render 0 · render 42 · render minimum i32	0 links · 42 links · -2147483648 links	-
+println	handles	command	address	supplied stdout	https://field.example/about LF · completed before success	pipe,partial
+twice	callbacks	definitions	-	answer · replace add_one with (func n -> n * 2)	7 then 20 · exactly two invocations	-
+paths	list	definitions	-	List::length paths	5 including duplicates	-
+addresses	list	definitions	address,paths	urls	five URLs · reverse order docs, about, contact, docs, about	pipe,partial
+frequency	map	definitions	paths,option	Map::get "/docs" once and twice_seen · totals · revised	Some 1 then Some 2 · About=2 Docs=2 Contact=1 · revised Contact=2 · original unchanged	pipe,partial
+repeated	entries	definitions	paths,option,frequency	names · substitute revised for totals	sorted /about /docs · then /about /contact /docs	pipe
+stop	list	definitions	-	result · repeat empty	3 after visiting 1,2,3 only · empty returns seed 0	branch
+checked	result	definitions	-	add max_i32 1 · divide 1 0 · divide min_i32 -1	Overflow · ZeroDivisor · success min_i32 · preserve historical fixture outcome	-
+checked-map	result	definitions	-	sum with max_i32, 1, 1 in traversal order	caught Overflow once · no speculative suffix	map,pipe,partial
+pair	products	definitions	-	answer · project a pair containing a writing function	independent i32 and unit · projection never invokes function	-
+kv	map	definitions	-	lookup empty/saved/replaced/deleted/saved	None · Some None · Some (Some "v") · None · Some None	pipe,partial
+config	parser	definitions	-	setting "port=80" · "x=a=b" · "=80" · "port"	Ok ("port","80") · Ok ("x","a=b") · Error "empty key" · Error "missing =" · returned data	calls
+frontier	frontier	definitions	site	result · add Contact self-link	4 pages 8 edges then 4 pages 9 edges · no read grant	-
+copy	cursor	command	-	stdin data/octets.bin in short reads · stdout	identical bytes · sticky EOF · fail incomplete sink	pipe,handles,partial
+hex	cursor	command	-	stdin data/octets.bin · stdout	ASCII 00ff4100 without LF · contiguous writes	pipe,handles,partial
+count	report	command	-	data/paths.txt or empty stdin · stdout	5 LF or 0 LF	-
+distinct	unique	command	-	data/paths.txt or empty stdin · stdout	3 LF or 0 LF · bound remembered keys	-
+filter	report	command	-	data/filter.txt in every split · stdout	error é LF last error LF · normalization explicit · reuse errors at prompt	calls
+wc	report	command	-	data/words.bin · stdout	3 LF for five-byte wc control · 4 LF with Unicode White_Space · check overflow	branch
+stream-stop	report	definitions	-	consume stdout stdin with ab CR LF z EOF in one read	ab LF z LF · cursor alias retains z	pipe
+destinations	web	definitions	-	destinations base on data/home.html	exact paths.txt list with duplicates and fragments removed · keep queries · reject foreign origins	callbacks
+http	http	definitions	destinations	read_page with bounded fixture client · deny missing client	same five paths · empty successful page differs from failed read · no real network	callbacks
+shared	shared	definitions	-	check fixture_lookup "B" then "Z" · unavailable index block	ready to fetch · unknown sound · lookup failed · missing payload still yields link	calls
+receive	shared	definitions	shared	authorized reader and pinned root · load then revoke reader	fallible read · materialize once · offline resident lookup makes no resolver call	partial
+deny	shared	reject	-	attempt shared read under !pure	reject residual resolution and suspension even after handling typed failure	result
+retry	retry	definitions	-	result · swap first two replies · duplicate fresh	empty pending, total 8 each time · one accepted contribution	products,partial
+worker	worker	definitions	site	job ("2",(2,"/about")) · only job reader, ack and result writers	ack before result · two outgoing links · a full queue suspends · cancellation releases resources	pipe,partial
+endpoint	worker	definitions	-	three distinct channels capacity 16 and scoped executor · then withhold executor	one worker or denial before spawn · no ambient authority	callbacks
+vector	shared	definitions	-	authorized fixture order A B A C · replace position 2 by B · inspect both versions	A B B C · original remains A B A C · invalid position fails distinctly	products
+site	list	definitions	-	links "/" after lists become available	exact five paths including repeats · Contact has no edges	branch
+settings	config-map	definitions	config	settings on ["port=80","mode=a=b","port=81"] · malformed second line	Ok map with port 81 and mode a=b · Error without a partial map · duplicate policy is fixture-only	partial
+page	signatures	phrases	address	submit declaration and definition together · page 7 then page "/"	reject the number, retain binding and return https://field.example/	-
+history	entries	definitions	-	keys and prefix on first, second, third, changed	two distinct UTF-8 keys in identical profile order · first key only on stdout, result 1 · prefix {} returns 0 silently	pipe,partial
+update	map	definitions	-	edit {} then edit result · pause on each write, then inject failure	one ! per edit, insert then remove · no replay on resume, no new root on failure, old root usable	-
+aliases	report	command	stream-stop	stdin ab CR LF z EOF · split at every boundary	ab LF z LF · stopping one view does not discard the shared suffix	-
+retained	locals	phrases	-	path then path 1 then path	quoted "/about" · reject application · unchanged quoted value · no program output	-
+frontier-command	frontier	command	site,frontier	supplied stdout · change Contact to link to itself	4 pages, 8 links LF then 4 pages, 9 links LF · same for independently authorized artifact	handles,format
+option	option	definitions	-	bump None then bump (Some 1)	Some 1 then Some 2 · no grant	-
+reject-option	option	reject	-	check coverage	missing None · no published definition	-

@@ -1,0 +1,4 @@
+let fold = List::fold (func acc x -> acc)
+let main () =
+  let _ = fold 0 [1] in
+  fold "seed" ["a"]

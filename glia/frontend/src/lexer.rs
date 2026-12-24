@@ -59,9 +59,9 @@ pub(crate) fn next(source: &str, offset: usize) -> Token<'_> {
             end
         }
         Some('=' | '!' | '<' | '>') if tail.as_bytes().get(1) == Some(&b'=') => 2,
-        // Keep `||` distinct from two single-bar forward stages for future
-        // short-circuit disjunction.
+        // Keep short-circuit operators distinct from single-bar forward stages.
         Some('|') if tail.starts_with("||") => 2,
+        Some('&') if tail.starts_with("&&") => 2,
         Some(':') if tail.starts_with("::") => 2,
         Some('-') if tail.starts_with("->") => 2,
         Some('!')

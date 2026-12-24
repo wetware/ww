@@ -1,0 +1,9 @@
+let hrefs body =
+  body | Html::parse | Html::select "a[href]" | List::map (Html::attribute "href")
+let destination base raw = raw | Url::resolve base | Url::without_fragment
+let destinations base body =
+  hrefs body
+  | List::map (destination base)
+  | List::filter (Url::same_origin base)
+  | List::map Url::path_and_query
+let base = Url::parse "https://field.example/"

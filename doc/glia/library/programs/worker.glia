@@ -1,0 +1,7 @@
+let process acks results job =
+  let (key, payload) = job in
+  let (generation, path) = payload in
+  let _ = Channel::send acks (key, generation) in
+  Channel::send results (key, (generation, links path))
+let worker jobs acks results =
+  Channel::receive jobs | Stream::each (process acks results)

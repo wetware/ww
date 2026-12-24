@@ -1,0 +1,5 @@
+let bump previous =
+  match previous {
+    case None -> Some 1
+    case Some n -> Some (n + 1)
+  }
