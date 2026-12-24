@@ -1,0 +1,3 @@
+let main () =
+  let _ = perform IO::write_string (address "/docs") in
+  perform IO::write_string (address "/about")

@@ -10,7 +10,6 @@ mod checks;
 
 use glia_frontend::{
     analysis::{analyze_with_pinned, Analysis, Failure, Prelude, Retention},
-    parse_file,
     types::Planning,
 };
 
@@ -42,16 +41,8 @@ fn bandung_collection_probes_match_checker_verdicts() {
     let mut checked = 0;
     let mut rejected = 0;
     let mut total = 0;
-    let mut blocked = 0;
     for case in cases::cases() {
         total += 1;
-        if case.id == "pipe-short-circuit" {
-            // `||` is intentionally unimplemented. Keep the corpus row
-            // visible, but do not claim its Bandung `checked` verdict.
-            assert!(parse_file(case.source).is_err(), "{}", case.id);
-            blocked += 1;
-            continue;
-        }
         let pinned = if case.schemes {
             assert_eq!(selected.len(), 4);
             selected
@@ -102,8 +93,6 @@ fn bandung_collection_probes_match_checker_verdicts() {
             }
         }
     }
-    assert_eq!((total, blocked, checked, rejected), (33, 1, 17 * 2, 15 * 2));
-    println!(
-        "collection probes total={total} checked={checked} rejected={rejected} blocked={blocked}"
-    );
+    assert_eq!((total, checked, rejected), (33, 18 * 2, 15 * 2));
+    println!("collection probes total={total} checked={checked} rejected={rejected}");
 }

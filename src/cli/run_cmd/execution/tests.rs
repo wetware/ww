@@ -14,10 +14,12 @@ use ww::system_capnp::{auth_policy, executable, membrane};
 
 const COMMAND: &str = include_str!("../../../../tests/fixtures/counted-start-component.wat");
 const SPIN: &str = include_str!("../../../../tests/fixtures/spinning-component.wat");
+const ERROR_EXIT: &str = include_str!("../../../../tests/fixtures/error-exit-component.wat");
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Case {
     Success,
+    ExitStatus,
     CompileOnly,
     RefuseLoad,
     Retire,
@@ -441,6 +443,7 @@ impl Case {
             | Self::WithholdKillReply
             | Self::DisconnectWait
             | Self::DisconnectSpawn => SPIN,
+            Self::ExitStatus => ERROR_EXIT,
             _ => COMMAND,
         }
     }
@@ -509,7 +512,10 @@ impl Case {
                     // Reading input proves spawn returned and all streams opened.
                     let mut input = futures::stream::poll_fn(|_| {
                         if !signals.input.swap(true, Ordering::SeqCst)
-                            && !matches!(self, Self::Success | Self::Image(Image::Exact))
+                            && !matches!(
+                                self,
+                                Self::Success | Self::Image(Image::Exact) | Self::ExitStatus
+                            )
                         {
                             assert_root_charged(&client_resources);
                             match self {
@@ -611,7 +617,10 @@ impl Case {
                 | Self::DisconnectWait
                 | Self::WithholdKillReply
         );
-        let completed = matches!(self, Self::Success | Self::Image(Image::Exact));
+        let completed = matches!(
+            self,
+            Self::Success | Self::Image(Image::Exact) | Self::ExitStatus
+        );
         let admitted = running || cleanup || completed || self == Self::DisconnectSpawn;
         let loaded = compiled
             && !matches!(
@@ -640,6 +649,16 @@ impl Case {
         let expected = match self {
             Self::Success | Self::Image(Image::Exact) => {
                 return assert_eq!(result.unwrap(), ExitCode::SUCCESS)
+            }
+            // A run returning an error must surface as a non-zero exit status,
+            // not a transport error, through the user-bound Runtime.
+            Self::ExitStatus => {
+                let code = result.unwrap();
+                return assert_ne!(
+                    code,
+                    ExitCode::SUCCESS,
+                    "expected a non-zero exit status, got {code:?}"
+                );
             }
             // Piped stderr requires initialization before Process handoff.
             Self::Image(Image::ZeroFuel) => "failed to initialize",
@@ -705,6 +724,15 @@ fn assert_root_charged(resources: &Arc<cache::HostResources>) {
         .wait_for_cleanup_capacity()
         .now_or_never()
         .is_none());
+}
+
+#[tokio::test]
+async fn non_zero_exit_status_propagates_through_the_user_bound_runtime() {
+    // The issued Runtime executes a component whose run returns an error. The
+    // CLI must surface a non-zero exit status rather than a transport error.
+    timeout(SETUP_TIMEOUT, Case::ExitStatus.run())
+        .await
+        .unwrap_or_else(|_| panic!("timeout: ExitStatus"));
 }
 
 #[tokio::test]

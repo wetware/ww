@@ -83,16 +83,31 @@ struct Local {
 #[derive(Clone, Copy)]
 enum Storage {
     Slot(ValueKind, u32),
-    Text { start: u32, len: u32 },
+    /// Legacy static data range, resolved before writing.
+    Text {
+        start: u32,
+        len: u32,
+    },
+    /// Dynamic offset and length locals for machine-valued text.
+    Range {
+        offset: u32,
+        len: u32,
+    },
 }
 
-fn machine_value(kind: ValueKind) -> bool {
-    !matches!(kind, ValueKind::Scalar(Unit) | ValueKind::String)
+fn operands(kind: ValueKind, text_machine: bool) -> Option<usize> {
+    match kind {
+        ValueKind::Scalar(Scalar::Unit) => Some(0),
+        ValueKind::Scalar(Scalar::Text) => Some(if text_machine { 2 } else { 0 }),
+        ValueKind::Scalar(Scalar::I32) | ValueKind::Byte | ValueKind::OptionByte => Some(1),
+        ValueKind::Pair(_) => None,
+    }
 }
 
 struct Emitter<'a> {
     work: &'a mut u32,
     limits: Limits,
+    text_machine: bool,
     locals: Vec<Option<Local>>,
     text: String,
     literal_cursor: Option<usize>,
@@ -130,6 +145,7 @@ impl Requirements {
 }
 
 fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
+    let text_machine = plan.text_calls;
     charge(work, plan.ops.len())?;
     // One entry call and one success tag. An effectful entry supplies that
     // tag itself so the wrapper can forward failure unchanged.
@@ -138,7 +154,9 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
         machine: 1,
         ..Default::default()
     };
-    let mut depth = 0usize;
+    let mut logical_depth = 0usize;
+    let mut machine_depth = 0usize;
+    let mut suspended_depth = 0usize;
     let mut regions = 0usize;
     let mut string_output = false;
     let entry = plan
@@ -147,28 +165,33 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
         .ok_or(InvalidPlan { action: 0 })?;
     for (i, &action) in plan.ops.iter().enumerate() {
         let invalid = InvalidPlan { action: i };
-        // Logical unit has no machine payload. Byte and Option Byte
-        // each occupy one i32. Include transient operands within each action.
-        let (current, instructions) = match action {
+        let (next, instructions) = match action {
             Action::Declare(_) => (None, 0),
             Action::Value(_, ValueKind::Pair(_))
             | Action::Bind(_, ValueKind::Pair(_))
             | Action::SaveLeft(_)
             | Action::FinishPair(..) => return Err(invalid),
-            Action::Value(node, ValueKind::String) => {
+            Action::Value(node, ValueKind::TEXT) => {
                 if let Op::String(text) = node.op {
                     need.literal_bytes = need
                         .literal_bytes
                         .checked_add(text.len())
                         .ok_or(OutputLimit)?;
                 }
-                (Some(ValueKind::String), 0)
+                let width = operands(ValueKind::TEXT, text_machine).ok_or(invalid)?;
+                (Some(ValueKind::TEXT), width)
             }
-            Action::Value(_, kind) => (Some(kind), usize::from(machine_value(kind))),
-            Action::Bind(_, kind) => (None, usize::from(machine_value(kind))),
+            Action::Value(_, kind) => {
+                let width = operands(kind, text_machine).ok_or(invalid)?;
+                (Some(kind), width)
+            }
+            Action::Bind(_, kind) => {
+                let width = operands(kind, text_machine).ok_or(invalid)?;
+                (None, width)
+            }
             Action::Byte(op) => match op {
                 ByteAction::OfI32 { .. } => {
-                    need.machine = need.machine.max(depth + 4);
+                    need.machine = need.machine.max(machine_depth + 4);
                     (Some(ValueKind::OptionByte), 6)
                 }
                 ByteAction::Fallback(_) => {
@@ -178,7 +201,7 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
                 }
                 ByteAction::Callback(_) => (None, 0),
                 ByteAction::IfSome { .. } => {
-                    need.machine = need.machine.max(depth + 2);
+                    need.machine = need.machine.max(machine_depth + 2);
                     (None, 4)
                 }
                 ByteAction::End(_) => {
@@ -193,14 +216,17 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
                     } else if !plan.init.contains(&i) {
                         return Err(invalid);
                     }
-                    need.machine = need.machine.max(depth + 2);
+                    need.machine = need.machine.max(machine_depth + 2);
                     if matches!(op, ByteAction::ReadOrFail(_)) {
                         need.read = true;
                         (Some(ValueKind::OptionByte), 9)
-                    } else if let ByteAction::WriteStringOrFail(_) = op {
+                    } else if matches!(op, ByteAction::WriteStringOrFail(_)) {
                         need.write = true;
                         string_output = true;
-                        (Some(ValueKind::Scalar(Unit)), 7)
+                        (
+                            Some(ValueKind::Scalar(Unit)),
+                            if text_machine { 5 } else { 7 },
+                        )
                     } else {
                         need.write = true;
                         (Some(ValueKind::Scalar(Unit)), 11)
@@ -214,37 +240,52 @@ fn requirements(plan: &Plan<'_>, work: &mut u32) -> Result<Requirements> {
                 1,
             ),
             Action::BeginRhs(_) => {
-                depth += 1;
-                need.suspended = need.suspended.max(depth);
+                suspended_depth += 1;
+                logical_depth += 1;
+                machine_depth += 1;
+                need.suspended = need.suspended.max(suspended_depth);
                 (None, 0)
             }
             Action::Arithmetic(step) => match step.operator {
                 ArithmeticOperator::Negate => {
                     // The temporary -1 is live above the current operand.
-                    need.machine = need.machine.max(depth + 2);
+                    need.machine = need.machine.max(machine_depth + 2);
                     (Some(ValueKind::Scalar(I32)), 2)
                 }
                 ArithmeticOperator::Infix(_) => {
-                    depth = depth.checked_sub(1).ok_or(invalid)?;
+                    let Some(suspended) = suspended_depth.checked_sub(1) else {
+                        return Err(invalid);
+                    };
+                    let Some(logical) = logical_depth.checked_sub(1) else {
+                        return Err(invalid);
+                    };
+                    let Some(machine) = machine_depth.checked_sub(1) else {
+                        return Err(invalid);
+                    };
+                    suspended_depth = suspended;
+                    logical_depth = logical;
+                    machine_depth = machine;
                     (Some(ValueKind::Scalar(I32)), 1)
                 }
             },
         };
-        need.logical = need.logical.max(depth + usize::from(current.is_some()));
+        need.logical = need
+            .logical
+            .max(logical_depth + usize::from(next.is_some()));
         need.machine = need
             .machine
-            .max(depth + usize::from(current.is_some_and(machine_value)));
+            .max(machine_depth + next.map_or(0, |kind| operands(kind, text_machine).unwrap_or(0)));
         need.instructions = need
             .instructions
             .checked_add(instructions)
             .ok_or(OperationLimit)?;
     }
-    if depth != 0 || regions != 0 {
+    if logical_depth != 0 || machine_depth != 0 || suspended_depth != 0 || regions != 0 {
         return Err(InvalidPlan {
             action: plan.ops.len(),
         });
     }
-    if !string_output {
+    if !text_machine && !string_output {
         need.literal_bytes = 0;
     }
     if need.read {
@@ -284,10 +325,11 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         .scratch_bytes
         .checked_sub(bytes)
         .ok_or(ScratchLimit)?;
+    let text_machine = plan.text_calls;
     let mut suspended = Vec::new();
     let mut folds = Vec::new();
     let mut need = Requirements::default();
-    if !plan.program.steps.is_empty() || plan.program.first_byte.is_some() {
+    if !plan.program.steps.is_empty() || plan.program.first_byte.is_some() || plan.text_calls {
         need = requirements(plan, work)?;
         let functions = count
             .checked_add(1 + need.first_body())
@@ -326,6 +368,7 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
     let mut e = Emitter {
         work,
         limits,
+        text_machine,
         locals,
         text: String::new(),
         literal_cursor: (need.literal_bytes != 0).then_some(strings::START),
@@ -338,7 +381,7 @@ fn emit(plan: &Plan<'_>, work: &mut u32, limits: Limits) -> Result<String> {
         e.put(read::IMPORT)?;
     }
     if need.read || need.write {
-        e.memory(plan, need.literal_bytes)?;
+        e.memory(plan, need.literal_bytes, true)?;
     }
     if need.read {
         charge(e.work, 1)?;
@@ -469,25 +512,48 @@ impl Emitter<'_> {
                     action: range.start,
                 });
             };
-            if b.key.argument == I32 {
-                if parameter.is_none() {
+            let argument = ValueKind::Scalar(b.key.argument);
+            let width = operands(argument, self.text_machine).ok_or(InvalidPlan {
+                action: range.start,
+            })?;
+            if width != 0 && parameter.is_none() {
+                return Err(InvalidPlan {
+                    action: range.start,
+                });
+            }
+            match width {
+                0 => {}
+                1 => self.put(" (param i32)")?,
+                2 => self.put(" (param i32 i32)")?,
+                _ => {
                     return Err(InvalidPlan {
                         action: range.start,
-                    });
+                    })
                 }
-                self.put(" (param i32)")?;
-                slots = 1;
             }
+            slots = width as u32;
             if let Some(id) = parameter {
-                self.bind(
-                    owner,
-                    id,
-                    Storage::Slot(ValueKind::Scalar(b.key.argument), 0),
-                    range.start,
-                )?;
+                let storage = if width == 2 {
+                    Storage::Range { offset: 0, len: 1 }
+                } else {
+                    Storage::Slot(argument, 0)
+                };
+                self.bind(owner, id, storage, range.start)?;
             }
-            if b.key.result == I32 || (need.entry_io && owner == plan.entry) {
-                self.put(" (result i32)")?;
+            let result = ValueKind::Scalar(b.key.result);
+            let result_width = operands(result, self.text_machine).ok_or(InvalidPlan {
+                action: range.start,
+            })?;
+            match result_width {
+                0 if need.entry_io && owner == plan.entry => self.put(" (result i32)")?,
+                0 => {}
+                1 => self.put(" (result i32)")?,
+                2 => self.put(" (result i32 i32)")?,
+                _ => {
+                    return Err(InvalidPlan {
+                        action: range.start,
+                    })
+                }
             }
         } else {
             self.put(" (export \"glia_main_v2\") (result i32)")?;
@@ -501,20 +567,24 @@ impl Emitter<'_> {
         let mut temporary = false;
         let mut index = slots;
         for action in actions {
-            let reserve = match action {
+            let count = match action {
                 Action::Byte(
                     ByteAction::OfI32 { .. }
                     | ByteAction::WriteOrFail(_)
                     | ByteAction::ReadOrFail(_),
                 ) if !temporary => {
                     temporary = true;
-                    true
+                    1
                 }
-                Action::Byte(ByteAction::IfSome { .. }) => true,
-                Action::Bind(d, kind) => !d.discard && machine_value(*kind),
-                _ => false,
+                Action::Byte(ByteAction::IfSome { .. }) => 1,
+                Action::Bind(d, kind) if !d.discard => {
+                    // Logical products cannot reach emission. Keep their old
+                    // reservation so the action loop reports their exact site.
+                    operands(*kind, self.text_machine).unwrap_or(1)
+                }
+                _ => 0,
             };
-            if reserve {
+            for _ in 0..count {
                 if slots as usize >= self.limits.locals {
                     return Err(LocalLimit);
                 }
@@ -586,10 +656,29 @@ impl Emitter<'_> {
                         _ => return Err(invalid()),
                     }
                 }
-                // The consumer checks the exact producer and resolves its
-                // static range. String values use no Wasm operands or locals.
-                Action::Value(_, ValueKind::String) if top.is_none() => {
-                    top = Some(ValueKind::String);
+                // Legacy string values use static ranges and no Wasm operands.
+                // Machine-valued text pushes or loads its offset and length.
+                Action::Value(node, ValueKind::TEXT) if top.is_none() => {
+                    if self.text_machine {
+                        match node.op {
+                            Op::String(text) => {
+                                let (start, len) = self.literal_range(text, i)?;
+                                self.instruction("    i32.const ", start.into())?;
+                                self.instruction("    i32.const ", len.into())?;
+                            }
+                            Op::Reference(r) => {
+                                let Storage::Range { offset, len } =
+                                    self.lookup(scope, r.binding, i)?
+                                else {
+                                    return Err(invalid());
+                                };
+                                self.instruction("    local.get ", offset.into())?;
+                                self.instruction("    local.get ", len.into())?;
+                            }
+                            _ => return Err(invalid()),
+                        }
+                    }
+                    top = Some(ValueKind::TEXT);
                 }
                 Action::Value(node, repr)
                     if top.is_none() && !matches!(repr, ValueKind::Pair(_)) =>
@@ -619,10 +708,23 @@ impl Emitter<'_> {
                     if top == Some(repr) && !matches!(def.kind, Initializer::Function { .. }) =>
                 {
                     top = None;
-                    if repr == ValueKind::String {
-                        let value = self.string_value(plan, scope, def.body, i)?;
-                        if !def.discard {
-                            self.bind(scope, def.binding, value, i)?;
+                    if repr == ValueKind::TEXT {
+                        if self.text_machine {
+                            if def.discard {
+                                self.put("    drop\n    drop\n")?;
+                            } else {
+                                let offset = index;
+                                let len = offset.checked_add(1).ok_or(invalid())?;
+                                index = len.checked_add(1).ok_or(invalid())?;
+                                self.instruction("    local.set ", len.into())?;
+                                self.instruction("    local.set ", offset.into())?;
+                                self.bind(scope, def.binding, Storage::Range { offset, len }, i)?;
+                            }
+                        } else {
+                            let value = self.string_value(plan, scope, def.body, i)?;
+                            if !def.discard {
+                                self.bind(scope, def.binding, value, i)?;
+                            }
                         }
                     } else if !def.discard {
                         self.bind(scope, def.binding, Storage::Slot(repr, index), i)?;

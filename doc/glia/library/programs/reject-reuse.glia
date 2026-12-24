@@ -1,0 +1,5 @@
+let ignore_or = Option::fold ()
+let main () =
+  let _ = ignore_or (func b -> let _ = Byte::to_i32 b in ()) (Byte::of_i32 0) in
+  let _ = ignore_or (func n -> let _ = n + 1 in ()) in
+  ()

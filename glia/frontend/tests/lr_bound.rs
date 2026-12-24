@@ -109,7 +109,7 @@ fn empty_reductions_bound_stack_growth() {
     check(
         include_str!(concat!(env!("OUT_DIR"), "/grammar.rs")),
         "i16",
-        38,
+        40,
     );
     check(
         include_str!(concat!(env!("OUT_DIR"), "/prelude.rs")),

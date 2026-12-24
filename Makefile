@@ -355,8 +355,10 @@ test-glia-stage: glia-stage-fixtures
 
 .PHONY: test-glia-installation
 # The test stages its own signed inventories from these component outputs.
+# Speed up repeated verification of the debug Host only in this test invocation.
 test-glia-installation: $(FHS_COMPONENTS) glia-stage-fixtures
-	WW_TEST_REQUIRE_KUBO=1 cargo test --locked -p ww --test cli_image_update -- \
+	WW_TEST_REQUIRE_KUBO=1 cargo test --locked --config 'profile.test.package."sha2:0.10".opt-level=3' \
+		-p ww --test cli_image_update -- \
 		--ignored --exact glia_installation::signed_tools_follow_the_running_host_root \
 		--test-threads=1 --format pretty --color never
 

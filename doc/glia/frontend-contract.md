@@ -21,7 +21,9 @@ expr       = definition "in" expr | "func" parameter { parameter } "->" expr
            | "let" pair_pat "=" expr "in" expr
            | "match" expr "{" arm { arm } "}"
            | "if" expr "then" expr "else" expr | pipe
-pipe       = compare { "|" compare }
+pipe       = or { "|" or }
+or         = and { "||" and }
+and        = compare { "&&" compare }
 compare    = sum [ comparison sum ]
 arm        = "case" pattern "->" expr
 pattern    = binder | "None" | "Some" pattern | "true" | "false"
@@ -51,8 +53,8 @@ Identifiers match `[A-Za-z][A-Za-z0-9_]*`. Reserve `let`, `in`, `func`,
 `perform` and `operation`. In source expressions and binders, also reserve
 `true`, `false`, `if`, `then`, `else`, `Some`, `None`, `match`, `case` and
 `record`. These additional words remain available as members after `::`.
-Recognize `!pure` as one token. `||` is one reserved token for future
-short-circuit disjunction and does not parse as two pipe stages. A `{`
+Recognize `!pure` as one token. `||` and `&&` are short-circuit tokens and
+do not parse as two pipe stages or two applications. A `{`
 immediately followed by `case` opens match arms; an ordinary `{` begins a
 map literal. In a type, `Option` requires one type argument.
 `decimal` contains one or more ASCII digits. Whitespace, including newline,
@@ -104,7 +106,22 @@ for ordered `PipeStep` values; each stage reuses an `Application` with the
 input judgment as argument and the stage judgment as callee. A type mismatch
 reports the incompatible stage span using the preceding result and expected
 input. The pipe belongs inside a binding's right-hand side. Keep inline and
-leading-bar multiline forms equivalent. `||` does not parse as two stages.
+leading-bar multiline forms equivalent. `||` and `&&` bind more tightly
+than `|` as described below.
+
+Short-circuit Boolean operators `&&` and `||` bind more tightly than `|`
+and less tightly than comparisons, arithmetic and application. Both are
+left-associative and `&&` binds more tightly than `||`. Both operands must
+be `bool` and the result is `bool`. Evaluate the left operand once; evaluate
+the right operand only when the left does not determine the result (`true`
+for `||`, `false` for `&&`). Static checking still checks both operands in
+source order and joins both operand effects in that order, so `!pure`
+constraints include a potentially skipped right operand. Use
+`Expression::ShortCircuit` and `ShortCircuitOperator::{And, Or}` to inspect
+both operands and the exact operator span; `Analysis::short_circuit` and
+`Checked::short_circuit` expose the checked operand, join and effect view. A type mismatch points to the
+offending operand span. In `a || b | f`, `f` receives the short-circuit
+result because `|` remains lowest precedence.
 
 Use `Some (f x)` for a computed payload. A local pair binding accepts
 only names, discards and nested pairs. Pattern names start with a
@@ -127,11 +144,14 @@ the subject type, even for a literal subject.
 
 These are [source checking rules](source-analysis.md#branching),
 [forward application rules](source-analysis.md#forward-application),
-[map rules](source-analysis.md#map-types-and-literals) and
-[list/pattern rules](source-analysis.md#immutable-lists).
+[Boolean short-circuit rules](source-analysis.md#boolean-short-circuit),
+[list rules](source-analysis.md#immutable-lists),
+[map rules](source-analysis.md#map-types-and-literals),
+[option and pattern rules](source-analysis.md#options-and-local-patterns) and
+[pinned collection declarations](source-analysis.md#pinned-collection-declarations).
 The scalar shell adapter and command IR do not yet execute these forms;
-they reject list, map, match, destructuring and pipeline expressions as
-`Unsupported`.
+they reject list, map, match, destructuring, pipeline and short-circuit
+expressions as `Unsupported`.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin

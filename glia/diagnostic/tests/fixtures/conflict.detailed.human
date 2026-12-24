@@ -1,0 +1,89 @@
+error[check.effect_conflict] (source_rejected; stage check): effect output conflict
+primary: revision 1, bytes 105..106, line 1, column 106
+  1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
+    |                                                                                                          ^
+related[required_operation]: revision 1, bytes 11..25, line 1, column 12
+  1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
+    |            ^^^^^^^^^^^^^^
+related[selected_pin]: revision 1, bytes 53..58, line 1, column 54 [multiple: false]
+  1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
+    |                                                      ^^^^^
+related[selected_pin].replay.instance: 1
+related[selected_pin].replay.original: revision 1, bytes 53..58, line 1, column 54
+related[selected_pin].replay.usage: revision 1, bytes 84..85, line 1, column 85
+  1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
+    |                                                                                     ^
+related[selected_pin].replay.binding_origin: revision 1, bytes 70..71, line 1, column 71
+  1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
+    |                                                                       ^
+related[selected_pin].replay.declaration_origin: revision 1, bytes 46..47, line 1, column 47
+  1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
+    |                                               ^
+related[proof_step[0]]: revision 1, bytes 11..25, line 1, column 12 [reason: absent_result, derived: false]
+related[proof_step[0]].pin: revision 1, bytes 53..58, line 1, column 54 [multiple: false]
+related[proof_step[0]].pin.replay.instance: 1
+related[proof_step[0]].pin.replay.original: revision 1, bytes 53..58, line 1, column 54
+related[proof_step[0]].pin.replay.usage: revision 1, bytes 84..85, line 1, column 85
+related[proof_step[0]].pin.replay.binding_origin: revision 1, bytes 70..71, line 1, column 71
+related[proof_step[0]].pin.replay.declaration_origin: revision 1, bytes 46..47, line 1, column 47
+related[proof_step[0]].replay.instance: 1
+related[proof_step[0]].replay.original: revision 1, bytes 53..58, line 1, column 54
+related[proof_step[0]].replay.usage: revision 1, bytes 84..85, line 1, column 85
+related[proof_step[0]].replay.binding_origin: revision 1, bytes 70..71, line 1, column 71
+related[proof_step[0]].replay.declaration_origin: revision 1, bytes 46..47, line 1, column 47
+related[proof_step[1]]: revision 1, bytes 37..41, line 1, column 38 [reason: absent_result, derived: false]
+  1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
+    |                                      ^^^^
+related[proof_step[1]].pin: revision 1, bytes 53..58, line 1, column 54 [multiple: false]
+related[proof_step[1]].pin.replay.instance: 1
+related[proof_step[1]].pin.replay.original: revision 1, bytes 53..58, line 1, column 54
+related[proof_step[1]].pin.replay.usage: revision 1, bytes 84..85, line 1, column 85
+related[proof_step[1]].pin.replay.binding_origin: revision 1, bytes 70..71, line 1, column 71
+related[proof_step[1]].pin.replay.declaration_origin: revision 1, bytes 46..47, line 1, column 47
+related[proof_step[1]].replay.instance: 1
+related[proof_step[1]].replay.original: revision 1, bytes 53..58, line 1, column 54
+related[proof_step[1]].replay.usage: revision 1, bytes 84..85, line 1, column 85
+related[proof_step[1]].replay.binding_origin: revision 1, bytes 70..71, line 1, column 71
+related[proof_step[1]].replay.declaration_origin: revision 1, bytes 46..47, line 1, column 47
+related[proof_step[2]]: revision 1, bytes 105..106, line 1, column 106 [reason: equality, derived: false]
+related[proof_step[2]].pin: revision 1, bytes 53..58, line 1, column 54 [multiple: false]
+related[proof_step[2]].pin.replay.instance: 1
+related[proof_step[2]].pin.replay.original: revision 1, bytes 53..58, line 1, column 54
+related[proof_step[2]].pin.replay.usage: revision 1, bytes 84..85, line 1, column 85
+related[proof_step[2]].pin.replay.binding_origin: revision 1, bytes 70..71, line 1, column 71
+related[proof_step[2]].pin.replay.declaration_origin: revision 1, bytes 46..47, line 1, column 47
+related[proof_step[2]].replay.instance: 1
+related[proof_step[2]].replay.original: revision 1, bytes 53..58, line 1, column 54
+related[proof_step[2]].replay.usage: revision 1, bytes 84..85, line 1, column 85
+related[proof_step[2]].replay.binding_origin: revision 1, bytes 70..71, line 1, column 71
+related[proof_step[2]].replay.declaration_origin: revision 1, bytes 46..47, line 1, column 47
+related[proof_step[3]]: revision 1, bytes 61..65, line 1, column 62 [reason: absent_result, derived: false]
+  1 | let w () = perform emit 7 let h () = w () let p () f !pure = f () let a = p let q = a () let main () = q h
+    |                                                              ^^^^
+related[proof_step[3]].pin: revision 1, bytes 53..58, line 1, column 54 [multiple: false]
+related[proof_step[3]].pin.replay.instance: 1
+related[proof_step[3]].pin.replay.original: revision 1, bytes 53..58, line 1, column 54
+related[proof_step[3]].pin.replay.usage: revision 1, bytes 84..85, line 1, column 85
+related[proof_step[3]].pin.replay.binding_origin: revision 1, bytes 70..71, line 1, column 71
+related[proof_step[3]].pin.replay.declaration_origin: revision 1, bytes 46..47, line 1, column 47
+related[proof_step[3]].replay.instance: 1
+related[proof_step[3]].replay.original: revision 1, bytes 53..58, line 1, column 54
+related[proof_step[3]].replay.usage: revision 1, bytes 84..85, line 1, column 85
+related[proof_step[3]].replay.binding_origin: revision 1, bytes 70..71, line 1, column 71
+related[proof_step[3]].replay.declaration_origin: revision 1, bytes 46..47, line 1, column 47
+related[proof_step[4]]: revision 1, bytes 53..58, line 1, column 54 [reason: equality, derived: false]
+related[proof_step[4]].pin: revision 1, bytes 53..58, line 1, column 54 [multiple: false]
+related[proof_step[4]].pin.replay.instance: 1
+related[proof_step[4]].pin.replay.original: revision 1, bytes 53..58, line 1, column 54
+related[proof_step[4]].pin.replay.usage: revision 1, bytes 84..85, line 1, column 85
+related[proof_step[4]].pin.replay.binding_origin: revision 1, bytes 70..71, line 1, column 71
+related[proof_step[4]].pin.replay.declaration_origin: revision 1, bytes 46..47, line 1, column 47
+related[proof_step[4]].replay.instance: 1
+related[proof_step[4]].replay.original: revision 1, bytes 53..58, line 1, column 54
+related[proof_step[4]].replay.usage: revision 1, bytes 84..85, line 1, column 85
+related[proof_step[4]].replay.binding_origin: revision 1, bytes 70..71, line 1, column 71
+related[proof_step[4]].replay.declaration_origin: revision 1, bytes 46..47, line 1, column 47
+related[proof_step[5]]: revision 1, bytes 53..58, line 1, column 54 [reason: fixed, derived: false]
+explanation: The operation produces effect `output`, but the selected `!pure` restriction forbids it.
+action: Remove the conflicting effectful use, or remove `!pure` if that effect is intended.
+note: proof step replay evidence unavailable

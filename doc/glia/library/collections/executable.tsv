@@ -1,0 +1,19 @@
+id	expected	status	blocked_by	observation
+pipe-chain	1 | inc | double = 4	blocked	forward-application,pipe-lowering	Input 1 evaluates once before stage construction; inc then double run in order.
+pipe-order	trace mark 1; stage; call 1	blocked	forward-application,pipe-lowering	Input mark 1 completes before stage construction; final invocation contributes call 1.
+pipe-short-circuit	true || false | choose = 1	blocked	forward-application,short-circuit-disjunction,pipe-lowering	Short-circuit result is passed to choose once.
+map-types	names = ["/about", "/docs"]; doubled = [2, 4, 6]	blocked	immutable-lists,pinned-declarations,list-map-lowering	Independent string and i32 instantiations preserve values and order.
+map-rows	trace call 1	blocked	immutable-lists,pinned-declarations,list-map-lowering	Pure map emits no marker; effectful map invokes callback once.
+map-order-cardinality	trace call 1; call 2; call 3; result [1, 2, 3]	blocked	immutable-lists,pinned-declarations,list-map-lowering	Callbacks run once per element from head to tail.
+map-empty	trace empty; result []	blocked	immutable-lists,pinned-declarations,list-map-lowering	Empty list runs no callback.
+fold-types	total = 6; joined = "seed"	blocked	immutable-lists,pinned-declarations,list-fold-lowering	Independent i32 and string folds preserve accumulators and list order.
+fold-order	trace step 0; call 1; step 1; call 2; result 3	blocked	immutable-lists,pinned-declarations,list-fold-lowering	Step sees accumulator first then element for each element.
+fold-args	trace build; value; stage; call 1; result 1	blocked	immutable-lists,pinned-declarations,list-fold-lowering	Step construction, seed and list evaluate left to right before invocation.
+fold-empty	trace empty; result 7	blocked	immutable-lists,pinned-declarations,list-fold-lowering	Empty fold returns seed and invokes no step.
+map-literal-get	get docs = Some 1; get missing = None	blocked	pinned-declarations,map-type-literals,map-get-update-lowering	Lookup is pure and distinguishes present value from absence.
+map-nested-option	get stored = Some None; get missing = None	blocked	option-patterns,pinned-declarations,map-type-literals,map-get-update-lowering	Stored None remains Some None and differs from missing key.
+map-independent-types	get n updated = Some 2; get other cleared = None; get stored nested = Some None	blocked	option-patterns,pinned-declarations,map-type-literals,map-get-update-lowering	Updates at i32 and Option i32 preserve nested presence and prior roots.
+map-update-persistent	get docs once = Some 1; get docs twice_seen = Some 2; once root remains Some 1	blocked	option-patterns,pinned-declarations,map-type-literals,map-get-update-lowering	Persistent updates preserve the earlier map version.
+map-update-remove	get key original = Some 1; get key removed = None	blocked	option-patterns,pinned-declarations,map-type-literals,map-get-update-lowering	Returning None removes the key and leaves the original root readable.
+map-update-once	trace call 1; call 1; missing inserted Some 1; present removed None	blocked	option-patterns,pinned-declarations,map-type-literals,map-get-update-lowering	Callback runs exactly once for absence and once for presence.
+map-update-failure	trace risky once; fail(WriteError) escapes; original root keeps key Some 1; no updated root published	blocked	option-patterns,pinned-declarations,map-type-literals,map-get-update-lowering,failure-preservation	Escaping callback failure skips update publication and leaves prior root usable.

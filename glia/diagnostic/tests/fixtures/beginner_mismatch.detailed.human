@@ -1,0 +1,7 @@
+error[check.mismatch] (source_rejected; stage check): expected i32, found unit
+primary: revision 13, bytes 42..44, line 2, column 22
+  2 | let main () = double ()
+    |                      ^^
+explanation: This expression produces `unit`, but its context requires `i32`.
+action: Use an expression with type `i32`.
+note: prior-use location unavailable

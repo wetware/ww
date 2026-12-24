@@ -78,6 +78,15 @@ impl Drop for Session {
 
 impl Session {
     fn open(name: &'static str, running: &Running, confirm_paste: bool) -> Result<Self> {
+        Self::open_with(name, running, confirm_paste, 120)
+    }
+
+    fn open_with(
+        name: &'static str,
+        running: &Running,
+        confirm_paste: bool,
+        columns: u16,
+    ) -> Result<Self> {
         let (mut master, mut slave) = terminal::open_pty();
         // Darwin adds 0x10000 to F_GETFL on the first write to a fresh
         // PTY slave. Prime and drain one byte before taking the baseline
@@ -94,7 +103,7 @@ impl Session {
         }
         let size = libc::winsize {
             ws_row: 30,
-            ws_col: 120,
+            ws_col: columns,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -338,7 +347,128 @@ fn transcript(running: &Running) -> Result<()> {
     c.expect(PROMPT)?;
     eprintln!("C unconfirmed paste mode, Enter edited after reset, Ctrl-G submitted 42");
     c.close()?;
-    enter_after_correction(running)
+    enter_after_correction(running)?;
+    unicode_edit(running)?;
+    history_search(running)?;
+    delayed_paste_opener(running)
+}
+
+fn delayed_paste_opener(running: &Running) -> Result<()> {
+    let mut s = Session::open("delayed", running, true)?;
+    s.send(b"\x1b")?;
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    s.send(b"[200~6 * 7\r\x1b[201~")?;
+    s.expect("  6 * 7\\r")?;
+    s.discard()?;
+    s.phrase("6 * 7", "- : i32 = 42")?;
+    s.close()?;
+    eprintln!("split paste opener after Escape timeout stayed paste-only and did not submit");
+    Ok(())
+}
+
+fn unicode_edit(running: &Running) -> Result<()> {
+    let mut s = Session::open("unicode", running, true)?;
+    let text = "界👍🏽👨\u{200d}👩\u{200d}👧\u{200d}👦🇺🇸";
+    s.send(text.as_bytes())?;
+    s.expect(&format!("# {text}"))?;
+    s.send(b"\x1b[D")?;
+    s.send(b"\x1b[3~")?;
+    s.expect("# 界👍🏽👨\u{200d}👩\u{200d}👧\u{200d}👦")?;
+    s.send(b"\x7f")?;
+    s.expect("# 界👍🏽")?;
+    s.send(b"\x7f")?;
+    s.expect("# 界")?;
+    s.send(b"\x7f")?;
+    s.expect(PROMPT)?;
+    s.send("e\u{301}x".as_bytes())?;
+    s.expect("# e\u{301}x")?;
+    s.send(b"\x1b[D\x1b[D")?;
+    s.send(b"\x04")?;
+    s.expect("# x")?;
+    s.send(b"\x04")?;
+    s.expect(PROMPT)?;
+    s.close()?;
+    eprintln!("unicode grapheme movement, deletion, Ctrl-D and combining mark passed");
+
+    let mut narrow = Session::open_with("unicode-narrow", running, true, 12)?;
+    narrow.send("界界界界界x".as_bytes())?;
+    narrow.expect("# 界界界界x")?;
+    narrow.send(b"\x7f")?;
+    narrow.expect("# 界界界界")?;
+    narrow.discard()?;
+    narrow.close()?;
+    eprintln!("unicode narrow viewport keeps whole wide clusters and restores terminal");
+    Ok(())
+}
+
+fn history_search(running: &Running) -> Result<()> {
+    let mut s = Session::open("history", running, true)?;
+    s.phrase("let x = 21", "- : i32 = 21")?;
+    s.phrase("let y = 7", "- : i32 = 7")?;
+
+    s.send(b"draft")?;
+    s.expect("# draft")?;
+    s.send(b"\x1b[D\x1b[D")?;
+    s.expect("# draft")?;
+    s.send(b"\x1b[A")?;
+    s.expect("  let y = 7")?;
+    s.send(b"\x1b[A")?;
+    s.expect("  let x = 21")?;
+    s.send(b"\x1b[B")?;
+    s.expect("  let y = 7")?;
+    s.send(b"\x1b[B")?;
+    s.expect("  draft")?;
+    s.send(b"X")?;
+    s.expect("  draXft")?;
+    s.discard()?;
+
+    s.send(b"\x12")?;
+    s.expect("^R let y = 7")?;
+    s.send(b"\x12")?;
+    s.expect("^R let x = 21")?;
+    s.send(b"let x")?;
+    s.expect("^R let x -> let x = 21")?;
+    s.send(b"\x1b")?;
+    s.expect(PROMPT)?;
+
+    s.send(b"\x12")?;
+    s.expect("^R let y = 7")?;
+    s.send(b"\x1b[200~let x\x1b[201~")?;
+    s.expect("^R let x -> let x = 21")?;
+    s.send(b"\x1b")?;
+    s.expect(PROMPT)?;
+
+    s.send(b"draft")?;
+    s.expect("# draft")?;
+    s.send(b"\x12")?;
+    s.expect("^R let y = 7")?;
+    s.send(b"\x03")?;
+    s.expect("^C")?;
+    s.expect(PROMPT)?;
+
+    s.phrase("let x = 22", "- : i32 = 22")?;
+    s.send(b"\x12")?;
+    s.expect("^R let x = 22")?;
+    s.send(b"21")?;
+    s.expect("^R 21 -> let x = 21")?;
+    s.send(b"\r")?;
+    s.expect("  let x = 21")?;
+    s.discard()?;
+    s.phrase("x", "- : i32 = 22")?;
+    s.close()?;
+
+    let mut other = Session::open("history-other", running, true)?;
+    other.send(b"\x12")?;
+    other.expect("^R ")?;
+    other.send(b"let y")?;
+    other.expect("^R let y (no match)")?;
+    other.send(b"\x1b")?;
+    other.expect(PROMPT)?;
+    other.close()?;
+    eprintln!(
+        "history navigation, cursor restoration, search cancellation, paste safety, no submission and isolation passed"
+    );
+    Ok(())
 }
 
 #[tokio::test]

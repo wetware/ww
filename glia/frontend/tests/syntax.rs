@@ -1,7 +1,7 @@
 use glia_frontend::DiagnosticKind;
 use glia_frontend::{
     parse_file, parse_phrase, parse_prelude, Expr, Expression::*, Operator::*, Parameter,
-    ParsedPhrase, Phrase,
+    ParsedPhrase, Phrase, ShortCircuitOperator,
 };
 
 fn expression(phrase: &ParsedPhrase) -> Expr<'_> {
@@ -429,16 +429,18 @@ fn forward_pipes_preserve_precedence_association_and_multiline() {
         ("1 |", 3..3, true),
         ("1 | | 2", 4..5, false),
         ("1 | + 2", 4..5, false),
-        ("a || b", 2..4, false),
     ] {
         let error = parse_phrase_with_status(bad).unwrap_err();
         assert_eq!(error.diagnostic.kind, DiagnosticKind::Syntax, "{bad}");
         assert_eq!(error.diagnostic.span, span, "{bad}");
         assert_eq!(error.unexpected_eof, eof, "{bad}");
-        if bad == "a || b" {
-            assert_eq!(error.diagnostic.found.as_deref(), Some("||"));
-        }
     }
+    let phrase = parse_phrase("a || b").unwrap();
+    let ShortCircuit(_, op, _) = expression(&phrase).kind() else {
+        panic!()
+    };
+    assert_eq!(op.span, 2..4);
+    assert_eq!(op.value, ShortCircuitOperator::Or);
 }
 
 #[test]

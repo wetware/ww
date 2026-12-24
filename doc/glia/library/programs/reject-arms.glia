@@ -1,0 +1,1 @@
+let bad p = if p == "/" then 1 else "away"

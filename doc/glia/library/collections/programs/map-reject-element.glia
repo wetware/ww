@@ -1,0 +1,1 @@
+let main () = let _ = List::map (func n -> n + 1) ["a"] in ()

@@ -82,6 +82,7 @@ fn stage_ceiling_applies_even_with_unlimited_output_allowance() {
             output_bytes: usize::MAX,
             ..LIMITS
         },
+        text_machine: false,
         locals: Vec::new(),
         text: String::new(),
         literal_cursor: None,

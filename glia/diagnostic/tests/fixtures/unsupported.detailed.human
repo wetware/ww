@@ -1,0 +1,6 @@
+error[check.unsupported] (unsupported; stage check): unsupported language construct
+primary: revision 8, bytes 14..25, line 1, column 15
+  1 | let main () = Pair::first (1, 2)
+    |               ^^^^^^^^^^^
+explanation: This source form is outside the supported checking profile.
+action: Use a supported language form; no type or effect rejection was recorded.

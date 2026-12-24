@@ -331,6 +331,27 @@ async fn parser_cell() {
         )
         .await;
         run(
+            "source-pipe-short-circuit",
+            mode,
+            "short\0operation Test::left : unit -> bool !{input}\noperation Test::right : unit -> bool !{suspend}\0let choose b = if b then 1 else 0 let main () = let _ = perform Test::left () || perform Test::right () | choose in ()",
+            "checked",
+        )
+        .await;
+        run(
+            "source-short-circuit-mismatch",
+            mode,
+            "short-mismatch\0\0let main () = let _ = true || 1 in ()",
+            "mismatch",
+        )
+        .await;
+        run(
+            "source-short-circuit-conflict",
+            mode,
+            "short-conflict\0operation Test::left : unit -> bool !{input}\0let main () !pure = let _ = true || perform Test::left () in ()",
+            "conflict",
+        )
+        .await;
+        run(
             "source-lists",
             mode,
             &format!(
@@ -452,10 +473,6 @@ async fn parser_cell() {
         .await;
     }
     for c in collection_cases::cases() {
-        if c.id == "pipe-short-circuit" {
-            // `||` remains unimplemented; the native probe checks rejection.
-            continue;
-        }
         let profile = if c.schemes { "S" } else { "N" };
         let prelude = if c.prelude {
             collection_cases::PRELUDE

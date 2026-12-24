@@ -107,6 +107,7 @@ impl<'a> Program<'a> {
                 | Expression::Destructure(..)
                 | Expression::Bool(_)
                 | Expression::Compare(..)
+                | Expression::ShortCircuit(..)
                 | Expression::If(..) => {
                     return Err(Failure::Unsupported(site()));
                 }

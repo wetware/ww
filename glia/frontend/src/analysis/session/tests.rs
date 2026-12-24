@@ -7,8 +7,8 @@ use super::*;
 use crate::{
     faults::TRIAL,
     parse_phrase,
-    types::{Constructor, Shape, Ty},
-    Expression,
+    types::{Constructor, JoinSource, Shape, Ty},
+    Expression, ShortCircuitOperator,
 };
 
 // Values are opaque publication tokens. These tests never execute a phrase.
@@ -854,5 +854,60 @@ fn lists_share_only_weak_refinements_across_submissions() {
             Err(Rejected::Check(Failure::Mismatch { .. }))
         ));
         assert!(submit(&mut s, "first [false, ..weak]").is_ok());
+    }
+}
+
+#[test]
+fn short_circuit_phrases_expose_ordered_observation_and_reject_foreign() {
+    for planning in [Planning::Guarded, Planning::Full] {
+        let mut s = State {
+            planning,
+            ..State::default()
+        };
+        let source = "true || false";
+        let parsed = parse_phrase(source).unwrap();
+        let other = parse_phrase("true && false").unwrap();
+        let mut budget = 10000;
+        let prepared = s
+            .prepare(&parsed, 1, &mut budget, |v, w| {
+                let Phrase::Expression(expr) = v.parsed.root() else {
+                    panic!()
+                };
+                let Phrase::Expression(foreign) = other.root() else {
+                    panic!()
+                };
+                assert!(v.short_circuit(foreign).is_none());
+                let view = v.short_circuit(expr).unwrap();
+                assert_eq!(view.len(), 1);
+                let step = view.get(0).unwrap();
+                assert_eq!(step.kind, ShortCircuitOperator::Or);
+                assert_eq!(step.operator_span, 5..7);
+                assert_eq!(&source[step.operator_span.clone()], "||");
+                assert_eq!(step.span, expr.span());
+                assert_eq!(step.result, v.judgment);
+                assert_eq!(step.prefix, v.effect);
+                assert_eq!(v.graph.resolve(step.result.ty, w)?.1, Shape::Bool);
+                let Expression::ShortCircuit(left, op, right) = expr.kind() else {
+                    panic!()
+                };
+                assert_eq!(step.left.span(), left.span());
+                assert_eq!(step.right.span(), right.span());
+                assert_eq!(step.operator_span, op.span);
+                assert_eq!(step.left_judgment, v.fact(left).unwrap().judgment);
+                assert_eq!(step.right_judgment, v.fact(right).unwrap().judgment);
+                assert_eq!(step.left_effect, v.effect(left).unwrap());
+                assert_eq!(step.right_effect, v.effect(right).unwrap());
+                let JoinSource::Join { index, .. } = v.effect(expr).unwrap().source() else {
+                    panic!()
+                };
+                assert!(std::ptr::eq(step.join, &v.graph.joins()[index as usize]));
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        drop(prepared.begin_evaluation());
+        assert!(matches!(
+            submit(&mut s, "true || 1"),
+            Err(Rejected::Check(Failure::Mismatch { .. }))
+        ));
     }
 }

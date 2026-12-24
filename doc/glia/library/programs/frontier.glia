@@ -1,0 +1,15 @@
+let discover state path =
+  let (seen, fresh) = state in
+  match Map::get path seen {
+    case Some _ -> state
+    case None -> (seen | Map::insert path (), [path, ..fresh])
+  }
+let rec crawl read seen total work =
+  match work {
+    case [] -> (List::length (Map::entries seen), total)
+    case [path, ..rest] ->
+      let outgoing = read path in
+      let (known, next) = outgoing | List::fold discover (seen, rest) in
+      crawl read known (total + List::length outgoing) next
+  }
+let result = crawl links {"/": ()} 0 ["/"]

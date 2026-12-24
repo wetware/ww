@@ -1,0 +1,4 @@
+let main () !pure =
+  let _ = Map::update "key"
+    (func old -> let _ = perform Fixture::call 1 in old) {} in
+  ()

@@ -67,13 +67,13 @@ all actions, including EOF, against the unmodified generator's simulated
 reductions. Popping k symbols and pushing one changes length by 1−k.
 Every zero-pop reduction must shift the same lookahead immediately or
 accept at EOF. The combined grammar includes lists, Option patterns,
-exhaustive matches, string-key maps and single-bar pipes. The main table
-has 160 states and 38 terminals, using 15 zero-pop reductions across 30
-action cells. Its state index occupies two bytes. The prelude has 32 states
-and 12 terminals, two such actions and a one-byte state index. The lexer
-carries the six comparison operators in one terminal with a typed payload.
-`{case` keeps match bodies distinct from map literals and `||` remains one
-reserved token outside the grammar. On wasm32
+exhaustive matches, string-key maps, short-circuit Boolean operators and
+single-bar pipes. The main table has 174 states and 40 terminals, using 17
+zero-pop reductions across 34 action cells. Its state index occupies two
+bytes. The prelude has 32 states and 12 terminals, two such actions and a
+one-byte state index. The lexer carries the six comparison operators in one
+terminal with a typed payload. `{case` keeps match bodies distinct from map
+literals; `&&` and `||` are explicit grammar terminals. On wasm32
 the file and phrase LR triples still occupy 36 bytes and an expression
 occupies 28 bytes. A comparison stores the operator's byte offset and
 kind. Its fixed ASCII spelling supplies the length.
@@ -96,7 +96,7 @@ of at most 131,072 and can overlap their previous half-size allocation.
 |---|---|---:|
 | Source, buffering and identifier text | 4 × 1 MiB | 4 |
 | LR states and one diagnostic simulation copy | (196,608 + 3 × 131,072) indices | 1.13 file/phrase, 0.57 prelude |
-| Diagnostic text and headers | At most 38 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
+| Diagnostic text and headers | At most 40 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
 | File/phrase LR triples | 196,608 × 36 bytes | 6.75 |
 | Expressions | (6N+4) × 28 bytes | 10.51 |
 | Names and patterns together | (3N+4) × 40 bytes | 7.51 |

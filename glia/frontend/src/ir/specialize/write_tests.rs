@@ -41,6 +41,7 @@ enum Event {
     ReadError(Span),
     Write(u8),
     StringRange(Span),
+    Invoke(Span),
     WriteError(Span),
     Return,
 }
@@ -63,7 +64,16 @@ fn with_input(plan: &Plan<'_>, fail: usize, input: ResultInput) -> Vec<Event> {
     let mut writes = 0;
     let mut skip = None;
     let mut active = Vec::new();
-    for i in plan.init.clone().chain(plan.bodies[plan.entry].ops.clone()) {
+    let mut frames = vec![
+        (plan.bodies[plan.entry].ops.clone(), 0),
+        (plan.init.clone(), 0),
+    ];
+    while let Some((actions, base)) = frames.last_mut() {
+        let Some(i) = actions.next() else {
+            values.truncate(*base);
+            frames.pop();
+            continue;
+        };
         let op = plan.ops[i];
         if let Some(id) = skip {
             if matches!(op, Action::Byte(End(f)) if f == id) {
@@ -74,6 +84,19 @@ fn with_input(plan: &Plan<'_>, fail: usize, input: ResultInput) -> Vec<Event> {
         }
         match op {
             Action::Declare(_) => {}
+            Action::Call { target, site, .. } => {
+                let body = &plan.bodies[target];
+                let argument = top.take().unwrap();
+                events.push(Invoke(site.span.clone()));
+                assert!(frames.len() <= plan.bodies.len());
+                frames.push((body.ops.clone(), values.len()));
+                let Initializer::Function { parameter, .. } = body.def.kind else {
+                    panic!()
+                };
+                if let Some(id) = parameter {
+                    values.push((id, argument));
+                }
+            }
             Action::Value(node, _) => {
                 let v = match node.op {
                     Op::Unit => Value::Unit,
@@ -650,5 +673,46 @@ fn string_reuse_preserves_the_initializer_and_each_failure_site() {
             expected.push(WriteError(start..start + end));
             assert_eq!(trace(plan, i + 1), expected);
         }
+    });
+}
+
+#[test]
+fn string_calls_evaluate_arguments_before_invocation_and_return_original_values() {
+    let source = r#"let id x = x
+        let via x = let saved = id x in saved
+        let route () = "/docs"
+        let main () =
+          let a = via (let _ = perform IO::write_string "prefix" in "/about") in
+          let b = via (route ()) in
+          let _ = perform IO::write_string a in
+          perform IO::write_string b"#;
+    let span = |token: &str| {
+        let start = source.rfind(token).unwrap();
+        start..start + token.len()
+    };
+    verify(source, |plan| {
+        let prefix = StringRange(span(r#""prefix""#));
+        assert_eq!(
+            trace(plan, 0),
+            [
+                prefix.clone(),
+                Invoke(span(
+                    r#"via (let _ = perform IO::write_string "prefix" in "/about")"#
+                )),
+                Invoke(span("id x")),
+                Invoke(span("route ()")),
+                Invoke(span("via (route ())")),
+                Invoke(span("id x")),
+                StringRange(span(r#""/about""#)),
+                StringRange(span(r#""/docs""#)),
+            ]
+        );
+        assert_eq!(
+            trace(plan, 1),
+            [
+                prefix,
+                WriteError(span(r#"perform IO::write_string "prefix""#))
+            ]
+        );
     });
 }

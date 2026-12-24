@@ -1,0 +1,5 @@
+let table = {"stored": None, "other": Some 1}
+let main () =
+  let _ = Map::get "stored" table in
+  let _ = Map::get "missing" table in
+  ()

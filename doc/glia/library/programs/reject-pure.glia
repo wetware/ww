@@ -1,0 +1,3 @@
+let send b = perform IO::write_byte b
+let run n !pure = Option::fold () send (Byte::of_i32 n)
+let main () = run 65

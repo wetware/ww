@@ -1,0 +1,3 @@
+let compare inspect replace original =
+  let edited = replace 2 "B" original in
+  (inspect original, inspect edited)

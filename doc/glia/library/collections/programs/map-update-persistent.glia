@@ -1,0 +1,11 @@
+let bump old =
+  match old {
+    case None -> Some 1
+    case Some n -> Some (n + 1)
+  }
+let once = {} | Map::update "docs" bump
+let twice_seen = once | Map::update "docs" bump
+let main () =
+  let _ = Map::get "docs" once in
+  let _ = Map::get "docs" twice_seen in
+  ()

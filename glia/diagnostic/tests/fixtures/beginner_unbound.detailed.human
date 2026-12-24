@@ -1,0 +1,7 @@
+error[check.unresolved] (source_rejected; stage check): unbound name
+primary: revision 11, bytes 13..14, line 1, column 14
+  1 | let square = x * x
+    |              ^
+explanation: The checker found no visible binding for this name.
+action: Define the name before this use or check its spelling.
+note: lookup namespace unavailable
