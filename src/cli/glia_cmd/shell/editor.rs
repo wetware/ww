@@ -198,7 +198,7 @@ impl Editor {
             Event::Finished(_, outcome) => {
                 let display = client.take_display().context("missing shell result")?;
                 ensure!(self.pending, "unexpected shell result");
-                line(output, &display.text, display.truncated);
+                result(output, &display.text, display.truncated);
                 if outcome == Outcome::Rejected {
                     self.pending = false;
                 } else {
@@ -375,6 +375,28 @@ fn submit_cue(columns: usize) -> (&'static str, usize, usize, usize) {
     (text, text.len(), columns - 1 - text.len(), gap)
 }
 
+fn result(out: &mut String, text: &str, truncated: bool) {
+    if text.contains('\n') {
+        multiline(out, text, truncated);
+    } else {
+        line(out, text, truncated);
+    }
+}
+
+fn multiline(out: &mut String, text: &str, truncated: bool) {
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("\r\n"),
+            ch if printable(ch) => out.push(ch),
+            _ => out.push(char::REPLACEMENT_CHARACTER),
+        }
+    }
+    if truncated && !text.contains("[diagnostic output truncated]") && !text.contains("[truncated]")
+    {
+        out.push_str("[truncated]\r\n");
+    }
+}
+
 fn line(out: &mut String, text: &str, truncated: bool) {
     for ch in text.chars() {
         out.push(
@@ -405,6 +427,41 @@ mod tests {
             _ => (output, None),
         };
         (line.replace("\x1b[2m", "").replace("\x1b[22m", ""), back)
+    }
+
+    #[test]
+    fn multiline_result_preserves_layout_with_one_truncation_marker() {
+        let brief = "error: this name is not defined in this scope\n  --> source revision 1, line 1, column 14\n   |\n 1 | let square = x * x\n   |              ^\n  = help: Check the spelling, or define the name before using it.\n";
+        let mut out = String::new();
+        result(&mut out, brief, false);
+        assert_eq!(out, brief.replace('\n', "\r\n"));
+        assert!(!out.contains(" [truncated]"));
+
+        let mut truncated = String::new();
+        result(
+            &mut truncated,
+            "error: long\n\n[diagnostic output truncated]\n",
+            true,
+        );
+        assert_eq!(
+            truncated,
+            "error: long\r\n\r\n[diagnostic output truncated]\r\n"
+        );
+        assert_eq!(truncated.matches("truncated").count(), 1);
+
+        let mut legacy = String::new();
+        result(&mut legacy, "result", true);
+        assert_eq!(legacy, "result [truncated]\r\n");
+
+        let mut controls = String::new();
+        result(
+            &mut controls,
+            "error: a\u{202e}b\u{feff}c\n  = help: x\n",
+            false,
+        );
+        assert!(!controls.contains('\u{202e}'));
+        assert!(!controls.contains('\u{feff}'));
+        assert!(controls.contains("a\u{fffd}b\u{fffd}c\r\n"));
     }
 
     #[test]
