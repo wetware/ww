@@ -10,6 +10,9 @@ mod arithmetic;
 #[cfg(test)]
 mod branching_tests;
 mod check;
+mod collection;
+#[cfg(test)]
+mod collection_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]
@@ -31,6 +34,12 @@ use ordinary::Selection;
 mod retention;
 pub mod session;
 pub use arithmetic::{ArithmeticOperand, ArithmeticOperator, ArithmeticStep, ArithmeticSteps};
+pub use collection::{
+    CallbackArgumentRole, CallbackConstruction, CallbackCount, CallbackEffectSite,
+    CallbackEffectSites, CallbackKind, CallbackOrder, CallbackParameter, CallbackParameters,
+    CallbackSchema, CallbackStop, CallbackTarget, CallbackTargetIssue, CollectionArgument,
+    CollectionArguments, CollectionCall, CollectionInvocation,
+};
 pub use operations::{OperationId, OperationUse, Prelude};
 pub use ordinary::{
     Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
@@ -521,6 +530,15 @@ impl<'s> Analysis<'s> {
     pub fn short_circuit<'a>(&'a self, expr: Expr<'a>) -> Option<ShortCircuitSteps<'a>> {
         self.tables
             .short_circuit(expr, self.fact(expr)?, self.graph.joins())
+    }
+
+    /// Checked pinned collection call observation with exact argument and
+    /// invocation join identities, callback schema and static body sites.
+    pub fn collection<'a>(&'a self, expr: Expr<'a>) -> Option<CollectionCall<'a>> {
+        if !self.file.owns(expr) {
+            return None;
+        }
+        self.tables.collection(expr, &self.graph, self.revision)
     }
 
     /// Constant-time, allocation-free access to a pair in this analysis.

@@ -312,12 +312,12 @@ checked in an ordinary P3 Cell under both planners.
 
 | Planner | Charged work | Fuel lower bound | Pages | Peak requested bytes |
 |---|---:|---:|---:|---:|
-| Full | 92 | 254,313 | 18 | 12,539 |
-| Guarded | 83 | 250,480 | 18 | 12,539 |
+| Full | 92 | 253,739 | 18 | 12,539 |
+| Guarded | 83 | 249,906 | 18 | 12,539 |
 
 The 51-byte `map-literal-mixed` fixture reported `Mismatch` under both
-planners (fuel lower bounds 194,282 and 194,284; 18 pages; peak 10,273).
-The ordinary P3 parser Cell passed 1,177 cases (component 591,942 bytes),
+planners (fuel lower bounds 193,788 and 193,790; 18 pages; peak 10,273).
+The ordinary P3 parser Cell passed 1,177 cases (component 591,415 bytes),
 including four map runs (`source-map` checked and mixed mismatch under both
 planners). Native map fault injection covered 1,172 allocation attempts and
 14,670 work cutoffs across both planners and all five replay policies; 80
@@ -437,7 +437,11 @@ prefix with checked arithmetic and rejects foreign, stale or mismatched IDs.
 The checked IR builder returns `Unsupported` for a referenced pinned name
 after verifying its exact registered ID and graph origin; stale IDs or
 origin mismatches remain `InconsistentAnalysis`, and unused declarations do
-not block otherwise supported IR.
+not block otherwise supported IR. A recognized partial or saturated
+collection application reports `Unsupported` at its outer call span before
+its callee or children; nested collection calls therefore report the outer
+call first, while standalone pinned references and alias RHS occurrences
+keep the qualified pinned-name span.
 
 The nonempty profile pays one bound check, `2n` validation/storage units and
 `n(n−1)/2` pair comparisons, at most six for four entries. Validation and one
@@ -472,7 +476,36 @@ and callback effect rows (`step` and `call` for `fold-order`,
 `fail(WriteError)` for `map-update-failure`). Runtime lowering
 and authenticated module loading remain separate.
 
-The combined ordinary P3 parser Cell passed 1,177 cases (component 591,942
+### Collection call observations
+
+`Analysis::collection` and `Checked::collection` return a `CollectionCall`
+for recognized pinned collection `Expression::Apply` stages, including
+partial applications and `Map::get`. Allocation-free indexed
+`CollectionArguments` expose each supplied source argument with its exact
+fact judgment/effect, cumulative stage prefix and existing `Application`
+stage; the final supplied prefix equals `Analysis::effect(expr)`. Saturated
+calls additionally expose `CollectionInvocation` with the exact final-stage
+`Application`, outer `Join`, `latent_effect` (`join.right`) and result
+prefix. `Map::get` has no callback; other schemas appear once their callback
+argument is supplied. `CallbackSchema` retains kind, order, count, stop
+policy, exact callback expression and span, `CallbackConstruction`, ordered
+`CallbackParameters`, invocation result judgment and latent row, target
+evidence and static `CallbackEffectSites`. Current schemas use
+`CallbackStop::None`; `List::map` and `List::fold` use `ListHeadFirst` with
+`ZeroWhenEmpty`, while `Map::update` uses `UpdateOnce` with
+`ExactlyOnceIncludingAbsence`. `CallbackTarget` distinguishes literal and
+named functions with exact target/body/formals or reference evidence and
+explicit `Unsupported` issues (partial application, computed target, capture,
+other) while retaining construction, latent row, result judgment and
+available sites. Immediate-body operation sites retain their expression,
+span, operation use, exact effect occurrence and join; their prefixes are
+cumulative body effects in checker join order, excluding nested function
+bodies and construction effects. Empty collections retain static sites;
+pure or absent callbacks have none. Foreign, non-collection, missing and
+stale facts return None. `MapVersionedProfile` remains unexposed until a
+frozen map profile is approved.
+
+The combined ordinary P3 parser Cell passed 1,177 cases (component 591,415
 bytes). Its 66 pinned runs cover all 33 probes under both planners: 36
 `checked`, 22 `Mismatch`, six `Conflict` and two `NotCallable`; all used 18
 pages and peaks ranged from 10,130 to 43,661 requested bytes. Representative
@@ -480,13 +513,13 @@ pinned Cell measurements:
 
 | Probe | Planner | Work | Fuel lower bound | Pages | Peak bytes |
 |---|---|---:|---:|---:|---:|
-| `map-types` | Full / Guarded | 1,301 / 855 | 826,663 / 696,231 | 18 / 18 | 26,964 |
-| `fold-types` | Full / Guarded | 1,423 / 658 | 867,109 / 652,070 | 18 / 18 | 33,910 |
-| `map-independent-types` | Full / Guarded | 2,000 / 1,285 | 1,173,780 / 970,422 | 18 / 18 | 43,661 |
-| `map-reject-pure` | Full / Guarded | 1,039 / 851 | 765,805 / 711,359 | 18 / 18 | 25,050 |
+| `map-types` | Full / Guarded | 1,301 / 855 | 826,388 / 695,956 | 18 / 18 | 26,964 |
+| `fold-types` | Full / Guarded | 1,423 / 658 | 866,836 / 651,797 | 18 / 18 | 33,910 |
+| `map-independent-types` | Full / Guarded | 2,000 / 1,285 | 1,174,068 / 970,710 | 18 / 18 | 43,661 |
+| `map-reject-pure` | Full / Guarded | 1,039 / 851 | 764,133 / 709,687 | 18 / 18 | 25,050 |
 
 The former blocked `pipe-short-circuit` row is checked under both planners
-(work 162 / 148, fuel lower bounds 328,364 / 322,466, peak 15,263 / 15,257)
+(work 162 / 148, fuel lower bounds 327,845 / 321,947, peak 15,263 / 15,257)
 and is included in the 66 pinned runs. These cross-build measurements include
 test and grammar layout changes and do not qualify execution, representation
 or production resources.

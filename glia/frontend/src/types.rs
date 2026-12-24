@@ -234,6 +234,20 @@ impl Graph {
         self.find(ty, work).map(|(root, node)| (root, node.shape))
     }
 
+    /// Read-only shape lookup for checker observations. Makes no allocation and
+    /// charges no work. Corrupt or stale handles return None.
+    pub(crate) fn shape(&self, ty: Ty) -> Option<Shape> {
+        let mut id = ty;
+        for _ in 0..=self.nodes.len() {
+            let node = self.node(id).ok()?;
+            if node.parent == id {
+                return Some(node.shape);
+            }
+            id = node.parent;
+        }
+        None
+    }
+
     pub fn constraints(&self) -> &[RowEquality] {
         &self.constraints
     }

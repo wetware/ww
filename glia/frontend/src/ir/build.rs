@@ -56,6 +56,10 @@ impl<'a> Program<'a> {
         // scratch growth and the operation profile comparison pay separately.
         let bindings = analysis.bindings().len();
         charge(work, bindings + expressions.len())?;
+        let has_collection_calls = analysis
+            .file()
+            .expressions()
+            .any(|candidate| analysis.collection(candidate).is_some());
 
         let mut definitions = reserve(bindings)?;
         let mut nodes = reserve(expressions.len())?;
@@ -102,6 +106,14 @@ impl<'a> Program<'a> {
             };
             let inconsistent = || Failure::InconsistentAnalysis(site());
             let fact = analysis.fact(expr).ok_or_else(inconsistent)?;
+            if has_collection_calls {
+                if let Some(span) = enclosing_collection_span(analysis, &expr.span()) {
+                    return Err(Failure::Unsupported(Origin {
+                        source: revision,
+                        span,
+                    }));
+                }
+            }
             let op = match expr.kind() {
                 Expression::Map(..)
                 | Expression::List(..)
@@ -410,6 +422,25 @@ impl<'a> Program<'a> {
             first_pair,
         })
     }
+}
+
+fn enclosing_collection_span(analysis: &Analysis<'_>, span: &Span) -> Option<Span> {
+    let mut outer: Option<Span> = None;
+    for candidate in analysis.file().expressions() {
+        let candidate_span = candidate.span();
+        if candidate_span.start <= span.start
+            && candidate_span.end >= span.end
+            && analysis.collection(candidate).is_some()
+        {
+            let wider = outer.as_ref().is_none_or(|current| {
+                candidate_span.end - candidate_span.start >= current.end - current.start
+            });
+            if wider {
+                outer = Some(candidate_span);
+            }
+        }
+    }
+    outer
 }
 
 fn checked_join<'a>(

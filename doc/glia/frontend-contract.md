@@ -202,6 +202,10 @@ can separately select up to four pinned collection declarations for
 caller-supplied revision-qualified origins, not extra ordinary slots,
 module imports or runtime authority. Their schemes and observation
 contract are in [source analysis](source-analysis.md#pinned-collection-declarations).
+`Analysis::collection` and `Checked::collection` expose partial and saturated
+pinned collection calls with exact argument/invocation joins, callback
+schemas/targets and static effect sites; recognized collection applications
+are rejected by checked IR at their outer call span before callee or children.
 
 ## Operand order (#866)
 

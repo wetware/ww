@@ -95,6 +95,12 @@ pub(crate) struct Arena {
 }
 
 impl Arena {
+    pub(super) fn definition_ids(
+        &self,
+    ) -> impl ExactSizeIterator<Item = DefId> + DoubleEndedIterator {
+        (0..self.definitions.len()).map(DefId)
+    }
+
     pub(crate) fn define(&mut self, def: Def) -> Result<DefId, Failure> {
         self.definitions
             .try_reserve(1)
