@@ -196,7 +196,7 @@ fn start<'a, 'f, 'g>(
             span: 0..0,
         },
     )?;
-    let ordinary = selection.install(tx, empty)?;
+    let installed = selection.install(tx, empty)?;
     let first_binding = tx.binding_count();
     let top = match &context {
         Context::Command(_) => None,
@@ -214,7 +214,8 @@ fn start<'a, 'f, 'g>(
             facts,
             patterns,
             first_binding,
-            ordinary,
+            ordinary: installed.ordinary,
+            pinned: installed.pinned,
             ..Tables::default()
         },
         top,

@@ -1,0 +1,10 @@
+let change old =
+  let _ = perform Fixture::risky () in
+  match old {
+    case None -> Some 1
+    case Some _ -> Some 2
+  }
+let original = {"key": 1}
+let main () =
+  let _ = Map::update "key" change original in
+  ()

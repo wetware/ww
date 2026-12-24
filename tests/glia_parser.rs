@@ -1,6 +1,8 @@
 //! Opt-in parser qualification. Each row runs in a fresh ordinary Cell.
 #[path = "../glia/frontend/tests/fixtures/arithmetic_cases.rs"]
 mod arithmetic_cases;
+#[path = "../glia/frontend/tests/fixtures/collections_cases.rs"]
+mod collection_cases;
 #[path = "../glia/frontend/tests/fixtures/operation_cases.rs"]
 mod operation_cases;
 #[path = "../glia/frontend/tests/fixtures/ordinary_cases.rs"]
@@ -448,6 +450,22 @@ async fn parser_cell() {
             "mismatch",
         )
         .await;
+    }
+    for c in collection_cases::cases() {
+        if c.id == "pipe-short-circuit" {
+            // `||` remains unimplemented; the native probe checks rejection.
+            continue;
+        }
+        let profile = if c.schemes { "S" } else { "N" };
+        let prelude = if c.prelude {
+            collection_cases::PRELUDE
+        } else {
+            ""
+        };
+        let input = format!("pinned-{profile}-{}\0{prelude}\0{}", c.id, c.source);
+        for mode in *b"KL" {
+            run(&format!("source-pinned-{}", c.id), mode, &input, c.expected).await;
+        }
     }
     for (name, command, expected) in operation_cases::cases() {
         let input = format!("{name}\0{}\0{command}", operation_cases::PRELUDE);

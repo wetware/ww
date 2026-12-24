@@ -1,0 +1,1 @@
+let main () = let _ = List::fold 1 0 [1] in ()

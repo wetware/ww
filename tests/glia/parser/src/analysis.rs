@@ -2,9 +2,9 @@
 //! supplies source bytes, including for rejected programs.
 use glia_frontend::{
     analysis::{
-        analyze, analyze_with_ordinary, analyze_with_planning, analyze_with_prelude,
-        analyze_with_prelude_and_planning, analyze_with_projections, analyze_with_retention,
-        Analysis, Failure, PipeOperand, Prelude, Retention,
+        analyze, analyze_with_ordinary, analyze_with_pinned, analyze_with_planning,
+        analyze_with_prelude, analyze_with_prelude_and_planning, analyze_with_projections,
+        analyze_with_retention, Analysis, Failure, PipeOperand, Prelude, Retention,
     },
     types::{Graph, Planning, RowExpr, SchemeStats, Shape, Ty},
     Expression,
@@ -12,6 +12,8 @@ use glia_frontend::{
 
 #[path = "../../../../glia/frontend/tests/fixtures/arithmetic_checks.rs"]
 mod arithmetic_checks;
+#[path = "../../../../glia/frontend/tests/fixtures/collections_checks.rs"]
+mod collections_checks;
 #[path = "../../../../glia/frontend/tests/fixtures/merged_call.rs"]
 mod merged_call;
 #[path = "../../../../glia/frontend/tests/fixtures/operations.rs"]
@@ -57,7 +59,26 @@ pub fn run(src: &str, mode: u8) -> Sample {
         } else {
             Retention::Conservative
         };
-        if let Some(key) = name.strip_prefix("ordinary-") {
+        if let Some(key) = name.strip_prefix("pinned-") {
+            let (profile, id) = key.split_once('-').unwrap();
+            assert!(matches!(profile, "S" | "N"));
+            assert!(!id.is_empty());
+            let declarations = collections_checks::declarations();
+            let pinned = if profile == "S" {
+                &declarations[..]
+            } else {
+                &[]
+            };
+            analyze_with_pinned(
+                command,
+                1,
+                Some(prelude),
+                pinned,
+                &mut work,
+                planning,
+                retention,
+            )
+        } else if let Some(key) = name.strip_prefix("ordinary-") {
             let (items, n) = ordinary_checks::inventory(key.trim_end());
             analyze_with_ordinary(
                 command,
@@ -233,6 +254,10 @@ pub fn run(src: &str, mode: u8) -> Sample {
                     assert!(matches!(expr.kind(), Expression::Integer(0)));
                     "checked"
                 }
+                Some(name) if name.starts_with("pinned-") => {
+                    collections_checks::success(&analysis, name.starts_with("pinned-S-"));
+                    "checked"
+                }
                 Some(name) if name.starts_with("ordinary-") => {
                     ordinary_checks::success(&analysis, name[9..].trim_end());
                     "checked"
@@ -267,6 +292,9 @@ pub fn run(src: &str, mode: u8) -> Sample {
             }
             stats = Some(planning);
             verdict
+        }
+        Err(failure) if case.is_some_and(|s| s.starts_with("pinned-")) => {
+            collections_checks::rejection(&failure)
         }
         Err(failure) if case.is_some_and(|s| s.starts_with("ordinary-")) => {
             ordinary_checks::rejection(&failure)

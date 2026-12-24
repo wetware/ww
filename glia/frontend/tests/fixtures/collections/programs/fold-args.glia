@@ -1,0 +1,7 @@
+let main () =
+  let _ = List::fold
+    (let _ = perform Fixture::build () in
+     func acc n -> let _ = perform Fixture::call n in acc + n)
+    (let _ = perform Fixture::value () in 0)
+    (let _ = perform Fixture::stage () in [1]) in
+  ()

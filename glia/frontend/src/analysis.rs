@@ -18,6 +18,9 @@ mod operations;
 mod ordinary;
 #[cfg(test)]
 mod pattern_tests;
+mod pinned;
+#[cfg(test)]
+mod pinned_tests;
 mod pipe;
 #[cfg(test)]
 mod pipe_tests;
@@ -29,6 +32,7 @@ pub use operations::{OperationId, OperationUse, Prelude};
 pub use ordinary::{
     Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
 };
+pub use pinned::{Pinned, PinnedDeclaration, PinnedKind};
 pub use pipe::{PipeOperand, PipeStep, PipeSteps};
 
 /// Retain the parser diagnostic and the solver's owned conflict record.
@@ -259,6 +263,7 @@ pub enum Retention {
 struct Tables {
     first_binding: usize,
     ordinary: Vec<ordinary::Registered>,
+    pinned: Vec<pinned::Registered>,
     retention_work: u32,
     operations: Option<operations::Operations>,
     bindings: Vec<Binding>,
@@ -669,6 +674,29 @@ pub fn analyze_with_ordinary<'s>(
         Some(planning),
         prelude,
         Selection::Ordinary(ordinary),
+        retention,
+    )
+}
+
+/// Select up to four pinned collection declarations independently of the
+/// five ordinary bootstrap entries. No declarations are implicit. Duplicate
+/// kinds, duplicate sites and reversed spans return Failure::InvalidHandle.
+pub fn analyze_with_pinned<'s>(
+    source: &'s str,
+    revision: u32,
+    prelude: Option<Prelude<'s>>,
+    pinned: &[PinnedDeclaration],
+    work: &mut u32,
+    planning: Planning,
+    retention: Retention,
+) -> Result<Analysis<'s>, Failure> {
+    run(
+        source,
+        revision,
+        work,
+        Some(planning),
+        prelude,
+        Selection::Pinned(pinned),
         retention,
     )
 }

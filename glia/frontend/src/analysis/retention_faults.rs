@@ -390,3 +390,34 @@ fn list_faults_and_exact_retry() {
         ],
     );
 }
+
+#[test]
+fn pinned_faults_and_exact_retry() {
+    let inventory = pinned_tests::declarations();
+    let cases = [
+        (
+            "let calc xs !pure = List::map (func x -> x) xs let main () = let _ = calc [1] in ()",
+            true,
+            false,
+        ),
+        (
+            "let writer x = let _ = perform emit 7 in x
+             let calc f !pure = List::map f [1] let main () = let _ = calc writer in ()",
+            true,
+            true,
+        ),
+        (
+            "let calc m !pure = Map::update \"k\" (func old -> old) m
+             let main () = let _ = calc {\"k\": 1} in ()",
+            true,
+            false,
+        ),
+        (
+            "let writer acc x = let _ = perform emit 7 in acc
+             let calc f !pure = List::fold f 0 [1] let main () = let _ = calc writer in ()",
+            true,
+            true,
+        ),
+    ];
+    sweep_with("pinned", &cases, Selection::Pinned(&inventory));
+}

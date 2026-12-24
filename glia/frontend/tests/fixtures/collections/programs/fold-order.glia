@@ -1,0 +1,7 @@
+let step acc n =
+  let _ = perform Fixture::step acc in
+  let _ = perform Fixture::call n in
+  acc + n
+let main () =
+  let _ = List::fold step 0 [1, 2] in
+  ()

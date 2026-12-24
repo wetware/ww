@@ -77,6 +77,12 @@ impl<'a> Program<'a> {
                 None if external(id) == Some((id, origin)) => bytes::ordinary(analysis, id)
                     .map(Some)
                     .ok_or(Failure::Unsupported(site)),
+                None if analysis
+                    .pinned(id)
+                    .is_some_and(|p| p.id == id && p.origin == origin) =>
+                {
+                    Err(Failure::Unsupported(site))
+                }
                 _ => Err(Failure::InconsistentAnalysis(site)),
             }
         };
