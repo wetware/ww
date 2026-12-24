@@ -17,6 +17,7 @@ const CONFLICT_PRELUDE: &str = "operation emit : i32 -> unit !{output}";
 const BEGINNER_UNBOUND: &str = "let square = x * x\nlet main () = ()";
 const BEGINNER_NOT_CALLABLE: &str = "let square x = x * x\nlet main () = square 2 3";
 const BEGINNER_MISMATCH: &str = "let double x = x * 2\nlet main () = double ()";
+const BEGINNER_SYNTAX: &str = "let main () = 1 + )";
 
 fn fixture(name: &str, report: &Report<'_>, sources: &[Source<'_>], limits: Limits) {
     let human = render_human(report, sources, limits).unwrap();
@@ -773,6 +774,18 @@ fn parse_limits_and_label_arguments_stay_distinct() {
 
 #[test]
 fn beginner_mistakes_have_evidence_backed_brief_and_detailed_presentations() {
+    let syntax = check(BEGINNER_SYNTAX, 14);
+    assert!(matches!(
+        syntax.observation().detail,
+        Detail::Parse(diagnostic) if diagnostic.kind == DiagnosticKind::Syntax
+    ));
+    fixture(
+        "beginner_syntax",
+        &Report::Compiler(syntax.observation()),
+        &[Source::new(14, BEGINNER_SYNTAX)],
+        Limits::default(),
+    );
+
     let unbound = check(BEGINNER_UNBOUND, 11);
     assert!(matches!(unbound.observation().detail, Detail::Unresolved));
     fixture(
@@ -820,6 +833,8 @@ fn unicode_display_geometry_preserves_bytes_and_scalar_coordinates() {
     assert_eq!(geometry::text_width("界"), 2);
     assert_eq!(geometry::text_width("e\u{301}"), 1);
     assert_eq!(geometry::text_width("😀"), 2);
+    assert_eq!(geometry::text_width("👍🏽"), 2);
+    assert_eq!(geometry::text_width("🇺🇳"), 2);
     assert_eq!(geometry::text_width("a\tb"), 5);
     let family = "👩‍👩‍👧‍👦";
     assert_eq!(geometry::text_width(family), 2);
@@ -968,4 +983,38 @@ fn brief_disclosure_keeps_complete_evidence_in_detailed_and_json_views() {
     assert!(json["explanation"].is_string());
     assert!(json["action"].is_string());
     assert!(json["effect"]["pin"]["replay"].is_object());
+}
+
+#[test]
+fn bidi_controls_and_bom_escape_as_ascii() {
+    let source = "a\u{061C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}b";
+    let expected = "a\\u{61c}\\u{200e}\\u{200f}\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}\\u{feff}b";
+    let failure = CheckFailure::Unsupported(Origin {
+        source: 1,
+        span: 0..source.len(),
+    });
+    let human = render_human(
+        &Report::Compiler(failure.observation()),
+        &[Source::new(1, source)],
+        Limits::default(),
+    )
+    .unwrap();
+    let text = std::str::from_utf8(&human.bytes).unwrap();
+    assert!(text.contains(expected), "{text}");
+    for forbidden in source.chars().filter(|ch| *ch != 'a' && *ch != 'b') {
+        assert!(!text.contains(forbidden), "raw {forbidden:?} leaked");
+    }
+    let json = parsed(
+        &render_json(
+            &Report::Compiler(failure.observation()),
+            &[Source::new(1, source)],
+            Limits::default(),
+        )
+        .unwrap()
+        .bytes,
+    );
+    let excerpt = &json["primary"]["excerpt"][0];
+    assert_eq!(excerpt["text"], expected);
+    assert_eq!(excerpt["highlight"]["start"], 0);
+    assert_eq!(excerpt["highlight"]["end"], geometry::text_width(expected));
 }

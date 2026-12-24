@@ -1,6 +1,6 @@
 //! Deterministic bounded human and JSON rendering.
 use crate::prepare::{EffectPrepared, PinPrepared, Prepared, ReplayPrepared, StepPrepared};
-use crate::source::{SourceStatus, SpanPrepared};
+use crate::source::{escape_char, is_escaped, SourceStatus, SpanPrepared};
 use crate::{HumanDetail, LimitError, Limits, Rendered, SCHEMA};
 use std::fmt::{self, Write};
 
@@ -356,15 +356,8 @@ fn digits(mut value: usize) -> usize {
 fn write_safe(out: &mut Buffer, text: &str) {
     let mut buffer = [0u8; 4];
     for ch in text.chars() {
-        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-            let escaped = match ch {
-                '\n' => "\\n".to_owned(),
-                '\r' => "\\r".to_owned(),
-                '\t' => "\\t".to_owned(),
-                '\0' => "\\0".to_owned(),
-                other => format!("\\u{{{:x}}}", other as u32),
-            };
-            out.write(&escaped);
+        if is_escaped(ch) {
+            out.write(&escape_char(ch));
         } else {
             out.write(ch.encode_utf8(&mut buffer));
         }

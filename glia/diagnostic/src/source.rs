@@ -438,11 +438,19 @@ fn scalar_width(ch: char) -> usize {
     UnicodeWidthStr::width(ch.encode_utf8(&mut buffer))
 }
 
-fn is_escaped(ch: char) -> bool {
-    ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')
+pub(crate) fn is_escaped(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
-fn escape_char(ch: char) -> String {
+pub(crate) fn escape_char(ch: char) -> String {
     match ch {
         '\n' => "\\n".into(),
         '\r' => "\\r".into(),

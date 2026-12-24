@@ -66,11 +66,14 @@ excerpt and marker columns agree. The pinned crates are `unicode-width`
   `unicode-segmentation` and display width from `unicode-width`. Wide CJK
   scalars occupy two cells; combining marks stay attached to their base
   cluster; emoji and ZWJ sequences are measured as one grapheme cluster.
-- Tabs expand to the next four-column stop. Each tab advance is measured
-  against the current display column.
+- Tabs expand to the next four-column stop in source-text views and
+  diagnostic excerpts. Each tab advance is measured against the current
+  display column. The shell editor uses the same source-text tab rule so
+  cursor and diagnostic excerpt columns agree.
 - Line splitting uses LF. One trailing CR before LF is a terminator and is
-  not shown. Other controls and U+2028/U+2029 escape before width is
-  measured, preventing terminal control injection.
+  not shown. Controls, U+2028/U+2029, bidi controls (U+061C, U+200E/U+200F,
+  U+202A..U+202E, U+2066..U+2069) and BOM U+FEFF escape as ASCII before width
+  is measured, preventing terminal control or direction injection.
 - Highlighting selects whole grapheme clusters that overlap the byte span.
   An empty span inside a cluster maps to the cluster's start cell. Marker
   length equals display width, so wide and emoji clusters receive two cells
@@ -82,6 +85,28 @@ excerpt and marker columns agree. The pinned crates are `unicode-width`
 - A span crossing more than `max_excerpt_lines` records
   `excerpt_truncated: true` and a human note. This is separate from proof
   truncation.
+
+### Shared alignment regressions
+
+Presentation and shell regression tests use these same vectors. Byte spans
+remain unchanged; widths are display columns.
+
+| Input | Width / rendered excerpt |
+|---|---|
+| `e\u{301}` | 1 column; combining mark stays with base |
+| `界` | 2 columns |
+| `😀` | 2 columns |
+| `👍🏽` | 2 columns; emoji modifier stays in cluster |
+| `👩‍👩‍👧‍👦` | 2 columns; ZWJ sequence stays in cluster |
+| `🇺🇳` | 2 columns; regional-indicator flag stays in cluster |
+| `a\tb` | `a   b`, width 5 in source view (tab stop at column 4) |
+| `a\u{202e}b` | `a\u{202e}b` ASCII escape; rendered width 10 |
+| `a\ufeffb` | `a\u{feff}b` ASCII escape; rendered width 10 |
+
+More precisely, the diagnostic renderer emits `\u{202e}` and `\u{feff}` as
+ASCII text; the table shows the rendered escape sequence. Shell and
+diagnostic tests should assert identical widths and that raw controls,
+separators, bidi controls and BOM never reach a viewport.
 
 ## Progressive disclosure and guidance
 
@@ -226,9 +251,9 @@ contract remains:
 CI fixtures live in `glia/diagnostic/tests/fixtures/`. Each case has
 `.human` (brief default), `.detailed.human` and `.json` files where
 applicable: `source_mismatch`, `source_parse`, `unsupported`, `limit`,
-`interrupted`, `conflict` (failed `q h` application), `beginner_unbound`,
-`beginner_not_callable` and `beginner_mismatch`. They are byte-compared by
-`glia/diagnostic/tests/render.rs`.
+`interrupted`, `conflict` (failed `q h` application), `beginner_syntax`,
+`beginner_unbound`, `beginner_not_callable` and `beginner_mismatch`. They are
+byte-compared by `glia/diagnostic/tests/render.rs`.
 
 ## Integration contract needed by CLI and shell
 
