@@ -7,13 +7,14 @@ qualification gaps. It is a tracked resumption artifact; the workspace-local
 ## Revisions
 
 - Initial assessment base: `f0b92507` (`origin/master`, PR #1271).
-- Synchronized base: `f12eb916` (`origin/master`, PR #1280).
+- First synchronized base: `f12eb916` (`origin/master`, PR #1280).
 - Tested PR revision: `6b6c1bdf` on
   `lthibault/chiang-mai---executor-ownership`.
 - Initial audit revision: `9a37c97c` on the same branch.
+- Current synchronized base: `116af2ef` (`origin/master`, PR #1290).
+- Pre-audit synchronized head: `58c3cb77`. This audit update follows that
+  head; resolve the final audit revision with `git rev-parse HEAD`.
 - PR: https://github.com/wetware/ww/pull/1282
-- This status update follows `9a37c97c`. Resolve the exact audit revision
-  with `git rev-parse HEAD` after checkout.
 
 The PR adds two regression tests and this audit document; no production code
 changed.
@@ -90,6 +91,24 @@ changed.
   `launcher::ownership_tests::content::concurrent_loads_share_code_but_keep_owner_and_fuel`
   bytecode/CID attribution test.
 
+## Test-suite map
+
+- `launcher::ownership_tests` contains the new
+  `retained_process_keeps_attribution_across_policy_replacement_and_rotation`
+  test, the existing delegation and parent-wire-ID tests, and the
+  `launcher::ownership_tests::content::*` lifecycle cases. `generation_probe`
+  is an ignored subprocess fixture invoked by the instance-identity test;
+  `owner_runtime_is_per_login_and_retires_with_the_epoch` is ignored unless
+  `make owner-policy` has produced `target/owner-policy.wasm`.
+- `launcher::content_tests` contains the new
+  `content_loaded_executor_preserves_ownership_and_instance_id` test and the
+  existing content identity/pipeline test. The two-loopback-peer Kubo case is
+  ignored locally and runs in hosted WASI P3 component tests.
+- `tests/test_owner_policy.py` runs the registration-ceiling test,
+  `terminal_binds_each_launch_to_the_current_policy_decision`,
+  `owner_runtime_is_per_login_and_retires_with_the_epoch`, the stock policy
+  Cell execution case and the stock-PID0 owner-policy/Kubo cases.
+
 ## Validation performed
 
 Pinned native-P3 toolchain: Rust `nightly-2026-08-30` with `rust-src`,
@@ -101,21 +120,25 @@ unchanged.
   `target/authority-probe/wasm32-wasip3/release/authority_probe.wasm` with
   19 allowed imports.
 - `cargo test --locked -p ww --lib launcher::ownership_tests -- --test-threads=1`:
-  14 passed, 2 ignored. This includes the previously unvalidated
-  `delegation::guest_spawn_uses_the_parent_wire_id_until_cleanup_after_parent_exit`
-  and both new regression tests.
+  14 passed, 2 ignored. This includes the new
+  `retained_process_keeps_attribution_across_policy_replacement_and_rotation`
+  and the previously unvalidated
+  `delegation::guest_spawn_uses_the_parent_wire_id_until_cleanup_after_parent_exit`.
 - `cargo test --locked -p ww --lib launcher::content_tests -- --test-threads=1`:
-  2 passed, 1 ignored (two-loopback-peer Kubo fixture).
+  2 passed, 1 ignored (two-loopback-peer Kubo fixture). This includes the new
+  `content_loaded_executor_preserves_ownership_and_instance_id`.
 - `make owner-policy` then
   `cargo test --locked -p ww --lib launcher::ownership_tests::owner_runtime_is_per_login_and_retires_with_the_epoch -- --ignored --exact --nocapture`:
   passed.
 - `cargo fmt --all -- --check` and `git diff --check`: passed.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
-- Hosted Fast CI for audit revision `9a37c97c` completed successfully. All
-  required checks passed, including Check formatting, Clippy, Fast Rust tests,
-  WASI P3 component tests, lockfiles, architecture map, changelog, fuzz
-  corpus and standalone standard library. The WASI P3 job includes the
-  isolated-Kubo Runtime and stock-PID0 owner-policy steps.
+- Hosted Fast CI for audit revision `9a37c97c` and synchronized head
+  `3ceb5161` completed successfully. All required checks passed, including
+  Check formatting, Clippy, Fast Rust tests, WASI P3 component tests,
+  lockfiles, architecture map, changelog, fuzz corpus and standalone standard
+  library. The WASI P3 job includes the isolated-Kubo Runtime and stock-PID0
+  owner-policy steps. The final synchronized head must also be green and
+  mergeable before merge; record its final conclusion in PR #1282 and #926.
 
 Not validated locally: the full `tests/test_owner_policy.py` stock-PID0 and
 disposable-Kubo workflow, `make remote-executor-probes`, the ignored two-peer
