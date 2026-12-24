@@ -348,7 +348,22 @@ fn transcript(running: &Running) -> Result<()> {
     eprintln!("C unconfirmed paste mode, Enter edited after reset, Ctrl-G submitted 42");
     c.close()?;
     enter_after_correction(running)?;
-    unicode_edit(running)
+    unicode_edit(running)?;
+    history_search(running)?;
+    delayed_paste_opener(running)
+}
+
+fn delayed_paste_opener(running: &Running) -> Result<()> {
+    let mut s = Session::open("delayed", running, true)?;
+    s.send(b"\x1b")?;
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    s.send(b"[200~6 * 7\r\x1b[201~")?;
+    s.expect("  6 * 7\\r")?;
+    s.discard()?;
+    s.phrase("6 * 7", "- : i32 = 42")?;
+    s.close()?;
+    eprintln!("split paste opener after Escape timeout stayed paste-only and did not submit");
+    Ok(())
 }
 
 fn unicode_edit(running: &Running) -> Result<()> {
@@ -383,6 +398,76 @@ fn unicode_edit(running: &Running) -> Result<()> {
     narrow.discard()?;
     narrow.close()?;
     eprintln!("unicode narrow viewport keeps whole wide clusters and restores terminal");
+    Ok(())
+}
+
+fn history_search(running: &Running) -> Result<()> {
+    let mut s = Session::open("history", running, true)?;
+    s.phrase("let x = 21", "- : i32 = 21")?;
+    s.phrase("let y = 7", "- : i32 = 7")?;
+
+    s.send(b"draft")?;
+    s.expect("# draft")?;
+    s.send(b"\x1b[D\x1b[D")?;
+    s.expect("# draft")?;
+    s.send(b"\x1b[A")?;
+    s.expect("  let y = 7")?;
+    s.send(b"\x1b[A")?;
+    s.expect("  let x = 21")?;
+    s.send(b"\x1b[B")?;
+    s.expect("  let y = 7")?;
+    s.send(b"\x1b[B")?;
+    s.expect("  draft")?;
+    s.send(b"X")?;
+    s.expect("  draXft")?;
+    s.discard()?;
+
+    s.send(b"\x12")?;
+    s.expect("^R let y = 7")?;
+    s.send(b"\x12")?;
+    s.expect("^R let x = 21")?;
+    s.send(b"let x")?;
+    s.expect("^R let x -> let x = 21")?;
+    s.send(b"\x1b")?;
+    s.expect(PROMPT)?;
+
+    s.send(b"\x12")?;
+    s.expect("^R let y = 7")?;
+    s.send(b"\x1b[200~let x\x1b[201~")?;
+    s.expect("^R let x -> let x = 21")?;
+    s.send(b"\x1b")?;
+    s.expect(PROMPT)?;
+
+    s.send(b"draft")?;
+    s.expect("# draft")?;
+    s.send(b"\x12")?;
+    s.expect("^R let y = 7")?;
+    s.send(b"\x03")?;
+    s.expect("^C")?;
+    s.expect(PROMPT)?;
+
+    s.phrase("let x = 22", "- : i32 = 22")?;
+    s.send(b"\x12")?;
+    s.expect("^R let x = 22")?;
+    s.send(b"21")?;
+    s.expect("^R 21 -> let x = 21")?;
+    s.send(b"\r")?;
+    s.expect("  let x = 21")?;
+    s.discard()?;
+    s.phrase("x", "- : i32 = 22")?;
+    s.close()?;
+
+    let mut other = Session::open("history-other", running, true)?;
+    other.send(b"\x12")?;
+    other.expect("^R ")?;
+    other.send(b"let y")?;
+    other.expect("^R let y (no match)")?;
+    other.send(b"\x1b")?;
+    other.expect(PROMPT)?;
+    other.close()?;
+    eprintln!(
+        "history navigation, cursor restoration, search cancellation, paste safety, no submission and isolation passed"
+    );
     Ok(())
 }
 
