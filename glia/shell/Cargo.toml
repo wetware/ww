@@ -6,10 +6,11 @@ publish = false
 
 [features]
 default = ["session"]
-session = ["dep:glia-frontend"]
+session = ["dep:glia-frontend", "dep:glia-diagnostic"]
 
 [dependencies]
 glia-frontend = { path = "../frontend", optional = true }
+glia-diagnostic = { path = "../diagnostic", optional = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2.177"
