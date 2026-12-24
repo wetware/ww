@@ -51,6 +51,7 @@ async fn run_cli_env(
     port: u16,
     args: &[&str],
     ipfs_api: Option<&str>,
+    ww_path: Option<&str>,
 ) -> Result<(std::process::ExitStatus, String, String)> {
     let mut command = tokio::process::Command::new(ww_bin());
     command
@@ -69,6 +70,10 @@ async fn run_cli_env(
         Some(url) => command.env("IPFS_API", url),
         None => command.env_remove("IPFS_API"),
     };
+    match ww_path {
+        Some(path) => command.env("WW_PATH", path),
+        None => command.env_remove("WW_PATH"),
+    };
     let output = tokio::time::timeout(EXIT_TIMEOUT, command.output())
         .await
         .with_context(|| format!("ww run {args:?} timed out"))??;
@@ -84,7 +89,7 @@ async fn run_cli(
     port: u16,
     args: &[&str],
 ) -> Result<(std::process::ExitStatus, String, String)> {
-    run_cli_env(home, port, args, None).await
+    run_cli_env(home, port, args, None, None).await
 }
 
 async fn check_cli(home: &Path, port: u16, pin: PeerId) -> Result<()> {

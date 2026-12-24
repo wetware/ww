@@ -37,6 +37,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Regenerate standalone standard-library bindings after a CI cache restore.
   Keep unrelated compiled dependencies available ([#1250](https://github.com/wetware/ww/issues/1250)).
 
+- Compose named-command search from `WW_PATH`. Unset implies `@host`; an
+  explicit empty value disables named lookup; otherwise colon-separated local
+  directories, directory CIDs, `/ipfs/` and `/ipns/` paths keep their order,
+  with `@host` expanded in place to the policy-selected directories. Only
+  verified absence advances. Local-only configurations do not read policy
+  paths, and search configuration grants no execution or retrieval authority
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
+
 - Route ordinary explicit local components, CIDs, IPFS and IPNS operands
   through the authenticated user Terminal. `Runtime` sessions load immutable
   inputs on the Host; unique image-bound `command.executor` sessions verify
@@ -44,11 +52,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   resolution and `argv[0]` conventions. Ordinary admission no longer uses the
   legacy command client ([#1152](https://github.com/wetware/ww/issues/1152)).
 
-- Resolve named commands through the authenticated user Terminal. `ww run NAME`
-  searches the policy-selected `commandPath` in order with verified UnixFS
-  traversal, requires the session `Runtime`, and checks the exact Executor
-  bytecode CID. `WW_EXECUTOR_FD` retains its existing delegated path
-  ([#1152](https://github.com/wetware/ww/issues/1152)).
+- Resolve named commands through the authenticated user Terminal and
+  `WW_PATH`. `ww run NAME` searches local or immutable directories in configured
+  order, requires the session `Runtime` for immutable entries, and checks the
+  exact Executor bytecode CID. `WW_EXECUTOR_FD` retains its existing delegated
+  path ([#1152](https://github.com/wetware/ww/issues/1152)).
 
 - Add `Membrane.graft.commandPath` for policy-selected directory CIDs. The
   stock owner session discloses the effective generation's `/bin` directory
