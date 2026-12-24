@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add an untrusted dictionary example with ordinary P3 Cells. The owner Cell
+  retains full dictionary authority; a client Cell receives a runtime membrane
+  allowlist that refuses updates at the capability boundary
+  ([#1088](https://github.com/wetware/ww/issues/1088)).
+
 - Report proposed CI integration coverage in an advisory pull request summary
   ([#1252](https://github.com/wetware/ww/issues/1252)).
 
