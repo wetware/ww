@@ -227,64 +227,84 @@ fn assert_refused(output: Output, diagnostic: &str) {
     assert!(stderr.contains(diagnostic), "{stderr}");
 }
 
+async fn delegated_config_error(
+    home: &Path,
+    cwd: &Path,
+    source: &str,
+    env_host: Option<&str>,
+) -> Output {
+    let (client, server) = UnixStream::pair().unwrap();
+    let fd = client.as_raw_fd();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ww"));
+    command
+        .current_dir(cwd)
+        .args(["run", source])
+        .env("HOME", home)
+        .env("WW_EXECUTOR_FD", fd.to_string())
+        .env_remove("WW_COMMAND_HOST")
+        .env_remove("WW_COMMAND_IDENTITY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(host) = env_host {
+        command.env("WW_COMMAND_HOST", host);
+    }
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    drop(client);
+    let output = timeout(DEADLINE, child.wait_with_output())
+        .await
+        .expect("delegated config check deadline")
+        .unwrap();
+    drop(server);
+    output
+}
+
 #[tokio::test]
-async fn command_defaults_are_home_relative_and_overrides_are_independent() {
+async fn delegated_grants_require_a_pinned_host_address() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let config = home.path().join(".ww");
     std::fs::create_dir(&config).unwrap();
     let host = format!("/ip4/127.0.0.1/tcp/1/p2p/{}", fixture_peer());
-    let run = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ww"));
-        command
-            .current_dir(cwd.path())
-            .env("HOME", home.path())
-            .env_remove("WW_EXECUTOR_FD")
-            .env_remove("WW_COMMAND_HOST")
-            .env_remove("WW_COMMAND_IDENTITY")
-            // Named commands now use the authenticated user Terminal. Keep the
-            // legacy settings contract covered through an explicit operand.
-            .args(["run", "./program.wasm"]);
-        command
-    };
 
-    assert_refused(run().output().await.unwrap(), "~/.ww/command-host");
-    std::fs::write(config.join("command-host"), format!("{host}\n")).unwrap();
-    assert_refused(run().output().await.unwrap(), "~/.ww/command-identity");
-    let key = home.path().join("missing recipient");
+    let output = delegated_config_error(home.path(), cwd.path(), "./program.wasm", None).await;
+    assert_refused(output, "~/.ww/command-host");
+    let output = delegated_config_error(home.path(), cwd.path(), "./program.wasm", Some("")).await;
+    assert_refused(output, "WW_COMMAND_HOST");
+    let output = delegated_config_error(
+        home.path(),
+        cwd.path(),
+        "./program.wasm",
+        Some("not-a-multiaddr"),
+    )
+    .await;
+    assert_refused(output, "invalid multiaddr in WW_COMMAND_HOST");
+    std::fs::write(config.join("command-host"), format!("{host}\n{host}")).unwrap();
+    let output = delegated_config_error(home.path(), cwd.path(), "./program.wasm", None).await;
+    assert_refused(output, "one line");
+    std::fs::write(config.join("command-host"), "/ip4/127.0.0.1/tcp/1").unwrap();
+    let output = delegated_config_error(home.path(), cwd.path(), "./program.wasm", None).await;
+    assert_refused(output, "/p2p/<PeerID>");
     std::fs::write(
-        config.join("command-identity"),
-        format!("{}\n", key.display()),
+        config.join("command-host"),
+        format!("/p2p/{}\n", fixture_peer()),
     )
     .unwrap();
-    assert_refused(run().output().await.unwrap(), key.to_str().unwrap());
-    assert_refused(
-        run().env("WW_COMMAND_HOST", "").output().await.unwrap(),
-        "WW_COMMAND_HOST",
-    );
-
-    std::fs::write(config.join("command-identity"), "relative-key").unwrap();
-    assert_refused(run().output().await.unwrap(), "absolute");
-    assert_refused(
-        run()
-            .env("WW_COMMAND_IDENTITY", "explicit-key")
-            .output()
-            .await
-            .unwrap(),
-        "open key file: explicit-key",
-    );
-    std::fs::write(config.join("command-host"), format!("{host}\n{host}")).unwrap();
-    assert_refused(run().output().await.unwrap(), "one line");
-    std::fs::write(config.join("command-host"), "/ip4/127.0.0.1/tcp/1").unwrap();
-    assert_refused(run().output().await.unwrap(), "/p2p/<PeerID>");
-    assert_refused(
-        run().env("WW_COMMAND_HOST", host).output().await.unwrap(),
-        "absolute",
-    );
+    let output = delegated_config_error(home.path(), cwd.path(), "./program.wasm", None).await;
+    assert_refused(output, "lacks a transport address");
 }
 
 #[tokio::test]
-async fn named_commands_do_not_fall_back_to_legacy_command_configuration() {
+async fn ordinary_commands_do_not_fall_back_to_legacy_command_configuration() {
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join(".ww");
     std::fs::create_dir(&config).unwrap();
@@ -309,31 +329,33 @@ async fn named_commands_do_not_fall_back_to_legacy_command_configuration() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = closed.local_addr().unwrap().port();
     drop(closed);
-
-    let output = Command::new(env!("CARGO_BIN_EXE_ww"))
-        .args(["run", "--port", &port.to_string(), "welcome"])
-        .env("HOME", home.path())
-        .env_remove("WW_EXECUTOR_FD")
-        .env_remove("WW_COMMAND_HOST")
-        .env_remove("WW_COMMAND_IDENTITY")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("Host unavailable") || stderr.contains("local Host"),
-        "{stderr}"
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), legacy.accept())
+    let ipfs = format!("/ipfs/{}", cell::routing_key::derive(b"program"));
+    for source in ["welcome", "./program.wasm", ipfs.as_str()] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ww"))
+            .args(["run", "--port", &port.to_string(), source])
+            .env("HOME", home.path())
+            .env_remove("WW_EXECUTOR_FD")
+            .env_remove("WW_COMMAND_HOST")
+            .env_remove("WW_COMMAND_IDENTITY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
             .await
-            .is_err(),
-        "named command contacted the legacy command host"
-    );
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Host unavailable") || stderr.contains("local Host"),
+            "{source}: {stderr}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), legacy.accept())
+                .await
+                .is_err(),
+            "{source} contacted the legacy command host"
+        );
+    }
 }
 
 #[tokio::test]

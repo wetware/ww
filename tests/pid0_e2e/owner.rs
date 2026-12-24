@@ -170,7 +170,12 @@ enum Case {
     Absent,
 }
 
-async fn exercise_owner(home: &Path, port: u16, case: Case) -> Result<()> {
+async fn exercise_owner(
+    home: &Path,
+    port: u16,
+    case: Case,
+    kubo_addr: std::net::SocketAddr,
+) -> Result<()> {
     // Only the port varies in this isolated test. Neither discovery nor the
     // admin API supplies the pin. Changing the login key cannot change it.
     let address: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}").parse()?;
@@ -243,11 +248,15 @@ async fn exercise_owner(home: &Path, port: u16, case: Case) -> Result<()> {
             Some("user Terminal unavailable"),
         )
         .await?;
-        let (status, stdout, stderr) = run_cli(home, port, &["welcome"]).await?;
-        ensure!(
-            !status.success() && stdout.is_empty() && stderr.contains("user Terminal unavailable"),
-            "absent policy named run: {status} stdout={stdout:?} stderr={stderr:?}"
-        );
+        for source in ["welcome", "./program.wasm"] {
+            let (status, stdout, stderr) = run_cli(home, port, &[source]).await?;
+            ensure!(
+                !status.success()
+                    && stdout.is_empty()
+                    && stderr.contains("user Terminal unavailable"),
+                "absent policy command {source}: {status} stdout={stdout:?} stderr={stderr:?}"
+            );
+        }
         let err = probe(address, pin, &owner, Probe::Current, &mut presentations)
             .await
             .unwrap_err();
@@ -281,6 +290,72 @@ async fn exercise_owner(home: &Path, port: u16, case: Case) -> Result<()> {
         "ww run missing command: {status} stdout={stdout:?} stderr={stderr:?}"
     );
 
+    let component = wat::parse_str(include_str!("../fixtures/counted-start-component.wat"))?;
+    let local = home.canonicalize()?.join("explicit.wasm");
+    std::fs::write(&local, &component)?;
+    let (status, stdout, stderr) = run_cli(
+        home,
+        port,
+        &[local.to_str().context("local path")?, "--flag", "two words"],
+    )
+    .await?;
+    ensure!(
+        status.success() && stdout.is_empty() && stderr.is_empty(),
+        "ww run local component failed: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+    let kubo = ww::ipfs::HttpClient::new(format!("http://{kubo_addr}"));
+    let file_cid = kubo.add_bytes(&component).await?;
+    let tree = tempfile::tempdir()?;
+    std::fs::create_dir_all(tree.path().join("apps/demo"))?;
+    std::fs::write(tree.path().join("main.wasm"), &component)?;
+    std::fs::write(tree.path().join("apps/demo/main.wasm"), &component)?;
+    let root_cid = kubo.add_dir(tree.path()).await?;
+    for source in [
+        format!("/ipfs/{file_cid}"),
+        format!("/ipfs/{root_cid}"),
+        format!("/ipfs/{root_cid}/apps/demo"),
+    ] {
+        let (status, stdout, stderr) =
+            run_cli(home, port, &[source.as_str(), "--flag", "two words"]).await?;
+        ensure!(
+            status.success() && stdout.is_empty() && stderr.is_empty(),
+            "ww run {source} failed: {status} stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+    let missing = format!("/ipfs/{root_cid}/absent.wasm");
+    let (status, stdout, stderr) = run_cli(home, port, &[missing.as_str()]).await?;
+    ensure!(
+        !status.success() && stdout.is_empty() && stderr.contains("is missing"),
+        "ww run missing UnixFS path: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let resolver_addr = listener.local_addr()?;
+    let target = format!("/ipfs/{root_cid}");
+    let app = axum::Router::new().route(
+        "/api/v0/name/resolve",
+        axum::routing::post(move || {
+            let target = target.clone();
+            async move { axum::Json(serde_json::json!({"Path": target})) }
+        }),
+    );
+    let resolver = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let ipns_api = format!("http://{resolver_addr}");
+    let (status, stdout, stderr) = run_cli_env(
+        home,
+        port,
+        &["/ipns/example/apps/demo", "--flag", "two words"],
+        Some(&ipns_api),
+    )
+    .await?;
+    resolver.abort();
+    ensure!(
+        status.success() && stdout.is_empty() && stderr.is_empty(),
+        "ww run IPNS directory failed: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+
     let unrelated = ww::keys::generate()?;
     let other_home = tempfile::tempdir()?;
     ww::keys::save(&unrelated, &other_home.path().join(".ww/identity"))?;
@@ -291,11 +366,13 @@ async fn exercise_owner(home: &Path, port: u16, case: Case) -> Result<()> {
         Some("Host identity mismatch"),
     )
     .await?;
-    let (status, stdout, stderr) = run_cli(other_home.path(), port, &["welcome"]).await?;
-    ensure!(
-        !status.success() && stdout.is_empty() && stderr.contains("Host identity mismatch"),
-        "unrelated named run: {status} stdout={stdout:?} stderr={stderr:?}"
-    );
+    for source in ["welcome", "./program.wasm"] {
+        let (status, stdout, stderr) = run_cli(other_home.path(), port, &[source]).await?;
+        ensure!(
+            !status.success() && stdout.is_empty() && stderr.contains("Host identity mismatch"),
+            "unrelated command {source}: {status} stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
     let wrong = ww::keys::to_libp2p(&unrelated)?.public().to_peer_id();
     let err = probe(
         address.clone(),
@@ -363,7 +440,12 @@ async fn boot_owner(case: Case) -> Result<()> {
     wait_for_ready(&client, &format!("http://{admin}/readyz"), &mut node).await;
     tokio::time::timeout(
         EXIT_TIMEOUT,
-        tokio::task::LocalSet::new().run_until(exercise_owner(home.path(), listen.port(), case)),
+        tokio::task::LocalSet::new().run_until(exercise_owner(
+            home.path(),
+            listen.port(),
+            case,
+            kubo,
+        )),
     )
     .await
     .context("owner Terminal timeout")
