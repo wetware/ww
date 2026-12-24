@@ -87,6 +87,25 @@ impl Session {
         confirm_paste: bool,
         columns: u16,
     ) -> Result<Self> {
+        Self::open_options(name, running, confirm_paste, columns, false)
+    }
+
+    fn open_color(
+        name: &'static str,
+        running: &Running,
+        confirm_paste: bool,
+        columns: u16,
+    ) -> Result<Self> {
+        Self::open_options(name, running, confirm_paste, columns, true)
+    }
+
+    fn open_options(
+        name: &'static str,
+        running: &Running,
+        confirm_paste: bool,
+        columns: u16,
+        color: bool,
+    ) -> Result<Self> {
         let (mut master, mut slave) = terminal::open_pty();
         // Darwin adds 0x10000 to F_GETFL on the first write to a fresh
         // PTY slave. Prime and drain one byte before taking the baseline
@@ -113,8 +132,14 @@ impl Session {
         }
         let saved = attributes(&slave)?;
         let flags = flags(&slave)?;
-        let child = installed_cli(&running.installation)
-            .env("TERM", "xterm-256color")
+        let mut command = installed_cli(&running.installation);
+        command.env("TERM", "xterm-256color");
+        if color {
+            command.env_remove("NO_COLOR");
+        } else {
+            command.env("NO_COLOR", "1");
+        }
+        let child = command
             .args(["glia", "shell", "--port"])
             .arg(running.port.to_string())
             .stdin(slave.try_clone()?)
@@ -399,7 +424,43 @@ fn transcript(running: &Running) -> Result<()> {
     enter_after_correction(running)?;
     unicode_edit(running)?;
     history_search(running)?;
-    delayed_paste_opener(running)
+    delayed_paste_opener(running)?;
+    highlighting(running)
+}
+
+fn highlighting(running: &Running) -> Result<()> {
+    let mut s = Session::open_color("highlighting", running, true, 80)?;
+    s.send("let value = 21 + \"界e\u{301}\"".as_bytes())?;
+    s.expect(
+        "# \x1b[1;34mlet\x1b[0m value \x1b[36m=\x1b[0m \x1b[35m21\x1b[0m \x1b[36m+\x1b[0m \x1b[32m\"界e\u{301}\"\x1b[0m",
+    )?;
+    eprintln!(
+        "highlighting capture: # \x1b[1;34mlet\x1b[0m value \x1b[36m=\x1b[0m \x1b[35m21\x1b[0m \x1b[36m+\x1b[0m \x1b[32m\"界e\u{301}\"\x1b[0m"
+    );
+    s.discard()?;
+
+    s.send(b"let total\t= 2 * 21")?;
+    s.expect(
+        "# \x1b[1;34mlet\x1b[0m total   \x1b[36m=\x1b[0m \x1b[35m2\x1b[0m \x1b[36m*\x1b[0m \x1b[35m21\x1b[0m",
+    )?;
+    s.discard()?;
+
+    s.send("let flag = true || false && f | g".as_bytes())?;
+    s.expect(
+        "\x1b[1;34mtrue\x1b[0m \x1b[36m||\x1b[0m \x1b[1;34mfalse\x1b[0m \x1b[36m&&\x1b[0m f \x1b[36m|\x1b[0m g",
+    )?;
+    s.discard()?;
+
+    s.send("let x = \"unterminated".as_bytes())?;
+    s.expect("# \x1b[1;34mlet\x1b[0m x \x1b[36m=\x1b[0m \x1b[32m\"unterminated\x1b[0m")?;
+    s.discard()?;
+
+    s.phrase("let x = 21", "- : i32 = 21")?;
+    s.close()?;
+    eprintln!(
+        "installed highlighting preserved palette, incomplete input, explicit submission and terminal restoration"
+    );
+    Ok(())
 }
 
 fn delayed_paste_opener(running: &Running) -> Result<()> {

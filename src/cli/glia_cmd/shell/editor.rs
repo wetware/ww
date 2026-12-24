@@ -1,7 +1,7 @@
 //! Native display mirror. Apply an edit only after the Cell accepts it.
 use super::{keys::Key, protocol};
 use anyhow::{ensure, Context, Result};
-use glia_lex::geometry::{grapheme_width, source_column, write_grapheme};
+use glia_lex::geometry::{grapheme_width, is_escaped, source_column, write_grapheme};
 use glia_lex::{lexical_observation, LexicalClass, LexicalObservation};
 use glia_shell::{
     transport::{Action, Change, Client, Event, SOURCE_BYTES},
@@ -820,7 +820,7 @@ fn multiline(out: &mut String, text: &str, truncated: bool) {
     for ch in text.chars() {
         match ch {
             '\n' => out.push_str("\r\n"),
-            ch if printable(ch) => out.push(ch),
+            ch if !is_escaped(ch) => out.push(ch),
             _ => out.push(char::REPLACEMENT_CHARACTER),
         }
     }
