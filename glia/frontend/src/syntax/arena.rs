@@ -1,6 +1,6 @@
 //! Append-only storage for one parse. IDs identify syntax occurrences within
 //! these tables. Later passes must assign separate identities to bindings.
-use super::{Binder, Name, Operator, Parameter, Span, Spanned};
+use super::{Binder, Comparison, Name, Operator, Parameter, Span, Spanned};
 use crate::Failure;
 
 #[derive(Clone, Copy, Debug)]
@@ -29,6 +29,9 @@ pub(crate) struct Def {
 pub(crate) enum Node {
     Name(NameId),
     Integer(i32),
+    Bool(bool),
+    Compare(ExprId, Comparison, usize, ExprId),
+    If(ExprId, ExprId, ExprId),
     String(String),
     Unit,
     Group(ExprId),

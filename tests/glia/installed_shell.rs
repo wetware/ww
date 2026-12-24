@@ -1,0 +1,395 @@
+//! Drive the installed CLI on private terminals against one isolated Host.
+//! Only the terminal emulator and signing credentials belong to the test.
+use super::*;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::process::Child;
+use std::time::Instant;
+
+#[expect(
+    dead_code,
+    reason = "The transcript reads a live PTY instead of draining to EOF"
+)]
+#[path = "../support/terminal.rs"]
+mod terminal;
+
+const PROMPT: &str = "# ";
+const FUNCTION: &str = "- : i32 -> i32 = <fun>";
+const ANSWER: &str = "- : i32 = 42";
+const LIMIT: Duration = Duration::from_secs(30);
+
+fn attributes(file: &File) -> io::Result<libc::termios> {
+    let mut attrs = std::mem::MaybeUninit::uninit();
+    // SAFETY: file is a live PTY slave. Read only a successful result.
+    unsafe {
+        if libc::tcgetattr(file.as_raw_fd(), attrs.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(attrs.assume_init())
+    }
+}
+
+fn flags(file: &File) -> io::Result<i32> {
+    // SAFETY: F_GETFL takes only the live descriptor.
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(result)
+}
+
+fn poll(file: &File, events: libc::c_short, ms: i32) -> io::Result<bool> {
+    let mut entry = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    // SAFETY: one live pollfd for the duration of this call.
+    let ready = unsafe { libc::poll(&mut entry, 1, ms) };
+    if ready < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok(ready > 0)
+}
+
+struct Session {
+    name: &'static str,
+    child: Child,
+    master: File,
+    slave: File,
+    saved: libc::termios,
+    flags: i32,
+    pending: Vec<u8>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Reap the installed CLI even when a transcript assertion fails.
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl Session {
+    fn open(name: &'static str, running: &Running, confirm_paste: bool) -> Result<Self> {
+        let (mut master, mut slave) = terminal::open_pty();
+        // Darwin adds 0x10000 to F_GETFL on the first write to a fresh
+        // PTY slave. Prime and drain one byte before taking the baseline
+        // so we can compare every flag without masking any changes.
+        slave.write_all(b".")?;
+        ensure!(poll(&master, libc::POLLIN, 1000)?, "PTY setup timed out");
+        let mut probe = [0];
+        master.read_exact(&mut probe)?;
+        ensure!(probe == *b".", "unexpected PTY setup output");
+        let nonblocking = flags(&master)? | libc::O_NONBLOCK;
+        // SAFETY: master is a live descriptor for this private PTY.
+        if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, nonblocking) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let size = libc::winsize {
+            ws_row: 30,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: the slave and initialized winsize are valid through ioctl.
+        if unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &size) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let saved = attributes(&slave)?;
+        let flags = flags(&slave)?;
+        let child = installed_cli(&running.installation)
+            .env("TERM", "xterm-256color")
+            .args(["glia", "shell", "--port"])
+            .arg(running.port.to_string())
+            .stdin(slave.try_clone()?)
+            .stdout(slave.try_clone()?)
+            .stderr(slave.try_clone()?)
+            .as_std_mut()
+            .spawn()?;
+        let mut session = Self {
+            name,
+            child,
+            master,
+            slave,
+            saved,
+            flags,
+            pending: Vec::new(),
+        };
+        session.expect("\x1b[?2004h")?;
+        session.expect("\x1b[?2004$p")?;
+        if confirm_paste {
+            session.send(b"\x1b[?2004;1$y")?;
+        } else {
+            session.expect("Paste framing unavailable. Use Ctrl-G to submit.")?;
+        }
+        session.expect(PROMPT)?;
+        ensure!(attributes(&session.slave)?.c_lflag & (libc::ICANON | libc::ECHO) == 0);
+        eprintln!(
+            "{name} installed ww glia shell --port {} ready",
+            running.port
+        );
+        Ok(session)
+    }
+
+    fn send(&mut self, mut keys: &[u8]) -> Result<()> {
+        let start = Instant::now();
+        while !keys.is_empty() {
+            ensure!(start.elapsed() < LIMIT, "timeout writing PTY input");
+            match self.master.write(keys) {
+                Ok(0) => anyhow::bail!("no PTY write progress"),
+                Ok(n) => keys = &keys[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    poll(&self.master, libc::POLLOUT, 100)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn expect(&mut self, marker: &str) -> Result<()> {
+        let start = Instant::now();
+        let mut buffer = [0; 4096];
+        loop {
+            if let Some(i) = self
+                .pending
+                .windows(marker.len())
+                .position(|w| w == marker.as_bytes())
+            {
+                self.pending.drain(..i + marker.len());
+                return Ok(());
+            }
+            ensure!(self.pending.len() < 64 * 1024, "excessive PTY output");
+            if poll(&self.master, libc::POLLIN, 100)? {
+                let n = self.master.read(&mut buffer)?;
+                ensure!(n > 0, "unexpected PTY EOF");
+                self.pending.extend_from_slice(&buffer[..n]);
+            } else if let Some(status) = self.child.try_wait()? {
+                anyhow::bail!(
+                    "{} exited {status} before {marker:?}, output {:?}",
+                    self.name,
+                    String::from_utf8_lossy(&self.pending)
+                );
+            }
+            ensure!(
+                start.elapsed() < LIMIT,
+                "{} waiting for {marker:?}, output {:?}",
+                self.name,
+                String::from_utf8_lossy(&self.pending)
+            );
+        }
+    }
+
+    fn phrase(&mut self, keys: &str, result: &str) -> Result<()> {
+        self.send(keys.as_bytes())?;
+        self.send(b"\r")?;
+        self.expect(&format!("\r\n{result}\r\n"))?;
+        eprintln!("{} {keys:?} => {result}", self.name);
+        self.expect(PROMPT)
+    }
+
+    fn discard(&mut self) -> Result<()> {
+        self.send(b"\x03")?;
+        self.expect("^C")?;
+        self.expect(PROMPT)?;
+        eprintln!("{} Ctrl-C discarded the draft", self.name);
+        Ok(())
+    }
+
+    fn interrupt(&mut self) -> Result<()> {
+        // More than one million records after the ten doublings below.
+        // Match the native Pending redraw before interrupting the initializer.
+        let body = format!(
+            "\x1b[200~let grow n = {}n{} + 1\x1b[201~\x07",
+            "(".repeat(1024),
+            ")".repeat(1024)
+        );
+        self.send(body.as_bytes())?;
+        self.expect(&format!("\r\n{FUNCTION}\r\n"))?;
+        self.expect(PROMPT)?;
+        for _ in 0..10 {
+            self.phrase("let grow n = grow (grow n)", FUNCTION)?;
+        }
+        self.send(b"let x = grow x\r")?;
+        self.expect("let x = grow x")?;
+        self.expect("\r\n")?;
+        self.send(b"\x03")?;
+        self.expect("interrupted\r\n")?;
+        self.expect(PROMPT)?;
+        eprintln!("{} Ctrl-C interrupted the pending initializer", self.name);
+        self.phrase("double x", ANSWER)
+    }
+
+    fn close(mut self) -> Result<()> {
+        self.send(b"\x04")?;
+        self.expect("\x1b[?2004l")?;
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait()? {
+                break status;
+            }
+            ensure!(start.elapsed() < LIMIT, "Ctrl-D did not close the shell");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        ensure!(status.success(), "shell exit {status}");
+        // Darwin may set PENDIN transiently when restoring canonical mode.
+        let _ = poll(&self.slave, libc::POLLIN, 0)?;
+        let after = attributes(&self.slave)?;
+        let saved = &self.saved;
+        let name = self.name;
+        assert_eq!(saved.c_iflag, after.c_iflag, "{name} input flags");
+        assert_eq!(saved.c_oflag, after.c_oflag, "{name} output flags");
+        assert_eq!(saved.c_cflag, after.c_cflag, "{name} control flags");
+        assert_eq!(saved.c_lflag, after.c_lflag, "{name} local flags");
+        assert_eq!(saved.c_cc, after.c_cc, "{name} control characters");
+        assert_eq!(saved.c_ispeed, after.c_ispeed, "{name} input speed");
+        assert_eq!(saved.c_ospeed, after.c_ospeed, "{name} output speed");
+        assert_eq!(self.flags, flags(&self.slave)?, "{name} descriptor flags");
+        eprintln!(
+            "{} Ctrl-D exit 0, termios and descriptor flags restored, paste disabled",
+            self.name
+        );
+        Ok(())
+    }
+}
+
+fn enter_after_correction(running: &Running) -> Result<()> {
+    for (name, prefix, suffix) in [
+        ("typed", "", ""),
+        ("pasted", "\x1b[200~", "\x1b[201~"),
+        ("recalled", "\x1b[A\x15", ""), // Up, then clear the recalled text.
+    ] {
+        let mut s = Session::open(name, running, true)?;
+        s.phrase(
+            "let square = x * x",
+            "revision 1, bytes 13..14: unbound name",
+        )?;
+        s.expect("let square = x * x")?;
+        // Insert the missing parameter into the rejected draft, then Ctrl-E, Enter.
+        s.send(&b"\x1b[D".repeat(8))?;
+        s.phrase(" x\x05", FUNCTION)?;
+
+        let definition = "let double x = x*2";
+        if !prefix.is_empty() {
+            // Even after the text fits on one line, Enter must only edit.
+            s.send(format!("{prefix}{definition}{suffix}\r\r\r\r").as_bytes())?;
+            s.expect("let double x = x*2\\n\\n\\n\\n")?;
+            s.expect("Ctrl-G submit")?;
+            s.discard()?;
+            // Neither the binding nor a submission revision was consumed.
+            s.phrase("double 21", "revision 3, bytes 0..6: unbound name")?;
+            s.discard()?;
+        }
+        s.phrase(definition, FUNCTION)?;
+        s.phrase("double 21", ANSWER)?;
+        s.close()?;
+    }
+    Ok(())
+}
+
+fn transcript(running: &Running) -> Result<()> {
+    let mut a = Session::open("A", running, true)?;
+    a.phrase("let x = 21", "- : i32 = 21")?;
+    a.phrase("let double x = x * 2", FUNCTION)?;
+    a.phrase("double x", ANSWER)?;
+    a.phrase(
+        "double ()",
+        "revision 4, bytes 7..9: expected i32, found unit",
+    )?;
+    // The failed draft must stay editable. Replace just the two parentheses.
+    a.phrase("\x7f\x7fx", ANSWER)?;
+    eprintln!("INSTALLED SESSION PASSED: 42, rejection, 42 after correcting double () to double x");
+
+    let mut b = Session::open("B", running, true)?;
+    b.phrase("x", "revision 1, bytes 0..1: unbound name")?;
+    b.discard()?;
+    b.phrase("let x = 7", "- : i32 = 7")?;
+    a.send(b"let x = 0")?;
+    a.expect("let x = 0")?;
+    a.discard()?;
+    a.phrase("double x", ANSWER)?;
+    a.interrupt()?;
+    a.close()?;
+    b.phrase("x", "- : i32 = 7")?;
+    b.close()?;
+
+    // A terminal without a mode report cannot authorize Enter, even after
+    // resetting the draft. Observe the actual newline before explicit Submit.
+    let mut c = Session::open("C", running, false)?;
+    c.send(b"let x = 7\r")?;
+    c.expect("  let x = 7\\n")?;
+    c.expect("Ctrl-G submit")?;
+    c.discard()?;
+    // The unconfirmed session stays explicit-mode after discarding a draft.
+    c.expect("Ctrl-G submit")?;
+    c.send(b"6 * 7\r")?;
+    c.expect("  6 * 7\\n")?;
+    c.expect("Ctrl-G submit")?;
+    c.send(b"\x07")?;
+    c.expect(&format!("\r\n{ANSWER}\r\n"))?;
+    c.expect(PROMPT)?;
+    eprintln!("C unconfirmed paste mode, Enter edited after reset, Ctrl-G submitted 42");
+    c.close()?;
+    enter_after_correction(running)
+}
+
+#[tokio::test]
+#[ignore = "requires a paired Host, source policy, shell Cell and isolated Kubo"]
+async fn interactive() -> Result<()> {
+    let host = std::env::var_os("WW_GLIA_DEV_HOST").context("provide the matching Host binary")?;
+    let host = Path::new(&host);
+    let output = tempfile::tempdir()?;
+    let kubo = Kubo::start().expect("requires WW_TEST_REQUIRE_KUBO=1");
+    let (control, shell, trust) =
+        build_pair(output.path(), host, &kubo, Image::Glia, Image::Shell)?;
+    let six = &control.descriptor;
+    let eight = &shell.descriptor;
+    ensure!(
+        six.hosts == eight.hosts
+            && six.deployment.files.len() == 6
+            && eight.deployment.files.len() == 8
+    );
+    for file in six.deployment.artifacts() {
+        ensure!(eight.deployment.files.contains(file));
+    }
+    measure_tools(eight)?;
+    for (path, source) in [SOURCE_POLICY, SHELL] {
+        let file = eight
+            .deployment
+            .artifacts()
+            .find(|f| f.path.strip_prefix("fhs/") == Some(path))
+            .context("missing signed policy or shell")?;
+        let bytes = fs::read(source)?;
+        ensure!(file.size <= cell::sched::MAX_COMPONENT_BYTES as u64);
+        file.verify(&bytes)?;
+        eprintln!(
+            "/{path} {} bytes sha256={} bytecode={}",
+            file.size,
+            hex::encode(file.sha256),
+            cell::routing_key::derive(&bytes)
+        );
+    }
+
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    install(&shell, host, &home, &trust, &kubo).await?;
+    let mut running = Running::boot(&home, &kubo, None).await?;
+    let result = async {
+        running.verify(&kubo, &shell, None).await?;
+        running.check(&home, &["auth", "check"], None).await?;
+        transcript(&running)?;
+        running.verify(&kubo, &shell, None).await?;
+        shell.installed(&home, host)
+    }
+    .await;
+    running.child.kill().await?;
+    result
+}

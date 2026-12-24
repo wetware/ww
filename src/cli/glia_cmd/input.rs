@@ -62,30 +62,46 @@ impl CompileArgs {
         } else {
             SOURCE_LIMIT
         };
-        tokio::pin!(interrupt);
         let Some(path) = &self.source.file else {
             return read_bounded(stdin, limit, interrupt)
                 .await
                 .context("read compiler stdin");
         };
-        let open = async {
-            let mut options = tokio::fs::OpenOptions::new();
-            // As in cell::resource, a FIFO must not block opening before fstat.
-            #[cfg(unix)]
-            options.custom_flags(libc::O_NONBLOCK);
-            let file = options.read(true).open(path).await?;
-            ensure!(file.metadata().await?.is_file(), "expected a regular file");
-            Ok::<_, anyhow::Error>(file)
-        };
-        let mut file = tokio::select! {
-            biased;
-            signal = &mut interrupt => return interrupted(signal),
-            file = open => file.with_context(|| format!("open compiler input {}", path.display()))?,
-        };
-        read_bounded(&mut file, limit, interrupt)
-            .await
-            .with_context(|| format!("read compiler input {}", path.display()))
+        read_file(path, limit, interrupt).await
     }
+}
+
+#[cfg(unix)]
+pub(super) async fn read_source(
+    path: &std::path::Path,
+    interrupt: crate::auth_cmd::Interrupt<'_>,
+) -> Result<Vec<u8>> {
+    read_file(path, SOURCE_LIMIT, interrupt).await
+}
+
+async fn read_file(
+    path: &std::path::Path,
+    limit: usize,
+    interrupt: impl Future<Output = io::Result<()>>,
+) -> Result<Vec<u8>> {
+    tokio::pin!(interrupt);
+    let open = async {
+        let mut options = tokio::fs::OpenOptions::new();
+        // As in cell::resource, a FIFO must not block opening before fstat.
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let file = options.read(true).open(path).await?;
+        ensure!(file.metadata().await?.is_file(), "expected a regular file");
+        Ok::<_, anyhow::Error>(file)
+    };
+    let mut file = tokio::select! {
+        biased;
+        signal = &mut interrupt => return interrupted(signal),
+        file = open => file.with_context(|| format!("open compiler input {}", path.display()))?,
+    };
+    read_bounded(&mut file, limit, interrupt)
+        .await
+        .with_context(|| format!("read compiler input {}", path.display()))
 }
 
 fn interrupted(signal: io::Result<()>) -> Result<Vec<u8>> {

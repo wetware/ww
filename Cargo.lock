@@ -3154,6 +3154,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-shell-cell"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "capnp-rpc",
+ "futures",
+ "glia-shell",
+ "glia-stdio",
+ "system",
+ "wit-bindgen 0.62.0",
+]
+
+[[package]]
 name = "glia-stage-fixture"
 version = "0.1.0"
 dependencies = [
@@ -8953,6 +8966,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "futures",
  "glia-frontend",
+ "glia-shell",
  "hex",
  "indicatif",
  "ipfs",

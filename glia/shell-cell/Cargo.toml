@@ -1,0 +1,17 @@
+[package]
+name = "glia-shell-cell"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+capnp.workspace = true
+capnp-rpc.workspace = true
+futures.workspace = true
+glia-shell = { path = "../shell" }
+glia-stdio = { path = "../stdio" }
+system = { path = "../../std/system" }
+wit-bindgen.workspace = true

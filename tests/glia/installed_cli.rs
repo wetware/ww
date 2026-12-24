@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
+// These tests exercise the exact public commands on the default port.
+static DEFAULT_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const LIMIT: Duration = Duration::from_secs(90);
 const VALID: &[u8] = include_bytes!("conformance/m1/unit-main.glia");
 const ORIGINAL: &[u8] = b"old\0\xff";
@@ -146,12 +149,13 @@ fn cli(home: &Path) -> Command {
     cmd
 }
 
-async fn boot(
+/// Boot the Host and also return its admin HTTP address for `/metrics`.
+async fn boot_admin(
     home: &Path,
     kubo: &Kubo,
     descriptor: &Descriptor,
     package: Package,
-) -> Result<(Child, String)> {
+) -> Result<(Child, String, std::net::SocketAddr)> {
     // Only the explicit positive test needs the default CLI port. Never
     // connect to a pre-existing Host if the disposable Host cannot bind.
     let listen = if package == Package::Source {
@@ -232,7 +236,7 @@ async fn boot(
         "login failed: {}",
         String::from_utf8_lossy(&check.stderr)
     );
-    Ok((host, port))
+    Ok((host, port, addr))
 }
 
 fn compile(home: &Path, port: &str) -> Command {
@@ -305,6 +309,13 @@ async fn cancel_input(home: &Path, port: &str, expected: &[u8]) -> Result<()> {
 }
 
 async fn setup(package: Package) -> Result<(tempfile::TempDir, Kubo, Child, String)> {
+    let (dir, kubo, host, port, _admin) = setup_admin(package).await?;
+    Ok((dir, kubo, host, port))
+}
+
+async fn setup_admin(
+    package: Package,
+) -> Result<(tempfile::TempDir, Kubo, Child, String, std::net::SocketAddr)> {
     let dir = tempfile::tempdir()?;
     let home = dir.path().canonicalize()?;
     let kubo = Kubo::start().context("set WW_TEST_REQUIRE_KUBO=1")?;
@@ -313,8 +324,8 @@ async fn setup(package: Package) -> Result<(tempfile::TempDir, Kubo, Child, Stri
     fs::create_dir(&work)?;
     fs::write(work.join("hello.glia"), VALID)?;
     fs::write(work.join("hello.wasm"), ORIGINAL)?;
-    let (host, port) = boot(&home, &kubo, &descriptor, package).await?;
-    Ok((dir, kubo, host, port))
+    let (host, port, admin) = boot_admin(&home, &kubo, &descriptor, package).await?;
+    Ok((dir, kubo, host, port, admin))
 }
 
 async fn withheld(package: Package) -> Result<()> {
@@ -352,6 +363,7 @@ async fn missing_assembler() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires the paired source policy and Host, isolated Kubo and free loopback port 2025"]
 async fn authorized_source() -> Result<()> {
+    let _port = DEFAULT_PORT.lock().await;
     let (dir, _kubo, mut host, port) = setup(Package::Source).await?;
     let home = dir.path().canonicalize()?;
     let work = home.join("work");
@@ -420,4 +432,385 @@ async fn authorized_source() -> Result<()> {
         "Host unavailable",
         &bytes,
     )
+}
+
+async fn run_source(home: &Path, input: &[u8]) -> Result<Output> {
+    let mut child = cli(home)
+        .args(["run", "hello.glia"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // The launcher alone decides when to forward native stdin to the child.
+    // The pipe can contain data before the compiler opens the source.
+    let mut stdin = child.stdin.take().context("missing program stdin")?;
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, input).await?;
+    drop(stdin);
+    Ok(timeout(LIMIT, child.wait_with_output()).await??)
+}
+
+async fn expect_run(home: &Path, input: &[u8], expected: &[u8]) -> Result<()> {
+    let work = home.join("work");
+    let result = run_source(home, input).await?;
+    ensure!(
+        result.status.success() && result.stdout == expected && result.stderr.is_empty(),
+        "ww run hello.glia: {} stdout={:02x?} stderr={}",
+        result.status,
+        result.stdout,
+        String::from_utf8_lossy(&result.stderr)
+    );
+    ensure!(fs::read(work.join("hello.wasm"))? == ORIGINAL && fs::read_dir(work)?.count() == 2);
+    eprintln!(
+        "ww run hello.glia input={input:02x?} stdout={:02x?} stderr empty exit 0",
+        result.stdout
+    );
+    Ok(())
+}
+
+/// Run `ww run <operands>` with piped streams, forwarding `input` to the
+/// program's standard input and closing it. The launcher alone decides when to
+/// forward native stdin, so the pipe may hold data before the compiler opens.
+async fn run_operands(home: &Path, operands: &[&str], input: &[u8]) -> Result<Output> {
+    let mut command = cli(home);
+    command.args(["run"]).args(operands);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("missing program stdin")?;
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, input).await?;
+    drop(stdin);
+    Ok(timeout(LIMIT, child.wait_with_output()).await??)
+}
+
+/// The `/metrics` line reporting successful Cell instantiations. A rise means a
+/// Cell started; on a freshly booted Host the first Cell the shortcut starts is
+/// the compiler driver.
+const INSTANTIATIONS: &str = "ww_wasmtime_instantiations_total{outcome=\"success\"}";
+
+async fn scrape_metrics(http: &reqwest::Client, admin: std::net::SocketAddr) -> Result<String> {
+    Ok(http
+        .get(format!("http://{admin}/metrics"))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?)
+}
+
+fn metric(text: &str, name: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix(name)?;
+        rest.trim().parse().ok()
+    })
+}
+
+/// A source large enough that compilation outlasts the round trip from
+/// observing the compiler Cell to signalling it.
+fn large_source() -> Vec<u8> {
+    let mut source = String::from("let id x = x\n");
+    for index in 0..30_000 {
+        source.push_str(&format!("let _ = id {index}\n"));
+    }
+    source.push_str("let main () = ()\n");
+    source.into_bytes()
+}
+
+#[tokio::test]
+#[ignore = "requires signed source installation, pinned echo program and free loopback port 2025"]
+async fn authorized_program() -> Result<()> {
+    let _port = DEFAULT_PORT.lock().await;
+    let pin =
+        option_env!("WW_GLIA_PROGRAM_CID").context("build with the Checkpoint A program CID")?;
+    let (dir, kubo, mut host, port) = setup(Package::Source).await?;
+    let home = dir.path().canonicalize()?;
+    let work = home.join("work");
+    let source = work.join("hello.glia");
+    let artifact = work.join("hello.wasm");
+    fs::write(&source, include_bytes!("conformance/m1/echo-byte.glia"))?;
+    let compiled = file(&home, &port).await?;
+    ensure!(
+        compiled.status.success() && compiled.stdout.is_empty() && compiled.stderr.is_empty(),
+        "echo compilation failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let bytes = fs::read(&artifact)?;
+    ensure!(cell::routing_key::derive(&bytes).to_string() == pin);
+    eprintln!(
+        "installed echo bytes={} cid={pin} sha256={}",
+        bytes.len(),
+        hex::encode(Sha256::digest(&bytes))
+    );
+
+    // Compilation does not publish an executable or confer execution rights.
+    let denied = run_source(&home, &[]).await?;
+    preserved(&home, &denied, "session lacks execution authority", &bytes)?;
+
+    // Provision only the separately pinned block in this offline repository.
+    let stored = kubo.bytes(&[
+        "block",
+        "put",
+        "--cid-codec=raw",
+        "--mhtype=blake3",
+        artifact.to_str().context("artifact path")?,
+    ]);
+    ensure!(std::str::from_utf8(&stored)?.trim() == pin);
+    fs::write(&artifact, ORIGINAL)?;
+    for input in [&[0u8][..], &[0xff], &[]] {
+        expect_run(&home, input, input).await?;
+    }
+
+    // Trailing flag-like arguments reach the program through the source path.
+    // The Glia guest API does not expose argv, so this proves the launcher
+    // forwards them without misparsing; the program still echoes its stdin.
+    let flagged = run_operands(&home, &["hello.glia", "--flag", "two words"], &[0x00]).await?;
+    ensure!(
+        flagged.status.success() && flagged.stdout == [0u8] && flagged.stderr.is_empty(),
+        "flag-like arguments: {} stdout={:02x?} stderr={}",
+        flagged.status,
+        flagged.stdout,
+        String::from_utf8_lossy(&flagged.stderr)
+    );
+    ensure!(fs::read(&artifact)? == ORIGINAL && fs::read_dir(&work)?.count() == 2);
+
+    // Re-read the current source, even with an approved program still available.
+    fs::write(&source, VALID)?;
+    let mismatch = run_source(&home, &[]).await?;
+    preserved(
+        &home,
+        &mismatch,
+        "granted Executor does not match",
+        ORIGINAL,
+    )?;
+    fs::write(&source, b"let main () =")?;
+    let invalid = run_source(&home, &[]).await?;
+    preserved(
+        &home,
+        &invalid,
+        "frontend revision 1 parse Syntax",
+        ORIGINAL,
+    )?;
+    ensure!(String::from_utf8_lossy(&invalid.stderr).contains("cleanup Confirmed"));
+    host.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires WW_GLIA_RUN_ACCEPTED=1 without a program pin and free loopback port 2025"]
+async fn accepted_program() -> Result<()> {
+    ensure!(
+        option_env!("WW_GLIA_RUN_ACCEPTED") == Some("1")
+            && option_env!("WW_GLIA_PROGRAM_CID").is_none(),
+        "build with single-result execution and no pinned program"
+    );
+    let _port = DEFAULT_PORT.lock().await;
+    let (dir, _kubo, mut host, port) = setup(Package::Source).await?;
+    let home = dir.path().canonicalize()?;
+    let source = home.join("work/hello.glia");
+    let echo = include_str!("conformance/m1/echo-byte.glia");
+    fs::write(&source, echo)?;
+    for input in [&[0u8][..], &[0xff], &[], b"Q"] {
+        expect_run(&home, input, input).await?;
+    }
+
+    // Only the source changes. No preceding compile, block import or Host restart.
+    let twice = echo.replace(
+        "perform IO::write_byte b",
+        "let _ = perform IO::write_byte b in perform IO::write_byte b",
+    );
+    ensure!(twice != echo);
+    fs::write(&source, twice)?;
+    expect_run(&home, b"Q", b"QQ").await?;
+
+    // A failed build cannot fall back to the last result or the adjacent file.
+    fs::write(&source, b"let main () =")?;
+    let invalid = run_source(&home, b"Q").await?;
+    preserved(
+        &home,
+        &invalid,
+        "frontend revision 1 parse Syntax",
+        ORIGINAL,
+    )?;
+    ensure!(String::from_utf8_lossy(&invalid.stderr).contains("cleanup Confirmed"));
+    fs::write(&source, echo)?;
+    expect_run(&home, b"Q", b"Q").await?;
+
+    // Compile the stage fixture, then replace the output before running the
+    // source. The program must use its own session's accepted component.
+    fs::write(
+        &source,
+        include_bytes!("../../glia/frontend/tests/fixtures/emission/hello-world.glia"),
+    )?;
+    let compiled = file(&home, &port).await?;
+    ensure!(
+        compiled.status.success() && compiled.stdout.is_empty() && compiled.stderr.is_empty(),
+        "Hello World compilation failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let artifact = home.join("work/hello.wasm");
+    let bytes = fs::read(&artifact)?;
+    ensure!(wasmparser::Parser::is_component(&bytes));
+    eprintln!(
+        "installed hello-world bytes={} sha256={}",
+        bytes.len(),
+        hex::encode(Sha256::digest(&bytes))
+    );
+    fs::write(&artifact, ORIGINAL)?;
+    expect_run(&home, &[], b"Hello, World!\n").await?;
+
+    cancel_input(&home, &port, ORIGINAL).await?;
+    host.kill().await?;
+    preserved(
+        &home,
+        &run_source(&home, &[]).await?,
+        "Host unavailable",
+        ORIGINAL,
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires WW_GLIA_RUN_ACCEPTED=1 without a program pin and free loopback port 2025"]
+async fn shortcut_cancellation() -> Result<()> {
+    // The shortcut needs execution authority for its compiled bytes. The
+    // single-result profile grants it per session without a pinned block.
+    ensure!(
+        option_env!("WW_GLIA_RUN_ACCEPTED") == Some("1")
+            && option_env!("WW_GLIA_PROGRAM_CID").is_none(),
+        "build with single-result execution and no pinned program"
+    );
+    let _port = DEFAULT_PORT.lock().await;
+    let (dir, _kubo, mut host, _port_str, admin) = setup_admin(Package::Source).await?;
+    let home = dir.path().canonicalize()?;
+    let work = home.join("work");
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let intact = || -> Result<()> {
+        ensure!(
+            fs::read(work.join("hello.wasm"))? == ORIGINAL && fs::read_dir(&work)?.count() == 2
+        );
+        Ok(())
+    };
+
+    // Phase 1 — compilation interrupted before the program spawns. Wait until
+    // the Host's instantiation counter rises: on a freshly booted Host the
+    // first Cell a shortcut run starts is the compiler driver, so the compiler
+    // is known to be running before the signal is sent. The large source makes
+    // compilation outlast the observation-to-signal round trip.
+    fs::write(work.join("hello.glia"), large_source())?;
+    let before = metric(&scrape_metrics(&http, admin).await?, INSTANTIATIONS)
+        .context("Host did not report an instantiation counter")?;
+    let mut child = cli(&home)
+        .args(["run", "hello.glia"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    timeout(LIMIT, async {
+        loop {
+            ensure!(
+                child.try_wait()?.is_none(),
+                "run exited before compilation started"
+            );
+            let text = scrape_metrics(&http, admin).await?;
+            if metric(&text, INSTANTIATIONS).is_some_and(|count| count > before) {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let pid = child.id().context("run child exited before interruption")?;
+    // SAFETY: target only this owned, unreaped child.
+    ensure!(unsafe { libc::kill(pid as i32, libc::SIGINT) } == 0);
+    let compiled = timeout(LIMIT, child.wait_with_output()).await??;
+    ensure!(
+        compiled.stdout.is_empty() && !compiled.status.success(),
+        "interrupted compilation produced output or success: {:02x?} {}",
+        compiled.stdout,
+        compiled.status
+    );
+    let message = String::from_utf8_lossy(&compiled.stderr);
+    ensure!(
+        message.contains("compilation failed at driver")
+            && message.contains("cleanup Confirmed")
+            && message.contains("interrupted"),
+        "expected a compilation-phase interruption with confirmed cleanup, got {} stderr={message}",
+        compiled.status
+    );
+    eprintln!("compile interruption stderr={message}");
+    intact()?;
+
+    // The compiler remains usable after the confirmed cleanup.
+    fs::write(
+        work.join("hello.glia"),
+        include_bytes!("conformance/m1/echo-byte.glia"),
+    )?;
+    let warm = run_operands(&home, &["hello.glia"], &[0x00]).await?;
+    ensure!(
+        warm.status.success() && warm.stdout == [0u8] && warm.stderr.is_empty(),
+        "warm run failed: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    intact()?;
+
+    // Phase 2 — running program interrupted after confirmed spawn. The fixture
+    // writes one confirmation byte and then waits for input, so receiving that
+    // byte proves the program spawned and is alive before the signal is sent.
+    let fixture = concat!(
+        "let main () =\n",
+        "  let _ = Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 65) in\n",
+        "  Option::fold () (func b -> perform IO::write_byte b) (perform IO::read_byte ())\n",
+    );
+    fs::write(work.join("hello.glia"), fixture)?;
+    let mut child = cli(&home)
+        .args(["run", "hello.glia"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Keep the stdin write end open so the program blocks on its reader rather
+    // than seeing EOF and completing on its own.
+    let _keep_stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().context("missing program stdout")?;
+    let mut stderr = child.stderr.take().context("missing program stderr")?;
+    let mut confirmation = [0u8; 1];
+    timeout(
+        LIMIT,
+        tokio::io::AsyncReadExt::read_exact(&mut stdout, &mut confirmation),
+    )
+    .await??;
+    ensure!(
+        confirmation == [65],
+        "expected the program's spawn confirmation byte, got {:02x?}",
+        confirmation
+    );
+    let pid = child.id().context("run child exited before interruption")?;
+    // SAFETY: target only this owned, unreaped child.
+    ensure!(unsafe { libc::kill(pid as i32, libc::SIGINT) } == 0);
+    let (mut rest_out, mut rest_err) = (Vec::new(), Vec::new());
+    let status = timeout(LIMIT, async {
+        let (out, err, status) = tokio::join!(
+            tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut rest_out),
+            tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut rest_err),
+            child.wait(),
+        );
+        out?;
+        err?;
+        Ok::<_, anyhow::Error>(status?)
+    })
+    .await??;
+    ensure!(
+        rest_out.is_empty() && !status.success(),
+        "interrupted program produced extra output or success: {:02x?} {status}",
+        rest_out
+    );
+    let message = String::from_utf8_lossy(&rest_err);
+    ensure!(
+        message.contains("termination confirmed"),
+        "expected confirmed termination of the running program, got {status} stderr={message}"
+    );
+    eprintln!("execution interruption stderr={message}");
+    intact()?;
+    host.kill().await?;
+    Ok(())
 }

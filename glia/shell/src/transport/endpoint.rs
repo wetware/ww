@@ -1,5 +1,5 @@
 use super::wire::{Frame, Kind, Wire, MAX};
-use super::{bounded, bounds, number, Fault, SOURCE_BYTES};
+use super::{bounded, bounds, number, Display, Fault, DISPLAY_BYTES, SOURCE_BYTES};
 use crate::{Error, Mode, Outcome, PasteFraming, Session, State, Submission, Ticket};
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
@@ -36,8 +36,16 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn new(connection: NonZeroU64) -> Self {
+        Self::with_wire(Wire::new(connection))
+    }
+
+    pub(crate) fn accepting() -> Self {
+        Self::with_wire(Wire::accepting())
+    }
+
+    fn with_wire(wire: Wire) -> Self {
         Self {
-            wire: Wire::new(connection),
+            wire,
             session: None,
             revision: 0,
             paste: None,
@@ -63,6 +71,24 @@ impl Endpoint {
     /// authorize another phrase. The consumer must acknowledge cessation.
     pub fn cancellation(&mut self) -> Option<Ticket> {
         self.cancellation.take()
+    }
+
+    pub(crate) fn interrupt_key(&self) -> Option<[u8; 16]> {
+        let State::Pending(ticket) = self.session.as_ref()?.state() else {
+            return None;
+        };
+        Some(self.wire.interrupt_key(self.revision, ticket.revision()))
+    }
+
+    /// Deliver only a bootstrap write matching the current launch, action
+    /// and pending ticket. Stale RPCs cannot cancel a later submission.
+    pub fn interrupt_pending(&mut self, key: &[u8]) -> Result<(), Fault> {
+        if self.interrupt_key().as_ref().map(|k| k.as_slice()) != Some(key) {
+            return Err(Fault::Protocol);
+        }
+        let ticket = u32::from_be_bytes(key[12..].try_into().unwrap());
+        self.interrupt(self.revision, ticket, false)
+            .inspect_err(|_| self.disconnect())
     }
 
     /// A frame is handed off once. Drain the final Closed response on a
@@ -308,6 +334,15 @@ impl Endpoint {
     /// Call once after confirmed cessation. After evaluation starts use
     /// Consumed even on failure. A cancellation request alone is insufficient.
     pub fn finish(&mut self, submission: Submission, outcome: Outcome) -> Result<(), FinishError> {
+        self.complete(submission, outcome, None)
+    }
+
+    pub(crate) fn complete(
+        &mut self,
+        submission: Submission,
+        outcome: Outcome,
+        display: Option<Display>,
+    ) -> Result<(), FinishError> {
         let Some(session) = self.session.as_mut() else {
             return Err(FinishError::Refused(submission));
         };
@@ -329,11 +364,26 @@ impl Endpoint {
                 Outcome::CancelledBeforeStart => 2,
             },
         ];
-        let sent = self.reply(Kind::Finished, ticket.revision(), &result);
+        let sent = if let Some(display) = display {
+            self.report(ticket, result, display)
+        } else {
+            self.reply(Kind::Finished, ticket.revision(), &result)
+        };
         if sent.is_err() {
             self.disconnect();
         }
         sent.map_err(FinishError::Disconnected)
+    }
+
+    fn report(&mut self, ticket: Ticket, result: [u8; 2], display: Display) -> Result<(), Fault> {
+        if display.text.len() > DISPLAY_BYTES {
+            return Err(Fault::Oversize);
+        }
+        let mut bytes = bounded(3 + display.text.len())?;
+        bytes.extend_from_slice(&result);
+        bytes.push(u8::from(display.truncated));
+        bytes.extend_from_slice(display.text.as_bytes());
+        self.reply(Kind::Reported, ticket.revision(), &bytes)
     }
 
     pub fn disconnect(&mut self) {

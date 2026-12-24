@@ -1,0 +1,7 @@
+let main () =
+  let path =
+    let _ = perform IO::write_string "path: " in
+    "/about\n"
+  in
+  let _ = perform IO::write_string path in
+  perform IO::write_string path

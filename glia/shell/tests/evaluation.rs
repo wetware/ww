@@ -38,7 +38,7 @@ impl Driver {
         let id = NonZeroU64::new(1).unwrap();
         let mut d = Self {
             client: Client::new(id, PasteFraming::Reliable),
-            shell: Shell::new(id),
+            shell: Shell::accepting(),
         };
         assert_eq!(d.send(), None);
         assert_eq!(d.receive(), Event::Ready);
@@ -125,6 +125,19 @@ fn retained_session_evaluates_42_before_and_after_rejection() {
         );
         assert_eq!(revision as usize, i + 1);
         assert_eq!(report.result, expected);
+        let display = d.client.take_display().unwrap();
+        assert_eq!(
+            display.text,
+            [
+                "- : i32 = 21",
+                "- : i32 -> i32 = <fun>",
+                "- : i32 = 42",
+                "revision 4, bytes 7..9: expected i32, found unit",
+                "- : i32 = 42",
+            ][i]
+        );
+        assert!(!display.truncated);
+        assert_eq!(d.client.take_display(), None);
         if i == 3 {
             assert_eq!(report.outcome, Outcome::Rejected);
             assert_eq!(d.shell.draft(), Some("double ()"));
@@ -147,6 +160,102 @@ fn retained_session_evaluates_42_before_and_after_rejection() {
     assert!(d.shell.is_closed());
     assert_eq!(d.shell.source(1), None);
     d.shell.eof().unwrap();
+}
+
+#[test]
+fn string_diagnostics_do_not_extend_scalar_admission() {
+    let mut d = Driver::new();
+    d.succeeds("let double x = x * 2", Scalar::Function);
+    let mismatch = d.run(r#"double "21""#);
+    assert_eq!(mismatch.outcome, Outcome::Rejected);
+    assert_eq!(
+        d.client.take_display().unwrap().text,
+        "revision 2, bytes 7..11: expected i32, found string"
+    );
+    let shadow = d.run(r#"let double = "other""#);
+    assert_eq!(shadow.outcome, Outcome::Rejected);
+    assert!(matches!(
+        shadow.result,
+        Err(EvalError::Admission(AdmissionFailure::Unsupported(_)))
+    ));
+    d.succeeds("double 21", Scalar::I32(42));
+}
+
+#[test]
+fn bootstrap_interrupt_matches_only_one_pending_action_and_preserves_stream_order() {
+    let mut d = Driver::new();
+    d.succeeds("let x = 21", Scalar::I32(21));
+    let ticket = d.begin("let x = 0");
+    let (control, key) = d.client.interrupt_with_bootstrap(Instant::now());
+    assert!(matches!(control, Control::Deadline(_)));
+    let key = key.unwrap();
+    assert_eq!(key, d.shell.interrupt_key().unwrap());
+    assert!(d.client.next_write().unwrap().is_none());
+    assert_eq!(d.client.take_display(), None);
+    let report = ready(
+        d.shell
+            .evaluate(ticket, WORK, FUEL, async |cell: &mut Endpoint| {
+                for index in [0, 8, 12] {
+                    let mut foreign = key.clone();
+                    foreign[index] ^= 1;
+                    assert_eq!(cell.interrupt_pending(&foreign), Err(Fault::Protocol));
+                }
+                assert_eq!(cell.interrupt_pending(&[]), Err(Fault::Protocol));
+                cell.interrupt_pending(&key).unwrap();
+                assert_eq!(cell.interrupt_pending(&key), Err(Fault::Protocol));
+            }),
+    )
+    .unwrap();
+    assert_eq!(report.result, Err(EvalError::Cancelled));
+    assert_eq!(d.receive(), Event::Cancelling(2));
+    assert!(!d.client.editing());
+    assert_eq!(
+        d.receive(),
+        Event::Finished(2, Outcome::CancelledBeforeStart)
+    );
+    assert_eq!(d.client.take_display().unwrap().text, "interrupted");
+    let next = d.begin("x * 2");
+    let report = ready(
+        d.shell
+            .evaluate(next, WORK, FUEL, async |cell: &mut Endpoint| {
+                assert_eq!(cell.interrupt_pending(&key), Err(Fault::Protocol));
+            }),
+    )
+    .unwrap();
+    assert_eq!(report.result, Ok(Scalar::I32(42)));
+    assert_eq!(d.receive(), Event::Finished(3, Outcome::Consumed));
+    assert_eq!(d.client.take_display().unwrap().text, "- : i32 = 42");
+
+    // At an editing prompt the same API must still send an ordered discard.
+    d.edit("do not submit");
+    let (_, key) = d.client.interrupt_with_bootstrap(Instant::now());
+    assert!(key.is_none());
+    assert!(d.send().is_none());
+    assert_eq!(d.receive(), Event::Discarded);
+    assert_eq!(d.shell.draft(), Some(""));
+}
+
+#[test]
+fn malformed_display_or_launch_fails_closed() {
+    let mut client = Client::new(NonZeroU64::MIN, PasteFraming::Reliable);
+    let mut hello = client.next_write().unwrap().unwrap();
+    hello[8..16].fill(0);
+    let mut shell = Shell::accepting();
+    assert_eq!(shell.receive(&mut hello.as_slice()), Err(Fault::Protocol));
+    assert!(shell.is_closed());
+    for (offset, bad) in [(3, 20), (24, 1), (28, 1), (34, 2), (35, 255)] {
+        let mut d = Driver::new();
+        let ticket = d.begin("21");
+        ready(d.shell.evaluate(ticket, WORK, FUEL, idle)).unwrap();
+        let mut frame = d.shell.next_write().unwrap().unwrap();
+        frame[offset] = bad;
+        assert_eq!(
+            d.client.receive(&mut frame.as_slice()),
+            Err(Fault::Protocol)
+        );
+        assert!(d.client.take_display().is_none());
+        assert!(!d.client.editing());
+    }
 }
 
 #[test]
@@ -460,8 +569,7 @@ fn a_failed_completion_frame_after_publication_invalidates_the_owner() {
             .evaluate(ticket, WORK, FUEL, async |_: &mut Endpoint| {
                 polls += 1;
                 if polls == 2 {
-                    // Publication is allocation-free. Refuse the next allocation,
-                    // when the endpoint tries to encode the final disposition.
+                    // Fail the display allocation after publication.
                     TRIAL.set(Some((0, 1)));
                 }
             }),
@@ -475,4 +583,16 @@ fn a_failed_completion_frame_after_publication_invalidates_the_owner() {
         ready(d.shell.evaluate(ticket, WORK, FUEL, idle)),
         Err(Fault::Protocol)
     );
+}
+
+#[test]
+fn bool_mismatch_preserves_scalar_bindings() {
+    let mut d = Driver::new();
+    d.succeeds("let double x = x * 2", Scalar::Function);
+    assert_eq!(d.run("double true").outcome, Outcome::Rejected);
+    assert_eq!(
+        d.client.take_display().unwrap().text,
+        "revision 2, bytes 7..11: expected i32, found bool"
+    );
+    d.succeeds("double 21", Scalar::I32(42));
 }
