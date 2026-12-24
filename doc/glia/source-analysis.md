@@ -94,10 +94,17 @@ function definitions and function literals retain ordinary generalization
 and the value restriction. `!pure` constraints cover the cumulative effect.
 `Analysis::pipe` rejects foreign expressions and makes no allocation.
 `||` and `&&` are checked by [Boolean short-circuit](#boolean-short-circuit)
-below; single-bar pipelines remain lowest precedence. Checked IR and the
-scalar shell report `Unsupported` for pipeline expressions at their source
-span. No test here establishes runtime ordering, failure short-circuiting or
-once-only execution; those remain lowering and shell obligations.
+below; single-bar pipelines remain lowest precedence. Checked IR retains
+each stage expression, `|` span, cumulative span, ordered inner and outer
+joins and the exact application occurrence. Command specialization and
+emission execute flat pipelines over closed unary scalar/string
+transformations and closed callback literals. They preserve input-first
+once-only evaluation, exactly-once stage construction, left associativity,
+callback latent effects only at invocation and typed failure
+short-circuiting. Computed or dynamic targets, partial applications and
+captures remain `Unsupported` at the stage span. The scalar shell adapter
+still reports checked pipeline forms as `Unsupported`. Executable ordinary
+Cell probes are in [the forward-application checks](../../tests/glia/emission/pipe.rs).
 
 ### Forward application qualification
 
@@ -155,10 +162,17 @@ remain distinct. Runtime evaluation evaluates the left operand once and
 skips the right operand only when the left determines the result (`true`
 for `||`, `false` for `&&`). Expressions remain expansive; explicit
 functions and function literals keep ordinary generalization and the value
-restriction. Checked IR and scalar shell admission return `Unsupported` at
-the short-circuit expression span; runtime control flow, failure
-short-circuiting and once-only execution remain lowering obligations with
-Belmopan.
+restriction. Checked IR retains `Op::ShortCircuit` with operator kind, exact operator
+and full-node spans, original operand identities, the ordered join and both
+static effects. Command specialization and emission evaluate the left
+operand once and the right operand only when selected (`true` for `||`,
+`false` for `&&`); typed failure short-circuits without replay. Unselected
+right operands produce no runtime invocation or effects while still
+contributing static effects and purity constraints. Static effects and
+purity include both operands, and execution is left-once/right-selected
+without replay. The scalar shell adapter still reports short-circuit
+expressions as `Unsupported`. This slice makes no installed,
+collection-lowering, representation or authority claim.
 
 ### Boolean short-circuit qualification
 
@@ -167,7 +181,8 @@ comparisons tighter than both, `|` lowest), left associativity, exact
 operator/operand spans, ordered joins, nested join identity, pipe
 composition (`a || b | f` receives the short-circuit result), constant-left
 purity conflicts, mismatched operands, unresolved right operands,
-allocation-free observations and `Unsupported` IR spans. The post-parse
+allocation-free observations, retained IR identity, nested/dormant spans
+and exact work/allocation separation. The post-parse
 fault sweep across both planners and all five replay policies covered 1,112
 allocation attempts and 14,580 work cutoffs; 80 allocation failures
 truncated optional conflict evidence while mandatory evidence and exact
@@ -184,6 +199,16 @@ fuel lower bounds changed by −0.49% to +13.43%. Representative results:
 | `pipe-short-circuit` | Full / Guarded | 229 / 214 | 372,864 / 367,374 | 18 / 18 | 18,117 |
 | mismatch | Full / Guarded | 24 / 24 | 155,898 / 155,900 | 18 / 18 | 10,397 |
 | purity conflict | Full / Guarded | 201 / 202 | 258,026 / 258,142 | 18 / 18 | 15,749 |
+
+Native checked-IR, specialization and command-emission tests retain exact
+operator spans and ordered joins, validate both operand static effects,
+exercise exact work/allocation retry and reject corrupted plan action
+identity or phase. Ordinary P3 Cell probes execute skipped and selected
+right operands, nested left-associative precedence, `a || b | f` pipe
+precedence, static purity rejection and independent invocation observation:
+skipped right helpers are never called while selected helpers run once.
+The full ordinary stage suite passed with existing executable hashes
+unchanged.
 
 ## Immutable lists
 
@@ -292,7 +317,7 @@ checked in an ordinary P3 Cell under both planners.
 
 The 51-byte `map-literal-mixed` fixture reported `Mismatch` under both
 planners (fuel lower bounds 194,282 and 194,284; 18 pages; peak 10,273).
-The ordinary P3 parser Cell passed 1,177 cases (component 592,210 bytes),
+The ordinary P3 parser Cell passed 1,177 cases (component 591,942 bytes),
 including four map runs (`source-map` checked and mixed mismatch under both
 planners). Native map fault injection covered 1,172 allocation attempts and
 14,670 work cutoffs across both planners and all five replay policies; 80
@@ -447,7 +472,7 @@ and callback effect rows (`step` and `call` for `fold-order`,
 `fail(WriteError)` for `map-update-failure`). Runtime lowering
 and authenticated module loading remain separate.
 
-The combined ordinary P3 parser Cell passed 1,177 cases (component 592,210
+The combined ordinary P3 parser Cell passed 1,177 cases (component 591,942
 bytes). Its 66 pinned runs cover all 33 probes under both planners: 36
 `checked`, 22 `Mismatch`, six `Conflict` and two `NotCallable`; all used 18
 pages and peaks ranged from 10,130 to 43,661 requested bytes. Representative
@@ -455,10 +480,10 @@ pinned Cell measurements:
 
 | Probe | Planner | Work | Fuel lower bound | Pages | Peak bytes |
 |---|---|---:|---:|---:|---:|
-| `map-types` | Full / Guarded | 1,301 / 855 | 826,669 / 696,237 | 18 / 18 | 26,964 |
-| `fold-types` | Full / Guarded | 1,423 / 658 | 867,115 / 652,076 | 18 / 18 | 33,910 |
-| `map-independent-types` | Full / Guarded | 2,000 / 1,285 | 1,173,786 / 970,428 | 18 / 18 | 43,661 |
-| `map-reject-pure` | Full / Guarded | 1,039 / 851 | 765,811 / 711,365 | 18 / 18 | 25,050 |
+| `map-types` | Full / Guarded | 1,301 / 855 | 826,663 / 696,231 | 18 / 18 | 26,964 |
+| `fold-types` | Full / Guarded | 1,423 / 658 | 867,109 / 652,070 | 18 / 18 | 33,910 |
+| `map-independent-types` | Full / Guarded | 2,000 / 1,285 | 1,173,780 / 970,422 | 18 / 18 | 43,661 |
+| `map-reject-pure` | Full / Guarded | 1,039 / 851 | 765,805 / 711,359 | 18 / 18 | 25,050 |
 
 The former blocked `pipe-short-circuit` row is checked under both planners
 (work 162 / 148, fuel lower bounds 328,364 / 322,466, peak 15,263 / 15,257)

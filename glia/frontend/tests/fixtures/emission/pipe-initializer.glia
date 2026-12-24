@@ -1,0 +1,6 @@
+let inc x = x + 1
+let _ =
+    (let _ = perform IO::write_string "I" in 1)
+    | (let _ = perform IO::write_string "S" in inc)
+    | (func x -> let _ = perform IO::write_string "C" in x + 1)
+let main () = perform IO::write_string "M"

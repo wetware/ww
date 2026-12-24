@@ -20,7 +20,7 @@ let main () =
   let _ = if is_root "/" then perform IO::write_string "root" else perform IO::write_string "no" in
   if is_root "/about" then perform IO::write_string "wrong" else perform IO::write_string "other""#;
 
-fn ranges(engine: &Engine, core: &[u8], expected: &[&[u8]], fail: usize) {
+pub(super) fn ranges(engine: &Engine, core: &[u8], expected: &[&[u8]], fail: usize) {
     let module = Module::from_binary(engine, core).unwrap();
     let mut store = Store::new(engine, Vec::<Vec<u8>>::new());
     store.set_fuel(10_000_000).unwrap();
@@ -52,7 +52,7 @@ fn ranges(engine: &Engine, core: &[u8], expected: &[&[u8]], fail: usize) {
     assert_eq!(store.data(), &expected[..end]);
 }
 
-async fn case(
+pub(super) async fn case(
     p: &Pipeline<'_>,
     source: &str,
     expected: &[&[u8]],
@@ -90,7 +90,7 @@ async fn case(
     (component, text, core)
 }
 
-async fn pure(p: &Pipeline<'_>, source: &str, memory: bool) {
+pub(super) async fn pure(p: &Pipeline<'_>, source: &str, memory: bool) {
     let component = p.production.build("source", source.as_bytes()).await;
     let (_, _, out) = p.capture_command(&component, None).await;
     assert!(out.is_empty());

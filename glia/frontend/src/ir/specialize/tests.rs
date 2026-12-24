@@ -9,6 +9,7 @@ use Scalar::{Unit as U, I32 as I};
 mod arithmetic;
 pub(super) mod branching;
 mod pairs;
+pub(super) mod pipe;
 pub(super) mod strings;
 
 const PLANNERS: [Planning; 2] = [Planning::Guarded, Planning::Full];
@@ -44,6 +45,14 @@ enum Event {
     IfBegin(crate::Span, ValueKind),
     IfElse(crate::Span, ValueKind),
     IfEnd(crate::Span, ValueKind),
+    ShortCircuitBegin(crate::Span, crate::ShortCircuitOperator),
+    ShortCircuitValue(crate::Span, bool),
+    ShortCircuitElse(crate::Span),
+    ShortCircuitEnd(crate::Span),
+    PipeSuspend(crate::Span, ValueKind),
+    PipeCall(crate::Span, usize, ValueKind, ValueKind),
+    PipeCallbackBegin(crate::Span, ValueKind, ValueKind),
+    PipeCallbackEnd(crate::Span, ValueKind),
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -114,6 +123,38 @@ fn events(plan: &Plan<'_>) -> Vec<Event> {
             Action::If(IfAction::Begin(node, kind)) => Event::IfBegin(node.span.clone(), kind),
             Action::If(IfAction::Else(node, kind)) => Event::IfElse(node.span.clone(), kind),
             Action::If(IfAction::End(node, kind)) => Event::IfEnd(node.span.clone(), kind),
+            Action::ShortCircuit(ShortCircuitAction::Begin(node)) => {
+                let Op::ShortCircuit { operator, .. } = node.op else {
+                    panic!()
+                };
+                Event::ShortCircuitBegin(node.span.clone(), operator)
+            }
+            Action::ShortCircuit(ShortCircuitAction::Value(node, value)) => {
+                Event::ShortCircuitValue(node.span.clone(), value)
+            }
+            Action::ShortCircuit(ShortCircuitAction::Else(node)) => {
+                Event::ShortCircuitElse(node.span.clone())
+            }
+            Action::ShortCircuit(ShortCircuitAction::End(node)) => {
+                Event::ShortCircuitEnd(node.span.clone())
+            }
+            Action::PipeSuspend { stage, input } => Event::PipeSuspend(stage.span.clone(), input),
+            Action::PipeCall {
+                stage,
+                target,
+                input,
+                result,
+                ..
+            } => Event::PipeCall(stage.span.clone(), target, input, result),
+            Action::PipeCallbackBegin {
+                stage,
+                input,
+                result,
+                ..
+            } => Event::PipeCallbackBegin(stage.span.clone(), input, result),
+            Action::PipeCallbackEnd { stage, result } => {
+                Event::PipeCallbackEnd(stage.span.clone(), result)
+            }
             Action::Call {
                 site,
                 instance,
@@ -288,9 +329,14 @@ fn execute(
                     values.push((def.binding, v));
                 }
             }
-            Action::CompareLeft(..) | Action::Compare(..) | Action::If(_) => {
-                panic!("branch in shallow fixture")
-            }
+            Action::CompareLeft(..)
+            | Action::Compare(..)
+            | Action::If(_)
+            | Action::ShortCircuit(_) => panic!("branch in shallow fixture"),
+            Action::PipeSuspend { .. }
+            | Action::PipeCall { .. }
+            | Action::PipeCallbackBegin { .. }
+            | Action::PipeCallbackEnd { .. } => panic!("pipe in shallow fixture"),
             Action::Call { target, .. } => {
                 let arg = top.take().unwrap().scalar();
                 if interrupt == Some(i) {

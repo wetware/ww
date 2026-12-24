@@ -149,13 +149,21 @@ These are [source checking rules](source-analysis.md#branching),
 [map rules](source-analysis.md#map-types-and-literals),
 [option and pattern rules](source-analysis.md#options-and-local-patterns) and
 [pinned collection declarations](source-analysis.md#pinned-collection-declarations).
-Checked IR and command specialization preserve comparison/conditional spans
-and ordered joins, and the command emitter executes scalar comparisons and
-expression conditionals. Checked pipeline, short-circuit, list, map, match
-and destructuring expressions remain `Unsupported` in command IR at their
-source spans. The scalar shell adapter still rejects checked comparison,
-conditional, pipeline, short-circuit, list, map, match and destructuring
-forms as `Unsupported`.
+Checked IR retains each pipeline stage, operator span, cumulative span,
+ordered joins and application occurrence. Command specialization and
+emission execute scalar comparisons and expression conditionals, supported
+closed unary scalar/string pipeline stages and closed callback literals.
+Pipelines evaluate their input once and stages left-to-right; short-circuit
+expressions retain explicit operator identity, original operands and ordered
+joins through checked IR, evaluate the left operand once and the right only
+when selected, preserve both static effects and short-circuit typed failure
+without replay. Unsupported stage constructions, captures and dynamic
+targets remain `Unsupported`. Map, list, option constructor, match,
+destructuring and pinned collection lowering remain `Unsupported` in command
+IR at their source spans. The scalar shell adapter still rejects checked
+comparison, conditional, pipeline, short-circuit, list, map, match and
+destructuring forms as `Unsupported`. This slice makes no installed,
+collection-lowering, representation or authority claim.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin

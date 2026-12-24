@@ -267,27 +267,44 @@ byte-compared by `glia/diagnostic/tests/render.rs`.
 
 ## Integration contract needed by CLI and shell
 
-### Shell (#871/#1256)
+### Shell (#871/#1256) — Phase 1 implemented
 
-`glia-shell` links `glia-frontend` natively. Before a failure or submission is
-dropped, the shell must:
+The native transport build (`default-features = false`) remains free of
+`glia-frontend`, `glia-diagnostic` and LALRPOP. The shell Cell enables the
+`session` feature, which links `glia-diagnostic` and renders compiler
+observations inside the Cell:
 
-1. Call the matching `observation()` on `analysis::Failure` or
-   `command::Failure`.
-2. Supply a `Source` entry for the ticket revision from the exact submission
-   text. The current shell installs a revision in its store only after
-   admission; a rejected phrase is not in `Shell::source(revision)`.
-   Presentation therefore requires keeping the rejected source alongside
-   `Rejected::Check` or rendering while the submission is still alive.
-3. Supply additional revision sources when retained. Missing prelude or
-   earlier-revision source must remain unavailable rather than substituted.
-4. Map `EvalError::Cancelled` to `Report::Interrupted { stage, primary }` with
-   only the stage and site the caller actually knows.
-5. Share the `geometry` rules (pinned `unicode-width` and
-   `unicode-segmentation`, four-column tabs, scalar header coordinates) with
-   the shell editor so cursor, marker and excerpt columns agree.
-6. Receive brief or detailed human bytes and apply terminal styling and frame
-   bounds inside #1256. The renderer emits no ANSI sequences.
+- `Shell::evaluate` calls `display::render` before moving the live
+  `Submission` into `endpoint.complete`. `EvalError::Check` renders Brief from
+  `Failure::observation()` using the exact current submission source (including
+  rejected phrases not yet in the store) and retained earlier revision sources
+  from the scalar store. Missing revisions stay unavailable. Source collection
+  is bounded by a fixed revision set and falls back explicitly on allocation.
+- `EvalError::Cancelled` maps to `Report::Interrupted { stage: None, primary:
+  None }`. Shell-owned `Admission`, `Fuel`, `CallLimit`, `OperandLimit` and
+  `InvalidBody` failures keep the legacy single-line scalar display and never
+  fabricate compiler observations.
+- The renderer limit is `DISPLAY_BYTES` (4096 bytes) for `Display.text`.
+  Compile-time assertions check `3 + DISPLAY_BYTES <= FRAME_BYTES` for the
+  `Kind::Reported` payload prefix and keep the existing `GS\x01` wire layout
+  unchanged. Renderer fallback text carries one truncation marker and maps to
+  `Display.truncated`; native presentation must not append a second marker.
+- Native `Editor::event` preserves renderer structural newlines as CRLF,
+  sanitizes remaining controls/bidi/BOM and leaves legacy single-line scalar
+  display behavior unchanged. It does not add ANSI styling to diagnostic text;
+  terminal styling remains a native decision.
+- Editor syntax errors raised before a ticket exists (`Kind::Error`) keep the
+  existing single-line span/message presentation. They have no compiler source
+  revision, and Phase 1 preserves exact revision attribution and the existing
+  wire. Effect conflicts are also unreachable through the scalar shell profile
+  because it selects no operation prelude; the Cell display path is tested
+  against a real compiler `Failure::Conflict` observation. Phase 2's structured
+  exchange would carry both cases without inventing revisions or observations.
+- Installed PTY qualification covers syntax-error recovery, unbound names, type
+  mismatches, cancellation, correction and subsequent successful evaluation,
+  pasted/recalled input and Unicode editing. Rendering remains deterministic,
+  bounded by 4096 output bytes, 8 MiB cumulative source scan and at most 16
+  retained proof steps; existing work and fuel limits are unchanged.
 
 ### CLI (#1076/#1077)
 
