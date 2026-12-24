@@ -1,11 +1,11 @@
 id	owner	state	dependency	description
-forward-application	Monrovia #866	pending	#1135 forward application	Single-bar pipe syntax, checker rows and observation slice; local branch not integrated.
-short-circuit-disjunction	Monrovia #866	pending	#866 language surface	Short-circuit Boolean || remains outside the current parser; a pipe applied to its result is blocked separately.
+forward-application	Monrovia #866	review	PR #1284	Single-bar pipe syntax, checker rows and observation slice; PR #1284 passed Fast CI and remains unmerged.
+short-circuit-disjunction	Monrovia #866	pending	#866 language surface	Short-circuit Boolean || remains outside the current parser; pipe-short-circuit stays blocked.
 option-patterns	Monrovia #866	review	#1266	Option constructors, exhaustive matches and pair patterns.
 immutable-lists	Monrovia #866	review	#1274	Immutable list literals, spreads and list patterns.
-pinned-declarations	Monrovia #866	pending	#1101 agreed collection schemes	Caller-selected pinned prelude/source declarations outside the five ordinary bootstrap entries.
-map-type-literals	Monrovia #866	pending	#866 language surface	Map value type plus empty and string-key map literals. Duplicate-key policy remains unspecified.
-pipe-lowering	Belmopan #869/#870	blocked	#869/#870	Checked IR, specialization and emission preserving input, stage construction and invocation order.
+pinned-declarations	Monrovia #866	local	glia/1101-collection-prelude 66f86cf0	Caller-selected pinned prelude/source declarations outside the five ordinary bootstrap entries; locally qualified with 32/33 corpus cases.
+map-type-literals	Monrovia #866	local	glia/1101-map-types 213ccabf	Map value type plus empty and string-key map literals. Duplicate-key policy remains unspecified.
+pipe-lowering	Belmopan #869/#870	local	glia/866-string-functions 57dee1bd	Checked IR, specialization and emission preserving input, stage construction and invocation order; four probes and failure matrix locally qualified.
 list-map-lowering	Belmopan #869/#870	blocked	#869/#870	List::map callback traversal, order, cardinality and immutable list representation.
 list-fold-lowering	Belmopan #869/#870	blocked	#869/#870	List::fold step, seed and list order, accumulator traversal and empty result.
 map-get-update-lowering	Belmopan #869/#870	blocked	#869/#870	Resident map representation, persistent Map::get and Map::update, and one callback invocation.

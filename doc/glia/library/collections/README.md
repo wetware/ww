@@ -1,9 +1,11 @@
-# #1101 collection acceptance corpus
+# #1101 collection and pipeline acceptance corpus
 
-Pinned acceptance fixtures for the agreed collection surface: single-bar
-forward application, `List::map`, `List::fold`, `Map::get` and `Map::update`.
-This checkpoint is **structural only**. It adds no checker, checked-IR,
-lowering, runtime or installation code.
+Pinned acceptance fixtures for the agreed collection surface and executable
+forward-application slice: single-bar forward application, `List::map`,
+`List::fold`, `Map::get`, `Map::update` and four executable pipeline probes.
+This checkpoint adds fixture data, reference expectations and qualification
+records only. Checker, lowering, runtime and installation code remain outside
+this directory.
 
 The checkpoint is stacked on the `0.1.0-draft.2` inventory proposal. Every
 existing inventory file, program and ordinary corpus file remains byte
@@ -37,7 +39,41 @@ prelude for fixture observations. It uses the existing prelude grammar and
 declares only test effects (`mark`, `stage`, `build`, `value`, `call`, `step`
 and `fail(WriteError)`). These declarations grant no runtime authority.
 
-## Coverage
+## Qualification layers
+
+The corpus keeps four layers distinct:
+
+1. **Reference expectations.** [pipeline/reference.tsv](pipeline/reference.tsv)
+   is derived by `validate.py` from the pinned segment and event data in
+   `manifest.json`. It contains the success observation for each of the four
+   pipeline probes and every `FailTransfer(n)`/`FailCompletion(n)` row, without
+   running the checker, compiler or runtime.
+2. **Checker qualification.** Monrovia's local
+   `glia/1101-collection-prelude` at `66f86cf0` qualified 32 of 33 collection
+   cases under both planners: 17 `checked`, 11 `Mismatch`, 3 `Conflict` and 1
+   `NotCallable` (64 runs). `pipe-short-circuit` remains blocked by
+   unimplemented `||` (`short-circuit-disjunction`). The four pipeline probes
+   also checked under both planners. The checker branches are not integrated
+   into `glia/first-command` yet.
+3. **Generated-component execution.** Belmopan's local
+   `glia/866-string-functions` at `57dee1bd` owns lowering and the
+   `tests/glia/emission/pipe.rs` Cell harness. It qualified the four pipeline
+   probes and their complete write failure matrix through production Cells.
+   Bandung supplies the reusable source and reference fixtures here and does
+   not add a second harness.
+4. **Installed qualification.** All 18 collection executable cases and all
+   four pipeline probes remain blocked by authenticated source-profile
+   selection, integration of the checker/lowering branches and installed
+   compiler/shell replay (`#1120/#1121/#868/#871`). No installed claim is made.
+
+## Collection cases
+
+The 33 collection cases use [checker.tsv](checker.tsv),
+[executable.tsv](executable.tsv) and [installed.tsv](installed.tsv). All keep
+their original paths, columns, declarations, expected verdicts and origins.
+[checker.tsv](checker.tsv) now records `locally-qualified` for 32 cases and
+`blocked` for `pipe-short-circuit`. [executable.tsv](executable.tsv) and
+[installed.tsv](installed.tsv) remain blocked for all 18 positive cases.
 
 | Required dimension | Cases |
 |---|---|
@@ -49,32 +85,25 @@ and `fail(WriteError)`). These declarations grant no runtime authority.
 | Nested `Option` presence | `map-nested-option`, `map-independent-types` |
 | Persistent map updates | `map-update-persistent`, `map-update-remove` |
 | Failure preservation | `map-update-failure` |
-| Rejection controls | `pipe-partial-weak`, `pipe-not-callable`, `pipe-stage-mismatch`, `map-partial-weak`, `map-reject-*`, `fold-partial-weak`, `fold-reject-*`, `map-update-reject-*`, `map-get-reject-key`, `map-literal-mixed` |
+| Rejection controls | five pipe/list/map rejection groups |
 
-Every case has its own source under [programs](programs). The three tables
-separate the qualification layers:
+## Executable pipeline probes
 
-- [checker.tsv](checker.tsv) gives the expected source verdict and the
-  feature blockers. All 33 cases are blocked by pending checker pieces:
-  forward application, short-circuit disjunction, Option/list patterns, map
-  type/literals or pinned declarations.
-- [executable.tsv](executable.tsv) gives the expected runtime observation for
-  the 18 `checked` cases. All remain blocked by checked-IR/lowering and
-  representation work, with `failure-preservation` additionally blocking the
-  failure case.
-- [installed.tsv](installed.tsv) gives the installed compiler and shell
-  requirement for the same 18 cases under profile `collections-v1`. All remain
-  blocked by authenticated source distribution and installed qualification.
+[pipeline/README.md](pipeline/README.md) records the four reusable probes.
+Their sources live in `pipeline/programs/`, their checker, execution and
+installed records in `pipeline/{checker,execution,installed}.tsv`, and their
+full reference matrix in [pipeline/reference.tsv](pipeline/reference.tsv).
+`validate.py` pins each source digest and derives the 26 reference rows from
+the segment/event data.
 
-[blockers.tsv](blockers.tsv) assigns each blocker to its owner and dependency.
-No row claims a passed check, compiled artifact or execution result.
+[blockers.tsv](blockers.tsv) records owner, local or review state and
+dependency for every remaining blocker.
 
 ## Preservation and reproduction
 
 The existing `doc/glia/library` inventory, its 54 programs, its validator and
-the five-file ordinary fixture corpus are unchanged. The new directory is
-self-contained and does not modify `ordinary.prelude`, `ordinary.tsv` or
-`glia/byte_prelude.rs`.
+the five-file ordinary fixture corpus are unchanged. The new files do not
+modify `ordinary.prelude`, `ordinary.tsv` or `glia/byte_prelude.rs`.
 
 Run the dependency-free structural check from the repository root:
 
@@ -84,6 +113,6 @@ python3 doc/glia/library/validate.py
 ```
 
 The first command verifies the pinned schemes and prelude syntax, layer
-separation, blocker closure, absence of duplicate map keys and baseline
-digests. The second re-runs the unchanged inventory validator. Neither command
-parses or executes Glia.
+separation, blocker closure, absence of duplicate map keys, baseline digests
+and the derived pipeline reference matrix. The second re-runs the unchanged
+inventory validator. Neither command parses or executes Glia.

@@ -1,0 +1,5 @@
+probe	program	status	commit	harness	observation
+pipe-scalar	programs/pipe-scalar.glia	locally-qualified	57dee1bd2c17534682765517abe68c2e4cc64456	tests/glia/emission/pipe.rs (Belmopan-owned)	Generated component stdout 42; ranges 42; 2 failure rows qualified.
+pipe-string	programs/pipe-string.glia	locally-qualified	57dee1bd2c17534682765517abe68c2e4cc64456	tests/glia/emission/pipe.rs (Belmopan-owned)	Generated component stdout 2f646f6373; ranges 2f646f6373; 2 failure rows qualified.
+pipe-effects	programs/pipe-effects.glia	locally-qualified	57dee1bd2c17534682765517abe68c2e4cc64456	tests/glia/emission/pipe.rs (Belmopan-owned)	Generated component stdout 494161426216; ranges 49|41|61|42|62|16; 12 failure rows qualified.
+pipe-string-effects	programs/pipe-string-effects.glia	locally-qualified	57dee1bd2c17534682765517abe68c2e4cc64456	tests/glia/emission/pipe.rs (Belmopan-owned)	Generated component stdout 49432f646f6373; ranges 49|43|2f646f6373; 6 failure rows qualified.

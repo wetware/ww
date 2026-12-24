@@ -1,0 +1,8 @@
+let route x = if x == "/about" then "/docs" else "/"
+let main () =
+  let path =
+    (let _ = perform IO::write_string "I" in "/about")
+      | route
+      | (func x -> let _ = perform IO::write_string "C" in x)
+  in
+  perform IO::write_string path

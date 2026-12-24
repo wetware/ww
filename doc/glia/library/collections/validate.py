@@ -1,8 +1,9 @@
-"""Structural checks for the #1101 collections acceptance proposal.
+"""Structural checks for the #1101 collections and pipeline acceptance proposal.
 
 This validator does not parse Glia semantics or run any Glia program. It checks
 fixture shape, exact pinned schemes, prelude syntax, blocker closure, layer
-separation and preservation of the existing inventory and ordinary corpus.
+separation, independent pipeline reference expectations and preservation of the
+existing inventory and ordinary corpus.
 """
 import csv
 import hashlib
@@ -21,14 +22,20 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def table(path, key):
+def read_tsv(path):
     with Path(path).open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t", quoting=csv.QUOTE_NONE))
     require(rows, f"empty table {path}")
-    index = {}
     for row in rows:
         require(None not in row and all(value != "" for value in row.values()),
                 f"{path}: malformed row {row}")
+    return rows
+
+
+def table(path, key):
+    rows = read_tsv(path)
+    index = {}
+    for row in rows:
         require(row[key] not in index, f"{path}: duplicate {key} {row[key]}")
         index[row[key]] = row
     return index
@@ -99,8 +106,8 @@ def validate():
 
     blockers = table(repo(manifest["tables"]["blockers"]), "id")
     for row in blockers.values():
-        require(row["owner"] and row["state"] and row["dependency"] and row["description"],
-                "incomplete blocker")
+        require(row["owner"] and row["state"] in {"pending", "review", "local", "blocked"}
+                and row["dependency"] and row["description"], "incomplete blocker")
 
     checker = table(repo(manifest["tables"]["checker"]), "id")
     executable = table(repo(manifest["tables"]["executable"]), "id")
@@ -125,13 +132,34 @@ def validate():
             blocks.append(keys)
         return blocks
 
+    def check_source(case_id, source, prelude_path, schemes_path):
+        for module, member in re.findall(r"\b([A-Z]\w*)::(\w+)\b", source):
+            symbol = f"{module}::{member}"
+            require(symbol in allowed_symbols, f"{case_id}: unknown symbol {symbol}")
+            if symbol in schemes:
+                require(schemes_path != "-", f"{case_id}: missing scheme selection")
+                used_schemes.add(symbol)
+            if symbol in operations:
+                require(prelude_path != "-", f"{case_id}: missing prelude selection")
+                used_operations.add(symbol)
+        for keys in map_keys(source):
+            require(len(keys) == len(set(keys)), f"{case_id}: duplicate map literal key")
+
+    # Checker table: 32 local passes and one blocked `||` case.
+    checker_qualification = manifest["qualifications"]["checker"]
+    locally_qualified = []
+    blocked_checker = []
+    outcomes = {}
     for case_id, row in checker.items():
         require(row["expected"] in expected_verdicts, f"{case_id}: bad verdict")
-        require(row["status"] in {"blocked", "ready"}, f"{case_id}: bad status")
+        require(row["status"] in {"locally-qualified", "blocked"}, f"{case_id}: bad status")
         if row["status"] == "blocked":
             require(refs(row["blocked_by"]), f"{case_id}: missing blocker")
+            blocked_checker.append(case_id)
         else:
-            require(row["blocked_by"] == "-", f"{case_id}: ready case has blocker")
+            require(row["blocked_by"] == "-", f"{case_id}: qualified case has blocker")
+            locally_qualified.append(case_id)
+            outcomes[row["expected"]] = outcomes.get(row["expected"], 0) + 1
         for blocker in refs(row["blocked_by"]):
             require(blocker in blockers, f"{case_id}: unknown blocker {blocker}")
         program = HERE / row["program"]
@@ -140,18 +168,16 @@ def validate():
             require((HERE / row["prelude"]).is_file(), f"{case_id}: missing prelude")
         if row["schemes"] != "-":
             require((HERE / row["schemes"]).is_file(), f"{case_id}: missing schemes")
-        source = program.read_text(encoding="utf-8")
-        for module, member in re.findall(r"\b([A-Z]\w*)::(\w+)\b", source):
-            symbol = f"{module}::{member}"
-            require(symbol in allowed_symbols, f"{case_id}: unknown symbol {symbol}")
-            if symbol in schemes:
-                require(row["schemes"] != "-", f"{case_id}: missing scheme selection")
-                used_schemes.add(symbol)
-            if symbol in operations:
-                require(row["prelude"] != "-", f"{case_id}: missing prelude selection")
-                used_operations.add(symbol)
-        for keys in map_keys(source):
-            require(len(keys) == len(set(keys)), f"{case_id}: duplicate map literal key")
+        check_source(case_id, program.read_text(encoding="utf-8"), row["prelude"], row["schemes"])
+
+    require(len(checker) == checker_qualification["cases"] == 33, "checker case count changed")
+    require(len(locally_qualified) == checker_qualification["applied"] == 32,
+            "local checker count mismatch")
+    require(blocked_checker == checker_qualification["blocked"] == ["pipe-short-circuit"],
+            "blocked checker cases changed")
+    require("short-circuit-disjunction" in refs(checker["pipe-short-circuit"]["blocked_by"]),
+            "pipe-short-circuit must remain blocked by ||")
+    require(outcomes == checker_qualification["outcomes"], "checker outcome counts changed")
     require(used_schemes == set(schemes), f"unused schemes {set(schemes) - used_schemes}")
     require(used_operations == set(operations),
             f"unused prelude operations {set(operations) - used_operations}")
@@ -177,11 +203,105 @@ def validate():
         require("installed-library" in refs(row["blocked_by"]),
                 f"{case_id}: missing installed-library blocker")
 
+    # Pipeline corpus: four reusable probes and independently derived matrix.
+    pipeline = manifest["pipeline"]
+    pipeline_dir = HERE / "pipeline"
+    probes = pipeline["probes"]
+    require(list(probes) == [
+        "pipe-scalar", "pipe-string", "pipe-effects", "pipe-string-effects"
+    ], "pipeline probe set changed")
+    hex_pat = re.compile(r"^[0-9a-f]+$")
+    for name, probe in probes.items():
+        source_path = repo(probe["program"])
+        require(source_path.is_file(), f"{name}: missing pipeline source")
+        require(hashlib.sha256(source_path.read_bytes()).hexdigest() == probe["sha256"],
+                f"{name}: pipeline source digest changed")
+        require(probe["segments_hex"], f"{name}: empty segments")
+        for segment in probe["segments_hex"]:
+            require(len(segment) % 2 == 0 and hex_pat.fullmatch(segment),
+                    f"{name}: invalid segment hex {segment}")
+        require(probe["events"], f"{name}: missing events")
+        check_source(name, source_path.read_text(encoding="utf-8"), "-", "-")
+
+    reference_header = [
+        "probe", "injection", "outcome", "stdout_hex", "ranges_hex",
+        "attempts", "flushes", "events"
+    ]
+    reference = read_tsv(repo(pipeline["tables"]["reference"]))
+    require(list(reference[0].keys()) == reference_header, "reference header changed")
+    expected_reference = []
+    for name, probe in probes.items():
+        segments = probe["segments_hex"]
+
+        def joined(parts, separator=""):
+            return separator.join(parts) if parts else "-"
+
+        expected_reference.append({
+            "probe": name, "injection": "-", "outcome": "ok",
+            "stdout_hex": joined(segments), "ranges_hex": joined(segments, "|"),
+            "attempts": str(len(segments)), "flushes": str(len(segments)),
+            "events": probe["events"],
+        })
+        for n in range(1, len(segments) + 1):
+            expected_reference.append({
+                "probe": name, "injection": f"FailTransfer({n})", "outcome": "Failure",
+                "stdout_hex": joined(segments[:n - 1]),
+                "ranges_hex": joined(segments[:n - 1], "|"),
+                "attempts": str(n), "flushes": str(n - 1), "events": "-",
+            })
+            expected_reference.append({
+                "probe": name, "injection": f"FailCompletion({n})", "outcome": "Failure",
+                "stdout_hex": joined(segments[:n]),
+                "ranges_hex": joined(segments[:n], "|"),
+                "attempts": str(n), "flushes": str(n), "events": "-",
+            })
+    require(reference == expected_reference, "pipeline reference matrix mismatch")
+
+    pipeline_checker = table(repo(pipeline["tables"]["checker"]), "probe")
+    require(list(pipeline_checker) == list(probes), "pipeline checker probe set mismatch")
+    for name, row in pipeline_checker.items():
+        require(row["program"] == f"programs/{name}.glia", f"{name}: pipeline checker path")
+        require(row["expected"] == "checked", f"{name}: pipeline checker verdict")
+        require(row["status"] == "locally-qualified", f"{name}: pipeline checker status")
+        require(row["commit"] == checker_qualification["commit"], f"{name}: checker commit")
+        require(row["observation"], f"{name}: missing checker observation")
+
+    execution_qualification = manifest["qualifications"]["execution"]
+    pipeline_execution = table(repo(pipeline["tables"]["execution"]), "probe")
+    require(list(pipeline_execution) == list(probes), "pipeline execution probe set mismatch")
+    for name, row in pipeline_execution.items():
+        segments = probes[name]["segments_hex"]
+        require(row["program"] == f"programs/{name}.glia", f"{name}: pipeline execution path")
+        require(row["status"] == "locally-qualified", f"{name}: execution status")
+        require(row["commit"] == execution_qualification["commit"], f"{name}: execution commit")
+        require(row["harness"] == "tests/glia/emission/pipe.rs (Belmopan-owned)",
+                f"{name}: harness ownership")
+        expected = (
+            f'Generated component stdout {"".join(segments)}; ranges {"|".join(segments)}; '
+            f'{2 * len(segments)} failure rows qualified.'
+        )
+        require(row["observation"] == expected, f"{name}: execution observation")
+
+    pipeline_installed = table(repo(pipeline["tables"]["installed"]), "probe")
+    require(list(pipeline_installed) == list(probes), "pipeline installed probe set mismatch")
+    for name, row in pipeline_installed.items():
+        require(row["profile"] == manifest["profile"], f"{name}: pipeline installed profile")
+        require(row["expected"] == f"same as reference:{name}", f"{name}: installed expectation")
+        require(row["status"] == "blocked", f"{name}: pipeline installed status")
+        for blocker in refs(row["blocked_by"]):
+            require(blocker in blockers, f"{name}: unknown installed blocker {blocker}")
+        for required in ("installed-library", "forward-application", "pipe-lowering"):
+            require(required in refs(row["blocked_by"]),
+                    f"{name}: missing installed blocker {required}")
+        require(row["observation"], f"{name}: missing installed observation")
+
     print(
         f"{manifest['version']}: {len(schemes)} pinned schemes, {len(operations)} prelude operations, "
-        f"{len(checker)} checker cases ({len(positive)} checked, {len(checker) - len(positive)} rejected), "
-        f"{len(executable)} executable-blocked, {len(installed)} installed-blocked. "
-        "Structural checks only; duplicate-key semantics remain unspecified."
+        f"{len(checker)} checker cases ({len(locally_qualified)} locally-qualified, {len(blocked_checker)} blocked), "
+        f"{len(executable)} executable-blocked, {len(installed)} installed-blocked; "
+        f"{len(probes)} pipeline probes with {len(reference)} reference rows "
+        f"({len(pipeline_execution)} execution-qualified, {len(pipeline_installed)} installed-blocked). "
+        "Structural and reference checks only; duplicate-key semantics remain unspecified."
     )
 
 

@@ -53,5 +53,106 @@
   "baseline_programs": {
     "count": 54,
     "sha256": "240481eb9d78b4f9303c1549a40503ca669a31d60b243b1fd1fb8c86ecb78bea"
+  },
+  "pipeline": {
+    "directory": "doc/glia/library/collections/pipeline",
+    "tables": {
+      "reference": "doc/glia/library/collections/pipeline/reference.tsv",
+      "checker": "doc/glia/library/collections/pipeline/checker.tsv",
+      "execution": "doc/glia/library/collections/pipeline/execution.tsv",
+      "installed": "doc/glia/library/collections/pipeline/installed.tsv"
+    },
+    "probes": {
+      "pipe-scalar": {
+        "program": "doc/glia/library/collections/pipeline/programs/pipe-scalar.glia",
+        "segments_hex": [
+          "42"
+        ],
+        "events": "inc 32 -> 33; double 33 -> 66; output 42",
+        "sha256": "59b405771a80f60e80060ec875eba6ce43d1b039e17b750f76472e5078ecff1e"
+      },
+      "pipe-string": {
+        "program": "doc/glia/library/collections/pipeline/programs/pipe-string.glia",
+        "segments_hex": [
+          "2f646f6373"
+        ],
+        "events": "keep /about -> /about; route /about -> /docs; output /docs",
+        "sha256": "4baa0f4f8146f59f62bf4cf9abcd76e447a6b31881fe8a55f479c849c70dbda2"
+      },
+      "pipe-effects": {
+        "program": "doc/glia/library/collections/pipeline/programs/pipe-effects.glia",
+        "segments_hex": [
+          "49",
+          "41",
+          "61",
+          "42",
+          "62",
+          "16"
+        ],
+        "events": "input I; stage1 A; invoke1 a 10 -> 11; stage2 B; invoke2 b 11 -> 22; output 16",
+        "sha256": "1be02017cfcd1063c77d216c2a256be129871958e732c005d88ad24396d5a785"
+      },
+      "pipe-string-effects": {
+        "program": "doc/glia/library/collections/pipeline/programs/pipe-string-effects.glia",
+        "segments_hex": [
+          "49",
+          "43",
+          "2f646f6373"
+        ],
+        "events": "input I; route /about -> /docs; callback C; output /docs",
+        "sha256": "4f1bca39ba66768bcaf60ae36964ccca4f815478130003775c02bf71b6347dee"
+      }
+    }
+  },
+  "qualifications": {
+    "reference": "validate.py derives pipeline/reference.tsv from pinned segment and event data without running compiler or runtime.",
+    "checker": {
+      "status": "locally-qualified",
+      "branch": "glia/1101-collection-prelude",
+      "commit": "66f86cf0716e58c6896a4e300b3c0527f455a33b",
+      "cases": 33,
+      "applied": 32,
+      "blocked": [
+        "pipe-short-circuit"
+      ],
+      "outcomes": {
+        "checked": 17,
+        "Mismatch": 11,
+        "NotCallable": 1,
+        "Conflict": 3
+      },
+      "planners": [
+        "Full",
+        "Guarded"
+      ],
+      "runs": 64,
+      "pipeline_probes": {
+        "status": "locally-qualified",
+        "checked": 4,
+        "planners": [
+          "Full",
+          "Guarded"
+        ]
+      },
+      "evidence": "Monrovia .context/1101-checkpoints.md; local replay of glia-frontend pinned test and pipeline probe check"
+    },
+    "execution": {
+      "status": "locally-qualified",
+      "branch": "glia/866-string-functions",
+      "commit": "57dee1bd2c17534682765517abe68c2e4cc64456",
+      "harness": "tests/glia/emission/pipe.rs",
+      "owner": "Belmopan",
+      "probes": 4,
+      "failure_matrix": "all FailTransfer/FailCompletion rows per probe",
+      "evidence": "Belmopan .context/string-functions/stage-pipe3.log; local replay of glia_stage real_cell_stage"
+    },
+    "installed": {
+      "status": "blocked",
+      "blocked_by": [
+        "forward-application",
+        "pipe-lowering",
+        "installed-library"
+      ]
+    }
   }
 }

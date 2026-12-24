@@ -1,0 +1,27 @@
+probe	injection	outcome	stdout_hex	ranges_hex	attempts	flushes	events
+pipe-scalar	-	ok	42	42	1	1	inc 32 -> 33; double 33 -> 66; output 42
+pipe-scalar	FailTransfer(1)	Failure	-	-	1	0	-
+pipe-scalar	FailCompletion(1)	Failure	42	42	1	1	-
+pipe-string	-	ok	2f646f6373	2f646f6373	1	1	keep /about -> /about; route /about -> /docs; output /docs
+pipe-string	FailTransfer(1)	Failure	-	-	1	0	-
+pipe-string	FailCompletion(1)	Failure	2f646f6373	2f646f6373	1	1	-
+pipe-effects	-	ok	494161426216	49|41|61|42|62|16	6	6	input I; stage1 A; invoke1 a 10 -> 11; stage2 B; invoke2 b 11 -> 22; output 16
+pipe-effects	FailTransfer(1)	Failure	-	-	1	0	-
+pipe-effects	FailCompletion(1)	Failure	49	49	1	1	-
+pipe-effects	FailTransfer(2)	Failure	49	49	2	1	-
+pipe-effects	FailCompletion(2)	Failure	4941	49|41	2	2	-
+pipe-effects	FailTransfer(3)	Failure	4941	49|41	3	2	-
+pipe-effects	FailCompletion(3)	Failure	494161	49|41|61	3	3	-
+pipe-effects	FailTransfer(4)	Failure	494161	49|41|61	4	3	-
+pipe-effects	FailCompletion(4)	Failure	49416142	49|41|61|42	4	4	-
+pipe-effects	FailTransfer(5)	Failure	49416142	49|41|61|42	5	4	-
+pipe-effects	FailCompletion(5)	Failure	4941614262	49|41|61|42|62	5	5	-
+pipe-effects	FailTransfer(6)	Failure	4941614262	49|41|61|42|62	6	5	-
+pipe-effects	FailCompletion(6)	Failure	494161426216	49|41|61|42|62|16	6	6	-
+pipe-string-effects	-	ok	49432f646f6373	49|43|2f646f6373	3	3	input I; route /about -> /docs; callback C; output /docs
+pipe-string-effects	FailTransfer(1)	Failure	-	-	1	0	-
+pipe-string-effects	FailCompletion(1)	Failure	49	49	1	1	-
+pipe-string-effects	FailTransfer(2)	Failure	49	49	2	1	-
+pipe-string-effects	FailCompletion(2)	Failure	4943	49|43	2	2	-
+pipe-string-effects	FailTransfer(3)	Failure	4943	49|43	3	2	-
+pipe-string-effects	FailCompletion(3)	Failure	49432f646f6373	49|43|2f646f6373	3	3	-

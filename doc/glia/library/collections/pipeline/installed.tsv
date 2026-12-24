@@ -1,0 +1,5 @@
+probe	profile	expected	status	blocked_by	observation
+pipe-scalar	collections-v1	same as reference:pipe-scalar	blocked	forward-application,pipe-lowering,installed-library	Authenticated installed compiler and shell replay with identical snapshot, profile and grants.
+pipe-string	collections-v1	same as reference:pipe-string	blocked	forward-application,pipe-lowering,installed-library	Authenticated installed compiler and shell replay with identical snapshot, profile and grants.
+pipe-effects	collections-v1	same as reference:pipe-effects	blocked	forward-application,pipe-lowering,installed-library	Authenticated installed compiler and shell replay with identical snapshot, profile and grants.
+pipe-string-effects	collections-v1	same as reference:pipe-string-effects	blocked	forward-application,pipe-lowering,installed-library	Authenticated installed compiler and shell replay with identical snapshot, profile and grants.
