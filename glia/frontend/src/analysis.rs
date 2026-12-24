@@ -15,6 +15,9 @@ mod ordinary;
 mod pipe;
 #[cfg(test)]
 mod pipe_tests;
+mod short_circuit;
+#[cfg(test)]
+mod short_circuit_tests;
 use ordinary::Selection;
 mod retention;
 pub mod session;
@@ -24,6 +27,7 @@ pub use ordinary::{
     Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
 };
 pub use pipe::{PipeOperand, PipeStep, PipeSteps};
+pub use short_circuit::{ShortCircuitStep, ShortCircuitSteps};
 
 /// Retain the parser diagnostic and the solver's owned conflict record.
 /// Resource failures give no language verdict.
@@ -208,6 +212,7 @@ enum Detail {
     Perform(usize),
     Infix(usize),
     Pipe(usize),
+    ShortCircuit,
 }
 
 /// Join construction is independent of capture planning and scheme replay.
@@ -318,6 +323,12 @@ impl<'s> Analysis<'s> {
     /// Ordered forward stages, including input-first evaluation joins.
     pub fn pipe<'a>(&'a self, expr: Expr<'a>) -> Option<PipeSteps<'a>> {
         self.tables.pipe(expr, self.fact(expr)?)
+    }
+
+    /// Checked short-circuit operator view with exact operand and join identity.
+    pub fn short_circuit<'a>(&'a self, expr: Expr<'a>) -> Option<ShortCircuitSteps<'a>> {
+        self.tables
+            .short_circuit(expr, self.fact(expr)?, self.graph.joins())
     }
 
     /// Constant-time, allocation-free access to a pair in this analysis.

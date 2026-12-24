@@ -5,7 +5,7 @@ mod names;
 
 use super::{
     check, Application, ArithmeticSteps, Binding, BindingKind, Detail, Fact, Failure,
-    PairConstruction, ParameterFact, PipeSteps, Tables,
+    PairConstruction, ParameterFact, PipeSteps, ShortCircuitSteps, Tables,
 };
 use crate::types::{self, BindingId, Error, Graph, JoinOperand, Judgment, Origin, Planning};
 use crate::{Expr, ParsedPhrase, Phrase};
@@ -162,6 +162,11 @@ impl<V> Checked<'_, V> {
 
     pub fn pipe<'a>(&'a self, expr: Expr<'a>) -> Option<PipeSteps<'a>> {
         self.tables.pipe(expr, self.fact(expr)?)
+    }
+
+    pub fn short_circuit<'a>(&'a self, expr: Expr<'a>) -> Option<ShortCircuitSteps<'a>> {
+        self.tables
+            .short_circuit(expr, self.fact(expr)?, self.graph.joins())
     }
 
     pub fn pair<'a>(&'a self, expr: Expr<'a>) -> Option<PairConstruction<'a>> {
