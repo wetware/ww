@@ -5,7 +5,7 @@ use super::{
 };
 use crate::analysis::Application;
 use crate::types::{BindingId, Error, Instance, Origin, Row, RowExpr, Shape, Slot, Ty};
-use crate::{Comparison, Span};
+use crate::{Comparison, ShortCircuitOperator, Span};
 use std::ops::Range;
 
 mod budget;
@@ -117,6 +117,8 @@ pub(crate) enum Action<'p> {
     Compare(&'p Node<'p>, Scalar),
     /// Structured conditional region. The condition runs once beforehand.
     If(IfAction<'p>),
+    /// Structured short-circuit region with explicit operator identity.
+    ShortCircuit(ShortCircuitAction<'p>),
     /// Suspend the evaluated pipe input while stage construction runs.
     PipeSuspend {
         stage: &'p PipeStage<'p>,
@@ -157,6 +159,14 @@ pub(crate) enum IfAction<'p> {
     Begin(&'p Node<'p>, ValueKind),
     Else(&'p Node<'p>, ValueKind),
     End(&'p Node<'p>, ValueKind),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ShortCircuitAction<'p> {
+    Begin(&'p Node<'p>),
+    Value(&'p Node<'p>, bool),
+    Else(&'p Node<'p>),
+    End(&'p Node<'p>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -670,6 +680,7 @@ impl<'p> Builder<'p, '_> {
                 | Op::Let(..)
                 | Op::Apply { .. }
                 | Op::Compare { .. }
+                | Op::ShortCircuit { .. }
                 | Op::If { .. }
                 | Op::Pipe { .. } => {}
                 _ => self.pure(node.judgment.evaluation, &node.span)?,
@@ -704,6 +715,12 @@ impl<'p> Builder<'p, '_> {
                 comparison,
                 ..
             } => self.compare(id, node, left, right, comparison),
+            Op::ShortCircuit {
+                left,
+                right,
+                operator,
+                ..
+            } => self.short_circuit(id, node, left, right, operator),
             Op::If {
                 condition, yes, no, ..
             } => self.conditional(id, node, condition, yes, no),
@@ -820,6 +837,82 @@ impl<'p> Builder<'p, '_> {
         self.schedule(Task::Action(Action::Compare(node, kind)))?;
         self.schedule(Task::Eval(right))?;
         self.schedule(Task::Action(Action::CompareLeft(node, kind)))?;
+        self.schedule(Task::Eval(left))
+    }
+
+    fn short_circuit(
+        &mut self,
+        id: Id,
+        node: &'p Node<'p>,
+        left: Id,
+        right: Id,
+        operator: ShortCircuitOperator,
+    ) -> Result<()> {
+        if left.0 >= id.0 || right.0 >= id.0 {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        let bool_kind = ValueKind::Scalar(Scalar::Bool);
+        if self.value_kind(node)? != bool_kind {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        let Op::ShortCircuit {
+            operator: retained_operator,
+            operator_start,
+            operator_end,
+            join,
+            ..
+        } = node.op
+        else {
+            return Err(Failure::InconsistentAnalysis);
+        };
+        let left_node = self.program.node(left);
+        let right_node = self.program.node(right);
+        if retained_operator != operator
+            || operator_start >= operator_end
+            || operator_start < node.span.start
+            || operator_end > node.span.end
+            || join.origin.source != self.program.revision
+            || join.origin.span != node.span
+            || join.result.row() != node.judgment.evaluation
+            || join.left.row() != left_node.judgment.evaluation
+            || join.right.row() != right_node.judgment.evaluation
+            || left_node.scope != node.scope
+            || right_node.scope != node.scope
+            || self.value_kind(left_node)? != bool_kind
+            || self.value_kind(right_node)? != bool_kind
+        {
+            return Err(Failure::InconsistentAnalysis);
+        }
+        self.branching = true;
+        self.schedule(Task::Action(Action::ShortCircuit(ShortCircuitAction::End(
+            node,
+        ))))?;
+        match operator {
+            ShortCircuitOperator::And => {
+                self.schedule(Task::Action(Action::ShortCircuit(
+                    ShortCircuitAction::Value(node, false),
+                )))?;
+                self.schedule(Task::Action(Action::ShortCircuit(
+                    ShortCircuitAction::Else(node),
+                )))?;
+                self.schedule(Task::Eval(right))?;
+                self.schedule(Task::Action(Action::ShortCircuit(
+                    ShortCircuitAction::Begin(node),
+                )))?;
+            }
+            ShortCircuitOperator::Or => {
+                self.schedule(Task::Eval(right))?;
+                self.schedule(Task::Action(Action::ShortCircuit(
+                    ShortCircuitAction::Else(node),
+                )))?;
+                self.schedule(Task::Action(Action::ShortCircuit(
+                    ShortCircuitAction::Value(node, true),
+                )))?;
+                self.schedule(Task::Action(Action::ShortCircuit(
+                    ShortCircuitAction::Begin(node),
+                )))?;
+            }
+        }
         self.schedule(Task::Eval(left))
     }
 

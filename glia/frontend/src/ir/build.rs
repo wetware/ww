@@ -97,9 +97,6 @@ impl<'a> Program<'a> {
             let inconsistent = || Failure::InconsistentAnalysis(site());
             let fact = analysis.fact(expr).ok_or_else(inconsistent)?;
             let op = match expr.kind() {
-                Expression::ShortCircuit(..) => {
-                    return Err(Failure::Unsupported(site()));
-                }
                 Expression::Pipe(first, links) => pipe(
                     analysis,
                     expr,
@@ -140,6 +137,45 @@ impl<'a> Program<'a> {
                         left: index(left),
                         right: index(right),
                         comparison: op.value,
+                        operator_start: op.span.start,
+                        operator_end: op.span.end,
+                        join,
+                    }
+                }
+                Expression::ShortCircuit(left, op, right) => {
+                    charge(work, 2)?;
+                    let effect = analysis.effect(expr).ok_or_else(inconsistent)?;
+                    if effect.row() != fact.judgment.evaluation
+                        || left.index() >= nodes.len()
+                        || right.index() >= nodes.len()
+                        || op.span.start >= op.span.end
+                        || op.span.start < expr.span().start
+                        || op.span.end > expr.span().end
+                        || analysis.source().get(op.span.clone()) != Some(op.value.spelling())
+                    {
+                        return Err(inconsistent());
+                    }
+                    let left_fact = analysis.fact(left).ok_or_else(inconsistent)?;
+                    let right_fact = analysis.fact(right).ok_or_else(inconsistent)?;
+                    let left_effect = analysis.effect(left).ok_or_else(inconsistent)?;
+                    let right_effect = analysis.effect(right).ok_or_else(inconsistent)?;
+                    if left_fact.judgment.evaluation != left_effect.row()
+                        || right_fact.judgment.evaluation != right_effect.row()
+                        || left_fact.scope != fact.scope
+                        || right_fact.scope != fact.scope
+                    {
+                        return Err(inconsistent());
+                    }
+                    let origin = site();
+                    let join = checked_join(graph, effect, &origin, fact.judgment.evaluation)
+                        .ok_or_else(inconsistent)?;
+                    if join.left != left_effect || join.right != right_effect {
+                        return Err(inconsistent());
+                    }
+                    Op::ShortCircuit {
+                        left: index(left),
+                        right: index(right),
+                        operator: op.value,
                         operator_start: op.span.start,
                         operator_end: op.span.end,
                         join,

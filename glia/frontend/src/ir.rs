@@ -5,7 +5,7 @@ use crate::analysis::{
     ParameterFact, Prelude,
 };
 use crate::types::{BindingId, Graph, Instance, Join, JoinOperand, Judgment, Origin, Row};
-use crate::{Comparison, Span};
+use crate::{Comparison, ShortCircuitOperator, Span};
 
 #[cfg(test)]
 mod arithmetic_tests;
@@ -194,6 +194,16 @@ pub(crate) enum Op<'a> {
         left: Id,
         right: Id,
         comparison: Comparison,
+        operator_start: usize,
+        operator_end: usize,
+        join: &'a Join,
+    },
+    /// Evaluate left once and evaluate right only when selected. The join
+    /// retains both operands' static effects even when the right is skipped.
+    ShortCircuit {
+        left: Id,
+        right: Id,
+        operator: ShortCircuitOperator,
         operator_start: usize,
         operator_end: usize,
         join: &'a Join,

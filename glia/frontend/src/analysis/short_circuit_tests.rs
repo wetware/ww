@@ -6,7 +6,7 @@ use crate::{
 };
 
 #[test]
-fn short_circuit_is_allocation_free_and_ir_unsupported_at_expression_span() {
+fn short_circuit_is_allocation_free_and_retained_in_ir() {
     for planner in [Planning::Full, Planning::Guarded] {
         for op in ["||", "&&"] {
             let source = format!("let f a = a {op} a let main () = ()");
@@ -34,10 +34,8 @@ fn short_circuit_is_allocation_free_and_ir_unsupported_at_expression_span() {
                 }
             }
             assert_eq!(TRIAL.take().unwrap().0, 0);
-            assert_eq!(
-                ir::Program::build(&a, &mut 10000).err(),
-                Some(ir::Failure::Unsupported(site))
-            );
+            let mut work = 10000;
+            assert!(ir::Program::build(&a, &mut work).is_ok());
         }
     }
 }
