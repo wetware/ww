@@ -308,6 +308,35 @@ require('fast-p3' not in fast_needs.split(), 'Fast must not depend on the integr
 require('fast' not in checks.split(), 'Test must not depend on the advisory aggregate')
 for check in checks.split():
     require('\n    if:' not in fast_jobs[check], f'fast check may be skipped: {check}')
+# Pull request runs restore base-branch Rust caches but must not save
+# PR-scoped caches. Push and dispatch callers keep save-if true.
+cache_policy = "${{ github.event_name != 'pull_request' }}"
+expected_rust_caches = {
+    'fuzz-corpus': '      with:\n        key: fuzz-corpus\n'
+                   '        workspaces: fuzz -> target\n'
+                   f'        save-if: {cache_policy}\n',
+    'clippy': f'      with:\n        save-if: {cache_policy}\n',
+    'test-stdlib': '      with:\n        key: stdlib\n        workspaces: |\n'
+                   '          crates/wagi-guest -> target\n'
+                   '          std/kernel -> target\n'
+                   '          std/status -> target\n'
+                   f'        save-if: {cache_policy}\n',
+    'fast-rust': f'      with:\n        key: fast-rust\n        save-if: {cache_policy}\n',
+    'fast-p3': f'      with:\n        key: fast-p3\n        save-if: {cache_policy}\n',
+}
+for job, expected in expected_rust_caches.items():
+    steps = re.split(r'^    - ', fast_jobs[job], flags=re.M)[1:]
+    caches = [step for step in steps if step.startswith('uses: Swatinem/rust-cache@')]
+    require(len(caches) == 1, f'{job} must keep one Rust cache step')
+    require(caches[0].startswith(
+        'uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 '),
+        f'{job} Rust cache action pin changed')
+    require(expected in caches[0], f'{job} Rust cache inputs or save policy changed')
+require(fast.count('uses: Swatinem/rust-cache@') == len(expected_rust_caches),
+        'unexpected Rust cache invocation in Fast CI')
+require(fast.count(f'save-if: {cache_policy}') == len(expected_rust_caches),
+        'PR Rust caches must be restore-only')
+require('save-if:' not in text, 'release workflow Rust cache behavior must remain unchanged')
 stdlib_steps = re.split(r'^    - ', fast_jobs['test-stdlib'], flags=re.M)[1:]
 cache_step, clean_step, test_step = stdlib_steps[-3:]
 require(cache_step.startswith('uses: Swatinem/rust-cache@'), 'stdlib cache must precede invalidation')

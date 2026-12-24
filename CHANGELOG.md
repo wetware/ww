@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Keep pull request Rust caches restore-only while branch pushes and release
+  qualification continue saving shared base-branch caches
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
 - Reuse compiled Wasmtime components within the Fast P3 Topic/Datagram
   integration step using an isolated runner-temporary cache
   ([#1253](https://github.com/wetware/ww/issues/1253)).
