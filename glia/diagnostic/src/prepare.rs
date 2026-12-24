@@ -1021,6 +1021,7 @@ fn expected_action(expected: Constructor) -> &'static str {
         Constructor::Byte => "Use an expression with type `byte`.",
         Constructor::String => "Use an expression with type `string`.",
         Constructor::Option => "Use an `option` expression.",
+        Constructor::Map => "Use a map literal with consistent value types.",
         Constructor::Pair => "Use a pair expression `(left, right)`.",
         Constructor::Function => "Use a function, or apply a function to the required arguments.",
     }
@@ -1114,6 +1115,7 @@ fn constructor(constructor: Constructor) -> &'static str {
         Constructor::Byte => "byte",
         Constructor::String => "string",
         Constructor::Option => "option",
+        Constructor::Map => "map",
         Constructor::Pair => "pair",
         Constructor::Function => "function",
     }
