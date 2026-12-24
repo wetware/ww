@@ -10,9 +10,9 @@ use tokio::sync::Semaphore;
 use ww::system_capnp::{auth_policy, executor};
 
 const PATHS: [&str; 3] = [
-    "bin/glia/driver.wasm",
-    "bin/glia/frontend.wasm",
-    "bin/glia/assembler.wasm",
+    admission::ToolRole::Driver.path(),
+    admission::ToolRole::Frontend.path(),
+    admission::ToolRole::Assembler.path(),
 ];
 const FUEL: u64 = 10_000_000_000;
 
@@ -141,6 +141,7 @@ impl Tools {
     }
 }
 
+mod admission;
 mod binding;
 pub(crate) mod policy;
 mod program;
@@ -207,7 +208,7 @@ async fn transfer(
     Ok((code, bytes))
 }
 
-use super::dispatch::Cleanup;
+use super::dispatch::{Cleanup, BEFORE_DRIVER};
 use crate::auth_cmd::Interrupt;
 use std::time::Duration;
 use ww::system_capnp::{membrane, process};
@@ -230,7 +231,7 @@ pub(super) async fn source(
         result: Err(anyhow::anyhow!("source compilation denied")),
         diagnostics: Vec::new(),
         truncated: false,
-        stage: "driver",
+        stage: BEFORE_DRIVER,
         exit: None,
         cleanup: Cleanup::NotDispatched,
     };
@@ -238,6 +239,46 @@ pub(super) async fn source(
     report.truncated = report.diagnostics.len() > DIAGNOSTICS;
     report.diagnostics.truncate(DIAGNOSTICS);
     report
+}
+
+/// Present a capability failure without the RPC library's transport wrapper.
+///
+/// Remote exceptions arrive with `remote exception: ` stored in `extra`.
+/// Strip only that fixed wrapper for display; dispatch lifecycle is derived
+/// from the operation's dispatch state, never from error prose.
+fn present_failure(error: capnp::Error) -> anyhow::Error {
+    if let Some(code) = authority::call_failure_code(&error) {
+        return match code {
+            authority::CallFailureCode::PermissionDenied => {
+                anyhow::anyhow!("source access denied")
+            }
+            authority::CallFailureCode::TargetRevoked => {
+                anyhow::anyhow!("source grant was revoked")
+            }
+            authority::CallFailureCode::StaleEpoch => {
+                anyhow::anyhow!("source session generation retired")
+            }
+        };
+    }
+    let reason = error
+        .extra
+        .strip_prefix("remote exception: ")
+        .unwrap_or(&error.extra);
+    match error.kind {
+        capnp::ErrorKind::Failed => match admission::recognize(reason) {
+            Some(cause) => anyhow::anyhow!("{}", admission::message(cause)),
+            None => anyhow::anyhow!(
+                "{}",
+                admission::message(admission::AdmissionCause::Unavailable)
+            ),
+        },
+        capnp::ErrorKind::Overloaded => anyhow::anyhow!("source executor is busy"),
+        capnp::ErrorKind::Disconnected => anyhow::anyhow!("transport failure before driver"),
+        capnp::ErrorKind::Unimplemented => {
+            anyhow::anyhow!("source executor does not support compilation")
+        }
+        _ => anyhow::anyhow!("source compilation unavailable"),
+    }
 }
 
 async fn invoke(
@@ -255,7 +296,12 @@ async fn invoke(
             found = Some(entry.get_cap().get_as_capability::<executor::Client>()?);
         }
     }
-    let executor = found.context("session lacks installed source grant")?;
+    let Some(executor) = found else {
+        // No grant capability was issued (for example the stock owner policy
+        // or an unauthorized policy). Absence is not issuer evidence, so the
+        // generic denial is preserved exactly and dispatch never starts.
+        return Err(admission::denial(admission::AdmissionCause::resolve(None)));
+    };
     let mut request = executor.spawn_request();
     request.get().set_pipe_stderr(true);
     let mut args = request.get().init_args(2);
@@ -266,13 +312,18 @@ async fn invoke(
     }
     report.cleanup = Cleanup::Unconfirmed;
     let sent = request.send().promise;
-    let reply = async move { Ok(sent.await?.get()?.get_process()?) };
+    let reply = async move {
+        let response = sent.await.map_err(present_failure)?;
+        let result = response.get().map_err(present_failure)?;
+        result.get_process().map_err(present_failure)
+    };
     tokio::pin!(reply);
     let owner = tokio::select! {
         biased;
         _=interrupt.as_mut()=>return interrupt_build(reply,report).await,
         result=&mut reply=>result?,
     };
+    report.stage = "driver";
     let result = tokio::select! {
         biased;
         _=interrupt.as_mut()=>None,
@@ -291,14 +342,20 @@ async fn interrupt_build(
     owner: impl std::future::Future<Output = Result<process::Client>>,
     report: &mut Report,
 ) -> Result<Accepted> {
+    let reached = std::cell::Cell::new(false);
     let cleanup = async {
         let owner = owner.await?;
+        reached.set(true);
         let kill = owner.kill_request().send().promise;
         let mut wait = owner.wait_request().send().promise;
         let response = tokio::select! {_=kill=>wait.await, response=&mut wait=>response}?;
         Result::<_>::Ok(response.get()?.get_exit_code())
     };
-    if let Ok(Ok(code)) = tokio::time::timeout(Duration::from_secs(5), cleanup).await {
+    let outcome = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
+    if reached.get() {
+        report.stage = "driver";
+    }
+    if let Ok(Ok(code)) = outcome {
         report.exit = Some(code);
         report.cleanup = Cleanup::Confirmed;
     }

@@ -475,6 +475,438 @@ async fn installed_accepted_program() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn broken_source_grant_preserves_bounded_error_over_rpc() -> Result<()> {
+    let key = ww::keys::generate()?;
+    let recipient = key.verifying_key();
+    let peer_key = ww::keys::to_libp2p(&key)?;
+    let peer = peer_key.public().to_peer_id();
+    let cause = super::admission::AdmissionCause::ToolAbsent(super::admission::ToolRole::Assembler);
+    let expected = super::admission::message(cause);
+    let broken = super::admission::broken_source(cause);
+    let shell: executor::Client = capnp_rpc::new_client(StaticExecutor);
+    let delegator: executor::Client = capnp_rpc::new_client(ForwardingExecutor);
+    let session: membrane::Client = capnp_rpc::new_client(StaticSession {
+        peer,
+        grants: vec![
+            ("glia.shell", shell),
+            ("delegator", delegator),
+            (GRANT, broken),
+        ],
+    });
+    let policy: auth_policy::Client = capnp_rpc::new_client(StaticPolicy { recipient, session });
+    let root = cell::routing_key::derive(b"root");
+    let (epochs, receiver) = watch::channel(Epoch {
+        seq: 0,
+        head: vec![],
+        root: Some(root),
+    });
+    let guard = EpochGuard {
+        issued_seq: 0,
+        receiver,
+    };
+    let registration = RegisteredPolicy {
+        policy,
+        issuer: None,
+    };
+    let terminal = TerminalServer::with_registered_policy(peer, guard, registration).single_use();
+    let (client, stream) = tokio::io::duplex(8192);
+    let host = tokio::task::LocalSet::new();
+    let server = {
+        let _enter = host.enter();
+        serve(capnp_rpc::new_client(terminal), stream)
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(tokio::task::LocalSet::new().run_until(
+            exercise_client(
+                client,
+                peer,
+                peer_key,
+                std::future::pending(),
+                async |mut session| {
+                    let extras = session.grant.get_extras()?;
+                    assert_eq!(extras.len(), 3);
+                    let shell: executor::Client = authority::get_extra(&extras, "glia.shell")?;
+                    let info = shell.bytecode_cid_request().send().promise.await?;
+                    assert_eq!(info.get()?.get_cid()?.to_str()?, "static-shell");
+
+                    // Delegation: pass a broken capability as an argument over
+                    // another RPC hop and have that server invoke it.
+                    let forwarder: executor::Client = authority::get_extra(&extras, "delegator")?;
+                    let forwarded = capnp_rpc::new_future_client::<membrane::Client>(
+                        std::future::ready(Err(capnp::Error::failed(expected.clone()))),
+                    );
+                    let mut request = forwarder.spawn_request();
+                    request.get().set_membrane(forwarded);
+                    let delegated = request
+                        .send()
+                        .promise
+                        .await
+                        .err()
+                        .expect("expected error")
+                        .to_string();
+                    assert!(delegated.contains(&expected), "{delegated}");
+
+                    let broken: executor::Client = authority::get_extra(&extras, GRANT)?;
+                    // A broken reference can still report "resolved" successfully.
+                    broken.client.when_resolved().await?;
+                    let first = broken
+                        .bytecode_cid_request()
+                        .send()
+                        .promise
+                        .await
+                        .err()
+                        .expect("expected error")
+                        .to_string();
+                    let second = broken
+                        .bytecode_cid_request()
+                        .send()
+                        .promise
+                        .await
+                        .err()
+                        .expect("expected error")
+                        .to_string();
+                    assert!(first.contains(&expected), "{first}");
+                    assert_eq!(first, second, "repeated call changed the error");
+
+                    let pipeline = broken
+                        .spawn_request()
+                        .send()
+                        .pipeline
+                        .get_process()
+                        .wait_request()
+                        .send()
+                        .promise
+                        .await
+                        .err()
+                        .expect("expected error")
+                        .to_string();
+                    assert!(pipeline.contains(&expected), "{pipeline}");
+
+                    let report = source(
+                        session.grant,
+                        b"let main () =".to_vec(),
+                        session.interrupt.as_mut(),
+                    )
+                    .await;
+                    assert_eq!(report.cleanup, Cleanup::Unconfirmed);
+                    assert_eq!(report.exit, None);
+                    assert!(report.diagnostics.is_empty());
+                    let error = report.result.err().expect("expected error");
+                    assert_eq!(format!("{error:#}"), expected);
+
+                    let cancelled = source(
+                        session.grant,
+                        b"let main () =".to_vec(),
+                        std::pin::pin!(std::future::ready(Ok(()))),
+                    )
+                    .await;
+                    assert_eq!(cancelled.cleanup, Cleanup::NotDispatched);
+                    assert!(cancelled
+                        .result
+                        .err()
+                        .expect("expected error")
+                        .to_string()
+                        .contains("compilation interrupted"));
+
+                    // Retirement replaces the admission diagnostic with the
+                    // session guard's stale-epoch denial; no process lifecycle
+                    // is established.
+                    epochs.send_replace(Epoch {
+                        seq: 1,
+                        head: vec![],
+                        root: Some(root),
+                    });
+                    let retired = source(
+                        session.grant,
+                        b"let main () =".to_vec(),
+                        session.interrupt.as_mut(),
+                    )
+                    .await;
+                    assert_eq!(retired.cleanup, Cleanup::Unconfirmed);
+                    let retired = retired.result.err().expect("expected error");
+                    assert_eq!(format!("{retired:#}"), "source session generation retired");
+                    Ok(())
+                },
+            ),
+        ))
+    });
+    let (result, closed) = host.run_until(async { tokio::join!(task, server) }).await;
+    closed??;
+    host.await;
+    result?
+}
+
+#[tokio::test]
+async fn broken_and_live_identical_exceptions_are_indistinguishable_over_rpc() -> Result<()> {
+    let key = ww::keys::generate()?;
+    let recipient = key.verifying_key();
+    let peer_key = ww::keys::to_libp2p(&key)?;
+    let peer = peer_key.public().to_peer_id();
+    let cause = super::admission::AdmissionCause::ToolAbsent(super::admission::ToolRole::Assembler);
+    let message = super::admission::message(cause);
+    let broken = super::admission::broken_source(cause);
+    let denying: executor::Client = capnp_rpc::new_client(DenyingExecutor {
+        message: message.clone(),
+    });
+    let session: membrane::Client = capnp_rpc::new_client(StaticSession {
+        peer,
+        grants: vec![("live", denying), (GRANT, broken)],
+    });
+    let policy: auth_policy::Client = capnp_rpc::new_client(StaticPolicy { recipient, session });
+    let guard = EpochGuard::fixed(Epoch::zero());
+    let registration = RegisteredPolicy {
+        policy,
+        issuer: None,
+    };
+    let terminal = TerminalServer::with_registered_policy(peer, guard, registration).single_use();
+    let (client, stream) = tokio::io::duplex(8192);
+    let host = tokio::task::LocalSet::new();
+    let server = {
+        let _enter = host.enter();
+        serve(capnp_rpc::new_client(terminal), stream)
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(tokio::task::LocalSet::new().run_until(
+            exercise_client(
+                client,
+                peer,
+                peer_key,
+                std::future::pending(),
+                async |session| {
+                    let extras = session.grant.get_extras()?;
+                    let broken: executor::Client = authority::get_extra(&extras, GRANT)?;
+                    let live: executor::Client = authority::get_extra(&extras, "live")?;
+                    let broken_error = broken
+                        .bytecode_cid_request()
+                        .send()
+                        .promise
+                        .await
+                        .err()
+                        .expect("expected error");
+                    let live_error = live
+                        .bytecode_cid_request()
+                        .send()
+                        .promise
+                        .await
+                        .err()
+                        .expect("expected error");
+                    assert_eq!(broken_error.kind, live_error.kind);
+                    assert_eq!(broken_error.extra, live_error.extra);
+                    assert_eq!(broken_error.to_string(), live_error.to_string());
+                    assert!(broken_error.to_string().contains(&message));
+                    Ok(())
+                },
+            ),
+        ))
+    });
+    let (result, closed) = host.run_until(async { tokio::join!(task, server) }).await;
+    closed??;
+    host.await;
+    result?
+}
+
+#[tokio::test]
+async fn working_source_invokes_spawn_without_preflight() -> Result<()> {
+    use capnp::traits::ImbueMut;
+    let bytecode_calls = Rc::new(std::cell::Cell::new(0));
+    let spawn_calls = Rc::new(std::cell::Cell::new(0));
+    let executor: executor::Client = capnp_rpc::new_client(CountedExecutor {
+        bytecode_calls: bytecode_calls.clone(),
+        spawn_calls: spawn_calls.clone(),
+    });
+    let mut table = Vec::new();
+    let mut msg = capnp::message::Builder::new_default();
+    let mut grant = msg.init_root::<membrane::graft_results::Builder>();
+    grant.imbue_mut(&mut table);
+    grant.set_peer_id(b"test");
+    let mut entry = grant.reborrow().init_extras(1).get(0);
+    entry.set_name(GRANT);
+    entry
+        .init_cap()
+        .set_as_capability(executor.client.clone().hook);
+    let report = source(
+        grant.into_reader(),
+        b"let main () = ()".to_vec(),
+        std::pin::pin!(std::future::pending()),
+    )
+    .await;
+    assert_eq!(report.cleanup, Cleanup::Unconfirmed);
+    assert_eq!(report.exit, None);
+    assert_eq!(bytecode_calls.get(), 0, "unexpected preflight RPC");
+    assert_eq!(spawn_calls.get(), 1, "spawn was not invoked exactly once");
+    let error = report.result.err().expect("expected error");
+    assert_eq!(
+        format!("{error:#}"),
+        super::admission::message(super::admission::AdmissionCause::Unavailable)
+    );
+    assert!(!format!("{error:#}").contains("spawn rejected"));
+    Ok(())
+}
+
+#[test]
+fn present_failure_validates_admission_text_and_preserves_control_failures() {
+    let role = super::admission::ToolRole::Assembler;
+    let cause = super::admission::AdmissionCause::ToolAbsent(role);
+    let canonical = super::admission::message(cause);
+    let remote = capnp::Error {
+        kind: capnp::ErrorKind::Failed,
+        extra: format!("remote exception: {canonical}"),
+    };
+    assert_eq!(format!("{:#}", present_failure(remote)), canonical);
+
+    let malformed = capnp::Error {
+        kind: capnp::ErrorKind::Failed,
+        extra: "remote exception: session lacks installed source grant: the installed generation lacks ../secret".into(),
+    };
+    assert_eq!(
+        format!("{:#}", present_failure(malformed)),
+        super::admission::message(super::admission::AdmissionCause::Unavailable)
+    );
+
+    let arbitrary = capnp::Error {
+        kind: capnp::ErrorKind::Failed,
+        extra: "remote exception: arbitrary server detail".into(),
+    };
+    assert_eq!(
+        format!("{:#}", present_failure(arbitrary)),
+        super::admission::message(super::admission::AdmissionCause::Unavailable)
+    );
+
+    let stale = capnp::Error {
+        kind: capnp::ErrorKind::Failed,
+        extra: "remote exception: wetware/call-guard/staleEpoch: retired".into(),
+    };
+    assert_eq!(
+        format!("{:#}", present_failure(stale)),
+        "source session generation retired"
+    );
+
+    let disconnected = capnp::Error {
+        kind: capnp::ErrorKind::Disconnected,
+        extra: "remote exception: peer closed".into(),
+    };
+    assert_eq!(
+        format!("{:#}", present_failure(disconnected)),
+        "transport failure before driver"
+    );
+}
+
+struct CountedExecutor {
+    bytecode_calls: Rc<std::cell::Cell<usize>>,
+    spawn_calls: Rc<std::cell::Cell<usize>>,
+}
+impl executor::Server for CountedExecutor {
+    async fn bytecode_cid(
+        self: Rc<Self>,
+        _: executor::BytecodeCidParams,
+        _: executor::BytecodeCidResults,
+    ) -> capnp::Result<()> {
+        self.bytecode_calls.set(self.bytecode_calls.get() + 1);
+        Err(capnp::Error::failed("unexpected preflight".into()))
+    }
+
+    async fn spawn(
+        self: Rc<Self>,
+        _: executor::SpawnParams,
+        _: executor::SpawnResults,
+    ) -> capnp::Result<()> {
+        self.spawn_calls.set(self.spawn_calls.get() + 1);
+        Err(capnp::Error::failed("spawn rejected".into()))
+    }
+}
+
+struct StaticPolicy {
+    recipient: ed25519_dalek::VerifyingKey,
+    session: membrane::Client,
+}
+impl auth_policy::Server for StaticPolicy {
+    async fn authorize(
+        self: Rc<Self>,
+        params: auth_policy::AuthorizeParams,
+        mut results: auth_policy::AuthorizeResults,
+    ) -> capnp::Result<()> {
+        let key = params.get()?.get_verifying_key()?;
+        if key != self.recipient.as_bytes() {
+            results.get().init_decision().set_denied(());
+            return Ok(());
+        }
+        let user = UserId::from_public_key(&self.recipient).unwrap();
+        let mut grant = results.get().init_decision().init_granted();
+        grant.reborrow().init_user_id().set_bytes(&user.to_bytes());
+        grant.set_session(self.session.clone());
+        Ok(())
+    }
+}
+
+struct StaticSession {
+    peer: PeerId,
+    grants: Vec<(&'static str, executor::Client)>,
+}
+impl membrane::Server for StaticSession {
+    async fn graft(
+        self: Rc<Self>,
+        _: membrane::GraftParams,
+        mut results: membrane::GraftResults,
+    ) -> capnp::Result<()> {
+        let mut out = results.get();
+        out.set_peer_id(&self.peer.to_bytes());
+        let mut extras = out.init_extras(self.grants.len() as u32);
+        for (i, (name, client)) in self.grants.iter().enumerate() {
+            let mut entry = extras.reborrow().get(i as u32);
+            entry.set_name(*name);
+            entry
+                .init_cap()
+                .set_as_capability(client.client.clone().hook);
+        }
+        Ok(())
+    }
+}
+
+struct ForwardingExecutor;
+impl executor::Server for ForwardingExecutor {
+    async fn spawn(
+        self: Rc<Self>,
+        params: executor::SpawnParams,
+        _: executor::SpawnResults,
+    ) -> capnp::Result<()> {
+        params
+            .get()?
+            .get_membrane()?
+            .graft_request()
+            .send()
+            .promise
+            .await?;
+        Ok(())
+    }
+}
+
+struct StaticExecutor;
+impl executor::Server for StaticExecutor {
+    async fn bytecode_cid(
+        self: Rc<Self>,
+        _: executor::BytecodeCidParams,
+        mut results: executor::BytecodeCidResults,
+    ) -> capnp::Result<()> {
+        results.get().set_cid("static-shell");
+        results.get().set_supports_piped_stderr(true);
+        Ok(())
+    }
+}
+
+struct DenyingExecutor {
+    message: String,
+}
+impl executor::Server for DenyingExecutor {
+    async fn bytecode_cid(
+        self: Rc<Self>,
+        _: executor::BytecodeCidParams,
+        _: executor::BytecodeCidResults,
+    ) -> capnp::Result<()> {
+        Err(capnp::Error::failed(self.message.clone()))
+    }
+}
+
 async fn check_permission(
     mut session: crate::auth_cmd::UserSession<'_>,
     program: &[u8],

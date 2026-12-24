@@ -5,9 +5,33 @@ use anyhow::{ensure, Context, Result};
 use authority::{Epoch, EpochGuard};
 use cid::Cid;
 use ed25519_dalek::VerifyingKey;
+use std::fmt;
 use std::future::Future;
 use tokio::sync::watch;
 use ww::cell::{image::read_verified_path_bounded, sched::MAX_COMPONENT_BYTES};
+
+/// A signed image path absent from the installed capture.
+#[derive(Debug)]
+pub(crate) struct MissingImage(&'static str);
+
+impl MissingImage {
+    #[cfg(test)]
+    pub(crate) fn new(path: &'static str) -> Self {
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &'static str {
+        self.0
+    }
+}
+
+impl fmt::Display for MissingImage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "missing signed image {}", self.0)
+    }
+}
+
+impl std::error::Error for MissingImage {}
 
 pub(crate) struct Installed {
     capture: Provenance,
@@ -168,7 +192,7 @@ impl Installed {
                 .signed
                 .artifacts()
                 .find(|f| f.path.strip_prefix("fhs/") == Some(path))
-                .with_context(|| format!("missing signed image {path}"))?;
+                .ok_or(MissingImage(path))?;
             ensure!(
                 (1..=MAX_COMPONENT_BYTES as u64).contains(&file.size),
                 "invalid image size {path}"
@@ -280,6 +304,27 @@ mod tests {
                 .await
                 .is_err());
         }
+        // A missing signed image is a typed, bounded absence that the issuance
+        // policy can classify without parsing display text.
+        let Err(missing) = installed
+            .select_with(
+                Approval {
+                    paths: ["bin/one", "bin/missing"],
+                    ..approval()
+                },
+                &recipient,
+                forbidden,
+            )
+            .await
+        else {
+            panic!("missing image must fail selection");
+        };
+        let typed = missing
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<MissingImage>())
+            .expect("missing image is typed");
+        assert_eq!(typed.path(), "bin/missing");
+        assert_eq!(typed.to_string(), "missing signed image bin/missing");
         assert!(installed
             .select_with(approval(), &other, forbidden)
             .await
