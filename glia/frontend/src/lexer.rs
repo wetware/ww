@@ -13,14 +13,29 @@ impl Token<'_> {
     }
 
     pub fn branch_keyword(&self) -> bool {
-        matches!(self.value, "if" | "then" | "else" | "true" | "false")
+        matches!(
+            self.value,
+            "if" | "then"
+                | "else"
+                | "true"
+                | "false"
+                | "match"
+                | "case"
+                | "record"
+                | "Some"
+                | "None"
+        )
     }
 
     pub fn starts_atom(&self) -> bool {
-        (self.identifier() && !matches!(self.value, "if" | "then" | "else"))
+        (self.identifier()
+            && !matches!(
+                self.value,
+                "if" | "then" | "else" | "match" | "case" | "record"
+            ))
             || self.decimal()
             || self.value.starts_with('"')
-            || matches!(self.value, "(" | "{")
+            || matches!(self.value, "(" | "[" | "{")
     }
 }
 
@@ -61,6 +76,7 @@ pub(crate) fn next(source: &str, offset: usize) -> Token<'_> {
         Some('=' | '!' | '<' | '>') if tail.as_bytes().get(1) == Some(&b'=') => 2,
         // Keep short-circuit operators distinct from single-bar forward stages.
         Some('|') if tail.starts_with("||") => 2,
+        Some('.') if tail.starts_with("..") => 2,
         Some('&') if tail.starts_with("&&") => 2,
         Some(':') if tail.starts_with("::") => 2,
         Some('-') if tail.starts_with("->") => 2,

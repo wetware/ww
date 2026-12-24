@@ -1,0 +1,4 @@
+let visit = List::map (func x -> x)
+let main () =
+  let _ = visit ["a"] in
+  visit [1]

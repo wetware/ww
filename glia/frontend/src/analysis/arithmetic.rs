@@ -60,7 +60,7 @@ impl Tables {
             (Expression::Negate(signs, _), _) => (signs.len(), &[][..]),
             (Expression::Infix(_, terms), Detail::Infix(start)) => {
                 let n = terms.iter().len();
-                (n, &self.infix[start..start + n])
+                (n, &self.join_indices[start..start + n])
             }
             _ => return None,
         };

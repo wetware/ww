@@ -27,7 +27,7 @@ pub use syntax::*;
 pub(crate) enum Failure {
     Allocation(usize),
     Literal(Span),
-    StringSyntax(Span, &'static str),
+    Syntax(Span, &'static str),
     UnclosedString(usize),
     Tokens(Span),
 }

@@ -72,6 +72,12 @@ pub(super) fn check(error: Failure) -> Vec<u8> {
             o.source,
             format_args!("check DuplicateOperation {:?}", o.span),
         ),
+        NonExhaustive(o) => at(o.source, format_args!("check NonExhaustive {:?}", o.span)),
+        RefutablePattern(o) => at(
+            o.source,
+            format_args!("check RefutablePattern {:?}", o.span),
+        ),
+        DuplicateBinder(o) => at(o.source, format_args!("check DuplicateBinder {:?}", o.span)),
         Unresolved(o) => at(o.source, format_args!("check Unresolved {:?}", o.span)),
         NotCallable { site, .. } => at(
             site.source,

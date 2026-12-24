@@ -254,24 +254,6 @@ fn sweep_with(label: &str, cases: &[(&str, bool, bool)], selection: Selection<'_
 }
 
 #[test]
-fn pipe_faults_and_exact_retry() {
-    let cases = [
-        (
-            "let calc x !pure = x | id | id let main () = let _ = calc 7 in ()",
-            false,
-            false,
-        ),
-        (
-            "let writer x = let _ = perform emit 7 in x
-             let calc f !pure = 1 | f let main () = let _ = calc writer in ()",
-            true,
-            true,
-        ),
-    ];
-    sweep("pipes", &cases);
-}
-
-#[test]
 fn map_literal_faults_and_exact_retry() {
     let cases = [
         (
@@ -289,6 +271,24 @@ fn map_literal_faults_and_exact_retry() {
         ),
     ];
     sweep("maps", &cases);
+}
+
+#[test]
+fn pipe_faults_and_exact_retry() {
+    let cases = [
+        (
+            "let calc x !pure = x | id | id let main () = let _ = calc 7 in ()",
+            false,
+            false,
+        ),
+        (
+            "let writer x = let _ = perform emit 7 in x
+             let calc f !pure = 1 | f let main () = let _ = calc writer in ()",
+            true,
+            true,
+        ),
+    ];
+    sweep("pipes", &cases);
 }
 
 #[test]
@@ -342,6 +342,84 @@ fn branching_faults_and_exact_retry() {
             ),
         ],
     );
+}
+
+#[test]
+fn patterns_faults_and_exact_retry() {
+    sweep(
+        "patterns",
+        &[
+            (
+                "let check entry !pure = let (pass, x) = (func i -> i, entry) in
+          match x { case Some (true, _) -> pass () case Some (_, _) -> () case None -> () }
+          let main () = check (Some (false, 1))",
+                true,
+                false,
+            ),
+            (
+                "let writer x = perform emit 7
+          let choose f !pure = match None { case Some n -> f n case None -> () }
+          let main () = choose writer",
+                true,
+                true,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn list_faults_and_exact_retry() {
+    sweep(
+        "lists",
+        &[
+            (
+                "let inspect xs !pure = match xs {
+          case [] -> [] case [None, .._] -> [1]
+          case [Some x, ..rest] -> [x, 2, ..[3]] }
+          let main () = let _ = inspect [Some 4, None] in ()",
+                true,
+                false,
+            ),
+            (
+                "let writer x = perform emit 7
+          let choose fs !pure = match fs {case [] -> () case [f, .._] -> f 1}
+          let main () = choose [writer]",
+                true,
+                true,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn pinned_faults_and_exact_retry() {
+    let inventory = pinned_tests::declarations();
+    let cases = [
+        (
+            "let calc xs !pure = List::map (func x -> x) xs let main () = let _ = calc [1] in ()",
+            true,
+            false,
+        ),
+        (
+            "let writer x = let _ = perform emit 7 in x
+             let calc f !pure = List::map f [1] let main () = let _ = calc writer in ()",
+            true,
+            true,
+        ),
+        (
+            "let calc m !pure = Map::update \"k\" (func old -> old) m
+             let main () = let _ = calc {\"k\": 1} in ()",
+            true,
+            false,
+        ),
+        (
+            "let writer acc x = let _ = perform emit 7 in acc
+             let calc f !pure = List::fold f 0 [1] let main () = let _ = calc writer in ()",
+            true,
+            true,
+        ),
+    ];
+    sweep_with("pinned", &cases, Selection::Pinned(&inventory));
 }
 
 #[test]

@@ -1,0 +1,18 @@
+let links path =
+  if path == "/" then ["/about", "/docs", "/contact", "/about", "/docs"]
+  else if path == "/about" then ["/docs", "/"]
+  else if path == "/docs" then ["/contact"]
+  else []
+
+let prepend item items = [item, ..items]
+
+let first items =
+  match items {
+    case [] -> None
+    case [head, ..tail] -> Some head
+  }
+
+let main () =
+    let _ = first (links "/") in
+    let _ = first (prepend "/docs" (links "/contact")) in
+    let _ = first (prepend 1 [2, 3]) in ()

@@ -1,0 +1,6 @@
+let main () =
+  let _ = List::map (func path -> path) ["/a"] in
+  let _ = List::map
+    (func path -> let _ = perform Fixture::call 1 in path)
+    ["/a"] in
+  ()

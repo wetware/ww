@@ -243,6 +243,7 @@ fn name(c: Constructor) -> &'static str {
         Constructor::Bool => "bool",
         Constructor::Option => "option",
         Constructor::Map => "map",
+        Constructor::List => "list",
         Constructor::Pair => "pair",
         Constructor::Function => "function",
     }
@@ -257,6 +258,9 @@ fn check(out: &mut Line, error: &analysis::Failure) -> fmt::Result {
         Parse { diagnostic, .. } => return write!(out, "{diagnostic}"),
         Entry(_) => "invalid entry point",
         DuplicateOperation(_) => "duplicate operation",
+        NonExhaustive(_) => "match does not cover every case",
+        RefutablePattern(_) => "use match for a pattern that can fail",
+        DuplicateBinder(_) => "name bound twice in one pattern",
         Unresolved(_) => "unbound name",
         NotCallable { actual, .. } => {
             return write!(out, "expected function, found {}", name(*actual))

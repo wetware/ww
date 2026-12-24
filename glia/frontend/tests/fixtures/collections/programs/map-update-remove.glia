@@ -1,0 +1,11 @@
+let erase old =
+  match old {
+    case None -> None
+    case Some _ -> None
+  }
+let original = {"key": 1}
+let removed = original | Map::update "key" erase
+let main () =
+  let _ = Map::get "key" original in
+  let _ = Map::get "key" removed in
+  ()

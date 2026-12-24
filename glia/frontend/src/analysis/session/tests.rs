@@ -529,67 +529,6 @@ mod qualification;
 mod names;
 
 #[test]
-fn pipeline_phrases_observe_stages_and_preserve_rollback() {
-    for planning in [Planning::Guarded, Planning::Full] {
-        let source = "21 | double";
-        let mut s = State {
-            planning,
-            ..State::default()
-        };
-        let double = bind(&mut s, "let double x = x * 2");
-        let parsed = parse_phrase(source).unwrap();
-        let other = parse_phrase(source).unwrap();
-        let rev = s.revision.unwrap() + 1;
-        let mut budget = 10000;
-        let prepared = s
-            .prepare(&parsed, rev, &mut budget, |v, w| {
-                let Phrase::Expression(expr) = parsed.root() else {
-                    panic!()
-                };
-                let Phrase::Expression(foreign) = other.root() else {
-                    panic!()
-                };
-                assert!(v.fact(foreign).is_none());
-                assert!(v.pipe(foreign).is_none());
-                let Expression::Pipe(first, links) = expr.kind() else {
-                    panic!()
-                };
-                assert_eq!(links.len(), 1);
-                let steps = v.pipe(expr).unwrap();
-                let step = steps.get(0).unwrap();
-                assert_eq!(step.application.result, v.judgment);
-                assert_eq!(step.application.effect, v.effect);
-                assert_eq!(&source[step.pipe.clone()], "|");
-                assert!(matches!(
-                    step.input,
-                    crate::analysis::PipeOperand::Expression(input) if input.span() == first.span()
-                ));
-                assert_eq!(reference(v, step.stage), double);
-                assert_eq!(v.graph.resolve(v.judgment.ty, w)?.1, Shape::I32);
-                Ok::<_, Error>(())
-            })
-            .unwrap();
-        drop(prepared.begin_evaluation());
-
-        assert_eq!(submit(&mut s, source).unwrap().1, Shape::I32);
-        let next = s.revision.unwrap() + 1;
-        let rejected = submit(&mut s, "true | double");
-        assert_eq!(
-            rejected,
-            Err(Rejected::Check(Failure::Mismatch {
-                site: Origin {
-                    source: next,
-                    span: 7..13
-                },
-                expected: Constructor::I32,
-                actual: Constructor::Bool,
-            }))
-        );
-        assert_eq!(submit(&mut s, source).unwrap().1, Shape::I32);
-    }
-}
-
-#[test]
 fn map_literal_phrases_preserve_exact_keys_and_rollback() {
     for planning in [Planning::Guarded, Planning::Full] {
         let source = "{\"é\": 1, \"e\u{301}\": 2}";
@@ -651,6 +590,67 @@ fn map_literal_phrases_preserve_exact_keys_and_rollback() {
             submit(&mut s, "{\"a\": 1}").unwrap().1,
             Shape::Map(_)
         ));
+    }
+}
+
+#[test]
+fn pipeline_phrases_observe_stages_and_preserve_rollback() {
+    for planning in [Planning::Guarded, Planning::Full] {
+        let source = "21 | double";
+        let mut s = State {
+            planning,
+            ..State::default()
+        };
+        let double = bind(&mut s, "let double x = x * 2");
+        let parsed = parse_phrase(source).unwrap();
+        let other = parse_phrase(source).unwrap();
+        let rev = s.revision.unwrap() + 1;
+        let mut budget = 10000;
+        let prepared = s
+            .prepare(&parsed, rev, &mut budget, |v, w| {
+                let Phrase::Expression(expr) = parsed.root() else {
+                    panic!()
+                };
+                let Phrase::Expression(foreign) = other.root() else {
+                    panic!()
+                };
+                assert!(v.fact(foreign).is_none());
+                assert!(v.pipe(foreign).is_none());
+                let Expression::Pipe(first, links) = expr.kind() else {
+                    panic!()
+                };
+                assert_eq!(links.len(), 1);
+                let steps = v.pipe(expr).unwrap();
+                let step = steps.get(0).unwrap();
+                assert_eq!(step.application.result, v.judgment);
+                assert_eq!(step.application.effect, v.effect);
+                assert_eq!(&source[step.pipe.clone()], "|");
+                assert!(matches!(
+                    step.input,
+                    crate::analysis::PipeOperand::Expression(input) if input.span() == first.span()
+                ));
+                assert_eq!(reference(v, step.stage), double);
+                assert_eq!(v.graph.resolve(v.judgment.ty, w)?.1, Shape::I32);
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        drop(prepared.begin_evaluation());
+
+        assert_eq!(submit(&mut s, source).unwrap().1, Shape::I32);
+        let next = s.revision.unwrap() + 1;
+        let rejected = submit(&mut s, "true | double");
+        assert_eq!(
+            rejected,
+            Err(Rejected::Check(Failure::Mismatch {
+                site: Origin {
+                    source: next,
+                    span: 7..13
+                },
+                expected: Constructor::I32,
+                actual: Constructor::Bool,
+            }))
+        );
+        assert_eq!(submit(&mut s, source).unwrap().1, Shape::I32);
     }
 }
 
@@ -718,6 +718,142 @@ fn branching_across_submissions_preserves_captures_and_tentative_refinements() {
             submit(&mut s, "id false"),
             Err(Rejected::Check(Failure::Mismatch { .. }))
         ));
+    }
+}
+
+#[test]
+fn match_and_pair_scopes_are_tentative_and_never_publish_their_leaves() {
+    for planning in [Planning::Guarded, Planning::Full] {
+        let mut s = State {
+            planning,
+            ..State::default()
+        };
+        let n = bind(&mut s, "let n = 21");
+        bind(
+            &mut s,
+            "let bump prev = match prev {case None -> Some 1 case Some n -> Some (n+1)}",
+        );
+        bind(&mut s, "let repeated entry = let (_, n) = entry in n > 1");
+        for text in ["bump None", "bump (Some 1)"] {
+            assert!(matches!(submit(&mut s, text), Ok((None, Shape::Option(_)))));
+        }
+        for text in [r#"repeated ("/docs", 2)"#, "repeated (true,1)"] {
+            assert_eq!(submit(&mut s, text).unwrap(), (None, Shape::Bool));
+        }
+        bind(&mut s, "let weak = (func x -> x) None");
+        let text = "match weak {case Some x -> x + 1 case None -> 0}";
+        let parsed = parse_phrase(text).unwrap();
+        let other = parse_phrase(text).unwrap();
+        let rev = s.revision.unwrap() + 1;
+        let mut stale = None;
+        let mut budget = 10000;
+        let result = s.prepare(&parsed, rev, &mut budget, |v, _| {
+            let Phrase::Expression(expr) = parsed.root() else {
+                panic!()
+            };
+            let Phrase::Expression(foreign) = other.root() else {
+                panic!()
+            };
+            let Expression::Match(_, arms) = expr.kind() else {
+                panic!()
+            };
+            let Expression::Match(_, other) = foreign.kind() else {
+                panic!()
+            };
+            let (root, _) = arms.iter().next().unwrap();
+            assert!(v.pattern(other.iter().next().unwrap().0).is_none());
+            let crate::PatternKind::Some(payload) = root.kind() else {
+                panic!()
+            };
+            stale = v.pattern(payload).unwrap().binding;
+            Err::<(), _>(())
+        });
+        assert!(matches!(result, Err(Rejected::Admission(()))));
+        drop(result);
+        assert!(matches!(
+            submit(&mut s, "match weak {case Some x -> x + 1}"),
+            Err(Rejected::Check(Failure::NonExhaustive(_)))
+        ));
+        assert_eq!(
+            submit(
+                &mut s,
+                "match weak {case Some x -> if x then true else false case None -> false}"
+            )
+            .unwrap(),
+            (None, Shape::Bool)
+        );
+        assert!(s.graph.initializer(stale.unwrap()).is_err());
+        assert_eq!(
+            submit(&mut s, "let (n, _) = (true, n) in n").unwrap(),
+            (None, Shape::Bool)
+        );
+        assert_eq!(submit(&mut s, "n").unwrap(), (None, Shape::I32));
+        assert!(s.graph.initializer(n).is_ok());
+    }
+}
+
+#[test]
+fn lists_share_only_weak_refinements_across_submissions() {
+    for planning in [Planning::Guarded, Planning::Full] {
+        let mut s = State {
+            planning,
+            ..State::default()
+        };
+        bind(
+            &mut s,
+            "let first xs = match xs {case [] -> None case [x, .._] -> Some x}",
+        );
+        bind(&mut s, "let prepend x xs = [x, ..xs]");
+        bind(&mut s, "let empty = []");
+        for text in [
+            "first (prepend 1 empty)",
+            r#"first (prepend "/docs" empty)"#,
+        ] {
+            assert!(matches!(submit(&mut s, text), Ok((None, Shape::Option(_)))));
+        }
+        let weak = bind(&mut s, "let weak = (func x -> x) []");
+        let text = "[1, ..weak]";
+        let parsed = parse_phrase(text).unwrap();
+        let other = parse_phrase(text).unwrap();
+        let rev = s.revision.unwrap() + 1;
+        let mut budget = 10000;
+        let mut stale = None;
+        let attempt = s.prepare(&parsed, rev, &mut budget, |v, _| {
+            let Phrase::Expression(expr) = parsed.root() else {
+                panic!()
+            };
+            let Phrase::Expression(foreign) = other.root() else {
+                panic!()
+            };
+            assert!(v.list(foreign).is_none());
+            let mut list = v.list(expr).unwrap();
+            assert_eq!(list.len(), 2);
+            let tail = list.next_back().unwrap();
+            assert!(tail.is_tail);
+            assert_eq!(tail.prefix, v.effect);
+            assert_eq!(reference(v, tail.expression), weak);
+            stale = Some(v.judgment.ty);
+            Err::<(), _>(())
+        });
+        assert!(matches!(attempt, Err(Rejected::Admission(()))));
+        drop(attempt);
+        assert!(matches!(
+            submit(&mut s, "([1, ..weak], [1,true])"),
+            Err(Rejected::Check(Failure::Mismatch { .. }))
+        ));
+        assert!(matches!(
+            submit(&mut s, "[true, ..weak]"),
+            Ok((None, Shape::List(_)))
+        ));
+        assert_eq!(
+            s.graph.resolve(stale.unwrap(), &mut 1000),
+            Err(Error::InvalidHandle)
+        );
+        assert!(matches!(
+            submit(&mut s, text),
+            Err(Rejected::Check(Failure::Mismatch { .. }))
+        ));
+        assert!(submit(&mut s, "first [false, ..weak]").is_ok());
     }
 }
 

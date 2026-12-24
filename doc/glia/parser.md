@@ -66,10 +66,14 @@ The [table regression test](../../glia/frontend/tests/lr_bound.rs) checks
 all actions, including EOF, against the unmodified generator's simulated
 reductions. Popping k symbols and pushing one changes length by 1−k.
 Every zero-pop reduction must shift the same lookahead immediately or
-accept at EOF. The main table has 125 states and 37 terminals. The prelude
-has 32 states and 12 terminals. Both `&&` and `||`, the map delimiters and
-the map key separator are explicit grammar terminals; single-bar pipelines
-remain lowest precedence. On wasm32
+accept at EOF. The combined grammar includes lists, Option patterns,
+exhaustive matches, string-key maps, short-circuit Boolean operators and
+single-bar pipes. The main table has 174 states and 40 terminals, using 17
+zero-pop reductions across 34 action cells. Its state index occupies two
+bytes. The prelude has 32 states and 12 terminals, two such actions and a
+one-byte state index. The lexer carries the six comparison operators in one
+terminal with a typed payload. `{case` keeps match bodies distinct from map
+literals; `&&` and `||` are explicit grammar terminals. On wasm32
 the file and phrase LR triples still occupy 36 bytes and an expression
 occupies 28 bytes. A comparison stores the operator's byte offset and
 kind. Its fixed ASCII spelling supplies the length.
@@ -91,28 +95,34 @@ of at most 131,072 and can overlap their previous half-size allocation.
 | Allocation | Bound including transient growth | MiB, rounded up |
 |---|---|---:|
 | Source, buffering and identifier text | 4 × 1 MiB | 4 |
-| LR states and one diagnostic simulation copy | 196,608 one-byte states plus 3 × 131,072 bytes | 0.57 |
-| Diagnostic text and headers | At most 37 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
+| LR states and one diagnostic simulation copy | (196,608 + 3 × 131,072) indices | 1.13 file/phrase, 0.57 prelude |
+| Diagnostic text and headers | At most 40 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
 | File/phrase LR triples | 196,608 × 36 bytes | 6.75 |
 | Expressions | (6N+4) × 28 bytes | 10.51 |
-| Names | (3N+4) × 40 bytes | 7.51 |
+| Names and patterns together | (3N+4) × 40 bytes | 7.51 |
 | Definitions | (N+4) × 56 bytes | 3.51 |
-| Parameters, arguments, signs, infix terms and roots | 4N × 20 bytes | 5 |
+| Parameters, arguments, signs, infix terms, cases and roots | 4N × 20 bytes | 5 |
+| List operands and temporary list pattern IDs | 4N × 4 bytes | 1 |
 | Map entries | 4N × 24 bytes | 6 |
 | Prelude LR triples | 196,608 × 140 bytes | 26.25 |
 | Operations | (3N/9 rounded up + 4) × 132 bytes | 2.76 |
 | Effects | 4N × 48 bytes | 12 |
 
 The first three rows apply to either parser. Files and phrases request
-under 44 MiB. Preludes request under 46 MiB. The two tables never run
+under 46 MiB. Preludes request under 46 MiB. The two tables never run
 together. These bounds cover requested payloads, excluding allocator
 metadata and inaccessible free space.
 
 Charge each expression to its opening token, operator or keyword, plus
 at most one application node per argument's first token. A definition
-uses at least `let`, its binder and `=`. A name consumes at least one
-identifier. Each list item has a distinct parameter, argument, sign,
-binary operator or top-level `let` token. An operation needs nine tokens
+uses at least `let`, its binder and `=`. Names and patterns share a
+40-byte slot. Charge each name to its first identifier and each pattern
+to a distinct binder, literal, constructor or opening pair parenthesis.
+Charge a list pattern's first cons to `[`, subsequent cons nodes to
+commas and an implicit empty tail to `]`. Each list operand or temporary
+pattern ID has a distinct opening bracket or comma in its enclosing list.
+Each other sequence item has a distinct parameter, argument, sign, `case`,
+binary operator, map entry or top-level `let` token. An operation needs nine tokens
 and each effect needs an identifier. This accounting includes unfinished
 lists and unreachable nodes after a failed reduction.
 
@@ -130,10 +140,10 @@ terminate a Cell without a Glia diagnostic.
 
 ## Ordinary Cell measurements
 
-The [opt-in guest](../../tests/glia/parser) measured 532,490 encoded bytes
+The [opt-in guest](../../tests/glia/parser) measured 591,942 encoded bytes
 on macOS ARM64 with the repository release profile. The
 [host test](../../tests/glia_parser.rs) runs it in a fresh ordinary Cell
-per case. All 1,071 cases passed. Each checks that requested live allocation
+per case. All 1,177 cases passed. Each checks that requested live allocation
 bytes return to the pre-parse count, parses all three entry points again
 and waits for filesystem cleanup. The guest reports pages before reuse
 and peak requested bytes through the first parse, including input and
@@ -148,16 +158,16 @@ policy and establishes no worst-case fuel guarantee.
 
 | Input | Fuel lower bound | Pages | Peak requested bytes |
 |---|---:|---:|---:|
-| M1 map | 416,133 | 18 | 14,156 |
-| 119,700-byte medium file | 118,161,888 | 44 | 1,398,549 |
-| 1,200 mixed helpers | 129,915,329 | 57 | 2,170,720 |
-| 32,765 groups | 225,548,149 | 91 | 3,874,820 |
-| 21,844 lambdas | 191,493,376 | 107 | 4,486,606 |
-| File application at token limit | 270,586,149 | 139 | 5,677,359 |
-| Phrase at both limits | 363,189,854 | 167 | 7,512,222 |
-| 65,534 open groups at EOF | 92,867,307 | 91 | 3,678,206 |
-| Unfinished nested initializers | 146,922,295 | 164 | 7,408,288 |
-| Malformed definition after nested locals | 196,323,420 | 84 | 3,698,009 |
+| M1 map | 472,886 | 18 | 14,188 |
+| 119,700-byte medium file | 135,873,788 | 44 | 1,398,581 |
+| 1,200 mixed helpers | 148,377,636 | 57 | 2,170,752 |
+| 32,765 groups | 271,532,102 | 91 | 3,940,356 |
+| 21,844 lambdas | 226,366,349 | 107 | 4,552,142 |
+| File application at token limit | 288,948,569 | 140 | 5,677,375 |
+| Phrase at both limits | 379,716,429 | 167 | 7,512,230 |
+| 65,534 open groups at EOF | 141,490,199 | 91 | 3,743,742 |
+| Unfinished nested initializers | 181,173,940 | 164 | 7,539,360 |
+| Malformed definition after nested locals | 228,731,908 | 84 | 3,730,777 |
 
 For comparison, the December 16 research candidate used the same metering
 guest, cap and seven common inputs, without the original synthetic scope

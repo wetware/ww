@@ -9,6 +9,8 @@ use crate::types::{
 };
 use crate::{Definition, Expr, Expression, File, Parameter, Span};
 
+mod patterns;
+
 type Scope = Option<BindingId>;
 type Result<T> = std::result::Result<T, Problem>;
 
@@ -35,6 +37,17 @@ enum Rhs<'f> {
 // cannot change the scope saved for a sibling or enclosing expression.
 enum Task<'f> {
     Eval(Expr<'f>, Scope, Position),
+    List {
+        expr: Expr<'f>,
+        index: usize,
+        start: usize,
+        // The first item establishes the element type and the initial effect.
+        prefix: Option<(Ty, JoinOperand, bool)>,
+    },
+    OptionSome(Expr<'f>),
+    Destructure(Expr<'f>, Vec<Declaration>),
+    Tail(Expr<'f>),
+    Match(Expr<'f>, usize, Option<JoinOperand>),
     Group(Expr<'f>, Expr<'f>),
     Condition(Expr<'f>),
     Branches(Expr<'f>),
@@ -136,7 +149,7 @@ pub(super) fn command(
     let mut checker = start(
         tx,
         Context::Command(source),
-        file.expression_count(),
+        (file.expression_count(), file.arena.pattern_count as usize),
         revision,
         span,
         declarations.selection,
@@ -162,12 +175,17 @@ pub(super) fn command(
 fn start<'a, 'f, 'g>(
     tx: &'a mut Transaction<'g>,
     context: Context<'a, 'f>,
-    count: usize,
+    (count, pattern_count): (usize, usize),
     revision: u32,
     span: &'a mut Span,
     selection: super::Selection<'_>,
 ) -> Result<Checker<'a, 'f, 'g>> {
-    tx.charge(count)?;
+    tx.charge(count + pattern_count)?;
+    let mut patterns = Vec::new();
+    patterns
+        .try_reserve_exact(pattern_count)
+        .map_err(|_| Error::Allocation)?;
+    patterns.resize(pattern_count, None);
     let mut facts = Vec::new();
     facts
         .try_reserve_exact(count)
@@ -180,7 +198,7 @@ fn start<'a, 'f, 'g>(
             span: 0..0,
         },
     )?;
-    let ordinary = selection.install(tx, empty)?;
+    let installed = selection.install(tx, empty)?;
     let first_binding = tx.binding_count();
     let top = match &context {
         Context::Command(_) => None,
@@ -196,8 +214,10 @@ fn start<'a, 'f, 'g>(
         tasks: Vec::new(),
         tables: Tables {
             facts,
+            patterns,
             first_binding,
-            ordinary,
+            ordinary: installed.ordinary,
+            pinned: installed.pinned,
             ..Tables::default()
         },
         top,
@@ -219,7 +239,10 @@ pub(super) fn phrase(
             previous,
             names: Vec::new(),
         },
-        parsed.expression_count(),
+        (
+            parsed.expression_count(),
+            parsed.arena.pattern_count as usize,
+        ),
         revision,
         span,
         super::Selection::Empty,
@@ -248,6 +271,11 @@ impl Fact {
                     nonexpansive: true,
                     ..
                 }
+                | Detail::List {
+                    nonexpansive: true,
+                    ..
+                }
+                | Detail::NonexpansiveOption
         )
     }
 
@@ -524,6 +552,10 @@ impl<'f> Checker<'_, 'f, '_> {
                     Detail::Map {
                         nonexpansive: true, ..
                     } => Initializer::NonexpansiveMap,
+                    Detail::NonexpansiveOption
+                    | Detail::List {
+                        nonexpansive: true, ..
+                    } => Initializer::NonexpansivePattern,
                     _ => Initializer::Other,
                 };
                 let id = self.tx.freeze(mark, kind, body.judgment, site)?;
@@ -554,9 +586,197 @@ impl<'f> Checker<'_, 'f, '_> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn eval_step(
+        &mut self,
+        expr: Expr<'f>,
+        scope: Scope,
+        position: Position,
+    ) -> Result<Option<(Expr<'f>, Fact)>> {
+        *self.span = expr.span();
+        let fact = match expr.kind() {
+            Expression::List(elements, tail) => {
+                let count = elements.iter().len() + usize::from(tail.is_some());
+                if let Some(first) = elements.get(0) {
+                    let start = self.reserve_joins(count - 1)?;
+                    push(
+                        &mut self.tasks,
+                        Task::List {
+                            expr,
+                            index: 0,
+                            start,
+                            prefix: None,
+                        },
+                    )?;
+                    // With one item the child supplies the only pin endpoint.
+                    let child_position = if count == 1 {
+                        position
+                    } else {
+                        Position::Ordinary
+                    };
+                    push(&mut self.tasks, Task::Eval(first, scope, child_position))?;
+                    return Ok(None);
+                }
+                let element = self.tx.alloc(Shape::Variable)?;
+                Fact::new(scope, self.tx.alloc(Shape::List(element))?, self.empty)
+            }
+            Expression::OptionNone => {
+                let inner = self.tx.alloc(Shape::Variable)?;
+                Fact::new(scope, self.tx.alloc(Shape::Option(inner))?, self.empty)
+            }
+            Expression::OptionSome(child) => {
+                push(&mut self.tasks, Task::OptionSome(expr))?;
+                push(&mut self.tasks, Task::Eval(child, scope, position))?;
+                return Ok(None);
+            }
+            Expression::Match(value, _) => {
+                push(&mut self.tasks, Task::Match(expr, 0, None))?;
+                push(
+                    &mut self.tasks,
+                    Task::Eval(value, scope, Position::Ordinary),
+                )?;
+                return Ok(None);
+            }
+            Expression::Destructure(pattern, rhs, _) => {
+                let marks = self.pattern_marks(pattern)?;
+                push(&mut self.tasks, Task::Destructure(expr, marks))?;
+                push(&mut self.tasks, Task::Eval(rhs, scope, Position::Ordinary))?;
+                return Ok(None);
+            }
+            Expression::Bool(_) => Fact::new(scope, self.tx.alloc(Shape::Bool)?, self.empty),
+            Expression::If(condition, _, _) => {
+                push(&mut self.tasks, Task::Condition(expr))?;
+                push(
+                    &mut self.tasks,
+                    Task::Eval(condition, scope, Position::Ordinary),
+                )?;
+                return Ok(None);
+            }
+            Expression::Compare(left, _, _) => {
+                push(&mut self.tasks, Task::CompareLeft(expr))?;
+                push(&mut self.tasks, Task::Eval(left, scope, Position::Ordinary))?;
+                return Ok(None);
+            }
+            Expression::ShortCircuit(left, _, _) => {
+                push(&mut self.tasks, Task::ShortCircuitLeft(expr))?;
+                push(&mut self.tasks, Task::Eval(left, scope, Position::Ordinary))?;
+                return Ok(None);
+            }
+            Expression::Unit => Fact::new(scope, self.tx.alloc(Shape::Unit)?, self.empty),
+            Expression::String(_) => {
+                self.tx.charge(expr.span().len())?;
+                Fact::new(scope, self.tx.alloc(Shape::String)?, self.empty)
+            }
+            Expression::Integer(_) => Fact::new(scope, self.tx.alloc(Shape::I32)?, self.empty),
+            Expression::Name(name) => {
+                let id = match &name.module {
+                    Some(module) => {
+                        self.tables
+                            .qualified(self.tx, &module.value, &name.member.value)?
+                    }
+                    None => self.lookup(scope, &name.member.value)?,
+                };
+                let instance = self.tx.instantiate(id, self.origin(expr.span()))?;
+                let mut fact = Fact::new(scope, instance.ty, self.empty);
+                fact.reference = Some(instance.id);
+                fact
+            }
+            Expression::Group(child) => {
+                push(&mut self.tasks, Task::Group(expr, child))?;
+                push(&mut self.tasks, Task::Eval(child, scope, position))?;
+                return Ok(None);
+            }
+            Expression::Pair(left, right) => {
+                // LIFO. Both fields see the same incoming scope. The
+                // parent join supplies the endpoint of a pinned body.
+                push(&mut self.tasks, Task::Pair(expr))?;
+                push(
+                    &mut self.tasks,
+                    Task::Eval(right, scope, Position::Ordinary),
+                )?;
+                push(&mut self.tasks, Task::Eval(left, scope, Position::Ordinary))?;
+                return Ok(None);
+            }
+            Expression::Func(params, body) => {
+                let mut inner = scope;
+                let parameters = self.parameters(params, &mut inner)?;
+                push(
+                    &mut self.tasks,
+                    Task::Func(expr, scope, parameters, position),
+                )?;
+                push(&mut self.tasks, Task::Eval(body, inner, Position::Ordinary))?;
+                return Ok(None);
+            }
+            Expression::Perform(name, arg) => {
+                let id = self
+                    .tables
+                    .operations
+                    .as_ref()
+                    .ok_or(Problem::Unsupported)?
+                    .lookup(self.tx, name, self.span)?;
+                push(&mut self.tasks, Task::Perform(expr, arg, id))?;
+                push(&mut self.tasks, Task::Eval(arg, scope, Position::Ordinary))?;
+                return Ok(None);
+            }
+            Expression::Negate(_, child) => {
+                // Negation adds no effect. Pass the pinned position through
+                // just as for grouping, without replacing an effectful child.
+                push(&mut self.tasks, Task::Arithmetic(expr))?;
+                push(&mut self.tasks, Task::Eval(child, scope, position))?;
+                return Ok(None);
+            }
+            Expression::Infix(first, _) => {
+                push(&mut self.tasks, Task::Arithmetic(expr))?;
+                push(
+                    &mut self.tasks,
+                    Task::Eval(first, scope, Position::Ordinary),
+                )?;
+                return Ok(None);
+            }
+            Expression::Apply(callee, args) => {
+                push(&mut self.tasks, Task::Apply(expr, 0))?;
+                push(
+                    &mut self.tasks,
+                    Task::Eval(args.get(0).unwrap(), scope, Position::Ordinary),
+                )?;
+                push(
+                    &mut self.tasks,
+                    Task::Eval(callee, scope, Position::Ordinary),
+                )?;
+                return Ok(None);
+            }
+            Expression::Map(_) => {
+                self.start_map(expr, scope, position)?;
+                return Ok(None);
+            }
+            Expression::Pipe(first, links) => {
+                self.start_pipe(expr, scope, first, links.len())?;
+                return Ok(None);
+            }
+            Expression::Let(def, tail) => {
+                self.define(def, scope, Some((expr, tail)))?;
+                return Ok(None);
+            }
+        };
+        // Only literals and resolved names finish here.
+        let mut atom = self.leaf(expr, fact, position)?;
+        atom.detail = match expr.kind() {
+            Expression::OptionNone => Detail::NonexpansiveOption,
+            Expression::List(..) => Detail::List {
+                start: 0,
+                nonexpansive: true,
+            },
+            _ => Detail::Atom,
+        };
+        Ok(Some((expr, atom)))
+    }
+
     fn step(&mut self, task: Task<'f>) -> Result<()> {
-        if matches!(&task, Task::Map { .. }) {
-            return self.step_map(task);
+        if let Task::Eval(expr, scope, position) = task {
+            if let Some((expr, fact)) = self.eval_step(expr, scope, position)? {
+                self.tables.facts[expr.index()] = Some(fact);
+            }
+            return Ok(());
         }
         let (expr, fact) = match task {
             Task::Bind {
@@ -568,143 +788,109 @@ impl<'f> Checker<'_, 'f, '_> {
             } => {
                 return self.bind(def, scope, start, rhs, local);
             }
-            Task::Eval(expr, scope, position) => {
-                *self.span = expr.span();
-                let fact = match expr.kind() {
-                    Expression::Bool(_) => {
-                        Fact::new(scope, self.tx.alloc(Shape::Bool)?, self.empty)
-                    }
-                    Expression::If(condition, _, _) => {
-                        push(&mut self.tasks, Task::Condition(expr))?;
-                        push(
-                            &mut self.tasks,
-                            Task::Eval(condition, scope, Position::Ordinary),
-                        )?;
-                        return Ok(());
-                    }
-                    Expression::Compare(left, _, _) => {
-                        push(&mut self.tasks, Task::CompareLeft(expr))?;
-                        push(&mut self.tasks, Task::Eval(left, scope, Position::Ordinary))?;
-                        return Ok(());
-                    }
-                    Expression::ShortCircuit(left, _, _) => {
-                        push(&mut self.tasks, Task::ShortCircuitLeft(expr))?;
-                        push(&mut self.tasks, Task::Eval(left, scope, Position::Ordinary))?;
-                        return Ok(());
-                    }
-                    Expression::Unit => Fact::new(scope, self.tx.alloc(Shape::Unit)?, self.empty),
-                    Expression::String(_) => {
-                        self.tx.charge(expr.span().len())?;
-                        Fact::new(scope, self.tx.alloc(Shape::String)?, self.empty)
-                    }
-                    Expression::Integer(_) => {
-                        Fact::new(scope, self.tx.alloc(Shape::I32)?, self.empty)
-                    }
-                    Expression::Name(name) => {
-                        let id = match &name.module {
-                            Some(module) => {
-                                self.tables
-                                    .qualified(self.tx, &module.value, &name.member.value)?
-                            }
-                            None => self.lookup(scope, &name.member.value)?,
-                        };
-                        let instance = self.tx.instantiate(id, self.origin(expr.span()))?;
-                        let mut fact = Fact::new(scope, instance.ty, self.empty);
-                        fact.reference = Some(instance.id);
-                        fact
-                    }
-                    Expression::Group(child) => {
-                        push(&mut self.tasks, Task::Group(expr, child))?;
-                        push(&mut self.tasks, Task::Eval(child, scope, position))?;
-                        return Ok(());
-                    }
-                    Expression::Pair(left, right) => {
-                        // LIFO. Both fields see the same incoming scope. The
-                        // parent join supplies the endpoint of a pinned body.
-                        push(&mut self.tasks, Task::Pair(expr))?;
-                        push(
-                            &mut self.tasks,
-                            Task::Eval(right, scope, Position::Ordinary),
-                        )?;
-                        push(&mut self.tasks, Task::Eval(left, scope, Position::Ordinary))?;
-                        return Ok(());
-                    }
-                    Expression::Func(params, body) => {
-                        let mut inner = scope;
-                        let parameters = self.parameters(params, &mut inner)?;
-                        push(
-                            &mut self.tasks,
-                            Task::Func(expr, scope, parameters, position),
-                        )?;
-                        push(&mut self.tasks, Task::Eval(body, inner, Position::Ordinary))?;
-                        return Ok(());
-                    }
-                    Expression::Perform(name, arg) => {
-                        let id = self
-                            .tables
-                            .operations
-                            .as_ref()
-                            .ok_or(Problem::Unsupported)?
-                            .lookup(self.tx, name, self.span)?;
-                        push(&mut self.tasks, Task::Perform(expr, arg, id))?;
-                        push(&mut self.tasks, Task::Eval(arg, scope, Position::Ordinary))?;
-                        return Ok(());
-                    }
-                    Expression::Negate(_, child) => {
-                        // Negation adds no effect. Pass the pinned position through
-                        // just as for grouping, without replacing an effectful child.
-                        push(&mut self.tasks, Task::Arithmetic(expr))?;
-                        push(&mut self.tasks, Task::Eval(child, scope, position))?;
-                        return Ok(());
-                    }
-                    Expression::Infix(first, _) => {
-                        push(&mut self.tasks, Task::Arithmetic(expr))?;
-                        push(
-                            &mut self.tasks,
-                            Task::Eval(first, scope, Position::Ordinary),
-                        )?;
-                        return Ok(());
-                    }
-                    Expression::Apply(callee, args) => {
-                        push(&mut self.tasks, Task::Apply(expr, 0))?;
-                        push(
-                            &mut self.tasks,
-                            Task::Eval(args.get(0).unwrap(), scope, Position::Ordinary),
-                        )?;
-                        push(
-                            &mut self.tasks,
-                            Task::Eval(callee, scope, Position::Ordinary),
-                        )?;
-                        return Ok(());
-                    }
-                    Expression::Pipe(first, links) => {
-                        let start = self.reserve_pipes(links.len())?;
-                        push(
-                            &mut self.tasks,
-                            Task::Pipe {
-                                expr,
-                                index: 0,
-                                start,
-                                scope,
-                            },
-                        )?;
-                        push(
-                            &mut self.tasks,
-                            Task::Eval(first, scope, Position::Ordinary),
-                        )?;
-                        return Ok(());
-                    }
-                    Expression::Map(_) => {
-                        return self.eval_map(expr, scope, position);
-                    }
-                    Expression::Let(def, tail) => {
-                        return self.define(def, scope, Some((expr, tail)))
-                    }
+            Task::Eval(..) => unreachable!(),
+            Task::List {
+                expr,
+                index,
+                start,
+                prefix,
+            } => {
+                let Expression::List(elements, tail) = expr.kind() else {
+                    unreachable!()
                 };
-                // Only literals and resolved names finish here.
-                let mut atom = self.leaf(expr, fact, position)?;
-                atom.detail = Detail::Atom;
-                (expr, atom)
+                let n = elements.iter().len();
+                let child = elements.get(index).or(tail).unwrap();
+                let next =
+                    elements
+                        .get(index + 1)
+                        .or_else(|| if index + 1 == n { tail } else { None });
+                let first = self.fact(elements.get(0).unwrap());
+                let (ty, effect, nonexpansive) = if let Some((list, previous, value)) = prefix {
+                    let expected = if index == n { list } else { first.judgment.ty };
+                    let item = self.operand(child, expected)?;
+                    let end = if next.is_none() {
+                        expr.span().end
+                    } else {
+                        child.span().end
+                    };
+                    *self.span = expr.span().start..end;
+                    let joined =
+                        self.join(previous, item.effect, self.origin(self.span.clone()))?;
+                    let JoinSource::Join { index: join, .. } = joined.source() else {
+                        unreachable!()
+                    };
+                    self.tables.join_indices[start + index - 1] = join;
+                    (list, joined, value && item.nonexpansive())
+                } else {
+                    (
+                        self.tx.alloc(Shape::List(first.judgment.ty))?,
+                        first.effect,
+                        first.nonexpansive(),
+                    )
+                };
+                if let Some(next) = next {
+                    push(
+                        &mut self.tasks,
+                        Task::List {
+                            expr,
+                            index: index + 1,
+                            start,
+                            prefix: Some((ty, effect, nonexpansive)),
+                        },
+                    )?;
+                    push(
+                        &mut self.tasks,
+                        Task::Eval(next, first.scope, Position::Ordinary),
+                    )?;
+                    return Ok(());
+                }
+                let mut fact = Fact::new(first.scope, ty, effect);
+                fact.detail = Detail::List {
+                    start,
+                    nonexpansive,
+                };
+                (expr, fact)
+            }
+            Task::OptionSome(expr) => {
+                let Expression::OptionSome(child) = expr.kind() else {
+                    unreachable!()
+                };
+                let payload = self.fact(child);
+                *self.span = expr.span();
+                let mut fact = Fact::new(
+                    payload.scope,
+                    self.tx.alloc(Shape::Option(payload.judgment.ty))?,
+                    payload.effect,
+                );
+                if payload.nonexpansive() {
+                    fact.detail = Detail::NonexpansiveOption;
+                }
+                (expr, fact)
+            }
+            Task::Destructure(expr, marks) => {
+                let Expression::Destructure(pattern, rhs, tail) = expr.kind() else {
+                    unreachable!()
+                };
+                let scope = self.bind_pattern(pattern, self.fact(rhs), Some(marks))?;
+                push(&mut self.tasks, Task::Tail(expr))?;
+                push(&mut self.tasks, Task::Eval(tail, scope, Position::Ordinary))?;
+                return Ok(());
+            }
+            Task::Tail(expr) => {
+                let Expression::Destructure(_, rhs, tail) = expr.kind() else {
+                    unreachable!()
+                };
+                let value = self.fact(rhs);
+                let body = self.fact(tail);
+                *self.span = expr.span();
+                let effect = self.join(value.effect, body.effect, self.origin(expr.span()))?;
+                (expr, Fact::new(value.scope, body.judgment.ty, effect))
+            }
+            Task::Match(expr, index, prefix) => {
+                let Some(fact) = self.match_arm(expr, index, prefix)? else {
+                    return Ok(());
+                };
+                (expr, fact)
             }
             Task::Group(expr, child) => {
                 let child = self.fact(child);
@@ -860,13 +1046,7 @@ impl<'f> Checker<'_, 'f, '_> {
                         // Check the left operand before visiting even the first RHS.
                         let x = self.operand(first, ty)?;
                         let count = terms.iter().len();
-                        self.tx.charge(count)?;
-                        // Child expressions can append their own joins. Reserve the
-                        // complete index interval before descending into an RHS.
-                        let indices = &mut self.tables.infix;
-                        let start = indices.len();
-                        indices.try_reserve(count).map_err(|_| Error::Allocation)?;
-                        indices.resize(start + count, 0);
+                        let start = self.reserve_joins(count)?;
                         push(
                             &mut self.tasks,
                             Task::Infix {
@@ -904,7 +1084,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 let JoinSource::Join { index: join, .. } = effect.source() else {
                     unreachable!()
                 };
-                self.tables.infix[start + index] = join;
+                self.tables.join_indices[start + index] = join;
                 if let Some((_, next)) = terms.get(index + 1) {
                     push(
                         &mut self.tasks,
@@ -926,7 +1106,18 @@ impl<'f> Checker<'_, 'f, '_> {
                 fact.detail = Detail::Infix(start);
                 (expr, fact)
             }
-            Task::Map { .. } => unreachable!(),
+            Task::Map {
+                expr,
+                index,
+                start,
+                scope,
+                ty,
+                effect,
+                nonexpansive,
+            } => match self.step_map(expr, index, start, scope, ty.zip(effect), nonexpansive)? {
+                Some(result) => result,
+                None => return Ok(()),
+            },
             Task::Apply(expr, index) => {
                 let Expression::Apply(callee, args) = expr.kind() else {
                     unreachable!()
@@ -958,23 +1149,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 start,
                 scope,
             } => {
-                let Expression::Pipe(_, links) = expr.kind() else {
-                    unreachable!()
-                };
-                let (_, stage) = links.get(index).expect("pipeline stage");
-                push(
-                    &mut self.tasks,
-                    Task::PipeInvoke {
-                        expr,
-                        index,
-                        start,
-                        scope,
-                    },
-                )?;
-                push(
-                    &mut self.tasks,
-                    Task::Eval(stage, scope, Position::Ordinary),
-                )?;
+                self.step_pipe(expr, index, start, scope)?;
                 return Ok(());
             }
             Task::PipeInvoke {
@@ -982,53 +1157,17 @@ impl<'f> Checker<'_, 'f, '_> {
                 index,
                 start,
                 scope,
-            } => {
-                let Expression::Pipe(first, links) = expr.kind() else {
-                    unreachable!()
-                };
-                let (_, stage_expr) = links.get(index).expect("pipeline stage");
-                let stage = self.fact(stage_expr);
-                let input = if index == 0 {
-                    self.fact(first)
-                } else {
-                    let prior = self.tables.pipes[start + index - 1] as usize;
-                    let application = &self.tables.stages[prior];
-                    Fact::new(scope, application.result.ty, application.effect)
-                };
-                let result = self.pipe_stage(expr, stage_expr, input, stage, index, start)?;
-                if index + 1 < links.len() {
-                    push(
-                        &mut self.tasks,
-                        Task::Pipe {
-                            expr,
-                            index: index + 1,
-                            start,
-                            scope,
-                        },
-                    )?;
-                    return Ok(());
-                }
-                let mut fact = result;
-                fact.detail = Detail::Pipe(start);
-                (expr, fact)
-            }
+            } => match self.step_pipe_invoke(expr, index, start, scope)? {
+                Some(result) => result,
+                None => return Ok(()),
+            },
         };
         self.tables.facts[expr.index()] = Some(fact);
         Ok(())
     }
 
-    // Nested operands may record their own joins. Reserve this expression's
-    // complete value interval before descending into a map literal.
-    fn reserve_map_joins(&mut self, count: usize) -> Result<usize> {
-        self.tx.charge(count)?;
-        let indices = &mut self.tables.map_joins;
-        let start = indices.len();
-        indices.try_reserve(count).map_err(|_| Error::Allocation)?;
-        indices.resize(start + count, 0);
-        Ok(start)
-    }
-
-    fn eval_map(&mut self, expr: Expr<'f>, scope: Scope, position: Position) -> Result<()> {
+    #[inline(never)]
+    fn start_map(&mut self, expr: Expr<'f>, scope: Scope, position: Position) -> Result<()> {
         let Expression::Map(entries) = expr.kind() else {
             unreachable!()
         };
@@ -1064,25 +1203,47 @@ impl<'f> Checker<'_, 'f, '_> {
         Ok(())
     }
 
-    fn step_map(&mut self, task: Task<'f>) -> Result<()> {
-        let Task::Map {
-            expr,
-            index,
-            start,
-            scope,
-            ty,
-            effect,
-            nonexpansive,
-        } = task
-        else {
-            unreachable!()
-        };
+    #[inline(never)]
+    fn start_pipe(
+        &mut self,
+        expr: Expr<'f>,
+        scope: Scope,
+        first: Expr<'f>,
+        count: usize,
+    ) -> Result<()> {
+        let start = self.reserve_pipes(count)?;
+        push(
+            &mut self.tasks,
+            Task::Pipe {
+                expr,
+                index: 0,
+                start,
+                scope,
+            },
+        )?;
+        push(
+            &mut self.tasks,
+            Task::Eval(first, scope, Position::Ordinary),
+        )?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn step_map(
+        &mut self,
+        expr: Expr<'f>,
+        index: usize,
+        start: usize,
+        scope: Scope,
+        accumulator: Option<(Ty, JoinOperand)>,
+        nonexpansive: bool,
+    ) -> Result<Option<(Expr<'f>, Fact)>> {
         let Expression::Map(entries) = expr.kind() else {
             unreachable!()
         };
         let entry = entries.get(index).expect("map entry");
         let value = self.fact(entry.value);
-        let (ty, effect, nonexpansive) = if let (Some(ty), Some(previous)) = (ty, effect) {
+        let (ty, effect, nonexpansive) = if let Some((ty, previous)) = accumulator {
             *self.span = entry.value.span();
             self.tx
                 .unify(ty, value.judgment.ty, self.origin(entry.value.span()))?;
@@ -1118,7 +1279,7 @@ impl<'f> Checker<'_, 'f, '_> {
                 &mut self.tasks,
                 Task::Eval(next.value, scope, Position::Ordinary),
             )?;
-            return Ok(());
+            return Ok(None);
         }
         let map = self.tx.alloc(Shape::Map(ty))?;
         let mut fact = Fact::new(scope, map, effect);
@@ -1127,8 +1288,95 @@ impl<'f> Checker<'_, 'f, '_> {
             nonexpansive,
         };
         *self.span = expr.span();
-        self.tables.facts[expr.index()] = Some(fact);
+        Ok(Some((expr, fact)))
+    }
+
+    #[inline(never)]
+    fn step_pipe(
+        &mut self,
+        expr: Expr<'f>,
+        index: usize,
+        start: usize,
+        scope: Scope,
+    ) -> Result<()> {
+        let Expression::Pipe(_, links) = expr.kind() else {
+            unreachable!()
+        };
+        let (_, stage) = links.get(index).expect("pipeline stage");
+        push(
+            &mut self.tasks,
+            Task::PipeInvoke {
+                expr,
+                index,
+                start,
+                scope,
+            },
+        )?;
+        push(
+            &mut self.tasks,
+            Task::Eval(stage, scope, Position::Ordinary),
+        )?;
         Ok(())
+    }
+
+    #[inline(never)]
+    fn step_pipe_invoke(
+        &mut self,
+        expr: Expr<'f>,
+        index: usize,
+        start: usize,
+        scope: Scope,
+    ) -> Result<Option<(Expr<'f>, Fact)>> {
+        let Expression::Pipe(first, links) = expr.kind() else {
+            unreachable!()
+        };
+        let (_, stage_expr) = links.get(index).expect("pipeline stage");
+        let stage = self.fact(stage_expr);
+        let input = if index == 0 {
+            self.fact(first)
+        } else {
+            let prior = self.tables.pipes[start + index - 1] as usize;
+            let application = &self.tables.stages[prior];
+            Fact::new(scope, application.result.ty, application.effect)
+        };
+        let result = self.pipe_stage(expr, stage_expr, input, stage, index, start)?;
+        if index + 1 < links.len() {
+            push(
+                &mut self.tasks,
+                Task::Pipe {
+                    expr,
+                    index: index + 1,
+                    start,
+                    scope,
+                },
+            )?;
+            return Ok(None);
+        }
+        let mut fact = result;
+        fact.detail = Detail::Pipe(start);
+        Ok(Some((expr, fact)))
+    }
+
+    // Nested operands may record their own joins. Reserve this expression's
+    // complete value interval before descending into a map literal.
+    fn reserve_map_joins(&mut self, count: usize) -> Result<usize> {
+        self.tx.charge(count)?;
+        let indices = &mut self.tables.map_joins;
+        let start = indices.len();
+        indices.try_reserve(count).map_err(|_| Error::Allocation)?;
+        indices.resize(start + count, 0);
+        Ok(start)
+    }
+
+    // Nested operands may record their own joins. Reserve the complete
+    // interval first, even when some physical rows will be reused.
+    fn reserve_joins(&mut self, count: usize) -> Result<usize> {
+        self.tx.charge(count)?;
+        let indices = &mut self.tables.join_indices;
+        let start = indices.len();
+        indices.try_reserve(count).map_err(|_| Error::Allocation)?;
+        indices.resize(start + count, 0);
+        Ok(start)
     }
 
     fn operand(&mut self, expr: Expr<'_>, ty: Ty) -> Result<Fact> {

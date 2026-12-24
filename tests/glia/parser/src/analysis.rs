@@ -2,9 +2,9 @@
 //! supplies source bytes, including for rejected programs.
 use glia_frontend::{
     analysis::{
-        analyze, analyze_with_ordinary, analyze_with_planning, analyze_with_prelude,
-        analyze_with_prelude_and_planning, analyze_with_projections, analyze_with_retention,
-        Analysis, Failure, PipeOperand, Prelude, Retention,
+        analyze, analyze_with_ordinary, analyze_with_pinned, analyze_with_planning,
+        analyze_with_prelude, analyze_with_prelude_and_planning, analyze_with_projections,
+        analyze_with_retention, Analysis, Failure, PipeOperand, Prelude, Retention,
     },
     types::{Graph, Planning, RowExpr, SchemeStats, Shape, Ty},
     Expression,
@@ -12,6 +12,8 @@ use glia_frontend::{
 
 #[path = "../../../../glia/frontend/tests/fixtures/arithmetic_checks.rs"]
 mod arithmetic_checks;
+#[path = "../../../../glia/frontend/tests/fixtures/collections_checks.rs"]
+mod collections_checks;
 #[path = "../../../../glia/frontend/tests/fixtures/merged_call.rs"]
 mod merged_call;
 #[path = "../../../../glia/frontend/tests/fixtures/operations.rs"]
@@ -57,7 +59,26 @@ pub fn run(src: &str, mode: u8) -> Sample {
         } else {
             Retention::Conservative
         };
-        if let Some(key) = name.strip_prefix("ordinary-") {
+        if let Some(key) = name.strip_prefix("pinned-") {
+            let (profile, id) = key.split_once('-').unwrap();
+            assert!(matches!(profile, "S" | "N"));
+            assert!(!id.is_empty());
+            let declarations = collections_checks::declarations();
+            let pinned = if profile == "S" {
+                &declarations[..]
+            } else {
+                &[]
+            };
+            analyze_with_pinned(
+                command,
+                1,
+                Some(prelude),
+                pinned,
+                &mut work,
+                planning,
+                retention,
+            )
+        } else if let Some(key) = name.strip_prefix("ordinary-") {
             let (items, n) = ordinary_checks::inventory(key.trim_end());
             analyze_with_ordinary(
                 command,
@@ -123,6 +144,30 @@ pub fn run(src: &str, mode: u8) -> Sample {
                     );
                     "checked"
                 }
+                Some("map") => {
+                    let graph = analysis.graph();
+                    let table = analysis
+                        .definitions()
+                        .find(|(d, _)| d.binder.value.as_deref() == Some("table"))
+                        .unwrap()
+                        .0
+                        .body;
+                    let Expression::Map(entries) = table.kind() else {
+                        panic!()
+                    };
+                    assert_eq!(entries.len(), 2);
+                    let mut items = analysis.map(table).unwrap();
+                    let first = items.next().unwrap();
+                    let second = items.next().unwrap();
+                    assert!(items.next().is_none());
+                    assert_eq!(first.key_text.as_bytes(), &[0xc3, 0xa9]);
+                    assert_eq!(second.key_text.as_bytes(), &[0x65, 0xcc, 0x81]);
+                    assert_eq!(
+                        graph.resolve(first.judgment.ty, &mut work).unwrap().1,
+                        Shape::I32
+                    );
+                    "checked"
+                }
                 Some("pipe") => {
                     let graph = analysis.graph();
                     let run = analysis
@@ -156,27 +201,62 @@ pub fn run(src: &str, mode: u8) -> Sample {
                     );
                     "checked"
                 }
-                Some("map") => {
+                Some("lists") => {
                     let graph = analysis.graph();
-                    let table = analysis
-                        .definitions()
-                        .find(|(d, _)| d.binder.value.as_deref() == Some("table"))
-                        .unwrap()
-                        .0
-                        .body;
-                    let Expression::Map(entries) = table.kind() else {
+                    let mut defs = analysis.definitions();
+                    let (links, binding) = defs.next().unwrap();
+                    let ty = graph.initializer(binding.id).unwrap().0.ty;
+                    let (input, output) = pure_arrow(graph, ty, &mut work);
+                    let Shape::List(element) = graph.resolve(output, &mut work).unwrap().1 else {
                         panic!()
                     };
-                    assert_eq!(entries.len(), 2);
-                    let mut items = analysis.map(table).unwrap();
-                    let first = items.next().unwrap();
-                    let second = items.next().unwrap();
-                    assert!(items.next().is_none());
-                    assert_eq!(first.key_text.as_bytes(), &[0xc3, 0xa9]);
-                    assert_eq!(second.key_text.as_bytes(), &[0x65, 0xcc, 0x81]);
+                    assert_eq!(graph.resolve(input, &mut work).unwrap().1, Shape::String);
+                    assert_eq!(graph.resolve(element, &mut work).unwrap().1, Shape::String);
+                    let Expression::If(_, home, _) = links.body.kind() else {
+                        panic!()
+                    };
+                    let mut items = analysis.list(home).unwrap();
+                    assert_eq!(items.len(), 5);
                     assert_eq!(
-                        graph.resolve(first.judgment.ty, &mut work).unwrap().1,
-                        Shape::I32
+                        Some(items.next_back().unwrap().prefix),
+                        analysis.effect(home)
+                    );
+                    let prepend = defs.next().unwrap().0;
+                    let tail = analysis.list(prepend.body).unwrap().next_back().unwrap();
+                    assert!(tail.is_tail);
+                    assert_eq!(Some(tail.prefix), analysis.effect(prepend.body));
+                    let first = defs.next().unwrap().0;
+                    let Expression::Match(subject, arms) = first.body.kind() else {
+                        panic!()
+                    };
+                    let (case, _) = arms.iter().next_back().unwrap();
+                    let glia_frontend::PatternKind::Cons(_, tail) = case.kind() else {
+                        panic!()
+                    };
+                    assert_eq!(
+                        analysis.pattern(tail).unwrap().ty,
+                        analysis.fact(subject).unwrap().judgment.ty
+                    );
+                    "checked"
+                }
+                Some("bump") => {
+                    let graph = analysis.graph();
+                    let (bump, binding) = analysis.definitions().next().unwrap();
+                    let ty = graph.initializer(binding.id).unwrap().0.ty;
+                    let (input, output) = pure_arrow(graph, ty, &mut work);
+                    for t in [input, output] {
+                        let Shape::Option(child) = graph.resolve(t, &mut work).unwrap().1 else {
+                            panic!()
+                        };
+                        assert_eq!(graph.resolve(child, &mut work).unwrap().1, Shape::I32);
+                    }
+                    let Expression::Match(_, arms) = bump.body.kind() else {
+                        panic!()
+                    };
+                    let (last, _) = arms.iter().next_back().unwrap();
+                    assert_eq!(
+                        analysis.pattern(last).unwrap().arm_effect,
+                        analysis.effect(bump.body)
                     );
                     "checked"
                 }
@@ -197,6 +277,10 @@ pub fn run(src: &str, mode: u8) -> Sample {
                         expr = next;
                     }
                     assert!(matches!(expr.kind(), Expression::Integer(0)));
+                    "checked"
+                }
+                Some(name) if name.starts_with("pinned-") => {
+                    collections_checks::success(&analysis, name.starts_with("pinned-S-"));
                     "checked"
                 }
                 Some(name) if name.starts_with("ordinary-") => {
@@ -233,6 +317,9 @@ pub fn run(src: &str, mode: u8) -> Sample {
             }
             stats = Some(planning);
             verdict
+        }
+        Err(failure) if case.is_some_and(|s| s.starts_with("pinned-")) => {
+            collections_checks::rejection(&failure)
         }
         Err(failure) if case.is_some_and(|s| s.starts_with("ordinary-")) => {
             ordinary_checks::rejection(&failure)
@@ -273,6 +360,15 @@ pub fn run(src: &str, mode: u8) -> Sample {
                 assert_eq!(proof.required.source, 1);
                 assert_eq!(&cmd[proof.required.span.clone()], "perform Test::left ()");
                 assert_eq!(&cmd[proof.pin().unwrap().origin.span.clone()], "!pure");
+                "conflict"
+            }
+            Failure::NonExhaustive(_) => "incomplete",
+            Failure::Parse { .. } if case == Some("index") => "index",
+            Failure::Parse { .. } if case == Some("refutable") => "refutable",
+            Failure::Conflict(c) if case == Some("arm") => {
+                let cmd = src.rsplit_once('\0').unwrap().1;
+                assert_eq!(&cmd[c.required.span.clone()], "perform emit 7");
+                assert_eq!(&cmd[c.pin().unwrap().origin.span.clone()], "!pure");
                 "conflict"
             }
             Failure::Unresolved(_) => "unresolved",
