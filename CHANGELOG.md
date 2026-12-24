@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Keep pull request Rust caches restore-only while branch pushes and release
+  qualification continue saving shared base-branch caches
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
 - Add an internal user Terminal path for local components and accepted
   compiler output. Reject competing program grants and retain the selected
   Executor's limits. Stop before dispatch if the compiler observed an
