@@ -182,19 +182,27 @@ impl Host {
         self.scope.observe(packet).await
     }
 
-    fn grant(&self) -> (Topic, Rc<Revoker>) {
+    fn topic(&self) -> &DatagramTopic {
         match &self.topic {
-            Owner::Controlled(topic) => topic.combined(),
+            Owner::Controlled(topic) => topic,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Owner::Multicast(link) => link.topic().combined(),
+            Owner::Multicast(link) => link.topic(),
         }
     }
 
-    fn sink(&self) -> (candidate_sink::Client, Rc<Sink>) {
-        let sink = Rc::new(Sink {
+    fn grant(&self) -> (Topic, Rc<Revoker>) {
+        self.topic().combined()
+    }
+
+    fn native_sink(&self) -> Rc<Sink> {
+        Rc::new(Sink {
             scope: Rc::downgrade(&self.scope),
             revoked: Cell::new(false),
-        });
+        })
+    }
+
+    fn sink(&self) -> (candidate_sink::Client, Rc<Sink>) {
+        let sink = self.native_sink();
         let policy = MethodProfile::new()
             .allow_method(candidate_sink::Client::submit_request)
             .unwrap()
