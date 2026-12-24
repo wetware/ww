@@ -11,8 +11,8 @@ qualification gaps. It is a tracked resumption artifact; the workspace-local
 - Tested PR revision: `6b6c1bdf` on
   `lthibault/chiang-mai---executor-ownership`.
 - Initial audit revision: `9a37c97c` on the same branch.
-- Current synchronized base: `116af2ef` (`origin/master`, PR #1290).
-- Pre-audit synchronized head: `58c3cb77`. This audit update follows that
+- Current synchronized base: `c92e7faf` (`origin/master`, PR #1242).
+- Pre-audit synchronized head: `7c902f0c`. This audit update follows that
   head; resolve the final audit revision with `git rev-parse HEAD`.
 - PR: https://github.com/wetware/ww/pull/1282
 
@@ -132,13 +132,14 @@ unchanged.
   passed.
 - `cargo fmt --all -- --check` and `git diff --check`: passed.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
-- Hosted Fast CI for audit revision `9a37c97c` and synchronized head
-  `3ceb5161` completed successfully. All required checks passed, including
-  Check formatting, Clippy, Fast Rust tests, WASI P3 component tests,
-  lockfiles, architecture map, changelog, fuzz corpus and standalone standard
-  library. The WASI P3 job includes the isolated-Kubo Runtime and stock-PID0
-  owner-policy steps. The final synchronized head must also be green and
-  mergeable before merge; record its final conclusion in PR #1282 and #926.
+- Hosted Fast CI for audit revision `9a37c97c`, synchronized head
+  `3ceb5161` and synchronized head `8b5ad428` completed successfully. All
+  required checks passed, including Check formatting, Clippy, Fast Rust tests,
+  WASI P3 component tests, lockfiles, architecture map, changelog, fuzz
+  corpus and standalone standard library. The WASI P3 job includes the
+  isolated-Kubo Runtime and stock-PID0 owner-policy steps. The final
+  synchronized head must also be green and mergeable before merge; record its
+  final conclusion in PR #1282 and #926.
 
 Not validated locally: the full `tests/test_owner_policy.py` stock-PID0 and
 disposable-Kubo workflow, `make remote-executor-probes`, the ignored two-peer
