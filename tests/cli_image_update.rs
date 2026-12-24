@@ -274,9 +274,13 @@ async fn run(
         });
     }
     command.kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(90), command.output())
+    let limit = std::time::Duration::from_secs(90);
+    let output = tokio::time::timeout(limit, command.output())
         .await
-        .expect("bounded release command")
+        .unwrap_or_else(|_| {
+            let args = command.as_std().get_args().collect::<Vec<_>>();
+            panic!("release command timed out after {limit:?}: ww {args:?}");
+        })
         .unwrap();
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
