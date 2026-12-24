@@ -1,0 +1,12 @@
+let change old =
+  let _ = perform Fixture::call 1 in
+  match old {
+    case None -> Some 1
+    case Some _ -> None
+  }
+let main () =
+  let inserted = Map::update "missing" change {} in
+  let removed = Map::update "present" change {"present": 1} in
+  let _ = Map::get "missing" inserted in
+  let _ = Map::get "present" removed in
+  ()

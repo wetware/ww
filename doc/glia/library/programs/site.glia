@@ -1,0 +1,5 @@
+let links path =
+  if path == "/" then ["/about", "/docs", "/contact", "/about", "/docs"]
+  else if path == "/about" then ["/docs", "/"]
+  else if path == "/docs" then ["/contact"]
+  else []

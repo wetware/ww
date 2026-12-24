@@ -1,0 +1,1 @@
+let urls = paths | List::map address | List::reverse

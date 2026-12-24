@@ -1,0 +1,5 @@
+let table = {"docs": 1, "about": 2}
+let main () =
+  let _ = Map::get "docs" table in
+  let _ = Map::get "missing" table in
+  ()

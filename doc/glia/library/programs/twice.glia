@@ -1,0 +1,3 @@
+let twice f x = f (f x)
+let add_one n = n + 1
+let answer = twice add_one 5

@@ -1,0 +1,4 @@
+let consume output input =
+  let lines = Text::lines input in
+  let _ = lines | Stream::take 1 | Stream::each (IO::println output) in
+  lines | Stream::each (IO::println output)

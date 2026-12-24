@@ -1,0 +1,6 @@
+let visit n =
+  let _ = perform Fixture::call n in
+  n
+let main () =
+  let _ = List::map visit [] in
+  ()

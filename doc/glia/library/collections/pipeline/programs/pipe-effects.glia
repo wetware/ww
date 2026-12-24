@@ -1,0 +1,9 @@
+let main () =
+  let result =
+    (let _ = perform IO::write_string "I" in 10)
+      | (let _ = perform IO::write_string "A" in
+         func x -> let _ = perform IO::write_string "a" in x + 1)
+      | (let _ = perform IO::write_string "B" in
+         func x -> let _ = perform IO::write_string "b" in x * 2)
+  in
+  Option::fold () (func b -> perform IO::write_byte b) (Byte::of_i32 result)

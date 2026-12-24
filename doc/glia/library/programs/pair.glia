@@ -1,0 +1,2 @@
+let project p = (Pair::first p, Pair::second p)
+let answer = project (1, ())

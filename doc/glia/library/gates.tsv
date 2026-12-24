@@ -1,0 +1,34 @@
+id	priority	stage	requires	boundary	review
+base	1	0	-	Existing declarations, explicit byte I/O and literal output · preserve ABI v2	#866 checker and lowering
+locals	1	1	base	Immutable local strings, exact UTF-8, strict initializer once · quoted shell retention in parallel	#866, #871 shell
+branch	1	2	base	bool, i32 comparisons, byte-exact string equality and expression if · one dynamic arm	#866 checker and lowering
+calls	1	2	locals	Bound sparse specialization before widening unary parameter and result types · qualify representation	#866, #869
+format	1	3	calls	Build complete string before output · string holes first, decimal rendering separately	#866 checker and lowering, #1101
+pipe	1	3	base	Input before stage construction before invocation · preserve failure order and restriction	#1135
+handles	1	3	base	Explicit program destinations · grant selected per session	#1101, #867, #871
+option	2	4	branch	Constructors and exhaustive match · preserve eager Option::fold and latent effects	#866 checker, #870
+callbacks	2	4	calls	Grouped calls and typed closed callbacks before retained partial applications	#869, #870
+list	2	4	option,callbacks	Immutable cons, patterns, strict traversal · recursion or qualified traversal support for source algorithms	#869, #870, #1101
+map	2	5	option,callbacks	Resident persistent string-keyed get, insert, remove, update, deterministic folds	#869, #870, #1101
+products	2	6	callbacks	Executable heterogeneous pairs and irrefutable patterns · separate design for n-ary tuples	#866 checker, #869, #870
+rec	2	6	branch,callbacks	Explicit recursion, recursive effects, bounded tail execution	#866 checker, #869, #870
+frontier	2	6	entries,rec,pipe,partial	First complete local crawler with nested pairs and string keys	#1101
+binary	3	parallel	base	Single buffered reader, chunks, typed completion and bounded output construction	#1012, #1006
+cursor	3	parallel	binary,callbacks	Advancing shared view with bounded demand, deferred effects and explicit endpoints	#1136, #1138
+lines	3	parallel	cursor	Incremental strict UTF-8 and candidate records · qualify recovery before publishing	#1137
+result	4	7	option	Exhaustive Result and attempt over closed typed failures · forward residual effects	#866 checker, #870
+web	4	7	result,list,format,pipe,partial	Offline URL and HTML processing · no network dependency	#1101 candidates
+http	4	7	web,binary	Client-enforced scope, status, redirects, byte limits and cancellation	HTTP provider, #1072
+shared	5	parallel	map,result,callbacks	IPLD-backed reads, independent retention, fallible materialization and pure resident access	#698 research
+retry	5	8	frontier	Pure attempt fencing and stale-reply suppression before channels	#1072 probe
+worker	5	8	retry,cursor	Bounded channels, acknowledgements, explicit local Executor before remote peer	#1072, #873
+distributed	5	8	worker,http,shared	Only a deployment that also publishes a shared manifest needs all three	#1072 follow-on
+entries	2	6	list,map,products	Enumerate in profile order · explicit sort only on request	#1101
+report	3	parallel	lines,handles,partial,pipe,format	Explicit program streams and output completion · conversions and checked counts	#1101
+unique	3	parallel	report,map	Bound resident distinct keys by count and bytes	#1101
+parser	2	7	result,products,format	String split to optional pair then mandatory parse result	#870
+config-map	3	7	parser,lines,map,list,pipe	Parse runtime records and build an immutable configuration	#870
+signatures	1	3	calls	A declared signature shares a phrase with its definition · rejection keeps the previous binding	#866 checker, #871
+reverse-byte	1	parallel	base	Lower the existing Byte::to_i32 declaration after resolved identity checks	#866
+partial	2	4	callbacks	Retain typed prefixes, captured values and latent effects across applications	#869, #870
+fold-result	2	4	callbacks	Generalize fold results beyond unit and qualify typed callbacks	#869, #870

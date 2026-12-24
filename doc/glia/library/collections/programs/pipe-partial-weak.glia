@@ -1,0 +1,5 @@
+let make x = func y -> x
+let main () =
+  let f = 1 | make in
+  let _ = f true in
+  f ()

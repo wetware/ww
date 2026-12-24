@@ -1,0 +1,5 @@
+let setting line =
+  match String::split_once "=" line {
+    case Some (key, value) -> if key == "" then Error "empty key" else Ok (key, value)
+    case None -> Error "missing ="
+  }
