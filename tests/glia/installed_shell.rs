@@ -336,21 +336,6 @@ impl Session {
     }
 }
 
-fn syntax_error(
-    revision: u32,
-    source: &str,
-    message: &str,
-    column: usize,
-    carets: &str,
-    help: &str,
-) -> String {
-    format!(
-        "error: {message}\n  --> source revision {revision}, line 1, column {column}\n   |\n 1 | {source}\n   | {}{}\n  = help: {help}\n",
-        " ".repeat(column - 1),
-        carets
-    )
-}
-
 fn unbound(revision: u32, source: &str, column: usize, carets: &str) -> String {
     format!(
         "error: this name is not defined in this scope\n  --> source revision {revision}, line 1, column {column}\n   |\n 1 | {source}\n   | {}{}\n  = help: Check the spelling, or define the name before using it.\n",
@@ -510,20 +495,13 @@ fn diagnostic_presentation(running: &Running) -> Result<()> {
     use unicode_width::UnicodeWidthStr;
 
     let mut syntax = Session::open("diagnostic-syntax", running, true)?;
-    syntax.phrase(
-        "1 + )",
-        &syntax_error(
-            1,
-            "1 + )",
-            "expected `let` to start a definition, but found \"1\"",
-            1,
-            "^",
-            "Add or correct the syntax at the marked location.",
-        ),
-    )?;
+    syntax.send(b"1 + )\r")?;
+    syntax.expect("bytes 4..5: 1:5: expected an operand")?;
+    syntax.expect("found \")\"\r\n")?;
+    syntax.expect(PROMPT)?;
     syntax.phrase("\x7f2", "- : i32 = 3")?;
     syntax.close()?;
-    eprintln!("syntax diagnostic stayed editable and corrected to 3");
+    eprintln!("shell-owned syntax admission failure stayed editable and corrected to 3");
 
     let mut color = Session::open_color("diagnostic-color", running, true, 80)?;
     color.send(b"x\r")?;
@@ -536,7 +514,7 @@ fn diagnostic_presentation(running: &Running) -> Result<()> {
     color.close()?;
     eprintln!("diagnostic styling, resets and NO_COLOR plain output passed");
 
-    let wide_source = "let s = \"\u{202e}\u{feff}界😀e\u{301}\"\t+ )";
+    let wide_source = "let s = \"\u{202e}\u{feff}界😀e\u{301}\"\t+ missing";
     let mut wide = Session::open("diagnostic-unicode", running, true)?;
     let raw = send_and_capture_diagnostic(&mut wide, wide_source)?;
     let raw_text = String::from_utf8_lossy(&raw);
@@ -556,7 +534,7 @@ fn diagnostic_presentation(running: &Running) -> Result<()> {
         .context("missing marker row")?;
     let source_body = source_line.strip_prefix(" 1 | ").unwrap();
     let marker_body = marker_line.strip_prefix("   | ").unwrap();
-    let close = source_body.find(')').context("missing error site")?;
+    let close = source_body.find("missing").context("missing error site")?;
     let marker = marker_body.find('^').context("missing marker")?;
     ensure!(
         UnicodeWidthStr::width(&source_body[..close])
@@ -565,7 +543,7 @@ fn diagnostic_presentation(running: &Running) -> Result<()> {
     );
     ensure!(!source_body.contains('\t'), "raw tab reached terminal");
     ensure!(
-        source_body.contains("\"\\u{202e}\\u{feff}界😀e\u{301}\" + )"),
+        source_body.contains("\"\\u{202e}\\u{feff}界😀e\u{301}\" + missing"),
         "unexpected Unicode source excerpt: {source_body:?}"
     );
     ensure!(
@@ -579,7 +557,7 @@ fn diagnostic_presentation(running: &Running) -> Result<()> {
     wide.discard()?;
     wide.close()?;
 
-    let narrow_source = "let s = \"界😀e\u{301}\u{202e}\u{feff}\"\t+ )";
+    let narrow_source = "let s = \"\u{202e}\u{feff}界😀e\u{301}\"\t+ missing";
     let mut narrow = Session::open_with("diagnostic-narrow", running, true, 16)?;
     let raw = send_and_capture_diagnostic(&mut narrow, narrow_source)?;
     let raw_text = String::from_utf8_lossy(&raw);
