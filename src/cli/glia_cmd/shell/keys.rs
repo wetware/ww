@@ -22,6 +22,8 @@ pub(super) enum Key {
     Clear,
     Older,
     Newer,
+    Search,
+    Escape,
 }
 
 #[derive(Default)]
@@ -29,6 +31,7 @@ pub(super) struct Keys {
     queue: VecDeque<Key>,
     bytes: usize,
     escape: Vec<u8>,
+    escape_emitted: bool,
     paste: Option<Vec<u8>>,
     partial: Vec<u8>,
     reliable: bool,
@@ -76,6 +79,19 @@ impl Keys {
         Some(key)
     }
 
+    pub(super) fn lone_escape(&self) -> bool {
+        self.escape.as_slice() == [27]
+    }
+
+    pub(super) fn flush_escape(&mut self) -> Result<()> {
+        if self.lone_escape() && !self.escape_emitted {
+            self.emit(Key::Escape)?;
+            // Keep the pending ESC so a delayed CSI or paste opener still decodes.
+            self.escape_emitted = true;
+        }
+        Ok(())
+    }
+
     // One read may span part of a UTF-8 scalar, an escape or a paste. Only
     // complete edits enter the queue. Interrupt bypasses a stalled writer.
     pub(super) fn feed(&mut self, bytes: &[u8]) -> Result<usize> {
@@ -101,44 +117,59 @@ impl Keys {
                 self.bytes = 0;
                 self.partial.clear();
                 self.escape.clear();
+                self.escape_emitted = false;
                 continue;
             }
             if !self.escape.is_empty() {
                 // A lone Escape must never consume the next paste opener.
                 if b == 27 {
+                    // A new Escape starts a fresh pending prefix, even if an
+                    // earlier lone Escape was already emitted after timeout.
+                    self.escape_emitted = false;
                     self.escape.truncate(1);
                     continue;
                 }
-                ensure!(self.escape.len() < 32, "invalid terminal escape");
-                self.escape.push(b);
-                if self.escape == b"\x1b[" || self.escape == b"\x1bO" {
+                if self.escape.as_slice() == [27] && b != b'[' && b != b'O' {
+                    let emitted = self.escape_emitted;
+                    self.escape.clear();
+                    self.escape_emitted = false;
+                    if !emitted {
+                        self.emit(Key::Escape)?;
+                    }
+                    // Process the following byte normally instead of dropping it.
+                } else {
+                    ensure!(self.escape.len() < 32, "invalid terminal escape");
+                    self.escape.push(b);
+                    if self.escape == b"\x1b[" || self.escape == b"\x1bO" {
+                        continue;
+                    }
+                    if (0x40..=0x7e).contains(&b) || self.escape.len() == 2 {
+                        let key = match self.escape.as_slice() {
+                            b"\x1b[200~" => {
+                                self.paste = Some(Vec::new());
+                                None
+                            }
+                            b"\x1b[?2004;1$y" | b"\x1b[?2004;3$y" => {
+                                self.reliable = true;
+                                None
+                            }
+                            b"\x1b[A" | b"\x1bOA" => Some(Key::Older),
+                            b"\x1b[B" | b"\x1bOB" => Some(Key::Newer),
+                            b"\x1b[C" | b"\x1bOC" => Some(Key::Right),
+                            b"\x1b[D" | b"\x1bOD" => Some(Key::Left),
+                            b"\x1b[H" | b"\x1bOH" => Some(Key::Home),
+                            b"\x1b[F" | b"\x1bOF" => Some(Key::End),
+                            b"\x1b[3~" => Some(Key::Delete),
+                            _ => None,
+                        };
+                        self.escape.clear();
+                        self.escape_emitted = false;
+                        if let Some(key) = key {
+                            self.emit(key)?;
+                        }
+                    }
                     continue;
                 }
-                if (0x40..=0x7e).contains(&b) || self.escape.len() == 2 {
-                    let key = match self.escape.as_slice() {
-                        b"\x1b[200~" => {
-                            self.paste = Some(Vec::new());
-                            None
-                        }
-                        b"\x1b[?2004;1$y" | b"\x1b[?2004;3$y" => {
-                            self.reliable = true;
-                            None
-                        }
-                        b"\x1b[A" | b"\x1bOA" => Some(Key::Older),
-                        b"\x1b[B" | b"\x1bOB" => Some(Key::Newer),
-                        b"\x1b[C" | b"\x1bOC" => Some(Key::Right),
-                        b"\x1b[D" | b"\x1bOD" => Some(Key::Left),
-                        b"\x1b[H" | b"\x1bOH" => Some(Key::Home),
-                        b"\x1b[F" | b"\x1bOF" => Some(Key::End),
-                        b"\x1b[3~" => Some(Key::Delete),
-                        _ => None,
-                    };
-                    self.escape.clear();
-                    if let Some(key) = key {
-                        self.emit(key)?;
-                    }
-                }
-                continue;
             }
             if b >= 32 && b != 127 {
                 self.partial.push(b);
@@ -181,6 +212,7 @@ impl Keys {
                 13 if self.reliable => Key::Enter,
                 13 => Key::Newline,
                 8 | 127 => Key::Backspace,
+                18 => Key::Search,
                 21 => Key::Clear,
                 9 => Key::Insert("\t".into()),
                 26 | 28 => bail!("shell terminated"),
@@ -233,5 +265,61 @@ mod tests {
         assert_eq!(k.pop(), Some(Key::Newline));
         assert_eq!(k.pop(), Some(Key::Older));
         assert_eq!(k.pop(), Some(Key::Submit));
+    }
+
+    #[test]
+    fn search_lone_escape_and_arrow_sequences_decode_without_losing_input() {
+        let mut k = Keys::default();
+        k.feed(b"\x12").unwrap();
+        assert_eq!(k.pop(), Some(Key::Search));
+
+        k.feed(b"\x1b").unwrap();
+        assert!(k.lone_escape());
+        k.flush_escape().unwrap();
+        assert!(k.lone_escape());
+        assert_eq!(k.pop(), Some(Key::Escape));
+        k.feed(b"x").unwrap();
+        assert_eq!(k.pop(), Some(Key::Insert("x".into())));
+        assert_eq!(k.pop(), None);
+
+        let mut direct = Keys::default();
+        direct.feed(b"\x1bx").unwrap();
+        assert_eq!(direct.pop(), Some(Key::Escape));
+        assert_eq!(direct.pop(), Some(Key::Insert("x".into())));
+
+        k.feed(b"\x1b[A").unwrap();
+        assert_eq!(k.pop(), Some(Key::Older));
+        k.feed(b"\x1b[200~let x\x1b[201~").unwrap();
+        assert_eq!(k.pop(), Some(Key::Paste("let x".into())));
+    }
+
+    #[test]
+    fn lone_escape_timeout_keeps_pending_paste_opener_and_never_submits() {
+        let mut k = Keys::default();
+        k.feed(b"\x1b").unwrap();
+        assert!(k.lone_escape());
+        k.flush_escape().unwrap();
+        assert_eq!(k.pop(), Some(Key::Escape));
+        assert!(k.lone_escape());
+        k.feed(b"[200~6 * 7\r\x1b[201~").unwrap();
+        assert_eq!(k.pop(), Some(Key::Paste("6 * 7\r".into())));
+        assert_eq!(k.pop(), None);
+
+        k.feed(b"\x1b").unwrap();
+        k.flush_escape().unwrap();
+        k.flush_escape().unwrap();
+        assert_eq!(k.pop(), Some(Key::Escape));
+        assert_eq!(k.pop(), None);
+        k.feed(b"x").unwrap();
+        assert_eq!(k.pop(), Some(Key::Insert("x".into())));
+        assert_eq!(k.pop(), None);
+
+        k.feed(b"\x1b").unwrap();
+        k.flush_escape().unwrap();
+        assert_eq!(k.pop(), Some(Key::Escape));
+        k.feed(b"\x1b").unwrap();
+        k.flush_escape().unwrap();
+        assert_eq!(k.pop(), Some(Key::Escape));
+        assert_eq!(k.pop(), None);
     }
 }

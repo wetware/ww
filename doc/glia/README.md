@@ -110,8 +110,7 @@ skips all remaining steps. Ordinary application still evaluates its callee
 first. Rewriting the pipe as `transform input` would reverse the two
 operand evaluations.
 
-The single bar associates to the left. A double bar denotes short-circuit Boolean disjunction. Application, arithmetic and comparisons
-bind more tightly where supported. The pipe belongs inside a binding's
+The single bar associates to the left. `||` and `&&` denote short-circuit Boolean disjunction and conjunction, with `&&` binding more tightly; application, arithmetic and comparisons bind more tightly than both. The pipe belongs inside a binding's
 right-hand side. Thus `x | f a | g` first evaluates `x`, then evaluates
 `f a` by ordinary staged application, applies that result to the value of
 `x`, then evaluates and applies `g`. A partial application supplied as a

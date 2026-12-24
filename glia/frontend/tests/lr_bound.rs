@@ -66,7 +66,7 @@ fn check(source: &str) {
         .unwrap();
     let terminals = between(source, "const __TERMINAL: &[&str] = &[", "];");
     assert_eq!(terminals.trim().lines().count(), width);
-    assert!(width <= 32 && terminals.lines().all(|t| t.trim().len() <= 32));
+    assert!(width <= 34 && terminals.lines().all(|t| t.trim().len() <= 34));
     assert_eq!(actions.len(), width * eof.len());
     assert!(eof.iter().all(|&a| a <= 0));
 
