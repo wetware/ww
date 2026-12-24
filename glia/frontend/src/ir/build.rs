@@ -1,9 +1,13 @@
 mod bytes;
 
-use super::{Definition, Failure, Id, Initializer, Local, Node, Op, Program, Step};
-use crate::analysis::{
-    Analysis, ArithmeticOperand, ArithmeticOperator, Binding, BindingKind, Ordinary,
+use super::{
+    Definition, Failure, Id, Initializer, Local, Node, Op, PipeInput, PipeStage, Program, Step,
 };
+use crate::analysis::{
+    Analysis, Application, ArithmeticOperand, ArithmeticOperator, Binding, BindingKind, Ordinary,
+    PipeOperand,
+};
+use crate::syntax::PipeStages;
 use crate::types::{BindingId, Graph, Join, JoinOperand, JoinSource, Judgment, Origin};
 use crate::{Expr, Expression, Parameter, Span};
 
@@ -59,6 +63,7 @@ impl<'a> Program<'a> {
         let mut first_pair = None;
         let mut first_byte = None;
         let mut folds = Vec::new();
+        let mut pipes = Vec::new();
         let mut operations = None;
         let mut callbacks = Vec::new();
         let revision = analysis.revision();
@@ -92,9 +97,20 @@ impl<'a> Program<'a> {
             let inconsistent = || Failure::InconsistentAnalysis(site());
             let fact = analysis.fact(expr).ok_or_else(inconsistent)?;
             let op = match expr.kind() {
-                Expression::Pipe(..) | Expression::ShortCircuit(..) => {
+                Expression::ShortCircuit(..) => {
                     return Err(Failure::Unsupported(site()));
                 }
+                Expression::Pipe(first, links) => pipe(
+                    analysis,
+                    expr,
+                    first,
+                    links,
+                    fact.judgment,
+                    &nodes,
+                    &mut callbacks,
+                    &mut pipes,
+                    work,
+                )?,
                 Expression::Bool(value) => Op::Bool(value),
                 Expression::Compare(left, op, right) => {
                     charge(work, 2)?;
@@ -319,6 +335,7 @@ impl<'a> Program<'a> {
             top_level,
             nodes,
             steps,
+            pipes,
             first_pair,
         })
     }
@@ -337,6 +354,187 @@ fn checked_join<'a>(
         .joins()
         .get(index as usize)
         .filter(|join| join.result == effect && join.origin == *site && join.result.row() == row)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pipe<'a>(
+    analysis: &'a Analysis<'_>,
+    expr: Expr<'a>,
+    first: Expr<'_>,
+    links: PipeStages<'_>,
+    judgment: Judgment,
+    nodes: &[Node<'a>],
+    callbacks: &mut Vec<Id>,
+    pipes: &mut Vec<PipeStage<'a>>,
+    work: &mut u32,
+) -> Result<Op<'a>, Failure> {
+    let revision = analysis.revision();
+    let invalid = || {
+        Failure::InconsistentAnalysis(Origin {
+            source: revision,
+            span: expr.span(),
+        })
+    };
+    let count = links.len();
+    let observed = analysis.pipe(expr).ok_or_else(invalid)?;
+    if count == 0 || observed.len() != count || first.index() >= nodes.len() {
+        return Err(invalid());
+    }
+    let start = pipes.len();
+    let end = start.checked_add(count).ok_or(Failure::Allocation)?;
+    let validation = count.checked_mul(3).ok_or(Failure::Allocation)?;
+    let cost = if end > pipes.capacity() {
+        validation.checked_add(end).ok_or(Failure::Allocation)?
+    } else {
+        validation
+    };
+    charge(work, cost)?;
+    pipes.try_reserve(count).map_err(|_| Failure::Allocation)?;
+    let first_fact = analysis.fact(first).ok_or_else(invalid)?;
+    let first_effect = analysis.effect(first).ok_or_else(invalid)?;
+    if first_fact.judgment.evaluation != first_effect.row() {
+        return Err(invalid());
+    }
+    let mut previous: Option<&'a Application> = None;
+    let mut previous_effect = None;
+    let mut ast = links.iter();
+    for (index, step) in observed.enumerate() {
+        let (pipe_span, stage_expr) = ast.next().ok_or_else(invalid)?;
+        if step.pipe != pipe_span
+            || step.stage.span() != stage_expr.span()
+            || step.stage.index() != stage_expr.index()
+            || stage_expr.index() >= nodes.len()
+            || step.span != (expr.span().start..stage_expr.span().end)
+            || step.application.span != step.span
+        {
+            return Err(invalid());
+        }
+        let input = match (index, step.input) {
+            (0, PipeOperand::Expression(expr)) if expr.index() == first.index() => {
+                PipeInput::First(Id(first.index()))
+            }
+            (i, PipeOperand::Previous(previous)) if i > 0 && previous + 1 == i => {
+                PipeInput::Previous(previous)
+            }
+            _ => return Err(invalid()),
+        };
+        let stage_effect = analysis.effect(stage_expr).ok_or_else(invalid)?;
+        let input_judgment = if index == 0 {
+            first_fact.judgment
+        } else {
+            previous.ok_or_else(invalid)?.result
+        };
+        let input_effect = if index == 0 {
+            first_effect
+        } else {
+            previous_effect.ok_or_else(invalid)?
+        };
+        let stage_node = &nodes[stage_expr.index()];
+        let stage_fact = analysis.fact(stage_expr).ok_or_else(invalid)?;
+        let application = step.application;
+        if application.argument != input_judgment
+            || application.callee != stage_node.judgment
+            || application.result.evaluation != application.effect.row()
+            || input_judgment.evaluation != input_effect.row()
+            || stage_node.judgment.evaluation != stage_effect.row()
+        {
+            return Err(invalid());
+        }
+        let origin = Origin {
+            source: revision,
+            span: step.span.clone(),
+        };
+        let outer = checked_join(
+            analysis.graph(),
+            application.effect,
+            &origin,
+            application.result.evaluation,
+        )
+        .ok_or_else(invalid)?;
+        if outer.right.row() != application.latent {
+            return Err(invalid());
+        }
+        match stage_fact.reference {
+            Some(reference) => {
+                let instance = analysis
+                    .graph()
+                    .instance(reference)
+                    .map_err(|_| invalid())?;
+                if outer.right.source() != JoinSource::Call(instance.id) {
+                    return Err(invalid());
+                }
+            }
+            None => {
+                if outer.right.source() != JoinSource::Row {
+                    return Err(invalid());
+                }
+            }
+        }
+        let JoinSource::Join { index: slot, .. } = outer.left.source() else {
+            return Err(invalid());
+        };
+        let inner = analysis
+            .graph()
+            .joins()
+            .get(slot as usize)
+            .ok_or_else(invalid)?;
+        if inner.result != outer.left
+            || inner.origin != origin
+            || inner.result.row() != outer.left.row()
+            || inner.left != input_effect
+            || inner.right != stage_effect
+            || inner.left.row() != application.argument.evaluation
+            || inner.right.row() != stage_node.judgment.evaluation
+        {
+            return Err(invalid());
+        }
+        pipes.push(PipeStage {
+            owner: Id(expr.index()),
+            pipe: step.pipe,
+            span: step.span,
+            stage: Id(stage_expr.index()),
+            input,
+            application,
+            inner,
+            outer,
+        });
+        previous = Some(application);
+        previous_effect = Some(application.effect);
+    }
+    if ast.next().is_some() {
+        return Err(invalid());
+    }
+    let last = previous.ok_or_else(invalid)?;
+    if last.result != judgment
+        || previous_effect != Some(analysis.effect(expr).ok_or_else(invalid)?)
+    {
+        return Err(invalid());
+    }
+    for offset in (0..count).rev() {
+        let stage = &pipes[start + offset];
+        let mut id = stage.stage;
+        loop {
+            match nodes[id.0].op {
+                Op::Group(next) => id = next,
+                Op::Let(_, next) => id = next,
+                _ => break,
+            }
+        }
+        if matches!(nodes[id.0].op, Op::Callback { .. }) {
+            if callbacks.last() != Some(&id) {
+                return Err(Failure::Unsupported(Origin {
+                    source: revision,
+                    span: nodes[id.0].span.clone(),
+                }));
+            }
+            callbacks.pop();
+        }
+    }
+    Ok(Op::Pipe {
+        first: index(first),
+        start,
+        end: pipes.len(),
+    })
 }
 
 fn arithmetic<'a>(

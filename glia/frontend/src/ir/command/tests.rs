@@ -780,4 +780,5 @@ fn logical_pair_plans_cannot_reach_scalar_output() {
 }
 
 mod branching;
+mod pipe;
 mod write;

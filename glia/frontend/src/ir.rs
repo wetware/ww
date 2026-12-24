@@ -24,6 +24,8 @@ mod sites;
 use crate::faults;
 #[cfg(test)]
 mod pair_tests;
+#[cfg(test)]
+mod pipe_tests;
 pub(crate) mod specialize;
 #[cfg(test)]
 mod tests;
@@ -40,6 +42,7 @@ pub(crate) struct Program<'a> {
     // A flat call's stages need not be adjacent in the checker. Keep a
     // side table only for saturated folds, without enlarging scalar calls.
     folds: Vec<[Stage<'a>; 3]>,
+    pipes: Vec<PipeStage<'a>>,
     first_byte: Option<Id>,
     // Let scalar commands reject even dormant products without a second scan.
     first_pair: Option<&'a Origin>,
@@ -116,6 +119,29 @@ pub(crate) struct Stage<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipeInput {
+    First(Id),
+    Previous(usize),
+}
+
+/// One input-first forward stage. `application.argument` is the input value
+/// and `application.callee` is the stage transformation. Both joins use the
+/// cumulative stage span and retain the input, construction and call order.
+#[derive(Debug)]
+pub(crate) struct PipeStage<'a> {
+    pub owner: Id,
+    /// Exact `|` operator span.
+    pub pipe: Span,
+    /// Cumulative span from the pipeline start through this stage.
+    pub span: Span,
+    pub stage: Id,
+    pub input: PipeInput,
+    pub application: &'a Application,
+    pub inner: &'a Join,
+    pub outer: &'a Join,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ByteOperation {
     Read,
     Write,
@@ -183,6 +209,13 @@ pub(crate) enum Op<'a> {
     },
     /// One precedence level or inside-out run of prefix signs.
     Arithmetic {
+        first: Id,
+        start: usize,
+        end: usize,
+    },
+    /// Flat left-associative forward stages. The table retains ordered
+    /// input-first applications and exact checked joins.
+    Pipe {
         first: Id,
         start: usize,
         end: usize,
