@@ -139,6 +139,10 @@ impl<'a> Expr<'a> {
         use Expression::*;
         let arena = self.arena;
         match &arena[self.id].value {
+            Node::Map(entries) => Map(MapEntries {
+                arena,
+                entries: entries.as_slice(),
+            }),
             Node::Name(n) => Name(&arena[*n]),
             Node::Integer(i) => Integer(*i),
             Node::Bool(value) => Bool(*value),
@@ -175,6 +179,8 @@ impl<'a> Expr<'a> {
 }
 
 pub enum Expression<'a> {
+    /// Ordered string-key entries. Duplicate-key policy is not specified here.
+    Map(MapEntries<'a>),
     Name(&'a Name),
     Integer(i32),
     Bool(bool),
@@ -231,6 +237,48 @@ impl<'a> PipeStages<'a> {
         self.links
             .iter()
             .map(move |(pipe, id)| (pipe.clone(), arena.expr(*id)))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct MapEntries<'a> {
+    arena: &'a Arena,
+    entries: &'a [MapField],
+}
+
+#[derive(Clone)]
+pub struct MapEntry<'a> {
+    /// Span of the quoted key literal, including its delimiters.
+    pub key: Span,
+    /// Decoded key bytes without normalization. Escapes follow string_literal.
+    pub key_text: &'a str,
+    pub value: Expr<'a>,
+}
+
+impl<'a> MapEntries<'a> {
+    pub fn get(&self, index: usize) -> Option<MapEntry<'a>> {
+        self.entries.get(index).map(|entry| MapEntry {
+            key: entry.key.clone(),
+            key_text: &entry.text,
+            value: self.arena.expr(entry.value),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = MapEntry<'a>> + DoubleEndedIterator + 'a {
+        let arena = self.arena;
+        self.entries.iter().map(move |entry| MapEntry {
+            key: entry.key.clone(),
+            key_text: &entry.text,
+            value: arena.expr(entry.value),
+        })
     }
 }
 

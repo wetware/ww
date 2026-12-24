@@ -29,7 +29,9 @@ product    = unary { "*" unary }
 unary      = "-" unary | apply
 apply      = ( atom | "perform" name atom ) { atom }
 atom       = name | decimal | string_literal | "true" | "false"
-           | "(" [ expr [ "," expr ] ] ")"
+           | "(" [ expr [ "," expr ] ] ")" | map
+map        = "{" [ map_entry { "," map_entry } ] "}"
+map_entry  = string_literal ":" expr
 name       = identifier [ "::" identifier ]
 
 prelude    = { "operation" name ":" type "->" type "!" "{" effects "}" }
@@ -57,6 +59,20 @@ quotes. Preserve the decoded bytes without normalization. The span
 includes the quotes and uses the original source byte offsets. The
 literal has type `string` and an empty evaluation row. Leave a gap
 in `f "x"`. The adjacent form `f"x"` is reserved for interpolation.
+
+A map literal has one value type and string keys written as string literals.
+`{}` introduces a fresh value type. Each nonempty entry evaluates its value
+from left to right and unifies it with the shared value type. A conflicting
+value reports the mismatch at that value's span. Keys decode by the same
+rules as string literals and preserve exact UTF-8 bytes without
+normalization. Duplicate-key literal policy remains unspecified. A map
+literal generalizes eligible value variables when every value is
+nonexpansive. Use `Expression::Map`, `Analysis::map` or `Checked::map` for
+ordered key spans, decoded key bytes, value judgments, exact effect
+occurrences and cumulative prefixes. Map entry views support constant-time
+indexed access and exact remaining length. Command IR and the scalar shell
+reject map literals as `Unsupported`. Memory lookup and update remain later
+work.
 
 Comparisons bind less tightly than arithmetic. Reject ungrouped chains.
 The checker supports signed i32 ordering and equality, and equality of

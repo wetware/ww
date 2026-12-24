@@ -4,7 +4,7 @@
 mod names;
 
 use super::{
-    check, Application, ArithmeticSteps, Binding, BindingKind, Detail, Fact, Failure,
+    check, Application, ArithmeticSteps, Binding, BindingKind, Detail, Fact, Failure, MapItems,
     PairConstruction, ParameterFact, PipeSteps, ShortCircuitSteps, Tables,
 };
 use crate::types::{self, BindingId, Error, Graph, JoinOperand, Judgment, Origin, Planning};
@@ -171,6 +171,10 @@ impl<V> Checked<'_, V> {
 
     pub fn pair<'a>(&'a self, expr: Expr<'a>) -> Option<PairConstruction<'a>> {
         self.tables.pair(expr, self.fact(expr)?)
+    }
+
+    pub fn map<'a>(&'a self, expr: Expr<'a>) -> Option<MapItems<'a>> {
+        self.tables.map(expr, self.fact(expr)?, self.graph.joins())
     }
 
     /// Published entries remain sorted by graph slot, with gaps for locals

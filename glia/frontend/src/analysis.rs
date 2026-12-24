@@ -10,6 +10,8 @@ mod arithmetic;
 #[cfg(test)]
 mod branching_tests;
 mod check;
+#[cfg(test)]
+mod map_tests;
 mod operations;
 mod ordinary;
 mod pipe;
@@ -208,6 +210,11 @@ enum Detail {
     Ordinary,
     Atom,
     NonexpansiveProduct,
+    /// Ordered map construction. Values evaluate in source order.
+    Map {
+        start: usize,
+        nonexpansive: bool,
+    },
     Literal(Parameters),
     Perform(usize),
     Infix(usize),
@@ -239,7 +246,80 @@ struct Tables {
     infix: Vec<u32>,
     // One index into Application stages per forward stage, grouped by expression.
     pipes: Vec<u32>,
+    // Ordered cumulative joins for map literal values.
+    map_joins: Vec<u32>,
 }
+
+/// One string-key entry in source order with its static evaluation prefix.
+pub struct MapItem<'a> {
+    pub key: Span,
+    pub key_text: &'a str,
+    pub value: Expr<'a>,
+    pub judgment: Judgment,
+    pub effect: JoinOperand,
+    pub prefix: JoinOperand,
+}
+
+/// Allocation-free, source-ordered map entries with constant-time indexed access.
+pub struct MapItems<'a> {
+    entries: crate::syntax::MapEntries<'a>,
+    facts: &'a [Option<Fact>],
+    joins: &'a [crate::types::Join],
+    indices: &'a [u32],
+    remaining: std::ops::Range<usize>,
+}
+
+impl<'a> MapItems<'a> {
+    /// Constant-time access by absolute entry index, independent of iteration.
+    pub fn get(&self, index: usize) -> Option<MapItem<'a>> {
+        let entry = self.entries.get(index)?;
+        let field = self.facts.get(entry.value.index())?.as_ref()?;
+        let prefix = if index == 0 {
+            field.effect
+        } else {
+            let slot = *self.indices.get(index - 1)? as usize;
+            self.joins.get(slot)?.result
+        };
+        Some(MapItem {
+            key: entry.key,
+            key_text: entry.key_text,
+            value: entry.value,
+            judgment: field.judgment,
+            effect: field.effect,
+            prefix,
+        })
+    }
+}
+
+impl<'a> Iterator for MapItems<'a> {
+    type Item = MapItem<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.nth(0)
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let index = self.remaining.nth(n)?;
+        self.get(index)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.remaining.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for MapItems<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.nth_back(0)
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let index = self.remaining.nth_back(n)?;
+        self.get(index)
+    }
+}
+
+impl ExactSizeIterator for MapItems<'_> {}
 
 pub struct Analysis<'s> {
     source: &'s str,
@@ -337,6 +417,11 @@ impl<'s> Analysis<'s> {
         self.tables.pair(expr, self.fact(expr)?)
     }
 
+    /// Ordered string-key entries without allocation, including key bytes.
+    pub fn map<'a>(&'a self, expr: Expr<'a>) -> Option<MapItems<'a>> {
+        self.tables.map(expr, self.fact(expr)?, self.graph.joins())
+    }
+
     /// Exact occurrence, even if a join reused a child's physical row.
     pub fn effect(&self, expr: Expr<'_>) -> Option<JoinOperand> {
         self.fact(expr).map(|fact| fact.effect)
@@ -365,6 +450,31 @@ impl Tables {
             let index = self.facts[arg.index()].as_ref().unwrap().stage.unwrap();
             (arg, &self.stages[index])
         }))
+    }
+
+    fn map<'a>(
+        &'a self,
+        expr: Expr<'a>,
+        fact: &Fact,
+        joins: &'a [crate::types::Join],
+    ) -> Option<MapItems<'a>> {
+        let (Expression::Map(entries), Detail::Map { start, .. }) = (expr.kind(), fact.detail)
+        else {
+            return None;
+        };
+        let count = entries.len();
+        let indices = if count <= 1 {
+            &[][..]
+        } else {
+            self.map_joins.get(start..start + count - 1)?
+        };
+        Some(MapItems {
+            entries,
+            facts: &self.facts,
+            joins,
+            indices,
+            remaining: 0..count,
+        })
     }
 
     fn pair<'a>(&self, expr: Expr<'a>, parent: &Fact) -> Option<PairConstruction<'a>> {

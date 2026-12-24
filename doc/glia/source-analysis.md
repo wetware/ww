@@ -12,7 +12,7 @@ The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32, string and Boolean literals,
 wrapping arithmetic, comparisons, expression-valued conditionals,
 left-associative forward pipelines, short-circuit Boolean conjunction and
-disjunction, grouping, binary products, function literals,
+disjunction, grouping, string-key map literals, binary products, function literals,
 grouped parameters, explicit `!pure` requirements, staged calls and
 operations from a selected prelude. Callers can also select ordinary pair projections,
 byte conversions and option elimination independently.
@@ -206,6 +206,53 @@ precedence, static purity rejection and independent invocation observation:
 skipped right helpers are never called while selected helpers run once.
 The full ordinary stage suite passed with existing executable hashes
 unchanged.
+
+## Map types and literals
+
+`Shape::Map(Ty)` is an immutable resident map with fixed string keys and one
+value type. `Constructor::Map` names it in diagnostics. `{}` allocates a
+fresh value variable. Each map entry key is a string literal; the parser
+decodes escapes with the same code as `string_literal` and preserves the
+decoded UTF-8 bytes without normalization. Duplicate-key literal semantics
+remain unspecified; no probe uses or asserts a duplicate key.
+
+Entry values evaluate in source order and unify against one shared value
+type. A mismatch points at the conflicting value. The final map fact joins
+the value effects in that order, preserving identity joins even when rows
+coincide. Map values generalize through `Initializer::NonexpansiveMap` only
+when every value is nonexpansive. A bound expansive map remains monomorphic.
+
+`Expression::Map(MapEntries)` exposes ordered entries with key span, decoded
+`key_text` and value expression. Every source entry occurrence is retained in
+source order, including repeated keys and equal-row joins; the observation
+does not apply a duplicate-key policy. `MapEntries::get` provides constant-time
+indexed access with exact length. `Analysis::map` and `Checked::map` return an
+allocation-free, source-ordered `MapItems` view over `MapItem` values: key
+span and decoded bytes, value expression, judgment, exact effect occurrence
+and cumulative prefix. The view supports constant-time absolute indexed
+access through `get(index)`, double-ended iteration and exact remaining
+length. The last prefix agrees with `Analysis::effect`. Foreign expressions
+return None. Command IR and scalar shell admission return `Unsupported` at
+the map literal span. Lookup, update and map equality are not part of this
+checkpoint.
+
+### Map qualification
+
+The 70-byte fixture `let table = {"é": 1, "e\u{301}": 2} let main () = let _ = table in ()`
+checked in an ordinary P3 Cell under both planners.
+
+| Planner | Charged work | Fuel lower bound | Pages | Peak requested bytes |
+|---|---:|---:|---:|---:|
+| Full | 92 | 229,374 | 18 | 12,539 |
+| Guarded | 83 | 225,581 | 18 | 12,539 |
+
+The 51-byte `map-literal-mixed` fixture reported `Mismatch` under both
+planners (fuel lower bounds 171,504 and 171,506; 18 pages; peak 10,273).
+The ordinary P3 parser Cell passed 1,075 cases (component 542,225 bytes),
+including four map runs (`source-map` checked and mixed mismatch under both
+planners). Native map fault injection covered 1,172 allocation attempts and
+14,670 work cutoffs across both planners and all five replay policies; 80
+allocation failures truncated optional evidence.
 
 ## Observing a failure (2e.1)
 

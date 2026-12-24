@@ -20,7 +20,7 @@ impl Token<'_> {
         (self.identifier() && !matches!(self.value, "if" | "then" | "else"))
             || self.decimal()
             || self.value.starts_with('"')
-            || self.value == "("
+            || matches!(self.value, "(" | "{")
     }
 }
 
