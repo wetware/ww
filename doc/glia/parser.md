@@ -66,9 +66,10 @@ The [table regression test](../../glia/frontend/tests/lr_bound.rs) checks
 all actions, including EOF, against the unmodified generator's simulated
 reductions. Popping k symbols and pushing one changes length by 1−k.
 Every zero-pop reduction must shift the same lookahead immediately or
-accept at EOF. The main table has 94 states and 31 terminals, with 19
+accept at EOF. The main table has 101 states and 32 terminals, with 21
 such actions. The prelude has 32 states and 12 terminals, with two.
-The branching grammar fits the existing 32-terminal bound. On wasm32
+The grammar now uses the 32-terminal bound; `||` remains one reserved token
+outside the grammar until short-circuit disjunction is implemented. On wasm32
 the file and phrase LR triples still occupy 36 bytes and an expression
 occupies 28 bytes. A comparison stores the operator's byte offset and
 kind. Its fixed ASCII spelling supplies the length.

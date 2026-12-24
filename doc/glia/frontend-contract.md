@@ -18,7 +18,9 @@ definition = "let" binder [ parameter { parameter } [ "!pure" ] ] "=" expr
 binder     = identifier | "_"
 parameter  = binder | "(" ")"
 expr       = definition "in" expr | "func" parameter { parameter } "->" expr
-           | "if" expr "then" expr "else" expr | sum [ comparison sum ]
+           | "if" expr "then" expr "else" expr | pipe
+pipe       = compare { "|" compare }
+compare    = sum [ comparison sum ]
 comparison = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum        = product { ("+" | "-") product }
 product    = unary { "*" unary }
@@ -63,10 +65,27 @@ Check both arms against the same result type. Evaluate the condition
 once and run only the selected arm. Use parentheses around a conditional
 as an application or arithmetic operand.
 
-These are [source checking rules](source-analysis.md#branching).
-Checked IR and command specialization preserve them, and the command
-emitter executes scalar comparisons and expression conditionals. The
-scalar shell adapter still rejects these forms.
+A single forward bar `|` is left-associative and binds less tightly than
+application, arithmetic and comparisons. Evaluate the left expression once,
+then evaluate the right stage once, then invoke its result on the saved left
+value before evaluating a following stage. In `x | f a | g`, the stage
+`f a` finishes ordinary staged application before the pipe invokes the
+resulting function on `x`. Retain both operand spans, the pipe span, stage
+judgments and ordered effect joins. Use `Analysis::pipe` or `Checked::pipe`
+for ordered `PipeStep` values; each stage reuses an `Application` with the
+input judgment as argument and the stage judgment as callee. A type mismatch
+reports the incompatible stage span using the preceding result and expected
+input. The pipe belongs inside a binding's right-hand side. Keep inline and
+leading-bar multiline forms equivalent. `||` is one reserved token for
+future short-circuit disjunction and does not parse as two stages.
+
+These are [source checking rules](source-analysis.md#branching) and
+[forward application rules](source-analysis.md#forward-application).
+Checked IR and command specialization preserve comparison/conditional spans
+and ordered joins, and the command emitter executes scalar comparisons and
+expression conditionals. The scalar shell adapter still rejects these forms.
+Checked pipeline expressions remain `Unsupported` in command IR until the
+forward-application lowering slice lands.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin
