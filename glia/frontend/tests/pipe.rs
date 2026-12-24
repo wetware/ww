@@ -314,12 +314,17 @@ fn malformed_and_failing_stages_report_source_spans() {
             "let main () = | 1",
             "let main () = 1 |",
             "let main () = 1 | | 2",
-            "let main () = 1 || 2",
         ] {
             let err = glia_frontend::parse_phrase(bad.strip_prefix("let main () = ").unwrap())
                 .unwrap_err();
             assert_eq!(err.kind, DiagnosticKind::Syntax, "{bad}");
         }
+        // `||` is a short-circuit operator now, not a malformed pipe.
+        assert!(glia_frontend::parse_phrase("1 || 2").is_ok());
+        assert!(matches!(
+            check("let main () = let _ = 1 || 2 in ()", planner),
+            Err(Failure::Mismatch { .. })
+        ));
     }
 }
 

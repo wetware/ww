@@ -95,6 +95,7 @@ impl<'a> Program<'a> {
                 Expression::Pipe(..)
                 | Expression::Bool(_)
                 | Expression::Compare(..)
+                | Expression::ShortCircuit(..)
                 | Expression::If(..) => {
                     return Err(Failure::Unsupported(site()));
                 }

@@ -15,6 +15,8 @@ mod ordinary;
 mod pipe;
 #[cfg(test)]
 mod pipe_tests;
+#[cfg(test)]
+mod short_circuit_tests;
 use ordinary::Selection;
 mod retention;
 pub mod session;
