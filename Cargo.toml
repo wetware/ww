@@ -21,6 +21,7 @@ members = [
     "glia/driver",
     "glia/driver-cell",
     "glia/frontend",
+    "glia/lex",
     "glia/frontend-cell",
     "glia/shell",
     "glia/shell-cell",
@@ -101,6 +102,7 @@ blake3 = { workspace = true }
 # Host-only dependencies (not needed for WASM guests)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 glia-shell = { path = "glia/shell", default-features = false }
+glia-lex = { path = "glia/lex" }
 libp2p = { workspace = true, features = ["tokio", "tcp", "noise", "yamux", "macros", "identify", "rsa", "request-response", "ed25519", "kad", "autonat", "relay", "dcutr", "quic", "peer-store"] }
 ipfs = { path = "crates/ipfs" }
 release = { path = "crates/release" }

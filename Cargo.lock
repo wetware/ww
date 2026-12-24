@@ -3135,6 +3135,7 @@ dependencies = [
 name = "glia-frontend"
 version = "0.1.0"
 dependencies = [
+ "glia-lex",
  "lalrpop",
  "lalrpop-util",
 ]
@@ -3147,6 +3148,10 @@ dependencies = [
  "glia-stdio",
  "wit-bindgen 0.62.0",
 ]
+
+[[package]]
+name = "glia-lex"
+version = "0.1.0"
 
 [[package]]
 name = "glia-parser-probe"
@@ -8976,6 +8981,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "futures",
  "glia-frontend",
+ "glia-lex",
  "glia-shell",
  "hex",
  "indicatif",

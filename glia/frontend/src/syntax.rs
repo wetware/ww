@@ -1,13 +1,7 @@
 pub(crate) mod arena;
 use arena::*;
 
-pub type Span = std::ops::Range<usize>;
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Spanned<T> {
-    pub span: Span,
-    pub value: T,
-}
+pub use glia_lex::{Span, Spanned};
 
 pub type Identifier = Spanned<String>;
 

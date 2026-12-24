@@ -12,8 +12,9 @@ mod faults;
 pub use ir::command;
 #[cfg_attr(not(test), allow(dead_code))]
 mod ir;
-mod lexer;
+use glia_lex as lexer;
 mod parser;
+pub use glia_lex::{lexical_observation, LexicalClass, LexicalObservation, LexicalToken};
 mod syntax;
 pub mod types;
 

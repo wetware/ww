@@ -1,6 +1,7 @@
 //! Native display mirror. Apply an edit only after the Cell accepts it.
 use super::{keys::Key, protocol};
 use anyhow::{ensure, Context, Result};
+use glia_lex::{lexical_observation, LexicalClass, LexicalObservation};
 use glia_shell::{
     transport::{Action, Change, Client, Event, SOURCE_BYTES},
     Mode, Outcome,
@@ -13,6 +14,8 @@ use unicode_width::UnicodeWidthStr;
 
 const HISTORY_ENTRIES: usize = 32;
 const SEARCH_BYTES: usize = 256;
+const HIGHLIGHT_BYTES: usize = 4096;
+const HIGHLIGHT_TOKENS: usize = 512;
 
 #[derive(Debug, PartialEq, Eq)]
 enum EofPlan {
@@ -472,6 +475,8 @@ impl Editor {
         let width = cue.map_or(columns - 3, |(_, length, _, gap)| {
             (columns - 1 - length).saturating_sub(gap + 2).max(1)
         });
+        let tokens = (style && !self.text.is_empty() && self.text.len() <= HIGHLIGHT_BYTES)
+            .then(|| lexical_observation(&self.text, HIGHLIGHT_BYTES, HIGHLIGHT_TOKENS));
         let view = viewport(&self.text, self.cursor, width);
         output.push_str("\r\x1b[2K");
         output.push_str(if mode == Mode::Multiline && !self.text.is_empty() {
@@ -479,8 +484,8 @@ impl Editor {
         } else {
             "# "
         });
-        output.push_str(&view.left);
-        output.push_str(&view.right);
+        write_chunks(output, &view.left, tokens.as_ref());
+        write_chunks(output, &view.right, tokens.as_ref());
         if let Some((text, length, start, _)) = cue {
             let cursor = 2 + view.left_width;
             let used = cursor + view.right_width;
@@ -504,9 +509,14 @@ impl Editor {
     }
 }
 
+struct Chunk {
+    range: Range<usize>,
+    text: String,
+}
+
 struct Viewport {
-    left: String,
-    right: String,
+    left: Vec<Chunk>,
+    right: Vec<Chunk>,
     left_width: usize,
     right_width: usize,
 }
@@ -595,6 +605,55 @@ fn clip_segments(segments: &[&str], width: usize) -> (String, usize) {
     (output, used)
 }
 
+fn write_chunks(out: &mut String, chunks: &[Chunk], tokens: Option<&LexicalObservation>) {
+    let Some(observation) = tokens else {
+        for chunk in chunks {
+            out.push_str(&chunk.text);
+        }
+        return;
+    };
+    let mut index = 0;
+    let mut active = None;
+    for chunk in chunks {
+        while index < observation.tokens.len()
+            && observation.tokens[index].span.end <= chunk.range.start
+        {
+            index += 1;
+        }
+        let style = observation
+            .tokens
+            .get(index)
+            .filter(|token| {
+                token.span.start <= chunk.range.start && chunk.range.start < token.span.end
+            })
+            .map(|token| token.class)
+            .and_then(style_for);
+        if style != active {
+            if active.is_some() {
+                out.push_str("\x1b[0m");
+            }
+            if let Some(code) = style {
+                out.push_str(code);
+            }
+            active = style;
+        }
+        out.push_str(&chunk.text);
+    }
+    if active.is_some() {
+        out.push_str("\x1b[0m");
+    }
+}
+
+fn style_for(class: LexicalClass) -> Option<&'static str> {
+    match class {
+        LexicalClass::Keyword => Some("\x1b[1;34m"),
+        LexicalClass::String => Some("\x1b[32m"),
+        LexicalClass::Number => Some("\x1b[35m"),
+        LexicalClass::Operator => Some("\x1b[36m"),
+        LexicalClass::Identifier | LexicalClass::Punctuation => None,
+    }
+}
+
 fn viewport(text: &str, cursor: usize, width: usize) -> Viewport {
     let cursor = text.floor_char_boundary(cursor.min(text.len()));
     let max_segments = width.max(1).saturating_mul(2).max(64);
@@ -615,13 +674,18 @@ fn viewport(text: &str, cursor: usize, width: usize) -> Viewport {
         ranges.push(start..at);
         at = start;
     }
-    let mut left = String::new();
-    for range in ranges.iter().rev() {
-        write_grapheme(&mut left, &text[range.clone()]);
+    let mut left = Vec::with_capacity(ranges.len());
+    for range in ranges.into_iter().rev() {
+        let mut rendered = String::new();
+        write_grapheme(&mut rendered, &text[range.clone()]);
+        left.push(Chunk {
+            range,
+            text: rendered,
+        });
     }
 
     let budget = width - left_width;
-    let mut right = String::new();
+    let mut right = Vec::new();
     let mut right_width = 0;
     let mut at = cursor;
     let mut segments = 0;
@@ -635,7 +699,12 @@ fn viewport(text: &str, cursor: usize, width: usize) -> Viewport {
         if right_width.saturating_add(grapheme_width) > budget {
             break;
         }
-        write_grapheme(&mut right, grapheme);
+        let mut rendered = String::new();
+        write_grapheme(&mut rendered, grapheme);
+        right.push(Chunk {
+            range: at..end,
+            text: rendered,
+        });
         right_width += grapheme_width;
         at = end;
         segments += 1;
@@ -729,6 +798,22 @@ fn line(out: &mut String, text: &str, truncated: bool) {
 mod tests {
     use super::*;
 
+    fn strip_sgr(line: &str) -> String {
+        let mut output = String::new();
+        let mut rest = line;
+        while let Some(at) = rest.find("\x1b[") {
+            output.push_str(&rest[..at]);
+            let tail = &rest[at + 2..];
+            if let Some(end) = tail.find(|c: char| ('@'..='~').contains(&c)) {
+                rest = &tail[end + 1..];
+            } else {
+                rest = "";
+            }
+        }
+        output.push_str(rest);
+        output
+    }
+
     fn displayed(output: &str) -> (String, Option<usize>) {
         let output = output.strip_prefix("\r\x1b[2K").unwrap();
         let (line, back) = match output.rfind("\x1b[") {
@@ -738,7 +823,7 @@ mod tests {
             }
             _ => (output, None),
         };
-        (line.replace("\x1b[2m", "").replace("\x1b[22m", ""), back)
+        (strip_sgr(line), back)
     }
 
     #[test]
@@ -1101,5 +1186,59 @@ mod tests {
         assert!(line.ends_with("^G"), "{line:?}");
         assert_eq!(UnicodeWidthStr::width(line.as_str()), 7);
         assert_eq!(back, Some(3));
+    }
+
+    #[test]
+    fn syntax_highlighting_uses_frontend_classes_and_preserves_source() {
+        let text = "let value = 21 + \"界e\u{301}\"";
+        let e = editor(text, text.len());
+        let mut styled = String::new();
+        e.draw_styled(Mode::SingleLine, 80, true, &mut styled);
+        assert!(styled.contains("\x1b[1;34mlet\x1b[0m "), "{styled:?}");
+        assert!(styled.contains("\x1b[36m=\x1b[0m "), "{styled:?}");
+        assert!(styled.contains("\x1b[35m21\x1b[0m "), "{styled:?}");
+        assert!(
+            styled.contains("\x1b[32m\"界e\u{301}\"\x1b[0m"),
+            "{styled:?}"
+        );
+
+        let mut plain = String::new();
+        e.draw_styled(Mode::SingleLine, 80, false, &mut plain);
+        let plain_line = plain.strip_prefix("\r\x1b[2K").unwrap();
+        assert!(!plain_line.contains('\x1b'));
+        assert_eq!(displayed(&plain), displayed(&styled));
+        assert_eq!(e.text, text);
+    }
+
+    #[test]
+    fn highlighting_handles_incomplete_narrow_and_large_inputs() {
+        for text in ["let x =", "let x = \"unterminated", "let x = \"界"] {
+            let e = editor(text, text.len());
+            let mut styled = String::new();
+            e.draw_styled(Mode::SingleLine, 80, true, &mut styled);
+            let mut plain = String::new();
+            e.draw_styled(Mode::SingleLine, 80, false, &mut plain);
+            assert_eq!(displayed(&styled), displayed(&plain), "{text:?}");
+            assert_eq!(e.text, text);
+        }
+
+        let e = editor("let x = 1", "let x = 1".len());
+        let mut styled = String::new();
+        e.draw_styled(Mode::SingleLine, 8, true, &mut styled);
+        let mut plain = String::new();
+        e.draw_styled(Mode::SingleLine, 8, false, &mut plain);
+        let (line, back) = displayed(&styled);
+        assert_eq!(line, displayed(&plain).0);
+        assert!(UnicodeWidthStr::width(line.as_str()) <= 7);
+        assert_eq!(back, None);
+        assert!(styled.contains('\x1b'));
+
+        let text = format!("let x = {}", "1 ".repeat(3000));
+        let e = editor(&text, text.len());
+        let mut out = String::new();
+        e.draw_styled(Mode::SingleLine, 80, true, &mut out);
+        assert!(!out.contains("\x1b[1;34m"));
+        assert!(!out.contains("\x1b[35m"));
+        assert_eq!(e.text, text);
     }
 }
