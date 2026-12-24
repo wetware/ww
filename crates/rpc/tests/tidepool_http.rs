@@ -349,24 +349,27 @@ async fn chunked_oversize_response_closes_before_final_chunk() {
         .run_until(async {
             let registry = registry(1);
             let (client, owner) = proxy_client(&base, &registry);
-            let error = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                fetch_bounded(&client, &format!("{base}/chunked-over-limit")),
-            )
+            // A single deadline covers both the fetch and the independent EOF
+            // observation. It stays comfortably below the proxy's 5 s
+            // `RESPONSE_TIMEOUT`, so a client that fails to close early fails
+            // this deadline before the proxy's own timeout could close the
+            // connection and mask the regression with a vacuous EOF. The EOF is
+            // observed on the reference server's own socket, not via a
+            // test-driven signal.
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let error = fetch_bounded(&client, &format!("{base}/chunked-over-limit"))
+                    .await
+                    .expect_err("oversize response must be rejected");
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("exceeds {TOTAL_LIMIT} bytes")),
+                    "unexpected error: {error}"
+                );
+                observed_close.notified().await;
+            })
             .await
-            .unwrap()
-            .unwrap_err();
-            assert!(error
-                .to_string()
-                .contains(&format!("exceeds {TOTAL_LIMIT} bytes")));
-            // The reference server must observe the client's early close on its
-            // own socket, not a test-driven signal. This wait is shorter than
-            // the proxy's 5 s `RESPONSE_TIMEOUT`, so a client that fails to
-            // close early fails here before the proxy's own timeout could close
-            // the connection and mask the regression with a vacuous EOF.
-            tokio::time::timeout(std::time::Duration::from_secs(2), observed_close.notified())
-                .await
-                .expect("reference server did not observe the early connection close");
+            .expect("the early close was not observed within the combined deadline");
             owner.close();
         })
         .await;
