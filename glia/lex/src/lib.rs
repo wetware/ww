@@ -1,3 +1,5 @@
+pub mod geometry;
+
 pub type Span = std::ops::Range<usize>;
 
 #[derive(Debug, PartialEq, Eq)]

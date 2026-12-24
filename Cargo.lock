@@ -3152,6 +3152,10 @@ dependencies = [
 [[package]]
 name = "glia-lex"
 version = "0.1.0"
+dependencies = [
+ "unicode-segmentation",
+ "unicode-width",
+]
 
 [[package]]
 name = "glia-parser-probe"
