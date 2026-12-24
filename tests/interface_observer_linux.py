@@ -7,12 +7,18 @@ from pathlib import Path
 TEST = "host::interfaces::watch::linux::tests::namespace"
 
 
-def main(binary, image):
+def main(binary, image, topic_wasm=None):
+    test = TEST
+    extra = []
+    if topic_wasm:
+        test = "datagram::tests::interfaces::observed::namespace"
+        extra = ["-v", f"{topic_wasm.resolve(strict=True)}:/topic.wasm:ro",
+                 "-e", "TOPIC_WASM=/topic.wasm", "--tmpfs", "/tmp:mode=1777"]
     node = sp.check_output([
         "docker", "run", "--pull=never", "-d", "--network=none",
         "--cap-drop=ALL", "--cap-add=NET_ADMIN", "--read-only",
         "-v", f"{binary.resolve(strict=True)}:/probe:ro",
-        image, "sleep", "120",
+        *extra, image, "sleep", "120",
     ], text=True, timeout=15).strip()
 
     def ip(batch):
@@ -36,6 +42,14 @@ def main(binary, image):
         "restore": "link del probe43",
     }
 
+    if topic_wasm:
+        steps = {
+            "startup": add(41, 1),
+            "replace": steps["replace"],
+            "remove": "link del probe41",
+            "restore": add(41, 3),
+        }
+
     def timeout(*_):
         raise TimeoutError("interface observer stalled")
 
@@ -46,7 +60,7 @@ def main(binary, image):
         ip("link set lo up")
         proc = sp.Popen([
             "docker", "exec", "-i", "--user=65534:65534", node,
-            "/probe", "--exact", TEST, "--ignored", "--nocapture",
+            "/probe", "--exact", test, "--ignored", "--nocapture",
         ], text=True, stdin=sp.PIPE, stdout=sp.PIPE)
         for line in proc.stdout:
             print(line.rstrip(), flush=True)
@@ -67,5 +81,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("image", help="Local Linux image with iproute2 and dummy links")
+    parser.add_argument("--topic-wasm", type=Path, help="Run the P3 fanout binary with this Cell")
     args = parser.parse_args()
-    main(args.binary, args.image)
+    main(args.binary, args.image, args.topic_wasm)
