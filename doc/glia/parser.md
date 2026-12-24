@@ -129,7 +129,7 @@ terminate a Cell without a Glia diagnostic.
 
 ## Ordinary Cell measurements
 
-The [opt-in guest](../../tests/glia/parser) measured 532,326 encoded bytes
+The [opt-in guest](../../tests/glia/parser) measured 532,490 encoded bytes
 on macOS ARM64 with the repository release profile. The
 [host test](../../tests/glia_parser.rs) runs it in a fresh ordinary Cell
 per case. All 1,071 cases passed. Each checks that requested live allocation
@@ -147,16 +147,16 @@ policy and establishes no worst-case fuel guarantee.
 
 | Input | Fuel lower bound | Pages | Peak requested bytes |
 |---|---:|---:|---:|
-| M1 map | 416,068 | 18 | 14,156 |
-| 119,700-byte medium file | 118,135,752 | 44 | 1,398,549 |
-| 1,200 mixed helpers | 129,874,539 | 57 | 2,170,720 |
-| 32,765 groups | 225,417,099 | 91 | 3,874,820 |
-| 21,844 lambdas | 191,493,386 | 107 | 4,486,606 |
-| File application at token limit | 270,586,158 | 139 | 5,677,359 |
-| Phrase at both limits | 363,189,863 | 167 | 7,512,222 |
-| 65,534 open groups at EOF | 92,867,321 | 91 | 3,678,206 |
-| Unfinished nested initializers | 146,922,309 | 164 | 7,408,288 |
-| Malformed definition after nested locals | 196,271,012 | 84 | 3,698,009 |
+| M1 map | 416,133 | 18 | 14,156 |
+| 119,700-byte medium file | 118,161,888 | 44 | 1,398,549 |
+| 1,200 mixed helpers | 129,915,329 | 57 | 2,170,720 |
+| 32,765 groups | 225,548,149 | 91 | 3,874,820 |
+| 21,844 lambdas | 191,493,376 | 107 | 4,486,606 |
+| File application at token limit | 270,586,149 | 139 | 5,677,359 |
+| Phrase at both limits | 363,189,854 | 167 | 7,512,222 |
+| 65,534 open groups at EOF | 92,867,307 | 91 | 3,678,206 |
+| Unfinished nested initializers | 146,922,295 | 164 | 7,408,288 |
+| Malformed definition after nested locals | 196,323,420 | 84 | 3,698,009 |
 
 For comparison, the December 16 research candidate used the same metering
 guest, cap and seven common inputs, without the original synthetic scope
