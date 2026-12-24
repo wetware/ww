@@ -43,6 +43,7 @@ fn compile(source: &str) -> String {
 mod arithmetic;
 mod echo;
 mod qualification;
+mod string_calls;
 mod strings;
 mod write;
 
@@ -339,6 +340,7 @@ pub async fn test(
     assert_eq!(STAGE_LIMIT, ::cell::sched::MAX_COMPONENT_BYTES);
     p.production.controls(runtime).await;
     strings::test(&p).await;
+    string_calls::test(&p).await;
     timeout(Duration::from_secs(90), echo::test(&p))
         .await
         .expect("echo completion or cleanup");
