@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add an untrusted dictionary example with ordinary P3 Cells. The owner Cell
+  retains full dictionary authority; a client Cell receives a runtime membrane
+  allowlist that refuses updates at the capability boundary
+  ([#1088](https://github.com/wetware/ww/issues/1088)).
+
 - Create missing optional CID inputs in the native Cargo target before Fast P3
   native builds. This avoids repeated compilation of `ww` test and CLI
   executables in the same job ([#1253](https://github.com/wetware/ww/issues/1253)).

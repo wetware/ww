@@ -17,6 +17,7 @@ members = [
     "crates/guest/routing-key",
     "std/system",
     "examples/chess",
+    "examples/dictionary",
     "examples/discovery",
 ]
 exclude = [

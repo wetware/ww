@@ -1,0 +1,23 @@
+[package]
+name = "dictionary"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+capnp = { workspace = true }
+capnp-rpc = { workspace = true }
+membrane = { package = "wetware-membrane", path = "../../crates/membrane" }
+system = { path = "../../std/system" }
+
+[dev-dependencies]
+authority = { package = "wetware-authority", path = "../../crates/authority" }
+cache = { package = "ww-cache", path = "../../crates/cache" }
+futures = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+ww = { path = "../.." }
+
+[build-dependencies]
+capnpc = { workspace = true }
