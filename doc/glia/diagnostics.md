@@ -273,6 +273,14 @@ requirements in the [exchange proposal](diagnostic-exchange.md), including:
 - a CLI switch selecting JSON on stderr, while stdout remains reserved for
   the accepted binary artifact.
 
+Pre-dispatch missing-tool and policy diagnostics are a separate admission
+record approved jointly with Cape Town. Keep `tool_absent`,
+`policy_not_configured` and `cause_unavailable` distinct. Never infer tool
+absence from an unavailable status capability. Keep issuer generation
+identity separate from `Origin.source` revisions. The requirements and open
+issuer questions are in
+[admission diagnostics](diagnostic-exchange.md#admission-diagnostics-joint-proposal-with-cape-town).
+
 ### Compiler evidence still required (#866)
 
 Presentation cannot recover facts the observation does not retain. Remaining

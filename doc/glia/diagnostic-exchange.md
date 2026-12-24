@@ -113,13 +113,76 @@ supplies it.
   interruption presentation. The CLI maps supervisor cancellation to the
   same record.
 
+## Admission diagnostics (joint proposal with Cape Town)
+
+The issuer-side missing-tool proposal for #867/#1152 separates failures
+before compilation dispatch from compiler evidence. When a development owner
+policy withholds `glia.source`, it may export a scoped, read-only status
+capability inside that authorized session. The issuer status is the only
+source of its cause; the client never infers a cause or inspects installation
+state outside the session. `glia.source` remains withheld, the execution
+ceiling and single-result denial controls are unchanged, and there is no
+fallback or new execution authority. Unauthorized users are denied at login,
+receive no session and learn nothing about the installation.
+
+The approved admission causes are distinct:
+
+- `tool_absent`: the issuer status reports that the effective generation
+  lacks a required tool path such as `bin/glia/assembler.wasm`. Only the
+  missing bounded tool path and the fact of its absence may be disclosed.
+  No credentials, full image inventory or block CIDs are included.
+- `policy_not_configured`: the issuer status reports a policy-level reason
+  that source compilation is not exported or configured. The reason names no
+  installation internals.
+- `cause_unavailable`: no status capability is present (including the stock
+  owner policy), the status read fails, is cancelled or returns malformed or
+  unavailable data. The client reports the generic denial or explicit
+  cause-unavailable and must never infer `tool_absent` or
+  `policy_not_configured` from an unavailable status capability.
+
+`cause_unavailable` is not an authorization denial and not evidence about
+tools. An owner-policy denial at login remains before any session; it does
+not use these admission causes. Both withheld-grant paths remain
+`NotDispatched` and preserve the destination. They never become success or
+produce an artifact prefix.
+
+Presentation requirements:
+
+- Admission evidence is a separate record kind from compiler failure and
+  interruption. It must not map to `source_rejected`, `unsupported`,
+  `resource_limit` or `interrupted`, nor to compiler report codes.
+  Provisional presentation codes may use an `admission.` prefix; neither
+  codes nor CLI exit behavior are frozen.
+- Brief human output states what was withheld and the issuer's cause, shows
+  the missing tool path only for `tool_absent`, gives a cause-specific
+  explanation and action, and marks unavailable status no differently from
+  other missing evidence. Detailed and structured output retain the same
+  bounded admission facts without installation inventory.
+- A status RPC failure or cancellation is diagnostic-resolution failure, not
+  proof of absence. Cancellation of the compile operation itself remains an
+  interruption. The client must not retry a failed status read as an
+  installation probe.
+- The issuer's effective generation identity is separate from source
+  revisions. If a status includes an opaque bounded generation identifier,
+  presentation keeps it in an admission/generation field; it never becomes
+  `Origin.source`, a source revision or a source lookup key. Source
+  revisions remain scoped to source bytes and source availability remains
+  explicit.
+
+Open questions remain with Cape Town and the issuer owners: Cap'n Proto
+capability versus typed extra shape, whether to include the generation
+identifier and its owner-only disclosure boundary, exact
+`policy_not_configured` wording, and whether `ww auth check` / `ww auth stat`
+may read the same status inside an authorized session. No wire format,
+capability shape or CLI switch is selected here.
+
 ## Conceptual envelope and record (not wire)
 
 Reviewers should agree on responsibilities before selecting an encoding:
 
-- Envelope: schema version, record kind (`failure` or `interruption`),
-  bounded producer evidence record, optional source descriptors, and a
-  transport truncation marker.
+- Envelope: schema version, record kind (`failure`, `interruption` or
+  `admission`), bounded producer evidence record, optional source
+  descriptors, and a transport truncation marker.
 - Failure record: stage, class, provisional code, severity, primary origin,
   detail fields, effect evidence, missing-evidence identifiers, proof
   truncation flag.
@@ -135,7 +198,8 @@ limits require architectural review before any implementation freezes them.
 ## Review questions
 
 - **Cape Town:** encoding and framing, transport maximum, oversized-record
-  behavior, versioning and compatibility.
+  behavior, versioning and compatibility, and the joint admission status
+  capability shape with issuer owners.
 - **San Antonio:** shell source retention for rejected phrases, cancellation
   stage/site mapping, display frame budgets, and shared Unicode geometry
   (`unicode-width` 0.2.2 and `unicode-segmentation` 1.13.2; see
