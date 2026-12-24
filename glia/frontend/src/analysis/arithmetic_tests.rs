@@ -134,7 +134,7 @@ fn deep_grouping_and_long_sign_runs_use_bounded_stack() {
             );
             let mut work = 1 << 21;
             let a = analyze(&src, 1, &mut work).unwrap();
-            assert_eq!(a.tables.infix.len(), n);
+            assert_eq!(a.tables.join_indices.len(), n);
             let signs = a
                 .file()
                 .expressions()

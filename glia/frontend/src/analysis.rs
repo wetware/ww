@@ -11,9 +11,13 @@ mod arithmetic;
 mod branching_tests;
 mod check;
 #[cfg(test)]
+mod list_tests;
+#[cfg(test)]
 mod map_tests;
 mod operations;
 mod ordinary;
+#[cfg(test)]
+mod pattern_tests;
 mod pipe;
 #[cfg(test)]
 mod pipe_tests;
@@ -38,6 +42,9 @@ pub enum Failure {
     Entry(Origin),
     DuplicateOperation(Origin),
     Unresolved(Origin),
+    NonExhaustive(Origin),
+    RefutablePattern(Origin),
+    DuplicateBinder(Origin),
     /// The callee prefix and its resolved outer constructor at the failed stage.
     NotCallable {
         site: Origin,
@@ -75,6 +82,9 @@ enum Problem {
     DuplicateOperation(Origin),
     UnsupportedType(Origin),
     Unresolved,
+    NonExhaustive,
+    RefutablePattern,
+    DuplicateBinder,
     NotCallable(Constructor),
     Unsupported,
     Solver(Error),
@@ -93,6 +103,9 @@ impl Problem {
             Self::UnsupportedType(origin) => Failure::Unsupported(origin),
             Self::Entry => Failure::Entry(site),
             Self::Unresolved => Failure::Unresolved(site),
+            Self::NonExhaustive => Failure::NonExhaustive(site),
+            Self::RefutablePattern => Failure::RefutablePattern(site),
+            Self::DuplicateBinder => Failure::DuplicateBinder(site),
             Self::NotCallable(actual) => Failure::NotCallable { site, actual },
             Self::Unsupported => Failure::Unsupported(site),
             Self::Solver(Error::Mismatch { expected, actual }) => Failure::Mismatch {
@@ -127,6 +140,16 @@ impl Parameters {
     fn range(self) -> std::ops::Range<usize> {
         self.start..self.start + self.len
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatternFact {
+    /// On a case root, the ordered static join through this arm, starting
+    /// with the scrutinee. Only the selected arm runs at evaluation time.
+    pub arm_effect: Option<JoinOperand>,
+    pub ty: crate::types::Ty,
+    /// Only a named leaf extends the lexical scope.
+    pub binding: Option<BindingId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +229,7 @@ enum Detail {
     Ordinary,
     Atom,
     NonexpansiveProduct,
+    NonexpansiveOption,
     /// Ordered map construction. Values evaluate in source order.
     Map {
         start: usize,
@@ -214,6 +238,10 @@ enum Detail {
     Literal(Parameters),
     Perform(usize),
     Infix(usize),
+    List {
+        start: usize,
+        nonexpansive: bool,
+    },
     Pipe(usize),
 }
 
@@ -235,10 +263,11 @@ struct Tables {
     operations: Option<operations::Operations>,
     bindings: Vec<Binding>,
     facts: Vec<Option<Fact>>,
+    patterns: Vec<Option<PatternFact>>,
     parameters: Vec<ParameterFact>,
     stages: Vec<Application>,
-    // One index into Graph::joins per binary operator, grouped by expression.
-    infix: Vec<u32>,
+    // Ordered cumulative joins for flat infix chains and list literals.
+    join_indices: Vec<u32>,
     // Ordered cumulative joins for map literal values.
     map_joins: Vec<u32>,
     // One index into Application stages per forward stage, grouped by expression.
@@ -275,6 +304,47 @@ impl Tables {
             }
         }))
     }
+
+    fn list<'a>(
+        &'a self,
+        expr: Expr<'a>,
+        fact: &Fact,
+        joins: &'a [crate::types::Join],
+    ) -> Option<impl ExactSizeIterator<Item = ListItem<'a>> + DoubleEndedIterator + 'a> {
+        let (Expression::List(elements, tail), Detail::List { start, .. }) =
+            (expr.kind(), fact.detail)
+        else {
+            return None;
+        };
+        let count = elements.iter().len();
+        Some((0..count + usize::from(tail.is_some())).map(move |i| {
+            let expression = elements.get(i).or(tail).unwrap();
+            let item = self.facts[expression.index()].unwrap();
+            let prefix = if i == 0 {
+                item.effect
+            } else {
+                joins[self.join_indices[start + i - 1] as usize].result
+            };
+            ListItem {
+                expression,
+                is_tail: i == count,
+                judgment: item.judgment,
+                effect: item.effect,
+                prefix,
+            }
+        }))
+    }
+
+    fn pattern(
+        &self,
+        arena: &crate::syntax::arena::Arena,
+        pattern: crate::Pattern<'_>,
+    ) -> Option<PatternFact> {
+        if !std::ptr::eq(pattern.arena, arena) {
+            return None;
+        }
+        self.patterns[pattern.index()]
+    }
 }
 
 /// One string-key entry in source order with its static evaluation prefix.
@@ -284,6 +354,16 @@ pub struct MapItem<'a> {
     pub value: Expr<'a>,
     pub judgment: Judgment,
     pub effect: JoinOperand,
+    pub prefix: JoinOperand,
+}
+
+/// One original list operand. A final spread contributes its tail once.
+pub struct ListItem<'a> {
+    pub expression: Expr<'a>,
+    pub is_tail: bool,
+    pub judgment: Judgment,
+    pub effect: JoinOperand,
+    /// Static evaluation through this item, including identity folds.
     pub prefix: JoinOperand,
 }
 
@@ -388,6 +468,21 @@ impl<'s> Analysis<'s> {
         expr: Expr<'a>,
     ) -> Option<impl ExactSizeIterator<Item = MapItem<'a>> + DoubleEndedIterator + 'a> {
         self.tables.map(expr, self.fact(expr)?, self.graph.joins())
+    }
+
+    /// Ordered elements followed by the optional spread, without allocation.
+    pub fn list<'a>(
+        &'a self,
+        expr: Expr<'a>,
+    ) -> Option<
+        impl ExactSizeIterator<Item = crate::analysis::ListItem<'a>> + DoubleEndedIterator + 'a,
+    > {
+        self.tables.list(expr, self.fact(expr)?, self.graph.joins())
+    }
+
+    /// Pattern identities are local to this parse, including discarded fields.
+    pub fn pattern(&self, pattern: crate::Pattern<'_>) -> Option<PatternFact> {
+        self.tables.pattern(&self.file.arena, pattern)
     }
 
     /// Reject expressions borrowed from another parse, even at identical spans.

@@ -18,18 +18,23 @@ definition = "let" binder [ parameter { parameter } [ "!pure" ] ] "=" expr
 binder     = identifier | "_"
 parameter  = binder | "(" ")"
 expr       = definition "in" expr | "func" parameter { parameter } "->" expr
-           | "if" expr "then" expr "else" expr | pipe
-pipe       = compare { "|" compare }
-compare    = sum [ comparison sum ]
+           | "let" pair_pat "=" expr "in" expr
+           | "match" expr "{" arm { arm } "}"
+           | "if" expr "then" expr "else" expr | sum [ comparison sum ]
+arm        = "case" pattern "->" expr
+pattern    = binder | "None" | "Some" pattern | "true" | "false"
+           | pair_pat | list_pat | "(" pattern ")"
+pair_pat   = "(" pattern "," pattern ")"
+list_pat   = "[" [ pattern { "," pattern } [ "," ".." binder ] ] "]"
 comparison = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum        = product { ("+" | "-") product }
 product    = unary { "*" unary }
 unary      = "-" unary | apply
 apply      = ( atom | "perform" name atom ) { atom }
-atom       = name | decimal | string_literal | "true" | "false"
-           | "(" [ expr [ "," expr ] ] ")" | map
-map        = "{" [ map_entry { "," map_entry } ] "}"
-map_entry  = string_literal ":" expr
+atom       = "None" | "Some" atom
+           | name | decimal | string_literal | "true" | "false"
+           | "[" [ expr { "," expr } [ "," ".." expr ] ] "]"
+           | "(" [ expr [ "," expr ] ] ")"
 name       = identifier [ "::" identifier ]
 
 prelude    = { "operation" name ":" type "->" type "!" "{" effects "}" }
@@ -40,8 +45,9 @@ effect     = identifier [ "(" identifier ")" ]
 
 Identifiers match `[A-Za-z][A-Za-z0-9_]*`. Reserve `let`, `in`, `func`,
 `perform` and `operation`. In source expressions and binders, also reserve
-`true`, `false`, `if`, `then` and `else`. These five words remain available as
-members after `::`. Recognize `!pure` as one token. In a type,
+`true`, `false`, `if`, `then`, `else`, `Some`, `None`, `match`, `case` and
+`record`. These additional words remain available as members after `::`.
+Recognize `!pure` as one token. In a type,
 `Option` requires one type argument.
 `decimal` contains one or more ASCII digits. Whitespace, including newline,
 separates tokens where needed. A new top-level `let` starts the next
@@ -58,18 +64,6 @@ includes the quotes and uses the original source byte offsets. The
 literal has type `string` and an empty evaluation row. Leave a gap
 in `f "x"`. The adjacent form `f"x"` is reserved for interpolation.
 
-A map literal has one value type and string keys written as string literals.
-`{}` introduces a fresh value type. Each nonempty entry evaluates its value
-from left to right and unifies it with the shared value type. A conflicting
-value reports the mismatch at that value's span. Keys decode by the same
-rules as string literals and preserve exact UTF-8 bytes without
-normalization. Duplicate-key literal policy remains unspecified. A map
-literal generalizes eligible value variables when every value is
-nonexpansive. Use `Expression::Map`, `Analysis::map` or `Checked::map` for
-ordered key spans, decoded key bytes, value judgments, exact effect
-occurrences and cumulative prefixes. Command IR and the scalar shell reject
-map literals as `Unsupported`. Memory lookup and update remain later work.
-
 Comparisons bind less tightly than arithmetic. Reject ungrouped chains.
 The checker supports signed i32 ordering and equality, and equality of
 strings by decoded UTF-8 bytes. Both `==` and `!=` require operands of
@@ -79,24 +73,27 @@ Check both arms against the same result type. Evaluate the condition
 once and run only the selected arm. Use parentheses around a conditional
 as an application or arithmetic operand.
 
-A single forward bar `|` is left-associative and binds less tightly than
-application, arithmetic and comparisons. Evaluate the left expression once,
-then evaluate the right stage once, then invoke its result on the saved left
-value before evaluating a following stage. In `x | f a | g`, the stage
-`f a` finishes ordinary staged application before the pipe invokes the
-resulting function on `x`. Retain both operand spans, the pipe span, stage
-judgments and ordered effect joins. Use `Analysis::pipe` or `Checked::pipe`
-for ordered `PipeStep` values; each stage reuses an `Application` with the
-input judgment as argument and the stage judgment as callee. A type mismatch
-reports the incompatible stage span using the preceding result and expected
-input. The pipe belongs inside a binding's right-hand side. Keep inline and
-leading-bar multiline forms equivalent. `||` is one reserved token for
-future short-circuit disjunction and does not parse as two stages.
+Use `Some (f x)` for a computed payload. A local pair binding accepts
+only names, discards and nested pairs. Pattern names start with a
+lowercase letter and must be unique within one pattern. Evaluate the
+initializer once. Both fields become visible in the body together.
+Top-level definitions still require a single binder.
 
-These are [source checking rules](source-analysis.md#branching) and
-[forward application rules](source-analysis.md#forward-application).
-The scalar shell adapter and command IR do not yet execute these forms;
-they reject checked pipeline forms as `Unsupported`.
+An immutable list has one element type. Evaluate the elements once in
+source order, followed by the optional tail. In `[x, y, ..xs]`, the tail
+`xs` must be a list of the same element type. Write `first [1]` with a
+gap. The adjacent form `first[1]` is reserved for indexing and rejected.
+List patterns without a tail require an exact length. A final `..name`
+binds the remaining list and `.._` discards it. Require at least one
+head before a tail. List patterns are refutable and require a match.
+
+A match evaluates its subject once and executes only the first matching
+arm. Check all arms against a common result type. Include the subject
+and all arms in static effect inference. Cover every possible value of
+the subject type, even for a literal subject.
+
+These are [source checking rules](source-analysis.md#branching).
+The scalar shell adapter and command IR do not yet execute these forms.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin
@@ -124,7 +121,7 @@ and higher-order functions over pairs remain available.
 Ordinary bindings, including higher-order helpers, use application. Thus
 `perform double 3` parses, then fails checking because `double` names a
 function. These forms cover the M1 corpus without function annotations on every
-definition. Full type annotations, general effect-row syntax, pattern matching
+definition. Full type annotations, general effect-row syntax, user-defined variants
 and handler grammar remain later work.
 
 ## Operand order (#866)

@@ -596,3 +596,32 @@ fn bool_mismatch_preserves_scalar_bindings() {
     );
     d.succeeds("double 21", Scalar::I32(42));
 }
+
+#[test]
+fn patterns_distinguish_incomplete_coverage_from_unsupported_execution() {
+    let mut d = Driver::new();
+    d.succeeds("let n = 21", Scalar::I32(21));
+    let bad = d.run("match None { case Some n -> n }");
+    assert_eq!(bad.outcome, Outcome::Rejected);
+    assert!(d
+        .client
+        .take_display()
+        .unwrap()
+        .text
+        .contains("match does not cover every case"));
+    for source in [
+        "Some n",
+        "match None { case Some n -> n case None -> 0 }",
+        "let (n, _) = (0, n) in n",
+        "[n]",
+        "match [n] { case [] -> 0 case [x, .._] -> x }",
+    ] {
+        let result = d.run(source);
+        assert_eq!(result.outcome, Outcome::Rejected);
+        assert!(matches!(
+            result.result,
+            Err(EvalError::Admission(AdmissionFailure::Unsupported(_)))
+        ));
+    }
+    d.succeeds("n * 2", Scalar::I32(42));
+}

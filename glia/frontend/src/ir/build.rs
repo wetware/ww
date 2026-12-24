@@ -94,6 +94,11 @@ impl<'a> Program<'a> {
             let op = match expr.kind() {
                 Expression::Map(..)
                 | Expression::Pipe(..)
+                | Expression::List(..)
+                | Expression::OptionSome(_)
+                | Expression::OptionNone
+                | Expression::Match(..)
+                | Expression::Destructure(..)
                 | Expression::Bool(_)
                 | Expression::Compare(..)
                 | Expression::If(..) => {

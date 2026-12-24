@@ -11,7 +11,8 @@ and replay policy with full capture discovery.
 The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32, string and Boolean literals,
 wrapping arithmetic, comparisons, expression-valued conditionals, grouping,
-string-key map literals, binary products, function literals,
+binary products, local pair patterns, immutable lists, Option constructors,
+exhaustive matches, function literals,
 grouped parameters, explicit `!pure` requirements, staged calls and
 operations from a selected prelude. Callers can also select ordinary pair projections,
 byte conversions and option elimination independently.
@@ -29,7 +30,7 @@ no language verdict.
 The [outgoing-link probe](../../glia/frontend/tests/fixtures/links.glia)
 keeps the path predicates from [Learn Glia](https://github.com/wetware/ww/blob/5d7d7157d5874256543f667729bb9b5d124d455a/docs/glia/tutorials/frontier/index.md#L10-L14).
 It replaces the lists with their lengths, so `links` infers
-`string -> i32`. The unmodified program requires list construction.
+`string -> i32`. The [list probe](#immutable-lists) keeps the original lists.
 
 Ordering constrains the left operand to i32 before checking the right.
 Equality checks both expressions. Either side can determine the scalar
@@ -56,49 +57,137 @@ possible effects, including effects in an unselected literal branch.
 They do not instruct a consumer to run both arms. Function results keep
 their latent effects until application.
 
-## Map types and literals
+## Immutable lists
 
-`Shape::Map(Ty)` is an immutable resident map with fixed string keys and one
-value type. `Constructor::Map` names it in diagnostics. `{}` allocates a
-fresh value variable. Each map entry key is a string literal; the parser
-decodes escapes with the same code as `string_literal` and preserves the
-decoded UTF-8 bytes without normalization. Duplicate-key literal semantics
-remain unspecified; no probe uses or asserts a duplicate key.
+The [crawler fixture](../../glia/frontend/tests/fixtures/list-links.glia)
+checks the original `links` definition as `string -> list<string>`, including
+duplicate paths and the empty default. The same file uses `prepend` and
+`first` independently at `string` and `i32`. These are ordinary source
+functions.
 
-Entry values evaluate in source order and unify against one shared value
-type. A mismatch points at the conflicting value. The final map fact joins
-the value effects in that order, preserving identity joins even when rows
-coincide. Map values generalize through `Initializer::NonexpansiveMap` only
-when every value is nonexpansive. A bound expansive map remains monomorphic.
+`[]` introduces a fresh element type. For a nonempty list the first
+element determines the shared type. Check each subsequent element
+against that type before visiting the next expression. Unify the final
+spread with the entire list type. The occurs check rejects `[x, ..x]`.
+Generalize a list value only when every element and the optional tail
+are nonexpansive. Preserve captured weak variables in the scheme.
+Constructing a list of functions leaves their body effects latent.
 
-`Expression::Map(MapEntries)` exposes ordered entries with key span, decoded
-`key_text` and value expression. `Analysis::map` and `Checked::map` return an
-allocation-free double-ended iterator of `MapItem` values: key span and
-decoded bytes, value expression, judgment, exact effect occurrence and
-cumulative prefix. The last prefix agrees with `Analysis::effect`. Foreign
-expressions return None. Command IR and scalar shell admission return
-`Unsupported` at the map literal span. Lookup, update and map equality are
-not part of this checkpoint.
+`Analysis::list` and `Checked::list` reject foreign expressions and lend
+an allocation-free, double-ended iterator with an exact remaining length.
+Each `ListItem` retains the expression, tail flag, judgment, original
+effect occurrence and cumulative effect. The first prefix is the first
+operand's effect. Each subsequent prefix joins the previous prefix with
+the next operand, even for equal rows. A spread contributes one operand.
+The final prefix agrees with the enclosing list effect. An empty list
+has no operands.
 
-### Map qualification
+The parser represents `[a, b]` as two cons patterns ending in an empty
+pattern. In `[a, b, ..rest]` the final binder has the subject's list type.
+The coverage check splits an empty list from a cons with two fields,
+preserving correlations between heads and tails. A wildcard covers both
+constructors. Both planners agreed with direct enumeration for all 63
+nonempty subsets of six Boolean list patterns. The patterns inspect at
+most two heads, so lengths zero through three cover all distinctions.
 
-The 70-byte fixture `let table = {"é": 1, "e\u{301}": 2} let main () = let _ = table in ()`
-checked in an ordinary P3 Cell under both planners.
+Persistent tests retain polymorphic empty lists and check rollback of
+weak element refinements after a failed check or rejected admission.
+The command IR and scalar shell reject executable list forms as
+`Unsupported`. No test here establishes runtime list representation,
+evaluation order or execution of the crawler.
 
-| Planner | Charged work | Fuel lower bound | Pages | Peak requested bytes |
-|---|---:|---:|---:|---:|
-| Full | 92 | 219,325 | 18 | 12,539 |
-| Guarded | 83 | 215,532 | 18 | 12,539 |
+### List qualification
 
-The 51-byte `map-literal-mixed` fixture reported `Mismatch` under both
-planners (fuel lower bounds 162,713 and 162,715). The ordinary P3 parser
-Cell passed 1,063 cases, including four map cases. Earlier 1,059 cases
-retained outcomes and reported checker counters; twelve used one additional
-page, six syntax-error diagnostics increased peak requested bytes by 162,
-and fuel lower bounds changed by −2.89% to +8.81%. Native map fault injection
-covered 1,172 allocation attempts and 14,670 work cutoffs across both
-planners and all five replay policies; 80 allocation failures truncated
-optional evidence. Both production P3 frontend builds validated.
+The 485-byte list fixture checked nine application stages in an ordinary
+P3 Cell. Both planners used 18 pages and peaked at 44,397 requested bytes.
+
+| Planner | Charged work | Fuel lower bound |
+|---|---:|---:|
+| Full | 1,333 | 974,147 |
+| Guarded | 999 | 888,485 |
+
+Compared with the Option probe at `8d18bd02`, all 1,077 prior cases kept
+their outcomes and reported checker counters. The 18 additions cover
+the list fixture and eight rejections under each planner. The metered
+probe grew from 537,601 to 558,023 bytes. Fifteen previous cases used
+one more page and the products parse used seven fewer. Peak requests
+increased in 34 cases, by at most 131,072 bytes on the partial parse.
+Fuel lower bounds rose by up to 18.54% on the unfinished input with
+65,534 open groups. These are cross-build observations. See the
+[parser bounds](parser.md#requested-storage) for the wider state indices.
+
+Checker fault injection under both planners and all five replay policies
+covered 1,452 allocation attempts and 18,085 work cutoffs. Seventy
+allocation failures truncated optional evidence. The mandatory conflict
+and exact-budget retries remained intact. The small-stack controls
+checked a 4,096-head pattern and a 4,096-element literal.
+
+## Options and local patterns
+
+The [crawler fixture](../../glia/frontend/tests/fixtures/bump.glia)
+checks `bump : Option i32 → Option i32` and
+`repeated : ('a * i32) → bool`. The two calls to `repeated` use a string
+and a Boolean in the first field. The library inventory reserves
+`increment` for the map helper. Maps and their callbacks remain separate.
+
+`None` introduces a fresh element type. `Some` preserves the exact
+payload evaluation occurrence. Both use the same `Shape::Option` as
+`Byte::of_i32` and `Option::fold`. A constructor is nonexpansive if
+its payload is nonexpansive. A match is expansive. Each arm binds one
+monomorphic instance of the subject. Arm bindings stay local.
+
+A local pair pattern opens a declaration mark per name at the same
+boundary before checking the single initializer. Match the complete
+pattern before freezing any field. Close the marks in reverse order.
+Each field of a nonexpansive initializer can generalize its local
+variables. Captured weak variables remain shared. An expansive initializer
+keeps all fields monomorphic. The enclosing expression accounts for
+initializer effects once. Reading a field does not run the initializer.
+
+`Expression::Match` retains the subject and ordered pattern/body pairs.
+`Expression::Destructure` retains the pattern, initializer and body.
+`Analysis::pattern` and `Checked::pattern` validate arena identity and
+return the original type handle and optional source binding ID. Follow
+`PatternKind` children for the payload or specific field. On each case
+root, `PatternFact::arm_effect` identifies the cumulative join through
+that arm. The final join agrees with the enclosing expression even
+when several calls share one physical row. Execution still requires
+lowering that selects just the first matching arm.
+
+The [coverage check](../../glia/frontend/src/analysis/check/patterns.rs)
+starts with one row per arm. Each column describes one remaining field.
+Decompose pairs together and split Boolean, Option and list columns by
+constructor. Carry binders into every compatible branch. A row of binders
+covers its domain. An empty matrix leaves a gap. This preserves correlations
+such as the missing `(Some _, None)` in `(None, _)` and `(_, Some _)`.
+Every split reduces the remaining constructor count along that path.
+Nested matches use explicit work stacks. Coverage can take exponential
+work across independent fields. Duplicate-name checks and repeated field
+planning can take quadratic work. Charge visits, spelling comparisons and
+row copies against the current transaction. Allocation and work failures
+return a resource error. The checker reports missing coverage, refutable
+local components and repeated names as source errors. Redundant arms
+are still checked and contribute effects.
+
+### Qualification
+
+The ordinary Cell replay of `bump.glia` checks four applications. Each
+mode used 18 pages with a peak of 30,420 requested bytes.
+
+| Planner | Charged work | Fuel lower bound |
+|---|---:|---:|
+| Full | 680 | 618,062 |
+| Guarded | 590 | 590,751 |
+
+Compared with the branching probe at `c81ce506`, all 1,059 previous
+cases kept their outcomes and reported checker counters. The 18 new
+cases cover the fixture and eight rejections under each planner.
+The metered probe grew from 513,214 to 537,601 bytes. Twelve existing
+cases used one more page. Six syntax rejection cases requested 168 more
+peak bytes. Fuel lower bounds changed by −2.80% to +17.84%. The largest
+increase occurred on 65,534 open groups at EOF. These are cross-build
+observations from `make test-glia-parser`. They establish no production
+fuel guarantee or executable pattern behavior.
 
 ## Observing a failure (2e.1)
 

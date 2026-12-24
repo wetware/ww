@@ -1,6 +1,6 @@
 use crate::{Binder, Comparison, Identifier, Operator, Parameter, Span, Spanned};
 use crate::parser::{self, Failure, Parsed, Token};
-use crate::syntax::arena::{Arena, Def, DefId, ExprId, MapField, NameId, Node, Root};
+use crate::syntax::arena::{Arena, Def, DefId, ExprId, MapField, NameId, Node, Pat, PatId, Root};
 
 grammar<'input>(source: &'input str, arena: &mut Arena);
 
@@ -18,17 +18,20 @@ extern {
         "else" => Token::Symbol("else"),
         "true" => Token::Symbol("true"),
         "false" => Token::Symbol("false"),
-        "==" => Token::Symbol("=="),
-        "!=" => Token::Symbol("!="),
-        "<" => Token::Symbol("<"),
-        "<=" => Token::Symbol("<="),
-        ">" => Token::Symbol(">"),
-        ">=" => Token::Symbol(">="),
-        "let" => Token::Symbol("let"),
-        "in" => Token::Symbol("in"),
+        "comparison" => Token::Compare(<Comparison>),
+        "Some" => Token::Symbol("Some"),
+        "None" => Token::Symbol("None"),
+        "match" => Token::Symbol("match"),
+        "case" => Token::Symbol("case"),
+        "[" => Token::Symbol("["),
+        "]" => Token::Symbol("]"),
+        ".." => Token::Symbol(".."),
+        "{case" => Token::Symbol("{case"),
         "{" => Token::Symbol("{"),
         "}" => Token::Symbol("}"),
         ":" => Token::Symbol(":"),
+        "let" => Token::Symbol("let"),
+        "in" => Token::Symbol("in"),
         "func" => Token::Symbol("func"),
         "perform" => Token::Symbol("perform"),
         "(" => Token::Symbol("("),
@@ -77,7 +80,29 @@ Definition: DefId =
         arena.define(Def { span, binder, parameters, pure, body }).map_err(Into::into)
     };
 
+PairPattern: PatId = <l:@L> "(" <x:Pattern> "," <y:Pattern> ")" <r:@R> =>?
+    arena.pattern(l..r, Pat::Pair(x, y)).map_err(Into::into);
+Pattern: PatId = {
+    <l:@L> "[" "]" <r:@R> =>? arena.pattern(l..r, Pat::EmptyList).map_err(Into::into),
+    <l:@L> "[" <heads:Comma<Pattern>> <tail:("," ".." <Bind>)?> "]" <r:@R> =>? {
+        let rest = tail.map(|b| arena.pattern(b.span.clone(),Pat::Bind(b))).transpose()?;
+        arena.list_pattern(l..r,heads,rest).map_err(Into::into)
+    },
+    <b:Bind> =>? arena.pattern(b.span.clone(), Pat::Bind(b)).map_err(Into::into),
+    <l:@L> "None" <r:@R> =>? arena.pattern(l..r, Pat::None).map_err(Into::into),
+    <l:@L> "Some" <x:Pattern> <r:@R> =>? arena.pattern(l..r, Pat::Some(x)).map_err(Into::into),
+    <l:@L> "true" <r:@R> =>? arena.pattern(l..r, Pat::Bool(true)).map_err(Into::into),
+    <l:@L> "false" <r:@R> =>? arena.pattern(l..r, Pat::Bool(false)).map_err(Into::into),
+    "(" <x:Pattern> ")" => x,
+    PairPattern,
+};
+Arm: (PatId, ExprId) = "case" <Pattern> "->" <Expr>;
+
 Expr: ExprId = {
+    <l:@L> "match" <v:Expr> "{case" <arms:Nonempty<Arm>> "}" <r:@R> =>?
+        arena.push(l..r, Node::Match(v, arms)).map_err(Into::into),
+    <l:@L> "let" <p:PairPattern> "=" <rhs:Expr> "in" <body:Expr> =>?
+        arena.push(l..arena[body].span.end, Node::Destructure(p, rhs, body)).map_err(Into::into),
     <l:@L> <d:Definition> "in" <body:Expr> =>?
         arena.push(l..arena[body].span.end, Node::Let(d, body)).map_err(Into::into),
     <l:@L> "func" <params:Nonempty<Param>> "->" <body:Expr> =>?
@@ -90,16 +115,8 @@ Expr: ExprId = {
 Pipe: Span = <l:@L> "|" <r:@R> => l..r;
 CompareExpr: ExprId = {
     Sum,
-    <x:Sum> <at:@L> <op:Compare> <y:Sum> =>?
+    <x:Sum> <at:@L> <op:"comparison"> <y:Sum> =>?
         arena.push(arena[x].span.start..arena[y].span.end, Node::Compare(x, op, at, y)).map_err(Into::into),
-};
-Compare: Comparison = {
-    "==" => Comparison::Equal,
-    "!=" => Comparison::NotEqual,
-    "<" => Comparison::Less,
-    "<=" => Comparison::LessEqual,
-    ">" => Comparison::Greater,
-    ">=" => Comparison::GreaterEqual,
 };
 Sum: ExprId = {
     <x:Product> <rest:List<(Add Product)>> =>?
@@ -150,9 +167,18 @@ MapEntry: MapField = <l:@L> "string" <end:@R> ":" <value:Expr> =>?
     parser::map_entry(source, l..end, value).map_err(Into::into);
 
 Primary: ExprId = {
+    <l:@L> "[" "]" <r:@R> =>? arena.push(l..r, Node::List(Vec::new(), false)).map_err(Into::into),
+    <l:@L> "[" <items:Comma<Expr>> "]" <r:@R> =>?
+        arena.push(l..r, Node::List(items, false)).map_err(Into::into),
+    <l:@L> "[" <items:Comma<Expr>> "," <at:@L> ".." <tail:Expr> "]" <r:@R> =>? {
+        let items = parser::append(items, tail, at)?;
+        arena.push(l..r, Node::List(items, true)).map_err(Into::into)
+    },
     <l:@L> "{" "}" <r:@R> =>? arena.push(l..r, Node::Map(Vec::new())).map_err(Into::into),
     <l:@L> "{" <entries:MapEntries> "}" <r:@R> =>?
         arena.push(l..r, Node::Map(entries)).map_err(Into::into),
+    <l:@L> "Some" <x:Atom> <r:@R> =>? arena.push(l..r, Node::OptionSome(x)).map_err(Into::into),
+    <l:@L> "None" <r:@R> =>? arena.push(l..r, Node::OptionNone).map_err(Into::into),
     <l:@L> "true" <r:@R> =>? arena.push(l..r, Node::Bool(true)).map_err(Into::into),
     <l:@L> "false" <r:@R> =>? arena.push(l..r, Node::Bool(false)).map_err(Into::into),
     <l:@L> "string" <r:@R> =>?
