@@ -90,10 +90,16 @@ function definitions and function literals retain ordinary generalization
 and the value restriction. `!pure` constraints cover the cumulative effect.
 `Analysis::pipe` rejects foreign expressions and makes no allocation.
 `||` remains one token and is rejected until short-circuit disjunction lands.
-Checked IR and the scalar shell report `Unsupported` for pipeline expressions
-at their source span. No test here establishes runtime ordering, failure
-short-circuiting or once-only execution; those remain lowering and shell
-obligations.
+Checked IR retains each stage expression, `|` span, cumulative span, ordered
+inner and outer joins and the exact application occurrence. Command
+specialization and emission execute flat pipelines over closed unary
+scalar/string transformations and closed callback literals. They preserve
+input-first once-only evaluation, exactly-once stage construction, left
+associativity, callback latent effects only at invocation and typed failure
+short-circuiting. Computed or dynamic targets, partial applications and
+captures remain `Unsupported` at the stage span. The scalar shell adapter
+still reports checked pipeline forms as `Unsupported`. Executable ordinary
+Cell probes are in [the forward-application checks](../../tests/glia/emission/pipe.rs).
 
 ### Forward application qualification
 

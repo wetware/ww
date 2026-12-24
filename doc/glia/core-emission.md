@@ -153,6 +153,34 @@ their static import and data requirements. The
 write ranges, actual function invocations, arguments, results, condition
 once-only evaluation, and unselected effects that never run.
 
+## Forward application
+
+The [logical planner](../../glia/frontend/src/ir/specialize.rs) lowers each
+pipe stage in input-first order. It suspends the evaluated input on the
+machine stack, evaluates stage construction once, then invokes the stage
+transformation on the saved input before evaluating the next stage. Closed
+unary named functions and aliases use planned private calls with the original
+declaration and call occurrence. Closed callback literals bind their original
+formal from the suspended input and inline their body under a synthetic
+lexical scope. Callback body effects run only on invocation. A stage
+construction expression may contain local `let` initializers and effects;
+its result must resolve statically to a supported closed function or callback.
+
+Each stage keeps its exact checked `PipeStage` identity, operator and
+cumulative spans, application occurrence and inner and outer joins. Both
+planners produce identical actions. The emitter validates suspended pipe
+frames, callback formal slots, scope restoration and branch baselines. Typed
+failures from input evaluation, stage construction or a callback body return
+early and skip all later stages. Unsupported dynamic targets, partial
+applications and captures return `Unsupported` at the stage span.
+
+The charged scan accounts for suspended pipe frames, callback regions and
+branch-binding rollback capacity. Emission limits include pipe callback
+formals and locals. [Ordinary Cell probes](../../tests/glia/emission/pipe.rs)
+observe input, stage-construction and callback write ranges, actual direct
+stage calls, arguments and results, left associativity, failure prefixes and
+unselected effects that never run.
+
 ## Byte input
 
 The [reader](../../glia/frontend/src/ir/command/read.rs) adds one
@@ -181,15 +209,18 @@ over actions, formatted output bytes and possible buffer copies. The first
 pass declares locals. The second installs bindings at their stores. An
 owner index distinguishes activations in a single scratch table.
 
-For arithmetic, comparison, conditional and byte plans a charged scan counts
-instructions and peak logical and machine operands, including conversion
-temporaries and text pairs. Scratch includes suspended operands, suspended
-comparison frames, conditional regions, branch-binding rollback capacity and
-a stack of fold records. Each comparison frame checks its node and operand
-kind. Each conditional region checks its node, result kind, phase and
-baselines. Each fold record checks the fold identity, stage order and operand
-depth at the conditional join. The emitter reserves one temporary local per
-function that converts, reads or writes and one local per callback formal.
+For arithmetic, comparison, conditional, forward-application and byte plans
+a charged scan counts instructions and peak logical and machine operands,
+including conversion temporaries and text pairs. Scratch includes suspended
+operands, suspended comparison frames, conditional regions, suspended pipe
+frames, callback regions, branch-binding rollback capacity and a stack of fold
+records. Each comparison frame checks its node and operand kind. Each
+conditional region checks its node, result kind, phase and baselines. Each
+pipe frame checks its stage and input kind, and each callback region checks
+its stage, result kind, scope restoration and baselines. Each fold record
+checks the fold identity, stage order and operand depth at the conditional
+join. The emitter reserves one temporary local per function that converts,
+reads or writes and one local per callback formal.
 
 Emission limits count functions including the wrapper and imports, slots per
 function including arguments, planned actions, scratch bytes and text bytes.

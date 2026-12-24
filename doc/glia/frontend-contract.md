@@ -77,10 +77,14 @@ input. The pipe belongs inside a binding's right-hand side. Keep inline and
 leading-bar multiline forms equivalent. `||` is one reserved token for
 future short-circuit disjunction and does not parse as two stages.
 
-These are [source checking rules](source-analysis.md#branching).
-Checked IR and command specialization preserve them, and the command
-emitter executes scalar comparisons and expression conditionals. The
-scalar shell adapter still rejects these forms.
+These are [source checking rules](source-analysis.md#branching) and
+[forward application rules](source-analysis.md#forward-application).
+Checked IR retains each pipeline stage, operator span, cumulative span,
+ordered joins and application occurrence. Command specialization and
+emission execute supported closed unary scalar/string stage transformations
+and closed callback literals. Unsupported stage constructions, captures
+and dynamic targets remain `Unsupported`. The scalar shell adapter still
+rejects checked pipeline forms.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin

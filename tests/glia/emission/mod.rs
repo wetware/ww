@@ -43,6 +43,7 @@ fn compile(source: &str) -> String {
 mod arithmetic;
 mod branching;
 mod echo;
+mod pipe;
 mod qualification;
 mod string_calls;
 mod strings;
@@ -354,6 +355,7 @@ pub async fn test(
     strings::test(&p).await;
     string_calls::test(&p).await;
     branching::test(&p).await;
+    pipe::test(&p).await;
     timeout(Duration::from_secs(90), echo::test(&p))
         .await
         .expect("echo completion or cleanup");
