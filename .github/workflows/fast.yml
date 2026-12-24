@@ -117,6 +117,7 @@ jobs:
         bash tests/test_release_workflow.sh
         bash tests/test_install_capnp.sh
         python3 tests/test_fast_selection.py
+        python3 tests/test_p3_cid_preflight.py
         python3 tests/test_install_path.py
         python3 tests/test_release_auth.py
         python3 tests/test_producer_artifacts.py
@@ -340,6 +341,13 @@ jobs:
       with:
         key: fast-p3
 
+    # Root build.rs watches optional CID inputs in the native Cargo target.
+    # Missing inputs rerun build.rs and rebuild native executables on each
+    # invocation. P3_TARGET_DIR is the separate Wasm component output.
+    - name: Initialize optional native CID inputs
+      if: github.event_name != 'workflow_dispatch'
+      run: bash scripts/ensure_p3_cid_inputs.sh
+
     - name: Run native P3 fixture
       if: github.event_name != 'workflow_dispatch'
       run: make test-p3-fixture
@@ -413,6 +421,8 @@ jobs:
       shell: bash
       env:
         CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        # Ephemeral per-runner cache for compiled Topic probe components.
+        WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm-topic
       run: |
         set -euo pipefail
         log="$RUNNER_TEMP/topic.log"
@@ -485,7 +495,8 @@ jobs:
         cargo test --locked -p cell --lib whiteout
         cargo test --locked -p cell --test composer_kubo whiteout
         cargo test --locked -p ww --lib deployment::tests::
-        cargo test --locked -p ww --test image_check
+        WW_CWASM_DIR="${{ runner.temp }}/ww-cwasm-composer" \
+          cargo test --locked -p ww --test image_check
 
     - name: Test guest CID reads and cache retention with isolated Kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
@@ -530,6 +541,19 @@ jobs:
         cargo test --locked -p ww --test child_authority_confinement -- \
           --exact "$case_name" --format pretty --color never | tee "$RUNNER_TEMP/http-stream.log"
         grep -Fxq "test $case_name ... ok" "$RUNNER_TEMP/http-stream.log"
+
+  # Advisory native aggregate. Direct PR runs only, so it cannot add a release
+  # failure mode; Test remains the required gate.
+  fast:
+    name: Fast
+    needs: [lockfiles, fmt, clippy, solidity, test-architecture-map, fuzz-corpus, test-stdlib, fast-rust]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+    - name: Require all native fast checks
+      env:
+        RESULTS: ${{ toJSON(needs) }}
+      run: jq -e 'length == 8 and all(.[]; .result == "success")' <<< "$RESULTS"
 
   test:
     name: Test

@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Reuse compiled Wasmtime components within the Fast P3 Topic/Datagram
+  integration step using an isolated runner-temporary cache
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
+- Reuse compiled Wasmtime components for the Fast P3 Composer `image_check`
+  tests using an isolated runner-temporary cache
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
+- Add an untrusted dictionary example with ordinary P3 Cells. The owner Cell
+  retains full dictionary authority; a client Cell receives a runtime membrane
+  allowlist that refuses updates at the capability boundary
+  ([#1088](https://github.com/wetware/ww/issues/1088)).
+
+- Create missing optional CID inputs in the native Cargo target before Fast P3
+  native builds. This avoids repeated compilation of `ww` test and CLI
+  executables in the same job ([#1253](https://github.com/wetware/ww/issues/1253)).
+
+- Report an early native Fast aggregate in pull request checks. The required
+  Test gate and every existing check remain unchanged
+  ([#1252](https://github.com/wetware/ww/issues/1252)).
+
+- Add the canonical Tidepool HTTP test fixture with five pinned response
+  bodies, a SHA-256 manifest and the expected crawl graph under
+  `tests/fixtures/tidepool/` ([#1272](https://github.com/wetware/ww/pull/1272)).
+
+- Report proposed CI integration coverage in an advisory pull request summary
+  ([#1252](https://github.com/wetware/ww/issues/1252)).
+
 - Regenerate standalone standard-library bindings after a CI cache restore.
   Keep unrelated compiled dependencies available ([#1250](https://github.com/wetware/ww/issues/1250)).
 

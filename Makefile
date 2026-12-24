@@ -30,9 +30,10 @@ P3_INSECURE_SEED := --allow-import wasi:random/insecure-seed@0.3.0
 P3_TRANSPORT := --allow-import wetware:transport/connection@0.2.0
 P3_ROUTING := --allow-import wetware:routing/key@0.1.0
 
-.PHONY: all host install-dev std kernel status examples chess echo counter discovery oracle snap-hello-rs clean run-kernel
+.PHONY: all host install-dev std kernel status examples chess echo counter dictionary discovery oracle snap-hello-rs clean run-kernel
 .PHONY: publish-std test-deps test
-.PHONY: p3-chess p3-counter p3-discovery p3-echo p3-oracle p3-snap-hello-rs
+.PHONY: p3-chess p3-counter p3-dictionary p3-discovery p3-echo p3-oracle p3-snap-hello-rs
+.PHONY: dictionary-demo dictionary-test
 .PHONY: container-build container-run container-dev container-clean
 .PHONY: agent-skills
 .PHONY: fhs
@@ -101,13 +102,15 @@ status:
 
 # --- Examples ----------------------------------------------------------------
 
-examples: chess echo counter discovery oracle snap-hello-rs
+examples: chess echo counter dictionary discovery oracle snap-hello-rs
 
 chess: p3-chess
 
 echo: p3-echo
 
 counter: p3-counter
+
+dictionary: p3-dictionary
 
 discovery: p3-discovery
 
@@ -136,6 +139,25 @@ p3-counter:
 		--output examples/counter/bin/counter.wasm \
 		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
 		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK)
+
+p3-dictionary:
+	$(P3_BUILD) \
+		--name dictionary \
+		--manifest examples/dictionary/Cargo.toml \
+		--artifact dictionary \
+		--package dictionary \
+		--target-dir $(P3_TARGET_DIR) \
+		--output examples/dictionary/bin/dictionary.wasm \
+		$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+		$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) \
+		$(P3_SYSTEM_CLOCK) $(P3_INSECURE_SEED) $(P3_TRANSPORT)
+
+dictionary-demo:
+	@$(MAKE) --no-print-directory p3-dictionary >/dev/null
+	@cargo run --locked -q -p dictionary --example untrusted_dictionary
+
+dictionary-test: dictionary
+	cargo test --locked -p dictionary --test untrusted_dictionary
 
 .PHONY: p3-welcome
 p3-welcome:
@@ -237,6 +259,7 @@ clean:
 	rm -f std/status/bin/status.wasm
 	rm -f examples/welcome/bin/welcome.wasm
 	$(MAKE) -C examples/chess clean
+	$(MAKE) -C examples/dictionary clean
 	$(MAKE) -C examples/echo clean
 	$(MAKE) -C examples/counter clean
 	$(MAKE) -C examples/discovery clean

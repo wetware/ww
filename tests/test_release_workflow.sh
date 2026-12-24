@@ -266,6 +266,13 @@ def run_block(step):
         return '\n'.join(line[8:] for line in run[2:].splitlines() if line.strip())
     return run.splitlines()[0]
 
+def step_env(step, key):
+    if '\n      env:\n' not in step:
+        return None
+    env = step.split('\n      env:\n', 1)[1].split('\n      run:', 1)[0]
+    match = re.search(rf'^        {re.escape(key)}: (.+)$', env, re.M)
+    return match[1] if match else None
+
 def events(workflow):
     header = workflow.split('\non:\n', 1)[1]
     triggers = re.split(r'^[^ #\s]', header, maxsplit=1, flags=re.M)[0]
@@ -288,8 +295,17 @@ for job, body in fast_jobs.items():
     if job != 'pages':
         require('pages: write' not in body and 'id-token: write' not in body, 'publishing permissions on ' + job)
 checks = 'lockfiles fmt clippy solidity fast-rust fast-p3 fuzz-corpus test-stdlib test-architecture-map'
+fast_needs = 'lockfiles fmt clippy solidity test-architecture-map fuzz-corpus test-stdlib fast-rust'
 verify_needs(fast_jobs, 'test', checks)
-require(set(fast_jobs) == set(checks.split()) | {'test', 'changes', 'pages'}, 'unexpected job in fast tier')
+require(set(fast_jobs) == set(checks.split()) | {'test', 'fast', 'changes', 'pages'}, 'unexpected job in fast tier')
+verify_needs(fast_jobs, 'fast', fast_needs)
+# The Fast aggregate runs only on direct PR execution (its job if requires
+# github.event_name == 'pull_request'), so push and release qualification skip
+# it and cannot gain a new failure mode. Its needs are also a strict subset of
+# the required Test gate, a structural invariant.
+require(set(fast_needs.split()) < set(checks.split()), 'Fast needs must be a strict subset of Test needs')
+require('fast-p3' not in fast_needs.split(), 'Fast must not depend on the integration job')
+require('fast' not in checks.split(), 'Test must not depend on the advisory aggregate')
 for check in checks.split():
     require('\n    if:' not in fast_jobs[check], f'fast check may be skipped: {check}')
 stdlib_steps = re.split(r'^    - ', fast_jobs['test-stdlib'], flags=re.M)[1:]
@@ -308,6 +324,65 @@ verify_needs(fast_jobs, 'fast-p3', 'lockfiles')
 # The dispatch caller executes both suites in the required WASM producer.
 # On PRs and pushes the fast job must execute both in order, on one runner.
 p3_commands = ['make test-p3-fixture', 'make test-guest-session-cancel']
+p3_steps = re.split(r'^    - ', fast_jobs['fast-p3'], flags=re.M)[1:]
+p3_cache = next(i for i, step in enumerate(p3_steps) if step.startswith('uses: Swatinem/rust-cache@'))
+p3_preflight = [i for i, step in enumerate(p3_steps) if 'bash scripts/ensure_p3_cid_inputs.sh' in step]
+require(len(p3_preflight) == 1, 'fast P3 must initialize optional native CID inputs once')
+p3_init = p3_steps[p3_preflight[0]]
+require(p3_init.startswith('name: Initialize optional native CID inputs\n'),
+        'fast P3 preflight step must remain named for ordering checks')
+require(re.findall(r'^      if: (.+)$', p3_init, re.M) == ["github.event_name != 'workflow_dispatch'"],
+        'fast P3 preflight must match native P3 step conditions')
+require('P3_TARGET_DIR' not in p3_init and 'target/p3' not in p3_init,
+        'fast P3 preflight must target native Cargo output, not Wasm components')
+require('continue-on-error:' not in p3_init, 'fast P3 preflight failures must fail the job')
+p3_fixture = next(i for i, step in enumerate(p3_steps) if '      run: make test-p3-fixture\n' in step)
+require(p3_cache < p3_preflight[0] < p3_fixture,
+        'fast P3 preflight must run after cache restoration and before the first native build')
+require(fast.count('ensure_p3_cid_inputs.sh') == 1 and 'ensure_p3_cid_inputs.sh' not in text,
+        'optional CID preflight must remain exclusive to Fast P3')
+p3_cache_steps = [step for step in p3_steps if 'WW_CWASM_DIR' in step]
+require({step.splitlines()[0] for step in p3_cache_steps} == {
+    'name: Test owner admission and native CLI grants through stock PID0',
+    'name: Test Composer whiteout admission and retention',
+    'name: Test production and experimental Topic bindings and ordinary Cells',
+}, 'Wasmtime cache must stay scoped to audited P3 steps')
+require('WW_CWASM_DIR' not in fast.split('\njobs:\n', 1)[0], 'Wasmtime cache must not be global workflow env')
+for job, body in fast_jobs.items():
+    if job != 'fast-p3':
+        require('WW_CWASM_DIR' not in body, 'Wasmtime cache must stay out of ' + job)
+def cache_directory(step):
+    direct = step_env(step, 'WW_CWASM_DIR')
+    if direct:
+        return direct
+    match = re.search(r'WW_CWASM_DIR="([^"]+)"', step)
+    return match[1] if match else None
+cache_dirs = [cache_directory(step) for step in p3_cache_steps]
+require(all(path and path.startswith('${{ runner.temp }}/') and 'target' not in path
+            for path in cache_dirs), 'Wasmtime cache must use fresh runner-temporary directories')
+require(len(set(cache_dirs)) == len(cache_dirs), 'Wasmtime cache directories must be isolated per step')
+require(sorted(line.strip() for line in fast.splitlines() if 'ww-cwasm' in line) == sorted([
+    'WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm-topic',
+    'WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm',
+    'WW_CWASM_DIR="${{ runner.temp }}/ww-cwasm-composer" \\',
+]), 'Wasmtime cache directories must not enter caches or artifacts')
+topic_step = next(step for step in p3_steps
+                  if step.startswith('name: Test production and experimental Topic bindings and ordinary Cells\n'))
+require(step_env(topic_step, 'CARGO_TARGET_DIR') == '${{ github.workspace }}/target',
+        'Topic step must retain native Cargo target configuration')
+require(step_env(topic_step, 'WW_CWASM_DIR') == '${{ runner.temp }}/ww-cwasm-topic',
+        'Topic step must use its isolated runner-temporary Wasmtime cache')
+composer_step = next(step for step in p3_steps
+                     if step.startswith('name: Test Composer whiteout admission and retention\n'))
+require(step_env(composer_step, 'WW_TEST_REQUIRE_KUBO') == '"1"',
+        'Composer step must retain required Kubo isolation')
+require(run_block(composer_step).splitlines() == [
+    'cargo test --locked -p cell --lib whiteout',
+    'cargo test --locked -p cell --test composer_kubo whiteout',
+    'cargo test --locked -p ww --lib deployment::tests::',
+    'WW_CWASM_DIR="${{ runner.temp }}/ww-cwasm-composer" \\',
+    '  cargo test --locked -p ww --test image_check',
+], 'Composer Wasmtime cache must apply only to the image_check command')
 for body, expected_conditions in [(fast_jobs['fast-p3'], ["github.event_name != 'workflow_dispatch'"]),
                                   (jobs['build-wasm'], [])]:
     steps = re.split(r'^    - ', body, flags=re.M)[1:]
@@ -384,6 +459,24 @@ require(not run_script(run_block(fast_gate), RESULTS='{}'), 'fast Test admitted 
 for check in all_pass:
     results = {key: value for key, value in all_pass.items() if key != check}
     require(not run_script(run_block(fast_gate), RESULTS=json.dumps(results)), 'fast Test admitted a missing ' + check)
+require('name: Fast' in fast_jobs['fast'], 'the Fast aggregate must keep its check name')
+require("if: ${{ always() && github.event_name == 'pull_request' }}" in fast_jobs['fast'],
+        'the Fast aggregate must run only on direct PRs and evaluate skipped and failed prerequisites')
+require('length == 9' in run_block(fast_gate), 'fast Test must require all nine results')
+aggregate_gate = fast_jobs['fast']
+require('RESULTS: ${{ toJSON(needs) }}' in aggregate_gate, 'Fast requires all dependency results')
+require('length == 8' in run_block(aggregate_gate), 'Fast must require all eight results')
+aggregate_pass = {check: {'result': 'success'} for check in fast_needs.split()}
+for check in aggregate_pass:
+    for status in statuses:
+        results = {**aggregate_pass, check: {'result': status}}
+        require(run_script(run_block(aggregate_gate), RESULTS=json.dumps(results)) == (status == 'success'),
+                f'Fast admitted incorrect result for {check}={status!r}')
+require(not run_script(run_block(aggregate_gate), RESULTS='{}'), 'Fast admitted an empty result set')
+for check in aggregate_pass:
+    results = {key: value for key, value in aggregate_pass.items() if key != check}
+    require(not run_script(run_block(aggregate_gate), RESULTS=json.dumps(results)), 'Fast admitted a missing ' + check)
+
 full_gate = jobs['test']
 for name, node in [('HOST_RESULT', 'test-host'), ('CHECKS_RESULT', 'checks')]:
     require(f'{name}: ${{{{ needs.{node}.result }}}}' in full_gate, 'full Test result binding missing: ' + node)
