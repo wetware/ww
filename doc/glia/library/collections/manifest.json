@@ -103,7 +103,6 @@
         "sha256": "4f1bca39ba66768bcaf60ae36964ccca4f815478130003775c02bf71b6347dee"
       }
     },
-    "failure_matrix_probe": "pipe-effects",
     "controls": {
       "pipe-scalar-reversed": {
         "program": "doc/glia/library/collections/pipeline/programs/pipe-scalar-reversed.glia",
@@ -120,7 +119,14 @@
         "events": "keep empty -> empty; output empty range",
         "sha256": "3ed92c69f8ac0866d353640483a4dbb9307cc2cd81fbf57785e885bea5f0bf44"
       }
-    }
+    },
+    "failure_matrix": [
+      "pipe-scalar",
+      "pipe-string",
+      "pipe-effects",
+      "pipe-string-effects",
+      "pipe-scalar-reversed"
+    ]
   },
   "qualifications": {
     "reference": "validate.py derives pipeline/reference.tsv from pinned segment and event data without running compiler or runtime.",
@@ -165,12 +171,12 @@
     "execution": {
       "status": "locally-qualified",
       "branch": "glia/1135-forward-application-lowering",
-      "commit": "76f1fa7e1f35529fb1092ac89da52ff00359e26c",
+      "commit": "339a4264ba06ac1a57c4f93bc95b17e9160393bd",
       "harness": "tests/glia/emission/pipe.rs",
       "owner": "Belmopan",
       "probes": 4,
-      "failure_matrix": "FailTransfer/FailCompletion rows 1..=6 on pipe-effects; write-range failure controls on scalar, string and string-effects probes",
-      "evidence": "Belmopan .context/string-functions/stage-pipe3.log; independent replay at 76f1fa7e",
+      "failure_matrix": "FailTransfer/FailCompletion rows for all four probes and the reversed scalar control",
+      "evidence": "Belmopan .context/string-functions/stage-pipe3.log; independent replay at 339a4264",
       "pr": "https://github.com/wetware/ww/pull/1288",
       "controls": 2
     },

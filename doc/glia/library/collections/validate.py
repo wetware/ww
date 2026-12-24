@@ -214,8 +214,10 @@ def validate():
     require(list(controls) == [
         "pipe-scalar-reversed", "pipe-string-empty"
     ], "pipeline control set changed")
-    require(pipeline["failure_matrix_probe"] == "pipe-effects",
-            "failure matrix probe changed")
+    require(pipeline["failure_matrix"] == [
+        "pipe-scalar", "pipe-string", "pipe-effects", "pipe-string-effects",
+        "pipe-scalar-reversed"
+    ], "failure matrix set changed")
     hex_pat = re.compile(r"^[0-9a-f]+$")
     for name, item in {**probes, **controls}.items():
         source_path = repo(item["program"])
@@ -267,21 +269,21 @@ def validate():
                 "attempts": str(len(segments)), "flushes": str(len(segments)),
                 "events": control["events"],
             })
-    matrix_probe = pipeline["failure_matrix_probe"]
-    segments = probes[matrix_probe]["segments_hex"]
-    for n in range(1, len(segments) + 1):
-        expected_reference.append({
-            "probe": matrix_probe, "injection": f"FailTransfer({n})", "outcome": "Failure",
-            "stdout_hex": joined(segments[:n - 1]),
-            "ranges_hex": joined(segments[:n - 1], "|"),
-            "attempts": str(n), "flushes": str(n - 1), "events": "-",
-        })
-        expected_reference.append({
-            "probe": matrix_probe, "injection": f"FailCompletion({n})", "outcome": "Failure",
-            "stdout_hex": joined(segments[:n]),
-            "ranges_hex": joined(segments[:n], "|"),
-            "attempts": str(n), "flushes": str(n), "events": "-",
-        })
+    for matrix_probe in pipeline["failure_matrix"]:
+        segments = (probes.get(matrix_probe) or controls[matrix_probe])["segments_hex"]
+        for n in range(1, len(segments) + 1):
+            expected_reference.append({
+                "probe": matrix_probe, "injection": f"FailTransfer({n})", "outcome": "Failure",
+                "stdout_hex": joined(segments[:n - 1]),
+                "ranges_hex": joined(segments[:n - 1], "|"),
+                "attempts": str(n), "flushes": str(n - 1), "events": "-",
+            })
+            expected_reference.append({
+                "probe": matrix_probe, "injection": f"FailCompletion({n})", "outcome": "Failure",
+                "stdout_hex": joined(segments[:n]),
+                "ranges_hex": joined(segments[:n], "|"),
+                "attempts": str(n), "flushes": str(n), "events": "-",
+            })
     require(reference == expected_reference, "pipeline reference matrix mismatch")
 
     order = list(probes) + list(controls)
@@ -296,12 +298,12 @@ def validate():
 
     execution_qualification = manifest["qualifications"]["execution"]
     expected_execution = {
-        "pipe-scalar": "Generated component stdout 42; ranges 42; write-range failure control qualified.",
-        "pipe-string": "Generated component stdout 2f646f6373; ranges 2f646f6373; write-range failure control qualified.",
+        "pipe-scalar": "Generated component stdout 42; ranges 42; full 2-row FailTransfer/FailCompletion matrix qualified.",
+        "pipe-string": "Generated component stdout 2f646f6373; ranges 2f646f6373; full 2-row FailTransfer/FailCompletion matrix qualified.",
         "pipe-effects": "Generated component stdout 494161426216; ranges 49|41|61|42|62|16; full 12-row FailTransfer/FailCompletion matrix qualified.",
-        "pipe-string-effects": "Generated component stdout 49432f646f6373; ranges 49|43|2f646f6373; write-range failure controls qualified.",
-        "pipe-scalar-reversed": "Generated component stdout 41; ranges 41; reversed scalar control qualified.",
-        "pipe-string-empty": "Generated component stdout empty; one empty range; empty-string control qualified.",
+        "pipe-string-effects": "Generated component stdout 49432f646f6373; ranges 49|43|2f646f6373; full 6-row FailTransfer/FailCompletion matrix qualified.",
+        "pipe-scalar-reversed": "Generated component stdout 41; ranges 41; full 2-row FailTransfer/FailCompletion matrix qualified.",
+        "pipe-string-empty": "Generated component stdout empty; one empty range; inline empty-string control qualified.",
     }
     pipeline_execution = table(repo(pipeline["tables"]["execution"]), "probe")
     require(list(pipeline_execution) == order, "pipeline execution probe set mismatch")

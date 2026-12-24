@@ -29,16 +29,17 @@ fixture, not one of the four main probes.
 
 ## Reference expectations
 
-[reference.tsv](reference.tsv) has 18 rows derived by the parent `validate.py`
+[reference.tsv](reference.tsv) has 30 rows derived by the parent `validate.py`
 from the pinned segment and event table:
 
 - One success row for each of the four probes and both controls.
-- For `pipe-effects` only, the full failure matrix over its six ranges: for
-  `n=1..=6`, `FailTransfer(n)` emits the prefix before range `n` with
-  `attempts=n`, `flushes=n-1`; `FailCompletion(n)` emits the prefix through
-  range `n` with `attempts=n`, `flushes=n`. Both return a guest failure and
-  skip later effects. Empty stdout/ranges use `-`; the empty-string control
-  uses `empty` for its one empty range.
+- The full failure matrix for all four probes and the reversed scalar control:
+  for each range `n` of each probe, `FailTransfer(n)` emits the prefix before
+  range `n` with `attempts=n`, `flushes=n-1`; `FailCompletion(n)` emits the
+  prefix through range `n` with `attempts=n`, `flushes=n`. Both return a guest
+  failure and skip later effects. Empty stdout/ranges use `-`; the
+  empty-string control uses `empty` for its one empty range and has no failure
+  matrix rows.
 
 ## Qualification records
 
@@ -48,10 +49,12 @@ from the pinned segment and event table:
 - [execution.tsv](execution.tsv): four probes and two controls qualified
   through generated production components at Belmopan
   `glia/1135-forward-application-lowering` commit
-  `76f1fa7e1f35529fb1092ac89da52ff00359e26c` (PR #1288; probe commit
-  `57dee1bd` ancestor). The harness remains `tests/glia/emission/pipe.rs`.
-  Full `FailTransfer`/`FailCompletion` matrix is qualified on `pipe-effects`;
-  scalar, string and string-effects probes have write-range failure controls.
+  `339a4264ba06ac1a57c4f93bc95b17e9160393bd` (PR #1288; probe commits
+  `57dee1bd` and `76f1fa7e` ancestors). The harness remains
+  `tests/glia/emission/pipe.rs`, its four inline probe sources match these
+  canonical fixtures byte-for-byte, and it explicitly checks every success
+  and failure matrix row for all four probes and the reversed scalar control.
+  The empty-string control and three pre-IR rejection controls remain inline.
 - [installed.tsv](installed.tsv): all six fixtures remain blocked by
   `forward-application`, `pipe-lowering` and `installed-library`.
 

@@ -56,13 +56,14 @@ The corpus keeps four layers distinct:
    and both pipeline controls also checked under both planners. The checker
    branches are not integrated into `glia/first-command` yet.
 3. **Generated-component execution.** Belmopan's
-   `glia/1135-forward-application-lowering` at `76f1fa7e` (PR #1288; merges
-   current integration `081fc18f`, with probe commit `57dee1bd` as ancestor)
-   owns lowering and the `tests/glia/emission/pipe.rs` Cell harness. It
-   qualified the four pipeline probes, reversed scalar and empty-string
-   controls, and the full 12-row write failure matrix on `pipe-effects`.
-   Bandung supplies the reusable source and reference fixtures here and does
-   not add a second harness.
+   `glia/1135-forward-application-lowering` at `339a4264` (PR #1288; merges
+   current integration `081fc18f`, with probe commits `57dee1bd` and
+   `76f1fa7e` as ancestors) owns lowering and the `tests/glia/emission/pipe.rs`
+   Cell harness. It qualified the four pipeline probes and the full
+   `FailTransfer`/`FailCompletion` matrix for all four probes plus the reversed
+   scalar control. The empty-string control and three pre-IR rejection
+   controls remain inline in the harness. Bandung supplies the reusable source
+   and reference fixtures here and does not add a second harness.
 4. **Installed qualification.** All 18 collection executable cases, the four
    pipeline probes and both controls remain blocked by authenticated
    source-profile selection, integration of the checker/lowering branches and
@@ -97,9 +98,9 @@ two controls. Their unindented source files live in `pipeline/programs/`,
 their checker, execution and installed records in
 `pipeline/{checker,execution,installed}.tsv`, and their reference matrix in
 [pipeline/reference.tsv](pipeline/reference.tsv). `validate.py` pins each
-source digest and derives the 18 reference rows from the segment/event data,
-including the full 12-row `FailTransfer`/`FailCompletion` matrix for
-`pipe-effects`.
+source digest and derives the 30 reference rows from the segment/event data:
+six success rows plus the full `FailTransfer`/`FailCompletion` matrices for
+all four probes and the reversed scalar control.
 
 [blockers.tsv](blockers.tsv) records owner, local or review state and
 dependency for every remaining blocker.
