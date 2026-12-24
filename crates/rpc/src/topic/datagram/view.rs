@@ -97,6 +97,16 @@ impl InterfaceView {
         Ok(())
     }
 
+    /// Require the same live epoch channel, even if sequence numbers match.
+    pub fn check_epoch(&self, epoch: &EpochGuard) -> capnp::Result<()> {
+        self.check()?;
+        epoch.check()?;
+        if !self.epoch.receiver.same_channel(&epoch.receiver) {
+            return Err(Error::failed("different interface epoch".into()));
+        }
+        Ok(())
+    }
+
     fn next(&self) -> capnp::Result<u64> {
         self.check()?;
         let current = *self.revision.borrow();
@@ -121,13 +131,7 @@ impl InterfaceView {
     ) -> capnp::Result<u64> {
         let next = self.next()?;
         topic.port().check()?;
-        if !self
-            .epoch
-            .receiver
-            .same_channel(&topic.endpoint.epoch.receiver)
-        {
-            return Err(Error::failed("different interface epoch".into()));
-        }
+        self.check_epoch(&topic.endpoint.epoch)?;
         let mut entries = self.entries.borrow_mut();
         if let Some(id) = replace {
             if !entries.contains_key(&id) {
@@ -170,11 +174,12 @@ impl InterfaceView {
 
     /// Late cleanup for an older generation cannot withdraw its successor.
     pub fn withdraw(&self, generation: u64) -> capnp::Result<()> {
-        if !self.entries.borrow().contains_key(&generation) {
+        // Release the native target even when epoch retirement prevents
+        // another revision. Retained replies own only a weak sink proxy.
+        if self.entries.borrow_mut().remove(&generation).is_none() {
             return self.check();
         }
         let next = self.next()?;
-        self.entries.borrow_mut().remove(&generation);
         self.revision.send_replace(next);
         Ok(())
     }
