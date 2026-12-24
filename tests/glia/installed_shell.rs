@@ -534,12 +534,26 @@ fn diagnostic_presentation(running: &Running) -> Result<()> {
         .context("missing marker row")?;
     let source_body = source_line.strip_prefix(" 1 | ").unwrap();
     let marker_body = marker_line.strip_prefix("   | ").unwrap();
-    let close = source_body.find("missing").context("missing error site")?;
+    let quote = source_body.find('"').context("missing error site")?;
+    let closing = source_body[quote + 1..]
+        .find('"')
+        .context("missing closing quote")?
+        + quote
+        + 1;
     let marker = marker_body.find('^').context("missing marker")?;
     ensure!(
-        UnicodeWidthStr::width(&source_body[..close])
+        UnicodeWidthStr::width(&source_body[..quote])
             == UnicodeWidthStr::width(&marker_body[..marker]),
         "marker misaligned: {source_line:?} / {marker_line:?}"
+    );
+    let carets = marker_body[marker..]
+        .chars()
+        .take_while(|ch| *ch == '^')
+        .count();
+    let literal_width = UnicodeWidthStr::width(&source_body[quote..=closing]);
+    ensure!(
+        carets == literal_width,
+        "marker width {carets} != literal width {literal_width}: {source_line:?} / {marker_line:?}"
     );
     ensure!(!source_body.contains('\t'), "raw tab reached terminal");
     ensure!(
