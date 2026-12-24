@@ -1,0 +1,6 @@
+error: this language feature is not supported here
+  --> source revision 8, line 1, column 15
+   |
+ 1 | let main () = Pair::first (1, 2)
+   |               ^^^^^^^^^^^
+  = help: Use a supported form. This is not a type or effect error.

@@ -56,29 +56,53 @@ The syntax arena owns decoded UTF-8. The IR borrows the literal and
 records the selected declaration, original argument, operation judgment
 and effect occurrence. The planner evaluates groups, local bindings
 and references in order. String values can flow through direct aliases
-in the same activation and callback scope. String arguments and results
-of user functions, captures and interpolation remain outside this subset.
+in the same activation and callback scope.
+
+The [logical planner](../../glia/frontend/src/ir/specialize.rs) also
+specializes closed, pure unary functions over unit, i32 and string.
+The key uses the original declaration and both concrete types. An alias
+of `id` shares its string body with `id`. Each call retains its own
+instance, argument evaluation and result. The first signature needs
+no fork. Each additional signature for that declaration adds one
+scratch fork. Lookup charges each visited fork, tests at most 16 bits
+and checks the complete key before reuse. Body and operation limits
+apply independently of the lookup bound.
+
+Closed unary functions over unit, i32 and string are executable in
+commands. The emitter passes a string argument or result through a
+private function as two i32 operands: the offset and byte length of an
+immutable UTF-8 literal in the same command. A string argument occupies
+two Wasm parameters and a string result returns two i32 values. Local
+string bindings store both values in two Wasm locals. Calls keep their
+planned body and original occurrence identity. The emitter charges both
+machine operands, saved operands, local slots, emitted instructions and
+literal bytes. Captures, string fields in pairs, interpolation and
+effectful named helpers remain outside the command subset.
 
 In [the binding example](../../glia/frontend/tests/fixtures/emission/string-bindings.glia),
 initializing `path` writes the prefix once. Each use writes the same seven
 bytes. An unused initializer still runs. Failure skips later operations.
 
-When a command writes strings, the [emitter](../../glia/frontend/src/ir/command/strings.rs)
-lays out each planned literal occurrence once in function emission order.
-It reserves bytes below 4128 for adapter state, byte output and the input
-cursor. It rounds the checked end offset up to 64 KiB pages. A reference
-reuses its binding's range without appending another copy. Two distinct
-literals retain distinct occurrences even when their bytes match.
+When a command writes strings, the
+[emitter](../../glia/frontend/src/ir/command/strings.rs) lays out each
+planned literal occurrence once in function emission order. It reserves
+bytes below 4128 for adapter state, byte output and the input cursor. It
+rounds the checked end offset up to 64 KiB pages. A reference reuses its
+binding's range without appending another copy. Two distinct literals
+retain distinct occurrences even when their bytes match.
 
-The emitter verifies the original producer at each binding and write.
-It follows groups and the result of a local binding after its initializer
-has run. The scratch table checks the complete binding identity and scope.
-It holds static ranges for strings and local indices for machine values.
-A string consumes one logical operand and no Wasm local. Only a write
-places its pointer and length on the machine stack. The bytes remain
-stable across suspension. No address enters the checked IR or plan.
-The emitter charges plan scans, result paths, payloads and WAT growth.
-A command without string writes needs no string data segment.
+The emitter verifies the original producer at each static binding and
+write. It follows groups and the result of a local binding after its
+initializer has run. The scratch table checks the complete binding
+identity and scope. Programs without string-valued calls keep static
+ranges and use no Wasm operands or locals for strings. When a string call
+is planned, every string consumes one logical operand and two machine
+operands. Literals push their range constants, parameters and bindings
+use two locals, and a discarded string binding drops both operands. A
+write consumes the evaluated pair directly. No address enters the
+checked IR or plan. The emitter charges plan scans, result paths,
+payloads, both operands and WAT growth. A command without string writes
+or reads needs no string data segment or memory.
 
 At runtime the initializer wrapper runs first. Each reached string write
 passes one pointer and byte length to ABI v2, even for an empty range.

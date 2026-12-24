@@ -1,0 +1,6 @@
+error: expected `let` to start a definition, but found ")"
+  --> source revision 7, line 2, column 16
+   |
+ 2 |     label + "éé" )
+   |                  ^
+  = help: Add or correct the syntax at the marked location.

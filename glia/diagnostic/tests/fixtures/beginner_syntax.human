@@ -1,0 +1,6 @@
+error: expected an operand (name, integer, bool, string or parenthesized expression), but found ")"
+  --> source revision 14, line 1, column 19
+   |
+ 1 | let main () = 1 + )
+   |                   ^
+  = help: Add or correct the syntax at the marked location.

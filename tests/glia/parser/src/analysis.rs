@@ -4,7 +4,7 @@ use glia_frontend::{
     analysis::{
         analyze, analyze_with_ordinary, analyze_with_planning, analyze_with_prelude,
         analyze_with_prelude_and_planning, analyze_with_projections, analyze_with_retention,
-        Analysis, Failure, Prelude, Retention,
+        Analysis, Failure, PipeOperand, Prelude, Retention,
     },
     types::{Graph, Planning, RowExpr, SchemeStats, Shape, Ty},
     Expression,
@@ -98,6 +98,39 @@ pub fn run(src: &str, mode: u8) -> Sample {
     let verdict = match result {
         Ok(analysis) => {
             let verdict = match case {
+                Some("pipe") => {
+                    let graph = analysis.graph();
+                    let run = analysis
+                        .definitions()
+                        .find(|(d, _)| d.binder.value.as_deref() == Some("run"))
+                        .unwrap()
+                        .0;
+                    let Expression::Pipe(first, links) = run.body.kind() else {
+                        panic!()
+                    };
+                    assert_eq!(links.len(), 2);
+                    let mut steps = analysis.pipe(run.body).unwrap();
+                    assert_eq!(steps.len(), 2);
+                    let first_step = steps.next().unwrap();
+                    assert!(matches!(
+                        first_step.input,
+                        PipeOperand::Expression(input) if input.span() == first.span()
+                    ));
+                    let second = steps.next().unwrap();
+                    assert_eq!(second.application.argument, first_step.application.result);
+                    assert_eq!(
+                        second.application.result,
+                        analysis.fact(run.body).unwrap().judgment
+                    );
+                    assert_eq!(
+                        graph
+                            .resolve(second.application.result.ty, &mut work)
+                            .unwrap()
+                            .1,
+                        Shape::I32
+                    );
+                    "checked"
+                }
                 Some("links") => {
                     let graph = analysis.graph();
                     let (links, binding) = analysis.definitions().next().unwrap();
