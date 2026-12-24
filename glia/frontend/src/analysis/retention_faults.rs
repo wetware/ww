@@ -323,3 +323,22 @@ fn branching_faults_and_exact_retry() {
         ],
     );
 }
+
+#[test]
+fn short_circuit_faults_and_exact_retry() {
+    let cases = [
+        (
+            "let calc x !pure = x || false let main () = let _ = calc true in ()",
+            true,
+            false,
+        ),
+        (
+            "let writer () = let _ = perform emit 7 in true
+             let calc f !pure = (true || false) && f ()
+             let main () = let _ = calc writer in ()",
+            true,
+            true,
+        ),
+    ];
+    sweep("short-circuit", &cases);
+}

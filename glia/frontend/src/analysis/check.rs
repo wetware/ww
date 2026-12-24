@@ -40,6 +40,8 @@ enum Task<'f> {
     Branches(Expr<'f>),
     CompareLeft(Expr<'f>),
     CompareRight(Expr<'f>),
+    ShortCircuitLeft(Expr<'f>),
+    ShortCircuitRight(Expr<'f>, Ty),
     Pair(Expr<'f>),
     Apply(Expr<'f>, usize),
     Pipe {
@@ -565,6 +567,11 @@ impl<'f> Checker<'_, 'f, '_> {
                         push(&mut self.tasks, Task::Eval(left, scope, Position::Ordinary))?;
                         return Ok(());
                     }
+                    Expression::ShortCircuit(left, _, _) => {
+                        push(&mut self.tasks, Task::ShortCircuitLeft(expr))?;
+                        push(&mut self.tasks, Task::Eval(left, scope, Position::Ordinary))?;
+                        return Ok(());
+                    }
                     Expression::Unit => Fact::new(scope, self.tx.alloc(Shape::Unit)?, self.empty),
                     Expression::String(_) => {
                         self.tx.charge(expr.span().len())?;
@@ -715,6 +722,29 @@ impl<'f> Checker<'_, 'f, '_> {
                 )?;
                 let effect = self.join(prefix, f.effect, self.origin(expr.span()))?;
                 (expr, Fact::new(c.scope, t.judgment.ty, effect))
+            }
+            Task::ShortCircuitLeft(expr) => {
+                let Expression::ShortCircuit(left, _, right) = expr.kind() else {
+                    unreachable!()
+                };
+                let boolean = self.tx.alloc(Shape::Bool)?;
+                let x = self.operand(left, boolean)?;
+                push(&mut self.tasks, Task::ShortCircuitRight(expr, boolean))?;
+                push(
+                    &mut self.tasks,
+                    Task::Eval(right, x.scope, Position::Ordinary),
+                )?;
+                return Ok(());
+            }
+            Task::ShortCircuitRight(expr, boolean) => {
+                let Expression::ShortCircuit(left, _, right) = expr.kind() else {
+                    unreachable!()
+                };
+                let x = self.fact(left);
+                let y = self.operand(right, boolean)?;
+                *self.span = expr.span();
+                let effect = self.join(x.effect, y.effect, self.origin(expr.span()))?;
+                (expr, Fact::new(x.scope, boolean, effect))
             }
             Task::CompareLeft(expr) => {
                 let Expression::Compare(left, op, right) = expr.kind() else {

@@ -66,10 +66,10 @@ The [table regression test](../../glia/frontend/tests/lr_bound.rs) checks
 all actions, including EOF, against the unmodified generator's simulated
 reductions. Popping k symbols and pushing one changes length by 1−k.
 Every zero-pop reduction must shift the same lookahead immediately or
-accept at EOF. The main table has 101 states and 32 terminals, with 21
-such actions. The prelude has 32 states and 12 terminals, with two.
-The grammar now uses the 32-terminal bound; `||` remains one reserved token
-outside the grammar until short-circuit disjunction is implemented. On wasm32
+accept at EOF. The main table has 115 states and 34 terminals, with 25
+such actions. The prelude has 32 states and 12 terminals, with two. Both
+`&&` and `||` are explicit grammar terminals; single-bar pipelines remain
+lowest precedence. On wasm32
 the file and phrase LR triples still occupy 36 bytes and an expression
 occupies 28 bytes. A comparison stores the operator's byte offset and
 kind. Its fixed ASCII spelling supplies the length.
@@ -92,7 +92,7 @@ of at most 131,072 and can overlap their previous half-size allocation.
 |---|---|---:|
 | Source, buffering and identifier text | 4 × 1 MiB | 4 |
 | LR states and one diagnostic simulation copy | 196,608 one-byte states plus 3 × 131,072 bytes | 0.57 |
-| Diagnostic text and headers | At most 32 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
+| Diagnostic text and headers | At most 34 terminals of 32 bytes, vector growth and 48 Unicode scalars of excerpt | 0.02 |
 | File/phrase LR triples | 196,608 × 36 bytes | 6.75 |
 | Expressions | (6N+4) × 28 bytes | 10.51 |
 | Names | (3N+4) × 40 bytes | 7.51 |
@@ -129,10 +129,10 @@ terminate a Cell without a Glia diagnostic.
 
 ## Ordinary Cell measurements
 
-The [opt-in guest](../../tests/glia/parser) measured 150,648 encoded bytes
+The [opt-in guest](../../tests/glia/parser) measured 532,326 encoded bytes
 on macOS ARM64 with the repository release profile. The
 [host test](../../tests/glia_parser.rs) runs it in a fresh ordinary Cell
-per case. All 32 cases passed. Each checks that requested live allocation
+per case. All 1,071 cases passed. Each checks that requested live allocation
 bytes return to the pre-parse count, parses all three entry points again
 and waits for filesystem cleanup. The guest reports pages before reuse
 and peak requested bytes through the first parse, including input and
@@ -147,16 +147,16 @@ policy and establishes no worst-case fuel guarantee.
 
 | Input | Fuel lower bound | Pages | Peak requested bytes |
 |---|---:|---:|---:|
-| M1 map | 338,985 | 17 | 14,156 |
-| 119,700-byte medium file | 93,957,545 | 43 | 1,398,549 |
-| 1,200 mixed helpers | 101,341,031 | 56 | 2,170,720 |
-| 32,765 groups | 143,324,649 | 90 | 3,874,820 |
-| 21,844 lambdas | 157,554,821 | 106 | 4,486,606 |
-| File application at token limit | 246,913,776 | 139 | 5,677,359 |
-| Phrase at both limits | 335,847,818 | 167 | 7,512,222 |
-| 65,534 open groups at EOF | 59,992,543 | 90 | 3,678,206 |
-| Unfinished nested initializers | 119,751,590 | 164 | 7,408,288 |
-| Malformed definition after nested locals | 148,231,340 | 84 | 3,698,009 |
+| M1 map | 416,068 | 18 | 14,156 |
+| 119,700-byte medium file | 118,135,752 | 44 | 1,398,549 |
+| 1,200 mixed helpers | 129,874,539 | 57 | 2,170,720 |
+| 32,765 groups | 225,417,099 | 91 | 3,874,820 |
+| 21,844 lambdas | 191,493,386 | 107 | 4,486,606 |
+| File application at token limit | 270,586,158 | 139 | 5,677,359 |
+| Phrase at both limits | 363,189,863 | 167 | 7,512,222 |
+| 65,534 open groups at EOF | 92,867,321 | 91 | 3,678,206 |
+| Unfinished nested initializers | 146,922,309 | 164 | 7,408,288 |
+| Malformed definition after nested locals | 196,271,012 | 84 | 3,698,009 |
 
 For comparison, the December 16 research candidate used the same metering
 guest, cap and seven common inputs, without the original synthetic scope

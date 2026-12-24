@@ -18,7 +18,11 @@ definition = "let" binder [ parameter { parameter } [ "!pure" ] ] "=" expr
 binder     = identifier | "_"
 parameter  = binder | "(" ")"
 expr       = definition "in" expr | "func" parameter { parameter } "->" expr
-           | "if" expr "then" expr "else" expr | sum [ comparison sum ]
+           | "if" expr "then" expr "else" expr | pipe
+pipe       = or { "|" or }
+or         = and { "||" and }
+and        = compare { "&&" compare }
+compare    = sum [ comparison sum ]
 comparison = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum        = product { ("+" | "-") product }
 product    = unary { "*" unary }
@@ -74,17 +78,34 @@ for ordered `PipeStep` values; each stage reuses an `Application` with the
 input judgment as argument and the stage judgment as callee. A type mismatch
 reports the incompatible stage span using the preceding result and expected
 input. The pipe belongs inside a binding's right-hand side. Keep inline and
-leading-bar multiline forms equivalent. `||` is one reserved token for
-future short-circuit disjunction and does not parse as two stages.
+leading-bar multiline forms equivalent.
 
-These are [source checking rules](source-analysis.md#branching) and
-[forward application rules](source-analysis.md#forward-application).
+Short-circuit Boolean operators `&&` and `||` bind more tightly than `|`
+and less tightly than comparisons, arithmetic and application. Both are
+left-associative and `&&` binds more tightly than `||`. Both operands must
+be `bool` and the result is `bool`. Evaluate the left operand once; evaluate
+the right operand only when the left does not determine the result (`true`
+for `||`, `false` for `&&`). Static checking still checks both operands in
+source order and joins both operand effects in that order, so `!pure`
+constraints include a potentially skipped right operand. Use
+`Expression::ShortCircuit` and `ShortCircuitOperator::{And, Or}` to inspect
+both operands and the exact operator span. A type mismatch points to the
+offending operand span. In `a || b | f`, `f` receives the short-circuit
+result because `|` remains lowest precedence.
+
+These are [source checking rules](source-analysis.md#branching),
+[forward application rules](source-analysis.md#forward-application) and
+[Boolean short-circuit rules](source-analysis.md#boolean-short-circuit).
 Checked IR retains each pipeline stage, operator span, cumulative span,
 ordered joins and application occurrence. Command specialization and
 emission execute supported closed unary scalar/string stage transformations
 and closed callback literals. Unsupported stage constructions, captures
-and dynamic targets remain `Unsupported`. The scalar shell adapter still
-rejects checked pipeline forms.
+and dynamic targets remain `Unsupported`. Short-circuit expressions retain
+explicit operator identity, original operands and ordered joins through
+checked IR; command specialization and emission evaluate the left operand
+once and the right only when selected, preserve both static effects and
+short-circuit typed failure without replay. The scalar shell adapter still
+rejects checked pipeline and short-circuit forms as `Unsupported`.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin

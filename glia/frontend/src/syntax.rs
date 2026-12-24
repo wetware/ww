@@ -150,6 +150,14 @@ impl<'a> Expr<'a> {
                 },
                 arena.expr(*r),
             ),
+            Node::ShortCircuit(l, op, span, r) => ShortCircuit(
+                arena.expr(*l),
+                Spanned {
+                    span: span.clone(),
+                    value: *op,
+                },
+                arena.expr(*r),
+            ),
             Node::If(c, t, f) => If(arena.expr(*c), arena.expr(*t), arena.expr(*f)),
             Node::String(s) => String(s),
             Node::Unit => Unit,
@@ -171,6 +179,9 @@ pub enum Expression<'a> {
     Integer(i32),
     Bool(bool),
     Compare(Expr<'a>, Spanned<Comparison>, Expr<'a>),
+    /// Short-circuit Boolean operator. Evaluate left once; evaluate right only
+    /// when left does not determine the result.
+    ShortCircuit(Expr<'a>, Spanned<ShortCircuitOperator>, Expr<'a>),
     /// Condition, true arm, false arm. Only the selected arm runs.
     If(Expr<'a>, Expr<'a>, Expr<'a>),
     /// Decoded UTF-8 content. The expression span includes both quotes.
@@ -283,6 +294,21 @@ impl Comparison {
             Self::LessEqual => "<=",
             Self::Greater => ">",
             Self::GreaterEqual => ">=",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortCircuitOperator {
+    And,
+    Or,
+}
+
+impl ShortCircuitOperator {
+    pub fn spelling(self) -> &'static str {
+        match self {
+            Self::And => "&&",
+            Self::Or => "||",
         }
     }
 }
