@@ -10,7 +10,8 @@ and replay policy with full capture discovery.
 
 The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32, string and Boolean literals,
-wrapping arithmetic, comparisons, expression-valued conditionals, grouping,
+wrapping arithmetic, comparisons, expression-valued conditionals,
+left-associative forward pipelines, grouping,
 binary products, function literals,
 grouped parameters, explicit `!pure` requirements, staged calls and
 operations from a selected prelude. Callers can also select ordinary pair projections,
@@ -123,7 +124,6 @@ unchanged. Fuel lower bounds changed by −2.88% to +6.79%. Native fault
 injection covered 1,167 allocation attempts and 14,764 work cutoffs across
 both planners and all five replay policies; 70 allocation failures truncated
 optional evidence. Both production P3 frontend builds validated.
-
 
 ## Observing a failure (2e.1)
 

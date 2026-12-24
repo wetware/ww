@@ -18,7 +18,9 @@ definition = "let" binder [ parameter { parameter } [ "!pure" ] ] "=" expr
 binder     = identifier | "_"
 parameter  = binder | "(" ")"
 expr       = definition "in" expr | "func" parameter { parameter } "->" expr
-           | "if" expr "then" expr "else" expr | sum [ comparison sum ]
+           | "if" expr "then" expr "else" expr | pipe
+pipe       = compare { "|" compare }
+compare    = sum [ comparison sum ]
 comparison = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum        = product { ("+" | "-") product }
 product    = unary { "*" unary }
@@ -82,9 +84,10 @@ These are [source checking rules](source-analysis.md#branching) and
 Checked IR retains each pipeline stage, operator span, cumulative span,
 ordered joins and application occurrence. Command specialization and
 emission execute supported closed unary scalar/string stage transformations
-and closed callback literals. Unsupported stage constructions, captures
-and dynamic targets remain `Unsupported`. The scalar shell adapter still
-rejects checked pipeline forms.
+and closed callback literals, scalar comparisons and expression conditionals.
+Unsupported stage constructions, captures and dynamic targets remain
+`Unsupported`. The scalar shell adapter still rejects checked comparison,
+conditional and pipeline forms.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin
