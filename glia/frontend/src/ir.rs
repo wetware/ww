@@ -26,6 +26,8 @@ use crate::faults;
 mod pair_tests;
 #[cfg(test)]
 mod pipe_tests;
+#[cfg(test)]
+mod short_circuit_tests;
 pub(crate) mod specialize;
 #[cfg(test)]
 mod tests;
