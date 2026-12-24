@@ -45,6 +45,7 @@ mod branching;
 mod echo;
 mod pipe;
 mod qualification;
+mod short_circuit;
 mod string_calls;
 mod strings;
 mod write;
@@ -356,6 +357,7 @@ pub async fn test(
     string_calls::test(&p).await;
     branching::test(&p).await;
     pipe::test(&p).await;
+    short_circuit::test(&p).await;
     timeout(Duration::from_secs(90), echo::test(&p))
         .await
         .expect("echo completion or cleanup");

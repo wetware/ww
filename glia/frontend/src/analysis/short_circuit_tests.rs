@@ -15,7 +15,7 @@ fn short_expr<'a>(a: &'a Analysis<'_>) -> Expr<'a> {
 }
 
 #[test]
-fn short_circuit_is_allocation_free_and_ir_unsupported_at_expression_span() {
+fn short_circuit_is_allocation_free_and_retained_in_ir() {
     for planner in [Planning::Full, Planning::Guarded] {
         for op in ["||", "&&"] {
             let source = format!("let f a = a {op} a let main () = ()");
@@ -43,10 +43,8 @@ fn short_circuit_is_allocation_free_and_ir_unsupported_at_expression_span() {
                 }
             }
             assert_eq!(TRIAL.take().unwrap().0, 0);
-            assert_eq!(
-                ir::Program::build(&a, &mut 10000).err(),
-                Some(ir::Failure::Unsupported(site))
-            );
+            let mut work = 10000;
+            assert!(ir::Program::build(&a, &mut work).is_ok());
         }
     }
 }
@@ -154,7 +152,7 @@ fn short_circuit_observation_preserves_operands_joins_and_missing_facts() {
 }
 
 #[test]
-fn short_circuit_nested_dormant_spans_and_resource_failures() {
+fn short_circuit_nested_dormant_retains_ir_and_resource_failures() {
     for planner in [Planning::Full, Planning::Guarded] {
         for source in [
             "let f a = a || a || a let main () = ()",
@@ -167,31 +165,21 @@ fn short_circuit_nested_dormant_spans_and_resource_failures() {
                 .filter(|expr| matches!(expr.kind(), Expression::ShortCircuit(..)))
                 .collect();
             assert!(!nodes.is_empty());
-            let Err(ir::Failure::Unsupported(origin)) = ir::Program::build(&a, &mut 10000) else {
-                panic!("{source}")
-            };
-            assert_eq!(origin.source, 1);
-            assert!(
-                nodes.iter().any(|expr| expr.span() == origin.span),
-                "{source}"
+            assert!(ir::Program::build(&a, &mut 10000).is_ok());
+            let mut cost = u32::MAX;
+            ir::Program::build(&a, &mut cost).unwrap();
+            let cost = u32::MAX - cost;
+            let base = (a.bindings().len() + a.file().expression_count()) as u32;
+            assert!(cost > base, "{source}");
+            assert_eq!(
+                ir::Program::build(&a, &mut (cost - 1)).err(),
+                Some(ir::Failure::WorkLimit)
             );
-            assert!(
-                source[origin.span.clone()].contains("||")
-                    || source[origin.span.clone()].contains("&&"),
-                "{source}"
-            );
+            let mut work = cost;
+            TRIAL.set(Some((0, 1)));
+            let result = ir::Program::build(&a, &mut work).err();
+            TRIAL.set(None);
+            assert_eq!(result, Some(ir::Failure::Allocation));
         }
     }
-    let source = "let f a = a || a let main () = ()";
-    let a = analyze_with_planning(source, 1, &mut (1 << 21), Planning::Guarded).unwrap();
-    let cost = (a.bindings().len() + a.file().expression_count()) as u32;
-    assert_eq!(
-        ir::Program::build(&a, &mut (cost - 1)).err(),
-        Some(ir::Failure::WorkLimit)
-    );
-    let mut work = cost;
-    TRIAL.set(Some((0, 1)));
-    let result = ir::Program::build(&a, &mut work).err();
-    TRIAL.set(None);
-    assert_eq!(result, Some(ir::Failure::Allocation));
 }
