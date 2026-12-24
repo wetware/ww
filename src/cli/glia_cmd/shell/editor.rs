@@ -929,6 +929,43 @@ mod tests {
     }
 
     #[test]
+    fn multiline_result_preserves_layout_with_one_truncation_marker() {
+        let brief = "error: this name is not defined in this scope\n  --> source revision 1, line 1, column 14\n   |\n 1 | let square = x * x\n   |              ^\n  = help: Check the spelling, or define the name before using it.\n";
+        let mut out = String::new();
+        display_block(&mut out, brief, 80, false);
+        assert_eq!(out, brief.replace('\n', "\r\n"));
+        assert!(!out.contains(" [truncated]"));
+
+        let mut truncated = String::new();
+        display_block(
+            &mut truncated,
+            "error: long\n\n[diagnostic output truncated]\n",
+            80,
+            false,
+        );
+        assert_eq!(
+            truncated,
+            "error: long\r\n\r\n[diagnostic output truncated]\r\n"
+        );
+        assert_eq!(truncated.matches("truncated").count(), 1);
+
+        let mut legacy = String::new();
+        line(&mut legacy, "result", true);
+        assert_eq!(legacy, "result [truncated]\r\n");
+
+        let mut controls = String::new();
+        display_block(
+            &mut controls,
+            "error: a\u{202e}b\u{feff}c\n  = help: x\n",
+            80,
+            false,
+        );
+        assert!(!controls.contains('\u{202e}'));
+        assert!(!controls.contains('\u{feff}'));
+        assert!(controls.contains("a\\u{202e}b\\u{feff}c\r\n"));
+    }
+
+    #[test]
     fn explicit_mode_always_shows_a_subdued_right_aligned_cue() {
         let mut editor = Editor::default();
         let mut out = String::new();

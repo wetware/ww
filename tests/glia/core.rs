@@ -527,6 +527,10 @@ fn check_embedded(component: &[u8], core: &[u8]) {
 }
 
 fn check_interface(component: &[u8], expected: &[&str]) {
+    check_interface_memory(component, expected, !expected.is_empty());
+}
+
+fn check_interface_memory(component: &[u8], expected: &[&str], memory: bool) {
     let mut imports = Vec::new();
     let mut memories = 0;
     for payload in wasmparser::Parser::new(0).parse_all(component) {
@@ -541,7 +545,7 @@ fn check_interface(component: &[u8], expected: &[&str]) {
             }
         }
     }
-    assert_eq!(memories, u32::from(!expected.is_empty()));
+    assert_eq!(memories, u32::from(memory));
     assert_eq!(imports, expected);
 }
 

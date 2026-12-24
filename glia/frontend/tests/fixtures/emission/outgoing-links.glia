@@ -1,0 +1,10 @@
+let links path =
+    if path == "/" then 5
+    else if path == "/about" then 2
+    else if path == "/docs" then 1
+    else 0
+let main () =
+    let _ = if links "/" == 5 then perform IO::write_string "5" else perform IO::write_string "!" in
+    let _ = if links "/about" == 2 then perform IO::write_string "2" else perform IO::write_string "!" in
+    let _ = if links "/docs" == 1 then perform IO::write_string "1" else perform IO::write_string "!" in
+    if links "/contact" == 0 then perform IO::write_string "0\n" else perform IO::write_string "!\n"

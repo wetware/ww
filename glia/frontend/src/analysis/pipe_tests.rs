@@ -6,7 +6,7 @@ use crate::{
 };
 
 #[test]
-fn pipe_observation_is_ordered_allocation_free_and_ir_unsupported() {
+fn pipe_observation_is_ordered_allocation_free_and_ir_retained() {
     let source = "let inc x = x + 1 let run () = 1 | inc | inc let main () = let _ = run () in ()";
     let foreign = parse_file(source).unwrap();
     for planner in [Planning::Full, Planning::Guarded] {
@@ -64,10 +64,7 @@ fn pipe_observation_is_ordered_allocation_free_and_ir_unsupported() {
             .expressions()
             .find(|e| matches!(e.kind(), Expression::Pipe(..)))
             .unwrap();
-        assert!(matches!(
-            ir::Program::build(&a, &mut 10000),
-            Err(ir::Failure::Unsupported(origin)) if origin.span == pipe.span()
-        ));
+        assert!(ir::Program::build(&a, &mut 10000).is_ok());
         let shape = a
             .graph()
             .resolve(a.fact(pipe).unwrap().judgment.ty, &mut 100)

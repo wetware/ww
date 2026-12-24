@@ -5,10 +5,12 @@ use crate::analysis::{
     ParameterFact, Prelude,
 };
 use crate::types::{BindingId, Graph, Instance, Join, JoinOperand, Judgment, Origin, Row};
-use crate::Span;
+use crate::{Comparison, ShortCircuitOperator, Span};
 
 #[cfg(test)]
 mod arithmetic_tests;
+#[cfg(test)]
+mod branch_tests;
 mod build;
 #[cfg(test)]
 mod byte_tests;
@@ -22,6 +24,10 @@ mod sites;
 use crate::faults;
 #[cfg(test)]
 mod pair_tests;
+#[cfg(test)]
+mod pipe_tests;
+#[cfg(test)]
+mod short_circuit_tests;
 pub(crate) mod specialize;
 #[cfg(test)]
 mod tests;
@@ -38,6 +44,7 @@ pub(crate) struct Program<'a> {
     // A flat call's stages need not be adjacent in the checker. Keep a
     // side table only for saturated folds, without enlarging scalar calls.
     folds: Vec<[Stage<'a>; 3]>,
+    pipes: Vec<PipeStage<'a>>,
     first_byte: Option<Id>,
     // Let scalar commands reject even dormant products without a second scan.
     first_pair: Option<&'a Origin>,
@@ -114,6 +121,29 @@ pub(crate) struct Stage<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipeInput {
+    First(Id),
+    Previous(usize),
+}
+
+/// One input-first forward stage. `application.argument` is the input value
+/// and `application.callee` is the stage transformation. Both joins use the
+/// cumulative stage span and retain the input, construction and call order.
+#[derive(Debug)]
+pub(crate) struct PipeStage<'a> {
+    pub owner: Id,
+    /// Exact `|` operator span.
+    pub pipe: Span,
+    /// Cumulative span from the pipeline start through this stage.
+    pub span: Span,
+    pub stage: Id,
+    pub input: PipeInput,
+    pub application: &'a Application,
+    pub inner: &'a Join,
+    pub outer: &'a Join,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ByteOperation {
     Read,
     Write,
@@ -124,6 +154,7 @@ pub(crate) enum ByteOperation {
 pub(crate) enum Op<'a> {
     Unit,
     Integer(i32),
+    Bool(bool),
     String(&'a str),
     Reference(&'a Instance),
     Ordinary {
@@ -159,8 +190,44 @@ pub(crate) enum Op<'a> {
         right: Id,
         join: &'a Join,
     },
+    /// Evaluate left, then right, once each. Keep the checked operator span
+    /// and exact ordered join occurrence even when both rows match.
+    Compare {
+        left: Id,
+        right: Id,
+        comparison: Comparison,
+        operator_start: usize,
+        operator_end: usize,
+        join: &'a Join,
+    },
+    /// Evaluate left once and evaluate right only when selected. The join
+    /// retains both operands' static effects even when the right is skipped.
+    ShortCircuit {
+        left: Id,
+        right: Id,
+        operator: ShortCircuitOperator,
+        operator_start: usize,
+        operator_end: usize,
+        join: &'a Join,
+    },
+    /// Evaluate the condition once and run only the selected arm. Both
+    /// committed joins retain the static effects of both arms.
+    If {
+        condition: Id,
+        yes: Id,
+        no: Id,
+        prefix: &'a Join,
+        join: &'a Join,
+    },
     /// One precedence level or inside-out run of prefix signs.
     Arithmetic {
+        first: Id,
+        start: usize,
+        end: usize,
+    },
+    /// Flat left-associative forward stages. The table retains ordered
+    /// input-first applications and exact checked joins.
+    Pipe {
         first: Id,
         start: usize,
         end: usize,
