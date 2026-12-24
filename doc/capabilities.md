@@ -165,7 +165,7 @@ Stock PID0 does not open a membership.
 [`InterfaceManager`](../src/host/interfaces.rs) accepts injected observations
 on one executor `LocalSet`. The [platform observer](interface-observation.md)
 can drive it explicitly. Stock discovery remains inactive.
-Use one manager per epoch. Keep the `Observer` handle for the lifetime of
+Run one manager at a time per epoch. Keep the `Observer` handle for the lifetime of
 the subscription. Subscribe before starting a scan. Drain pending changes
 before submitting a complete snapshot. A concurrent change, a newer scan
 or a superseded observer makes the earlier result stale.
