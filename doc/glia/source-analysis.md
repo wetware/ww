@@ -130,7 +130,18 @@ optional evidence. Both production P3 frontend builds validated.
 
 `Expression::ShortCircuit(left, op, right)` represents one binary `&&` or
 `||` occurrence. `op` is a `Spanned<ShortCircuitOperator>` with the exact
-operator span and `ShortCircuitOperator::{And, Or}`. `|` binds less tightly
+operator span and `ShortCircuitOperator::{And, Or}`.
+`Analysis::short_circuit` and `Checked::short_circuit` return an
+allocation-free, arena-checked, exact-length `ShortCircuitSteps` view with
+constant-time absolute `get(index)` for each binary occurrence.
+`ShortCircuitStep` exposes the original expression and enclosing span,
+operator kind and token span, original left/right operands, both child
+judgments and exact effect occurrences, the ordered `Join` record, the Bool
+result judgment and the cumulative `prefix` equal to
+`Analysis::effect(expr)`. Nested chains are separate nested nodes with
+their own records; foreign, non-short-circuit, missing or stale-fact
+expressions return None. Application and stage observations on operands
+remain unchanged. `|` binds less tightly
 than both operators, `&&` binds more tightly than `||`, and comparisons,
 arithmetic and application bind more tightly still. Both operators associate
 to the left, so a chain is a left-nested sequence of binary nodes with spans
@@ -170,17 +181,17 @@ allocation attempts and 14,580 work cutoffs; 80 allocation failures
 truncated optional conflict evidence while mandatory evidence and exact
 retries matched.
 
-The ordinary P3 parser Cell passed 1,071 cases (component 532,326 bytes),
+The ordinary P3 parser Cell passed 1,071 cases (component 532,490 bytes),
 including six new short-circuit runs (checked pipe composition, mismatch and
 purity conflict under both planners). All 1,065 previous outcomes were
 preserved; two cases used one additional page, peaks were unchanged, and
-fuel lower bounds changed by −0.49% to +13.37%. Representative results:
+fuel lower bounds changed by −0.49% to +13.43%. Representative results:
 
 | Case | Planner | Work | Fuel lower bound | Pages | Peak bytes |
 |---|---|---:|---:|---:|---:|
-| `pipe-short-circuit` | Full / Guarded | 229 / 214 | 372,853 / 367,363 | 18 / 18 | 18,117 |
-| mismatch | Full / Guarded | 24 / 24 | 155,902 / 155,904 | 18 / 18 | 10,397 |
-| purity conflict | Full / Guarded | 201 / 202 | 258,030 / 258,146 | 18 / 18 | 15,749 |
+| `pipe-short-circuit` | Full / Guarded | 229 / 214 | 372,864 / 367,374 | 18 / 18 | 18,117 |
+| mismatch | Full / Guarded | 24 / 24 | 155,898 / 155,900 | 18 / 18 | 10,397 |
+| purity conflict | Full / Guarded | 201 / 202 | 258,026 / 258,142 | 18 / 18 | 15,749 |
 
 Native checked-IR, specialization and command-emission tests retain exact
 operator spans and ordered joins, validate both operand static effects,
