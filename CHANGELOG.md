@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add `Interfaces.watch` and a bounded Host capability server for discovery
+  snapshots. Retiring a generation revokes its grants independently of
+  snapshot reads. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Reuse compiled Wasmtime components within the Fast P3 Topic/Datagram
   integration step using an isolated runner-temporary cache
   ([#1253](https://github.com/wetware/ww/issues/1253)).
