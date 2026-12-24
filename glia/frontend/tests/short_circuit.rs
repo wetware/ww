@@ -132,6 +132,49 @@ fn precedence_associativity_and_pipe_binding_preserve_source_spans() {
     assert_eq!(stages.len(), 1);
     assert_eq!(&source[stages.iter().next().unwrap().1.span()], "choose");
     assert_eq!(&source[first.span()], "true || false");
+    let source = "a | f || g";
+    let phrase = parse_phrase(source).unwrap();
+    let root = expression(&phrase);
+    let Expression::Pipe(first, stages) = root.kind() else {
+        panic!()
+    };
+    assert_eq!(&source[first.span()], "a");
+    assert_eq!(stages.len(), 1);
+    let (pipe_span, stage) = stages.iter().next().unwrap();
+    assert_eq!(&source[pipe_span], "|");
+    assert_eq!(&source[stage.span()], "f || g");
+    let (_, op_span, op, _) = short(stage);
+    assert_eq!(op, ShortCircuitOperator::Or);
+    assert_eq!(&source[op_span], "||");
+
+    let source = "a || b | f | g";
+    let phrase = parse_phrase(source).unwrap();
+    let root = expression(&phrase);
+    let Expression::Pipe(first, stages) = root.kind() else {
+        panic!()
+    };
+    let (_, op_span, op, _) = short(first);
+    assert_eq!(op, ShortCircuitOperator::Or);
+    assert_eq!(&source[op_span], "||");
+    assert_eq!(&source[first.span()], "a || b");
+    let stages: Vec<_> = stages.iter().collect();
+    assert_eq!(stages.len(), 2);
+    assert_eq!(&source[stages[0].0.clone()], "|");
+    assert_eq!(&source[stages[0].1.span()], "f");
+    assert_eq!(&source[stages[1].0.clone()], "|");
+    assert_eq!(&source[stages[1].1.span()], "g");
+
+    let source = "a && b || c && d";
+    let phrase = parse_phrase(source).unwrap();
+    let root = expression(&phrase);
+    let (left, or_span, or, right) = short(root);
+    assert_eq!(or, ShortCircuitOperator::Or);
+    assert_eq!(&source[or_span], "||");
+    assert_eq!(&source[left.span()], "a && b");
+    assert_eq!(&source[right.span()], "c && d");
+    assert_eq!(short(left).2, ShortCircuitOperator::And);
+    assert_eq!(short(right).2, ShortCircuitOperator::And);
+
     let source = "(true || false) == true";
     let phrase = parse_phrase(source).unwrap();
     let Expression::Compare(left, _, _) = expression(&phrase).kind() else {

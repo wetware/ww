@@ -120,6 +120,9 @@ fn short_circuit_observation_preserves_operands_joins_and_missing_facts() {
         assert_eq!(stage.callee, a.fact(callee).unwrap().judgment);
         assert_eq!(stage.result, step.right_judgment);
         assert_eq!(stage.span, right.span());
+        let (_, f_binding) = a.definitions().next().unwrap();
+        let reference = a.fact(callee).unwrap().reference.unwrap();
+        assert_eq!(a.graph().instance(reference).unwrap().binding, f_binding.id);
         let first = steps.next().unwrap();
         assert_eq!(first.span, step.span);
         assert_eq!(steps.len(), 0);
@@ -148,4 +151,47 @@ fn short_circuit_observation_preserves_operands_joins_and_missing_facts() {
         let expr = short_expr(&missing_child);
         assert!(missing_child.short_circuit(expr).is_none());
     }
+}
+
+#[test]
+fn short_circuit_nested_dormant_spans_and_resource_failures() {
+    for planner in [Planning::Full, Planning::Guarded] {
+        for source in [
+            "let f a = a || a || a let main () = ()",
+            "let dormant a = a && a let main () = ()",
+        ] {
+            let a = analyze_with_planning(source, 1, &mut (1 << 21), planner).unwrap();
+            let nodes: Vec<_> = a
+                .file()
+                .expressions()
+                .filter(|expr| matches!(expr.kind(), Expression::ShortCircuit(..)))
+                .collect();
+            assert!(!nodes.is_empty());
+            let Err(ir::Failure::Unsupported(origin)) = ir::Program::build(&a, &mut 10000) else {
+                panic!("{source}")
+            };
+            assert_eq!(origin.source, 1);
+            assert!(
+                nodes.iter().any(|expr| expr.span() == origin.span),
+                "{source}"
+            );
+            assert!(
+                source[origin.span.clone()].contains("||")
+                    || source[origin.span.clone()].contains("&&"),
+                "{source}"
+            );
+        }
+    }
+    let source = "let f a = a || a let main () = ()";
+    let a = analyze_with_planning(source, 1, &mut (1 << 21), Planning::Guarded).unwrap();
+    let cost = (a.bindings().len() + a.file().expression_count()) as u32;
+    assert_eq!(
+        ir::Program::build(&a, &mut (cost - 1)).err(),
+        Some(ir::Failure::WorkLimit)
+    );
+    let mut work = cost;
+    TRIAL.set(Some((0, 1)));
+    let result = ir::Program::build(&a, &mut work).err();
+    TRIAL.set(None);
+    assert_eq!(result, Some(ir::Failure::Allocation));
 }
