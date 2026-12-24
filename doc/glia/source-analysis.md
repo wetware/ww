@@ -368,16 +368,19 @@ preserves Bandung's 33 `checker.tsv` programs, `collections.prelude` and
 [probe test](../../glia/frontend/tests/pinned.rs) runs all 32 applicable rows
 under both planners: 17 checked and 15 rejected (11 `Mismatch`, three
 `Conflict` and one `NotCallable`). The 33rd row, `pipe-short-circuit`,
-remains blocked because `||` is unimplemented; the test asserts its parse
-rejection instead of claiming `checked`. No probe uses duplicate map keys.
+remains blocked on this branch because `||` is provided by the independent
+short-circuit checkpoint (#1292) rather than merged here; the test asserts
+its parse rejection instead of claiming `checked`. No probe uses duplicate map keys.
 The unit tests additionally check the exact four scheme shapes, explicit
 origins and births, independent type and row instantiation, weak partial
-applications, invalid profiles, unused inventory work, `Unsupported` IR for
-a referenced pinned name, and callback effect rows (`step` and `call` for
-`fold-order`, `fail(WriteError)` for `map-update-failure`). Runtime lowering
+applications, invalid profiles, unused inventory work, `Unsupported` IR
+source spans for pinned references and unused alias RHS occurrences,
+stale/mismatched/unregistered guard failures, distinct resource failures,
+and callback effect rows (`step` and `call` for `fold-order`,
+`fail(WriteError)` for `map-update-failure`). Runtime lowering
 and authenticated module loading remain separate.
 
-The combined ordinary P3 parser Cell passed 1,169 cases (component 581,908
+The combined ordinary P3 parser Cell passed 1,169 cases (component 581,810
 bytes). Its 64 pinned runs cover the same 32 probes under both planners: 34
 `checked`, 22 `Mismatch`, six `Conflict` and two `NotCallable`; all used 18
 pages and peaks ranged from 10,130 to 43,661 requested bytes. Representative
@@ -385,10 +388,10 @@ pinned Cell measurements:
 
 | Probe | Planner | Work | Fuel lower bound | Pages | Peak bytes |
 |---|---|---:|---:|---:|---:|
-| `map-types` | Full / Guarded | 1,301 / 855 | 812,294 / 681,862 | 18 / 18 | 26,964 |
-| `fold-types` | Full / Guarded | 1,423 / 658 | 854,414 / 639,375 | 18 / 18 | 33,910 |
-| `map-independent-types` | Full / Guarded | 2,000 / 1,285 | 1,158,596 / 955,238 | 18 / 18 | 43,661 |
-| `map-reject-pure` | Full / Guarded | 1,039 / 851 | 758,704 / 704,258 | 18 / 18 | 25,050 |
+| `map-types` | Full / Guarded | 1,301 / 855 | 812,320 / 681,888 | 18 / 18 | 26,964 |
+| `fold-types` | Full / Guarded | 1,423 / 658 | 854,440 / 639,401 | 18 / 18 | 33,910 |
+| `map-independent-types` | Full / Guarded | 2,000 / 1,285 | 1,158,622 / 955,264 | 18 / 18 | 43,661 |
+| `map-reject-pure` | Full / Guarded | 1,039 / 851 | 758,730 / 704,284 | 18 / 18 | 25,050 |
 
 Against the prior list/Option baseline (1,095 common ordinary Cell runs), all
 outcomes were preserved, 13 cases used one additional page, six syntax-error
