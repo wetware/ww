@@ -422,3 +422,77 @@ fn folded_and_updated_calls_propagate_callback_effects() {
         }
     }
 }
+
+#[test]
+fn checked_ir_pinned_names_use_source_spans_and_exact_registration() {
+    let declarations = declarations();
+    for planner in [Planning::Full, Planning::Guarded] {
+        for (source, name) in [
+            ("let main () = let _ = List::map in ()", "List::map"),
+            (
+                "let f = List::map let unused = f let main () = ()",
+                "List::map",
+            ),
+            (
+                "let main () = let unused = Map::update in ()",
+                "Map::update",
+            ),
+            (
+                "let f x = x let main () = let _ = f List::fold in ()",
+                "List::fold",
+            ),
+        ] {
+            let start = source.find(name).unwrap();
+            let site = Origin {
+                source: 1,
+                span: start..start + name.len(),
+            };
+            let a = run(source, &declarations, planner).unwrap();
+            assert_eq!(
+                ir::Program::build(&a, &mut 10000).err(),
+                Some(ir::Failure::Unsupported(site)),
+                "{source}"
+            );
+        }
+
+        let source = "let f = List::map let main () = ()";
+        let start = source.find("List::map").unwrap();
+        let site = Origin {
+            source: 1,
+            span: start..start + "List::map".len(),
+        };
+        let mut a = run(source, &declarations, planner).unwrap();
+        let other = run(source, &declarations, planner).unwrap();
+        a.tables.pinned[0].id = other.pinneds().next().unwrap().id;
+        assert_eq!(
+            ir::Program::build(&a, &mut 10000).err(),
+            Some(ir::Failure::InconsistentAnalysis(site.clone()))
+        );
+
+        let mut a = run(source, &declarations, planner).unwrap();
+        a.tables.pinned[0].declaration.origin.source += 1;
+        assert_eq!(
+            ir::Program::build(&a, &mut 10000).err(),
+            Some(ir::Failure::InconsistentAnalysis(site.clone()))
+        );
+
+        let mut a = run(source, &declarations, planner).unwrap();
+        a.tables.pinned.clear();
+        assert_eq!(
+            ir::Program::build(&a, &mut 10000).err(),
+            Some(ir::Failure::InconsistentAnalysis(site))
+        );
+
+        let a = run(source, &declarations, planner).unwrap();
+        let cost = (a.bindings().len() + a.file().expression_count()) as u32;
+        assert_eq!(
+            ir::Program::build(&a, &mut (cost - 1)).err(),
+            Some(ir::Failure::WorkLimit)
+        );
+        let mut work = cost;
+        TRIAL.set(Some((0, 1)));
+        let result = ir::Program::build(&a, &mut work).err();
+        TRIAL.set(None);
+        assert_eq!(result, Some(ir::Failure::Allocation));
+    }
+}
