@@ -367,11 +367,13 @@ fn unicode_edit(running: &Running) -> Result<()> {
     s.expect(PROMPT)?;
     s.send("e\u{301}x".as_bytes())?;
     s.expect("# e\u{301}x")?;
-    s.send(b"\x1b[D\x1b[D\x1b[3~")?;
+    s.send(b"\x1b[D\x1b[D")?;
+    s.send(b"\x04")?;
     s.expect("# x")?;
-    s.discard()?;
+    s.send(b"\x04")?;
+    s.expect(PROMPT)?;
     s.close()?;
-    eprintln!("unicode grapheme movement, deletion and combining mark passed");
+    eprintln!("unicode grapheme movement, deletion, Ctrl-D and combining mark passed");
 
     let mut narrow = Session::open_with("unicode-narrow", running, true, 12)?;
     narrow.send("界界界界界x".as_bytes())?;

@@ -10,6 +10,13 @@ use std::ops::Range;
 use unicode_segmentation::GraphemeCursor;
 use unicode_width::UnicodeWidthStr;
 
+#[derive(Debug, PartialEq, Eq)]
+enum EofPlan {
+    Close,
+    Delete(Range<usize>),
+    Noop,
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     text: String,
@@ -54,22 +61,25 @@ impl Editor {
         next_boundary(&self.text, self.cursor)
     }
 
-    // EOF keeps its one-scalar deletion contract; only movement and
-    // Backspace/Delete operate on grapheme clusters.
-    fn scalar_right(&self) -> usize {
-        self.cursor
-            + self.text[self.cursor..]
-                .chars()
-                .next()
-                .map_or(0, char::len_utf8)
-    }
-
     fn backspace_range(&self) -> Range<usize> {
         self.left()..self.cursor
     }
 
     fn delete_range(&self) -> Range<usize> {
         self.cursor..self.right()
+    }
+
+    // The guest Eof action keeps its one-scalar deletion contract and closes
+    // an empty draft. The shell uses ordinary Edit for a nonempty deletion so
+    // Ctrl-D removes a whole grapheme cluster without changing that protocol.
+    fn eof_plan(&self) -> EofPlan {
+        if self.text.is_empty() {
+            EofPlan::Close
+        } else if self.cursor >= self.text.len() {
+            EofPlan::Noop
+        } else {
+            EofPlan::Delete(self.delete_range())
+        }
     }
 
     pub(super) fn key(&mut self, client: &mut Client, key: Key) -> Result<()> {
@@ -112,8 +122,12 @@ impl Editor {
             Key::Backspace => (self.backspace_range(), empty),
             Key::Delete => (self.delete_range(), empty),
             Key::Eof => {
-                self.edit = Some((at..self.scalar_right(), empty));
-                return protocol(client.request(Action::Eof(at)));
+                if let EofPlan::Delete(range) = self.eof_plan() {
+                    (range, empty)
+                } else {
+                    self.edit = Some((at..at, empty));
+                    return protocol(client.request(Action::Eof(at)));
+                }
             }
         };
         let request = if paste {
@@ -534,7 +548,35 @@ mod tests {
 
         let e = editor("e\u{301}", 0);
         assert_eq!(e.right(), 3);
-        assert_eq!(e.scalar_right(), 1);
+        assert_eq!(e.eof_plan(), EofPlan::Delete(0..3));
+    }
+
+    #[test]
+    fn ctrl_d_plan_closes_empty_noops_at_end_and_deletes_whole_clusters() {
+        assert_eq!(Editor::default().eof_plan(), EofPlan::Close);
+        for (text, end) in [
+            ("e\u{301}x", 3),
+            ("👍🏽x", 8),
+            ("👨\u{200d}👩\u{200d}👧\u{200d}👦x", 25),
+            ("🇺🇸x", 8),
+            ("界x", 3),
+        ] {
+            assert_eq!(
+                editor(text, 0).eof_plan(),
+                EofPlan::Delete(0..end),
+                "{text:?}"
+            );
+            assert_eq!(
+                editor(text, text.len()).eof_plan(),
+                EofPlan::Noop,
+                "{text:?}"
+            );
+            assert_eq!(
+                editor(text, end).eof_plan(),
+                EofPlan::Delete(end..text.len()),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]
