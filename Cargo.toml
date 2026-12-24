@@ -96,6 +96,10 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 nu-ansi-term.workspace = true
 nix = { version = "0.30.1", features = ["socket", "net", "uio"] }
 socket2 = { version = "0.6.3", features = ["all"] }
+# Pinned to the versions libp2p-quic 0.14.0 uses for ordinary QUIC.
+libp2p-tls = "0.7.0"
+quinn = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs", "futures-io", "runtime-tokio"] }
+ring = "0.17"
 wasmtime = { workspace = true, features = ["call-hook"] }
 capnp = { workspace = true }
 capnp-rpc = { workspace = true }

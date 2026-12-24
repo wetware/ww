@@ -469,6 +469,9 @@ mod listener_tests;
 pub mod multicast;
 mod peer_store;
 mod relays;
+#[cfg(test)]
+mod scoped_dial;
+mod scoped_quic;
 mod scoped_tcp;
 mod streams;
 
@@ -721,13 +724,14 @@ impl Net {
             libp2p::identify::Config::new("wetware/0.1.0".to_string(), keypair.public());
         let local_peer_id = peer_id;
 
+        let quic_dispatch = stream_behaviour.quic_dispatch.clone();
         let tcp = scoped_tcp::transport(
             stream_behaviour.dispatch.clone(),
             libp2p::noise::Config::new(&keypair)?,
         );
         let mut swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
-            .with_quic()
+            .with_other_transport(move |keypair| scoped_quic::transport(quic_dispatch, keypair))?
             .with_other_transport(|_| tcp)?
             .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)?
             .with_behaviour(|_keypair, relay_client| {

@@ -20,7 +20,7 @@ use libp2p::{
 
 use tokio_util::sync::CancellationToken;
 
-use super::{peer_store::AddressStore, scoped_tcp};
+use super::{peer_store::AddressStore, scoped_quic, scoped_tcp};
 
 /// One registration can absorb the qualified recovery burst without
 /// monopolizing the Host. These limits apply before live RPC admission.
@@ -41,8 +41,10 @@ pub fn application_streams() -> libp2p_stream::Behaviour {
 /// Host stream behaviour with one bounded source of application dial routes.
 pub struct Streams {
     pub(super) dispatch: scoped_tcp::Dispatch,
+    pub(super) quic_dispatch: scoped_quic::Dispatch,
     // Both maps contain pending attempts only. Keep cancelled IDs until
     // the terminal event so late results cannot affect another attempt.
+    // One shared budget and admission map cover TCP and QUIC attempts.
     scoped: HashMap<ConnectionId, (PeerId, CancellationToken)>,
     ordinary: HashMap<ConnectionId, PeerId>,
     inner: libp2p_stream::Behaviour,
@@ -53,6 +55,7 @@ impl Default for Streams {
     fn default() -> Self {
         Self {
             dispatch: Default::default(),
+            quic_dispatch: Default::default(),
             scoped: HashMap::new(),
             ordinary: HashMap::new(),
             inner: application_streams(),
@@ -80,7 +83,7 @@ impl Streams {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.scoped.len() < scoped_tcp::MAX_PENDING,
-            "scoped TCP dial limit reached"
+            "scoped dial limit reached"
         );
         self.scoped.insert(id, (peer, stop));
         Ok(())
@@ -180,7 +183,7 @@ impl NetworkBehaviour for Streams {
         if let Some((expected, stop)) = self.scoped.get(&id) {
             if *expected != peer || stop.is_cancelled() {
                 return Err(ConnectionDenied::new(std::io::Error::other(
-                    "stale scoped TCP dial",
+                    "stale scoped dial",
                 )));
             }
         }

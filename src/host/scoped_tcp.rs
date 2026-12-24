@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use super::Net;
 
 // Leave capacity under the Host's 16 pending outbound connections.
+// Discovery peers count scoped TCP and QUIC attempts in one shared budget.
 pub(super) const MAX_PENDING: usize = 4;
 
 struct Intent {
@@ -54,6 +55,13 @@ struct Reset(Dispatch);
 impl Drop for Reset {
     fn drop(&mut self) {
         self.0.slot.lock().unwrap().take();
+    }
+}
+
+impl Dispatch {
+    #[cfg(test)]
+    pub(super) fn slot_is_empty(&self) -> bool {
+        self.slot.lock().unwrap().is_none()
     }
 }
 

@@ -69,6 +69,7 @@ async fn drive<B: NetworkBehaviour>(mut swarm: Swarm<B>) {
 fn assert_drained(n: &Net) {
     let stream = &n.swarm.behaviour().stream;
     assert!(stream.dispatch.slot.lock().unwrap().is_none());
+    assert!(stream.quic_dispatch.slot_is_empty());
     assert_eq!(stream.pending_dials(), (0, 0));
     assert_eq!(
         n.swarm

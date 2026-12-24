@@ -210,6 +210,13 @@ Cancellation covers TCP, Noise, Yamux and the final admission check.
 It does not close an admitted connection. The Swarm must keep polling
 after denial to release the rejected connection.
 
+`Net::dial_scoped_quic` applies the same interface, source, destination,
+expected PeerID and generation pinning to a fresh QUIC v1 attempt. The
+adapter replaces only the QUIC dial route while a scoped intent is installed;
+stock listeners, ordinary QUIC dials and hole punching remain. The shared
+scoped budget and admission map cover both transports. Discovery selection
+prefers QUIC v1 and starts one bounded TCP fallback on probation timeout.
+
 The Host tracks scoped attempts by `ConnectionId` until success or failure.
 The provisional limit is four of the Host's 16 pending outbound connections.
 The Host excludes scoped dial results from ordinary route feedback.
@@ -218,8 +225,9 @@ A pending scoped dial permits one independent ordinary dial for the same peer.
 A scoped failure cannot complete that dial or drain its queued streams.
 The Host does not initiate LAN discovery.
 
-The [scoped TCP qualification](scoped-tcp.md) covers overlapping Linux
-interfaces. Multi-interface qualification on macOS remains open.
+The [scoped TCP qualification](scoped-tcp.md) and [scoped QUIC
+qualification](scoped-quic.md) cover overlapping Linux interfaces.
+Multi-interface qualification on macOS remains open.
 
 Each Announcer has an owner lease. Duplicate provision by one lease is
 idempotent. Multiple leases can own the same CID. The final owner release
