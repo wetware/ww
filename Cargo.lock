@@ -3149,6 +3149,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-library"
+version = "0.1.0"
+dependencies = [
+ "glia-frontend",
+]
+
+[[package]]
 name = "glia-parser-probe"
 version = "0.1.0"
 dependencies = [
@@ -8976,6 +8983,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "futures",
  "glia-frontend",
+ "glia-library",
  "glia-shell",
  "hex",
  "indicatif",
