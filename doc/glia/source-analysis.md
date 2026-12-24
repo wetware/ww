@@ -287,12 +287,12 @@ checked in an ordinary P3 Cell under both planners.
 
 | Planner | Charged work | Fuel lower bound | Pages | Peak requested bytes |
 |---|---:|---:|---:|---:|
-| Full | 92 | 229,374 | 18 | 12,539 |
-| Guarded | 83 | 225,581 | 18 | 12,539 |
+| Full | 92 | 254,313 | 18 | 12,539 |
+| Guarded | 83 | 250,480 | 18 | 12,539 |
 
 The 51-byte `map-literal-mixed` fixture reported `Mismatch` under both
-planners (fuel lower bounds 171,504 and 171,506; 18 pages; peak 10,273).
-The ordinary P3 parser Cell passed 1,075 cases (component 542,225 bytes),
+planners (fuel lower bounds 194,282 and 194,284; 18 pages; peak 10,273).
+The ordinary P3 parser Cell passed 1,177 cases (component 592,210 bytes),
 including four map runs (`source-map` checked and mixed mismatch under both
 planners). Native map fault injection covered 1,172 allocation attempts and
 14,670 work cutoffs across both planners and all five replay policies; 80
@@ -433,12 +433,11 @@ while mandatory evidence and exact-budget retries matched.
 The [fixture corpus](../../glia/frontend/tests/fixtures/collections)
 preserves Bandung's 33 `checker.tsv` programs, `collections.prelude` and
 `collections.schemes.tsv` at pinned fixture `c2d1ff5e`. The native
-[probe test](../../glia/frontend/tests/pinned.rs) runs all 32 applicable rows
-under both planners: 17 checked and 15 rejected (11 `Mismatch`, three
-`Conflict` and one `NotCallable`). The 33rd row, `pipe-short-circuit`,
-remains blocked on this branch because `||` is provided by the independent
-short-circuit checkpoint (#1292) rather than merged here; the test asserts
-its parse rejection instead of claiming `checked`. No probe uses duplicate map keys.
+[probe test](../../glia/frontend/tests/pinned.rs) runs all 33 rows under both
+planners: 18 checked and 15 rejected per planner (11 `Mismatch`, three
+`Conflict` and one `NotCallable`), for 36 checked and 30 rejected runs total.
+The former blocked row `pipe-short-circuit` is checked under both planners now
+that the short-circuit checkpoint (#1292) is merged. No probe uses duplicate map keys.
 The unit tests additionally check the exact four scheme shapes, explicit
 origins and births, independent type and row instantiation, weak partial
 applications, invalid profiles, unused inventory work, `Unsupported` IR
@@ -448,25 +447,24 @@ and callback effect rows (`step` and `call` for `fold-order`,
 `fail(WriteError)` for `map-update-failure`). Runtime lowering
 and authenticated module loading remain separate.
 
-The combined ordinary P3 parser Cell passed 1,169 cases (component 581,810
-bytes). Its 64 pinned runs cover the same 32 probes under both planners: 34
+The combined ordinary P3 parser Cell passed 1,177 cases (component 592,210
+bytes). Its 66 pinned runs cover all 33 probes under both planners: 36
 `checked`, 22 `Mismatch`, six `Conflict` and two `NotCallable`; all used 18
 pages and peaks ranged from 10,130 to 43,661 requested bytes. Representative
 pinned Cell measurements:
 
 | Probe | Planner | Work | Fuel lower bound | Pages | Peak bytes |
 |---|---|---:|---:|---:|---:|
-| `map-types` | Full / Guarded | 1,301 / 855 | 812,320 / 681,888 | 18 / 18 | 26,964 |
-| `fold-types` | Full / Guarded | 1,423 / 658 | 854,440 / 639,401 | 18 / 18 | 33,910 |
-| `map-independent-types` | Full / Guarded | 2,000 / 1,285 | 1,158,622 / 955,264 | 18 / 18 | 43,661 |
-| `map-reject-pure` | Full / Guarded | 1,039 / 851 | 758,730 / 704,284 | 18 / 18 | 25,050 |
+| `map-types` | Full / Guarded | 1,301 / 855 | 826,669 / 696,237 | 18 / 18 | 26,964 |
+| `fold-types` | Full / Guarded | 1,423 / 658 | 867,115 / 652,076 | 18 / 18 | 33,910 |
+| `map-independent-types` | Full / Guarded | 2,000 / 1,285 | 1,173,786 / 970,428 | 18 / 18 | 43,661 |
+| `map-reject-pure` | Full / Guarded | 1,039 / 851 | 765,811 / 711,365 | 18 / 18 | 25,050 |
 
-Against the prior list/Option baseline (1,095 common ordinary Cell runs), all
-outcomes were preserved, 13 cases used one additional page, six syntax-error
-peaks decreased by six requested bytes, and fuel lower bounds changed by
-−0.69% to +31.59%. The 74 added runs are the map, pipe and pinned probes.
-These cross-build measurements include test and grammar layout changes and
-do not qualify execution, representation or production resources.
+The former blocked `pipe-short-circuit` row is checked under both planners
+(work 162 / 148, fuel lower bounds 328,364 / 322,466, peak 15,263 / 15,257)
+and is included in the 66 pinned runs. These cross-build measurements include
+test and grammar layout changes and do not qualify execution, representation
+or production resources.
 
 ## Observing a failure (2e.1)
 

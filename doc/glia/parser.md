@@ -140,10 +140,10 @@ terminate a Cell without a Glia diagnostic.
 
 ## Ordinary Cell measurements
 
-The [opt-in guest](../../tests/glia/parser) measured 581,810 encoded bytes
+The [opt-in guest](../../tests/glia/parser) measured 592,210 encoded bytes
 on macOS ARM64 with the repository release profile. The
 [host test](../../tests/glia_parser.rs) runs it in a fresh ordinary Cell
-per case. All 1,169 cases passed. Each checks that requested live allocation
+per case. All 1,177 cases passed. Each checks that requested live allocation
 bytes return to the pre-parse count, parses all three entry points again
 and waits for filesystem cleanup. The guest reports pages before reuse
 and peak requested bytes through the first parse, including input and
@@ -158,16 +158,16 @@ policy and establishes no worst-case fuel guarantee.
 
 | Input | Fuel lower bound | Pages | Peak requested bytes |
 |---|---:|---:|---:|
-| M1 map | 456,946 | 18 | 14,188 |
-| 119,700-byte medium file | 131,196,960 | 44 | 1,398,581 |
-| 1,200 mixed helpers | 141,332,666 | 57 | 2,170,752 |
-| 32,765 groups | 244,137,192 | 91 | 3,940,356 |
-| 21,844 lambdas | 226,275,605 | 107 | 4,552,142 |
-| File application at token limit | 289,797,081 | 139 | 5,677,375 |
-| Phrase at both limits | 380,564,977 | 167 | 7,512,230 |
-| 65,534 open groups at EOF | 141,486,322 | 91 | 3,743,742 |
-| Unfinished nested initializers | 181,082,583 | 164 | 7,539,360 |
-| Malformed definition after nested locals | 217,693,718 | 84 | 3,730,777 |
+| M1 map | 472,886 | 18 | 14,188 |
+| 119,700-byte medium file | 135,873,788 | 44 | 1,398,581 |
+| 1,200 mixed helpers | 148,377,636 | 57 | 2,170,752 |
+| 32,765 groups | 271,532,102 | 91 | 3,940,356 |
+| 21,844 lambdas | 226,366,349 | 107 | 4,552,142 |
+| File application at token limit | 288,948,569 | 140 | 5,677,375 |
+| Phrase at both limits | 379,716,429 | 167 | 7,512,230 |
+| 65,534 open groups at EOF | 141,490,178 | 91 | 3,743,742 |
+| Unfinished nested initializers | 181,173,919 | 164 | 7,539,360 |
+| Malformed definition after nested locals | 228,731,887 | 84 | 3,730,777 |
 
 For comparison, the December 16 research candidate used the same metering
 guest, cap and seven common inputs, without the original synthetic scope
