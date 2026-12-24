@@ -2,13 +2,17 @@
 use super::{keys::Key, protocol};
 use anyhow::{ensure, Context, Result};
 use glia_shell::{
-    transport::{Action, Change, Client, Event},
+    transport::{Action, Change, Client, Event, SOURCE_BYTES},
     Mode, Outcome,
 };
+use std::collections::VecDeque;
 use std::fmt::Write;
 use std::ops::Range;
 use unicode_segmentation::GraphemeCursor;
 use unicode_width::UnicodeWidthStr;
+
+const HISTORY_ENTRIES: usize = 32;
+const SEARCH_BYTES: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
 enum EofPlan {
@@ -17,13 +21,32 @@ enum EofPlan {
     Noop,
 }
 
+struct Nav {
+    original: String,
+    original_cursor: usize,
+    index: usize,
+}
+
+struct Search {
+    query: String,
+    index: Option<usize>,
+}
+
+struct PendingEdit {
+    range: Range<usize>,
+    text: String,
+    cursor: Option<usize>,
+    history: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     text: String,
     cursor: usize,
-    history: Option<usize>,
-    edit: Option<(Range<usize>, String)>,
-    recall: Option<usize>,
+    entries: VecDeque<String>,
+    nav: Option<Nav>,
+    search: Option<Search>,
+    edit: Option<PendingEdit>,
     pending: bool,
 }
 
@@ -82,7 +105,212 @@ impl Editor {
         }
     }
 
+    fn reset_draft(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.edit = None;
+        self.nav = None;
+        self.search = None;
+        self.pending = false;
+    }
+
+    fn remember(&mut self, text: String) {
+        if self.entries.len() == HISTORY_ENTRIES {
+            self.entries.pop_back();
+        }
+        self.entries.push_front(text);
+        let mut bytes = 0;
+        self.entries.retain(|entry| {
+            bytes += entry.len();
+            bytes <= SOURCE_BYTES
+        });
+    }
+
+    fn begin_search(&mut self) {
+        let index = (!self.entries.is_empty()).then_some(0);
+        self.search = Some(Search {
+            query: String::new(),
+            index,
+        });
+    }
+
+    fn refresh_search(&mut self) {
+        let index = match self.search.as_ref() {
+            Some(search) => self.entries.iter().position(|e| e.contains(&search.query)),
+            None => return,
+        };
+        if let Some(search) = self.search.as_mut() {
+            search.index = index;
+        }
+    }
+
+    fn search_older(&mut self) {
+        let Some((query, current)) = self
+            .search
+            .as_ref()
+            .map(|search| (search.query.clone(), search.index))
+        else {
+            return;
+        };
+        let start = current.map_or(0, |index| index + 1);
+        let found = self
+            .entries
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find(|(_, entry)| entry.contains(&query))
+            .map(|(index, _)| index);
+        if let Some(index) = found {
+            if let Some(search) = self.search.as_mut() {
+                search.index = Some(index);
+            }
+        } else if current.is_none() {
+            self.refresh_search();
+        }
+    }
+
+    fn search_insert(&mut self, text: &str) {
+        let fits = self
+            .search
+            .as_ref()
+            .is_some_and(|search| search.query.len().saturating_add(text.len()) <= SEARCH_BYTES);
+        if !fits {
+            return;
+        }
+        if let Some(search) = self.search.as_mut() {
+            search.query.push_str(text);
+        }
+        self.refresh_search();
+    }
+
+    fn search_backspace(&mut self) {
+        if let Some(search) = self.search.as_mut() {
+            let at = search.query.len();
+            if at == 0 {
+                return;
+            }
+            let previous = previous_boundary(&search.query, at);
+            search.query.truncate(previous);
+        }
+        self.refresh_search();
+    }
+
+    fn search_clear(&mut self) {
+        if let Some(search) = self.search.as_mut() {
+            search.query.clear();
+        }
+        self.refresh_search();
+    }
+
+    fn search_accept(&mut self) -> Option<String> {
+        let index = self.search.as_ref()?.index?;
+        let text = self.entries.get(index)?.clone();
+        self.search = None;
+        self.nav = None;
+        Some(text)
+    }
+
+    fn search_key(&mut self, client: &mut Client, key: Key) -> Result<()> {
+        match key {
+            Key::Search => self.search_older(),
+            Key::Insert(text) | Key::Paste(text) => self.search_insert(&text),
+            Key::Backspace => self.search_backspace(),
+            Key::Clear => self.search_clear(),
+            Key::Escape => self.search = None,
+            Key::Enter | Key::Newline => {
+                if let Some(text) = self.search_accept() {
+                    return self.replace_paste(client, text, false);
+                }
+                self.search = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn replace_paste(&mut self, client: &mut Client, text: String, history: bool) -> Result<()> {
+        let range = 0..self.text.len();
+        protocol(client.request(Action::Paste {
+            range: range.clone(),
+            text: &text,
+        }))?;
+        self.edit = Some(PendingEdit {
+            range,
+            text,
+            cursor: None,
+            history,
+        });
+        Ok(())
+    }
+
+    fn restore_draft(&mut self, client: &mut Client, text: String, cursor: usize) -> Result<()> {
+        let range = 0..self.text.len();
+        protocol(client.request(Action::Edit {
+            range: range.clone(),
+            text: &text,
+        }))?;
+        self.edit = Some(PendingEdit {
+            range,
+            text,
+            cursor: Some(cursor),
+            history: false,
+        });
+        Ok(())
+    }
+
+    fn history_older(&mut self, client: &mut Client) -> Result<()> {
+        let (index, text, original) = if let Some(nav) = &self.nav {
+            let next = nav.index + 1;
+            if next >= self.entries.len() {
+                return Ok(());
+            }
+            (next, self.entries[next].clone(), None)
+        } else {
+            if self.entries.is_empty() {
+                return Ok(());
+            }
+            (
+                0,
+                self.entries[0].clone(),
+                Some((self.text.clone(), self.cursor)),
+            )
+        };
+        self.replace_paste(client, text, true)?;
+        if let Some(nav) = self.nav.as_mut() {
+            nav.index = index;
+        } else if let Some((original, original_cursor)) = original {
+            self.nav = Some(Nav {
+                original,
+                original_cursor,
+                index,
+            });
+        }
+        Ok(())
+    }
+
+    fn history_newer(&mut self, client: &mut Client) -> Result<()> {
+        let Some(nav) = self.nav.as_ref() else {
+            return Ok(());
+        };
+        if nav.index > 0 {
+            let index = nav.index - 1;
+            let text = self.entries[index].clone();
+            self.replace_paste(client, text, true)?;
+            if let Some(nav) = self.nav.as_mut() {
+                nav.index = index;
+            }
+            return Ok(());
+        }
+        let Some(nav) = self.nav.take() else {
+            return Ok(());
+        };
+        self.restore_draft(client, nav.original, nav.original_cursor)
+    }
+
     pub(super) fn key(&mut self, client: &mut Client, key: Key) -> Result<()> {
+        if self.search.is_some() {
+            return self.search_key(client, key);
+        }
         let at = self.cursor;
         let empty = String::new();
         let paste = matches!(key, Key::Paste(_));
@@ -106,17 +334,13 @@ impl Editor {
             Key::Enter => return protocol(client.request(Action::Enter(at))),
             Key::Newline => return protocol(client.request(Action::Newline(at))),
             Key::Submit => return protocol(client.request(Action::Submit)),
-            Key::Older | Key::Newer => {
-                let index = if key == Key::Older {
-                    self.history.map_or(0, |i| i + 1)
-                } else if let Some(i) = self.history.and_then(|i| i.checked_sub(1)) {
-                    i
-                } else {
-                    return Ok(());
-                };
-                self.recall = Some(index);
-                return protocol(client.request(Action::Recall(index)));
+            Key::Search => {
+                self.begin_search();
+                return Ok(());
             }
+            Key::Escape => return Ok(()),
+            Key::Older => return self.history_older(client),
+            Key::Newer => return self.history_newer(client),
             Key::Insert(s) | Key::Paste(s) => (at..at, s),
             Key::Clear => (0..self.text.len(), empty),
             Key::Backspace => (self.backspace_range(), empty),
@@ -125,7 +349,12 @@ impl Editor {
                 if let EofPlan::Delete(range) = self.eof_plan() {
                     (range, empty)
                 } else {
-                    self.edit = Some((at..at, empty));
+                    self.edit = Some(PendingEdit {
+                        range: at..at,
+                        text: empty,
+                        cursor: None,
+                        history: false,
+                    });
                     return protocol(client.request(Action::Eof(at)));
                 }
             }
@@ -142,7 +371,12 @@ impl Editor {
             }
         };
         protocol(client.request(request))?;
-        self.edit = Some((range, text));
+        self.edit = Some(PendingEdit {
+            range,
+            text,
+            cursor: None,
+            history: false,
+        });
         Ok(())
     }
 
@@ -157,27 +391,32 @@ impl Editor {
         match event {
             Event::Ready => {}
             Event::Draft(Change::Applied) => {
-                let (range, text) = self.edit.take().context("unexpected edit acknowledgment")?;
-                self.cursor = range.start + text.len();
-                self.text.replace_range(range, &text);
-                self.history = None;
+                let edit = self.edit.take().context("unexpected edit acknowledgment")?;
+                self.cursor = edit.cursor.unwrap_or(edit.range.start + edit.text.len());
+                self.text.replace_range(edit.range, &edit.text);
+                if !edit.history {
+                    self.nav = None;
+                }
             }
             Event::Draft(Change::InsertNewline) => {
                 self.text.insert(self.cursor, '\n');
                 self.cursor += 1;
+                self.nav = None;
             }
             Event::Draft(Change::Cleared) => {
-                *self = Self::default();
+                self.reset_draft();
                 output.push_str("\r\n");
             }
             Event::Draft(Change::Explicit) => {}
             Event::Recalled(text) => {
+                self.edit = None;
+                self.nav = None;
+                self.search = None;
                 self.cursor = text.len();
                 self.text = text;
-                self.history = self.recall.take();
             }
             Event::Discarded => {
-                *self = Self::default();
+                self.reset_draft();
                 // Repeated Ctrl-C bypasses the normal one-action display
                 // backpressure. Retain at most one pending discard marker.
                 if !output.ends_with("^C\r\n") {
@@ -186,7 +425,8 @@ impl Editor {
             }
             Event::Error { span, message } => {
                 self.edit = None;
-                self.recall = None;
+                self.nav = None;
+                self.search = None;
                 write!(output, "\r\nbytes {}..{}: ", span.start, span.end)?;
                 line(output, &message, false);
             }
@@ -201,8 +441,14 @@ impl Editor {
                 line(output, &display.text, display.truncated);
                 if outcome == Outcome::Rejected {
                     self.pending = false;
+                    self.nav = None;
+                    self.search = None;
                 } else {
-                    *self = Self::default();
+                    if outcome == Outcome::Consumed {
+                        let source = std::mem::take(&mut self.text);
+                        self.remember(source);
+                    }
+                    self.reset_draft();
                 }
             }
             Event::Closed => output.push_str("\r\n"),
@@ -217,6 +463,10 @@ impl Editor {
     }
 
     fn draw_styled(&self, mode: Mode, columns: usize, style: bool, output: &mut String) {
+        if let Some(search) = &self.search {
+            draw_search(self, search, mode, columns, style, output);
+            return;
+        }
         let columns = columns.max(8);
         let cue = (mode == Mode::Multiline).then(|| submit_cue(columns));
         let width = cue.map_or(columns - 3, |(_, length, _, gap)| {
@@ -259,6 +509,90 @@ struct Viewport {
     right: String,
     left_width: usize,
     right_width: usize,
+}
+
+fn draw_search(
+    editor: &Editor,
+    search: &Search,
+    mode: Mode,
+    columns: usize,
+    style: bool,
+    output: &mut String,
+) {
+    let columns = columns.max(8);
+    let cue = (mode == Mode::Multiline).then(|| submit_cue(columns));
+    let prompt = "^R ";
+    let prompt_width = 3;
+    let width = cue.map_or(columns - prompt_width - 1, |(_, length, _, gap)| {
+        (columns - 1 - length)
+            .saturating_sub(gap + prompt_width)
+            .max(1)
+    });
+    let matched = search
+        .index
+        .and_then(|index| editor.entries.get(index).map(String::as_str));
+    let mut segments = Vec::new();
+    if !search.query.is_empty() {
+        segments.push(search.query.as_str());
+    }
+    if let Some(matched) = matched {
+        if !search.query.is_empty() {
+            segments.push(" -> ");
+        }
+        segments.push(matched);
+    } else if !search.query.is_empty() {
+        segments.push(" (no match)");
+    }
+    let (content, content_width) = clip_segments(&segments, width);
+    output.push_str("\r\x1b[2K");
+    output.push_str(prompt);
+    output.push_str(&content);
+    let cursor = prompt_width + content_width;
+    if let Some((text, length, start, _)) = cue {
+        for _ in 0..start.saturating_sub(cursor) {
+            output.push(' ');
+        }
+        if style {
+            output.push_str("\x1b[2m");
+        }
+        output.push_str(text);
+        if style {
+            output.push_str("\x1b[22m");
+        }
+        let back = start + length - cursor;
+        if back > 0 {
+            write!(output, "\x1b[{back}D").unwrap();
+        }
+    }
+}
+
+fn clip_segments(segments: &[&str], width: usize) -> (String, usize) {
+    let max_segments = width.max(1).saturating_mul(2).max(64);
+    let mut output = String::new();
+    let mut used: usize = 0;
+    let mut segments_seen: usize = 0;
+    'outer: for segment in segments {
+        let mut at = 0;
+        while at < segment.len() {
+            if segments_seen >= max_segments {
+                break 'outer;
+            }
+            let end = next_boundary(segment, at);
+            if end == at {
+                break;
+            }
+            let grapheme = &segment[at..end];
+            let grapheme_width = display_width(grapheme);
+            if used.saturating_add(grapheme_width) > width {
+                break 'outer;
+            }
+            write_grapheme(&mut output, grapheme);
+            used += grapheme_width;
+            at = end;
+            segments_seen += 1;
+        }
+    }
+    (output, used)
 }
 
 fn viewport(text: &str, cursor: usize, width: usize) -> Viewport {
@@ -657,5 +991,75 @@ mod tests {
         assert!(line.contains("\\u{202e}"), "{line:?}");
         assert!(line.contains("\\n"), "{line:?}");
         assert_eq!(e.text, text);
+    }
+
+    #[test]
+    fn history_mirror_is_bounded_and_survives_draft_resets() {
+        let mut e = Editor::default();
+        for i in 0..40 {
+            e.remember(format!("let v{i} = {i}"));
+        }
+        assert_eq!(e.entries.len(), HISTORY_ENTRIES);
+        assert_eq!(e.entries.front().unwrap(), "let v39 = 39");
+        assert_eq!(e.entries.back().unwrap(), "let v8 = 8");
+        e.text = "draft".into();
+        e.cursor = 5;
+        e.begin_search();
+        e.search_insert("v39");
+        e.reset_draft();
+        assert!(e.text.is_empty());
+        assert!(e.search.is_none());
+        assert_eq!(e.entries.len(), HISTORY_ENTRIES);
+    }
+
+    #[test]
+    fn reverse_search_selects_newest_then_older_and_preserves_draft() {
+        let mut e = Editor::default();
+        e.remember("let x = 21".into());
+        e.remember("let y = 7".into());
+        e.text = "draft".into();
+        e.cursor = 5;
+        e.begin_search();
+        assert_eq!(e.search.as_ref().unwrap().index, Some(0));
+        e.search_insert("let");
+        assert_eq!(e.search.as_ref().unwrap().index, Some(0));
+        e.search_older();
+        assert_eq!(e.search.as_ref().unwrap().index, Some(1));
+        e.search_older();
+        assert_eq!(e.search.as_ref().unwrap().index, Some(1));
+        e.search_insert(" x");
+        assert_eq!(e.search.as_ref().unwrap().index, Some(1));
+        assert_eq!(e.search_accept().as_deref(), Some("let x = 21"));
+        assert!(e.search.is_none());
+        assert_eq!(e.text, "draft");
+
+        e.begin_search();
+        e.search_insert("zzz\n");
+        assert!(e.search.as_ref().unwrap().index.is_none());
+        assert_eq!(e.text, "draft");
+        e.search = None;
+        assert_eq!(e.text, "draft");
+    }
+
+    #[test]
+    fn search_line_uses_display_geometry_and_fits_narrow_terminals() {
+        let mut e = Editor::default();
+        e.remember("let x = 21".into());
+        e.begin_search();
+        e.search_insert("let x");
+        let mut out = String::new();
+        e.draw_styled(Mode::SingleLine, 40, false, &mut out);
+        let (line, back) = displayed(&out);
+        assert_eq!(line, "^R let x -> let x = 21");
+        assert_eq!(back, None);
+        assert!(UnicodeWidthStr::width(line.as_str()) <= 39);
+
+        let mut out = String::new();
+        e.draw_styled(Mode::Multiline, 8, false, &mut out);
+        let (line, back) = displayed(&out);
+        assert!(line.starts_with("^R "), "{line:?}");
+        assert!(line.ends_with("^G"), "{line:?}");
+        assert_eq!(UnicodeWidthStr::width(line.as_str()), 7);
+        assert_eq!(back, Some(3));
     }
 }

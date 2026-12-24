@@ -19,6 +19,7 @@ use tokio::{
 use ww::system_capnp::{byte_stream, process};
 
 type SendOnce<'a> = Fuse<LocalBoxFuture<'a, Result<()>>>;
+const ESCAPE_DELAY: Duration = Duration::from_millis(50);
 
 async fn write(stream: byte_stream::Client, bytes: Vec<u8>) -> Result<()> {
     let mut request = stream.write_request();
@@ -75,6 +76,7 @@ pub(super) async fn run(
     let mut screen: SendOnce<'_> = Fuse::terminated();
     let mut cancel: SendOnce<'_> = Fuse::terminated();
     let mut deadline = None;
+    let mut escape: Option<Instant> = None;
     let mut bootstrap = Box::pin(async {
         let reply = owner.bootstrap_request().send().promise.await?;
         reply
@@ -120,11 +122,17 @@ pub(super) async fn run(
                 if deadline.is_some() { bail!("shell cancellation timed out") }
                 bail!("shell did not become ready")
             }
+            _ = async { if let Some(t) = escape { sleep_until(t.into()).await } }, if escape.is_some() => {
+                keys.flush_escape()?;
+                escape = None;
+            }
             count = tty.read(&mut input) => {
                 let received = Instant::now();
                 let n = count?;
                 ensure!(n != 0, "shell terminal disconnected");
-                for _ in 0..keys.feed(&input[..n])? {
+                let interrupts = keys.feed(&input[..n])?;
+                escape = keys.lone_escape().then(|| Instant::now() + ESCAPE_DELAY);
+                for _ in 0..interrupts {
                     let action = if let Some(stream) = &control {
                         let (action, bytes) = client.interrupt_with_bootstrap(received);
                         if let Some(bytes) = bytes {

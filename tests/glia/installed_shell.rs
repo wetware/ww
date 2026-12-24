@@ -348,7 +348,8 @@ fn transcript(running: &Running) -> Result<()> {
     eprintln!("C unconfirmed paste mode, Enter edited after reset, Ctrl-G submitted 42");
     c.close()?;
     enter_after_correction(running)?;
-    unicode_edit(running)
+    unicode_edit(running)?;
+    history_search(running)
 }
 
 fn unicode_edit(running: &Running) -> Result<()> {
@@ -383,6 +384,48 @@ fn unicode_edit(running: &Running) -> Result<()> {
     narrow.discard()?;
     narrow.close()?;
     eprintln!("unicode narrow viewport keeps whole wide clusters and restores terminal");
+    Ok(())
+}
+
+fn history_search(running: &Running) -> Result<()> {
+    let mut s = Session::open("history", running, true)?;
+    s.phrase("let x = 21", "- : i32 = 21")?;
+    s.phrase("let y = 7", "- : i32 = 7")?;
+
+    s.send(b"draft")?;
+    s.expect("# draft")?;
+    s.send(b"\x1b[A")?;
+    s.expect("  let y = 7")?;
+    s.send(b"\x1b[A")?;
+    s.expect("  let x = 21")?;
+    s.send(b"\x1b[B")?;
+    s.expect("  let y = 7")?;
+    s.send(b"\x1b[B")?;
+    s.expect("  draft")?;
+    s.discard()?;
+
+    s.send(b"\x12")?;
+    s.expect("^R let y = 7")?;
+    s.send(b"\x12")?;
+    s.expect("^R let x = 21")?;
+    s.send(b"let x")?;
+    s.expect("^R let x -> let x = 21")?;
+    s.send(b"\x1b")?;
+    s.expect(PROMPT)?;
+
+    s.send(b"\x12")?;
+    s.expect("^R let y = 7")?;
+    s.send(b"\x1b[200~let x\x1b[201~")?;
+    s.expect("^R let x -> let x = 21")?;
+    s.send(b"\x1b")?;
+    s.expect(PROMPT)?;
+
+    s.send(b"\x12let x\r")?;
+    s.expect("  let x = 21")?;
+    s.discard()?;
+    s.phrase("x", "- : i32 = 21")?;
+    s.close()?;
+    eprintln!("history navigation, reverse search, paste query and editable acceptance passed");
     Ok(())
 }
 
