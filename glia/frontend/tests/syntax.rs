@@ -368,6 +368,80 @@ fn nested_definitions_require_in_before_a_phrase_can_end() {
 }
 
 #[test]
+fn forward_pipes_preserve_precedence_association_and_multiline() {
+    use glia_frontend::parse_phrase_with_status;
+    let src = "a + b | f x | g == c";
+    let phrase = parse_phrase(src).unwrap();
+    let expr = expression(&phrase);
+    let Pipe(first, stages) = expr.kind() else {
+        panic!()
+    };
+    assert_eq!(&src[first.span()], "a + b");
+    assert!(matches!(first.kind(), Infix(..)));
+    let stages: Vec<_> = stages.iter().collect();
+    assert_eq!(stages.len(), 2);
+    assert_eq!(&src[stages[0].0.clone()], "|");
+    assert_eq!(&src[stages[0].1.span()], "f x");
+    assert_eq!(&src[stages[1].0.clone()], "|");
+    assert_eq!(&src[stages[1].1.span()], "g == c");
+    assert!(matches!(stages[1].1.kind(), Compare(..)));
+
+    for (inline, multiline) in [
+        ("x | f | g", "x\n | f\n | g"),
+        ("x | f a | g", "x\r\n  | f a\n  | g"),
+    ] {
+        let a = parse_phrase(inline).unwrap();
+        let b = parse_phrase(multiline).unwrap();
+        let Pipe(_, one) = expression(&a).kind() else {
+            panic!()
+        };
+        let Pipe(_, two) = expression(&b).kind() else {
+            panic!()
+        };
+        assert_eq!(one.len(), two.len());
+        assert_eq!(
+            one.iter()
+                .map(|(_, e)| &inline[e.span()])
+                .collect::<Vec<_>>(),
+            two.iter()
+                .map(|(_, e)| &multiline[e.span()])
+                .collect::<Vec<_>>()
+        );
+    }
+
+    let phrase = parse_phrase("let y = 1 | f").unwrap();
+    let Phrase::Definition(def) = phrase.root() else {
+        panic!()
+    };
+    assert!(matches!(def.body.kind(), Pipe(..)));
+    let phrase = parse_phrase("let y = 1 in y | f").unwrap();
+    let Let(def, body) = expression(&phrase).kind() else {
+        panic!()
+    };
+    assert_eq!(def.binder.value.as_deref(), Some("y"));
+    let Pipe(first, _) = body.kind() else {
+        panic!()
+    };
+    assert!(matches!(first.kind(), Name(_)));
+
+    for (bad, span, eof) in [
+        ("| f", 0..1, false),
+        ("1 |", 3..3, true),
+        ("1 | | 2", 4..5, false),
+        ("1 | + 2", 4..5, false),
+        ("a || b", 2..4, false),
+    ] {
+        let error = parse_phrase_with_status(bad).unwrap_err();
+        assert_eq!(error.diagnostic.kind, DiagnosticKind::Syntax, "{bad}");
+        assert_eq!(error.diagnostic.span, span, "{bad}");
+        assert_eq!(error.unexpected_eof, eof, "{bad}");
+        if bad == "a || b" {
+            assert_eq!(error.diagnostic.found.as_deref(), Some("||"));
+        }
+    }
+}
+
+#[test]
 fn string_literals_preserve_bytes_and_token_boundaries() {
     use glia_frontend::parse_phrase_with_status;
     for (src, decoded) in [

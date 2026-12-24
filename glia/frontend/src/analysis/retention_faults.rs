@@ -254,6 +254,24 @@ fn sweep_with(label: &str, cases: &[(&str, bool, bool)], selection: Selection<'_
 }
 
 #[test]
+fn pipe_faults_and_exact_retry() {
+    let cases = [
+        (
+            "let calc x !pure = x | id | id let main () = let _ = calc 7 in ()",
+            false,
+            false,
+        ),
+        (
+            "let writer x = let _ = perform emit 7 in x
+             let calc f !pure = 1 | f let main () = let _ = calc writer in ()",
+            true,
+            true,
+        ),
+    ];
+    sweep("pipes", &cases);
+}
+
+#[test]
 fn pair_faults_and_exact_retry() {
     sweep(
         "pairs",
