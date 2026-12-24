@@ -744,7 +744,9 @@ impl<'f> Checker<'_, 'f, '_> {
                 let y = self.operand(right, boolean)?;
                 *self.span = expr.span();
                 let effect = self.join(x.effect, y.effect, self.origin(expr.span()))?;
-                (expr, Fact::new(x.scope, boolean, effect))
+                let mut fact = Fact::new(x.scope, boolean, effect);
+                fact.detail = Detail::ShortCircuit;
+                (expr, fact)
             }
             Task::CompareLeft(expr) => {
                 let Expression::Compare(left, op, right) = expr.kind() else {

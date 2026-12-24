@@ -118,7 +118,18 @@ optional evidence. Both production P3 frontend builds validated.
 
 `Expression::ShortCircuit(left, op, right)` represents one binary `&&` or
 `||` occurrence. `op` is a `Spanned<ShortCircuitOperator>` with the exact
-operator span and `ShortCircuitOperator::{And, Or}`. `|` binds less tightly
+operator span and `ShortCircuitOperator::{And, Or}`.
+`Analysis::short_circuit` and `Checked::short_circuit` return an
+allocation-free, arena-checked, exact-length `ShortCircuitSteps` view with
+constant-time absolute `get(index)` for each binary occurrence.
+`ShortCircuitStep` exposes the original expression and enclosing span,
+operator kind and token span, original left/right operands, both child
+judgments and exact effect occurrences, the ordered `Join` record, the Bool
+result judgment and the cumulative `prefix` equal to
+`Analysis::effect(expr)`. Nested chains are separate nested nodes with
+their own records; foreign, non-short-circuit, missing or stale-fact
+expressions return None. Application and stage observations on operands
+remain unchanged. `|` binds less tightly
 than both operators, `&&` binds more tightly than `||`, and comparisons,
 arithmetic and application bind more tightly still. Both operators associate
 to the left, so a chain is a left-nested sequence of binary nodes with spans

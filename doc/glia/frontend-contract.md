@@ -89,7 +89,8 @@ for `||`, `false` for `&&`). Static checking still checks both operands in
 source order and joins both operand effects in that order, so `!pure`
 constraints include a potentially skipped right operand. Use
 `Expression::ShortCircuit` and `ShortCircuitOperator::{And, Or}` to inspect
-both operands and the exact operator span. A type mismatch points to the
+both operands and the exact operator span; `Analysis::short_circuit` and
+`Checked::short_circuit` expose the checked operand, join and effect view. A type mismatch points to the
 offending operand span. In `a || b | f`, `f` receives the short-circuit
 result because `|` remains lowest precedence.
 

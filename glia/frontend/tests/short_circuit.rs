@@ -177,7 +177,7 @@ fn both_operands_contribute_ordered_effects_and_keep_occurrences() {
         for expr in [first_local.body, second_local.body] {
             let (left, op_span, op, right) = short(expr);
             seen.push(op);
-            assert_eq!(&source[op_span], op.spelling());
+            assert_eq!(&source[op_span.clone()], op.spelling());
             assert_eq!(
                 a.graph()
                     .resolve(a.fact(expr).unwrap().judgment.ty, &mut 1000)
@@ -193,6 +193,21 @@ fn both_operands_contribute_ordered_effects_and_keep_occurrences() {
             assert_eq!(outer.origin.span, expr.span());
             assert_eq!(outer.left, a.effect(left).unwrap());
             assert_eq!(outer.right, a.effect(right).unwrap());
+            let steps = a.short_circuit(expr).unwrap();
+            assert_eq!(steps.len(), 1);
+            let step = steps.get(0).unwrap();
+            assert_eq!(step.kind, op);
+            assert_eq!(step.operator_span, op_span);
+            assert_eq!(step.span, expr.span());
+            assert_eq!(step.left.span(), left.span());
+            assert_eq!(step.right.span(), right.span());
+            assert_eq!(step.left_judgment, a.fact(left).unwrap().judgment);
+            assert_eq!(step.right_judgment, a.fact(right).unwrap().judgment);
+            assert_eq!(step.result, a.fact(expr).unwrap().judgment);
+            assert_eq!(step.left_effect, a.effect(left).unwrap());
+            assert_eq!(step.right_effect, a.effect(right).unwrap());
+            assert!(std::ptr::eq(step.join, outer));
+            assert_eq!(step.prefix, a.effect(expr).unwrap());
             assert_eq!(labels(&a, outer.left.row()), [("input".to_string(), None)]);
             assert_eq!(
                 labels(&a, outer.right.row()),
