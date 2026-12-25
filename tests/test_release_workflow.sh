@@ -484,7 +484,7 @@ for job, expected in {
 # Full qualification must check the downloaded inputs before starting Cargo.
 host = jobs['test-host']
 fixtures = ['std/kernel/bin/main.wasm', 'std/status/bin/status.wasm',
-            'target/fhs-inventory.json', 'target/fhs/boot/kernel.wasm', 'target/fhs/boot/auth.wasm', 'target/fhs/bin/status.wasm', 'target/fhs/bin/welcome.wasm']
+            'target/fhs-inventory.json', 'target/fhs/boot/kernel.wasm', 'target/fhs/boot/auth.wasm', 'target/fhs/bin/status.wasm', 'target/fhs/bin/welcome.wasm', 'target/owner-policy.wasm']
 fixtures += [f'examples/{name}/bin/{name}.wasm'
              for name in ('counter', 'discovery', 'echo', 'oracle', 'snap-hello-rs', 'welcome')]
 for directory, binary in [('authority-probe', 'authority_probe'), ('gate2b-root', 'gate2b_root_probe'),

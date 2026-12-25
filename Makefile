@@ -64,7 +64,7 @@ std: kernel status owner-policy
 fhs: $(shell python3 -c 'import json,sys; print(" ".join(f["build"] for f in json.load(open(sys.argv[1]))["files"] if "build" in f))' "$(FHS_SOURCES)")
 	cargo run --locked --example stage_fhs -- stage "$(FHS_SOURCES)" "$(FHS_INVENTORY)" "$(FHS_DIR)"
 
-# Explicit development mount only. Keep the installed FHS inventory unchanged.
+# Build the bundled owner policy for FHS staging and development mounts.
 .PHONY: owner-policy
 owner-policy:
 	$(P3_BUILD) \

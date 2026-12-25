@@ -139,6 +139,12 @@ impl Fixture {
         let fhs_bytes = dag_pb_directory(&[("bin", bin_root), ("boot", boot_root)]);
         let fhs_root = cid(0x70, &fhs_bytes);
 
+        let schema = if auth.is_some() { 2 } else { 1 };
+        let deployment_root = if schema == 1 {
+            cid(0x70, b"FHS graph")
+        } else {
+            fhs_root
+        };
         let descriptor = Descriptor {
             channel: ww::ipns::canonical_name(name),
             sequence: 3,
@@ -151,8 +157,8 @@ impl Fixture {
                 compatibility: COMPATIBILITY_PROFILE.into(),
             }],
             deployment: DeploymentArtifact {
-                root: fhs_root,
-                schema: 2,
+                root: deployment_root,
+                schema,
                 files,
                 compatibility: COMPATIBILITY_PROFILE.into(),
             },

@@ -15,8 +15,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Install the bundled owner authorization policy at `/boot/auth.wasm` in signed
   FHS packages, and stop creating installer-generated command caller keys or
   welcome grants. Fresh personal installations use the single persistent
-  `~/.ww/identity` with the authenticated user Terminal
+  `~/.ww/identity` with the authenticated user Terminal; custom or incompatible
+  installed policies are preserved and refused fail closed
   ([#1152](https://github.com/wetware/ww/issues/1152)).
+
+- Promote the discovery interface schema and bindings: bounded listener
+  suffixes, TCP/QUIC v1 candidate transports and a watchable Host-wide
+  connectivity Boolean. CandidateSink uses a fresh interface ID instead of
+  reusing the pre-transport interface. Listener-only updates preserve
+  generations and grants. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Add fixture-local Survey v1 protocol and ordinary P3 discovery Cell
+  qualification. Packed Cap'n Proto carries request eligibility in the root
+  data word with optional PeerID/transport suffixes. The Cell covers
+  multi-interface snapshots, active/passive connectivity, overload counters
+  and warnings, cancellation, epoch retirement and partition recovery. The
+  provisional startup jitter default is the ratified 0–20 ms; the 0–14 ms
+  and 5–20 ms variants remain comparison evidence. Stock discovery remains
+  inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Add a fixture-local Survey protocol and discovery Cell experiment with
+  deterministic timing, suppression, bounded parsing and packed Cap'n Proto
+  and compact framing. Ordinary P3 Cells exercise controlled and loopback
+  multicast Topics. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
 
 - Run the native Fast check jobs in parallel with the lockfiles admission
   job instead of serialized behind it. Every Rust build job keeps `--locked`
@@ -80,6 +103,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add the canonical Tidepool HTTP test fixture with five pinned response
   bodies, a SHA-256 manifest and the expected crawl graph under
   `tests/fixtures/tidepool/` ([#1272](https://github.com/wetware/ww/pull/1272)).
+
+- Add regression tests for content-loaded `Runtime.load` Executor ownership
+  and retained Process attribution across credential rotation and policy
+  replacement ([#926](https://github.com/wetware/ww/issues/926)).
 
 - Report proposed CI integration coverage in an advisory pull request summary
   ([#1252](https://github.com/wetware/ww/issues/1252)).

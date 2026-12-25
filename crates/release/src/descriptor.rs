@@ -193,6 +193,12 @@ impl DeploymentArtifact {
             .map(|file| file.path.strip_prefix("fhs/").context("invalid FHS prefix"))
             .collect::<Result<Vec<_>>>()?;
         fhs::validate_paths(&paths)?;
+        if self.schema == INVENTORY_SCHEMA {
+            ensure!(
+                self.files.iter().any(|file| file.path == AUTH_PATH),
+                "missing required FHS file: {AUTH_PATH}"
+            );
+        }
         let mut total = 0;
         for file in &self.files {
             if self.schema == 1 {
