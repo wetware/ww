@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Cancel superseded Fast CI pull request runs on `glia/first-command` while
+  preserving serialized integration push qualification
+  ([#1251](https://github.com/wetware/ww/issues/1251)).
+
 - Keep pull request Rust caches restore-only while branch pushes and release
   qualification continue saving shared base-branch caches
   ([#1253](https://github.com/wetware/ww/issues/1253)).
