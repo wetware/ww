@@ -418,26 +418,19 @@ async fn user_terminal_admits_ready_generation_and_drains_on_replacement() {
             let (owner, ready) = bind(0).unwrap();
             assert!(bind(0).is_err());
             let (command_key, command_signer) = crate::graft::terminal_test_signer(fixed.clone());
-            let commands = network
-                .vat_listener(
-                    server.clone(),
-                    EpochGuard {
-                        issued_seq: 0,
-                        receiver: rx.clone(),
-                    },
-                )
-                .with_command_gate(Some(ready.clone()));
+            let commands = network.vat_listener(
+                server.clone(),
+                EpochGuard {
+                    issued_seq: 0,
+                    receiver: rx.clone(),
+                },
+            );
             publish(
                 capnp_rpc::new_client(commands),
                 authority::membrane_client(fixed.receiver.clone(), b"command"),
                 &command_key,
             )
             .await;
-            let early = connect(&mut dial, peer, &command_signer)
-                .await
-                .err()
-                .expect("unready command");
-            assert_eq!(early.kind, capnp::ErrorKind::Disconnected);
             assert_ne!(crate::vat_protocol("terminal").unwrap().as_ref(), PROTOCOL);
             assert_ne!(
                 crate::stream_protocol("terminal").unwrap().as_ref(),

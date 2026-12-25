@@ -440,6 +440,13 @@ async fn exercise_booted_host() {
         .await
         .unwrap();
     ack.await.unwrap().unwrap();
+    assert!(
+        control
+            .open_stream(peer, rpc::vat_protocol("command").unwrap())
+            .await
+            .is_err(),
+        "stock command vat is still published"
+    );
     let (_connection, grant) = authenticate(&mut control, peer, &host_key).await;
     let response = grant.graft_request().send().promise.await.unwrap();
     let graft = response.get().unwrap();
