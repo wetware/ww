@@ -99,6 +99,7 @@ jobs:
         cargo fmt --manifest-path tests/fixtures/gate2b-root/Cargo.toml -- --check
         cargo fmt --manifest-path tests/fixtures/topic/Cargo.toml -- --check
         cargo fmt --manifest-path tests/fixtures/topic/host/Cargo.toml -- --check
+        cargo fmt --manifest-path tests/fixtures/tidepool/http/Cargo.toml -- --check
 
     - name: Install Csh and Tcsh for startup-file regression tests
       run: |
