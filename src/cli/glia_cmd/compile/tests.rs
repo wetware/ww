@@ -837,6 +837,14 @@ fn present_failure_sanitizes_opaque_text_and_preserves_control_failures() {
         format!("{:#}", present_failure(unimplemented)),
         "The installed compiler does not support source compilation."
     );
+    let unexpected = capnp::Error {
+        kind: capnp::ErrorKind::BufferNotLargeEnough,
+        extra: "unexpected detail".into(),
+    };
+    assert_eq!(
+        format!("{:#}", present_failure(unexpected)),
+        "An unexpected error occurred while starting the compiler."
+    );
     let denied = capnp::Error {
         kind: capnp::ErrorKind::Failed,
         extra: "remote exception: ww-membrane/permission-denied interface=0x1 ordinal=0: secret"
@@ -1123,6 +1131,20 @@ async fn spawn_transport_and_control_failures_render_plain_text_with_unconfirmed
                 extra: "missing".into(),
             },
             "The installed compiler does not support source compilation.",
+        ),
+        (
+            capnp::Error::failed(
+                "ww-membrane/permission-denied interface=0x1 ordinal=0: detail".into(),
+            ),
+            "Source access was denied.",
+        ),
+        (
+            capnp::Error::failed("wetware/call-guard/target-revoked: detail".into()),
+            "The source grant was revoked.",
+        ),
+        (
+            capnp::Error::failed("wetware/call-guard/staleEpoch: detail".into()),
+            "The source session was retired.",
         ),
     ] {
         let (cleanup, exit, stage, rendered) = spawn_failure_outcome_from(error).await?;
