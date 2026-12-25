@@ -339,13 +339,13 @@ fn present_failure(error: capnp::Error) -> anyhow::Error {
     if let Some(code) = authority::call_failure_code(&error) {
         return match code {
             authority::CallFailureCode::PermissionDenied => {
-                anyhow::anyhow!("source access denied")
+                anyhow::anyhow!("Source access was denied.")
             }
             authority::CallFailureCode::TargetRevoked => {
-                anyhow::anyhow!("source grant was revoked")
+                anyhow::anyhow!("The source grant was revoked.")
             }
             authority::CallFailureCode::StaleEpoch => {
-                anyhow::anyhow!("source session generation retired")
+                anyhow::anyhow!("The source session was retired.")
             }
         };
     }
@@ -361,12 +361,14 @@ fn present_failure(error: capnp::Error) -> anyhow::Error {
                 admission::message(admission::AdmissionCause::Unavailable)
             ),
         },
-        capnp::ErrorKind::Overloaded => anyhow::anyhow!("source executor is busy"),
-        capnp::ErrorKind::Disconnected => anyhow::anyhow!("transport failure"),
-        capnp::ErrorKind::Unimplemented => {
-            anyhow::anyhow!("source executor does not support compilation")
+        capnp::ErrorKind::Overloaded => anyhow::anyhow!("The compiler is busy."),
+        capnp::ErrorKind::Disconnected => {
+            anyhow::anyhow!("Lost connection while starting the compiler.")
         }
-        _ => anyhow::anyhow!("source compilation unavailable"),
+        capnp::ErrorKind::Unimplemented => {
+            anyhow::anyhow!("The installed compiler does not support source compilation.")
+        }
+        _ => anyhow::anyhow!("An unexpected error occurred while starting the compiler."),
     }
 }
 

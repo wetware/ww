@@ -628,7 +628,7 @@ async fn broken_source_grant_preserves_bounded_error_over_rpc() -> Result<()> {
                     assert_eq!(retired.cleanup, Cleanup::Unconfirmed);
                     assert_eq!(retired.stage, super::super::dispatch::UNCONFIRMED_DRIVER);
                     let retired = retired.result.err().expect("expected error");
-                    assert_eq!(format!("{retired:#}"), "source session generation retired");
+                    assert_eq!(format!("{retired:#}"), "The source session was retired.");
                     Ok(())
                 },
             ),
@@ -768,11 +768,29 @@ fn present_failure_sanitizes_opaque_text_and_preserves_control_failures() {
 
     let arbitrary = capnp::Error {
         kind: capnp::ErrorKind::Failed,
-        extra: "remote exception: arbitrary\nserver\u{202e} detail\u{feff}".into(),
+        extra: "remote exception: arbitrary\nserver\u{202e}\u{1b}[31m detail\u{feff}".into(),
     };
     assert_eq!(
         format!("{:#}", present_failure(arbitrary)),
-        "arbitrary\\nserver\\u{202e} detail\\u{feff}"
+        "arbitrary\\nserver\\u{202e}\\u{1b}[31m detail\\u{feff}"
+    );
+
+    let independent = capnp::Error {
+        kind: capnp::ErrorKind::Failed,
+        extra: "remote exception: policy-specific guidance outside any canonical wording".into(),
+    };
+    assert_eq!(
+        format!("{:#}", present_failure(independent)),
+        "policy-specific guidance outside any canonical wording"
+    );
+
+    let invalid = capnp::Error {
+        kind: capnp::ErrorKind::Failed,
+        extra: "remote exception: <malformed utf-8 in error reason>".into(),
+    };
+    assert_eq!(
+        format!("{:#}", present_failure(invalid)),
+        "<malformed utf-8 in error reason>"
     );
 
     for extra in ["remote exception: ", "remote exception: \t\n "] {
@@ -792,7 +810,7 @@ fn present_failure_sanitizes_opaque_text_and_preserves_control_failures() {
     };
     assert_eq!(
         format!("{:#}", present_failure(stale)),
-        "source session generation retired"
+        "The source session was retired."
     );
 
     let disconnected = capnp::Error {
@@ -801,7 +819,40 @@ fn present_failure_sanitizes_opaque_text_and_preserves_control_failures() {
     };
     assert_eq!(
         format!("{:#}", present_failure(disconnected)),
-        "transport failure"
+        "Lost connection while starting the compiler."
+    );
+    let overloaded = capnp::Error {
+        kind: capnp::ErrorKind::Overloaded,
+        extra: "remote exception: busy".into(),
+    };
+    assert_eq!(
+        format!("{:#}", present_failure(overloaded)),
+        "The compiler is busy."
+    );
+    let unimplemented = capnp::Error {
+        kind: capnp::ErrorKind::Unimplemented,
+        extra: "remote exception: unsupported".into(),
+    };
+    assert_eq!(
+        format!("{:#}", present_failure(unimplemented)),
+        "The installed compiler does not support source compilation."
+    );
+    let denied = capnp::Error {
+        kind: capnp::ErrorKind::Failed,
+        extra: "remote exception: ww-membrane/permission-denied interface=0x1 ordinal=0: secret"
+            .into(),
+    };
+    assert_eq!(
+        format!("{:#}", present_failure(denied)),
+        "Source access was denied."
+    );
+    let revoked = capnp::Error {
+        kind: capnp::ErrorKind::Failed,
+        extra: "remote exception: wetware/call-guard/target-revoked: secret".into(),
+    };
+    assert_eq!(
+        format!("{:#}", present_failure(revoked)),
+        "The source grant was revoked."
     );
 
     let huge = capnp::Error {
@@ -816,8 +867,8 @@ fn present_failure_sanitizes_opaque_text_and_preserves_control_failures() {
 
 #[test]
 fn diagnostic_prose_is_one_bounded_terminal_safe_line() {
-    let controls = "a\nb\rc\td\0e\u{061c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}f\u{1b}[31mg";
-    let expected = "a\\nb\\rc\\td\\0e\\u{61c}\\u{200e}\\u{200f}\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}\\u{feff}f\\u{1b}[31mg";
+    let controls = "a\nb\rc\td\0e\u{061c}\u{200e}\u{200f}\u{2028}\u{2029}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}f\u{1b}[31mg";
+    let expected = "a\\nb\\rc\\td\\0e\\u{61c}\\u{200e}\\u{200f}\\u{2028}\\u{2029}\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}\\u{feff}f\\u{1b}[31mg";
     let clean = sanitize_diagnostic(controls).expect("displayable");
     assert_eq!(clean, expected);
     assert!(!clean.chars().any(char::is_control));
@@ -887,7 +938,7 @@ impl executor::Server for CountedExecutor {
 }
 
 struct FailedSpawnExecutor {
-    message: String,
+    error: capnp::Error,
 }
 impl executor::Server for FailedSpawnExecutor {
     async fn spawn(
@@ -895,20 +946,24 @@ impl executor::Server for FailedSpawnExecutor {
         _: executor::SpawnParams,
         _: executor::SpawnResults,
     ) -> capnp::Result<()> {
-        Err(capnp::Error::failed(self.message.clone()))
+        Err(self.error.clone())
     }
 }
 
 async fn spawn_failure_outcome(
     message: &str,
 ) -> Result<(Cleanup, Option<i32>, &'static str, String)> {
+    spawn_failure_outcome_from(capnp::Error::failed(message.to_owned())).await
+}
+
+async fn spawn_failure_outcome_from(
+    error: capnp::Error,
+) -> Result<(Cleanup, Option<i32>, &'static str, String)> {
     let key = ww::keys::generate()?;
     let recipient = key.verifying_key();
     let peer_key = ww::keys::to_libp2p(&key)?;
     let peer = peer_key.public().to_peer_id();
-    let failed: executor::Client = capnp_rpc::new_client(FailedSpawnExecutor {
-        message: message.to_owned(),
-    });
+    let failed: executor::Client = capnp_rpc::new_client(FailedSpawnExecutor { error });
     let session: membrane::Client = capnp_rpc::new_client(StaticSession {
         peer,
         grants: vec![(GRANT, failed)],
@@ -973,12 +1028,16 @@ async fn ambiguous_spawn_failure_preserves_unconfirmed_lifecycle_and_opaque_safe
         (canonical.as_str(), canonical.as_str()),
         (malformed, malformed),
         (arbitrary, arbitrary),
+        (
+            "policy-specific guidance outside any canonical wording",
+            "policy-specific guidance outside any canonical wording",
+        ),
         (controlled, escaped),
         ("", generic.as_str()),
         (" \t\n ", generic.as_str()),
         (
             "wetware/call-guard/staleEpoch: retired",
-            "source session generation retired",
+            "The source session was retired.",
         ),
     ] {
         let (cleanup, exit, stage, error) = spawn_failure_outcome(message).await?;
@@ -994,6 +1053,40 @@ async fn ambiguous_spawn_failure_preserves_unconfirmed_lifecycle_and_opaque_safe
         assert!(!error.contains('\u{202e}'), "{message}: {error}");
         assert!(!error.contains('\u{feff}'), "{message}: {error}");
         assert!(!error.contains("before driver"), "{message}: {error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn spawn_transport_and_control_failures_render_plain_text_with_unconfirmed_lifecycle(
+) -> Result<()> {
+    for (error, expected) in [
+        (
+            capnp::Error::disconnected("peer closed".into()),
+            "Lost connection while starting the compiler.",
+        ),
+        (
+            capnp::Error {
+                kind: capnp::ErrorKind::Overloaded,
+                extra: "busy".into(),
+            },
+            "The compiler is busy.",
+        ),
+        (
+            capnp::Error {
+                kind: capnp::ErrorKind::Unimplemented,
+                extra: "missing".into(),
+            },
+            "The installed compiler does not support source compilation.",
+        ),
+    ] {
+        let (cleanup, exit, stage, rendered) = spawn_failure_outcome_from(error).await?;
+        assert_eq!(cleanup, Cleanup::Unconfirmed);
+        assert_eq!(exit, None);
+        assert_eq!(stage, super::super::dispatch::UNCONFIRMED_DRIVER);
+        assert_eq!(rendered, expected);
+        assert!(!rendered.contains("before driver"));
+        assert!(!rendered.contains("cleanup"));
     }
     Ok(())
 }
