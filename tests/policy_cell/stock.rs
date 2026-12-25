@@ -16,7 +16,10 @@ use ww::{
 };
 
 fn swarm() -> Swarm<libp2p_stream::Behaviour> {
-    let identity = libp2p::identity::Keypair::generate_ed25519();
+    swarm_with_identity(libp2p::identity::Keypair::generate_ed25519())
+}
+
+fn swarm_with_identity(identity: libp2p::identity::Keypair) -> Swarm<libp2p_stream::Behaviour> {
     let transport = libp2p::core::transport::MemoryTransport::default()
         .upgrade(libp2p::core::upgrade::Version::V1)
         .authenticate(libp2p::noise::Config::new(&identity).unwrap())
@@ -477,6 +480,62 @@ async fn stock_registration_and_readiness() -> Result<()> {
 #[ignore = "requires make policy-cell-probes"]
 async fn login_commits_only_policy_selected_execution() -> Result<()> {
     exercise_modes(&["general", "images", "limited", "shared"]).await
+}
+
+#[tokio::test]
+#[ignore = "requires make std owner-policy"]
+async fn owner_command_path_tracks_generation() -> Result<()> {
+    with_compiler(async |ticked, compiler| {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let mut server = swarm_with_identity(ww::keys::to_libp2p(&key)?);
+        let peer = *server.local_peer_id();
+        let address = listen(&mut server).await?;
+        let (first, a) = image::Image::owner(Some(b"first")).await?;
+        let (second, b) = image::Image::owner(Some(b"second")).await?;
+        let (absent, none) = image::Image::owner(None).await?;
+        ensure!(a != b && a.is_some() && b.is_some() && none.is_none());
+        let host = Host::new(&server, &first);
+        let tasks = LocalTaskScope::enter();
+        let mut drivers = tokio::task::JoinSet::new();
+        drivers.spawn_local(async move { while server.next().await.is_some() {} });
+        let mut control = dial(peer, address, &mut drivers).await?;
+        for (image, expected, next) in [
+            (&first, a, Some(second.root)),
+            (&second, b, Some(absent.root)),
+            (&absent, none, None),
+        ] {
+            let mut generation = host.start(image, ticked, compiler.clone()).await?;
+            tokio::select! {
+                result = &mut generation.worker => anyhow::bail!("PID0 stopped before readiness: {:?}", result??),
+                _ = wait_ready(&host.gate) => {}
+            }
+            let (rpc, terminal) = connect(&mut control, peer).await?;
+            let session = policy_client::login(&terminal, peer, 7).await.expect("owner login");
+            for _ in 0..2 {
+                let response = session.graft_request().send().promise.await?;
+                let grant = response.get()?;
+                ensure!(grant.has_runtime() && grant.has_stat() && !grant.has_identity());
+                ensure!(grant.get_extras()?.is_empty());
+                let path = grant.get_command_path()?;
+                ensure!(path.len() == u32::from(expected.is_some()));
+                if let Some(bin) = expected {
+                    ensure!(path.get(0).get_bytes()? == bin.to_bytes());
+                }
+            }
+            host.epoch.send_modify(|epoch| {
+                epoch.seq += 1;
+                epoch.root = next;
+            });
+            let _ = rpc.await?;
+            ensure!(session.graft_request().send().promise.await.is_err());
+            generation.terminate.send(())?;
+            ensure!(generation.worker.await?? == Outcome::Terminated);
+        }
+        drivers.shutdown().await;
+        tasks.shutdown();
+        tasks.wait().await;
+        Ok(())
+    }).await
 }
 
 async fn exercise_modes(modes: &[&'static str]) -> Result<()> {

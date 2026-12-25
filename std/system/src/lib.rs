@@ -69,6 +69,10 @@ pub mod discovery_capnp {
 #[path = "../../../capnp/socket_address.rs"]
 mod socket_address;
 
+#[path = "../../../capnp/command_path.rs"]
+mod command_path_wire;
+pub use command_path_wire::{command_path, set_command_path, MAX_COMMAND_PATH_ENTRIES};
+
 #[allow(
     dead_code,
     clippy::extra_unused_type_parameters,
