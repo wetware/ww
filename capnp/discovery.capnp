@@ -22,15 +22,17 @@ enum Transport {
   quicV1 @1;
 }
 
-interface CandidateSink @0x903644046d2ae01c {
+# CandidateSink uses a fresh interface ID after adding Transport. Reusing the
+# pre-transport ID would let an older sink ignore the added field and reinterpret
+# QUIC v1 as TCP. Alpha has no deployed consumers, so both directions reject at
+# dispatch without compatibility methods, negotiation or legacy adapters.
+interface CandidateSink @0xb95ccb7e0f6ca6f5 {
   submit @0 (peerId :Data, destination :SocketAddress, transport :Transport) -> ();
   # Propose a binary libp2p PeerID and a TCP or QUIC v1 destination. The sink
   # fixes the interface generation. No prior datagram is required. Success
   # acknowledges local admission only. A hint confers no identity, membership
-  # or execution rights. Existing callers that omit transport select tcp.
-  # Unknown transport values are rejected and never select tcp. A sink
-  # compiled from the pre-transport schema ignores this field and treats
-  # every candidate as tcp, including QUIC v1.
+  # or execution rights. An omitted transport field reads as tcp. Unknown
+  # transport values are rejected and never select tcp.
 }
 
 using Topic = import "topic.capnp".Topic;

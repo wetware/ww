@@ -146,26 +146,30 @@ outside these limits.
 
 A separate `CandidateSink` grant accepts a binary PeerID and proposed TCP
 or QUIC v1 destination without requiring a previous datagram. `Transport`
-defines `tcp @0` and `quicV1 @1`. `submit` appends `transport :Transport`
-after the existing parameters, so older TCP callers that omit the field
-still read `tcp`. Unknown transport ordinals fail with `Failed` and never
-select `tcp`. The sink fixes the interface generation. Acknowledgement
-means local admission only. A nomination establishes no authenticated
-identity, membership or execution authority. The
+defines `tcp @0` and `quicV1 @1`. `submit` carries `transport :Transport`
+after `peerId` and `destination`. An omitted transport field reads as
+`tcp`. Unknown transport ordinals fail with `Failed` and never select
+`tcp`. `CandidateSink` uses the fresh interface ID
+`0xb95ccb7e0f6ca6f5`; the pre-transport interface ID
+`0x903644046d2ae01c` is retired. The sink fixes the interface generation.
+Acknowledgement means local admission only. A nomination establishes no
+authenticated identity, membership or execution authority. The
 [fixture](../tests/fixtures/topic/datagram.md) supplies a recording sink;
 production transport dialing belongs to the interface-scoped QUIC
 integration.
 
-Cap'n Proto evolution preserves the legacy TCP direction: an older TCP
-caller omits the added field and selects `tcp`. The reverse direction is
-not safe. A sink compiled from the pre-transport schema has no field for
-transport and ignores the added data word. It reads the same PeerID and
-destination pointer and treats a QUIC v1 candidate as TCP without an
-error. Because FHS images can upgrade independently from the native Host,
-a new Cell can outlive a legacy Host sink after stock discovery
-activation. The capability carries no schema negotiation that would
-detect this combination. The authority binding tests pin the legacy
-reader view of a QUIC v1 submission.
+Alpha has no deployed `CandidateSink` consumers. Reusing the
+pre-transport interface ID would have shared one dispatch method between
+both layouts. A pre-transport sink has no transport field and ignores the
+added data word, so it would read a QUIC v1 candidate as TCP without an
+error. The interface ID changed instead of adding compatibility methods,
+legacy adapters, version negotiation or V2 naming. Calls using the retired
+ID fail at dispatch with `Unimplemented`, or with `PermissionDenied` when
+a current method-profile membrane permits only the new method key. Calls
+using the current ID fail the same way against a pre-transport sink.
+Neither direction reaches candidate admission or reinterprets transport.
+The authority tests pin both RPC dispatch rejections and retain the old
+reader layout as explanatory evidence.
 
 On Linux and macOS, the Host can explicitly open a
 [`MulticastTopic`](../src/host/multicast.rs) for one IPv4 interface generation.

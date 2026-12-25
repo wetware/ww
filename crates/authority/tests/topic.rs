@@ -373,7 +373,7 @@ async fn discovery_bindings_share_method_keys_and_datagram_layout() -> capnp::Re
     let ids = [
         0xf1ca_5a62_13a1_824c,
         0xdaef_941c_acaf_24c9,
-        0x9036_4404_6d2a_e01c,
+        0xb95c_cb7e_0f6c_a6f5,
         0xf432_0f69_7ef5_b254,
         0xc8af_fed2_ac09_7d5a,
     ];

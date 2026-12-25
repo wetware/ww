@@ -14,7 +14,9 @@ and 2B used the [original fixture schema](https://github.com/wetware/ww/blob/ce4
 The production identifiers differ. Rebuild the Cell and Host together.
 The fixture uses the [production Datagram adapter](../../../crates/rpc/src/topic/datagram.rs).
 The [live tests](multicast.md) use the production Host multicast owner.
-The recording sink and test driver remain experimental.
+The recording sink and test driver remain experimental. CandidateSink uses
+a fresh interface ID after Transport was added; pre-transport callers and
+sinks fail at interface dispatch rather than reaching the recording sink.
 The [production Topic API](../../../capnp/topic.capnp) stays unchanged.
 
 | Reference | What the Cell can do | What the Host determines |

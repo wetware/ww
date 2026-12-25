@@ -27,3 +27,9 @@ struct LegacySubmitParams @0x9a2b3c4d5e6f7081 {
   peerId @0 :Data;
   destination @1 :LegacySocketAddress;
 }
+
+
+# Retired pre-transport CandidateSink identity for dispatch rejection tests.
+interface LegacyCandidateSink @0x903644046d2ae01c {
+  submit @0 (peerId :Data, destination :LegacySocketAddress) -> ();
+}
