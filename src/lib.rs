@@ -40,6 +40,8 @@ pub mod ipns;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod kernel;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod library;
+#[cfg(not(target_arch = "wasm32"))]
 pub use ipfs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod launcher;

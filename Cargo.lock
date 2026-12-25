@@ -3165,6 +3165,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-library"
+version = "0.1.0"
+dependencies = [
+ "glia-frontend",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "glia-parser-probe"
 version = "0.1.0"
 dependencies = [
@@ -8995,6 +9003,7 @@ dependencies = [
  "glia-diagnostic",
  "glia-frontend",
  "glia-lex",
+ "glia-library",
  "glia-shell",
  "hex",
  "indicatif",

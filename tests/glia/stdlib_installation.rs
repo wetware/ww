@@ -369,6 +369,29 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
     installed(&root, &first)?;
     let mut running = Host::boot(home, &kubo, None).await?;
     let active_a = running.root().await?;
+    let layout = ww::library::LibraryLayout::new(ww::library::SYNTHETIC_V1_PREFIX)?;
+    let loaded_a = ww::library::load(&client, active_a, &a, &layout, PROFILE).await?;
+    assert_eq!(loaded_a.identity().root, active_a.to_string());
+    assert_eq!(
+        loaded_a.identity().descriptor,
+        a.descriptor_cid().to_string()
+    );
+    assert_eq!(loaded_a.identity().profile, PROFILE);
+    assert_eq!(loaded_a.identity().inventory, INVENTORY_CIDS[0]);
+    assert_eq!(loaded_a.prelude(), "Prelude");
+    assert_eq!(
+        loaded_a.module("Leaf").unwrap().files()[0].bytes(),
+        LEAVES[0]
+    );
+    let unsupported = ww::library::load(&client, active_a, &a, &layout, "unsupported-profile")
+        .await
+        .unwrap_err();
+    assert!(
+        unsupported
+            .to_string()
+            .contains("unsupported library profile"),
+        "{unsupported}"
+    );
     let budget = Budget::default();
     let snapshot_a = snapshot(&client, active_a, &a).await?;
     let resolver_a = budget.open(snapshot_a, PROFILE).unwrap();
@@ -456,6 +479,23 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
     let mut running = Host::boot(home, &kubo, None).await?;
     let active_b = running.root().await?;
     let verified_b = snapshot(&client, active_b, &b).await?;
+    let loaded_b = ww::library::load(&client, active_b, &b, &layout, PROFILE).await?;
+    assert_eq!(loaded_b.identity().root, active_b.to_string());
+    assert_eq!(
+        loaded_b.identity().descriptor,
+        b.descriptor_cid().to_string()
+    );
+    assert_eq!(loaded_b.identity().profile, PROFILE);
+    assert_eq!(loaded_b.identity().inventory, INVENTORY_CIDS[1]);
+    assert_ne!(loaded_a.identity(), loaded_b.identity());
+    assert_eq!(
+        loaded_a.module("Leaf").unwrap().files()[0].bytes(),
+        LEAVES[0]
+    );
+    assert_eq!(
+        loaded_b.module("Leaf").unwrap().files()[0].bytes(),
+        LEAVES[1]
+    );
     assert_ne!(active_a, active_b);
     assert_ne!(
         resolver_a.identity().inventory,
@@ -482,6 +522,13 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
     );
     assert_eq!(
         snapshot(&client, effective, &b)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "release artifact SHA-256 mismatch: fhs/lib/glia/stdlib/index.json"
+    );
+    assert_eq!(
+        ww::library::load(&client, effective, &b, &layout, PROFILE)
             .await
             .unwrap_err()
             .to_string(),
@@ -564,6 +611,18 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
         );
     }
     let recovered_a = snapshot(&client, active_a, &a).await?;
+    // The production loader retains verified bytes independently of Kubo and
+    // later generations; the fixture handles keep their separate accounting.
+    assert_eq!(
+        loaded_a.module("Leaf").unwrap().files()[0].bytes(),
+        LEAVES[0]
+    );
+    assert_eq!(
+        loaded_b.module("Leaf").unwrap().files()[0].bytes(),
+        LEAVES[1]
+    );
+    assert_eq!(loaded_a.identity().inventory, INVENTORY_CIDS[0]);
+    assert_eq!(loaded_b.identity().inventory, INVENTORY_CIDS[1]);
     // The test consumer needs only its retained handles after provisioning.
     drop(client);
     drop(kubo);

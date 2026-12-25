@@ -17,6 +17,7 @@ members = [
     "crates/guest/routing-key",
     "std/system",
     "glia/assembler",
+    "glia/library",
     "glia/diagnostic",
     "glia/driver",
     "glia/driver-cell",
@@ -84,6 +85,7 @@ default-run = "ww"
 
 [dependencies]
 # Dependencies needed for both host and guest
+glia-library = { path = "glia/library" }
 anyhow = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 serde_json = { workspace = true }
