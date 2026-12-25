@@ -4,7 +4,7 @@
 
 use anyhow::{ensure, Context, Result};
 use cid::Cid;
-use glia_library::{Snapshot, SnapshotIdentity, SourceFile};
+use glia_library::{Digest, Snapshot, SnapshotIdentity, SourceFile};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -201,7 +201,11 @@ async fn load_with(
         artifact.verify(&bytes)?;
         modules.push((
             entry.name,
-            vec![SourceFile::new(entry.path, artifact.sha256, bytes)],
+            vec![SourceFile::new(
+                entry.path,
+                Digest::sha256(artifact.sha256),
+                bytes,
+            )],
         ));
     }
     ensure!(artifacts.is_empty(), "unexpected signed library files");
@@ -335,6 +339,11 @@ mod tests {
         assert_eq!(leaf.name(), "Leaf");
         assert_eq!(leaf.files()[0].path(), "lib/glia/stdlib/leaf.glia");
         assert_eq!(leaf.files()[0].bytes(), b"let value = 1\n");
+        assert_eq!(
+            leaf.files()[0].digest().spec(),
+            glia_library::DigestAlgorithm::Sha256V1
+        );
+        assert_eq!(leaf.files()[0].digest().version(), 1);
         assert_eq!(
             snapshot.identity().inventory,
             raw_cid(&fixture.routes["lib/glia/stdlib/index.json"]).to_string()
@@ -587,6 +596,30 @@ mod tests {
             .unwrap_err();
             assert_eq!(error.to_string(), expected);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_source_utf8_is_rejected_before_snapshot_evidence() -> Result<()> {
+        let layout = LibraryLayout::new(SYNTHETIC_V1_PREFIX)?;
+        let root = raw_cid(b"root");
+        let descriptor = raw_cid(b"descriptor");
+        let invalid = fixture(b"let value = \xff\n");
+        let error = load_with(
+            root,
+            descriptor,
+            &invalid.deployment,
+            &layout,
+            "synthetic-v1",
+            &LibraryLimits::default(),
+            async |path, limit| read_routes(&invalid.routes, path, limit).await,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "source bytes for module Leaf are not valid UTF-8: lib/glia/stdlib/leaf.glia"
+        );
         Ok(())
     }
 

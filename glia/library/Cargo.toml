@@ -7,6 +7,8 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[dependencies]
+sha2 = "0.10"
+
 [dev-dependencies]
 glia-frontend = { path = "../frontend" }
-sha2 = "0.10"
