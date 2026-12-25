@@ -367,25 +367,34 @@ async fn withheld(package: Package) -> Result<()> {
     assert_no_compiler_process(&before, &after, "withheld owner invocation")?;
     preserved(&home, &denied, &expected, ORIGINAL)?;
     let stderr = String::from_utf8_lossy(&denied.stderr);
-    if missing.is_some() {
-        ensure!(stderr.contains("cleanup Unconfirmed"), "{stderr}");
-        ensure!(!stderr.contains("cleanup NotDispatched"), "{stderr}");
-    } else {
-        ensure!(stderr.contains("cleanup NotDispatched"), "{stderr}");
-        ensure!(!stderr.contains("cleanup Unconfirmed"), "{stderr}");
-    }
     ensure!(!stderr.contains("remote exception"), "{stderr}");
     ensure!(!stderr.contains("Failed:"), "{stderr}");
-    let status = if missing.is_some() {
-        "Error: compilation failed without a confirmed driver process (exit unknown, cleanup Unconfirmed): "
-    } else {
-        "Error: compilation failed before driver (exit unknown, cleanup NotDispatched): "
-    };
-    ensure!(stderr.contains(status), "{stderr}");
-    ensure!(!stderr.contains("compilation failed at driver"), "{stderr}");
+    const UNCERTAINTY: &str =
+        "Warning: The compiler process may still be running; cleanup could not be confirmed.";
     if missing.is_some() {
-        ensure!(!stderr.contains("before driver"), "{stderr}");
+        ensure!(
+            stderr.contains(&format!("Error: {expected}\n{UNCERTAINTY}")),
+            "{stderr}"
+        );
+        for forbidden in [
+            "before driver",
+            "without a confirmed driver process",
+            "exit unknown",
+            "cleanup Unconfirmed",
+            "compilation failed",
+        ] {
+            ensure!(!stderr.contains(forbidden), "{forbidden}: {stderr}");
+        }
+    } else {
+        ensure!(
+            stderr.contains(
+                "Error: compilation failed before driver (exit unknown, cleanup NotDispatched): session lacks installed source grant"
+            ),
+            "{stderr}"
+        );
+        ensure!(!stderr.contains("Warning:"), "{stderr}");
     }
+    ensure!(!stderr.contains("compilation failed at driver"), "{stderr}");
     if let Some(path) = missing {
         for role in [DRIVER, FRONTEND, ASSEMBLER] {
             if role != path {
@@ -413,13 +422,19 @@ async fn withheld(package: Package) -> Result<()> {
         preserved(&home, &again, &expected, ORIGINAL)?;
         let again = String::from_utf8_lossy(&again.stderr);
         ensure!(
-            again.contains(
-                "Error: compilation failed without a confirmed driver process (exit unknown, cleanup Unconfirmed): "
-            ),
+            again.contains(&format!("Error: {expected}\n{UNCERTAINTY}")),
             "{again}"
         );
-        ensure!(!again.contains("before driver"), "{again}");
-        ensure!(!again.contains("remote exception"), "{again}");
+        for forbidden in [
+            "before driver",
+            "without a confirmed driver process",
+            "exit unknown",
+            "cleanup Unconfirmed",
+            "compilation failed",
+            "remote exception",
+        ] {
+            ensure!(!again.contains(forbidden), "{forbidden}: {again}");
+        }
         // An unauthorized principal gets no session and learns no inventory.
         let other = ww::keys::generate()?;
         ww::keys::save(&other, &home.join(".ww/identity"))?;

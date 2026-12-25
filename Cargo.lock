@@ -9002,6 +9002,7 @@ dependencies = [
  "futures",
  "glia-diagnostic",
  "glia-frontend",
+ "glia-geometry",
  "glia-lex",
  "glia-library",
  "glia-shell",

@@ -209,13 +209,16 @@ async fn checked_session_passes_bounded_source_and_waits_for_interrupted_cleanup
     )
     .await
     .unwrap_err();
-    assert!(error.to_string().contains("Unconfirmed"));
+    assert!(error.to_string().contains("no artifact"));
+    assert!(error.to_string().contains(
+        "Warning: The compiler process may still be running; cleanup could not be confirmed."
+    ));
     assert_eq!(fs::read(stderr.path()).unwrap(), b"interrupted");
     assert!(fs::read(stdout.path()).unwrap().is_empty());
 }
 
 #[test]
-fn failure_status_distinguishes_absent_grants_from_unconfirmed_driver_spawns() {
+fn failure_status_uses_plain_warning_for_unconfirmed_lifecycle_and_keeps_absent_status() {
     let consumed = Arc::new(AtomicUsize::new(0));
     let unconfirmed = Report {
         result: Err(anyhow::anyhow!(
@@ -227,11 +230,34 @@ fn failure_status_distinguishes_absent_grants_from_unconfirmed_driver_spawns() {
         ..report(Ok(Artifact(consumed.clone())))
     };
     let error = unconfirmed.accepted().err().expect("expected error");
+    let rendered = format!("{error:#}");
+    assert_eq!(
+        rendered,
+        "session lacks installed source grant: the installed generation lacks bin/glia/assembler.wasm\nWarning: The compiler process may still be running; cleanup could not be confirmed."
+    );
+    for forbidden in [
+        "before driver",
+        "exit unknown",
+        "cleanup Unconfirmed",
+        "without a confirmed driver process",
+    ] {
+        assert!(!rendered.contains(forbidden), "{rendered}");
+    }
+
+    let transport = Report {
+        result: Err(anyhow::anyhow!(
+            "Lost connection while starting the compiler."
+        )),
+        stage: UNCONFIRMED_DRIVER,
+        exit: None,
+        cleanup: Cleanup::Unconfirmed,
+        ..report(Ok(Artifact(consumed.clone())))
+    };
+    let error = transport.accepted().err().expect("expected error");
     assert_eq!(
         format!("{error:#}"),
-        "compilation failed without a confirmed driver process (exit unknown, cleanup Unconfirmed): session lacks installed source grant: the installed generation lacks bin/glia/assembler.wasm"
+        "Lost connection while starting the compiler.\nWarning: The compiler process may still be running; cleanup could not be confirmed."
     );
-    assert!(!format!("{error:#}").contains("before driver"));
 
     let absent = Report {
         result: Err(anyhow::anyhow!("session lacks installed source grant")),
