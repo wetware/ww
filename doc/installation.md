@@ -51,10 +51,11 @@ during `ww boot` after PID0 initialization. The installer finishes by running
 `ww --version` and reporting the full installed release CID.
 
 The shell hands the authenticated package to `ww install`. Installation writes
-`~/.ww/bin/ww`, `~/.ww/fhs/boot/kernel.wasm`, `~/.ww/fhs/bin/status.wasm`, and a
-private ownership receipt. It creates `~/.ww/identity` only for a fresh
-installation. Existing valid identity remains unchanged; malformed identity or
-missing identity in a recorded installation causes refusal.
+`~/.ww/bin/ww`, `~/.ww/fhs/boot/kernel.wasm`, `~/.ww/fhs/boot/auth.wasm`,
+`~/.ww/fhs/bin/status.wasm`, any signed welcome file, and a private ownership
+receipt. It creates `~/.ww/identity` only for a fresh installation. Existing
+valid identity remains unchanged; malformed identity or missing identity in a
+recorded installation causes refusal.
 
 The R3 preview bootstrap offers optional OS PATH setup when you run the
 installer in an eligible foreground terminal. Before asking
@@ -483,15 +484,16 @@ in place.
      install -m 600 "$backup/previous/identity" "$HOME/.ww/identity"
    ```
 
-   To retain the caller identity, restore its verified private key and
-   `command-identity` setting before installation. Check the absolute key
-   path. Keep both files private and outside the FHS.
+   Preserve operator keys and custom authorization policy explicitly. Do not
+   copy legacy `command-identity`, `command-host`, `command-recipient` or
+   `welcome-grant.json` into a new R3 installation. If the intended owner or
+   policy is unclear, stop before activation.
 
 5. Run the public installer. Verify the release CID, version, readiness and
    intended Peer ID. Review private configuration and keys individually.
    Do not copy old binaries, image, receipts or journals into the new home.
-   Follow the [command setup](tutorials/run-command.md) and register services
-   again only after verification.
+   Verify the intended `/boot/auth.wasm` policy, authorized access and denial
+   for an unrelated principal. Register services again only after verification.
 6. On failure, stop the new Host and remove any new service registration.
    Move the failed installation aside and restore the old directory intact.
    Never run both installations with the same identity.

@@ -400,6 +400,7 @@ The image root visible to pid0 follows the FHS convention:
   boot/kernel.wasm  # PID0 selected by the Host from this effective root
   bin/<name>.wasm   # application component produced by ww build
   bin/status.wasm   # status component loaded by the shipped Rust PID0
+  boot/auth.wasm    # active user Terminal authorization policy
 ```
 
 PID0 uses explicit FHS paths for the status component and the optional command
