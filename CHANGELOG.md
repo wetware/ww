@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   grants. Stock discovery remains inactive
   ([#1043](https://github.com/wetware/ww/issues/1043)).
 
+- Keep pull request Rust caches restore-only while branch pushes and release
+  qualification continue saving shared base-branch caches
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
 - Connect Linux and macOS interface observation to opt-in multicast grants.
   The Host withdraws retired grants before joining workers. Stock discovery
   remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
