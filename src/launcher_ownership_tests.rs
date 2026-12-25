@@ -14,13 +14,13 @@ pub(super) type Identity = (CellInstanceId, Option<UserId>, Option<CellInstanceI
 // Each test uses one LocalSet and observes one successful handoff at a time.
 // The observer can outlive the last Process reference without retaining it.
 pub(super) struct Launch {
-    instance_id: CellInstanceId,
-    parent_id: Option<CellInstanceId>,
-    owner: Option<UserId>,
-    compiled: Option<std::ops::Range<*const u8>>,
-    termination: tokio::sync::watch::Receiver<bool>,
-    cleanup: rpc::CleanupObserver,
-    at_cleanup: oneshot::Receiver<Identity>,
+    pub(super) instance_id: CellInstanceId,
+    pub(super) parent_id: Option<CellInstanceId>,
+    pub(super) owner: Option<UserId>,
+    pub(super) compiled: Option<std::ops::Range<*const u8>>,
+    pub(super) termination: tokio::sync::watch::Receiver<bool>,
+    pub(super) cleanup: rpc::CleanupObserver,
+    pub(super) at_cleanup: oneshot::Receiver<Identity>,
 }
 
 thread_local! {
@@ -53,7 +53,7 @@ pub(super) fn observe(
     ))
 }
 
-fn observe_next() -> oneshot::Receiver<Launch> {
+pub(super) fn observe_next() -> oneshot::Receiver<Launch> {
     let (tx, rx) = oneshot::channel();
     assert!(NEXT.replace(Some(tx)).is_none());
     rx
@@ -64,7 +64,9 @@ fn user(seed: u8) -> UserId {
     UserId::from_public_key(&key.verifying_key()).unwrap()
 }
 
-fn read_handoff(reply: executor::spawn_results::Reader<'_>) -> (process::Client, CellInstanceId) {
+pub(super) fn read_handoff(
+    reply: executor::spawn_results::Reader<'_>,
+) -> (process::Client, CellInstanceId) {
     let wire_id = reply.get_instance_id().unwrap();
     assert_eq!(wire_id.total_size().unwrap().cap_count, 0);
     let id = CellInstanceId::from_spawn_result(reply).unwrap().unwrap();
@@ -299,6 +301,263 @@ async fn terminal_binds_each_launch_to_the_current_policy_decision() -> capnp::R
                     );
                 }
             }
+            Ok(())
+        })
+        .await
+}
+
+// A retained Process survives credential rotation and policy replacement.
+// Its administrative owner is copied at the original spawn and never follows
+// the replacement policy or the Process holder.
+#[tokio::test]
+async fn retained_process_keeps_attribution_across_policy_replacement_and_rotation(
+) -> capnp::Result<()> {
+    use crate::launcher::tests::RemoteProcessOwner;
+    use authority::{auth_capnp, RegisteredPolicy, TerminalServer};
+    use libp2p::identity::Keypair;
+    use std::rc::Rc;
+    use system_capnp::{auth_policy, membrane, runtime};
+
+    fn host() -> libp2p::PeerId {
+        Keypair::ed25519_from_bytes([77; 32])
+            .unwrap()
+            .public()
+            .to_peer_id()
+    }
+
+    struct LoginPolicy {
+        users: Vec<(u8, UserId)>,
+        image: Option<Vec<u8>>,
+    }
+
+    enum Session {
+        General(runtime::Client),
+        Bound(executor::Client),
+    }
+
+    impl auth_policy::Server for LoginPolicy {
+        async fn authorize(
+            self: Rc<Self>,
+            params: auth_policy::AuthorizeParams,
+            mut results: auth_policy::AuthorizeResults,
+        ) -> capnp::Result<()> {
+            let key = params.get()?.get_verifying_key()?;
+            let Some((_, owner)) = self.users.iter().find(|(seed, _)| {
+                let credential = ed25519_dalek::SigningKey::from_bytes(&[*seed; 32]);
+                key == credential.verifying_key().as_bytes()
+            }) else {
+                results.get().init_decision().set_denied(());
+                return Ok(());
+            };
+            let offer = params.get()?.get_execution()?;
+            let session = match &self.image {
+                Some(image) => Session::Bound(request_image(&offer, image).await),
+                None => {
+                    let reply = offer.runtime_request().send().promise.await?;
+                    Session::General(reply.get()?.get_runtime()?)
+                }
+            };
+            let mut grant = results.get().init_decision().init_granted();
+            grant.reborrow().init_user_id().set_bytes(&owner.to_bytes());
+            grant.set_session(capnp_rpc::new_client(session));
+            Ok(())
+        }
+    }
+
+    impl membrane::Server for Session {
+        async fn graft(
+            self: Rc<Self>,
+            _: membrane::GraftParams,
+            mut results: membrane::GraftResults,
+        ) -> capnp::Result<()> {
+            let mut grant = results.get();
+            grant.set_peer_id(&host().to_bytes());
+            match &*self {
+                Self::General(runtime) => grant.set_runtime(runtime.clone()),
+                Self::Bound(executor) => {
+                    let mut extra = grant.init_extras(1).get(0);
+                    extra.set_name("image");
+                    extra
+                        .init_cap()
+                        .set_as_capability(executor.client.clone().hook);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (engine, _publisher) = runtime_engine().unwrap();
+            let (epoch, receiver) = tokio::sync::watch::channel(Epoch::zero());
+            let host = host();
+            let armed = wat::parse_str(include_str!("../tests/fixtures/armed-timer.wat")).unwrap();
+            let command = wat::parse_str(COMMAND).unwrap();
+            let (alice, bob) = (user(1), user(2));
+            let anchor = RemoteProcessOwner::new();
+            let mut retained = None;
+            let mut sibling = None;
+            for (users, image, denied) in [
+                (vec![(3, alice), (5, bob)], None, 6),
+                // Replacement rotates Alice's credential 3 to 6 and reassigns 3 to Bob.
+                (
+                    vec![(3, bob), (6, alice), (5, bob)],
+                    Some(command.clone()),
+                    4,
+                ),
+            ] {
+                let guard = EpochGuard {
+                    issued_seq: receiver.borrow().seq,
+                    receiver: receiver.clone(),
+                };
+                let ceiling = match &image {
+                    None => ExecutionCeiling::general(FuelLimits::default()),
+                    Some(bytes) => ExecutionCeiling::images(
+                        [cell::routing_key::derive(bytes)],
+                        FuelLimits::default(),
+                    ),
+                };
+                let factory = ExecutionFactory::new(
+                    false,
+                    guard.clone(),
+                    engine.clone(),
+                    None,
+                    CachePolicy::Shared,
+                    crate::services::test_filesystem_resources(),
+                    None,
+                    OutboundRegistry::default(),
+                    ceiling,
+                );
+                let general = image.is_none();
+                let registration = RegisteredPolicy {
+                    policy: capnp_rpc::new_client(LoginPolicy {
+                        users: users.clone(),
+                        image: image.clone(),
+                    }),
+                    issuer: Some(Rc::new(factory)),
+                };
+                let login = |seed| {
+                    let terminal: auth_capnp::terminal::Client<membrane::Owned> =
+                        capnp_rpc::new_client(
+                            TerminalServer::with_registered_policy(
+                                host,
+                                guard.clone(),
+                                registration.clone(),
+                            )
+                            .single_use(),
+                        );
+                    let mut request = terminal.login_request();
+                    let key = Keypair::ed25519_from_bytes([seed; 32]).unwrap();
+                    request
+                        .get()
+                        .set_signer(authority::user_terminal_signer(&host, key));
+                    request.send().promise
+                };
+                let rejected = login(denied).await?;
+                assert_eq!(
+                    rejected.get()?.get_status()?,
+                    auth_capnp::LoginStatus::Denied
+                );
+                assert!(!rejected.get()?.has_session());
+
+                let replies =
+                    futures::future::try_join_all(users.iter().map(|(seed, _)| login(*seed)))
+                        .await?;
+                let mut views = Vec::new();
+                for (reply, (_, owner)) in replies.iter().zip(&users) {
+                    let result = reply.get()?;
+                    assert_eq!(result.get_status()?, auth_capnp::LoginStatus::Granted);
+                    let session = result.get_session()?;
+                    let reply = session.graft_request().send().promise.await?;
+                    let grant = reply.get()?;
+                    assert_eq!(grant.has_runtime(), general);
+                    let executor = if general {
+                        load(&grant.get_runtime()?, &armed).await
+                    } else {
+                        authority::get_extra(&grant.get_extras()?, "image")?
+                    };
+                    let delegated = super::compat_tests::connect(executor.client.clone());
+                    let view = derive(&delegated, Some(u64::MAX), None).await?;
+                    let claimed = if *owner == alice { bob } else { alice };
+                    let (process, observed) = launch(&view, &guard, claimed).await;
+                    assert_eq!(observed.owner, Some(*owner));
+                    if general {
+                        // Keep one child live in the stand-in and one sibling direct.
+                        if *owner == alice {
+                            let remote = anchor.acquire(process.clone()).await;
+                            drop(process);
+                            retained = Some((remote, observed));
+                        } else {
+                            sibling = Some((process, observed));
+                        }
+                    } else {
+                        assert_eq!(exit_code(process).await, 0);
+                        assert_eq!(
+                            observed.at_cleanup.await.unwrap(),
+                            (observed.instance_id, Some(*owner), None)
+                        );
+                    }
+                    views.extend([executor, view]);
+                }
+
+                if general {
+                    // The retained Process remains usable until the epoch retires.
+                    let (remote, _) = retained.as_ref().unwrap();
+                    let response = remote.stdout_request().send().promise.await?;
+                    let stream = response.get()?.get_stream()?;
+                    let mut read = stream.read_request();
+                    read.get().set_max_bytes(1);
+                    assert_eq!(
+                        read.send().promise.await?.get()?.get_data()?,
+                        b"T",
+                        "the retained child must have started"
+                    );
+                }
+                epoch.send_modify(|e| e.seq += 1);
+                for view in views {
+                    let error = derive(&view, None, None).await.err().unwrap();
+                    assert_eq!(
+                        authority::call_failure_code(&error),
+                        Some(authority::CallFailureCode::StaleEpoch)
+                    );
+                }
+                let (_remote, observed) = retained.as_ref().unwrap();
+                assert_eq!(observed.cleanup.state(), rpc::CleanupState::Running);
+                assert!(!*observed.termination.borrow());
+                assert_eq!(
+                    sibling.as_ref().unwrap().1.cleanup.state(),
+                    rpc::CleanupState::Running
+                );
+            }
+
+            let (remote, mut observed) = retained.take().unwrap();
+            drop(remote);
+            observed
+                .termination
+                .wait_for(|requested| *requested)
+                .await
+                .unwrap();
+            assert_eq!(observed.cleanup.wait().await, Ok(137));
+            assert_eq!(
+                observed.at_cleanup.await.unwrap(),
+                (observed.instance_id, Some(alice), None)
+            );
+
+            let (process, mut sibling_observed) = sibling.take().unwrap();
+            assert!(!*sibling_observed.termination.borrow());
+            assert_eq!(sibling_observed.cleanup.state(), rpc::CleanupState::Running);
+            drop(process);
+            sibling_observed
+                .termination
+                .wait_for(|requested| *requested)
+                .await
+                .unwrap();
+            assert_eq!(sibling_observed.cleanup.wait().await, Ok(137));
+            assert_eq!(
+                sibling_observed.at_cleanup.await.unwrap(),
+                (sibling_observed.instance_id, Some(bob), None)
+            );
+            drop(anchor);
             Ok(())
         })
         .await
