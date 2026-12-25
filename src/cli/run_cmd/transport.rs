@@ -1,24 +1,14 @@
-//! Acquire a command grant from the operator-pinned Host.
-use super::{RunArgs, SETUP_TIMEOUT};
+//! Resolve the trusted Host pin for explicit delegated command grants.
 use anyhow::{bail, ensure, Context, Result};
-use authority::auth_capnp;
-use futures::StreamExt;
-use libp2p::identity::Keypair;
 use libp2p::multiaddr::Protocol;
 use libp2p::{Multiaddr, PeerId};
-use rpc::vat_dial::VatDial;
-use std::cell::Cell;
 use std::env::VarError;
-use std::path::Path;
-use std::process::ExitCode;
-use ww::system_capnp::membrane;
 
 pub(super) struct Host {
-    address: Multiaddr,
     pub(super) peer: PeerId,
 }
 
-// Read each default independently. A delegated socket needs only the Host pin.
+// Read the legacy default when no explicit Host pin is configured.
 fn default_setting(file: &str, expected: &str) -> Result<String> {
     let home = dirs::home_dir().context("cannot determine HOME")?;
     ensure!(home.is_absolute(), "HOME must be absolute");
@@ -67,99 +57,6 @@ impl Host {
             bail!("{source} must end in /p2p/<PeerID>");
         };
         ensure!(!address.is_empty(), "{source} lacks a transport address");
-        Ok(Self { address, peer })
-    }
-
-    pub(super) async fn invoke(self, args: RunArgs) -> Result<ExitCode> {
-        let identity = match std::env::var("WW_COMMAND_IDENTITY") {
-            Err(VarError::NotPresent) => {
-                let path =
-                    default_setting("command-identity", "the absolute path to the recipient key")?;
-                ensure!(
-                    Path::new(&path).is_absolute(),
-                    "~/.ww/command-identity must contain an absolute recipient key path"
-                );
-                path
-            }
-            value => value.context("WW_COMMAND_IDENTITY must be UTF-8")?,
-        };
-        let key = ww::keys::to_libp2p(&ww::keys::load(&identity)?)?;
-        let mut swarm = tokio::time::timeout(
-            SETUP_TIMEOUT,
-            crate::client_transport::dial(self.address, self.peer),
-        )
-        .await
-        .context("timed out authenticating command Host")?
-        .context("authenticate command Host")?;
-        let mut control = swarm.behaviour().new_control();
-
-        let invoke = async {
-            let (vat, grant) =
-                tokio::time::timeout(SETUP_TIMEOUT, login(&mut control, self.peer, key))
-                    .await
-                    .context("command grant login timed out")??;
-            args.run(grant, self.peer, vat.driver).await
-        };
-        tokio::select! {
-            result = invoke => result,
-            _ = async { while swarm.next().await.is_some() {} } => bail!("command transport stopped"),
-        }
-    }
-}
-
-type CommandTerminal = auth_capnp::terminal::Client<membrane::Owned>;
-
-async fn login(
-    control: &mut libp2p_stream::Control,
-    peer: PeerId,
-    key: Keypair,
-) -> Result<(VatDial<CommandTerminal>, membrane::Client)> {
-    let stream = control
-        .open_stream(peer, rpc::vat_protocol("command")?)
-        .await
-        .context("open command grant service on the authenticated Host")?;
-    let vat = rpc::vat_dial::connect::<_, CommandTerminal>(stream);
-    let mut req = vat.bootstrap.login_request();
-    req.get()
-        .set_signer(capnp_rpc::new_client(RecipientSigner(Cell::new(Some(key)))));
-    let response = req.send().promise.await.context("command grant login")?;
-    let login = response.get()?;
-    let status = login.get_status()?;
-    ensure!(
-        status == auth_capnp::LoginStatus::Granted && login.has_session(),
-        "launch denied: command login returned {status:?}"
-    );
-    Ok((vat, login.get_session()?))
-}
-
-/// The authenticated Terminal receives one signature in the Terminal domain.
-struct RecipientSigner(Cell<Option<Keypair>>);
-
-impl auth_capnp::signer::Server for RecipientSigner {
-    async fn sign(
-        self: capnp::capability::Rc<Self>,
-        params: auth_capnp::signer::SignParams,
-        mut results: auth_capnp::signer::SignResults,
-    ) -> capnp::Result<()> {
-        let params = params.get()?;
-        let payload = [
-            params.get_nonce().to_be_bytes(),
-            params.get_epoch_seq().to_be_bytes(),
-        ]
-        .concat();
-        let key = self
-            .0
-            .take()
-            .ok_or_else(|| capnp::Error::failed("command signer already used".into()))?;
-        let domain = auth::SigningDomain::terminal_membrane();
-        let envelope = libp2p::core::SignedEnvelope::new(
-            &key,
-            domain.as_str().into(),
-            domain.payload_type().to_vec(),
-            payload,
-        )
-        .map_err(|error| capnp::Error::failed(error.to_string()))?;
-        results.get().set_sig(&envelope.into_protobuf_encoding());
-        Ok(())
+        Ok(Self { peer })
     }
 }
