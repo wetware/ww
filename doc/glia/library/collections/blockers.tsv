@@ -1,14 +1,14 @@
 id	owner	state	dependency	description
-forward-application	Monrovia #866	merged	PR #1284 merge f6638316	Single-bar pipe syntax, checker rows and observation slice merged into glia/first-command; lowering remains under pipe-lowering.
-short-circuit-disjunction	Monrovia #866	review	PR #1292 165c167b (cf5e90f3)	Boolean || checker locally qualified in composition 1aa03423; PR #1292 remains open.
-short-circuit-lowering	Belmopan #869/#870	review	PR #1296 452240f1	Checked IR, specialization and emission for && and ||; PR #1296 open with checker cf5e90f3 composed locally.
-option-patterns	Monrovia #866	review	#1266	Option constructors, exhaustive matches and pair patterns.
-immutable-lists	Monrovia #866	review	#1274	Immutable list literals, spreads and list patterns.
-pinned-declarations	Monrovia #866	local	glia/1101-collection-prelude 84edf8ba	Caller-selected pinned prelude/source declarations outside the five ordinary bootstrap entries; locally qualified in composition 1aa03423.
-map-type-literals	Monrovia #866	local	glia/1101-map-types eb70ecbf	Map value type plus empty and string-key map literals. Duplicate-key policy remains unspecified.
-pipe-lowering	Belmopan #869/#870	local	glia/1135-forward-application-lowering 339a4264 (PR #1288)	Checked IR, specialization and emission preserving input, stage construction and invocation order; four probes, reversed scalar control and their full failure matrices locally qualified.
-list-map-lowering	Belmopan #869/#870	blocked	#869/#870	List::map callback traversal, order, cardinality and immutable list representation.
-list-fold-lowering	Belmopan #869/#870	blocked	#869/#870	List::fold step, seed and list order, accumulator traversal and empty result.
-map-get-update-lowering	Belmopan #869/#870	blocked	#869/#870	Resident map representation, persistent Map::get and Map::update, and one callback invocation.
-failure-preservation	Belmopan #870/#1136	blocked	#870/#1136	Typed failure propagation without replay and preservation of the previous map root.
-installed-library	Bandung/Pangyo #1120/#1121/#868/#871	blocked	#1120/#1121 installed source profile	Authenticated source profile selection, installed compiler/shell replay and release qualification.
+forward-application	Monrovia #866	merged	PR #1284 merge f663831656c068e7c46668dab84a28fd57a1e148	Single-bar pipe syntax, checker rows and observation slice merged into glia/first-command; lowering tracked under pipe-lowering.
+short-circuit-disjunction	Monrovia #866	merged	PR #1292 merge 28d3b9c2c9df2582ea81f58e16629ad1e12ebd95 (checker 165c167b and cf5e90f3)	Boolean || checker merged and landed; composition 1aa03423 remains preserved as historical qualification; lowering tracked under short-circuit-lowering.
+short-circuit-lowering	Belmopan #869/#870	merged	PR #1296 merge b015480fe1ec69b9697f4bbb71492eaf3137ae9d (commit 452240f1c13bf35acc4f54f8fc71d2ae4aff54a8)	Checked IR, specialization and emission for && and || merged and landed; six short-circuit probes and exact pipe-short-circuit fixture are locally installed-replayed.
+option-patterns	Monrovia #866	merged	PR #1295 merge 20731af31e35274c084dfc1193e4f3d51528e8b3 (checker stack)	Option constructors, exhaustive matches and pair patterns qualified in the landed checker stack; no separate executable lowering claim is added.
+immutable-lists	Monrovia #866	merged	PR #1295 merge 20731af31e35274c084dfc1193e4f3d51528e8b3 (checker stack)	Immutable list literals, spreads and list patterns qualified in the landed checker stack; executable list representation/lowering remains blocked under list-map-lowering and list-fold-lowering.
+pinned-declarations	Monrovia #866	merged	PR #1295 merge 20731af31e35274c084dfc1193e4f3d51528e8b3	Caller-selected pinned prelude/source declarations outside the five ordinary bootstrap entries merged and landed; locally qualified in landed checker replay.
+map-type-literals	Monrovia #866	merged	PR #1293 merge 037dccced6d859ead4e8a8f4240038686e8288b2 with PR #1295 checker stack	Map value type plus empty and string-key map literals merged into the checker stack; duplicate-key policy remains unspecified; executable lowering remains under map-get-update-lowering.
+pipe-lowering	Belmopan #869/#870	merged	PR #1288 merge 268f27b125a5cdd70a735a392b3fa2a8fcbb18b9 (commit 339a4264ba06ac1a57c4f93bc95b17e9160393bd)	Checked IR, specialization and emission preserving input, stage construction and invocation order merged and landed; four pipeline probes, reversed scalar control and full failure matrices qualified.
+list-map-lowering	Belmopan #869/#870	blocked	#869/#870	List::map callback traversal, order, cardinality and immutable list representation remain unimplemented.
+list-fold-lowering	Belmopan #869/#870	blocked	#869/#870	List::fold step, seed and list order, accumulator traversal and empty result remain unimplemented.
+map-get-update-lowering	Belmopan #869/#870	blocked	#869/#870	Resident map representation, persistent Map::get and Map::update, and one callback invocation remain unimplemented.
+failure-preservation	Belmopan #870/#1136	blocked	#870/#1136	Typed failure propagation without replay and preservation of the previous map root remain unimplemented.
+installed-library	Bandung/Pangyo #1120/#1121/#868/#871	blocked	#1120/#1121 installed source profile	Formal authenticated collections-v1 source-profile selection and installed qualification remain blocked. Disposable local installed replay of pipeline/short-circuit fixtures on a landed signed development package passed 13/13 without changing formal installed status.

@@ -58,8 +58,13 @@ The corpus keeps four layers distinct:
    cases: 18 `checked`, 11 `Mismatch`, 3 `Conflict`, 1 `NotCallable` under
    both planners (66 runs). The exact `pipe-short-circuit.glia` fixture checked
    under both planners, and the four pipeline probes and two controls also
-   checked. The composition is local and PR #1292 remains open; the historical
-   32/33 and composition 33/33 records are kept separately in the manifest.
+   checked. The composition remains recorded as historical qualification; the
+   checker capabilities are now landed on `glia/first-command` (PR #1292 merge
+   `28d3b9c2`, PR #1293 merge `037dccce`, PR #1295 merge `20731af3`). A landed
+   replay of `bandung_collection_probes_match_checker_verdicts` passes all
+   33/33 cases under both planners (36 checked verdict runs, 30 rejection
+   runs); the historical 32/33 and composition 33/33 records remain separately
+   in the manifest. See [landed-reconciliation.md](landed-reconciliation.md).
 3. **Generated-component execution.** Belmopan's
    `glia/1135-forward-application-lowering` at `339a4264` (PR #1288; merges
    current integration `081fc18f`, with probe commits `57dee1bd` and
@@ -67,13 +72,22 @@ The corpus keeps four layers distinct:
    Cell harness. It qualified the four pipeline probes and the full
    `FailTransfer`/`FailCompletion` matrix for all four probes plus the reversed
    scalar control. The empty-string control and three pre-IR rejection
-   controls remain inline in the harness. Bandung supplies the reusable source
-   and reference fixtures here and does not add a second harness.
-4. **Installed qualification.** All 18 collection executable cases, the four
-   pipeline probes and both controls remain blocked by authenticated
-   source-profile selection, integration of the checker/lowering branches and
-   installed compiler/shell replay (`#1120/#1121/#868/#871`). No installed
-   claim is made.
+   controls remain inline in the harness. PR #1288 merge `268f27b1` landed this
+   lowering; PR #1296 merge `b015480f` landed Boolean short-circuit lowering and
+   its six-probe harness (`tests/glia/emission/short_circuit.rs`). Bandung
+   supplies the reusable source and reference fixtures here and does not add a
+   second harness. The 18 collection executable positive cases still depend on
+   unimplemented List/Map/Fold/map-literal lowering.
+4. **Installed qualification.** All 18 collection executable cases and the six
+   pipeline fixtures remain formally blocked by authenticated `collections-v1`
+   source-profile selection and installed release qualification
+   (`installed-library`). Separately, a disposable local installed replay of
+   the landed signed development package passed all 13 fixtures (six pipeline
+   probes/controls, exact `pipe-short-circuit.glia`, six short-circuit probes)
+   through installed compile, wasm-tools validation, unchanged adjacent
+   artifact and expected `ww run` stdout, with disposable state removed. This
+   does not change the formal installed rows; see
+   [landed-reconciliation.md](landed-reconciliation.md).
 
 ## Collection cases
 
@@ -110,8 +124,11 @@ source digest and derives the 30 reference rows from the segment/event data:
 six success rows plus the full `FailTransfer`/`FailCompletion` matrices for
 all four probes and the reversed scalar control.
 
-[blockers.tsv](blockers.tsv) records owner, local or review state and
-dependency for every remaining blocker.
+[blockers.tsv](blockers.tsv) records owner, merged/blocked state and dependency
+for every prerequisite and remaining blocker. Merged prerequisites stay listed
+as provenance for original blocked_by closure; [landed-reconciliation.md](landed-reconciliation.md)
+distinguishes checked, emitted, executed and formally installed layers on the
+landed integration tree.
 
 ## Preservation and reproduction
 

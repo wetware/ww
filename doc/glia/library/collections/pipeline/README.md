@@ -55,8 +55,16 @@ from the pinned segment and event table:
   canonical fixtures byte-for-byte, and it explicitly checks every success
   and failure matrix row for all four probes and the reversed scalar control.
   The empty-string control and three pre-IR rejection controls remain inline.
-- [installed.tsv](installed.tsv): all six fixtures remain blocked by
-  `forward-application`, `pipe-lowering` and `installed-library`.
+  The harness is present on landed `glia/first-command` via PR #1288 merge
+  `268f27b1`; Boolean short-circuit lowering/harness is landed via PR #1296
+  merge `b015480f`.
+- [installed.tsv](installed.tsv): all six fixtures remain formally blocked by
+  `installed-library`/authenticated `collections-v1` profile selection;
+  `forward-application` and `pipe-lowering` prerequisites are merged (see
+  [../blockers.tsv](../blockers.tsv) and
+  [../landed-reconciliation.md](../landed-reconciliation.md)). A disposable
+  local installed replay of the landed signed package passed all 13 pipeline
+  and short-circuit fixtures without changing formal installed status.
 
 No pipeline source uses `List`/`Map` declarations or `||`. The three pre-IR
 rejection controls remain with Belmopan's harness; the collection checker
