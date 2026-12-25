@@ -246,34 +246,44 @@ pub(super) async fn source(
 /// Hard byte bounds for opaque failed-prose presentation.
 ///
 /// `DIAGNOSTIC_DISPLAY_LIMIT` counts the final rendered bytes including the
-/// truncation marker. `DIAGNOSTIC_SCAN_LIMIT` bounds how much source prose is
-/// inspected before grapheme/escape processing, so oversized errors cannot
-/// cause proportional scanning or allocation.
+/// truncation marker. `DIAGNOSTIC_INSPECT_LIMIT` independently bounds how many
+/// UTF-8 bytes of source prose are inspected, so oversized errors or clusters
+/// cannot cause proportional scanning or allocation.
 const DIAGNOSTIC_DISPLAY_LIMIT: usize = 1024;
-const DIAGNOSTIC_SCAN_LIMIT: usize = 4 * 1024;
+const DIAGNOSTIC_INSPECT_LIMIT: usize = 4 * 1024;
 const DIAGNOSTIC_TRUNCATED: &str = " [truncated]";
 
 /// Sanitize policy-authored opaque diagnostic prose into one bounded line.
 ///
 /// Reuses the neutral `glia-geometry` terminal escaping set, preserves
 /// printable Unicode, escapes controls, bidi/BOM and U+2028/U+2029 as ASCII,
-/// and truncates on a grapheme and whole-escape boundary with one marker.
-/// Processing inspects at most `DIAGNOSTIC_SCAN_LIMIT` bytes of input; absent,
-/// empty or whitespace-only prose yields `None`.
+/// and truncates on a complete grapheme and whole-escape boundary with one
+/// marker. Inspection reads at most `DIAGNOSTIC_INSPECT_LIMIT` bytes without
+/// trimming or scanning the full input; a trailing cluster cut by that window
+/// is omitted rather than emitted partially. Absent, empty or whitespace-only
+/// inspected prose yields `None`.
 fn sanitize_diagnostic(text: &str) -> Option<String> {
-    let scan_truncated = text.len() > DIAGNOSTIC_SCAN_LIMIT;
-    let prefix = if scan_truncated {
-        &text[..text.floor_char_boundary(DIAGNOSTIC_SCAN_LIMIT)]
+    let inspect_truncated = text.len() > DIAGNOSTIC_INSPECT_LIMIT;
+    let prefix = if inspect_truncated {
+        &text[..text.floor_char_boundary(DIAGNOSTIC_INSPECT_LIMIT)]
     } else {
         text
     };
-    if prefix.trim().is_empty() {
+    if !prefix.chars().any(|ch| !ch.is_whitespace()) {
         return None;
     }
     let content_limit = DIAGNOSTIC_DISPLAY_LIMIT.saturating_sub(DIAGNOSTIC_TRUNCATED.len());
     let mut out = String::with_capacity(DIAGNOSTIC_DISPLAY_LIMIT.min(prefix.len()));
-    let mut truncated = scan_truncated;
-    for grapheme in prefix.graphemes(true) {
+    let mut truncated = inspect_truncated;
+    let mut graphemes = prefix.graphemes(true).peekable();
+    while let Some(grapheme) = graphemes.next() {
+        // A cluster touching the end of a truncated inspection prefix may
+        // continue in uninspected input. Omit it instead of emitting a partial
+        // grapheme or escape.
+        if inspect_truncated && graphemes.peek().is_none() {
+            truncated = true;
+            break;
+        }
         let remaining = content_limit.saturating_sub(out.len());
         let fits = grapheme.chars().try_fold(0usize, |used, ch| {
             let add = if is_escaped(ch) {
@@ -298,7 +308,7 @@ fn sanitize_diagnostic(text: &str) -> Option<String> {
     if truncated && !out.contains("[truncated]") {
         out.push_str(DIAGNOSTIC_TRUNCATED);
     }
-    (!out.trim().is_empty()).then_some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 /// Present a capability failure without the RPC library's transport wrapper.

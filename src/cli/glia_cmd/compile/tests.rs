@@ -913,8 +913,10 @@ fn diagnostic_prose_is_one_bounded_terminal_safe_line() {
         Some(DIAGNOSTIC_TRUNCATED)
     );
 
-    // Processing is bounded to the scan prefix and preserves UTF-8/graphemes.
-    let wide = "é".repeat(DIAGNOSTIC_SCAN_LIMIT);
+    // Processing is bounded independently of rendered output and preserves
+    // complete UTF-8/grapheme boundaries.
+    assert_eq!(DIAGNOSTIC_INSPECT_LIMIT, 4 * 1024);
+    let wide = "é".repeat(DIAGNOSTIC_INSPECT_LIMIT);
     let bounded = sanitize_diagnostic(&wide).expect("bounded");
     assert!(bounded.len() <= DIAGNOSTIC_DISPLAY_LIMIT);
     assert!(bounded.ends_with(DIAGNOSTIC_TRUNCATED));
@@ -923,13 +925,26 @@ fn diagnostic_prose_is_one_bounded_terminal_safe_line() {
     assert_eq!(body.len() % 'é'.len_utf8(), 0);
     assert!(body.chars().all(|ch| ch == 'é'));
 
-    let giant_overscan = format!("a{}", "\u{301}".repeat(DIAGNOSTIC_SCAN_LIMIT));
+    let giant_overscan = format!("a{}", "\u{301}".repeat(DIAGNOSTIC_INSPECT_LIMIT));
     assert_eq!(
         sanitize_diagnostic(&giant_overscan).as_deref(),
         Some(DIAGNOSTIC_TRUNCATED)
     );
-    let whitespace_overscan = " ".repeat(DIAGNOSTIC_SCAN_LIMIT * 4);
+
+    // A complete prefix followed by a cluster that crosses the inspection
+    // window keeps the complete prefix and omits the partial trailing cluster.
+    let mut boundary = "a".repeat(10);
+    boundary.push('界');
+    boundary.push_str(&"\u{301}".repeat(DIAGNOSTIC_INSPECT_LIMIT));
+    let bounded = sanitize_diagnostic(&boundary).expect("bounded");
+    assert_eq!(bounded, format!("aaaaaaaaaa{}", DIAGNOSTIC_TRUNCATED));
+
+    let whitespace_overscan = " ".repeat(DIAGNOSTIC_INSPECT_LIMIT * 4);
     assert_eq!(sanitize_diagnostic(&whitespace_overscan), None);
+    let mixed_whitespace = " \t\n".repeat(DIAGNOSTIC_INSPECT_LIMIT);
+    assert_eq!(sanitize_diagnostic(&mixed_whitespace), None);
+    let full_window_whitespace = " ".repeat(DIAGNOSTIC_INSPECT_LIMIT - 1);
+    assert_eq!(sanitize_diagnostic(&full_window_whitespace), None);
 
     // Never append a second marker when retained prose already supplied one.
     let prose_marker = format!("prefix [truncated] {}", "a".repeat(2000));

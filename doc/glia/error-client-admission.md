@@ -108,10 +108,12 @@ opaque display text. Before display the prose is sanitized and bounded:
   neutral shared `glia-geometry` escaping primitives; printable Unicode is
   preserved. No compiler diagnostic renderer dependency is introduced.
 - Output is one line capped at 1 KiB (1024 bytes) including at most one
-  ` [truncated]` marker, truncated on a UTF-8 grapheme and whole-escape
-  boundary. Processing inspects at most 4 KiB of input prose before
-  grapheme/escape handling, and output allocation is bounded; an existing
-  ` [truncated]` in retained prose is not duplicated.
+  ` [truncated]` marker, truncated on a complete UTF-8 grapheme and
+  whole-escape boundary. Input inspection is independently bounded to a 4 KiB
+  UTF-8 prefix without trimming or scanning the full input; a trailing cluster
+  cut by that inspection window is omitted rather than emitted partially, and
+  output allocation is bounded. An existing ` [truncated]` in retained prose
+  is not duplicated.
 - Absent, empty, whitespace-only or otherwise undisplayable prose falls back
   to the exact generic denial. Malformed or arbitrary prose is shown only as
   sanitized opaque display text; it is never authoritative admission, dispatch
