@@ -611,6 +611,42 @@ fn discovery_listen_suffixes_are_bounded_transport_metadata() -> capnp::Result<(
     let invalid = msg.get_root_as_reader::<cell::interface::Reader>()?;
     assert!(invalid.validated_listen_suffixes().is_err());
 
+    // Entries longer than the bounded suffix size fail before copying.
+    let mut msg = message::Builder::new_default();
+    {
+        let mut row = msg.init_root::<host::interface::Builder>();
+        row.set_generation(11);
+        let oversized = [0x06; authority::discovery_types::MAX_LISTEN_SUFFIX_BYTES + 1];
+        row.init_listen_suffixes(1).set(0, &oversized);
+    }
+    assert_eq!(
+        msg.get_root_as_reader::<host::interface::Reader>()?
+            .validated_listen_suffixes()
+            .unwrap_err()
+            .kind,
+        capnp::ErrorKind::Failed
+    );
+    assert!(msg
+        .get_root_as_reader::<cell::interface::Reader>()?
+        .validated_listen_suffixes()
+        .is_err());
+
+    // Frozen pre-listenSuffixes Interface layout: one data word, two pointers.
+    let legacy = [
+        0, 0, 0, 0, 4, 0, 0, 0, // one segment, four words
+        0, 0, 0, 0, 1, 0, 2, 0, // root: offset 0, data 1, pointers 2
+        7, 0, 0, 0, 0, 0, 0, 0, // generation
+        0, 0, 0, 0, 0, 0, 0, 0, // topic
+        0, 0, 0, 0, 0, 0, 0, 0, // sink
+    ];
+    let old = serialize::read_message(&legacy[..], message::ReaderOptions::new())?;
+    let old_host = old.get_root::<host::interface::Reader>()?;
+    assert_eq!(old_host.get_generation(), 7);
+    assert!(old_host.validated_listen_suffixes()?.is_empty());
+    let old_cell = old.get_root::<cell::interface::Reader>()?;
+    assert_eq!(old_cell.get_generation(), 7);
+    assert!(old_cell.validated_listen_suffixes()?.is_empty());
+
     let mut msg = message::Builder::new_default();
     {
         let mut row = msg.init_root::<host::interface::Builder>();

@@ -134,6 +134,7 @@ impl InterfaceView {
         target: Rc<S>,
         listen_suffixes: &[Vec<u8>],
     ) -> capnp::Result<u64> {
+        self.check()?;
         validate_listen_suffixes(listen_suffixes)?;
         let next = self.next()?;
         topic.port().check()?;
@@ -186,7 +187,6 @@ impl InterfaceView {
         generation: u64,
         listen_suffixes: &[Vec<u8>],
     ) -> capnp::Result<u64> {
-        validate_listen_suffixes(listen_suffixes)?;
         self.check()?;
         let unchanged = self
             .entries
@@ -196,6 +196,7 @@ impl InterfaceView {
         let Some(unchanged) = unchanged else {
             return Err(membrane::revoked_error("interface retired"));
         };
+        validate_listen_suffixes(listen_suffixes)?;
         if unchanged {
             return Ok(*self.revision.borrow());
         }
@@ -451,7 +452,7 @@ mod tests {
             view.withdraw(id)?;
             assert_eq!(*view.revision.borrow(), before);
             assert_eq!(rows(&view, 0).await?, vec![(fresh, vec![quic(2027)])]);
-            let error = view.update_listeners(id, &[tcp(9)]).unwrap_err();
+            let error = view.update_listeners(id, &[vec![0x06, 0, 0]]).unwrap_err();
             assert_eq!(
                 call_failure_code(&error),
                 Some(CallFailureCode::TargetRevoked)

@@ -594,7 +594,9 @@ async fn listener_metadata_updates_preserve_grants_and_cancel_on_retirement() {
         );
         assert_eq!(read().await.0, 4);
         m.observe(&observer, Change::Link(a.interface.index));
-        let error = grants.update_listeners(a.interface.index, &[]).unwrap_err();
+        let error = grants
+            .update_listeners(a.interface.index, &[vec![0x06, 0, 0]])
+            .unwrap_err();
         assert_eq!(
             call_failure_code(&error),
             Some(CallFailureCode::TargetRevoked)
@@ -603,7 +605,9 @@ async fn listener_metadata_updates_preserve_grants_and_cancel_on_retirement() {
         assert_eq!(grants.update_listeners(b.interface.index, &[]).unwrap(), 6);
         assert_eq!(read().await, (6, vec![(3, vec![])]));
         epochs.send_modify(|epoch| epoch.seq += 1);
-        let error = grants.update_listeners(b.interface.index, &[]).unwrap_err();
+        let error = grants
+            .update_listeners(b.interface.index, &[vec![0x06, 0, 0]])
+            .unwrap_err();
         assert_eq!(call_failure_code(&error), Some(CallFailureCode::StaleEpoch));
         active_a.await.unwrap();
         active_b.await.unwrap();

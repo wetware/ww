@@ -69,9 +69,12 @@ impl interface::Reader<'_> {
         }
         let mut suffixes = Vec::with_capacity(list.len() as usize);
         for suffix in list.iter() {
-            let suffix = suffix?.to_vec();
-            validate_suffix(&suffix)?;
-            suffixes.push(suffix);
+            let suffix = suffix?;
+            if suffix.len() > MAX_LISTEN_SUFFIX_BYTES {
+                return Err(capnp::Error::failed("invalid listen suffix".into()));
+            }
+            validate_suffix(suffix)?;
+            suffixes.push(suffix.to_vec());
         }
         Ok(suffixes)
     }

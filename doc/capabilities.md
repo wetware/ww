@@ -888,7 +888,7 @@ Schema definitions live in `capnp/`:
 - **`auth.capnp`** — Terminal, Signer, Identity, Authority policy constructor
 - **`routing.capnp`** — independent Kademlia provider `Finder` and `Announcer`
 - **`http.capnp`** — HttpClient
-- **`discovery.capnp`** — SocketAddress, Datagram, CandidateSink, Interface, Interfaces
+- **`discovery.capnp`** — SocketAddress, Datagram, Transport, CandidateSink, Interface, Interfaces, Connectivity
 - **`topic.capnp`** — Topic, Publisher, Subscriber, Consumer, Subscription, Payload
 
 Epoch lifecycle state is host-owned in `authority::Epoch`
