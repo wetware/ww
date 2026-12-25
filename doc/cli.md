@@ -111,11 +111,29 @@ grants execution authority.
 ww run SOURCE [ARG...]
 ```
 
-On Unix, run one WASI P3 command Cell on an already-running Host. The stock kernel
-can serve an image-bound `Executor` to one provisioned recipient per boot.
-A fresh preview install with the bundled welcome Cell and no saved Host pin
-provides a [local welcome grant](installation.md). Run `ww boot` and then
-`ww run welcome` in another terminal. Without a grant the service stays disabled.
+On Unix, run one WASI P3 command Cell on an already-running Host.
+
+A bare command name such as `welcome` authenticates to the local Host's
+[user Terminal](capabilities.md#user-terminal-login) with `~/.ww/identity`.
+`--port` selects a local Host port other than 2025. The session must grant
+`Runtime` and disclose `commandPath`. `ww run` searches the disclosed directory
+CIDs in order for `NAME.wasm` through verified immutable UnixFS traversal. Only
+a verified missing entry advances the search. A directory result, retrieval
+failure, malformed outcome, denied call or missing execution grant stops the
+invocation without trying another path entry or the legacy command service.
+The returned Executor must report the exact loaded bytecode CID before spawn.
+`commandPath` conveys no retrieval or execution authority.
+
+Existing installations require explicit migration to an owner policy that
+grants `Runtime`. Legacy command grants do not authorize a named `ww run`.
+Installer activation remains separate. The following preview configuration
+applies to explicit file, CID and UnixFS operands, which retain the legacy
+command service during migration.
+
+The stock kernel can serve an image-bound `Executor` to one provisioned
+recipient per boot for those explicit operands and legacy clients. Run
+`ww boot` and then run an explicit operand such as `ww run ./program.wasm`
+in another terminal. Without a grant the legacy service stays disabled.
 
 The following steps configure an explicit grant. Setting either grant variable
 disables the default. Supply both variables together.

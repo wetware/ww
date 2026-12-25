@@ -242,7 +242,9 @@ async fn command_defaults_are_home_relative_and_overrides_are_independent() {
             .env_remove("WW_EXECUTOR_FD")
             .env_remove("WW_COMMAND_HOST")
             .env_remove("WW_COMMAND_IDENTITY")
-            .args(["run", "welcome"]);
+            // Named commands now use the authenticated user Terminal. Keep the
+            // legacy settings contract covered through an explicit operand.
+            .args(["run", "./program.wasm"]);
         command
     };
 
@@ -278,6 +280,59 @@ async fn command_defaults_are_home_relative_and_overrides_are_independent() {
     assert_refused(
         run().env("WW_COMMAND_HOST", host).output().await.unwrap(),
         "absolute",
+    );
+}
+
+#[tokio::test]
+async fn named_commands_do_not_fall_back_to_legacy_command_configuration() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".ww");
+    std::fs::create_dir(&config).unwrap();
+    ww::keys::save(&ww::keys::generate().unwrap(), &config.join("identity")).unwrap();
+    let legacy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let legacy_port = legacy.local_addr().unwrap().port();
+    let peer = libp2p::identity::Keypair::generate_ed25519()
+        .public()
+        .to_peer_id();
+    std::fs::write(
+        config.join("command-host"),
+        format!("/ip4/127.0.0.1/tcp/{legacy_port}/p2p/{peer}\n"),
+    )
+    .unwrap();
+    let recipient = home.path().join("recipient");
+    ww::keys::save(&ww::keys::generate().unwrap(), &recipient).unwrap();
+    std::fs::write(
+        config.join("command-identity"),
+        format!("{}\n", recipient.display()),
+    )
+    .unwrap();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ww"))
+        .args(["run", "--port", &port.to_string(), "welcome"])
+        .env("HOME", home.path())
+        .env_remove("WW_EXECUTOR_FD")
+        .env_remove("WW_COMMAND_HOST")
+        .env_remove("WW_COMMAND_IDENTITY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Host unavailable") || stderr.contains("local Host"),
+        "{stderr}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), legacy.accept())
+            .await
+            .is_err(),
+        "named command contacted the legacy command host"
     );
 }
 
