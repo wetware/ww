@@ -46,6 +46,36 @@ async fn cli(home: &Path, port: u16, args: &[&str], error: Option<&str>) -> Resu
     Ok(stdout)
 }
 
+async fn run_cli(
+    home: &Path,
+    port: u16,
+    args: &[&str],
+) -> Result<(std::process::ExitStatus, String, String)> {
+    let output = tokio::time::timeout(
+        EXIT_TIMEOUT,
+        tokio::process::Command::new(ww_bin())
+            .arg("run")
+            .arg("--port")
+            .arg(port.to_string())
+            .args(args)
+            .env("HOME", home.canonicalize()?)
+            .env("WW_COMMAND_HOST", "invalid")
+            .env("WW_COMMAND_IDENTITY", "nonexistent")
+            .env_remove("WW_EXECUTOR_FD")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .with_context(|| format!("ww run {args:?} timed out"))??;
+    Ok((
+        output.status,
+        String::from_utf8(output.stdout)?,
+        String::from_utf8(output.stderr)?,
+    ))
+}
+
 async fn check_cli(home: &Path, port: u16, pin: PeerId) -> Result<()> {
     let stdout = cli(home, port, &["auth", "check"], None).await?;
     ensure!(
@@ -324,6 +354,13 @@ async fn rust_pid0_policy_cli_distinguishes_denial_from_missing_stat() -> Result
             let pin = ww::keys::to_libp2p(&host)?.public().to_peer_id();
             check_cli(home.path(), port, pin).await?;
             cli(home.path(), port, &["stat"], Some("session lacks Stat")).await?;
+            let (status, stdout, stderr) = run_cli(home.path(), port, &["welcome"]).await?;
+            ensure!(
+                !status.success()
+                    && stdout.is_empty()
+                    && stderr.contains("session lacks execution authority"),
+                "read-only named command: {status} stdout={stdout:?} stderr={stderr:?}"
+            );
         } else {
             cli(
                 home.path(),
@@ -333,6 +370,11 @@ async fn rust_pid0_policy_cli_distinguishes_denial_from_missing_stat() -> Result
             )
             .await?;
             cli(home.path(), port, &["stat"], Some("authentication denied")).await?;
+            let (status, stdout, stderr) = run_cli(home.path(), port, &["welcome"]).await?;
+            ensure!(
+                !status.success() && stdout.is_empty() && stderr.contains("authentication denied"),
+                "unenrolled named command: {status} stdout={stdout:?} stderr={stderr:?}"
+            );
         }
         node.close_stdin();
         ensure!(node.wait(EXIT_TIMEOUT).await.success(), "{}", node.logs());

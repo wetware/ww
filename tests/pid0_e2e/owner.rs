@@ -243,6 +243,11 @@ async fn exercise_owner(home: &Path, port: u16, case: Case) -> Result<()> {
             Some("user Terminal unavailable"),
         )
         .await?;
+        let (status, stdout, stderr) = run_cli(home, port, &["welcome"]).await?;
+        ensure!(
+            !status.success() && stdout.is_empty() && stderr.contains("user Terminal unavailable"),
+            "absent policy named run: {status} stdout={stdout:?} stderr={stderr:?}"
+        );
         let err = probe(address, pin, &owner, Probe::Current, &mut presentations)
             .await
             .unwrap_err();
@@ -265,6 +270,16 @@ async fn exercise_owner(home: &Path, port: u16, case: Case) -> Result<()> {
             && stdout.contains(&address.to_string()),
         "unexpected Stat output: {stdout:?}"
     );
+    let (status, stdout, stderr) = run_cli(home, port, &["welcome", "--flag", "two words"]).await?;
+    ensure!(
+        status.success() && stdout.is_empty() && stderr.is_empty(),
+        "ww run welcome failed: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+    let (status, stdout, stderr) = run_cli(home, port, &["missing"]).await?;
+    ensure!(
+        !status.success() && stdout.is_empty() && stderr.contains("not found"),
+        "ww run missing command: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
 
     let unrelated = ww::keys::generate()?;
     let other_home = tempfile::tempdir()?;
@@ -276,6 +291,11 @@ async fn exercise_owner(home: &Path, port: u16, case: Case) -> Result<()> {
         Some("Host identity mismatch"),
     )
     .await?;
+    let (status, stdout, stderr) = run_cli(other_home.path(), port, &["welcome"]).await?;
+    ensure!(
+        !status.success() && stdout.is_empty() && stderr.contains("Host identity mismatch"),
+        "unrelated named run: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
     let wrong = ww::keys::to_libp2p(&unrelated)?.public().to_peer_id();
     let err = probe(
         address.clone(),
@@ -328,6 +348,16 @@ async fn boot_owner(case: Case) -> Result<()> {
         options
             .mounts
             .push(format!("{}:/boot/auth.wasm", policy.display()));
+    }
+    if case == Case::Owner {
+        let welcome = home.path().canonicalize()?.join("welcome.wasm");
+        std::fs::write(
+            &welcome,
+            wat::parse_str(include_str!("../fixtures/counted-start-component.wat"))?,
+        )?;
+        options
+            .mounts
+            .push(format!("{}:/bin/welcome.wasm", welcome.display()));
     }
     let mut node = RunningNode::spawn(home.path(), admin, kubo, &options);
     wait_for_ready(&client, &format!("http://{admin}/readyz"), &mut node).await;

@@ -462,6 +462,7 @@ impl Case {
                         .run_exact(
                             bytes,
                             RunArgs {
+                                host: crate::auth_cmd::LocalHost::default(),
                                 argv: vec!["hello.glia".into()],
                             },
                             io,
@@ -651,6 +652,7 @@ async fn interruption_on_either_side_of_dispatch_respects_the_admission_deadline
                     PeerId::random(),
                     &executor,
                     RunArgs {
+                        host: crate::auth_cmd::LocalHost::default(),
                         argv: vec!["command".into()],
                     },
                     false,
@@ -689,6 +691,7 @@ async fn owner_terminal_duplex_command() -> Result<()> {
     let input = vec![0xab; 300_000];
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let command = RunArgs {
+        host,
         argv: ["hello.glia", "--flag", "two words", "hello.glia"]
             .map(String::from)
             .into(),
