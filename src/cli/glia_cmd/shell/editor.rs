@@ -1339,6 +1339,31 @@ mod tests {
     }
 
     #[test]
+    fn highlighting_covers_match_list_map_and_spread_constructs() {
+        let text = "let f = match Some x { case None -> [1, ..rest] case Some y -> { \"k\": y } }";
+        let e = editor(text, text.len());
+        let mut styled = String::new();
+        e.draw_styled(Mode::SingleLine, 120, true, &mut styled);
+        for marker in [
+            "\x1b[1;34mlet\x1b[0m",
+            "\x1b[1;34mmatch\x1b[0m",
+            "\x1b[1;34mSome\x1b[0m",
+            "\x1b[1;34mcase\x1b[0m",
+            "\x1b[1;34mNone\x1b[0m",
+            "\x1b[36m->\x1b[0m",
+            "\x1b[36m..\x1b[0m",
+            "\x1b[35m1\x1b[0m",
+            "\x1b[32m\"k\"\x1b[0m",
+        ] {
+            assert!(styled.contains(marker), "missing {marker:?} in {styled:?}");
+        }
+        let mut plain = String::new();
+        e.draw_styled(Mode::SingleLine, 120, false, &mut plain);
+        assert_eq!(displayed(&styled), displayed(&plain));
+        assert_eq!(e.text, text);
+    }
+
+    #[test]
     fn highlighting_handles_incomplete_narrow_and_large_inputs() {
         for text in ["let x =", "let x = \"unterminated", "let x = \"界"] {
             let e = editor(text, text.len());

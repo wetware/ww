@@ -451,6 +451,12 @@ fn highlighting(running: &Running) -> Result<()> {
     )?;
     s.discard()?;
 
+    s.send("match Some x { case None -> [1, ..rest] case Some y -> y }".as_bytes())?;
+    s.expect(
+        "\x1b[1;34mmatch\x1b[0m \x1b[1;34mSome\x1b[0m x { \x1b[1;34mcase\x1b[0m \x1b[1;34mNone\x1b[0m \x1b[36m->\x1b[0m [\x1b[35m1\x1b[0m, \x1b[36m..\x1b[0mrest] \x1b[1;34mcase\x1b[0m \x1b[1;34mSome\x1b[0m y \x1b[36m->\x1b[0m y }",
+    )?;
+    s.discard()?;
+
     s.send("let x = \"unterminated".as_bytes())?;
     s.expect("# \x1b[1;34mlet\x1b[0m x \x1b[36m=\x1b[0m \x1b[32m\"unterminated\x1b[0m")?;
     s.discard()?;
