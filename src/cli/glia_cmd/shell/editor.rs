@@ -1,7 +1,7 @@
 //! Native display mirror. Apply an edit only after the Cell accepts it.
 use super::{keys::Key, protocol};
 use anyhow::{ensure, Context, Result};
-use glia_lex::geometry::{grapheme_width, is_escaped, source_column, write_grapheme};
+use glia_lex::geometry::{escape_char, grapheme_width, is_escaped, source_column, write_grapheme};
 use glia_lex::{lexical_observation, LexicalClass, LexicalObservation};
 use glia_shell::{
     transport::{Action, Change, Client, Event, SOURCE_BYTES},
@@ -389,6 +389,7 @@ impl Editor {
         &mut self,
         client: &mut Client,
         event: Event,
+        columns: usize,
         output: &mut String,
     ) -> Result<()> {
         match event {
@@ -441,7 +442,11 @@ impl Editor {
             Event::Finished(_, outcome) => {
                 let display = client.take_display().context("missing shell result")?;
                 ensure!(self.pending, "unexpected shell result");
-                result(output, &display.text, display.truncated);
+                if display.text.contains('\n') {
+                    display_block(output, &display.text, columns, crate::color_allowed());
+                } else {
+                    line(output, &display.text, display.truncated);
+                }
                 if outcome == Outcome::Rejected {
                     self.pending = false;
                     self.nav = None;
@@ -808,37 +813,83 @@ fn submit_cue(columns: usize) -> (&'static str, usize, usize, usize) {
     (text, text.len(), columns - 1 - text.len(), gap)
 }
 
-fn result(out: &mut String, text: &str, truncated: bool) {
-    if text.contains('\n') {
-        multiline(out, text, truncated);
+fn display_line(out: &mut String, line: &str, max_columns: usize) {
+    let mut column: usize = 0;
+    let mut total: usize = 0;
+    let mut at = 0;
+    while at < line.len() {
+        let end = next_boundary(line, at);
+        if end == at {
+            break;
+        }
+        let grapheme = &line[at..end];
+        let width = grapheme_width(grapheme, column);
+        total += width;
+        column += width;
+        at = end;
+    }
+    let limit = if total > max_columns {
+        max_columns.saturating_sub(3)
     } else {
-        line(out, text, truncated);
+        max_columns
+    };
+    let mut at = 0;
+    let mut column: usize = 0;
+    let mut used: usize = 0;
+    while at < line.len() {
+        let end = next_boundary(line, at);
+        if end == at {
+            break;
+        }
+        let grapheme = &line[at..end];
+        let width = grapheme_width(grapheme, column);
+        if used.saturating_add(width) > limit {
+            break;
+        }
+        write_grapheme(out, grapheme, column);
+        used += width;
+        column += width;
+        at = end;
+    }
+    if total > max_columns {
+        out.push_str("...");
     }
 }
 
-fn multiline(out: &mut String, text: &str, truncated: bool) {
-    for ch in text.chars() {
-        match ch {
-            '\n' => out.push_str("\r\n"),
-            ch if !is_escaped(ch) => out.push(ch),
-            _ => out.push(char::REPLACEMENT_CHARACTER),
+fn display_block(out: &mut String, text: &str, columns: usize, style: bool) {
+    let columns = columns.max(8);
+    let max_columns = columns.saturating_sub(1).max(1);
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for line_text in body.split('\n') {
+        let code = if line_text.starts_with("error:") || line_text.starts_with("error[") {
+            Some("\x1b[1;31m")
+        } else if line_text.starts_with("  = help:") || line_text.starts_with("= help:") {
+            Some("\x1b[2;36m")
+        } else if line_text.starts_with("  = warning:") || line_text.starts_with("= warning:") {
+            Some("\x1b[1;33m")
+        } else {
+            None
+        };
+        if style {
+            if let Some(code) = code {
+                out.push_str(code);
+            }
         }
-    }
-    if truncated && !text.contains("[diagnostic output truncated]") && !text.contains("[truncated]")
-    {
-        out.push_str("[truncated]\r\n");
+        display_line(out, line_text, max_columns);
+        if style && code.is_some() {
+            out.push_str("\x1b[0m");
+        }
+        out.push_str("\r\n");
     }
 }
 
 fn line(out: &mut String, text: &str, truncated: bool) {
     for ch in text.chars() {
-        out.push(
-            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-                char::REPLACEMENT_CHARACTER
-            } else {
-                ch
-            },
-        );
+        if is_escaped(ch) {
+            out.push_str(&escape_char(ch));
+        } else {
+            out.push(ch);
+        }
     }
     if truncated {
         out.push_str(" [truncated]");
@@ -883,15 +934,16 @@ mod tests {
     fn multiline_result_preserves_layout_with_one_truncation_marker() {
         let brief = "error: this name is not defined in this scope\n  --> source revision 1, line 1, column 14\n   |\n 1 | let square = x * x\n   |              ^\n  = help: Check the spelling, or define the name before using it.\n";
         let mut out = String::new();
-        result(&mut out, brief, false);
+        display_block(&mut out, brief, 80, false);
         assert_eq!(out, brief.replace('\n', "\r\n"));
         assert!(!out.contains(" [truncated]"));
 
         let mut truncated = String::new();
-        result(
+        display_block(
             &mut truncated,
             "error: long\n\n[diagnostic output truncated]\n",
-            true,
+            80,
+            false,
         );
         assert_eq!(
             truncated,
@@ -900,18 +952,19 @@ mod tests {
         assert_eq!(truncated.matches("truncated").count(), 1);
 
         let mut legacy = String::new();
-        result(&mut legacy, "result", true);
+        line(&mut legacy, "result", true);
         assert_eq!(legacy, "result [truncated]\r\n");
 
         let mut controls = String::new();
-        result(
+        display_block(
             &mut controls,
             "error: a\u{202e}b\u{feff}c\n  = help: x\n",
+            80,
             false,
         );
         assert!(!controls.contains('\u{202e}'));
         assert!(!controls.contains('\u{feff}'));
-        assert!(controls.contains("a\u{fffd}b\u{fffd}c\r\n"));
+        assert!(controls.contains("a\\u{202e}b\\u{feff}c\r\n"));
     }
 
     #[test]
@@ -1164,6 +1217,123 @@ mod tests {
         assert!(line.contains("\\u{202e}"), "{line:?}");
         assert!(line.contains("\\n"), "{line:?}");
         assert_eq!(e.text, text);
+    }
+
+    #[test]
+    fn source_tabs_and_escapes_match_shared_geometry() {
+        for (source, expected) in [
+            ("a\tb", "# a   b"),
+            ("ab\tc", "# ab  c"),
+            ("abcd\tc", "# abcd    c"),
+            ("ab\n\tc", "# ab\\n    c"),
+            ("a\u{202e}b", "# a\\u{202e}b"),
+            ("a\u{feff}b", "# a\\u{feff}b"),
+            ("界\t😀e\u{301}x", "# 界  😀e\u{301}x"),
+        ] {
+            let e = editor(source, source.len());
+            let mut out = String::new();
+            e.draw_styled(Mode::SingleLine, 80, false, &mut out);
+            let (line, back) = displayed(&out);
+            assert_eq!(line, expected, "{source:?}");
+            assert_eq!(back, None);
+            assert_eq!(e.text, source);
+        }
+        let e = editor("abcdef\tg", "abcdef\tg".len());
+        let mut out = String::new();
+        e.draw_styled(Mode::SingleLine, 10, false, &mut out);
+        let (line, _) = displayed(&out);
+        assert_eq!(line, "# cdef  g");
+    }
+
+    #[test]
+    fn diagnostic_blocks_preserve_placement_style_and_shared_geometry() {
+        use glia_diagnostic::{geometry, human_observation, Limits, Source};
+        use glia_frontend::{analysis, types::Origin};
+        assert_eq!(geometry::text_width("a\tb"), 5);
+        assert_eq!(geometry::text_width("界"), 2);
+        assert_eq!(geometry::text_width("e\u{301}"), 1);
+        assert_eq!(geometry::text_width("😀"), 2);
+        assert_eq!(geometry::text_width("👍🏽"), 2);
+        assert_eq!(geometry::text_width("🇺🇳"), 2);
+        for (source, expected, width) in [
+            ("a\tb", "a   b", 5),
+            ("界\t😀e\u{301}x", "界  😀e\u{301}x", 8),
+            ("a\u{202e}b", "a\\u{202e}b", 10),
+            ("a\u{feff}b", "a\\u{feff}b", 10),
+        ] {
+            let mut line = String::new();
+            display_line(&mut line, source, 80);
+            assert_eq!(line, expected);
+            assert_eq!(geometry::text_width(&line), width);
+        }
+
+        let source = "界\t😀e\u{301}x";
+        let failure = analysis::Failure::Unsupported(Origin {
+            source: 1,
+            span: 11..12,
+        });
+        let rendered = human_observation(
+            failure.observation(),
+            &[Source::new(1, source)],
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(!rendered.truncated);
+        let brief = String::from_utf8(rendered.bytes).unwrap();
+        assert!(
+            brief.starts_with("error: this language feature is not supported here\n"),
+            "{brief:?}"
+        );
+        assert!(brief.contains(" 1 | 界  😀e\u{301}x\n"), "{brief:?}");
+        assert!(brief.contains("  = help:"), "{brief:?}");
+        let mut styled = String::new();
+        display_block(&mut styled, &brief, 80, true);
+        assert!(styled.starts_with("\x1b[1;31merror:"), "{styled:?}");
+        assert!(styled.contains("\x1b[2;36m  = help:"), "{styled:?}");
+        let expected = brief.replace('\n', "\r\n");
+        let stripped = styled
+            .replace("\x1b[1;31m", "")
+            .replace("\x1b[2;36m", "")
+            .replace("\x1b[1;33m", "")
+            .replace("\x1b[0m", "");
+        assert_eq!(stripped, expected);
+        let mut plain = String::new();
+        display_block(&mut plain, &brief, 80, false);
+        assert!(!plain.contains('\x1b'));
+        assert_eq!(plain, expected);
+
+        let bidi_source = "a\u{202e}b界界界界界界界界";
+        let failure = analysis::Failure::Unsupported(Origin {
+            source: 2,
+            span: 0..1,
+        });
+        let brief2 = String::from_utf8(
+            human_observation(
+                failure.observation(),
+                &[Source::new(2, bidi_source)],
+                Limits::default(),
+            )
+            .unwrap()
+            .bytes,
+        )
+        .unwrap();
+        assert!(!brief2.contains('\u{202e}'));
+        assert!(brief2.contains("\\u{202e}"));
+        let mut narrow = String::new();
+        display_block(&mut narrow, &brief2, 12, false);
+        for line in narrow.split("\r\n").filter(|line| !line.is_empty()) {
+            assert!(UnicodeWidthStr::width(line) <= 11, "{line:?}");
+            assert!(!line.contains('\u{202e}'));
+        }
+
+        let marked = "error: operation interrupted\n  = help: Try again when you are ready.\n[diagnostic output truncated]\n";
+        let mut truncated = String::new();
+        display_block(&mut truncated, marked, 80, false);
+        assert_eq!(
+            truncated.matches("[diagnostic output truncated]").count(),
+            1
+        );
+        assert!(!truncated.contains("[truncated]"));
     }
 
     #[test]

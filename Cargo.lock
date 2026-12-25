@@ -8992,6 +8992,7 @@ dependencies = [
  "dirs",
  "ed25519-dalek 2.2.0",
  "futures",
+ "glia-diagnostic",
  "glia-frontend",
  "glia-lex",
  "glia-shell",
