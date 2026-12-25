@@ -975,7 +975,9 @@ fn offer_path(home: &Path) -> Result<bool> {
     }
     write!(
         tty,
-        "Startup file  ~/{file}\nAdd Wetware to your shell PATH? [y/N] "
+        "Startup file: {}\nProposed modification:\n{}Add Wetware to your shell PATH? [Y/n] ",
+        path.display(),
+        PATH_LINE
     )?;
     // Darwin poll can report POLLNVAL for /dev/tty. Use select to wait for
     // input, and keep the read nonblocking in case readiness changes.
@@ -1000,18 +1002,66 @@ fn offer_path(home: &Path) -> Result<bool> {
         return Ok(false);
     }
     let mut answer = [0; 256];
-    let count = tty.read(&mut answer)?;
-    let answer = std::str::from_utf8(&answer[..count])?.trim();
-    if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
-        if existing {
-            append_startup_path(&path)?;
-        } else {
-            create_private_file(&path, PATH_LINE.as_bytes())?;
-        }
-        writeln!(tty, "Open a new terminal to use ww by name.")?;
-        return Ok(true);
+    let read = tty.read(&mut answer);
+    if !path_consent(read, &answer) {
+        return Ok(false);
     }
-    Ok(false)
+    if existing {
+        append_startup_path(&path)?;
+    } else {
+        create_private_file(&path, PATH_LINE.as_bytes())?;
+    }
+    writeln!(tty, "Open a new terminal to use ww by name.")?;
+    Ok(true)
+}
+
+/// Return true only for explicit Enter or y/yes. Empty reads (EOF) and read
+/// errors decline even though Enter is the default.
+fn path_consent(result: std::io::Result<usize>, buffer: &[u8]) -> bool {
+    let Ok(count) = result else {
+        return false;
+    };
+    if count == 0 || count > buffer.len() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&buffer[..count]) else {
+        return false;
+    };
+    let answer = text.trim_end_matches(['\r', '\n']);
+    answer.is_empty() || answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+}
+
+#[test]
+fn path_consent_defaults_yes_and_rejects_unsafe_inputs() {
+    for accepted in [&b"\n"[..], b"\r\n", b"y\n", b"yes\n", b"YES\r\n"] {
+        assert!(
+            path_consent(Ok(accepted.len()), accepted),
+            "accepted {accepted:?}"
+        );
+    }
+    for rejected in [
+        &b""[..],
+        b"n\n",
+        b"no\n",
+        b"maybe\n",
+        b" \n",
+        b"\n\nn\n",
+        b"\xff\n",
+    ] {
+        assert!(
+            !path_consent(Ok(rejected.len()), rejected),
+            "rejected {rejected:?}"
+        );
+    }
+    assert!(!path_consent(Ok(0), b"\n"));
+    assert!(!path_consent(Ok(2), b"y"));
+    assert!(!path_consent(
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "interrupted"
+        )),
+        b"yes\n"
+    ));
 }
 
 fn installation_release(

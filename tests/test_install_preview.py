@@ -21,7 +21,7 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 
 from release_auth_fixture import cid_text, generate_key, package_file_cid, package_release
-from test_install_path import PROMPT
+from test_install_path import R3_PROMPT
 
 TEMPLATE = Path(__file__).resolve().parents[1] / 'scripts/install-preview.sh'
 NATIVE_SHELL = '/bin/zsh' if platform.system() == 'Darwin' else '/bin/bash'
@@ -29,11 +29,12 @@ NATIVE_SHELL = '/bin/zsh' if platform.system() == 'Darwin' else '/bin/bash'
 PTY_RUNNER = """
 import os
 import sys
-from test_install_path import piped_terminal
+from test_install_path import R3_PROMPT, piped_terminal
 
 caller, interactive, command = sys.argv[1:]
 print(piped_terminal(os.environ, sys.stdin.buffer.read() or None,
-                     interactive == 'yes', timeout=90, caller=caller, command=command), end='')
+                     interactive == 'yes', timeout=90, caller=caller,
+                     command=command, prompt=R3_PROMPT), end='')
 """
 
 INSTALL = r'''
@@ -49,6 +50,7 @@ fi
 exit "$rc"
 '''
 
+PATH_LINE = b'case ":$PATH:" in *":$HOME/.ww/bin:"*) ;; *) export PATH="$HOME/.ww/bin:$PATH" ;; esac # Wetware PATH'
 
 # Signal only the installer shell. Signalling the process group would also
 # stop the verifier and hide failures to forward cancellation.
@@ -288,6 +290,12 @@ class Preview(unittest.TestCase):
         self.assertEqual({p.name for p in home.iterdir()},
                          {'.ww', '.ww-fhs.lock', '.ww-installation.lock'})
 
+    def assert_path_prompt(self, output, config):
+        prompt = output.index(R3_PROMPT.decode())
+        self.assertIn(f'Startup file: {config}', output[:prompt])
+        self.assertIn(PATH_LINE.decode(), output[:prompt])
+        self.assertLess(output.index(PATH_LINE.decode()), prompt)
+
     def test_default_path_accept_and_repeat(self):
         for existing in (False, True):
             with self.subTest(existing=existing), self.path_fixture() as (home, env):
@@ -297,8 +305,9 @@ class Preview(unittest.TestCase):
                     config.write_bytes(original)
                     config.chmod(0o640)
                     before = config.stat()
-                output = self.install_at_terminal(env, answer=b'yes\n')
-                self.assertIn(PROMPT.decode(), output)
+                output = self.install_at_terminal(env, answer=b'\n')
+                self.assertIn(R3_PROMPT.decode(), output)
+                self.assert_path_prompt(output, config)
                 edited = config.read_bytes()
                 if existing:
                     self.assertTrue(edited.startswith(original + b'\n'))
@@ -308,8 +317,11 @@ class Preview(unittest.TestCase):
                 else:
                     self.assertEqual(config.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(edited.count(b'# Wetware PATH'), 1)
+                self.assertIn(PATH_LINE, edited)
+                self.assertNotIn(b'WW_PATH', edited)
                 repeated = self.install_at_terminal(dict(env, WW_CONFIGURE_PATH='1'), answer=b'y\n')
-                self.assertIn(PROMPT.decode(), repeated)
+                self.assertIn(R3_PROMPT.decode(), repeated)
+                self.assert_path_prompt(repeated, config)
                 self.assertEqual(config.read_bytes(), edited)
                 version = subprocess.check_output([home / '.ww/bin/ww', '--version'], env=env, text=True)
                 fresh = subprocess.run([env['SHELL'], '-ic', 'ww --version'],
@@ -317,17 +329,29 @@ class Preview(unittest.TestCase):
                 self.assertEqual(fresh.returncode, 0, fresh.stderr)
                 self.assertEqual(fresh.stdout, version)
 
-    def test_path_decline_default_and_timeout(self):
-        for answer in (b'n\n', b'\n', None):
+    def test_path_refusal_eof_invalid_and_timeout(self):
+        for answer in (b'n\n', b'no\n'):
+            with self.subTest(answer=answer), self.path_fixture() as (home, env):
+                config = home / ('.zshrc' if env['SHELL'] == '/bin/zsh' else '.bashrc')
+                original = b'# untouched settings\n'
+                config.write_bytes(original)
+                output = self.install_at_terminal(env, answer=answer)
+                self.assert_path_prompt(output, config)
+                self.assert_manual_path(output, prompted=True)
+                self.assertEqual(config.read_bytes(), original)
+        for answer in (b'\x04', b'maybe\n', b' \n', None):
             with self.subTest(answer=answer), self.path_fixture() as (home, env):
                 start = time.monotonic()
-                self.assert_manual_path(self.install_at_terminal(env, answer=answer), prompted=True)
+                output = self.install_at_terminal(env, answer=answer)
+                config = home / ('.zshrc' if env['SHELL'] == '/bin/zsh' else '.bashrc')
+                self.assert_path_prompt(output, config)
+                self.assert_manual_path(output, prompted=True)
                 if answer is None:
                     self.assertGreaterEqual(time.monotonic() - start, 15)
                 self.assert_no_shell_files(home)
 
     def assert_manual_path(self, output, *, prompted=False):
-        self.assertEqual(PROMPT.decode() in output, prompted, output)
+        self.assertEqual(R3_PROMPT.decode() in output, prompted, output)
         self.assertIn('~/.ww/bin/ww --version', output)
         self.assertIn('~/.ww/bin/ww boot', output)
         self.assertIn('add ~/.ww/bin to PATH', output)
@@ -358,6 +382,7 @@ class Preview(unittest.TestCase):
             target.write_bytes(b'# original settings\n')
             config.symlink_to(target)
             output = self.install_at_terminal(env, answer=b'y\n')
+            self.assert_path_prompt(output, config)
             self.assert_manual_path(output, prompted=True)
             self.assertIn('Could not configure PATH', output)
             self.assertTrue(config.is_symlink())
@@ -367,7 +392,7 @@ class Preview(unittest.TestCase):
         with self.path_fixture() as (home, env):
             env['PATH'] = str(home / '.ww/bin') + os.pathsep + env['PATH']
             output = self.install_at_terminal(env)
-            self.assertNotIn(PROMPT.decode(), output)
+            self.assertNotIn(R3_PROMPT.decode(), output)
             self.assert_no_shell_files(home)
 
     def test_verifier_refusal_precedes_discovery(self):

@@ -29,9 +29,11 @@ beyond the standard command grant.
 Use a fresh preview installation with Kubo running. The public
 [v0.2.0 release](first-host.md) needs the [local file walkthrough](#get-the-demo-cell).
 
-The R3 preview installer offers [PATH setup](../installation.md) in eligible
-terminals. At `Add Wetware to your shell PATH? [y/N]`, type `y` and press Enter.
-Wait for the installer to finish. Open a new terminal and run
+The R3 preview installer offers optional [OS PATH setup](../installation.md)
+in eligible terminals. It shows the startup file and proposed addition before
+asking `Add Wetware to your shell PATH? [Y/n]`. Press Enter or type `y` to
+accept, or `n` to decline. Wait for the installer to finish. Open a new terminal
+and run
 
 ```sh
 ww --version

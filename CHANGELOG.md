@@ -6,11 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-- Offer PATH setup by default in eligible interactive R3 installations.
-  The prompt defaults to No and closes after 15 seconds without input.
-  Set `WW_CONFIGURE_PATH=0` to skip it.
-  The installer can append to eligible existing Linux startup files
-  after consent ([#1028](https://github.com/wetware/ww/issues/1028)).
+- Offer optional OS PATH setup in eligible interactive R3 installations with a
+  default-Yes `[Y/n]` prompt. The prompt shows the exact destination file and
+  proposed addition; Enter accepts, while explicit refusal, EOF, interruption,
+  timeout and invalid responses leave shell files untouched.
+  `WW_CONFIGURE_PATH=0` skips the prompt. It never configures `WW_PATH`
+  ([#1028](https://github.com/wetware/ww/issues/1028)).
 
 - Keep pull request Rust caches restore-only while branch pushes and release
   qualification continue saving shared base-branch caches
