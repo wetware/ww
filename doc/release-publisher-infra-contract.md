@@ -67,9 +67,18 @@ artifact. Its image job still requires the exact tested digest.
 
 | Entry point | Checks and outputs |
 | --- | --- |
-| PRs and pushes to `master` or `staging` (`fast.yml`) | Repository artifacts and lockfiles, formatting, Clippy, Foundry, fuzz corpus, architecture map, offline release and installer controls, standalone standard library, selected native Rust tests, and a required Wasmtime P3 job. The `Test` job requires every fast check to succeed. |
+| PRs (`fast.yml`) and pushes (`fast-push.yml`) targeting `master`, `staging`, or `glia/first-command` | Repository artifacts and lockfiles, formatting, Clippy, Foundry, fuzz corpus, architecture map, offline release and installer controls, standalone standard library, selected native Rust tests, and a required Wasmtime P3 job. The `Test` job requires every fast check to succeed. |
 | Full dispatch (`rust.yml`) | Fast checks plus workspace build and Host tests with Kubo and Foundry, WASI P3 fixtures and guest cancellation, canonical FHS, packaged installation and boot, all five native producers, and source and artifact container boots. |
 | Master PRs (`changelog.yml`) | The existing `Require changelog entry` check runs independently. |
+
+GitHub Actions requires a literal queue mode. The PR workflow uses the default
+`single` queue so a newer revision can cancel the active run for the same PR.
+The push workflow keeps `queue: max` and holds the per-ref group shared with
+`rust.yml`, including integration pushes to `glia/first-command`. Both callers
+use the same jobs in `fast.yml`; direct PR runs retain required check names and
+reusable calls use isolated per-run groups. Push checks from the wrapper carry
+the reusable-caller `checks /` prefix (for example `checks / Test`), matching
+the master push wrapper; direct PR check names remain unchanged.
 
 #### Test selection
 
@@ -116,7 +125,7 @@ For official producer inputs, dispatch on `master` with that exact SHA and
 explicitly set `validation_only=false`. The admission job compares the event
 SHA with the requested SHA before checkout. It rejects tags, master rehearsals
 and image-producing requests on other branches. Master pushes can update
-Pages through `fast.yml`; master image updates require the official dispatch.
+Pages through `fast-push.yml`; master image updates require the official dispatch.
 
 The private tag selector requires exactly one successful `rust.yml` push or
 dispatch for the tagged SHA on master before it inspects jobs. Routine checks

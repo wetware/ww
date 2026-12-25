@@ -7,8 +7,9 @@ use glia_frontend::analysis::session::{Rejected, Session};
 use glia_frontend::types::BindingId;
 use glia_frontend::{parse_file, parse_phrase, Expression, Phrase};
 use glia_library::{
-    Dependency, Digest, DigestAlgorithm, Module, ResolveError, ResolvedGraph, Snapshot,
-    SnapshotError, SnapshotIdentity, SourceFile, SourceSite,
+    Dependency, Digest, DigestAlgorithm, EvidenceRecord, Module, ResolveError, ResolvedGraph,
+    Snapshot, SnapshotError, SnapshotIdentity, SourceFile, SourceId, SourceSite, SourceTable,
+    SourceTableError, SourceTableLimits,
 };
 
 fn file(path: &str, source: &str) -> SourceFile {
@@ -594,5 +595,299 @@ fn cache_and_evidence_fail_closed_across_generations_and_retirement() {
     assert_eq!(
         cached(&cache, &key_a, Some(&a), Some(&graph_b)),
         Err(CacheError::EvidenceMismatch)
+    );
+}
+
+fn table_limits() -> SourceTableLimits {
+    SourceTableLimits::new(32, 4096, 16384)
+}
+
+fn canonical_record(snapshot: &Snapshot, module: &str, path: &str) -> EvidenceRecord {
+    let evidence = snapshot.source(module, path).unwrap();
+    let record = evidence.to_record().unwrap();
+    assert!(record.verify_evidence(&evidence));
+    assert_eq!(
+        EvidenceRecord::decode_canonical(&record.encode_canonical().unwrap()).unwrap(),
+        record
+    );
+    record
+}
+
+#[test]
+fn snapshot_projection_and_source_table_preserve_generation_identity() {
+    let a = snapshot("root-a", "1");
+    let b = snapshot("root-b", "2");
+    let records_a = a.evidence_records(table_limits()).unwrap();
+    let records_b = b.evidence_records(table_limits()).unwrap();
+    assert_eq!(records_a.len(), 5);
+    assert_eq!(records_b.len(), 5);
+    let names: Vec<_> = records_a
+        .iter()
+        .map(|record| (record.module(), record.path()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("Consumer", "lib/consumer.glia"),
+            ("Core", "lib/core.glia"),
+            ("Leaf", "lib/leaf.glia"),
+            ("Prelude", "lib/prelude.glia"),
+            ("Sample", "lib/sample.glia"),
+        ]
+    );
+    let snapshot_order: Vec<_> = records_a.iter().map(|record| record.module()).collect();
+    assert_eq!(
+        snapshot_order,
+        ["Consumer", "Core", "Leaf", "Prelude", "Sample"]
+    );
+
+    let graph_a = resolve(&a);
+    let graph_records = graph_a.evidence_records(table_limits()).unwrap();
+    assert_eq!(graph_records.len(), 5);
+    let graph_order: Vec<_> = graph_a.modules().map(Module::name).collect();
+    let projected_modules: Vec<_> = graph_records.iter().map(|record| record.module()).collect();
+    assert_eq!(
+        graph_order,
+        ["Core", "Prelude", "Leaf", "Consumer", "Sample"]
+    );
+    assert_eq!(projected_modules, graph_order);
+    assert_ne!(snapshot_order, projected_modules);
+    for (module, record) in graph_a.modules().zip(&graph_records) {
+        assert_eq!(record.module(), module.name());
+        assert_eq!(record.identity(), a.identity());
+    }
+    for module in graph_a.modules() {
+        for record in module.evidence_records(table_limits()).unwrap() {
+            assert!(graph_records.contains(&record));
+        }
+    }
+
+    let record_a = canonical_record(&a, "Leaf", "lib/leaf.glia");
+    let record_b = canonical_record(&b, "Leaf", "lib/leaf.glia");
+    assert_ne!(record_a, record_b);
+    assert_ne!(record_a.identity(), record_b.identity());
+    assert_ne!(record_a.source(), record_b.source());
+
+    let table = SourceTable::new(
+        [(0, record_a.clone()), (1, record_b.clone())],
+        table_limits(),
+    )
+    .unwrap();
+    let a_id: SourceId = table.id(0).unwrap();
+    let b_id: SourceId = table.id(1).unwrap();
+    assert_eq!(a_id.get(), 0);
+    assert_eq!(b_id.get(), 1);
+    assert_eq!(table.get(a_id).unwrap().identity, a.identity());
+    assert_eq!(
+        table.get(a_id).unwrap().bytes,
+        b"let value = Prelude::identity 1\n"
+    );
+    assert_eq!(table.get(b_id).unwrap().identity, b.identity());
+    assert_eq!(
+        table.get(b_id).unwrap().bytes,
+        b"let value = Prelude::identity 2\n"
+    );
+    assert!(table.id(99).is_none());
+    assert!(table.get_slot(99).is_none());
+    // SourceId is consumer-local and absent from canonical bytes: the same
+    // evidence under another id encodes identically to the snapshot projection.
+    assert_eq!(
+        table.record(a_id).unwrap().encode_canonical().unwrap(),
+        a.source("Leaf", "lib/leaf.glia")
+            .unwrap()
+            .canonical_bytes()
+            .unwrap()
+    );
+    let remapped_table = SourceTable::new([(42, record_a.clone())], table_limits()).unwrap();
+    let remapped_id: SourceId = remapped_table.id(42).unwrap();
+    assert_eq!(
+        remapped_table
+            .record(remapped_id)
+            .unwrap()
+            .encode_canonical()
+            .unwrap(),
+        table.record(a_id).unwrap().encode_canonical().unwrap()
+    );
+
+    // A new generation table with only B evidence returns None for stale A IDs
+    // even when the raw numeric slot matches, and preserves B's exact snapshot
+    // identity.
+    let table_b = SourceTable::new([(0, record_b.clone())], table_limits()).unwrap();
+    let b_slot_id: SourceId = table_b.id(0).unwrap();
+    assert_eq!(b_slot_id.get(), 0);
+    assert_ne!(b_slot_id, a_id);
+    assert!(table_b.get(a_id).is_none());
+    assert!(table_b.record(a_id).is_none());
+    assert!(table_b.get(b_id).is_none());
+    assert_eq!(table_b.get(b_slot_id).unwrap().identity, b.identity());
+    assert_eq!(table_b.get_slot(0).unwrap().identity, b.identity());
+    assert_eq!(table.get(a_id).unwrap().identity, a.identity());
+    assert_eq!(table.get(b_id).unwrap().identity, b.identity());
+    let retained_a = canonical_record(&a, "Core", "lib/core.glia");
+    let retained_table = SourceTable::new([(0, retained_a.clone())], table_limits()).unwrap();
+    let retained_id: SourceId = retained_table.id(0).unwrap();
+    drop(a);
+    assert_eq!(
+        retained_table.get(retained_id).unwrap().identity,
+        &retained_a.origin().identity
+    );
+    assert_eq!(
+        retained_table.get(retained_id).unwrap().bytes,
+        b"let one = 1\n"
+    );
+    assert_eq!(table.get(b_id).unwrap().identity, b.identity());
+}
+
+#[test]
+fn source_table_duplicate_conflicts_are_deterministic_and_name_both_origins() {
+    let a = snapshot("root-a", "1");
+    let b = snapshot("root-b", "2");
+    let record_a = canonical_record(&a, "Leaf", "lib/leaf.glia");
+    let record_b = canonical_record(&b, "Leaf", "lib/leaf.glia");
+    let slot = 3;
+    let conflict = SourceTable::new(
+        [(slot, record_a.clone()), (slot, record_b.clone())],
+        table_limits(),
+    )
+    .unwrap_err();
+    assert!(matches!(conflict, SourceTableError::DuplicateId { slot: got, .. } if got == slot));
+    let message = conflict.to_string();
+    assert!(
+        message.contains("root-a") && message.contains("root-b"),
+        "{message}"
+    );
+    assert!(message.contains("lib/leaf.glia"), "{message}");
+    assert!(message.contains("sha256-v1"), "{message}");
+    assert_eq!(
+        SourceTable::new(
+            [(slot, record_b.clone()), (slot, record_a.clone())],
+            table_limits()
+        )
+        .unwrap_err(),
+        conflict
+    );
+    let identical = SourceTable::new(
+        [(slot, record_a.clone()), (slot, record_a.clone())],
+        table_limits(),
+    )
+    .unwrap_err();
+    assert!(matches!(identical, SourceTableError::DuplicateId { .. }));
+
+    let first = 1;
+    let second = 9;
+    let duplicate = SourceTable::new(
+        [(second, record_a.clone()), (first, record_a.clone())],
+        table_limits(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        duplicate,
+        SourceTableError::DuplicateEvidence {
+            first_slot: first,
+            second_slot: second,
+            origin: Box::new(record_a.origin()),
+        }
+    );
+    let message = duplicate.to_string();
+    assert!(
+        message.contains("root-a") && message.contains("lib/leaf.glia"),
+        "{message}"
+    );
+    assert!(message.contains("source ids 1 and 9"), "{message}");
+    assert_eq!(
+        SourceTable::new(
+            [(first, record_a.clone()), (second, record_a.clone())],
+            table_limits(),
+        )
+        .unwrap_err(),
+        duplicate
+    );
+}
+
+#[test]
+fn source_table_ids_are_table_scoped_across_generations() {
+    let a = snapshot("root-a", "1");
+    let b = snapshot("root-b", "2");
+    let record_a = canonical_record(&a, "Leaf", "lib/leaf.glia");
+    let record_b = canonical_record(&b, "Leaf", "lib/leaf.glia");
+    let table_a = SourceTable::new([(5, record_a)], table_limits()).unwrap();
+    let table_b = SourceTable::new([(5, record_b)], table_limits()).unwrap();
+    let id_a: SourceId = table_a.id(5).unwrap();
+    let id_b: SourceId = table_b.id(5).unwrap();
+    assert_eq!(id_a.get(), 5);
+    assert_eq!(id_b.get(), 5);
+    assert_ne!(id_a, id_b);
+    assert!(table_b.get(id_a).is_none());
+    assert!(table_b.record(id_a).is_none());
+    assert!(table_a.get(id_b).is_none());
+    assert!(table_a.record(id_b).is_none());
+    assert_eq!(table_a.get(id_a).unwrap().identity, a.identity());
+    assert_eq!(table_b.get(id_b).unwrap().identity, b.identity());
+    assert_eq!(table_b.get_slot(5).unwrap().identity, b.identity());
+    assert!(table_a.id(6).is_none());
+    assert!(table_a.get_slot(6).is_none());
+    let clone = table_a.clone();
+    assert_eq!(clone.id(5), Some(id_a));
+    assert_eq!(clone.id(5).unwrap(), id_a);
+    assert_eq!(clone.get(id_a).unwrap().identity, a.identity());
+    assert!(clone.get(id_b).is_none());
+}
+
+#[test]
+fn source_table_rejects_conflicting_revision_mapping_for_same_snapshot_module_path() {
+    let first = snapshot("root-conflict", "1");
+    let second = snapshot("root-conflict", "2");
+    let record_a = canonical_record(&first, "Leaf", "lib/leaf.glia");
+    let record_b = canonical_record(&second, "Leaf", "lib/leaf.glia");
+    assert_eq!(record_a.identity(), record_b.identity());
+    assert_eq!(record_a.module(), record_b.module());
+    assert_eq!(record_a.path(), record_b.path());
+    assert_ne!(record_a.digest(), record_b.digest());
+    assert_ne!(record_a.source(), record_b.source());
+    let limits = SourceTableLimits::new(
+        2,
+        record_a.source().len().max(record_b.source().len()),
+        record_a.source().len() + record_b.source().len(),
+    );
+    let slot_first = 4;
+    let slot_second = 11;
+    let conflict = SourceTable::new(
+        [
+            (slot_second, record_a.clone()),
+            (slot_first, record_b.clone()),
+        ],
+        limits,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        conflict,
+        SourceTableError::ConflictingRevision {
+            first_slot,
+            second_slot,
+            ..
+        } if first_slot == slot_first && second_slot == slot_second
+    ));
+    let message = conflict.to_string();
+    assert!(message.contains("conflicting revisions"), "{message}");
+    assert!(message.contains("root-conflict"), "{message}");
+    assert!(message.contains("lib/leaf.glia"), "{message}");
+    assert!(
+        message.contains(&record_a.origin().to_string()),
+        "{message}"
+    );
+    assert!(
+        message.contains(&record_b.origin().to_string()),
+        "{message}"
+    );
+    assert_eq!(
+        SourceTable::new(
+            [
+                (slot_first, record_b.clone()),
+                (slot_second, record_a.clone()),
+            ],
+            limits,
+        )
+        .unwrap_err(),
+        conflict
     );
 }
