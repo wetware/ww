@@ -6,8 +6,8 @@ publish = false
 
 [dependencies]
 glia-frontend = { path = "../frontend" }
+glia-geometry = { path = "../geometry" }
 unicode-segmentation = "=1.13.2"
-unicode-width = "=0.2.2"
 
 [dev-dependencies]
 serde_json = { workspace = true }
