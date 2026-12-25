@@ -35,28 +35,61 @@ A broken-capability exception is indistinguishable from an identical exception
 returned by a live server. The client must never use error text to infer
 process lifecycle, authorization or dispatch state.
 
-## Dispatch accounting
+## Dispatch accounting and user-facing lifecycle wording
 
 - The client invokes `spawn` directly. There is no preflight RPC on the
   successful compilation path.
 - When no spawn request was issued (absent capability, invalid input,
-  pre-send cancellation), cleanup remains `NotDispatched` and stage wording may
-  say `before driver`.
-- When a spawn request was issued but no `Process` was obtained (including a
-  broken capability, an RPC rejection, transport loss or interruption before
-  reply), cleanup is `Unconfirmed` and exit is unknown. The client cannot
-  establish whether a driver process started. Status wording says
-  `compilation failed without a confirmed driver process`; it never claims the
-  driver never started.
-- Once a `Process` is obtained, stage is `driver`. Successful compilation still
-  requires `cleanup Confirmed` and exit 0; confirmed failure retains its exit
-  code and diagnostics.
-- Lifecycle state comes only from capability presence and client dispatch
-  state, never from exception prose. Invoking an ErrorClient creates no
-  compiler process (verified by installed Host metrics for successful Cell
-  instantiations and accepted spawn admissions remaining unchanged).
+  pre-send cancellation), internal cleanup remains `NotDispatched` and the
+  user-facing failure retains:
+  `compilation failed before driver (exit unknown, cleanup NotDispatched): <reason>`.
+  The client knows no spawn was requested.
+- When a spawn request was issued but no `Process` reply was obtained
+  (broken capability, RPC rejection, transport loss or interruption before
+  reply), internal state is `stage = UNCONFIRMED_DRIVER`, `exit = None`,
+  `cleanup = Unconfirmed`. The client does not claim the driver never started.
+  User-facing output uses plain language and an uncertainty warning instead of
+  raw internal state names:
+  - Failed issuer prose: `Error: <sanitized diagnostic>` followed by
+    `Warning: The compiler process may still be running; cleanup could not be confirmed.`
+  - Transport loss: `Error: Lost connection while starting the compiler.`
+    followed by the same warning.
+  - Overloaded / unimplemented / unexpected local RPC class: fixed plain
+    phrases (`The compiler is busy.`, `The installed compiler does not support
+    source compilation.`, `An unexpected error occurred while starting the
+    compiler.`) followed by the same warning.
+- Pre-send failures (for example absent grant, invalid input or pre-send
+  cancellation) keep `NotDispatched` and emit no uncertainty warning. A
+  successful compilation emits no uncertainty warning and still requires
+  `cleanup Confirmed` and exit 0.
+- Once a `Process` is obtained, internal stage is `driver`. Successful
+  compilation still requires `cleanup Confirmed` and exit 0; confirmed failure
+  retains its exit code and diagnostics.
+- Internal lifecycle states (`NotDispatched`, `Unconfirmed`, `Confirmed`,
+  stage and exit) remain available to diagnostics and regression tests; they
+  are not inferred from exception prose. Transport/call-guard classes are
+  structured exceptions; Failed prose is opaque presentation text.
+- Invoking an ErrorClient creates no compiler process (verified by installed
+  Host metrics for successful Cell instantiations and accepted spawn
+  admissions remaining unchanged).
 - Cancellation, destination preservation, artifact integrity and independent
   execution authorization are unchanged.
+
+Representative rendered failures:
+
+```text
+Error: session lacks installed source grant: the installed generation lacks bin/glia/assembler.wasm
+Warning: The compiler process may still be running; cleanup could not be confirmed.
+```
+
+```text
+Error: Lost connection while starting the compiler.
+Warning: The compiler process may still be running; cleanup could not be confirmed.
+```
+
+```text
+Error: compilation failed before driver (exit unknown, cleanup NotDispatched): session lacks installed source grant
+```
 
 ## Presentation filtering
 
@@ -75,15 +108,21 @@ opaque display text. Before display the prose is sanitized and bounded:
 
 - Controls, newlines, carriage returns, tabs, NUL, U+2028/U+2029, bidi controls
   and BOM escape as ASCII (`\n`, `\r`, `\t`, `\0`, `\u{...}`) using the
-  existing Glia presentation/native escaping convention; printable Unicode is
-  preserved.
-- Output is one line capped at 256 bytes, truncated on a UTF-8 grapheme and
-  escape boundary with one ` [truncated]` marker; output allocation is bounded
-  rather than proportional to oversized prose.
+  neutral shared `glia-geometry` escaping primitives; printable Unicode is
+  preserved. No compiler diagnostic renderer dependency is introduced.
+- Output is one line capped at 1 KiB (1024 bytes) including at most one
+  ` [truncated]` marker, truncated on a complete UTF-8 grapheme and
+  whole-escape boundary. Input inspection is independently bounded to a 4 KiB
+  UTF-8 prefix without trimming or scanning the full input; a trailing cluster
+  cut by that inspection window is omitted rather than emitted partially, and
+  output allocation is bounded. An existing ` [truncated]` in retained prose
+  is not duplicated.
 - Absent, empty, whitespace-only or otherwise undisplayable prose falls back
   to the exact generic denial. Malformed or arbitrary prose is shown only as
   sanitized opaque display text; it is never authoritative admission, dispatch
-  or lifecycle evidence.
+  or lifecycle evidence. Invalid UTF-8 on the wire is converted by the pinned
+  RPC layer to its ASCII `<malformed utf-8 in error reason>` placeholder before
+  sanitization.
 
 Structured call-guard failures (`PermissionDenied`, `TargetRevoked`,
 `StaleEpoch`) and structured RPC classes (`Overloaded`, `Disconnected`,
