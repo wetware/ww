@@ -809,8 +809,17 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
     }
     .print(args.json)?;
     if args.bootstrap_channel.is_some() && !args.check && !args.json {
-        if let Err(e) = offer_path(&home) {
-            eprintln!("Could not configure PATH: {e}. Run ~/.ww/bin/ww directly.");
+        match offer_path(&home) {
+            Ok(true) => {}
+            result => {
+                if let Err(e) = result {
+                    eprintln!("Could not configure PATH: {e}");
+                }
+                eprintln!(
+                    "Run ~/.ww/bin/ww --version and ~/.ww/bin/ww boot.\n\
+                     To use ww by name, add ~/.ww/bin to PATH in your shell configuration."
+                );
+            }
         }
     }
     Ok(())
@@ -820,7 +829,7 @@ const PATH_LINE: &str = "case \":$PATH:\" in *\":$HOME/.ww/bin:\"*) ;; *) export
 
 // Keep the startup file's inode, permissions and existing bytes. Check the
 // append descriptor against the regular, user-owned file opened without links.
-fn append_zsh_path(path: &Path) -> Result<()> {
+fn append_startup_path(path: &Path) -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -879,8 +888,8 @@ fn existing_zsh_path_is_appended_once() {
     let path = dir.path().join(".zshrc");
     std::fs::write(&path, "# personal settings").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-    append_zsh_path(&path).unwrap();
-    append_zsh_path(&path).unwrap();
+    append_startup_path(&path).unwrap();
+    append_startup_path(&path).unwrap();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         format!("# personal settings\n{PATH_LINE}")
@@ -898,38 +907,40 @@ fn unsafe_zsh_files_are_preserved() {
     std::fs::write(&path, "unchanged").unwrap();
     for mode in [0o666, 0o400, 0o4600] {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        assert!(append_zsh_path(&path).is_err());
+        assert!(append_startup_path(&path).is_err());
     }
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     symlink(&path, &link).unwrap();
-    assert!(append_zsh_path(&link).is_err());
+    assert!(append_startup_path(&link).is_err());
     std::fs::hard_link(&path, dir.path().join("hard")).unwrap();
-    assert!(append_zsh_path(&path).is_err());
+    assert!(append_startup_path(&path).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "unchanged");
 }
 
-fn offer_path(home: &Path) -> Result<()> {
+fn offer_path(home: &Path) -> Result<bool> {
     use std::{
         env,
         io::{IsTerminal, Read, Write},
-        os::fd::AsRawFd,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     };
-    if env::var("WW_CONFIGURE_PATH").as_deref() != Ok("1")
+    if env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == home.join(".ww/bin"))
+    {
+        return Ok(true);
+    }
+    if env::var("WW_CONFIGURE_PATH").as_deref() == Ok("0")
         || ["CI", "NONINTERACTIVE", "WW_NONINTERACTIVE"]
             .iter()
             .any(|k| env::var_os(k).is_some())
         || !std::io::stdout().is_terminal()
         || !std::io::stderr().is_terminal()
         || env::var("TERM").map_or(true, |v| v == "dumb" || v.is_empty())
-        || env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .any(|p| p == home.join(".ww/bin"))
     {
-        return Ok(());
+        return Ok(false);
     }
     let file = match env::var("SHELL").as_deref() {
         Ok("/bin/zsh") if env::var_os("ZDOTDIR").is_none() => ".zshrc",
         Ok("/bin/bash") if cfg!(target_os = "linux") => ".bashrc",
-        _ => return Ok(()),
+        _ => return Ok(false),
     };
     let path = home.join(file);
     ensure!(
@@ -940,19 +951,19 @@ fn offer_path(home: &Path) -> Result<()> {
     );
     durable::directory(home)?;
     let existing = durable::exists(&path)?;
-    ensure!(
-        !existing || (cfg!(target_os = "macos") && file == ".zshrc"),
-        "preserved existing {file}"
-    );
     let mut tty = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NONBLOCK)
         .open("/dev/tty")?;
     let fd = tty.as_raw_fd();
+    if fd as usize >= libc::FD_SETSIZE {
+        return Ok(false);
+    }
     // Check the foreground pipeline against the shell that started install.sh.
     let caller = env::var("WW_INSTALL_CALLER")?.parse::<libc::pid_t>()?;
     if caller <= 1 {
-        return Ok(());
+        return Ok(false);
     }
     // SAFETY: the live terminal owns fd throughout these calls.
     if unsafe {
@@ -960,34 +971,117 @@ fn offer_path(home: &Path) -> Result<()> {
             || libc::getpgid(caller) == libc::getpgrp()
             || libc::getsid(caller) != libc::getsid(0)
     } {
-        return Ok(());
+        return Ok(false);
     }
     write!(
         tty,
-        "Startup file  ~/{file}\nAdd Wetware to your shell PATH? [y/N] "
+        "Startup file: {}\nProposed modification:\n{}Add Wetware to your shell PATH? [Y/n] ",
+        path.display(),
+        PATH_LINE
     )?;
-    let mut poll = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
+    // Darwin poll can report POLLNVAL for /dev/tty. Use select to wait for
+    // input, and keep the read nonblocking in case readiness changes.
+    let mut timeout = libc::timeval {
+        tv_sec: 15,
+        tv_usec: 0,
     };
-    // SAFETY: poll points to a single live descriptor.
-    if unsafe { libc::poll(&mut poll, 1, 15_000) } <= 0 {
+    // SAFETY: fd is within the set bounds and the descriptor stays open.
+    let ready = unsafe {
+        let mut readable: libc::fd_set = std::mem::zeroed();
+        libc::FD_SET(fd, &mut readable);
+        libc::select(
+            fd + 1,
+            &mut readable,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut timeout,
+        )
+    };
+    if ready <= 0 {
         writeln!(tty)?;
-        return Ok(());
+        return Ok(false);
     }
     let mut answer = [0; 256];
-    let count = tty.read(&mut answer)?;
-    let answer = std::str::from_utf8(&answer[..count])?.trim();
-    if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
-        if existing {
-            append_zsh_path(&path)?;
-        } else {
-            create_private_file(&path, PATH_LINE.as_bytes())?;
-        }
-        writeln!(tty, "Open a new terminal to use ww by name.")?;
+    let read = tty.read(&mut answer);
+    if !path_consent(read, &answer) {
+        return Ok(false);
     }
-    Ok(())
+    if existing {
+        append_startup_path(&path)?;
+    } else {
+        create_private_file(&path, PATH_LINE.as_bytes())?;
+    }
+    writeln!(tty, "Open a new terminal to use ww by name.")?;
+    Ok(true)
+}
+
+/// Return true only for a completed input line selecting Enter or y/yes.
+/// Unterminated input, empty reads (EOF) and read errors decline even though
+/// Enter is the default.
+fn path_consent(result: std::io::Result<usize>, buffer: &[u8]) -> bool {
+    let Ok(count) = result else {
+        return false;
+    };
+    if count == 0 || count > buffer.len() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&buffer[..count]) else {
+        return false;
+    };
+    let Some(line) = text.strip_suffix('\n') else {
+        return false;
+    };
+    let answer = line.strip_suffix('\r').unwrap_or(line);
+    answer.is_empty() || answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+}
+
+#[test]
+fn path_consent_requires_completed_line_and_rejects_unsafe_inputs() {
+    for accepted in [&b"\n"[..], b"\r\n", b"y\n", b"Y\r\n", b"yes\n", b"YES\r\n"] {
+        assert!(
+            path_consent(Ok(accepted.len()), accepted),
+            "accepted {accepted:?}"
+        );
+    }
+    for rejected in [
+        &b""[..],
+        b"y",
+        b"yes",
+        b"YES",
+        b"y\r",
+        b"yes\r",
+        b"ye\n",
+        b"ye",
+        b"n\n",
+        b"no\n",
+        b"maybe\n",
+        b" \n",
+        b"\n\n",
+        b"\n\nn\n",
+        b"\xff\n",
+    ] {
+        assert!(
+            !path_consent(Ok(rejected.len()), rejected),
+            "rejected {rejected:?}"
+        );
+    }
+    assert!(!path_consent(Ok(0), b""));
+    assert!(!path_consent(Ok(0), b"\n"));
+    assert!(!path_consent(Ok(0), b"y\n"));
+    assert!(!path_consent(Ok(0), b"yes\n"));
+    assert!(!path_consent(Ok(2), b"y"));
+    for kind in [
+        std::io::ErrorKind::Interrupted,
+        std::io::ErrorKind::UnexpectedEof,
+    ] {
+        for buffer in [&b"yes\n"[..], b"\n", b"y"] {
+            let error = std::io::Error::new(kind, "read failed");
+            assert!(
+                !path_consent(Err(error), buffer),
+                "read error accepted {buffer:?}"
+            );
+        }
+    }
 }
 
 fn installation_release(
