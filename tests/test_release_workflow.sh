@@ -283,8 +283,28 @@ def step_env(step, key):
 
 P3_EVENT_COND = "github.event_name != 'workflow_dispatch'"
 P3_FULL_COND = "github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')"
-P3_SAVE_IF = "${{ github.event_name != 'pull_request' && matrix.shard == 'host' }}"
-P3_SHARDS = ['fixtures', 'host', 'topic-confinement']
+P3_CACHE_SAVE_IF = "${{ github.event_name != 'pull_request' }}"
+P3_PARALLEL_SHARDS = ['fixtures', 'host', 'topic-confinement']
+P3_ALL_SHARDS = P3_PARALLEL_SHARDS + ['serial']
+P3_MATRIX_EXPR = """${{ fromJSON(github.event_name == 'pull_request' && '["fixtures","host","topic-confinement"]' || ((github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/staging')) || github.event_name == 'workflow_dispatch') && '["serial"]' || '["invalid"]') }}"""
+
+def p3_matrix_any(*shards):
+    return "(" + " || ".join(f"matrix.shard == '{shard}'" for shard in shards) + ")"
+
+def p3_matrix_for(event_name, ref):
+    if event_name == 'pull_request':
+        return list(P3_PARALLEL_SHARDS)
+    if event_name == 'push' and ref in ('refs/heads/master', 'refs/heads/staging'):
+        return ['serial']
+    if event_name == 'workflow_dispatch':
+        return ['serial']
+    return ['invalid']
+
+def p3_cache_writers(event_name, ref):
+    # Cache step has if: event != workflow_dispatch and save-if event != pull_request.
+    if event_name in ('pull_request', 'workflow_dispatch'):
+        return []
+    return [s for s in p3_matrix_for(event_name, ref) if s in P3_ALL_SHARDS and s != 'invalid']
 
 def p3_step_kind(step):
     first = step.splitlines()[0]
@@ -312,6 +332,13 @@ def p3_inventory_step_outcomes(shard, full):
         expected |= {'p3_topic'}
         if full:
             expected |= {'p3_recursive', 'p3_kubo_setup', 'p3_cid', 'p3_recipient', 'p3_outbound'}
+    elif shard == 'serial':
+        expected |= {'p3_native', 'p3_guest_rpc', 'p3_runtime', 'p3_interface', 'p3_topic'}
+        if full:
+            expected |= {
+                'p3_recursive', 'p3_kubo_setup', 'p3_runtime_kubo', 'p3_owner',
+                'p3_composer', 'p3_cid', 'p3_recipient', 'p3_outbound',
+            }
     else:
         raise AssertionError('unknown P3 shard: ' + shard)
     return expected
@@ -323,6 +350,10 @@ P3_TEST_IDS = {
 }
 
 P3_REQUIRED_MARKERS = {
+    'Validate fast-p3 matrix and event': [
+        'case "$P3_SHARD" in', 'fixtures|host|topic-confinement)', 'serial)',
+        'unknown P3 matrix shard or event combination', 'P3_SHARD', 'P3_EVENT', 'P3_REF',
+    ],
     'Run native P3 fixture': ['make test-p3-fixture'],
     'Run guest RPC session cancellation': ['make test-guest-session-cancel'],
     'Test Runtime wire contract and pipelined execution': [
@@ -416,40 +447,63 @@ P3_REQUIRED_MARKERS = {
         'WW_USE_PREBUILT_AUTHORITY_PROBE: "1"',
     ],
     'Verify P3 shard inventory': [
-        'known=(', 'expected=(', 'P3_STEPS', 'P3_SHARD', 'P3_FULL',
+        'known=(', 'expected=(', 'P3_STEPS', 'P3_SHARD', 'P3_FULL', 'serial)',
+        'expected+=(p3_native p3_guest_rpc p3_runtime p3_interface p3_topic)',
+        'expected+=(p3_recursive p3_kubo_setup p3_runtime_kubo p3_owner p3_composer p3_cid p3_recipient p3_outbound)',
+        'unexpected step id',
     ],
 }
 
 def validate_p3_matrix(text):
-    """Validate fast-p3 matrix shape, exact step inventory and cluster isolation."""
+    """Validate fast-p3 dynamic matrix, exact step inventory, serial/PR/release paths."""
     fast_jobs = jobs_of(text)
     body = fast_jobs['fast-p3']
     require('    name: WASI P3 component tests (${{ matrix.shard }})\n' in body,
             'fast-p3 must keep its job identity and expose the shard name')
-    require('    strategy:\n      fail-fast: false\n      matrix:\n        shard: [fixtures, host, topic-confinement]\n' in body,
-            'fast-p3 matrix must contain exactly fixtures, host and topic-confinement with fail-fast false')
+    require(f'    strategy:\n      fail-fast: false\n      matrix:\n        shard: {P3_MATRIX_EXPR}\n' in body,
+            'fast-p3 matrix must select parallel PR shards, serial pushes and serial dispatch, with invalid fallback')
     require(not re.search(r'^    if:', body, re.M), 'fast-p3 matrix job must not be conditionally skipped')
     require(not re.search(r'^\s+continue-on-error:', body, re.M),
             'P3 shard failures must not be masked with continue-on-error')
+    require(p3_matrix_for('pull_request', 'refs/pull/1/merge') == ['fixtures', 'host', 'topic-confinement'],
+            'pull_request matrix mapping changed')
+    require(p3_matrix_for('push', 'refs/heads/master') == ['serial'],
+            'master push matrix mapping changed')
+    require(p3_matrix_for('push', 'refs/heads/staging') == ['serial'],
+            'staging push matrix mapping changed')
+    require(p3_matrix_for('workflow_dispatch', 'refs/heads/master') == ['serial'],
+            'workflow_dispatch matrix mapping changed')
+    require(p3_matrix_for('push', 'refs/heads/other') == ['invalid'] and
+            p3_matrix_for('schedule', 'refs/heads/master') == ['invalid'],
+            'unexpected event/ref must select invalid fail-closed shard')
+    require(p3_cache_writers('pull_request', 'refs/pull/1/merge') == [],
+            'PR shards must never save caches')
+    require(p3_cache_writers('push', 'refs/heads/master') == ['serial'],
+            'master push must have exactly the serial cache writer')
+    require(p3_cache_writers('push', 'refs/heads/staging') == ['serial'],
+            'staging push must have exactly the serial cache writer')
+    require(p3_cache_writers('workflow_dispatch', 'refs/heads/master') == [],
+            'workflow_dispatch must not save caches')
 
     specs = [
+        ('Validate fast-p3 matrix and event', None, '${{ always() }}', None),
         ('actions/checkout', None, P3_EVENT_COND, None),
         ('setup-wasi-p3', None, P3_EVENT_COND, None),
         ('rust-cache', None, P3_EVENT_COND, None),
         ('Initialize optional native CID inputs', None, P3_EVENT_COND, 'p3_preflight'),
-        ('Run native P3 fixture', {'fixtures'}, f"{P3_EVENT_COND} && matrix.shard == 'fixtures'", 'p3_native'),
-        ('Run guest RPC session cancellation', {'fixtures'}, f"{P3_EVENT_COND} && matrix.shard == 'fixtures'", 'p3_guest_rpc'),
-        ('Test Runtime wire contract and pipelined execution', {'host'}, f"{P3_EVENT_COND} && matrix.shard == 'host'", 'p3_runtime'),
-        ('Test recursive attenuation through real Wasm', {'topic-confinement'}, f"({P3_FULL_COND}) && matrix.shard == 'topic-confinement'", 'p3_recursive'),
-        ('Test interface generations, scoped TCP and ordinary dialing', {'host'}, f"{P3_EVENT_COND} && matrix.shard == 'host'", 'p3_interface'),
-        ('Test production and experimental Topic bindings and ordinary Cells', {'topic-confinement'}, f"{P3_EVENT_COND} && matrix.shard == 'topic-confinement'", 'p3_topic'),
-        ('setup-kubo', {'host', 'topic-confinement'}, f"({P3_FULL_COND}) && (matrix.shard == 'host' || matrix.shard == 'topic-confinement')", 'p3_kubo_setup'),
-        ('Test Runtime against isolated Kubo peers', {'host'}, f"({P3_FULL_COND}) && matrix.shard == 'host'", 'p3_runtime_kubo'),
-        ('Test owner admission and native CLI grants through stock PID0', {'host'}, f"({P3_FULL_COND}) && matrix.shard == 'host'", 'p3_owner'),
-        ('Test Composer whiteout admission and retention', {'host'}, f"({P3_FULL_COND}) && matrix.shard == 'host'", 'p3_composer'),
-        ('Test guest CID reads and cache retention with isolated Kubo', {'topic-confinement'}, f"({P3_FULL_COND}) && matrix.shard == 'topic-confinement'", 'p3_cid'),
-        ('Test recipient revocation through real Wasm', {'topic-confinement'}, f"({P3_FULL_COND}) && matrix.shard == 'topic-confinement'", 'p3_recipient'),
-        ('Test outbound HTTP streaming through real Wasm', {'topic-confinement'}, f"({P3_FULL_COND}) && matrix.shard == 'topic-confinement'", 'p3_outbound'),
+        ('Run native P3 fixture', {'fixtures', 'serial'}, f"{P3_EVENT_COND} && {p3_matrix_any('fixtures', 'serial')}", 'p3_native'),
+        ('Run guest RPC session cancellation', {'fixtures', 'serial'}, f"{P3_EVENT_COND} && {p3_matrix_any('fixtures', 'serial')}", 'p3_guest_rpc'),
+        ('Test Runtime wire contract and pipelined execution', {'host', 'serial'}, f"{P3_EVENT_COND} && {p3_matrix_any('host', 'serial')}", 'p3_runtime'),
+        ('Test recursive attenuation through real Wasm', {'topic-confinement', 'serial'}, f"({P3_FULL_COND}) && {p3_matrix_any('topic-confinement', 'serial')}", 'p3_recursive'),
+        ('Test interface generations, scoped TCP and ordinary dialing', {'host', 'serial'}, f"{P3_EVENT_COND} && {p3_matrix_any('host', 'serial')}", 'p3_interface'),
+        ('Test production and experimental Topic bindings and ordinary Cells', {'topic-confinement', 'serial'}, f"{P3_EVENT_COND} && {p3_matrix_any('topic-confinement', 'serial')}", 'p3_topic'),
+        ('setup-kubo', {'host', 'topic-confinement', 'serial'}, f"({P3_FULL_COND}) && {p3_matrix_any('host', 'topic-confinement', 'serial')}", 'p3_kubo_setup'),
+        ('Test Runtime against isolated Kubo peers', {'host', 'serial'}, f"({P3_FULL_COND}) && {p3_matrix_any('host', 'serial')}", 'p3_runtime_kubo'),
+        ('Test owner admission and native CLI grants through stock PID0', {'host', 'serial'}, f"({P3_FULL_COND}) && {p3_matrix_any('host', 'serial')}", 'p3_owner'),
+        ('Test Composer whiteout admission and retention', {'host', 'serial'}, f"({P3_FULL_COND}) && {p3_matrix_any('host', 'serial')}", 'p3_composer'),
+        ('Test guest CID reads and cache retention with isolated Kubo', {'topic-confinement', 'serial'}, f"({P3_FULL_COND}) && {p3_matrix_any('topic-confinement', 'serial')}", 'p3_cid'),
+        ('Test recipient revocation through real Wasm', {'topic-confinement', 'serial'}, f"({P3_FULL_COND}) && {p3_matrix_any('topic-confinement', 'serial')}", 'p3_recipient'),
+        ('Test outbound HTTP streaming through real Wasm', {'topic-confinement', 'serial'}, f"({P3_FULL_COND}) && {p3_matrix_any('topic-confinement', 'serial')}", 'p3_outbound'),
         ('Verify P3 shard inventory', None, P3_EVENT_COND, None),
     ]
     steps = re.split(r'^    - ', body, flags=re.M)[1:]
@@ -467,15 +521,22 @@ def validate_p3_matrix(text):
                 f'incorrect fast-p3 step id for {kind}: {ids}')
         if shards is not None:
             require("matrix.shard ==" in condition, f'missing shard predicate for {kind}')
-            for shard in P3_SHARDS:
+            for shard in P3_ALL_SHARDS:
                 mentioned = f"matrix.shard == '{shard}'" in condition
                 require(mentioned == (shard in shards),
                         f'{kind} shard membership mismatch for {shard}')
+            require('serial' in shards,
+                    f'step {kind} must run on the serial push producer')
     require('actions/upload-artifact' not in body and 'actions/download-artifact' not in body,
             'P3 shards must not introduce an artifact pipeline')
     require('      P3_TARGET_DIR: ${{ github.workspace }}/target/p3\n' in body and
             '      P3_SESSION_TARGET_DIR: ${{ github.workspace }}/target/p3\n' in body,
             'P3 guest outputs must stay under the shared workspace target cache')
+    validation = by_kind['Validate fast-p3 matrix and event']
+    require(validation.startswith('name: Validate fast-p3 matrix and event\n'), 'validation step renamed')
+    require(step_env(validation, 'P3_SHARD') == '${{ matrix.shard }}', 'validation shard binding missing')
+    require(step_env(validation, 'P3_EVENT') == '${{ github.event_name }}', 'validation event binding missing')
+    require(step_env(validation, 'P3_REF') == '${{ github.ref }}', 'validation ref binding missing')
     cache_step = by_kind['rust-cache']
     require(cache_step.startswith('uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 '),
             'P3 Rust cache pin changed')
@@ -488,8 +549,8 @@ def validate_p3_matrix(text):
         else:
             break
     with_block = '\n'.join(with_lines)
-    require(with_block == f'        key: fast-p3\n        save-if: {P3_SAVE_IF}',
-            'P3 cache must keep key fast-p3 and use the single host push producer')
+    require(with_block == f'        key: fast-p3\n        save-if: {P3_CACHE_SAVE_IF}',
+            'P3 cache must keep key fast-p3 and the single serial push writer policy')
     require('shared-key' not in cache_step and 'prefix-key' not in cache_step and
             'add-job-id-key' not in cache_step,
             'P3 cache must keep its existing job-id key')
@@ -499,6 +560,8 @@ def validate_p3_matrix(text):
     require(step_env(inventory, 'P3_STEPS') == '${{ toJSON(steps) }}', 'inventory steps binding missing')
 
     index = {kind: i for i, kind in enumerate(kinds)}
+    require(index['Validate fast-p3 matrix and event'] == 0,
+            'matrix/event validation must be the first fast-p3 step')
     confinement = [
         'Test recursive attenuation through real Wasm',
         'Test guest CID reads and cache retention with isolated Kubo',
@@ -519,9 +582,6 @@ def validate_p3_matrix(text):
             'authority probe must be built before confinement tests')
     require(step_env(by_kind[confinement[1]], 'WW_TEST_REQUIRE_KUBO') == '"1"',
             'guest CID shard must require isolated Kubo')
-    # Host-shard dependency ordering: Runtime builds shared test binaries,
-    # Owner builds std/kernel/bin/main.wasm consumed by Composer, and Kubo is
-    # installed before every Kubo-requiring step.
     runtime_kind = 'Test Runtime wire contract and pipelined execution'
     interface_kind = 'Test interface generations, scoped TCP and ordinary dialing'
     owner_kind = 'Test owner admission and native CLI grants through stock PID0'
@@ -610,7 +670,6 @@ require(not fuzz_lockfile_check(fast_jobs['fuzz-corpus'].replace('--locked --for
 # Pull request runs restore base-branch Rust caches but must not save
 # PR-scoped caches. Push and dispatch callers keep save-if true.
 cache_policy = "${{ github.event_name != 'pull_request' }}"
-p3_cache_policy = "${{ github.event_name != 'pull_request' && matrix.shard == 'host' }}"
 expected_rust_caches = {
     'fuzz-corpus': '      with:\n        key: fuzz-corpus\n'
                    '        workspaces: fuzz -> target\n'
@@ -622,7 +681,7 @@ expected_rust_caches = {
                    '          std/status -> target\n'
                    f'        save-if: {cache_policy}\n',
     'fast-rust': f'      with:\n        key: fast-rust\n        save-if: {cache_policy}\n',
-    'fast-p3': f'      with:\n        key: fast-p3\n        save-if: {p3_cache_policy}\n',
+    'fast-p3': f'      with:\n        key: fast-p3\n        save-if: {cache_policy}\n',
 }
 for job, expected in expected_rust_caches.items():
     steps = re.split(r'^    - ', fast_jobs[job], flags=re.M)[1:]
@@ -637,10 +696,8 @@ for job, expected in expected_rust_caches.items():
                 'Clippy must keep the default GITHUB_JOB-based Rust cache key')
 require(fast.count('uses: Swatinem/rust-cache@') == len(expected_rust_caches),
         'unexpected Rust cache invocation in Fast CI')
-require(fast.count(f'save-if: {cache_policy}') == len(expected_rust_caches) - 1,
-        'non-P3 Rust caches must keep restore-only PR policy')
-require(fast.count(f'save-if: {p3_cache_policy}') == 1,
-        'fast-p3 must have exactly one host-only push cache producer')
+require(fast.count(f'save-if: {cache_policy}') == len(expected_rust_caches),
+        'all Rust caches must keep restore-only PR policy')
 require(fast.count('save-if:') == len(expected_rust_caches),
         'each Fast Rust cache must have one save-if policy')
 require('save-if:' not in text, 'release workflow Rust cache behavior must remain unchanged')
@@ -648,16 +705,14 @@ def save_enabled(event_name):
     match = re.fullmatch(r"\$\{\{\s*github\.event_name != '([^']+)'\s*\}\}", cache_policy)
     require(match is not None, 'save-if must compare github.event_name')
     return event_name != match.group(1)
-p3_save_match = re.fullmatch(
-    r"\$\{\{\s*github\.event_name != 'pull_request'\s*&&\s*matrix\.shard == 'host'\s*\}\}",
-    p3_cache_policy)
-require(p3_save_match is not None, 'fast-p3 save-if must gate PR and host shard')
-def p3_save_enabled(event_name, shard):
-    return event_name != 'pull_request' and shard == 'host'
-for event_name in ('pull_request', 'push', 'workflow_dispatch'):
-    for shard in P3_SHARDS:
-        require(p3_save_enabled(event_name, shard) == (event_name != 'pull_request' and shard == 'host'),
-                f'incorrect fast-p3 cache save policy for {event_name}/{shard}')
+require(p3_cache_writers('pull_request', 'refs/pull/1/merge') == [],
+        'PR shards must keep restore-only cache policy')
+require(p3_cache_writers('push', 'refs/heads/master') == ['serial'],
+        'master push must be served by the single serial cache writer')
+require(p3_cache_writers('push', 'refs/heads/staging') == ['serial'],
+        'staging push must be served by the single serial cache writer')
+require(p3_cache_writers('workflow_dispatch', 'refs/heads/master') == [],
+        'release dispatch must not save P3 caches')
 # Reusable workflow calls inherit their caller's event context: fast-push
 # supplies push; rust.yml release qualification supplies workflow_dispatch.
 require(events(push) == {'push'} and 'uses: ./.github/workflows/fast.yml' in push,
@@ -682,17 +737,25 @@ require(test_step.startswith('name: Run standalone standard-library tests\n'), '
 
 verify_needs(fast_jobs, 'fast-p3', 'lockfiles')
 # The dispatch caller executes both suites in the required WASM producer.
-# On PRs and pushes fast-p3 runs three dependency-cluster matrix shards; the
-# Test gate waits for the aggregate matrix result.
+# Direct PRs run three dependency-cluster shards; base pushes run one serial
+# producer; release dispatch is a validated no-op. Test waits for the aggregate.
 p3_commands = ['make test-p3-fixture', 'make test-guest-session-cancel']
 p3_steps = re.split(r'^    - ', fast_jobs['fast-p3'], flags=re.M)[1:]
 p3_by_kind = validate_p3_matrix(fast)
 
-# Matrix shape, shard inventory and cache-producer negative controls.
+# Matrix shape, shard/serial inventory, cache-writer and release-path controls.
 p3_mutations = [
     ('missing-shard', fast.replace(
-        '        shard: [fixtures, host, topic-confinement]',
-        '        shard: [fixtures, host]')),
+        '["fixtures","host","topic-confinement"]', '["fixtures","host"]', 1)),
+    ('shard-omission', fast.replace(
+        "      id: p3_native\n      if: github.event_name != 'workflow_dispatch' && (matrix.shard == 'fixtures' || matrix.shard == 'serial')\n",
+        "      id: p3_native\n      if: github.event_name != 'workflow_dispatch' && matrix.shard == 'fixtures'\n", 1)),
+    ('serial-omission', fast.replace(
+        "      id: p3_owner\n      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && (matrix.shard == 'host' || matrix.shard == 'serial')\n",
+        "      id: p3_owner\n      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && matrix.shard == 'host'\n", 1)),
+    ('serial-inventory-omission', fast.replace(
+        'expected+=(p3_recursive p3_kubo_setup p3_runtime_kubo p3_owner p3_composer p3_cid p3_recipient p3_outbound)',
+        'expected+=(p3_recursive p3_kubo_setup p3_runtime_kubo p3_composer p3_cid p3_recipient p3_outbound)', 1)),
     ('failed-shard-masked', fast.replace(
         '    - name: Run native P3 fixture\n',
         '    - name: Run native P3 fixture\n      continue-on-error: true\n', 1)),
@@ -705,11 +768,25 @@ p3_mutations = [
         '    - name: Verify P3 shard inventory\n',
         '    - name: Renamed P3 inventory\n', 1)),
     ('wrong-shard', fast.replace(
-        "      id: p3_recipient\n      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && matrix.shard == 'topic-confinement'\n",
-        "      id: p3_recipient\n      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && matrix.shard == 'host'\n", 1)),
-    ('multi-producer-cache', fast.replace(
-        "save-if: ${{ github.event_name != 'pull_request' && matrix.shard == 'host' }}",
-        "save-if: ${{ github.event_name != 'pull_request' }}", 1)),
+        "      id: p3_recipient\n      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && (matrix.shard == 'topic-confinement' || matrix.shard == 'serial')\n",
+        "      id: p3_recipient\n      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && (matrix.shard == 'host' || matrix.shard == 'serial')\n", 1)),
+    ('incorrect-cache-writer-pr-save', fast.replace(
+        "      with:\n        key: fast-p3\n        save-if: ${{ github.event_name != 'pull_request' }}\n",
+        "      with:\n        key: fast-p3\n        save-if: ${{ true }}\n", 1)),
+    ('incorrect-cache-writer-host-only', fast.replace(
+        "      with:\n        key: fast-p3\n        save-if: ${{ github.event_name != 'pull_request' }}\n",
+        "      with:\n        key: fast-p3\n        save-if: ${{ github.event_name != 'pull_request' && matrix.shard == 'host' }}\n", 1)),
+    ('incorrect-cache-writer-key', fast.replace(
+        "      with:\n        key: fast-p3\n", "      with:\n        key: fast-p3-alternate\n", 1)),
+    ('release-path-cache-dispatch', fast.replace(
+        "    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n      if: github.event_name != 'workflow_dispatch'\n      with:\n        key: fast-p3\n",
+        "    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n      if: true\n      with:\n        key: fast-p3\n", 1)),
+    ('release-path-fixture-dispatch', fast.replace(
+        "      id: p3_native\n      if: github.event_name != 'workflow_dispatch' && (matrix.shard == 'fixtures' || matrix.shard == 'serial')\n",
+        "      id: p3_native\n      if: (matrix.shard == 'fixtures' || matrix.shard == 'serial')\n", 1)),
+    ('release-path-dispatch-matrix', fast.replace(
+        P3_MATRIX_EXPR,
+        P3_MATRIX_EXPR.replace(" || github.event_name == 'workflow_dispatch'", '', 1), 1)),
     ('artifact-pipeline', fast.replace(
         '    - name: Verify P3 shard inventory\n',
         '    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n    - name: Verify P3 shard inventory\n', 1)),
@@ -724,7 +801,43 @@ for label, mutated in p3_mutations:
     except AssertionError:
         continue
     raise AssertionError('fast-p3 guard accepted mutation: ' + label)
-print('PASS: fast-p3 matrix contract and %d structural negative controls' % len(p3_mutations))
+print('PASS: fast-p3 dynamic matrix contract and %d structural negative controls' % len(p3_mutations))
+
+# Runtime matrix/event validation guard.
+validation_script = run_block(p3_by_kind['Validate fast-p3 matrix and event'])
+def validation_ok(shard, event_name, ref):
+    return run_script(validation_script, P3_SHARD=shard, P3_EVENT=event_name, P3_REF=ref)
+
+validation_cases = 0
+for shard in P3_PARALLEL_SHARDS:
+    require(validation_ok(shard, 'pull_request', 'refs/pull/1317/merge'),
+            'validation rejected PR shard ' + shard)
+    validation_cases += 1
+for event_name, ref in [
+    ('push', 'refs/heads/master'), ('push', 'refs/heads/staging'),
+    ('workflow_dispatch', 'refs/heads/master'),
+    ('workflow_dispatch', 'refs/heads/release-qualification'),
+]:
+    require(validation_ok('serial', event_name, ref),
+            f'validation rejected serial producer for {event_name}/{ref}')
+    validation_cases += 1
+invalid_validation = [
+    ('serial', 'pull_request', 'refs/pull/1317/merge'),
+    ('fixtures', 'push', 'refs/heads/master'),
+    ('host', 'push', 'refs/heads/staging'),
+    ('topic-confinement', 'workflow_dispatch', 'refs/heads/master'),
+    ('serial', 'push', 'refs/heads/feature'),
+    ('fixtures', 'schedule', 'refs/heads/master'),
+    ('serial', 'schedule', 'refs/heads/master'),
+    ('invalid', 'pull_request', 'refs/pull/1317/merge'),
+    ('unknown', 'push', 'refs/heads/master'),
+    ('', 'pull_request', 'refs/pull/1317/merge'),
+]
+for shard, event_name, ref in invalid_validation:
+    require(not validation_ok(shard, event_name, ref),
+            f'validation accepted invalid matrix/event combination {shard}/{event_name}/{ref}')
+    validation_cases += 1
+print('PASS: fast-p3 matrix/event validation and %d runtime negative-control cases' % validation_cases)
 
 # Runtime shard-inventory guard: execute the actual step with synthetic step
 # outcomes for valid, failed, cancelled, skipped, missing and unassigned steps.
@@ -736,7 +849,7 @@ def inventory_ok(shard, full, outcomes):
         P3_STEPS=json.dumps({key: {'outcome': value} for key, value in outcomes.items()}))
 
 inventory_cases = 0
-for shard in P3_SHARDS:
+for shard in P3_ALL_SHARDS:
     for full in (True, False):
         expected = p3_inventory_step_outcomes(shard, full)
         outcomes = {key: ('success' if key in expected else 'skipped') for key in P3_TEST_IDS}
@@ -746,7 +859,7 @@ for shard in P3_SHARDS:
                 f'inventory guard accepted an empty step map for {shard} full={full}')
         inventory_cases += 2
         target = next(iter(sorted(expected - {'p3_preflight'})))
-        other = next(key for key in sorted(P3_TEST_IDS) if key not in expected)
+        other = next((key for key in sorted(P3_TEST_IDS) if key not in expected), 'p3_unexpected')
         for bad_status in ('failure', 'cancelled', 'skipped'):
             mutated = dict(outcomes)
             mutated[target] = bad_status
@@ -759,12 +872,12 @@ for shard in P3_SHARDS:
         mutated = dict(outcomes)
         mutated[other] = 'success'
         require(not inventory_ok(shard, full, mutated),
-                f'inventory guard accepted unassigned step {other} on {shard}/{full}')
+                f'inventory guard accepted unassigned/unknown step {other} on {shard}/{full}')
         inventory_cases += 2
 require(not inventory_ok('missing-shard', True, {}),
         'inventory guard accepted a missing/unknown shard')
 inventory_cases += 1
-print('PASS: P3 shard inventory guard and %d runtime negative-control cases' % inventory_cases)
+print('PASS: P3 shard/serial inventory guard and %d runtime negative-control cases' % inventory_cases)
 
 p3_cache = next(i for i, step in enumerate(p3_steps) if step.startswith('uses: Swatinem/rust-cache@'))
 p3_preflight = [i for i, step in enumerate(p3_steps) if 'bash scripts/ensure_p3_cid_inputs.sh' in step]
@@ -822,7 +935,7 @@ require(run_block(composer_step).splitlines() == [
     'WW_CWASM_DIR="${{ runner.temp }}/ww-cwasm-composer" \\',
     '  cargo test --locked -p ww --test image_check',
 ], 'Composer Wasmtime cache must apply only to the image_check command')
-p3_fixture_condition = f"{P3_EVENT_COND} && matrix.shard == 'fixtures'"
+p3_fixture_condition = f"{P3_EVENT_COND} && {p3_matrix_any('fixtures', 'serial')}"
 for body, expected_conditions in [(fast_jobs['fast-p3'], [p3_fixture_condition]),
                                   (jobs['build-wasm'], [])]:
     steps = re.split(r'^    - ', body, flags=re.M)[1:]

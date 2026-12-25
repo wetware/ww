@@ -6,10 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-- Partition Fast P3 component tests into `fixtures`, `host`, and
-  `topic-confinement` matrix shards under the existing `fast-p3` job identity.
-  Each shard verifies its exact step inventory, the host shard is the sole push
-  cache producer, and PR caches remain restore-only
+- Run Fast P3 component tests in three matrix shards for direct pull
+  requests while keeping one serial cache-producing job on base pushes under
+  the existing `fast-p3` identity. Matrix/serial inventories and event
+  validation fail closed, and pull request caches remain restore-only
   ([#1253](https://github.com/wetware/ww/issues/1253)).
 
 - Run the native Fast check jobs in parallel with the lockfiles admission
