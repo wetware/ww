@@ -105,11 +105,13 @@ opaque display text. Before display the prose is sanitized and bounded:
 
 - Controls, newlines, carriage returns, tabs, NUL, U+2028/U+2029, bidi controls
   and BOM escape as ASCII (`\n`, `\r`, `\t`, `\0`, `\u{...}`) using the
-  existing Glia presentation/native escaping convention; printable Unicode is
-  preserved.
-- Output is one line capped at 256 bytes, truncated on a UTF-8 grapheme and
-  escape boundary with one ` [truncated]` marker; output allocation is bounded
-  rather than proportional to oversized prose.
+  neutral shared `glia-geometry` escaping primitives; printable Unicode is
+  preserved. No compiler diagnostic renderer dependency is introduced.
+- Output is one line capped at 1 KiB (1024 bytes) including at most one
+  ` [truncated]` marker, truncated on a UTF-8 grapheme and whole-escape
+  boundary. Processing inspects at most 4 KiB of input prose before
+  grapheme/escape handling, and output allocation is bounded; an existing
+  ` [truncated]` in retained prose is not duplicated.
 - Absent, empty, whitespace-only or otherwise undisplayable prose falls back
   to the exact generic denial. Malformed or arbitrary prose is shown only as
   sanitized opaque display text; it is never authoritative admission, dispatch

@@ -898,7 +898,8 @@ fn diagnostic_prose_is_one_bounded_terminal_safe_line() {
     assert!(bounded.ends_with(DIAGNOSTIC_TRUNCATED));
     assert_eq!(bounded.matches("[truncated]").count(), 1);
 
-    let huge_escape = "\u{202e}".repeat(100);
+    assert_eq!(DIAGNOSTIC_DISPLAY_LIMIT, 1024);
+    let huge_escape = "\u{202e}".repeat(200);
     let bounded = sanitize_diagnostic(&huge_escape).expect("bounded");
     assert!(bounded.len() <= DIAGNOSTIC_DISPLAY_LIMIT);
     assert!(bounded.ends_with(DIAGNOSTIC_TRUNCATED));
@@ -911,6 +912,35 @@ fn diagnostic_prose_is_one_bounded_terminal_safe_line() {
         sanitize_diagnostic(&giant_grapheme).as_deref(),
         Some(DIAGNOSTIC_TRUNCATED)
     );
+
+    // Processing is bounded to the scan prefix and preserves UTF-8/graphemes.
+    let wide = "é".repeat(DIAGNOSTIC_SCAN_LIMIT);
+    let bounded = sanitize_diagnostic(&wide).expect("bounded");
+    assert!(bounded.len() <= DIAGNOSTIC_DISPLAY_LIMIT);
+    assert!(bounded.ends_with(DIAGNOSTIC_TRUNCATED));
+    assert_eq!(bounded.matches("[truncated]").count(), 1);
+    let body = bounded.strip_suffix(DIAGNOSTIC_TRUNCATED).unwrap();
+    assert_eq!(body.len() % 'é'.len_utf8(), 0);
+    assert!(body.chars().all(|ch| ch == 'é'));
+
+    let giant_overscan = format!("a{}", "\u{301}".repeat(DIAGNOSTIC_SCAN_LIMIT));
+    assert_eq!(
+        sanitize_diagnostic(&giant_overscan).as_deref(),
+        Some(DIAGNOSTIC_TRUNCATED)
+    );
+    let whitespace_overscan = " ".repeat(DIAGNOSTIC_SCAN_LIMIT * 4);
+    assert_eq!(sanitize_diagnostic(&whitespace_overscan), None);
+
+    // Never append a second marker when retained prose already supplied one.
+    let prose_marker = format!("prefix [truncated] {}", "a".repeat(2000));
+    let bounded = sanitize_diagnostic(&prose_marker).expect("bounded");
+    assert!(bounded.len() <= DIAGNOSTIC_DISPLAY_LIMIT);
+    assert_eq!(bounded.matches("[truncated]").count(), 1);
+    assert!(bounded.starts_with("prefix [truncated] "));
+    let trailing_marker = format!("{} [truncated]", "a".repeat(2000));
+    let bounded = sanitize_diagnostic(&trailing_marker).expect("bounded");
+    assert!(bounded.ends_with(DIAGNOSTIC_TRUNCATED));
+    assert_eq!(bounded.matches("[truncated]").count(), 1);
 }
 
 struct CountedExecutor {
