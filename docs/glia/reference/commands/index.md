@@ -58,7 +58,7 @@ Compiler admission and compilation failures are written only to standard error. 
 ww glia compile copy.glia -o copy.wasm
 ```
 
-A successful build replaces the destination atomically only after final component validation. Earlier failure or cancellation preserves the previous output and removes the temporary file. Omit `-o` to write the component to binary standard output. Compiler diagnostics stay on standard error.
+A successful build replaces the destination atomically only after final component validation. Earlier failure or cancellation preserves the previous output and removes the temporary file. Omit the input file to read source from standard input; omit `-o` to write the component to binary standard output. Compiler diagnostics stay on standard error.
 
 Receiving the component conveys no authority to run it. Start the compiled component in a separate authorized step:
 

@@ -295,6 +295,27 @@ async fn file(home: &Path, port: &str) -> Result<Output> {
     .await??)
 }
 
+async fn compile_stdin(
+    home: &Path,
+    port: &str,
+    input: &[u8],
+    destination: Option<&str>,
+) -> Result<Output> {
+    let mut command = compile(home, port);
+    if let Some(path) = destination {
+        command.args(["-o", path]);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("missing compiler stdin")?;
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, input).await?;
+    drop(stdin);
+    Ok(timeout(LIMIT, child.wait_with_output()).await??)
+}
+
 async fn cancel_input(home: &Path, port: &str, expected: &[u8]) -> Result<()> {
     let (reader, _keep_open) = std::io::pipe()?;
     let mut child = compile(home, port)
@@ -552,6 +573,29 @@ async fn authorized_source() -> Result<()> {
         String::from_utf8_lossy(&stdout.stderr)
     );
     eprintln!("identical binary stdout elapsed={:?}", warm.elapsed());
+    let stdin_file = compile_stdin(&home, &port, VALID, Some("hello.wasm")).await?;
+    ensure!(
+        stdin_file.status.success() && stdin_file.stdout.is_empty() && stdin_file.stderr.is_empty(),
+        "stdin file output mismatch: {} stdout={} stderr={}",
+        stdin_file.status,
+        stdin_file.stdout.len(),
+        String::from_utf8_lossy(&stdin_file.stderr)
+    );
+    ensure!(fs::read(work.join("hello.wasm"))? == bytes);
+    ensure!(fs::read_dir(&work)?.count() == 2);
+    let stdin_stdout = compile_stdin(&home, &port, VALID, None).await?;
+    ensure!(
+        stdin_stdout.status.success()
+            && stdin_stdout.stdout == bytes
+            && stdin_stdout.stderr.is_empty(),
+        "stdin binary stdout mismatch: {} stdout={} stderr={}",
+        stdin_stdout.status,
+        stdin_stdout.stdout.len(),
+        String::from_utf8_lossy(&stdin_stdout.stderr)
+    );
+    ensure!(fs::read(work.join("hello.wasm"))? == bytes);
+    ensure!(fs::read_dir(&work)?.count() == 2);
+    eprintln!("installed stdin source compiled identically to file and binary stdout");
     fs::write(work.join("hello.glia"), b"let main () =")?;
     let invalid = file(&home, &port).await?;
     preserved(&home, &invalid, "frontend revision 1 parse Syntax", &bytes)?;
