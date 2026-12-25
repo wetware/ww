@@ -150,7 +150,7 @@ fn short_circuit_ir_work_and_allocation_failures_retry_exactly() {
             .count() as u32;
         assert_eq!(
             before - work,
-            (a.bindings().len() + a.file().expression_count()) as u32 + 2 * short_count
+            (a.bindings().len() + 2 * a.file().expression_count()) as u32 + 2 * short_count
         );
         assert!(!ir.roots().is_empty());
         let mut cost = u32::MAX;

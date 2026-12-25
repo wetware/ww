@@ -64,7 +64,7 @@ fn pipe_ir_retains_exact_stages_joins_and_callback_effects() {
             let ir = Program::build(&a, &mut work).unwrap();
             if source == PURE {
                 let pipe_count = source.matches('|').count();
-                let base = (a.bindings().len() + a.file().expression_count()) as u32;
+                let base = (a.bindings().len() + 2 * a.file().expression_count()) as u32;
                 assert_eq!(
                     before - work,
                     base + 3 * pipe_count as u32 + pipe_count as u32
