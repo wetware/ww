@@ -83,6 +83,28 @@ impl Keys {
         self.escape.as_slice() == [27]
     }
 
+    fn delayed_escape_prefix(bytes: &[u8]) -> bool {
+        const SEQUENCES: &[&[u8]] = &[
+            b"\x1b[200~",
+            b"\x1b[?2004;1$y",
+            b"\x1b[?2004;3$y",
+            b"\x1b[A",
+            b"\x1b[B",
+            b"\x1b[C",
+            b"\x1b[D",
+            b"\x1b[H",
+            b"\x1b[F",
+            b"\x1bOA",
+            b"\x1bOB",
+            b"\x1bOC",
+            b"\x1bOD",
+            b"\x1bOH",
+            b"\x1bOF",
+            b"\x1b[3~",
+        ];
+        SEQUENCES.iter().any(|sequence| sequence.starts_with(bytes))
+    }
+
     pub(super) fn flush_escape(&mut self) -> Result<()> {
         if self.lone_escape() && !self.escape_emitted {
             self.emit(Key::Escape)?;
@@ -96,7 +118,17 @@ impl Keys {
     // complete edits enter the queue. Interrupt bypasses a stalled writer.
     pub(super) fn feed(&mut self, bytes: &[u8]) -> Result<usize> {
         let mut interrupts = 0;
-        for &b in bytes {
+        let mut replay = VecDeque::new();
+        let mut position = 0;
+        loop {
+            let b = if let Some(byte) = replay.pop_front() {
+                byte
+            } else if let Some(&byte) = bytes.get(position) {
+                position += 1;
+                byte
+            } else {
+                break;
+            };
             if let Some(paste) = &mut self.paste {
                 const END: &[u8] = b"\x1b[201~";
                 ensure!(
@@ -138,6 +170,17 @@ impl Keys {
                     }
                     // Process the following byte normally instead of dropping it.
                 } else {
+                    if self.escape_emitted {
+                        let mut candidate = self.escape.clone();
+                        candidate.push(b);
+                        if !Self::delayed_escape_prefix(&candidate) {
+                            replay.extend(self.escape[1..].iter().copied());
+                            replay.push_back(b);
+                            self.escape.clear();
+                            self.escape_emitted = false;
+                            continue;
+                        }
+                    }
                     ensure!(self.escape.len() < 32, "invalid terminal escape");
                     self.escape.push(b);
                     if self.escape == b"\x1b[" || self.escape == b"\x1bO" {
@@ -321,5 +364,36 @@ mod tests {
         k.flush_escape().unwrap();
         assert_eq!(k.pop(), Some(Key::Escape));
         assert_eq!(k.pop(), None);
+    }
+
+    #[test]
+    fn lone_escape_timeout_does_not_swallow_literal_escape_prefixed_input() {
+        let mut k = Keys::default();
+        k.feed(b"\x1b").unwrap();
+        k.flush_escape().unwrap();
+        assert_eq!(k.pop(), Some(Key::Escape));
+        k.feed(b"[1, 2]").unwrap();
+        assert_eq!(k.pop(), Some(Key::Insert("[1, 2]".into())));
+        assert_eq!(k.pop(), None);
+
+        let mut word = Keys::default();
+        word.feed(b"\x1b").unwrap();
+        word.flush_escape().unwrap();
+        assert_eq!(word.pop(), Some(Key::Escape));
+        word.feed(b"Ok").unwrap();
+        assert_eq!(word.pop(), Some(Key::Insert("Ok".into())));
+        assert_eq!(word.pop(), None);
+
+        let mut long = Keys::default();
+        long.feed(b"\x1b").unwrap();
+        long.flush_escape().unwrap();
+        assert_eq!(long.pop(), Some(Key::Escape));
+        let literal = format!("[{}", "a".repeat(80));
+        long.feed(literal.as_bytes()).unwrap();
+        let mut inserted = String::new();
+        while let Some(Key::Insert(text)) = long.pop() {
+            inserted.push_str(&text);
+        }
+        assert_eq!(inserted, literal);
     }
 }
