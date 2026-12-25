@@ -51,6 +51,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   workload's 64 KiB application-level response bound and leaves the runtime's
   existing 16 MiB response limit unchanged.
 
+- Add a manual installed-Host qualification fixture for the Rust Tidepool WAGI
+  handler. It uses an operator test PID0 overlay, explicit
+  `HttpListener.listen` delegation and a pre-bound handler Executor to verify
+  canonical responses, query metadata, same-prefix replacement and stock
+  reboot teardown without changing production PID0 or application provisioning.
+
 - Add the canonical Tidepool HTTP test fixture with five pinned response
   bodies, a SHA-256 manifest and the expected crawl graph under
   `tests/fixtures/tidepool/` ([#1272](https://github.com/wetware/ww/pull/1272)).

@@ -51,6 +51,7 @@ These standalone workspaces each own a separate sibling `Cargo.lock`:
 - `std/kernel`, `std/status`
 - `tests/fixtures/authority-probe`, `tests/fixtures/native-p3`
 - `tests/fixtures/policy-cell`
+- `tests/fixtures/tidepool/http`
 - `tests/fixtures/topic`, `tests/fixtures/topic/host`
 - `tests/fixtures/routing-key-probe`, `tests/fixtures/stream-lifecycle-probe`
 - `tests/fixtures/guest-session-cancel/parent`
