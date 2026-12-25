@@ -192,7 +192,9 @@ def render(changelog_text, fragments):
         inserted.extend(frag_lines)
     if inserted and remainder and remainder[0].strip():
         inserted.append('')
-    result = '\n'.join(lines[:start + 1] + inserted + remainder)
+    # A blank line separates the inserted block from the heading (repository
+    # style); bytes outside the insertion boundary remain untouched.
+    result = '\n'.join(lines[:start + 1] + [''] + inserted + remainder)
     return result, len(added), skipped
 
 

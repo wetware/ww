@@ -61,6 +61,8 @@ class RenderChangelogTests(unittest.TestCase):
         # Deterministic name order: digits before letters.
         order = [rendered.index('1252'), rendered.index('1311'), rendered.index('Synthesized')]
         self.assertEqual(order, sorted(order))
+        # Repository style: a blank line separates the heading from the first entry.
+        self.assertIn('## [Unreleased]\n\n- Run the native Fast check jobs', rendered)
         # Existing unreleased content and the release history survive.
         self.assertIn('Existing unreleased entry about the host', rendered)
         self.assertIn('## [0.0.9.0] - 2026-12-01', rendered)
@@ -329,6 +331,28 @@ class RenderChangelogTests(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertIn('0 added', second.stderr)
         self.assertEqual(self.changelog.read_bytes(), once)
+
+    def test_crlf_changelog_apply_is_idempotent(self):
+        original_bytes = (FIXTURES / 'changelog-valid.md').read_bytes().replace(b'\n', b'\r\n')
+        self.changelog.write_bytes(original_bytes)
+        self.write_fragment('1252-parallel-lockfiles.md', fixture('1252-parallel-lockfiles.md'))
+        first = run_renderer(self.changelog, self.fragments, '--apply')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        once = self.changelog.read_bytes()
+        second = run_renderer(self.changelog, self.fragments, '--apply')
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn('0 added', second.stderr)
+        self.assertEqual(self.changelog.read_bytes(), once)
+
+    def test_near_duplicate_fragments_rejected_as_duplicates(self):
+        self.write_changelog()
+        self.write_fragment('a-trailing.md', '- Same entry claimed twice   \n')
+        self.write_fragment('b-plain.md', '- Same entry claimed twice\n')
+        result = run_renderer(self.changelog, self.fragments)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('duplicate', result.stderr)
+        self.assertIn('a-trailing.md', result.stderr)
+        self.assertIn('b-plain.md', result.stderr)
 
     def test_repo_changelog_is_negative_case_until_999(self):
         real = REPO / 'CHANGELOG.md'
