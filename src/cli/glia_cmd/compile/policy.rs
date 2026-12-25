@@ -186,7 +186,17 @@ impl auth_policy::Server for Development {
                 }
                 grants.push((GRANT, capnp_rpc::new_client(bound)));
             }
-            Err(error) => tracing::warn!(%error, "Installed source grant withheld"),
+            Err(error) => {
+                let cause = admission::AdmissionCause::resolve(admission::issuer_cause(&error));
+                tracing::warn!(
+                    cause = cause.identifier(),
+                    %error,
+                    "Installed source grant withheld"
+                );
+                // Authorized owner, unavailable grant: export the bounded
+                // broken-capability convention instead of omitting the entry.
+                grants.push((GRANT, admission::broken_source(cause)));
+            }
         }
         if let Some(cid) = self.shell {
             match self.shell(params, cid).await {
