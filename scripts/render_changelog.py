@@ -8,10 +8,13 @@ Fragment contract (approved design for #1311):
   ``1252-parallel-lockfiles.md``); distinct suffixes distinguish multiple
   contributions to one issue. Naming is a convention; every ``*.md`` file in
   ``changelog.d/`` is a fragment.
-- A fragment is a bullet block: every non-blank line starts with ``- ``
-  (a Keep a Changelog bullet) or with whitespace (a bullet continuation).
-  Contributor references and provenance inside a fragment pass through
-  byte-for-byte; the renderer never reformats entry content.
+- A fragment is exactly ONE top-level bullet (a line starting with ``- `` at
+  column zero) with optional indented continuation lines. Multiple
+  top-level bullets, continuation-only fragments, a first line that is not
+  the bullet, unindented non-bullet lines, and blank lines inside the
+  fragment are rejected. Contributor references and provenance inside a
+  fragment pass through byte-for-byte; the renderer never reformats entry
+  content.
 - Rendering requires exactly one ``## [Unreleased]`` heading. Ambiguous or
   missing headings are a hard error; the renderer never guesses.
 - The renderer never deletes fragments. Removing rendered fragments is a
@@ -26,9 +29,16 @@ Fragment contract (approved design for #1311):
 Modes (all non-destructive except --apply):
 
 - default: preview; print the rendered CHANGELOG.md to stdout.
-- ``--output PATH``: preview; write the rendered file to PATH.
+- ``--output PATH``: preview; write the rendered file to PATH. The
+  destination must not alias the input changelog or any input fragment —
+  same path, symlink, or hard link — so preview stays non-destructive.
 - ``--apply``: write the rendered file in place.
 
+Byte preservation: the renderer reads and writes without newline
+translation and preserves every byte of CHANGELOG.md outside the inserted
+fragment block, including line endings and Markdown-significant whitespace.
+Comparison keys (duplicate detection and idempotency) use a separate
+normalization (right-trimmed lines) that never alters rendered content.
 Rendered fragments are inserted at the top of the Unreleased section, above
 any category sub-headings, in fragment-name order (deterministic,
 independent of filesystem order). Curation repositions entries when
@@ -53,31 +63,57 @@ def die(message: str) -> None:
     raise SystemExit(1)
 
 
-def read_text(path: Path, what: str) -> str:
+def read_source(path: Path, what: str) -> str:
     try:
-        return path.read_text(encoding='utf-8')
+        return path.read_bytes().decode('utf-8')
     except OSError as exc:
         die(f'cannot read {what} {path}: {exc}')
+    except UnicodeDecodeError as exc:
+        die(f'{what} {path} is not valid UTF-8: {exc}')
 
 
-def normalize_block(text: str) -> str:
-    lines = [line.rstrip() for line in text.splitlines()]
+def strip_outer_blank_lines(lines):
     while lines and not lines[0].strip():
         lines.pop(0)
     while lines and not lines[-1].strip():
         lines.pop()
-    return '\n'.join(lines)
+    return lines
 
 
-def validate_fragment(path: Path, text: str) -> str:
-    body = normalize_block(text)
-    if not body:
+def normalize_block(text: str) -> str:
+    """Comparison key only: right-trimmed lines, outer blanks removed.
+
+    This normalization is never used as rendered content.
+    """
+    lines = [line.rstrip() for line in text.split('\n')]
+    return '\n'.join(strip_outer_blank_lines(lines))
+
+
+def validate_fragment(path: Path, text: str):
+    """Return the fragment's rendered lines verbatim (outer blanks removed)."""
+    lines = strip_outer_blank_lines(text.split('\n'))
+    if not lines:
         die(f'invalid fragment {path.name}: empty or whitespace-only')
-    for line in body.splitlines():
-        if not line.startswith('- ') and not line[:1].isspace():
-            die(f'invalid fragment {path.name}: line does not start a bullet '
-                f'or a continuation: {line[:60]!r}')
-    return body
+    if any(not line.strip() for line in lines):
+        die(f'invalid fragment {path.name}: blank line inside the fragment; '
+            'a fragment is one bullet with optional indented continuations')
+    top = [line for line in lines if line.startswith('- ')]
+    if not top:
+        die(f'invalid fragment {path.name}: no top-level bullet; a fragment '
+            'must start with one "- " bullet (continuation-only fragments '
+            'are rejected)')
+    if len(top) > 1:
+        die(f'invalid fragment {path.name}: {len(top)} top-level bullets; '
+            'exactly one is allowed (split contributions into separate '
+            'fragments)')
+    if lines[0] != top[0]:
+        die(f'invalid fragment {path.name}: fragment must start with its '
+            f'bullet, found {lines[0][:60]!r}')
+    for line in lines[1:]:
+        if not line[:1].isspace():
+            die(f'invalid fragment {path.name}: continuation line must be '
+                f'indented: {line[:60]!r}')
+    return lines
 
 
 def unreleased_bounds(lines):
@@ -100,7 +136,7 @@ def unreleased_bounds(lines):
 
 
 def existing_blocks(lines, start, end):
-    """Normalized bullet blocks already present in the Unreleased section."""
+    """Comparison keys of bullet blocks already present in Unreleased."""
     blocks = []
     current = None
     for line in lines[start + 1:end]:
@@ -120,41 +156,64 @@ def existing_blocks(lines, start, end):
 
 
 def render(changelog_text, fragments):
-    """Return (rendered_text, added_count, skipped_count)."""
-    lines = changelog_text.splitlines()
+    """Return (rendered_text, added_count, skipped_count).
+
+    ``fragments`` is a list of (name, lines) with lines verbatim. Every byte
+    of ``changelog_text`` outside the inserted block is preserved exactly;
+    only comparison keys are normalized.
+    """
+    lines = changelog_text.split('\n')
     start, end = unreleased_bounds(lines)
     existing = existing_blocks(lines, start, end)
 
     added = []
     owners = {}
     skipped = 0
-    for name, body in fragments:
-        normalized = normalize_block(body)
-        if normalized in owners:
+    for name, frag_lines in fragments:
+        key = normalize_block('\n'.join(frag_lines))
+        if key in owners:
             die(f'duplicate fragment content: {name} duplicates '
-                f'{owners[normalized]}; resolve the duplication before '
-                'rendering so no entry is silently dropped')
-        owners[normalized] = name
-        if normalized in existing:
+                f'{owners[key]}; resolve the duplication before rendering so '
+                'no entry is silently dropped')
+        owners[key] = name
+        if key in existing:
             skipped += 1
             continue
-        added.append(normalized)
+        added.append((name, frag_lines))
 
     if not added:
         return changelog_text, 0, skipped
 
     remainder = lines[start + 1:]
-    while remainder and not remainder[0].strip():
-        remainder.pop(0)
     inserted = []
-    for block in added:
-        inserted.extend(block.splitlines())
+    for _, frag_lines in added:
+        if inserted and inserted[-1].strip():
+            inserted.append('')
+        inserted.extend(frag_lines)
+    if inserted and remainder and remainder[0].strip():
         inserted.append('')
-    result_lines = lines[:start + 1] + [''] + inserted + remainder
-    rendered = '\n'.join(result_lines)
-    if changelog_text.endswith('\n'):
-        rendered += '\n'
-    return rendered, len(added), skipped
+    result = '\n'.join(lines[:start + 1] + inserted + remainder)
+    return result, len(added), skipped
+
+
+def same_file(a: Path, b: Path) -> bool:
+    """True if a and b denote the same file (path, symlink, or hard link)."""
+    try:
+        if a.resolve() == b.resolve():
+            return True
+        if a.exists() and b.exists():
+            sa, sb = a.stat(), b.stat()
+            return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+    except OSError:
+        return False
+    return False
+
+
+def reject_aliased_output(output: Path, sources) -> None:
+    for source in sources:
+        if same_file(output, source):
+            die(f'--output {output} aliases the input {source}; preview '
+                'output must not overwrite the changelog or a fragment')
 
 
 def main(argv=None):
@@ -172,26 +231,29 @@ def main(argv=None):
                            'never deleted by this tool)')
     mode.add_argument('--output', type=Path,
                       help='write the rendered file to PATH (preview; source '
-                           'untouched)')
+                           'untouched; must not alias an input file)')
     args = parser.parse_args(argv)
 
-    changelog_text = read_text(args.changelog, 'changelog')
-    fragments = []
+    fragment_paths = []
     if args.fragments.is_dir():
-        for path in sorted(p for p in args.fragments.iterdir()
-                           if p.is_file() and p.suffix == '.md'):
-            fragments.append((path.name,
-                              validate_fragment(path, read_text(path, 'fragment'))))
+        fragment_paths = sorted(p for p in args.fragments.iterdir()
+                                if p.is_file() and p.suffix == '.md')
+    if args.output is not None:
+        reject_aliased_output(args.output, [args.changelog] + fragment_paths)
+
+    changelog_text = read_source(args.changelog, 'changelog')
+    fragments = [(p.name, validate_fragment(p, read_source(p, 'fragment')))
+                 for p in fragment_paths]
 
     rendered, added, skipped = render(changelog_text, fragments)
 
     if args.apply:
-        args.changelog.write_text(rendered, encoding='utf-8')
+        args.changelog.write_bytes(rendered.encode('utf-8'))
         print(f'render_changelog: applied to {args.changelog}: {added} added, '
               f'{skipped} already present, {len(fragments)} fragment(s)',
               file=sys.stderr)
     elif args.output is not None:
-        args.output.write_text(rendered, encoding='utf-8')
+        args.output.write_bytes(rendered.encode('utf-8'))
         print(f'render_changelog: preview written to {args.output}: {added} '
               f'would be added, {skipped} already present, '
               f'{len(fragments)} fragment(s)', file=sys.stderr)

@@ -5,6 +5,7 @@ Hermetic fixtures plus one repository-state invariant: the current
 three-heading CHANGELOG.md must remain an explicit negative case (rendering
 must fail) until #999 consolidates the Unreleased history.
 """
+import os
 import re
 import shutil
 import subprocess
@@ -192,6 +193,142 @@ class RenderChangelogTests(unittest.TestCase):
         rendered = out.read_text(encoding='utf-8')
         self.assertIn('([#1252](https://github.com/wetware/ww/issues/1252))', rendered)
         self.assertIn('([#1000](https://github.com/wetware/ww/issues/1000))', rendered)
+
+    # --- Review correction 1: exactly one top-level bullet per fragment ---
+
+    def test_rejects_fragment_with_multiple_top_level_bullets(self):
+        self.write_changelog()
+        self.write_fragment('a-multi.md',
+                            '- First bullet ([#1](https://github.com/wetware/ww/issues/1)).\n'
+                            '- Second bullet ([#2](https://github.com/wetware/ww/issues/2)).\n')
+        result = run_renderer(self.changelog, self.fragments)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('invalid fragment', result.stderr)
+        self.assertIn('top-level bullets', result.stderr)
+
+    def test_rejects_continuation_only_fragment(self):
+        self.write_changelog()
+        self.write_fragment('a-continuation.md',
+                            '  indented continuation with no bullet\n')
+        result = run_renderer(self.changelog, self.fragments)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no top-level bullet', result.stderr)
+
+    def test_rejects_fragment_with_internal_blank_line(self):
+        self.write_changelog()
+        self.write_fragment('a-blank.md',
+                            '- Bullet ([#3](https://github.com/wetware/ww/issues/3)).\n'
+                            '\n'
+                            '  continuation after a blank\n')
+        result = run_renderer(self.changelog, self.fragments)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('blank line inside', result.stderr)
+
+    def test_rejects_unindented_non_bullet_line(self):
+        self.write_changelog()
+        self.write_fragment('a-text.md',
+                            '- Bullet ([#4](https://github.com/wetware/ww/issues/4)).\n'
+                            'plain paragraph line\n')
+        result = run_renderer(self.changelog, self.fragments)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('continuation line must be indented', result.stderr)
+
+    # --- Review correction 2: --output alias rejection ---
+
+    def test_output_cannot_alias_changelog(self):
+        original_text = self.write_changelog().read_text(encoding='utf-8')
+        self.write_fragment('1311-changelog-fragments.md', fixture('1311-changelog-fragments.md'))
+        result = run_renderer(self.changelog, self.fragments, '--output', str(self.changelog))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('alias', result.stderr)
+        self.assertEqual(self.changelog.read_text(encoding='utf-8'), original_text)
+
+    def test_output_cannot_alias_fragment(self):
+        self.write_changelog()
+        self.write_fragment('1252-parallel-lockfiles.md', fixture('1252-parallel-lockfiles.md'))
+        fragment = self.fragments / '1252-parallel-lockfiles.md'
+        before = fragment.read_bytes()
+        result = run_renderer(self.changelog, self.fragments, '--output', str(fragment))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('alias', result.stderr)
+        self.assertEqual(fragment.read_bytes(), before)
+
+    def test_output_symlink_alias_rejected(self):
+        original_text = self.write_changelog().read_text(encoding='utf-8')
+        self.write_fragment('1311-changelog-fragments.md', fixture('1311-changelog-fragments.md'))
+        link = self.root / 'preview-link.md'
+        link.symlink_to(self.changelog)
+        result = run_renderer(self.changelog, self.fragments, '--output', str(link))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('alias', result.stderr)
+        self.assertEqual(self.changelog.read_text(encoding='utf-8'), original_text)
+
+    def test_output_hardlink_alias_rejected(self):
+        original_text = self.write_changelog().read_text(encoding='utf-8')
+        self.write_fragment('1311-changelog-fragments.md', fixture('1311-changelog-fragments.md'))
+        link = self.root / 'preview-hardlink.md'
+        try:
+            os.link(self.changelog, link)
+        except (OSError, AttributeError, NotImplementedError):
+            self.skipTest('hard links unavailable on this platform')
+        result = run_renderer(self.changelog, self.fragments, '--output', str(link))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('alias', result.stderr)
+        self.assertEqual(self.changelog.read_text(encoding='utf-8'), original_text)
+
+    # --- Review correction 3: byte preservation outside the insertion ---
+
+    def test_preserves_crlf_bytes_outside_insertion(self):
+        original_bytes = (FIXTURES / 'changelog-valid.md').read_bytes().replace(b'\n', b'\r\n')
+        self.changelog.write_bytes(original_bytes)
+        self.write_fragment('1311-changelog-fragments.md', fixture('1311-changelog-fragments.md'))
+        out = self.root / 'rendered.md'
+        result = run_renderer(self.changelog, self.fragments, '--output', str(out))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered = out.read_bytes()
+        self.assertIn(b'# Changelog\r\n', rendered)
+        self.assertIn(b'## [Unreleased]\r\n', rendered)
+        self.assertIn(b'- Existing unreleased entry about the host\r\n', rendered)
+        self.assertIn(b'## [0.0.9.0] - 2026-12-01\r\n', rendered)
+        self.assertIn(b'Add the deterministic changelog fragment renderer', rendered)
+        head, rest = original_bytes.split(b'## [Unreleased]\r\n', 1)
+        self.assertTrue(rendered.startswith(head + b'## [Unreleased]\r\n'))
+        marker = b'- Existing unreleased entry'
+        tail = original_bytes.split(marker, 1)
+        self.assertIn(marker + tail[1], rendered)
+
+    def test_preserves_markdown_significant_whitespace(self):
+        changelog = ('# Changelog\n\n## [Unreleased]\n\n'
+                     '- Existing entry with trailing double space  \n'
+                     '  indented continuation\n'
+                     '\n## [0.0.1] - 2026-01-01\n\n- Old entry\n')
+        self.changelog.write_bytes(changelog.encode('utf-8'))
+        self.write_fragment('1311-changelog-fragments.md', fixture('1311-changelog-fragments.md'))
+        out = self.root / 'rendered.md'
+        result = run_renderer(self.changelog, self.fragments, '--output', str(out))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered = out.read_bytes()
+        self.assertIn(b'- Existing entry with trailing double space  \n', rendered)
+        self.assertIn(b'  indented continuation\n', rendered)
+
+    def test_rendered_fragment_keeps_own_whitespace_and_repeat_skips(self):
+        self.write_changelog()
+        self.write_fragment('1311-trailing.md',
+                            '- Fragment with trailing spaces   \n'
+                            '  indented continuation   \n')
+        out = self.root / 'rendered.md'
+        result = run_renderer(self.changelog, self.fragments, '--output', str(out))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered = out.read_bytes()
+        self.assertIn(b'- Fragment with trailing spaces   \n', rendered)
+        self.assertIn(b'  indented continuation   \n', rendered)
+        first = run_renderer(self.changelog, self.fragments, '--apply')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        once = self.changelog.read_bytes()
+        second = run_renderer(self.changelog, self.fragments, '--apply')
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn('0 added', second.stderr)
+        self.assertEqual(self.changelog.read_bytes(), once)
 
     def test_repo_changelog_is_negative_case_until_999(self):
         real = REPO / 'CHANGELOG.md'
