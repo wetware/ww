@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Bind interface-scoped IPv4 QUIC v1 discovery attempts through the Host QUIC
+  transport. Share the provisional scoped budget across TCP and QUIC and
+  document Quinn close-drain retention. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Keep pull request Rust caches restore-only while branch pushes and release
   qualification continue saving shared base-branch caches
   ([#1253](https://github.com/wetware/ww/issues/1253)).
