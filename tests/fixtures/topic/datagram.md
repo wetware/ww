@@ -88,7 +88,7 @@ sink grants remain independently revocable.
 | Ingress | 64 admissions per fixed second per Topic |
 | Delivery | Two registrations per Topic, two queued frames per registration, drop oldest, one outstanding callback each |
 | Recorded egress | Separate 64 admissions per fixed second per Topic, two queued messages and 192 bytes to `239.1.2.3:44000` |
-| Destination | Eligible unicast in the controlled `192.0.2.0/24`, excluding self, TCP port 43144 or 43145 |
+| Destination | Eligible unicast in the controlled `192.0.2.0/24`, excluding self, TCP or QUIC v1 port 43144 or 43145 |
 | Peer ID | At most 64 bytes before parsing |
 | Shared sink budget | Six attempts per fixed second and three total records across grants and generations |
 

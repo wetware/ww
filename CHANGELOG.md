@@ -27,7 +27,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and compact framing. Ordinary P3 Cells exercise controlled and loopback
   multicast Topics. Stock discovery remains inactive
   ([#1043](https://github.com/wetware/ww/issues/1043)).
-  ([#1043](https://github.com/wetware/ww/issues/1043)).
 
 - Run the native Fast check jobs in parallel with the lockfiles admission
   job instead of serialized behind it. Every Rust build job keeps `--locked`
