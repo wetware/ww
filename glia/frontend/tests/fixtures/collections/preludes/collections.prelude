@@ -1,0 +1,7 @@
+operation Fixture::mark : i32 -> i32 !{mark}
+operation Fixture::stage : unit -> unit !{stage}
+operation Fixture::build : unit -> unit !{build}
+operation Fixture::value : unit -> i32 !{value}
+operation Fixture::call : i32 -> i32 !{call}
+operation Fixture::step : i32 -> i32 !{step}
+operation Fixture::risky : unit -> i32 !{fail(WriteError)}

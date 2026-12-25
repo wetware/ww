@@ -82,6 +82,12 @@ impl<'a> Program<'a> {
                 None if external(id) == Some((id, origin)) => bytes::ordinary(analysis, id)
                     .map(Some)
                     .ok_or(Failure::Unsupported(site)),
+                None if analysis
+                    .pinned(id)
+                    .is_some_and(|p| p.id == id && p.origin == origin) =>
+                {
+                    Err(Failure::Unsupported(site))
+                }
                 _ => Err(Failure::InconsistentAnalysis(site)),
             }
         };
@@ -97,6 +103,14 @@ impl<'a> Program<'a> {
             let inconsistent = || Failure::InconsistentAnalysis(site());
             let fact = analysis.fact(expr).ok_or_else(inconsistent)?;
             let op = match expr.kind() {
+                Expression::Map(..)
+                | Expression::List(..)
+                | Expression::OptionSome(_)
+                | Expression::OptionNone
+                | Expression::Match(..)
+                | Expression::Destructure(..) => {
+                    return Err(Failure::Unsupported(site()));
+                }
                 Expression::Pipe(first, links) => pipe(
                     analysis,
                     expr,

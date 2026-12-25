@@ -49,6 +49,9 @@ pub enum Shape {
     Byte,
     String,
     Option(Ty),
+    /// Immutable resident map with string keys and one value type.
+    Map(Ty),
+    List(Ty),
     /// Ordered components. Reusing the same handle expresses sharing.
     Pair(Ty, Ty),
     Arrow {
@@ -66,6 +69,8 @@ pub enum Constructor {
     Byte,
     String,
     Option,
+    Map,
+    List,
     Pair,
     Function,
 }
@@ -80,6 +85,8 @@ impl Shape {
             Self::Byte => Constructor::Byte,
             Self::String => Constructor::String,
             Self::Option(_) => Constructor::Option,
+            Self::Map(_) => Constructor::Map,
+            Self::List(_) => Constructor::List,
             Self::Pair(..) => Constructor::Pair,
             Self::Arrow { .. } => Constructor::Function,
         }
@@ -421,7 +428,7 @@ impl<'a> Transaction<'a> {
         self.attempt(|tx| {
             tx.step()?;
             match shape {
-                Shape::Option(t) => {
+                Shape::Option(t) | Shape::Map(t) | Shape::List(t) => {
                     tx.node(t)?;
                 }
                 Shape::Pair(left, right) => {
@@ -457,6 +464,18 @@ impl<'a> Transaction<'a> {
                 },
             )?;
             Ok(id)
+        })
+    }
+
+    // A matched component can carry its own latent arrow occurrence.
+    // Prefer original children even if another constructor won a merge.
+    pub(crate) fn pattern_shape(&mut self, ty: Ty) -> Result<Shape, Error> {
+        self.attempt(|tx| {
+            tx.step()?;
+            match tx.node(ty)?.shape {
+                Shape::Variable => Ok(tx.find(ty)?.1.shape),
+                shape => Ok(shape),
+            }
         })
     }
 
@@ -497,7 +516,9 @@ impl<'a> Transaction<'a> {
                 | (Bool, Bool)
                 | (Byte, Byte)
                 | (String, String) => {}
-                (Option(x), Option(y)) => push(&mut self.equations, (x, y))?,
+                (Option(x), Option(y)) | (Map(x), Map(y)) | (List(x), List(y)) => {
+                    push(&mut self.equations, (x, y))?
+                }
                 (Pair(x, y), Pair(u, v)) => {
                     // LIFO: match corresponding left fields first.
                     push(&mut self.equations, (y, v))?;
@@ -586,7 +607,9 @@ impl<'a> Transaction<'a> {
             self.graph.nodes[id.index as usize].visit = active;
             push(&mut self.visits, (id, true))?;
             match node.shape {
-                Shape::Option(t) => push(&mut self.visits, (t, false))?,
+                Shape::Option(t) | Shape::Map(t) | Shape::List(t) => {
+                    push(&mut self.visits, (t, false))?
+                }
                 Shape::Pair(left, right)
                 | Shape::Arrow {
                     argument: left,

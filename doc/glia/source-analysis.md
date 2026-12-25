@@ -12,15 +12,18 @@ The checker accepts sequential definitions, local bindings, discards,
 unqualified names, unit, signed i32, string and Boolean literals,
 wrapping arithmetic, comparisons, expression-valued conditionals,
 left-associative forward pipelines, short-circuit Boolean conjunction and
-disjunction, grouping, binary products, function literals,
-grouped parameters, explicit `!pure` requirements, staged calls and
-operations from a selected prelude. Callers can also select ordinary pair projections,
-byte conversions and option elimination independently.
+disjunction, grouping, string-key map literals, binary products, function
+literals, local pair patterns, immutable lists, Option constructors,
+exhaustive matches, grouped parameters, explicit
+`!pure` requirements, staged calls and operations from a selected prelude.
+Callers can also select ordinary pair projections, byte conversions and
+option elimination independently, or up to four pinned collection
+declarations through `analyze_with_pinned`.
 It checks every initializer, including unused ones.
 
 The command entry is `let main () = ...` with unit result. Multiple entry
-definitions are outside this slice. Unselected qualified ordinary names
-return `Failure::Unsupported`. The checker retains
+definitions are outside this slice. Unselected qualified ordinary or pinned
+names return `Failure::Unsupported`. The checker retains
 parser diagnostics and distinguishes unknown names, invalid entry points,
 non-callable values, type errors and exhausted resources. A limit gives
 no language verdict.
@@ -30,7 +33,7 @@ no language verdict.
 The [outgoing-link probe](../../glia/frontend/tests/fixtures/links.glia)
 keeps the path predicates from [Learn Glia](https://github.com/wetware/ww/blob/5d7d7157d5874256543f667729bb9b5d124d455a/docs/glia/tutorials/frontier/index.md#L10-L14).
 It replaces the lists with their lengths, so `links` infers
-`string -> i32`. The unmodified program requires list construction.
+`string -> i32`. The [list probe](#immutable-lists) keeps the original lists.
 
 Ordering constrains the left operand to i32 before checking the right.
 Equality checks both expressions. Either side can determine the scalar
@@ -207,6 +210,287 @@ skipped right helpers are never called while selected helpers run once.
 The full ordinary stage suite passed with existing executable hashes
 unchanged.
 
+## Immutable lists
+
+The [crawler fixture](../../glia/frontend/tests/fixtures/list-links.glia)
+checks the original `links` definition as `string -> list<string>`, including
+duplicate paths and the empty default. The same file uses `prepend` and
+`first` independently at `string` and `i32`. These are ordinary source
+functions.
+
+`[]` introduces a fresh element type. For a nonempty list the first
+element determines the shared type. Check each subsequent element
+against that type before visiting the next expression. Unify the final
+spread with the entire list type. The occurs check rejects `[x, ..x]`.
+Generalize a list value only when every element and the optional tail
+are nonexpansive. Preserve captured weak variables in the scheme.
+Constructing a list of functions leaves their body effects latent.
+
+`Analysis::list` and `Checked::list` reject foreign expressions and lend
+an allocation-free, double-ended iterator with an exact remaining length.
+Each `ListItem` retains the expression, tail flag, judgment, original
+effect occurrence and cumulative effect. The first prefix is the first
+operand's effect. Each subsequent prefix joins the previous prefix with
+the next operand, even for equal rows. A spread contributes one operand.
+The final prefix agrees with the enclosing list effect. An empty list
+has no operands.
+
+The parser represents `[a, b]` as two cons patterns ending in an empty
+pattern. In `[a, b, ..rest]` the final binder has the subject's list type.
+The coverage check splits an empty list from a cons with two fields,
+preserving correlations between heads and tails. A wildcard covers both
+constructors. Both planners agreed with direct enumeration for all 63
+nonempty subsets of six Boolean list patterns. The patterns inspect at
+most two heads, so lengths zero through three cover all distinctions.
+
+Persistent tests retain polymorphic empty lists and check rollback of
+weak element refinements after a failed check or rejected admission.
+The command IR and scalar shell reject executable list forms as
+`Unsupported`. No test here establishes runtime list representation,
+evaluation order or execution of the crawler.
+
+### List qualification
+
+The 485-byte list fixture checked nine application stages in an ordinary
+P3 Cell. Both planners used 18 pages and peaked at 44,397 requested bytes.
+
+| Planner | Charged work | Fuel lower bound |
+|---|---:|---:|
+| Full | 1,333 | 974,147 |
+| Guarded | 999 | 888,485 |
+
+Compared with the Option probe at `8d18bd02`, all 1,077 prior cases kept
+their outcomes and reported checker counters. The 18 additions cover
+the list fixture and eight rejections under each planner. The metered
+probe grew from 537,601 to 558,023 bytes. Fifteen previous cases used
+one more page and the products parse used seven fewer. Peak requests
+increased in 34 cases, by at most 131,072 bytes on the partial parse.
+Fuel lower bounds rose by up to 18.54% on the unfinished input with
+65,534 open groups. These are cross-build observations. See the
+[parser bounds](parser.md#requested-storage) for the wider state indices.
+
+Checker fault injection under both planners and all five replay policies
+covered 1,452 allocation attempts and 18,085 work cutoffs. Seventy
+allocation failures truncated optional evidence. The mandatory conflict
+and exact-budget retries remained intact. The small-stack controls
+checked a 4,096-head pattern and a 4,096-element literal.
+
+## Map types and literals
+
+`Shape::Map(Ty)` is an immutable resident map with fixed string keys and one
+value type. `Constructor::Map` names it in diagnostics. `{}` allocates a
+fresh value variable. Each map entry key is a string literal; the parser
+decodes escapes with the same code as `string_literal` and preserves the
+decoded UTF-8 bytes without normalization. Duplicate-key literal semantics
+remain unspecified; no probe uses or asserts a duplicate key.
+
+Entry values evaluate in source order and unify against one shared value
+type. A mismatch points at the conflicting value. The final map fact joins
+the value effects in that order, preserving identity joins even when rows
+coincide. Map values generalize through `Initializer::NonexpansiveMap` only
+when every value is nonexpansive. A bound expansive map remains monomorphic.
+
+`Expression::Map(MapEntries)` exposes ordered entries with key span, decoded
+`key_text` and value expression. Every source entry occurrence is retained in
+source order, including repeated keys and equal-row joins; the observation
+does not apply a duplicate-key policy. `MapEntries::get` provides constant-time
+indexed access with exact length. `Analysis::map` and `Checked::map` return an
+allocation-free, source-ordered `MapItems` view over `MapItem` values: key
+span and decoded bytes, value expression, judgment, exact effect occurrence
+and cumulative prefix. The view supports constant-time absolute indexed
+access through `get(index)`, double-ended iteration and exact remaining
+length. The last prefix agrees with `Analysis::effect`. Foreign expressions
+return None. Command IR and scalar shell admission return `Unsupported` at
+the map literal span. Pinned `Map::get` and `Map::update` declarations are
+selected separately below; runtime lookup, update, persistence and map
+equality remain outside this checkpoint.
+
+### Map qualification
+
+The 70-byte fixture `let table = {"é": 1, "e\u{301}": 2} let main () = let _ = table in ()`
+checked in an ordinary P3 Cell under both planners.
+
+| Planner | Charged work | Fuel lower bound | Pages | Peak requested bytes |
+|---|---:|---:|---:|---:|
+| Full | 92 | 254,313 | 18 | 12,539 |
+| Guarded | 83 | 250,480 | 18 | 12,539 |
+
+The 51-byte `map-literal-mixed` fixture reported `Mismatch` under both
+planners (fuel lower bounds 194,282 and 194,284; 18 pages; peak 10,273).
+The ordinary P3 parser Cell passed 1,177 cases (component 591,942 bytes),
+including four map runs (`source-map` checked and mixed mismatch under both
+planners). Native map fault injection covered 1,172 allocation attempts and
+14,670 work cutoffs across both planners and all five replay policies; 80
+allocation failures truncated optional evidence.
+
+## Options and local patterns
+
+The [crawler fixture](../../glia/frontend/tests/fixtures/bump.glia)
+checks `bump : Option i32 → Option i32` and
+`repeated : ('a * i32) → bool`. The two calls to `repeated` use a string
+and a Boolean in the first field. The library inventory reserves
+`increment` for the map helper. Map declarations and their callbacks are
+described under [pinned collection declarations](#pinned-collection-declarations).
+
+`None` introduces a fresh element type. `Some` preserves the exact
+payload evaluation occurrence. Both use the same `Shape::Option` as
+`Byte::of_i32` and `Option::fold`. A constructor is nonexpansive if
+its payload is nonexpansive. A match is expansive. Each arm binds one
+monomorphic instance of the subject. Arm bindings stay local.
+
+A local pair pattern opens a declaration mark per name at the same
+boundary before checking the single initializer. Match the complete
+pattern before freezing any field. Close the marks in reverse order.
+Each field of a nonexpansive initializer can generalize its local
+variables. Captured weak variables remain shared. An expansive initializer
+keeps all fields monomorphic. The enclosing expression accounts for
+initializer effects once. Reading a field does not run the initializer.
+
+`Expression::Match` retains the subject and ordered pattern/body pairs.
+`Expression::Destructure` retains the pattern, initializer and body.
+`Analysis::pattern` and `Checked::pattern` validate arena identity and
+return the original type handle and optional source binding ID. Follow
+`PatternKind` children for the payload or specific field. On each case
+root, `PatternFact::arm_effect` identifies the cumulative join through
+that arm. The final join agrees with the enclosing expression even
+when several calls share one physical row. Execution still requires
+lowering that selects just the first matching arm.
+
+The [coverage check](../../glia/frontend/src/analysis/check/patterns.rs)
+starts with one row per arm. Each column describes one remaining field.
+Decompose pairs together and split Boolean, Option and list columns by
+constructor. Carry binders into every compatible branch. A row of binders
+covers its domain. An empty matrix leaves a gap. This preserves correlations
+such as the missing `(Some _, None)` in `(None, _)` and `(_, Some _)`.
+Every split reduces the remaining constructor count along that path.
+Nested matches use explicit work stacks. Coverage can take exponential
+work across independent fields. Duplicate-name checks and repeated field
+planning can take quadratic work. Charge visits, spelling comparisons and
+row copies against the current transaction. Allocation and work failures
+return a resource error. The checker reports missing coverage, refutable
+local components and repeated names as source errors. Redundant arms
+are still checked and contribute effects.
+
+### Qualification
+
+The ordinary Cell replay of `bump.glia` checks four applications. Each
+mode used 18 pages with a peak of 30,420 requested bytes.
+
+| Planner | Charged work | Fuel lower bound |
+|---|---:|---:|
+| Full | 680 | 618,062 |
+| Guarded | 590 | 590,751 |
+
+Compared with the branching probe at `c81ce506`, all 1,059 previous
+cases kept their outcomes and reported checker counters. The 18 new
+cases cover the fixture and eight rejections under each planner.
+The metered probe grew from 513,214 to 537,601 bytes. Twelve existing
+cases used one more page. Six syntax rejection cases requested 168 more
+peak bytes. Fuel lower bounds changed by −2.80% to +17.84%. The largest
+increase occurred on 65,534 open groups at EOF. These are cross-build
+observations from `make test-glia-parser`. They establish no production
+fuel guarantee or executable pattern behavior.
+
+## Pinned collection declarations
+
+Callers can select four pinned source/prelude declarations outside the five
+ordinary bootstrap entries. `analyze_with_pinned` accepts an optional
+operation prelude and a slice of `PinnedDeclaration { kind, origin }` values.
+`PinnedKind` names `List::map`, `List::fold`, `Map::get` and `Map::update`.
+The caller supplies and authenticates each revision-qualified `Origin`; the
+checker performs no module loading or authentication. Selection order is
+preserved and up to four declarations may be supplied. Duplicate kinds,
+repeated sites in one revision, reversed spans and oversized inventories
+return `Failure::InvalidHandle` before RHS checking. An unselected qualified
+name remains `Failure::Unsupported`; operation prelude names are independent.
+
+The schemes are exact and curried. An unmarked top-level arrow is pure
+construction; the final application exposes the shared callback row `e`.
+
+| Pinned name | Scheme |
+|---|---|
+| `List::map` | `∀ a b e. (a → b !e) → list<a> → list<b> !e` |
+| `List::fold` | `∀ s a e. (s → a → s !e) → s → list<a> → s !e` |
+| `Map::get` | `∀ v. string → map<v> → option<v>` |
+| `Map::update` | `∀ v e. string → (option<v> → option<v> !e) → map<v> → map<v> !e` |
+
+Each installed declaration is frozen as a function scheme with fresh type
+variables and one fresh effect row shared between the callback's latent
+arrow and the final invocation. Each use instantiates independently.
+Callback construction is pure; evaluating the final argument adds the
+possible callback row, including typed failures such as
+`fail(WriteError)` from `Map::update`. A bound partial application stays
+monomorphic and retains its weak type and row identities, so incompatible
+later uses return `Mismatch`; explicit function definitions and function
+literals keep ordinary generalization and the value restriction. `Map::get`
+is pure and returns `option<v>`. `Map::update`'s callback input and output
+share `option<v>`; runtime exactly-once invocation, insertion, removal,
+failure preservation and persistence remain lowering obligations. `!pure`
+conflicts retain the requiring `perform` occurrence and selected pin.
+
+`Analysis::pinned(id)` compares the complete graph binding ID and returns
+the ID, kind and borrowed revision-qualified origin; `Analysis::pinneds()`
+includes unused declarations in selection order. Source aliases retain their
+own source facts and aliases to a pinned binding remain source-only when
+queried through `Analysis::pinned`. `Analysis::binding` skips the installed
+prefix with checked arithmetic and rejects foreign, stale or mismatched IDs.
+The checked IR builder returns `Unsupported` for a referenced pinned name
+after verifying its exact registered ID and graph origin; stale IDs or
+origin mismatches remain `InconsistentAnalysis`, and unused declarations do
+not block otherwise supported IR.
+
+The nonempty profile pays one bound check, `2n` validation/storage units and
+`n(n−1)/2` pair comparisons, at most six for four entries. Validation and one
+fallible reservation precede scheme construction; freezing, replay and
+lookup use the existing graph limits and work accounting. Lookup charges
+module checks, candidates visited and compared spelling lengths, including
+misses; failures never refund work. An empty selection allocates nothing.
+On a unit command with all four declarations unused, native checks measured
+545 work units and 42 allocation requests under full planning and 232 units
+and 40 requests under guarded planning; both retained 6,132 requested bytes
+with a peak of 7,828. The pinned post-parse fault sweep under both planners
+and all five replay policies covered 3,004 allocation attempts and 65,024
+work cutoffs; 140 allocation failures truncated optional conflict evidence
+while mandatory evidence and exact-budget retries matched.
+
+### Collection checker probes
+
+The [fixture corpus](../../glia/frontend/tests/fixtures/collections)
+preserves Bandung's 33 `checker.tsv` programs, `collections.prelude` and
+`collections.schemes.tsv` at pinned fixture `c2d1ff5e`. The native
+[probe test](../../glia/frontend/tests/pinned.rs) runs all 33 rows under both
+planners: 18 checked and 15 rejected per planner (11 `Mismatch`, three
+`Conflict` and one `NotCallable`), for 36 checked and 30 rejected runs total.
+The former blocked row `pipe-short-circuit` is checked under both planners now
+that the short-circuit checkpoint (#1292) is merged. No probe uses duplicate map keys.
+The unit tests additionally check the exact four scheme shapes, explicit
+origins and births, independent type and row instantiation, weak partial
+applications, invalid profiles, unused inventory work, `Unsupported` IR
+source spans for pinned references and unused alias RHS occurrences,
+stale/mismatched/unregistered guard failures, distinct resource failures,
+and callback effect rows (`step` and `call` for `fold-order`,
+`fail(WriteError)` for `map-update-failure`). Runtime lowering
+and authenticated module loading remain separate.
+
+The combined ordinary P3 parser Cell passed 1,177 cases (component 591,942
+bytes). Its 66 pinned runs cover all 33 probes under both planners: 36
+`checked`, 22 `Mismatch`, six `Conflict` and two `NotCallable`; all used 18
+pages and peaks ranged from 10,130 to 43,661 requested bytes. Representative
+pinned Cell measurements:
+
+| Probe | Planner | Work | Fuel lower bound | Pages | Peak bytes |
+|---|---|---:|---:|---:|---:|
+| `map-types` | Full / Guarded | 1,301 / 855 | 826,663 / 696,231 | 18 / 18 | 26,964 |
+| `fold-types` | Full / Guarded | 1,423 / 658 | 867,109 / 652,070 | 18 / 18 | 33,910 |
+| `map-independent-types` | Full / Guarded | 2,000 / 1,285 | 1,173,780 / 970,422 | 18 / 18 | 43,661 |
+| `map-reject-pure` | Full / Guarded | 1,039 / 851 | 765,805 / 711,359 | 18 / 18 | 25,050 |
+
+The former blocked `pipe-short-circuit` row is checked under both planners
+(work 162 / 148, fuel lower bounds 328,364 / 322,466, peak 15,263 / 15,257)
+and is included in the 66 pinned runs. These cross-build measurements include
+test and grammar layout changes and do not qualify execution, representation
+or production resources.
+
 ## Observing a failure (2e.1)
 
 `analysis::Failure::observation()` and `command::Failure::observation()`
@@ -265,9 +549,7 @@ to the exact revision and validate byte ranges and UTF-8 boundaries.
 Report missing proof detail separately from display truncation.
 The Rust enums and transaction IDs do not specify stable report codes,
 severity, JSON encoding or process status. Text rendering, source scans
-and output limits remain separate from observation. The provisional
-presentation module and integration contract are in
-[diagnostics](diagnostics.md).
+and output limits remain separate from observation.
 
 The current mismatch has no prior-use site. `Unresolved` lacks the
 lookup namespace. Do not infer those facts from spelling or explanatory
@@ -311,7 +593,9 @@ text.
 Pass a slice of [ordinary declarations](../../glia/frontend/src/analysis/ordinary.rs)
 to `analyze_with_ordinary`. The caller selects zero to five declarations
 independently of the operation prelude. The existing `analyze_with_projections`
-adapter accepts up to two projections. All other entry points select none.
+adapter accepts up to two projections. `analyze_with_pinned` separately selects
+up to four pinned collection declarations described above. All other entry
+points select none.
 Unqualified names use lexical scope. Qualified names require an exact
 selected module and member. Only operation signatures participate in
 `perform` lookup, even for an identical qualified spelling. Neither inventory
@@ -462,8 +746,8 @@ retain their registered ordinary declaration. The planner checks each
 instance against its original declaration. `Byte::to_i32` still stops
 planning even in dormant definitions. A read in an unreachable function
 requires no stream. Calls to effectful named helpers remain unsupported.
-`Byte` and `Option Byte` are local logical values. Neither enters a
-function signature.
+`Byte` and `Option Byte` are local logical values. Neither changes the
+four scalar function signatures.
 
 The plan evaluates a unit fallback, a closed unary callback literal and
 the option expression in order. `Byte::of_i32` gives `None` outside
@@ -1535,11 +1819,9 @@ conservative. No inventory control triggered planner fallback.
 
 Installing all five adds 22 type nodes and one flexible row, without
 adding equalities or joins. The checker pays for every selected scheme.
-In the original inventory measurements, five unused declarations added
-360 requested bytes to planning and 120 bytes to emitter scratch for
-both R06 and R13. With the sparse signature index and static string
-ranges, the corresponding arm64 macOS costs are 240 and 160 bytes.
-Both planners and the emitter still charge five extra work units each.
+Under both planners, five unused declarations added 360 requested bytes
+to the specialization plan and 120 bytes to emitter scratch for both
+R06 and R13. Planning and emission each used five additional work units.
 The [prefix test](../../glia/frontend/src/ir/command/tests.rs) checks
 identical WAT per source with zero, two and five registered declarations.
 It retries at the exact storage and work limits after testing each limit

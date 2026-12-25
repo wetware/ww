@@ -21,14 +21,29 @@ impl Token<'_> {
     }
 
     pub fn branch_keyword(&self) -> bool {
-        matches!(self.value, "if" | "then" | "else" | "true" | "false")
+        matches!(
+            self.value,
+            "if" | "then"
+                | "else"
+                | "true"
+                | "false"
+                | "match"
+                | "case"
+                | "record"
+                | "Some"
+                | "None"
+        )
     }
 
     pub fn starts_atom(&self) -> bool {
-        (self.identifier() && !matches!(self.value, "if" | "then" | "else"))
+        (self.identifier()
+            && !matches!(
+                self.value,
+                "if" | "then" | "else" | "match" | "case" | "record"
+            ))
             || self.decimal()
             || self.value.starts_with('"')
-            || self.value == "("
+            || matches!(self.value, "(" | "[" | "{")
     }
 }
 
@@ -69,6 +84,7 @@ pub fn next(source: &str, offset: usize) -> Token<'_> {
         Some('=' | '!' | '<' | '>') if tail.as_bytes().get(1) == Some(&b'=') => 2,
         // Keep short-circuit operators distinct from single-bar forward stages.
         Some('|') if tail.starts_with("||") => 2,
+        Some('.') if tail.starts_with("..") => 2,
         Some('&') if tail.starts_with("&&") => 2,
         Some(':') if tail.starts_with("::") => 2,
         Some('-') if tail.starts_with("->") => 2,
@@ -189,6 +205,7 @@ fn classify(token: &Token<'_>) -> LexicalClass {
             | "|"
             | "||"
             | "&&"
+            | ".."
     ) {
         LexicalClass::Operator
     } else {
@@ -233,8 +250,8 @@ mod tests {
 
     #[test]
     fn classes_cover_pipelines_boolean_and_current_constructs() {
-        let source = "let _ = func x -> if true || false && x | perform emit 1 else 0";
-        let observation = lexical_observation(source, source.len(), 64);
+        let source = "let _ = match Some x { case None -> [1, 2, ..rest] case Some y -> y } || false && f | g";
+        let observation = lexical_observation(source, source.len(), 128);
         assert!(!observation.truncated);
         let classes: Vec<_> = observation
             .tokens
@@ -247,23 +264,69 @@ mod tests {
                 (LexicalClass::Keyword, "let"),
                 (LexicalClass::Punctuation, "_"),
                 (LexicalClass::Operator, "="),
-                (LexicalClass::Keyword, "func"),
+                (LexicalClass::Keyword, "match"),
+                (LexicalClass::Keyword, "Some"),
                 (LexicalClass::Identifier, "x"),
+                (LexicalClass::Punctuation, "{"),
+                (LexicalClass::Keyword, "case"),
+                (LexicalClass::Keyword, "None"),
                 (LexicalClass::Operator, "->"),
-                (LexicalClass::Keyword, "if"),
-                (LexicalClass::Keyword, "true"),
+                (LexicalClass::Punctuation, "["),
+                (LexicalClass::Number, "1"),
+                (LexicalClass::Punctuation, ","),
+                (LexicalClass::Number, "2"),
+                (LexicalClass::Punctuation, ","),
+                (LexicalClass::Operator, ".."),
+                (LexicalClass::Identifier, "rest"),
+                (LexicalClass::Punctuation, "]"),
+                (LexicalClass::Keyword, "case"),
+                (LexicalClass::Keyword, "Some"),
+                (LexicalClass::Identifier, "y"),
+                (LexicalClass::Operator, "->"),
+                (LexicalClass::Identifier, "y"),
+                (LexicalClass::Punctuation, "}"),
                 (LexicalClass::Operator, "||"),
                 (LexicalClass::Keyword, "false"),
                 (LexicalClass::Operator, "&&"),
-                (LexicalClass::Identifier, "x"),
+                (LexicalClass::Identifier, "f"),
                 (LexicalClass::Operator, "|"),
-                (LexicalClass::Keyword, "perform"),
-                (LexicalClass::Identifier, "emit"),
-                (LexicalClass::Number, "1"),
-                (LexicalClass::Keyword, "else"),
-                (LexicalClass::Number, "0"),
+                (LexicalClass::Identifier, "g"),
             ]
         );
+        let map = "{ \"k\": true }";
+        let observation = lexical_observation(map, map.len(), 64);
+        let classes: Vec<_> = observation
+            .tokens
+            .iter()
+            .map(|token| (token.class, &map[token.span.clone()]))
+            .collect();
+        assert_eq!(
+            classes,
+            vec![
+                (LexicalClass::Punctuation, "{"),
+                (LexicalClass::String, "\"k\""),
+                (LexicalClass::Punctuation, ":"),
+                (LexicalClass::Keyword, "true"),
+                (LexicalClass::Punctuation, "}"),
+            ]
+        );
+        for keyword in ["record", "Some", "None", "match", "case"] {
+            assert_eq!(
+                classify(&next(keyword, 0)),
+                LexicalClass::Keyword,
+                "{keyword}"
+            );
+        }
+    }
+
+    #[test]
+    fn atom_start_rules_match_grammar() {
+        for atom in ["x", "Some", "None", "12", "\"s\"", "(", "[", "{"] {
+            assert!(next(atom, 0).starts_atom(), "{atom}");
+        }
+        for non_atom in ["if", "then", "else", "match", "case", "record"] {
+            assert!(!next(non_atom, 0).starts_atom(), "{non_atom}");
+        }
     }
 
     #[test]

@@ -10,8 +10,17 @@ mod arithmetic;
 #[cfg(test)]
 mod branching_tests;
 mod check;
+#[cfg(test)]
+mod list_tests;
+#[cfg(test)]
+mod map_tests;
 mod operations;
 mod ordinary;
+#[cfg(test)]
+mod pattern_tests;
+mod pinned;
+#[cfg(test)]
+mod pinned_tests;
 mod pipe;
 #[cfg(test)]
 mod pipe_tests;
@@ -26,6 +35,7 @@ pub use operations::{OperationId, OperationUse, Prelude};
 pub use ordinary::{
     Ordinary, OrdinaryDeclaration, OrdinaryKind, Projection, ProjectionDeclaration, ProjectionField,
 };
+pub use pinned::{Pinned, PinnedDeclaration, PinnedKind};
 pub use pipe::{PipeOperand, PipeStep, PipeSteps};
 pub use short_circuit::{ShortCircuitStep, ShortCircuitSteps};
 
@@ -40,6 +50,9 @@ pub enum Failure {
     Entry(Origin),
     DuplicateOperation(Origin),
     Unresolved(Origin),
+    NonExhaustive(Origin),
+    RefutablePattern(Origin),
+    DuplicateBinder(Origin),
     /// The callee prefix and its resolved outer constructor at the failed stage.
     NotCallable {
         site: Origin,
@@ -77,6 +90,9 @@ enum Problem {
     DuplicateOperation(Origin),
     UnsupportedType(Origin),
     Unresolved,
+    NonExhaustive,
+    RefutablePattern,
+    DuplicateBinder,
     NotCallable(Constructor),
     Unsupported,
     Solver(Error),
@@ -95,6 +111,9 @@ impl Problem {
             Self::UnsupportedType(origin) => Failure::Unsupported(origin),
             Self::Entry => Failure::Entry(site),
             Self::Unresolved => Failure::Unresolved(site),
+            Self::NonExhaustive => Failure::NonExhaustive(site),
+            Self::RefutablePattern => Failure::RefutablePattern(site),
+            Self::DuplicateBinder => Failure::DuplicateBinder(site),
             Self::NotCallable(actual) => Failure::NotCallable { site, actual },
             Self::Unsupported => Failure::Unsupported(site),
             Self::Solver(Error::Mismatch { expected, actual }) => Failure::Mismatch {
@@ -129,6 +148,16 @@ impl Parameters {
     fn range(self) -> std::ops::Range<usize> {
         self.start..self.start + self.len
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatternFact {
+    /// On a case root, the ordered static join through this arm, starting
+    /// with the scrutinee. Only the selected arm runs at evaluation time.
+    pub arm_effect: Option<JoinOperand>,
+    pub ty: crate::types::Ty,
+    /// Only a named leaf extends the lexical scope.
+    pub binding: Option<BindingId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,9 +237,19 @@ enum Detail {
     Ordinary,
     Atom,
     NonexpansiveProduct,
+    NonexpansiveOption,
+    /// Ordered map construction. Values evaluate in source order.
+    Map {
+        start: usize,
+        nonexpansive: bool,
+    },
     Literal(Parameters),
     Perform(usize),
     Infix(usize),
+    List {
+        start: usize,
+        nonexpansive: bool,
+    },
     Pipe(usize),
     ShortCircuit,
 }
@@ -229,17 +268,170 @@ pub enum Retention {
 struct Tables {
     first_binding: usize,
     ordinary: Vec<ordinary::Registered>,
+    pinned: Vec<pinned::Registered>,
     retention_work: u32,
     operations: Option<operations::Operations>,
     bindings: Vec<Binding>,
     facts: Vec<Option<Fact>>,
+    patterns: Vec<Option<PatternFact>>,
     parameters: Vec<ParameterFact>,
     stages: Vec<Application>,
-    // One index into Graph::joins per binary operator, grouped by expression.
-    infix: Vec<u32>,
+    // Ordered cumulative joins for flat infix chains and list literals.
+    join_indices: Vec<u32>,
+    // Ordered cumulative joins for map literal values.
+    map_joins: Vec<u32>,
     // One index into Application stages per forward stage, grouped by expression.
     pipes: Vec<u32>,
 }
+
+impl Tables {
+    fn map<'a>(
+        &'a self,
+        expr: Expr<'a>,
+        fact: &Fact,
+        joins: &'a [crate::types::Join],
+    ) -> Option<MapItems<'a>> {
+        let (Expression::Map(entries), Detail::Map { start, .. }) = (expr.kind(), fact.detail)
+        else {
+            return None;
+        };
+        let count = entries.len();
+        let indices = if count <= 1 {
+            &[][..]
+        } else {
+            self.map_joins.get(start..start + count - 1)?
+        };
+        Some(MapItems {
+            entries,
+            facts: &self.facts,
+            joins,
+            indices,
+            remaining: 0..count,
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        expr: Expr<'a>,
+        fact: &Fact,
+        joins: &'a [crate::types::Join],
+    ) -> Option<impl ExactSizeIterator<Item = ListItem<'a>> + DoubleEndedIterator + 'a> {
+        let (Expression::List(elements, tail), Detail::List { start, .. }) =
+            (expr.kind(), fact.detail)
+        else {
+            return None;
+        };
+        let count = elements.iter().len();
+        Some((0..count + usize::from(tail.is_some())).map(move |i| {
+            let expression = elements.get(i).or(tail).unwrap();
+            let item = self.facts[expression.index()].unwrap();
+            let prefix = if i == 0 {
+                item.effect
+            } else {
+                joins[self.join_indices[start + i - 1] as usize].result
+            };
+            ListItem {
+                expression,
+                is_tail: i == count,
+                judgment: item.judgment,
+                effect: item.effect,
+                prefix,
+            }
+        }))
+    }
+
+    fn pattern(
+        &self,
+        arena: &crate::syntax::arena::Arena,
+        pattern: crate::Pattern<'_>,
+    ) -> Option<PatternFact> {
+        if !std::ptr::eq(pattern.arena, arena) {
+            return None;
+        }
+        self.patterns[pattern.index()]
+    }
+}
+
+/// One string-key entry in source order with its static evaluation prefix.
+pub struct MapItem<'a> {
+    pub key: Span,
+    pub key_text: &'a str,
+    pub value: Expr<'a>,
+    pub judgment: Judgment,
+    pub effect: JoinOperand,
+    pub prefix: JoinOperand,
+}
+
+/// One original list operand. A final spread contributes its tail once.
+pub struct ListItem<'a> {
+    pub expression: Expr<'a>,
+    pub is_tail: bool,
+    pub judgment: Judgment,
+    pub effect: JoinOperand,
+    /// Static evaluation through this item, including identity folds.
+    pub prefix: JoinOperand,
+}
+
+/// Allocation-free, source-ordered map entries with constant-time indexed access.
+pub struct MapItems<'a> {
+    entries: crate::syntax::MapEntries<'a>,
+    facts: &'a [Option<Fact>],
+    joins: &'a [crate::types::Join],
+    indices: &'a [u32],
+    remaining: std::ops::Range<usize>,
+}
+
+impl<'a> MapItems<'a> {
+    /// Constant-time access by absolute entry index, independent of iteration.
+    pub fn get(&self, index: usize) -> Option<MapItem<'a>> {
+        let entry = self.entries.get(index)?;
+        let field = self.facts.get(entry.value.index())?.as_ref()?;
+        let prefix = if index == 0 {
+            field.effect
+        } else {
+            let slot = *self.indices.get(index - 1)? as usize;
+            self.joins.get(slot)?.result
+        };
+        Some(MapItem {
+            key: entry.key,
+            key_text: entry.key_text,
+            value: entry.value,
+            judgment: field.judgment,
+            effect: field.effect,
+            prefix,
+        })
+    }
+}
+
+impl<'a> Iterator for MapItems<'a> {
+    type Item = MapItem<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.nth(0)
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let index = self.remaining.nth(n)?;
+        self.get(index)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.remaining.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for MapItems<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.nth_back(0)
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let index = self.remaining.nth_back(n)?;
+        self.get(index)
+    }
+}
+
+impl ExactSizeIterator for MapItems<'_> {}
 
 pub struct Analysis<'s> {
     source: &'s str,
@@ -340,6 +532,26 @@ impl<'s> Analysis<'s> {
     /// Exact occurrence, even if a join reused a child's physical row.
     pub fn effect(&self, expr: Expr<'_>) -> Option<JoinOperand> {
         self.fact(expr).map(|fact| fact.effect)
+    }
+
+    /// Ordered string-key entries without allocation, including key bytes.
+    pub fn map<'a>(&'a self, expr: Expr<'a>) -> Option<MapItems<'a>> {
+        self.tables.map(expr, self.fact(expr)?, self.graph.joins())
+    }
+
+    /// Ordered elements followed by the optional spread, without allocation.
+    pub fn list<'a>(
+        &'a self,
+        expr: Expr<'a>,
+    ) -> Option<
+        impl ExactSizeIterator<Item = crate::analysis::ListItem<'a>> + DoubleEndedIterator + 'a,
+    > {
+        self.tables.list(expr, self.fact(expr)?, self.graph.joins())
+    }
+
+    /// Pattern identities are local to this parse, including discarded fields.
+    pub fn pattern(&self, pattern: crate::Pattern<'_>) -> Option<PatternFact> {
+        self.tables.pattern(&self.file.arena, pattern)
     }
 
     /// Reject expressions borrowed from another parse, even at identical spans.
@@ -526,6 +738,29 @@ pub fn analyze_with_ordinary<'s>(
         Some(planning),
         prelude,
         Selection::Ordinary(ordinary),
+        retention,
+    )
+}
+
+/// Select up to four pinned collection declarations independently of the
+/// five ordinary bootstrap entries. No declarations are implicit. Duplicate
+/// kinds, duplicate sites and reversed spans return Failure::InvalidHandle.
+pub fn analyze_with_pinned<'s>(
+    source: &'s str,
+    revision: u32,
+    prelude: Option<Prelude<'s>>,
+    pinned: &[PinnedDeclaration],
+    work: &mut u32,
+    planning: Planning,
+    retention: Retention,
+) -> Result<Analysis<'s>, Failure> {
+    run(
+        source,
+        revision,
+        work,
+        Some(planning),
+        prelude,
+        Selection::Pinned(pinned),
         retention,
     )
 }

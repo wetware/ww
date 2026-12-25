@@ -4,7 +4,7 @@
 mod names;
 
 use super::{
-    check, Application, ArithmeticSteps, Binding, BindingKind, Detail, Fact, Failure,
+    check, Application, ArithmeticSteps, Binding, BindingKind, Detail, Fact, Failure, MapItems,
     PairConstruction, ParameterFact, PipeSteps, ShortCircuitSteps, Tables,
 };
 use crate::types::{self, BindingId, Error, Graph, JoinOperand, Judgment, Origin, Planning};
@@ -118,6 +118,10 @@ impl<V> Checked<'_, V> {
         self.tables.facts[expr.index()].as_ref()
     }
 
+    pub fn pattern(&self, pattern: crate::Pattern<'_>) -> Option<super::PatternFact> {
+        self.tables.pattern(&self.parsed.arena, pattern)
+    }
+
     /// Includes a discarded top-level definition even when target is absent.
     pub fn definition(&self) -> Option<&Binding> {
         self.tables.definition()
@@ -155,9 +159,23 @@ impl<V> Checked<'_, V> {
         self.tables.stages(expr)
     }
 
+    /// Ordered elements followed by the optional spread, without allocation.
+    pub fn list<'a>(
+        &'a self,
+        expr: Expr<'a>,
+    ) -> Option<
+        impl ExactSizeIterator<Item = crate::analysis::ListItem<'a>> + DoubleEndedIterator + 'a,
+    > {
+        self.tables.list(expr, self.fact(expr)?, self.graph.joins())
+    }
+
     pub fn arithmetic<'a>(&'a self, expr: Expr<'a>) -> Option<ArithmeticSteps<'a>> {
         self.tables
             .arithmetic(expr, self.fact(expr)?, self.graph.joins())
+    }
+
+    pub fn map<'a>(&'a self, expr: Expr<'a>) -> Option<MapItems<'a>> {
+        self.tables.map(expr, self.fact(expr)?, self.graph.joins())
     }
 
     pub fn pipe<'a>(&'a self, expr: Expr<'a>) -> Option<PipeSteps<'a>> {

@@ -247,6 +247,18 @@ fn prepare_observation(
             prepared.message = "unbound name".into();
             prepared.missing(Missing::LookupNamespace);
         }
+        Detail::NonExhaustive => {
+            prepared.code = "check.non_exhaustive";
+            prepared.message = "match does not cover every case".into();
+        }
+        Detail::RefutablePattern => {
+            prepared.code = "check.refutable_pattern";
+            prepared.message = "use match for a pattern that can fail".into();
+        }
+        Detail::DuplicateBinder => {
+            prepared.code = "check.duplicate_binder";
+            prepared.message = "name bound twice in one pattern".into();
+        }
         Detail::NotCallable { actual } => {
             prepared.code = "check.not_callable";
             prepared.expected = Some("function");
@@ -658,6 +670,21 @@ fn apply_brief(prepared: &mut Prepared, detail: &Detail<'_>) {
             "this name is not defined in this scope".into(),
             Some("Check the spelling, or define the name before using it.".into()),
         ),
+        Detail::NonExhaustive => (
+            "match does not cover every case".into(),
+            Some("Add the missing pattern arms so every possible value is covered.".into()),
+        ),
+        Detail::RefutablePattern => (
+            "use match for a pattern that can fail".into(),
+            Some(
+                "Use a match expression for refutable list, literal or constructor patterns."
+                    .into(),
+            ),
+        ),
+        Detail::DuplicateBinder => (
+            "name bound twice in one pattern".into(),
+            Some("Rename or discard repeated pattern binders.".into()),
+        ),
         Detail::NotCallable { actual } => (
             format!(
                 "this expression has type `{}`, so it cannot be called as a function",
@@ -911,6 +938,18 @@ fn apply_guidance(prepared: &mut Prepared, detail: &Detail<'_>) {
             "The checker found no visible binding for this name.".into(),
             "Define the name before this use or check its spelling.".into(),
         ),
+        Detail::NonExhaustive => (
+            "This match does not cover every possible value of its subject.".into(),
+            "Add the missing pattern arms so every possible value is covered.".into(),
+        ),
+        Detail::RefutablePattern => (
+            "This pattern can fail to match without a match expression.".into(),
+            "Use a match expression for refutable list, literal or constructor patterns.".into(),
+        ),
+        Detail::DuplicateBinder => (
+            "This pattern binds the same name more than once.".into(),
+            "Rename or discard repeated pattern binders.".into(),
+        ),
         Detail::NotCallable { actual } => (
             format!(
                 "The value at this stage has type `{}`, which is not a function.",
@@ -1021,6 +1060,8 @@ fn expected_action(expected: Constructor) -> &'static str {
         Constructor::Byte => "Use an expression with type `byte`.",
         Constructor::String => "Use an expression with type `string`.",
         Constructor::Option => "Use an `option` expression.",
+        Constructor::Map => "Use a map literal with consistent value types.",
+        Constructor::List => "Use a list expression.",
         Constructor::Pair => "Use a pair expression `(left, right)`.",
         Constructor::Function => "Use a function, or apply a function to the required arguments.",
     }
@@ -1114,6 +1155,8 @@ fn constructor(constructor: Constructor) -> &'static str {
         Constructor::Byte => "byte",
         Constructor::String => "string",
         Constructor::Option => "option",
+        Constructor::Map => "map",
+        Constructor::List => "list",
         Constructor::Pair => "pair",
         Constructor::Function => "function",
     }

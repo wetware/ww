@@ -1,6 +1,8 @@
 //! Opt-in parser qualification. Each row runs in a fresh ordinary Cell.
 #[path = "../glia/frontend/tests/fixtures/arithmetic_cases.rs"]
 mod arithmetic_cases;
+#[path = "../glia/frontend/tests/fixtures/collections_cases.rs"]
+mod collection_cases;
 #[path = "../glia/frontend/tests/fixtures/operation_cases.rs"]
 mod operation_cases;
 #[path = "../glia/frontend/tests/fixtures/ordinary_cases.rs"]
@@ -294,6 +296,20 @@ async fn parser_cell() {
     let links = include_str!("../glia/frontend/tests/fixtures/links.glia");
     for mode in *b"KL" {
         run(
+            "source-map",
+            mode,
+            "map\0\0let table = {\"é\": 1, \"e\u{301}\": 2} let main () = let _ = table in ()",
+            "checked",
+        )
+        .await;
+        run(
+            "source-map-mixed",
+            mode,
+            "map\0\0let main () = let _ = {\"a\": 1, \"b\": \"x\"} in ()",
+            "mismatch",
+        )
+        .await;
+        run(
             "source-pipe",
             mode,
             "pipe\0\0let inc x = x + 1 let run () = 1 | inc | inc let main () = let _ = run () in ()",
@@ -336,6 +352,105 @@ async fn parser_cell() {
         )
         .await;
         run(
+            "source-lists",
+            mode,
+            &format!(
+                "lists\0\0{}",
+                include_str!("../glia/frontend/tests/fixtures/list-links.glia")
+            ),
+            "checked",
+        )
+        .await;
+        for (case, source, verdict) in [
+            (
+                "empty-only",
+                "let f xs = match xs {case [] -> ()} let main () = ()",
+                "incomplete",
+            ),
+            (
+                "cons-only",
+                "let f xs = match xs {case [x, .._] -> x} let main () = ()",
+                "incomplete",
+            ),
+            ("mixed", "let main () = let _ = [1, true] in ()", "mismatch"),
+            ("tail", "let main () = let _ = [1, ..2] in ()", "mismatch"),
+            ("self", "let f x = [x, ..x] let main () = ()", "infinite"),
+            (
+                "refutable",
+                "let main () = let [x, .._] = [()] in x",
+                "refutable",
+            ),
+            ("index", "let main () = first[1]", "index"),
+            (
+                "arm",
+                "let main () !pure = let _ = [(), ..[perform emit 7]] in ()",
+                "conflict",
+            ),
+        ] {
+            let input = format!("{case}\0operation emit : i32 -> unit !{{output}}\0{source}");
+            run(&format!("source-list-{case}"), mode, &input, verdict).await;
+        }
+        run(
+            "source-bump",
+            mode,
+            &format!(
+                "bump\0\0{}",
+                include_str!("../glia/frontend/tests/fixtures/bump.glia")
+            ),
+            "checked",
+        )
+        .await;
+        for (case, source, verdict) in [
+            (
+                "some-only",
+                "let main () = match None {case Some _ -> ()}",
+                "incomplete",
+            ),
+            (
+                "none-only",
+                "let main () = match None {case None -> ()}",
+                "incomplete",
+            ),
+            (
+                "different",
+                "let main () = match None {case None -> () case Some _ -> 1}",
+                "mismatch",
+            ),
+            (
+                "refutable",
+                "let main () = let Some x = Some () in x",
+                "refutable",
+            ),
+            (
+                "nonint",
+                r#"let repeated p = let (_,n) = p in n > 1 let main () = let _ = repeated ("/docs", true) in ()"#,
+                "mismatch",
+            ),
+            (
+                "none-writes",
+                "let main () !pure = match Some 1 {case Some _ -> () case None -> perform emit 7}",
+                "conflict",
+            ),
+            (
+                "some-writes",
+                "let main () !pure = match None {case Some n -> perform emit 7 case None -> ()}",
+                "conflict",
+            ),
+            (
+                "callback",
+                "let visit f x = match x {case None -> () case Some n -> f n} let main () !pure = visit (func n -> perform emit 7) None",
+                "conflict",
+            ),
+        ] {
+            let name = if verdict == "conflict" { "arm" } else { case };
+            run(
+                &format!("source-match-{case}"),
+                mode,
+                &format!("{name}\0operation emit : i32 -> unit !{{output}}\0{source}"),
+                verdict,
+            ).await;
+        }
+        run(
             "source-links",
             mode,
             &format!("links\0\0{links}"),
@@ -356,6 +471,18 @@ async fn parser_cell() {
             "mismatch",
         )
         .await;
+    }
+    for c in collection_cases::cases() {
+        let profile = if c.schemes { "S" } else { "N" };
+        let prelude = if c.prelude {
+            collection_cases::PRELUDE
+        } else {
+            ""
+        };
+        let input = format!("pinned-{profile}-{}\0{prelude}\0{}", c.id, c.source);
+        for mode in *b"KL" {
+            run(&format!("source-pinned-{}", c.id), mode, &input, c.expected).await;
+        }
     }
     for (name, command, expected) in operation_cases::cases() {
         let input = format!("{name}\0{}\0{command}", operation_cases::PRELUDE);

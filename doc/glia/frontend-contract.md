@@ -18,18 +18,29 @@ definition = "let" binder [ parameter { parameter } [ "!pure" ] ] "=" expr
 binder     = identifier | "_"
 parameter  = binder | "(" ")"
 expr       = definition "in" expr | "func" parameter { parameter } "->" expr
+           | "let" pair_pat "=" expr "in" expr
+           | "match" expr "{" arm { arm } "}"
            | "if" expr "then" expr "else" expr | pipe
 pipe       = or { "|" or }
 or         = and { "||" and }
 and        = compare { "&&" compare }
 compare    = sum [ comparison sum ]
+arm        = "case" pattern "->" expr
+pattern    = binder | "None" | "Some" pattern | "true" | "false"
+           | pair_pat | list_pat | "(" pattern ")"
+pair_pat   = "(" pattern "," pattern ")"
+list_pat   = "[" [ pattern { "," pattern } [ "," ".." binder ] ] "]"
 comparison = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum        = product { ("+" | "-") product }
 product    = unary { "*" unary }
 unary      = "-" unary | apply
 apply      = ( atom | "perform" name atom ) { atom }
-atom       = name | decimal | string_literal | "true" | "false"
-           | "(" [ expr [ "," expr ] ] ")"
+atom       = "None" | "Some" atom
+           | name | decimal | string_literal | "true" | "false"
+           | "[" [ expr { "," expr } [ "," ".." expr ] ] "]"
+           | "(" [ expr [ "," expr ] ] ")" | map
+map        = "{" [ map_entry { "," map_entry } ] "}"
+map_entry  = string_literal ":" expr
 name       = identifier [ "::" identifier ]
 
 prelude    = { "operation" name ":" type "->" type "!" "{" effects "}" }
@@ -40,9 +51,12 @@ effect     = identifier [ "(" identifier ")" ]
 
 Identifiers match `[A-Za-z][A-Za-z0-9_]*`. Reserve `let`, `in`, `func`,
 `perform` and `operation`. In source expressions and binders, also reserve
-`true`, `false`, `if`, `then` and `else`. These five words remain available as
-members after `::`. Recognize `!pure` as one token. In a type,
-`Option` requires one type argument.
+`true`, `false`, `if`, `then`, `else`, `Some`, `None`, `match`, `case` and
+`record`. These additional words remain available as members after `::`.
+Recognize `!pure` as one token. `||` and `&&` are short-circuit tokens and
+do not parse as two pipe stages or two applications. A `{`
+immediately followed by `case` opens match arms; an ordinary `{` begins a
+map literal. In a type, `Option` requires one type argument.
 `decimal` contains one or more ASCII digits. Whitespace, including newline,
 separates tokens where needed. A new top-level `let` starts the next
 definition. A local `let` requires `in`. `_` discards a value.
@@ -57,6 +71,20 @@ quotes. Preserve the decoded bytes without normalization. The span
 includes the quotes and uses the original source byte offsets. The
 literal has type `string` and an empty evaluation row. Leave a gap
 in `f "x"`. The adjacent form `f"x"` is reserved for interpolation.
+
+A map literal has one value type and string keys written as string literals.
+`{}` introduces a fresh value type. Each nonempty entry evaluates its value
+from left to right and unifies it with the shared value type. A conflicting
+value reports the mismatch at that value's span. Keys decode by the same
+rules as string literals and preserve exact UTF-8 bytes without
+normalization. Duplicate-key literal policy remains unspecified. A map
+literal generalizes eligible value variables when every value is
+nonexpansive. Use `Expression::Map`, `Analysis::map` or `Checked::map` for
+ordered key spans, decoded key bytes, value judgments, exact effect
+occurrences and cumulative prefixes. Map entry views support constant-time
+indexed access and exact remaining length. Command IR and the scalar shell
+reject map literals as `Unsupported`; selected lookup and update declarations
+grant no runtime behavior.
 
 Comparisons bind less tightly than arithmetic. Reject ungrouped chains.
 The checker supports signed i32 ordering and equality, and equality of
@@ -78,7 +106,8 @@ for ordered `PipeStep` values; each stage reuses an `Application` with the
 input judgment as argument and the stage judgment as callee. A type mismatch
 reports the incompatible stage span using the preceding result and expected
 input. The pipe belongs inside a binding's right-hand side. Keep inline and
-leading-bar multiline forms equivalent.
+leading-bar multiline forms equivalent. `||` and `&&` bind more tightly
+than `|` as described below.
 
 Short-circuit Boolean operators `&&` and `||` bind more tightly than `|`
 and less tightly than comparisons, arithmetic and application. Both are
@@ -94,23 +123,47 @@ both operands and the exact operator span; `Analysis::short_circuit` and
 offending operand span. In `a || b | f`, `f` receives the short-circuit
 result because `|` remains lowest precedence.
 
+Use `Some (f x)` for a computed payload. A local pair binding accepts
+only names, discards and nested pairs. Pattern names start with a
+lowercase letter and must be unique within one pattern. Evaluate the
+initializer once. Both fields become visible in the body together.
+Top-level definitions still require a single binder.
+
+An immutable list has one element type. Evaluate the elements once in
+source order, followed by the optional tail. In `[x, y, ..xs]`, the tail
+`xs` must be a list of the same element type. Write `first [1]` with a
+gap. The adjacent form `first[1]` is reserved for indexing and rejected.
+List patterns without a tail require an exact length. A final `..name`
+binds the remaining list and `.._` discards it. Require at least one
+head before a tail. List patterns are refutable and require a match.
+
+A match evaluates its subject once and executes only the first matching
+arm. Check all arms against a common result type. Include the subject
+and all arms in static effect inference. Cover every possible value of
+the subject type, even for a literal subject.
+
 These are [source checking rules](source-analysis.md#branching),
-[forward application rules](source-analysis.md#forward-application) and
-[Boolean short-circuit rules](source-analysis.md#boolean-short-circuit).
+[forward application rules](source-analysis.md#forward-application),
+[Boolean short-circuit rules](source-analysis.md#boolean-short-circuit),
+[list rules](source-analysis.md#immutable-lists),
+[map rules](source-analysis.md#map-types-and-literals),
+[option and pattern rules](source-analysis.md#options-and-local-patterns) and
+[pinned collection declarations](source-analysis.md#pinned-collection-declarations).
 Checked IR retains each pipeline stage, operator span, cumulative span,
 ordered joins and application occurrence. Command specialization and
-emission execute supported closed unary scalar/string stage transformations
-and closed callback literals. Unsupported stage constructions, captures
-and dynamic targets remain `Unsupported`. Short-circuit expressions retain
-explicit operator identity, original operands and ordered joins through
-checked IR; command specialization and emission evaluate the left operand
-once and the right only when selected, preserve both static effects and
-short-circuit typed failure without replay. Static effects and `!pure`
-checks include both operands even when the right operand is skipped at
-runtime; left-once/right-selected execution is preserved without replay.
-The scalar shell adapter still rejects checked pipeline and short-circuit
-forms as `Unsupported`. This slice makes no installed, collection-lowering,
-representation or authority claim.
+emission execute scalar comparisons and expression conditionals, supported
+closed unary scalar/string pipeline stages and closed callback literals.
+Pipelines evaluate their input once and stages left-to-right; short-circuit
+expressions retain explicit operator identity, original operands and ordered
+joins through checked IR, evaluate the left operand once and the right only
+when selected, preserve both static effects and short-circuit typed failure
+without replay. Unsupported stage constructions, captures and dynamic
+targets remain `Unsupported`. Map, list, option constructor, match,
+destructuring and pinned collection lowering remain `Unsupported` in command
+IR at their source spans. The scalar shell adapter still rejects checked
+comparison, conditional, pipeline, short-circuit, list, map, match and
+destructuring forms as `Unsupported`. This slice makes no installed,
+collection-lowering, representation or authority claim.
 
 Group parameters by juxtaposition. `let f x y = body` invokes `body` when
 the second argument arrives. Allow `!pure` after the last parameter to pin
@@ -138,8 +191,17 @@ and higher-order functions over pairs remain available.
 Ordinary bindings, including higher-order helpers, use application. Thus
 `perform double 3` parses, then fails checking because `double` names a
 function. These forms cover the M1 corpus without function annotations on every
-definition. Full type annotations, general effect-row syntax, pattern matching
+definition. Full type annotations, general effect-row syntax, user-defined variants
 and handler grammar remain later work.
+
+The five ordinary bootstrap declarations (`Pair::first`, `Pair::second`,
+`Byte::of_i32`, `Byte::to_i32`, `Option::fold`) remain unchanged. Callers
+can separately select up to four pinned collection declarations for
+`List::map`, `List::fold`, `Map::get` and `Map::update` through
+`analyze_with_pinned`. They are source/prelude declarations with
+caller-supplied revision-qualified origins, not extra ordinary slots,
+module imports or runtime authority. Their schemes and observation
+contract are in [source analysis](source-analysis.md#pinned-collection-declarations).
 
 ## Operand order (#866)
 
