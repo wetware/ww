@@ -104,6 +104,25 @@ fn scan(module: &Module) -> Vec<Dependency> {
                         stack.push(first);
                         stack.extend(stages.iter().map(|(_, stage)| stage));
                     }
+                    Expression::Map(entries) => {
+                        stack.extend(entries.iter().map(|entry| entry.value));
+                    }
+                    Expression::List(arguments, spread) => {
+                        stack.extend(arguments.iter());
+                        if let Some(spread) = spread {
+                            stack.push(spread);
+                        }
+                    }
+                    Expression::OptionNone => {}
+                    Expression::OptionSome(inner) => stack.push(inner),
+                    Expression::Match(subject, arms) => {
+                        stack.push(subject);
+                        stack.extend(arms.iter().map(|(_, arm)| arm));
+                    }
+                    Expression::Destructure(_, value, body) => {
+                        stack.push(body);
+                        stack.push(value);
+                    }
                     Expression::Integer(_)
                     | Expression::Bool(_)
                     | Expression::String(_)

@@ -2812,6 +2812,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "glia-library"
+version = "0.1.0"
+
+[[package]]
 name = "glia-shell"
 version = "0.1.0"
 
@@ -8202,6 +8206,7 @@ dependencies = [
  "dirs",
  "ed25519-dalek 2.2.0",
  "futures",
+ "glia-library",
  "glia-shell",
  "hex",
  "indicatif",
