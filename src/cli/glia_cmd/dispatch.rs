@@ -11,6 +11,7 @@ use ww::system_capnp::membrane;
 
 const DIAGNOSTIC_LIMIT: usize = 16 * 1024;
 pub(super) const BEFORE_DRIVER: &str = "before driver";
+pub(super) const UNCONFIRMED_DRIVER: &str = "without a confirmed driver process";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Cleanup {
@@ -79,7 +80,7 @@ async fn invoke<A>(
 impl<A> Report<A> {
     fn accepted(self) -> Result<A> {
         let status = || {
-            let stage = if self.stage == BEFORE_DRIVER {
+            let stage = if self.stage == BEFORE_DRIVER || self.stage == UNCONFIRMED_DRIVER {
                 self.stage.to_owned()
             } else {
                 format!("at {}", self.stage)

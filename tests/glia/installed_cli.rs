@@ -376,18 +376,16 @@ async fn withheld(package: Package) -> Result<()> {
     }
     ensure!(!stderr.contains("remote exception"), "{stderr}");
     ensure!(!stderr.contains("Failed:"), "{stderr}");
-    let cleanup = if missing.is_some() {
-        "Unconfirmed"
+    let status = if missing.is_some() {
+        "Error: compilation failed without a confirmed driver process (exit unknown, cleanup Unconfirmed): "
     } else {
-        "NotDispatched"
+        "Error: compilation failed before driver (exit unknown, cleanup NotDispatched): "
     };
-    ensure!(
-        stderr.contains(&format!(
-            "Error: compilation failed before driver (exit unknown, cleanup {cleanup}): "
-        )),
-        "{stderr}"
-    );
+    ensure!(stderr.contains(status), "{stderr}");
     ensure!(!stderr.contains("compilation failed at driver"), "{stderr}");
+    if missing.is_some() {
+        ensure!(!stderr.contains("before driver"), "{stderr}");
+    }
     if let Some(path) = missing {
         for role in [DRIVER, FRONTEND, ASSEMBLER] {
             if role != path {
@@ -416,10 +414,11 @@ async fn withheld(package: Package) -> Result<()> {
         let again = String::from_utf8_lossy(&again.stderr);
         ensure!(
             again.contains(
-                "Error: compilation failed before driver (exit unknown, cleanup Unconfirmed): "
+                "Error: compilation failed without a confirmed driver process (exit unknown, cleanup Unconfirmed): "
             ),
             "{again}"
         );
+        ensure!(!again.contains("before driver"), "{again}");
         ensure!(!again.contains("remote exception"), "{again}");
         // An unauthorized principal gets no session and learns no inventory.
         let other = ww::keys::generate()?;

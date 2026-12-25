@@ -591,6 +591,7 @@ async fn broken_source_grant_preserves_bounded_error_over_rpc() -> Result<()> {
                     .await;
                     assert_eq!(report.cleanup, Cleanup::Unconfirmed);
                     assert_eq!(report.exit, None);
+                    assert_eq!(report.stage, super::super::dispatch::UNCONFIRMED_DRIVER);
                     assert!(report.diagnostics.is_empty());
                     let error = report.result.err().expect("expected error");
                     assert_eq!(format!("{error:#}"), expected);
@@ -602,6 +603,7 @@ async fn broken_source_grant_preserves_bounded_error_over_rpc() -> Result<()> {
                     )
                     .await;
                     assert_eq!(cancelled.cleanup, Cleanup::NotDispatched);
+                    assert_eq!(cancelled.stage, super::super::dispatch::BEFORE_DRIVER);
                     assert!(cancelled
                         .result
                         .err()
@@ -624,6 +626,7 @@ async fn broken_source_grant_preserves_bounded_error_over_rpc() -> Result<()> {
                     )
                     .await;
                     assert_eq!(retired.cleanup, Cleanup::Unconfirmed);
+                    assert_eq!(retired.stage, super::super::dispatch::UNCONFIRMED_DRIVER);
                     let retired = retired.result.err().expect("expected error");
                     assert_eq!(format!("{retired:#}"), "source session generation retired");
                     Ok(())
@@ -733,6 +736,7 @@ async fn working_source_invokes_spawn_without_preflight() -> Result<()> {
     .await;
     assert_eq!(report.cleanup, Cleanup::Unconfirmed);
     assert_eq!(report.exit, None);
+    assert_eq!(report.stage, super::super::dispatch::UNCONFIRMED_DRIVER);
     assert_eq!(bytecode_calls.get(), 0, "unexpected preflight RPC");
     assert_eq!(spawn_calls.get(), 1, "spawn was not invoked exactly once");
     let error = report.result.err().expect("expected error");
@@ -788,7 +792,7 @@ fn present_failure_validates_admission_text_and_preserves_control_failures() {
     };
     assert_eq!(
         format!("{:#}", present_failure(disconnected)),
-        "transport failure before driver"
+        "transport failure"
     );
 }
 
@@ -814,6 +818,111 @@ impl executor::Server for CountedExecutor {
         self.spawn_calls.set(self.spawn_calls.get() + 1);
         Err(capnp::Error::failed("spawn rejected".into()))
     }
+}
+
+struct FailedSpawnExecutor {
+    message: String,
+}
+impl executor::Server for FailedSpawnExecutor {
+    async fn spawn(
+        self: Rc<Self>,
+        _: executor::SpawnParams,
+        _: executor::SpawnResults,
+    ) -> capnp::Result<()> {
+        Err(capnp::Error::failed(self.message.clone()))
+    }
+}
+
+async fn spawn_failure_outcome(
+    message: &str,
+) -> Result<(Cleanup, Option<i32>, &'static str, String)> {
+    let key = ww::keys::generate()?;
+    let recipient = key.verifying_key();
+    let peer_key = ww::keys::to_libp2p(&key)?;
+    let peer = peer_key.public().to_peer_id();
+    let failed: executor::Client = capnp_rpc::new_client(FailedSpawnExecutor {
+        message: message.to_owned(),
+    });
+    let session: membrane::Client = capnp_rpc::new_client(StaticSession {
+        peer,
+        grants: vec![(GRANT, failed)],
+    });
+    let policy: auth_policy::Client = capnp_rpc::new_client(StaticPolicy { recipient, session });
+    let guard = EpochGuard::fixed(Epoch::zero());
+    let registration = RegisteredPolicy {
+        policy,
+        issuer: None,
+    };
+    let terminal = TerminalServer::with_registered_policy(peer, guard, registration).single_use();
+    let (client, stream) = tokio::io::duplex(8192);
+    let host = tokio::task::LocalSet::new();
+    let server = {
+        let _enter = host.enter();
+        serve(capnp_rpc::new_client(terminal), stream)
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(tokio::task::LocalSet::new().run_until(
+            exercise_client(
+                client,
+                peer,
+                peer_key,
+                std::future::pending(),
+                async |mut session| {
+                    let report = source(
+                        session.grant,
+                        b"let main () =".to_vec(),
+                        session.interrupt.as_mut(),
+                    )
+                    .await;
+                    let error = report.result.err().expect("expected error");
+                    Ok((
+                        report.cleanup,
+                        report.exit,
+                        report.stage,
+                        format!("{error:#}"),
+                    ))
+                },
+            ),
+        ))
+    });
+    let (result, closed) = host.run_until(async { tokio::join!(task, server) }).await;
+    closed??;
+    host.await;
+    result?
+}
+
+#[tokio::test]
+async fn ambiguous_spawn_failure_preserves_unconfirmed_lifecycle_and_safe_fallback() -> Result<()> {
+    let canonical = super::admission::message(super::admission::AdmissionCause::ToolAbsent(
+        super::admission::ToolRole::Assembler,
+    ));
+    let generic = super::admission::message(super::admission::AdmissionCause::Unavailable);
+    let malformed =
+        "session lacks installed source grant: the installed generation lacks ../secret";
+    let arbitrary = "internal server detail";
+    for (message, expected) in [
+        (canonical.as_str(), canonical.as_str()),
+        (malformed, generic.as_str()),
+        (arbitrary, generic.as_str()),
+        (
+            "wetware/call-guard/staleEpoch: retired",
+            "source session generation retired",
+        ),
+    ] {
+        let (cleanup, exit, stage, error) = spawn_failure_outcome(message).await?;
+        assert_eq!(cleanup, Cleanup::Unconfirmed, "{message}");
+        assert_eq!(exit, None, "{message}");
+        assert_eq!(
+            stage,
+            super::super::dispatch::UNCONFIRMED_DRIVER,
+            "{message}"
+        );
+        assert_eq!(error, expected, "{message}");
+        assert!(!error.contains("../secret"), "{message}: {error}");
+        assert!(!error.contains(arbitrary), "{message}: {error}");
+        assert!(!error.contains("before driver"), "{message}: {error}");
+    }
+    Ok(())
 }
 
 struct StaticPolicy {

@@ -1,0 +1,100 @@
+# ErrorClient admission convention (`glia.source`)
+
+**Status:** adopted for the Glia development policy's `glia.source` grant
+(#868) only. This is **not** a general Wetware convention. Do not apply it to
+other capabilities without separate architectural review. It adds no Cap'n
+Proto interface or schema field, status capability, diagnostic registry or
+additional RPC round trip.
+
+## Semantics
+
+The issuer is the bound development source policy. For `glia.source`:
+
+- Unauthorized or absent grant: the session exports no `glia.source` capability.
+  The client reports the exact generic denial
+  `session lacks installed source grant`. The stock owner policy takes this
+  path; `policy_not_configured` is reserved and not produced by current code.
+- Authorized but unavailable: the issuer exports a permanently broken
+  `executor::Client` carrying a bounded disclosure-safe diagnostic. The
+  implementation reuses the pinned fork's public
+  `capnp_rpc::new_future_client::<executor::Client>` with a ready-failed
+  future; no private RPC machinery is duplicated.
+- Authorized and available: the issuer exports the working `glia.source`
+  capability.
+
+The broken capability preserves its error across remote invocation,
+pipelining, delegation and repeated calls. Two hazards matter to future
+consumers:
+
+- `when_resolved()` can resolve successfully for a broken reference; it is not
+  an availability check.
+- `authority::get_extra` succeeds for a broken entry; capability presence is
+  not usability. Every method call fails closed.
+
+A broken-capability exception is indistinguishable from an identical exception
+returned by a live server. The client must never use error text to infer
+process lifecycle, authorization or dispatch state.
+
+## Dispatch accounting
+
+- The client invokes `spawn` directly. There is no preflight RPC on the
+  successful compilation path.
+- When no spawn request was issued (absent capability, invalid input,
+  pre-send cancellation), cleanup remains `NotDispatched` and stage wording may
+  say `before driver`.
+- When a spawn request was issued but no `Process` was obtained (including a
+  broken capability, an RPC rejection, transport loss or interruption before
+  reply), cleanup is `Unconfirmed` and exit is unknown. The client cannot
+  establish whether a driver process started. Status wording says
+  `compilation failed without a confirmed driver process`; it never claims the
+  driver never started.
+- Once a `Process` is obtained, stage is `driver`. Successful compilation still
+  requires `cleanup Confirmed` and exit 0; confirmed failure retains its exit
+  code and diagnostics.
+- Lifecycle state comes only from capability presence and client dispatch
+  state, never from exception prose. Invoking an ErrorClient creates no
+  compiler process (verified by installed Host metrics for successful Cell
+  instantiations and accepted spawn admissions remaining unchanged).
+- Cancellation, destination preservation, artifact integrity and independent
+  execution authorization are unchanged.
+
+## Presentation filtering
+
+Issuer diagnostics are bounded: for an allowlisted missing compiler role,
+`session lacks installed source grant: the installed generation lacks
+<bin/glia/driver.wasm|bin/glia/frontend.wasm|bin/glia/assembler.wasm>`;
+otherwise the generic denial. Only those canonical forms (plus reserved policy
+wording) are recognized. Malformed, out-of-set or arbitrary `Failed` text falls
+back to the generic string. Internal `Failed: remote exception:` framing and
+arbitrary server detail are not displayed.
+
+Canonical recognition is **exclusively bounded presentation filtering**. A
+matched phrase is never authoritative admission, dispatch or lifecycle evidence.
+Structured call-guard failures (`PermissionDenied`, `TargetRevoked`,
+`StaleEpoch`) and structured RPC classes (`Overloaded`, `Disconnected`,
+`Unimplemented`) map to fixed safe phrases without interpolation and remain
+distinct from admission causes and compiler `Observation` classes.
+
+## Limitations
+
+- No structured cause, telemetry, generation identity or admission record is
+  carried; `policy_not_configured` has no current issuer.
+- Broken and live-server failures with the same exception are indistinguishable;
+  arbitrary server failures are intentionally hidden behind a safe fallback.
+- Transport loss and epoch retirement mask the issuer diagnostic (safe
+  transport/session-retirement phrases); both retain `Unconfirmed` when no
+  process was confirmed.
+- The client cannot prove `NotDispatched` after issuing a spawn request; there
+  is no fallback authority or retried start.
+- ErrorClients are suitable only for narrow binary-authorized capabilities
+  where a closed bounded diagnostic and conservative `Unconfirmed` lifecycle
+  are acceptable. Where structured causes, exact pre-dispatch accounting,
+  multiple role items, telemetry or rich remediation are required, a typed
+  diagnostic/status carrier remains preferable.
+- This convention is not generalized across Wetware; any other capability
+  needs separate architectural review and its own accounting/authorization
+  analysis.
+
+Verification lives in `src/cli/glia_cmd/compile/admission.rs`,
+`src/cli/glia_cmd/compile/tests.rs`,
+`src/cli/glia_cmd/dispatch/tests.rs` and `tests/glia/installed_cli.rs`.

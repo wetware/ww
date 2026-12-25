@@ -1,5 +1,4 @@
-//! Bounded pre-dispatch admission diagnostics for a withheld `glia.source`
-//! grant.
+//! Bounded admission diagnostics for a withheld `glia.source` grant.
 //!
 //! The issuer alone determines an authoritative admission cause. The client
 //! never infers a cause and never inspects installation state outside the
@@ -117,6 +116,9 @@ pub(crate) fn denial(cause: AdmissionCause) -> anyhow::Error {
 /// recognized. Any other text (including an arbitrary path, extra suffix,
 /// malformed cause or unrelated server failure) returns `None` so callers can
 /// fall back without displaying it.
+///
+/// This is presentation filtering only. Recognized text must never be treated
+/// as authoritative admission, dispatch or lifecycle evidence.
 pub(crate) fn recognize(text: &str) -> Option<AdmissionCause> {
     if text == message(AdmissionCause::Unavailable) {
         return Some(AdmissionCause::Unavailable);

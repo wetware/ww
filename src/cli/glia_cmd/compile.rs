@@ -208,7 +208,7 @@ async fn transfer(
     Ok((code, bytes))
 }
 
-use super::dispatch::{Cleanup, BEFORE_DRIVER};
+use super::dispatch::{Cleanup, BEFORE_DRIVER, UNCONFIRMED_DRIVER};
 use crate::auth_cmd::Interrupt;
 use std::time::Duration;
 use ww::system_capnp::{membrane, process};
@@ -243,9 +243,12 @@ pub(super) async fn source(
 
 /// Present a capability failure without the RPC library's transport wrapper.
 ///
-/// Remote exceptions arrive with `remote exception: ` stored in `extra`.
-/// Strip only that fixed wrapper for display; dispatch lifecycle is derived
-/// from the operation's dispatch state, never from error prose.
+/// Canonical recognition is presentation filtering only. It never supplies
+/// admission, dispatch or lifecycle evidence; those come solely from
+/// capability presence and the operation's dispatch state. Remote exceptions
+/// arrive with `remote exception: ` stored in `extra`; strip only that fixed
+/// wrapper, validate bounded admission forms, and fall back to fixed safe
+/// phrases so arbitrary server detail is not displayed.
 fn present_failure(error: capnp::Error) -> anyhow::Error {
     if let Some(code) = authority::call_failure_code(&error) {
         return match code {
@@ -273,7 +276,7 @@ fn present_failure(error: capnp::Error) -> anyhow::Error {
             ),
         },
         capnp::ErrorKind::Overloaded => anyhow::anyhow!("source executor is busy"),
-        capnp::ErrorKind::Disconnected => anyhow::anyhow!("transport failure before driver"),
+        capnp::ErrorKind::Disconnected => anyhow::anyhow!("transport failure"),
         capnp::ErrorKind::Unimplemented => {
             anyhow::anyhow!("source executor does not support compilation")
         }
@@ -311,6 +314,9 @@ async fn invoke(
         anyhow::bail!("compilation interrupted");
     }
     report.cleanup = Cleanup::Unconfirmed;
+    // A spawn request has been issued. Until a Process is obtained, the
+    // client cannot establish whether the driver started.
+    report.stage = UNCONFIRMED_DRIVER;
     let sent = request.send().promise;
     let reply = async move {
         let response = sent.await.map_err(present_failure)?;
