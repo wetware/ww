@@ -7,12 +7,13 @@ use cid::Cid;
 use ed25519_dalek::VerifyingKey;
 use std::{rc::Rc, sync::Arc};
 use tokio::sync::Semaphore;
+use unicode_segmentation::UnicodeSegmentation;
 use ww::system_capnp::{auth_policy, executor};
 
 const PATHS: [&str; 3] = [
-    "bin/glia/driver.wasm",
-    "bin/glia/frontend.wasm",
-    "bin/glia/assembler.wasm",
+    admission::ToolRole::Driver.path(),
+    admission::ToolRole::Frontend.path(),
+    admission::ToolRole::Assembler.path(),
 ];
 const FUEL: u64 = 10_000_000_000;
 
@@ -141,6 +142,7 @@ impl Tools {
     }
 }
 
+mod admission;
 mod binding;
 pub(crate) mod policy;
 mod program;
@@ -207,7 +209,7 @@ async fn transfer(
     Ok((code, bytes))
 }
 
-use super::dispatch::Cleanup;
+use super::dispatch::{Cleanup, BEFORE_DRIVER, UNCONFIRMED_DRIVER};
 use crate::auth_cmd::Interrupt;
 use std::time::Duration;
 use ww::system_capnp::{membrane, process};
@@ -230,7 +232,7 @@ pub(super) async fn source(
         result: Err(anyhow::anyhow!("source compilation denied")),
         diagnostics: Vec::new(),
         truncated: false,
-        stage: "driver",
+        stage: BEFORE_DRIVER,
         exit: None,
         cleanup: Cleanup::NotDispatched,
     };
@@ -238,6 +240,134 @@ pub(super) async fn source(
     report.truncated = report.diagnostics.len() > DIAGNOSTICS;
     report.diagnostics.truncate(DIAGNOSTICS);
     report
+}
+
+/// Hard byte bound for an opaque failed-prose diagnostic line.
+const DIAGNOSTIC_DISPLAY_LIMIT: usize = 256;
+const DIAGNOSTIC_TRUNCATED: &str = " [truncated]";
+
+fn is_diagnostic_escaped(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn hex_digits(mut value: u32) -> usize {
+    let mut count = 1;
+    while value >= 16 {
+        value >>= 4;
+        count += 1;
+    }
+    count
+}
+
+fn escaped_len(ch: char) -> usize {
+    match ch {
+        '\n' | '\r' | '\t' | '\0' => 2,
+        other => 4 + hex_digits(other as u32),
+    }
+}
+
+fn write_escaped(out: &mut String, ch: char) {
+    use std::fmt::Write as _;
+    match ch {
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\0' => out.push_str("\\0"),
+        other => {
+            let _ = write!(out, "\\u{{{:x}}}", other as u32);
+        }
+    }
+}
+
+/// Sanitize policy-authored opaque diagnostic prose into one bounded line.
+///
+/// Control, bidi, line/paragraph-separator and BOM characters become ASCII
+/// escapes; printable Unicode is preserved. Truncation occurs on a grapheme
+/// and escape boundary with one marker and never allocates proportionally to
+/// oversized input. Absent, empty or whitespace-only prose yields `None`.
+fn sanitize_diagnostic(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let content_limit = DIAGNOSTIC_DISPLAY_LIMIT.saturating_sub(DIAGNOSTIC_TRUNCATED.len());
+    let mut out = String::with_capacity(DIAGNOSTIC_DISPLAY_LIMIT.min(text.len()));
+    let mut truncated = false;
+    for grapheme in text.graphemes(true) {
+        let remaining = content_limit.saturating_sub(out.len());
+        let fits = grapheme.chars().try_fold(0usize, |used, ch| {
+            let add = if is_diagnostic_escaped(ch) {
+                escaped_len(ch)
+            } else {
+                ch.len_utf8()
+            };
+            used.checked_add(add).filter(|next| *next <= remaining)
+        });
+        if fits.is_none() {
+            truncated = true;
+            break;
+        }
+        for ch in grapheme.chars() {
+            if is_diagnostic_escaped(ch) {
+                write_escaped(&mut out, ch);
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    if truncated {
+        out.push_str(DIAGNOSTIC_TRUNCATED);
+    }
+    (!out.trim().is_empty()).then_some(out)
+}
+
+/// Present a capability failure without the RPC library's transport wrapper.
+///
+/// Failed prose is opaque display text: it is sanitized and bounded, never
+/// matched to reconstruct a cause and never used as admission, dispatch or
+/// lifecycle evidence. Only absent, empty, whitespace-only or otherwise
+/// undisplayable prose falls back to the exact generic denial. Structured
+/// call-guard and RPC classes map to fixed safe phrases.
+fn present_failure(error: capnp::Error) -> anyhow::Error {
+    if let Some(code) = authority::call_failure_code(&error) {
+        return match code {
+            authority::CallFailureCode::PermissionDenied => {
+                anyhow::anyhow!("source access denied")
+            }
+            authority::CallFailureCode::TargetRevoked => {
+                anyhow::anyhow!("source grant was revoked")
+            }
+            authority::CallFailureCode::StaleEpoch => {
+                anyhow::anyhow!("source session generation retired")
+            }
+        };
+    }
+    let reason = error
+        .extra
+        .strip_prefix("remote exception: ")
+        .unwrap_or(&error.extra);
+    match error.kind {
+        capnp::ErrorKind::Failed => match sanitize_diagnostic(reason) {
+            Some(diagnostic) => anyhow::anyhow!("{diagnostic}"),
+            None => anyhow::anyhow!(
+                "{}",
+                admission::message(admission::AdmissionCause::Unavailable)
+            ),
+        },
+        capnp::ErrorKind::Overloaded => anyhow::anyhow!("source executor is busy"),
+        capnp::ErrorKind::Disconnected => anyhow::anyhow!("transport failure"),
+        capnp::ErrorKind::Unimplemented => {
+            anyhow::anyhow!("source executor does not support compilation")
+        }
+        _ => anyhow::anyhow!("source compilation unavailable"),
+    }
 }
 
 async fn invoke(
@@ -255,7 +385,12 @@ async fn invoke(
             found = Some(entry.get_cap().get_as_capability::<executor::Client>()?);
         }
     }
-    let executor = found.context("session lacks installed source grant")?;
+    let Some(executor) = found else {
+        // No grant capability was issued (for example the stock owner policy
+        // or an unauthorized policy). Absence is not issuer evidence, so the
+        // generic denial is preserved exactly and dispatch never starts.
+        return Err(admission::denial(admission::AdmissionCause::resolve(None)));
+    };
     let mut request = executor.spawn_request();
     request.get().set_pipe_stderr(true);
     let mut args = request.get().init_args(2);
@@ -265,14 +400,22 @@ async fn invoke(
         anyhow::bail!("compilation interrupted");
     }
     report.cleanup = Cleanup::Unconfirmed;
+    // A spawn request has been issued. Until a Process is obtained, the
+    // client cannot establish whether the driver started.
+    report.stage = UNCONFIRMED_DRIVER;
     let sent = request.send().promise;
-    let reply = async move { Ok(sent.await?.get()?.get_process()?) };
+    let reply = async move {
+        let response = sent.await.map_err(present_failure)?;
+        let result = response.get().map_err(present_failure)?;
+        result.get_process().map_err(present_failure)
+    };
     tokio::pin!(reply);
     let owner = tokio::select! {
         biased;
         _=interrupt.as_mut()=>return interrupt_build(reply,report).await,
         result=&mut reply=>result?,
     };
+    report.stage = "driver";
     let result = tokio::select! {
         biased;
         _=interrupt.as_mut()=>None,
@@ -291,14 +434,20 @@ async fn interrupt_build(
     owner: impl std::future::Future<Output = Result<process::Client>>,
     report: &mut Report,
 ) -> Result<Accepted> {
+    let reached = std::cell::Cell::new(false);
     let cleanup = async {
         let owner = owner.await?;
+        reached.set(true);
         let kill = owner.kill_request().send().promise;
         let mut wait = owner.wait_request().send().promise;
         let response = tokio::select! {_=kill=>wait.await, response=&mut wait=>response}?;
         Result::<_>::Ok(response.get()?.get_exit_code())
     };
-    if let Ok(Ok(code)) = tokio::time::timeout(Duration::from_secs(5), cleanup).await {
+    let outcome = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
+    if reached.get() {
+        report.stage = "driver";
+    }
+    if let Ok(Ok(code)) = outcome {
         report.exit = Some(code);
         report.cleanup = Cleanup::Confirmed;
     }

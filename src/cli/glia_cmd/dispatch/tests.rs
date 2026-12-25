@@ -213,3 +213,36 @@ async fn checked_session_passes_bounded_source_and_waits_for_interrupted_cleanup
     assert_eq!(fs::read(stderr.path()).unwrap(), b"interrupted");
     assert!(fs::read(stdout.path()).unwrap().is_empty());
 }
+
+#[test]
+fn failure_status_distinguishes_absent_grants_from_unconfirmed_driver_spawns() {
+    let consumed = Arc::new(AtomicUsize::new(0));
+    let unconfirmed = Report {
+        result: Err(anyhow::anyhow!(
+            "session lacks installed source grant: the installed generation lacks bin/glia/assembler.wasm"
+        )),
+        stage: UNCONFIRMED_DRIVER,
+        exit: None,
+        cleanup: Cleanup::Unconfirmed,
+        ..report(Ok(Artifact(consumed.clone())))
+    };
+    let error = unconfirmed.accepted().err().expect("expected error");
+    assert_eq!(
+        format!("{error:#}"),
+        "compilation failed without a confirmed driver process (exit unknown, cleanup Unconfirmed): session lacks installed source grant: the installed generation lacks bin/glia/assembler.wasm"
+    );
+    assert!(!format!("{error:#}").contains("before driver"));
+
+    let absent = Report {
+        result: Err(anyhow::anyhow!("session lacks installed source grant")),
+        stage: BEFORE_DRIVER,
+        exit: None,
+        cleanup: Cleanup::NotDispatched,
+        ..report(Ok(Artifact(consumed)))
+    };
+    let error = absent.accepted().err().expect("expected error");
+    assert_eq!(
+        format!("{error:#}"),
+        "compilation failed before driver (exit unknown, cleanup NotDispatched): session lacks installed source grant"
+    );
+}
