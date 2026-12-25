@@ -181,33 +181,5 @@ pub fn json_observation(
 /// render Glia text. Header coordinates remain Unicode scalar values;
 /// display columns use extended grapheme clusters and Unicode display width.
 pub mod geometry {
-    use unicode_segmentation::UnicodeSegmentation;
-    use unicode_width::UnicodeWidthStr;
-
-    /// Tab stops use fixed four-column advances.
-    pub const TAB_WIDTH: usize = 4;
-
-    /// Columns advanced by a tab starting at `column`.
-    pub fn tab_advance(column: usize) -> usize {
-        TAB_WIDTH - (column % TAB_WIDTH)
-    }
-
-    /// Display columns occupied by one extended grapheme cluster. Tabs expand
-    /// to the next stop; combining marks and emoji clusters stay atomic.
-    pub fn grapheme_width(grapheme: &str, column: usize) -> usize {
-        if grapheme == "\t" {
-            tab_advance(column)
-        } else {
-            UnicodeWidthStr::width(grapheme)
-        }
-    }
-
-    /// Display columns occupied by text starting at column zero.
-    pub fn text_width(text: &str) -> usize {
-        let mut column = 0;
-        for grapheme in text.graphemes(true) {
-            column += grapheme_width(grapheme, column);
-        }
-        column
-    }
+    pub use glia_geometry::{grapheme_width, tab_advance, text_width};
 }

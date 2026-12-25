@@ -3,11 +3,10 @@
 //! Byte spans remain exact. Header line and column stay in Unicode scalar
 //! values, matching parser diagnostics. Excerpt display columns use extended
 //! grapheme clusters and Unicode display width.
-use crate::geometry::{grapheme_width, tab_advance};
 use crate::{Limits, Source};
 use glia_frontend::types::Origin;
+use glia_geometry::{grapheme_width, write_grapheme};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 pub(crate) struct ScanBudget {
     remaining: usize,
@@ -272,7 +271,7 @@ fn excerpt_line(
     for grapheme in slice.graphemes(true) {
         let absolute = line_start + offset;
         let absolute_end = absolute + grapheme.len();
-        let width = unit_width(grapheme, column);
+        let width = grapheme_width(grapheme, column);
         if hl_start == hl_end {
             if hl_start >= absolute && hl_start < absolute_end {
                 point_column.get_or_insert(column);
@@ -310,7 +309,7 @@ fn excerpt_line(
         let mut aligned_end = None;
         let mut col = 0usize;
         for grapheme in slice.graphemes(true) {
-            let width = unit_width(grapheme, col);
+            let width = grapheme_width(grapheme, col);
             let start = col;
             let end = col + width;
             if aligned_start.is_none() {
@@ -344,7 +343,7 @@ fn excerpt_line(
     let mut source_column = 0usize;
     let mut body_width = 0usize;
     for grapheme in slice.graphemes(true) {
-        let width = unit_width(grapheme, source_column);
+        let width = grapheme_width(grapheme, source_column);
         let start = source_column;
         let end = source_column + width;
         let included = if width == 0 {
@@ -353,7 +352,7 @@ fn excerpt_line(
             start >= window_start && end <= window_end
         };
         if included {
-            let written = render_grapheme(&mut body, grapheme, source_column);
+            let written = write_grapheme(&mut body, grapheme, source_column);
             body_width += written;
         }
         source_column = end;
@@ -385,77 +384,4 @@ fn excerpt_line(
         highlight_end,
         clipped: prefix || suffix,
     })
-}
-
-/// Width of one grapheme after diagnostic control escaping.
-fn unit_width(grapheme: &str, column: usize) -> usize {
-    if grapheme == "\t" {
-        tab_advance(column)
-    } else if grapheme.chars().any(is_escaped) {
-        grapheme
-            .chars()
-            .map(|ch| {
-                if is_escaped(ch) {
-                    escape_char(ch).chars().count()
-                } else {
-                    scalar_width(ch)
-                }
-            })
-            .sum()
-    } else {
-        grapheme_width(grapheme, column)
-    }
-}
-
-fn render_grapheme(body: &mut String, grapheme: &str, column: usize) -> usize {
-    if grapheme == "\t" {
-        let width = tab_advance(column);
-        for _ in 0..width {
-            body.push(' ');
-        }
-        return width;
-    }
-    if grapheme.chars().any(is_escaped) {
-        let mut width = 0;
-        for ch in grapheme.chars() {
-            if is_escaped(ch) {
-                let escaped = escape_char(ch);
-                width += escaped.chars().count();
-                body.push_str(&escaped);
-            } else {
-                width += scalar_width(ch);
-                body.push(ch);
-            }
-        }
-        return width;
-    }
-    body.push_str(grapheme);
-    grapheme_width(grapheme, column)
-}
-
-fn scalar_width(ch: char) -> usize {
-    let mut buffer = [0u8; 4];
-    UnicodeWidthStr::width(ch.encode_utf8(&mut buffer))
-}
-
-pub(crate) fn is_escaped(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200E}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-}
-
-pub(crate) fn escape_char(ch: char) -> String {
-    match ch {
-        '\n' => "\\n".into(),
-        '\r' => "\\r".into(),
-        '\t' => "\\t".into(),
-        '\0' => "\\0".into(),
-        other => format!("\\u{{{:x}}}", other as u32),
-    }
 }
