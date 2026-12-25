@@ -7,6 +7,7 @@ use cid::Cid;
 use ed25519_dalek::VerifyingKey;
 use std::{rc::Rc, sync::Arc};
 use tokio::sync::Semaphore;
+use unicode_segmentation::UnicodeSegmentation;
 use ww::system_capnp::{auth_policy, executor};
 
 const PATHS: [&str; 3] = [
@@ -241,14 +242,99 @@ pub(super) async fn source(
     report
 }
 
+/// Hard byte bound for an opaque failed-prose diagnostic line.
+const DIAGNOSTIC_DISPLAY_LIMIT: usize = 256;
+const DIAGNOSTIC_TRUNCATED: &str = " [truncated]";
+
+fn is_diagnostic_escaped(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn hex_digits(mut value: u32) -> usize {
+    let mut count = 1;
+    while value >= 16 {
+        value >>= 4;
+        count += 1;
+    }
+    count
+}
+
+fn escaped_len(ch: char) -> usize {
+    match ch {
+        '\n' | '\r' | '\t' | '\0' => 2,
+        other => 4 + hex_digits(other as u32),
+    }
+}
+
+fn write_escaped(out: &mut String, ch: char) {
+    use std::fmt::Write as _;
+    match ch {
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\0' => out.push_str("\\0"),
+        other => {
+            let _ = write!(out, "\\u{{{:x}}}", other as u32);
+        }
+    }
+}
+
+/// Sanitize policy-authored opaque diagnostic prose into one bounded line.
+///
+/// Control, bidi, line/paragraph-separator and BOM characters become ASCII
+/// escapes; printable Unicode is preserved. Truncation occurs on a grapheme
+/// and escape boundary with one marker and never allocates proportionally to
+/// oversized input. Absent, empty or whitespace-only prose yields `None`.
+fn sanitize_diagnostic(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let content_limit = DIAGNOSTIC_DISPLAY_LIMIT.saturating_sub(DIAGNOSTIC_TRUNCATED.len());
+    let mut out = String::with_capacity(DIAGNOSTIC_DISPLAY_LIMIT.min(text.len()));
+    let mut truncated = false;
+    for grapheme in text.graphemes(true) {
+        let remaining = content_limit.saturating_sub(out.len());
+        let fits = grapheme.chars().try_fold(0usize, |used, ch| {
+            let add = if is_diagnostic_escaped(ch) {
+                escaped_len(ch)
+            } else {
+                ch.len_utf8()
+            };
+            used.checked_add(add).filter(|next| *next <= remaining)
+        });
+        if fits.is_none() {
+            truncated = true;
+            break;
+        }
+        for ch in grapheme.chars() {
+            if is_diagnostic_escaped(ch) {
+                write_escaped(&mut out, ch);
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    if truncated {
+        out.push_str(DIAGNOSTIC_TRUNCATED);
+    }
+    (!out.trim().is_empty()).then_some(out)
+}
+
 /// Present a capability failure without the RPC library's transport wrapper.
 ///
-/// Canonical recognition is presentation filtering only. It never supplies
-/// admission, dispatch or lifecycle evidence; those come solely from
-/// capability presence and the operation's dispatch state. Remote exceptions
-/// arrive with `remote exception: ` stored in `extra`; strip only that fixed
-/// wrapper, validate bounded admission forms, and fall back to fixed safe
-/// phrases so arbitrary server detail is not displayed.
+/// Failed prose is opaque display text: it is sanitized and bounded, never
+/// matched to reconstruct a cause and never used as admission, dispatch or
+/// lifecycle evidence. Only absent, empty, whitespace-only or otherwise
+/// undisplayable prose falls back to the exact generic denial. Structured
+/// call-guard and RPC classes map to fixed safe phrases.
 fn present_failure(error: capnp::Error) -> anyhow::Error {
     if let Some(code) = authority::call_failure_code(&error) {
         return match code {
@@ -268,8 +354,8 @@ fn present_failure(error: capnp::Error) -> anyhow::Error {
         .strip_prefix("remote exception: ")
         .unwrap_or(&error.extra);
     match error.kind {
-        capnp::ErrorKind::Failed => match admission::recognize(reason) {
-            Some(cause) => anyhow::anyhow!("{}", admission::message(cause)),
+        capnp::ErrorKind::Failed => match sanitize_diagnostic(reason) {
+            Some(diagnostic) => anyhow::anyhow!("{diagnostic}"),
             None => anyhow::anyhow!(
                 "{}",
                 admission::message(admission::AdmissionCause::Unavailable)

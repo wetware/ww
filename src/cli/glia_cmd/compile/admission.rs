@@ -110,28 +110,6 @@ pub(crate) fn denial(cause: AdmissionCause) -> anyhow::Error {
     anyhow!(message(cause))
 }
 
-/// Validate bounded issuer diagnostic text against the fixed forms.
-///
-/// Only the canonical generic, policy and allowlisted role forms are
-/// recognized. Any other text (including an arbitrary path, extra suffix,
-/// malformed cause or unrelated server failure) returns `None` so callers can
-/// fall back without displaying it.
-///
-/// This is presentation filtering only. Recognized text must never be treated
-/// as authoritative admission, dispatch or lifecycle evidence.
-pub(crate) fn recognize(text: &str) -> Option<AdmissionCause> {
-    if text == message(AdmissionCause::Unavailable) {
-        return Some(AdmissionCause::Unavailable);
-    }
-    if text == message(AdmissionCause::PolicyNotConfigured) {
-        return Some(AdmissionCause::PolicyNotConfigured);
-    }
-    ToolRole::ALL
-        .into_iter()
-        .find(|role| text == message(AdmissionCause::ToolAbsent(*role)))
-        .map(AdmissionCause::ToolAbsent)
-}
-
 /// A permanently broken `executor::Client` carrying `cause`. The fork's public
 /// future-client constructor resolves the error to its own broken client, so
 /// no low-level Cap'n Proto RPC machinery is duplicated.
@@ -229,32 +207,6 @@ mod tests {
         assert!(policy.contains("session lacks installed source grant"));
         for role in ToolRole::ALL {
             assert!(!policy.contains(role.path()), "{policy}");
-        }
-    }
-
-    #[test]
-    fn recognize_accepts_only_canonical_bounded_forms() {
-        for cause in [
-            AdmissionCause::Unavailable,
-            AdmissionCause::PolicyNotConfigured,
-            AdmissionCause::ToolAbsent(ToolRole::Driver),
-            AdmissionCause::ToolAbsent(ToolRole::Frontend),
-            AdmissionCause::ToolAbsent(ToolRole::Assembler),
-        ] {
-            assert_eq!(recognize(&message(cause)), Some(cause));
-        }
-        for text in [
-            "",
-            "glia.source unavailable",
-            "session lacks installed source grant:",
-            "session lacks installed source grant: the installed generation lacks bin/status.wasm",
-            "session lacks installed source grant: the installed generation lacks ../../bin/glia/driver.wasm",
-            "session lacks installed source grant: the installed generation lacks bin/glia/driver.wasm extra",
-            "session lacks installed source grant: the installed generation lacks",
-            "remote exception: session lacks installed source grant",
-            "scoped launch refused",
-        ] {
-            assert_eq!(recognize(text), None, "{text}");
         }
     }
 

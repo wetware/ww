@@ -60,16 +60,31 @@ process lifecycle, authorization or dispatch state.
 
 ## Presentation filtering
 
-Issuer diagnostics are bounded: for an allowlisted missing compiler role,
-`session lacks installed source grant: the installed generation lacks
+The issuer authors bounded disclosure-safe prose: the generic denial, or for
+an allowlisted missing compiler role `session lacks installed source grant:
+the installed generation lacks
 <bin/glia/driver.wasm|bin/glia/frontend.wasm|bin/glia/assembler.wasm>`;
-otherwise the generic denial. Only those canonical forms (plus reserved policy
-wording) are recognized. Malformed, out-of-set or arbitrary `Failed` text falls
-back to the generic string. Internal `Failed: remote exception:` framing and
-arbitrary server detail are not displayed.
+reserved policy wording exists if an issuer later produces it.
+`AdmissionCause`, `ToolRole` and `message(cause)` are issuer-side authoring
+primitives.
 
-Canonical recognition is **exclusively bounded presentation filtering**. A
-matched phrase is never authoritative admission, dispatch or lifecycle evidence.
+The client does **not** semantically recognize or reconstruct an admission
+cause from exception strings. For a `Failed` exception it strips only the
+fixed `remote exception: ` RPC wrapper and treats the remaining prose as
+opaque display text. Before display the prose is sanitized and bounded:
+
+- Controls, newlines, carriage returns, tabs, NUL, U+2028/U+2029, bidi controls
+  and BOM escape as ASCII (`\n`, `\r`, `\t`, `\0`, `\u{...}`) using the
+  existing Glia presentation/native escaping convention; printable Unicode is
+  preserved.
+- Output is one line capped at 256 bytes, truncated on a UTF-8 grapheme and
+  escape boundary with one ` [truncated]` marker; output allocation is bounded
+  rather than proportional to oversized prose.
+- Absent, empty, whitespace-only or otherwise undisplayable prose falls back
+  to the exact generic denial. Malformed or arbitrary prose is shown only as
+  sanitized opaque display text; it is never authoritative admission, dispatch
+  or lifecycle evidence.
+
 Structured call-guard failures (`PermissionDenied`, `TargetRevoked`,
 `StaleEpoch`) and structured RPC classes (`Overloaded`, `Disconnected`,
 `Unimplemented`) map to fixed safe phrases without interpolation and remain
@@ -79,8 +94,10 @@ distinct from admission causes and compiler `Observation` classes.
 
 - No structured cause, telemetry, generation identity or admission record is
   carried; `policy_not_configured` has no current issuer.
-- Broken and live-server failures with the same exception are indistinguishable;
-  arbitrary server failures are intentionally hidden behind a safe fallback.
+- Broken and live-server failures with the same exception are indistinguishable.
+  Failed prose is untrusted display text: the client can sanitize and bound it,
+  but cannot validate its meaning or turn it into a structured cause or
+  telemetry. Disclosure discipline remains the issuer's responsibility.
 - Transport loss and epoch retirement mask the issuer diagnostic (safe
   transport/session-retirement phrases); both retain `Unconfirmed` when no
   process was confirmed.

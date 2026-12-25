@@ -740,16 +740,12 @@ async fn working_source_invokes_spawn_without_preflight() -> Result<()> {
     assert_eq!(bytecode_calls.get(), 0, "unexpected preflight RPC");
     assert_eq!(spawn_calls.get(), 1, "spawn was not invoked exactly once");
     let error = report.result.err().expect("expected error");
-    assert_eq!(
-        format!("{error:#}"),
-        super::admission::message(super::admission::AdmissionCause::Unavailable)
-    );
-    assert!(!format!("{error:#}").contains("spawn rejected"));
+    assert_eq!(format!("{error:#}"), "spawn rejected");
     Ok(())
 }
 
 #[test]
-fn present_failure_validates_admission_text_and_preserves_control_failures() {
+fn present_failure_sanitizes_opaque_text_and_preserves_control_failures() {
     let role = super::admission::ToolRole::Assembler;
     let cause = super::admission::AdmissionCause::ToolAbsent(role);
     let canonical = super::admission::message(cause);
@@ -757,6 +753,8 @@ fn present_failure_validates_admission_text_and_preserves_control_failures() {
         kind: capnp::ErrorKind::Failed,
         extra: format!("remote exception: {canonical}"),
     };
+    // Canonical issuer prose is displayed as opaque sanitized text, not
+    // recognized or reconstructed as a cause.
     assert_eq!(format!("{:#}", present_failure(remote)), canonical);
 
     let malformed = capnp::Error {
@@ -765,17 +763,28 @@ fn present_failure_validates_admission_text_and_preserves_control_failures() {
     };
     assert_eq!(
         format!("{:#}", present_failure(malformed)),
-        super::admission::message(super::admission::AdmissionCause::Unavailable)
+        "session lacks installed source grant: the installed generation lacks ../secret"
     );
 
     let arbitrary = capnp::Error {
         kind: capnp::ErrorKind::Failed,
-        extra: "remote exception: arbitrary server detail".into(),
+        extra: "remote exception: arbitrary\nserver\u{202e} detail\u{feff}".into(),
     };
     assert_eq!(
         format!("{:#}", present_failure(arbitrary)),
-        super::admission::message(super::admission::AdmissionCause::Unavailable)
+        "arbitrary\\nserver\\u{202e} detail\\u{feff}"
     );
+
+    for extra in ["remote exception: ", "remote exception: \t\n "] {
+        let empty = capnp::Error {
+            kind: capnp::ErrorKind::Failed,
+            extra: extra.into(),
+        };
+        assert_eq!(
+            format!("{:#}", present_failure(empty)),
+            super::admission::message(super::admission::AdmissionCause::Unavailable)
+        );
+    }
 
     let stale = capnp::Error {
         kind: capnp::ErrorKind::Failed,
@@ -793,6 +802,63 @@ fn present_failure_validates_admission_text_and_preserves_control_failures() {
     assert_eq!(
         format!("{:#}", present_failure(disconnected)),
         "transport failure"
+    );
+
+    let huge = capnp::Error {
+        kind: capnp::ErrorKind::Failed,
+        extra: format!("remote exception: {}", "a".repeat(1 << 20)),
+    };
+    let bounded = format!("{:#}", present_failure(huge));
+    assert!(bounded.len() <= DIAGNOSTIC_DISPLAY_LIMIT);
+    assert!(bounded.ends_with(DIAGNOSTIC_TRUNCATED));
+    assert_eq!(bounded.matches("[truncated]").count(), 1);
+}
+
+#[test]
+fn diagnostic_prose_is_one_bounded_terminal_safe_line() {
+    let controls = "a\nb\rc\td\0e\u{061c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}f\u{1b}[31mg";
+    let expected = "a\\nb\\rc\\td\\0e\\u{61c}\\u{200e}\\u{200f}\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}\\u{2066}\\u{2067}\\u{2068}\\u{2069}\\u{feff}f\\u{1b}[31mg";
+    let clean = sanitize_diagnostic(controls).expect("displayable");
+    assert_eq!(clean, expected);
+    assert!(!clean.chars().any(char::is_control));
+    for forbidden in ['\u{2028}', '\u{2029}', '\u{202e}', '\u{feff}'] {
+        assert!(!clean.contains(forbidden), "{clean}");
+    }
+    assert_eq!(
+        sanitize_diagnostic("é界😀e\u{301}"),
+        Some("é界😀e\u{301}".into())
+    );
+    assert_eq!(sanitize_diagnostic(""), None);
+    assert_eq!(sanitize_diagnostic(" \t\n "), None);
+
+    let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+    let oversized = family.repeat(100);
+    let bounded = sanitize_diagnostic(&oversized).expect("bounded");
+    assert!(bounded.len() <= DIAGNOSTIC_DISPLAY_LIMIT);
+    assert!(bounded.ends_with(DIAGNOSTIC_TRUNCATED));
+    assert_eq!(bounded.matches("[truncated]").count(), 1);
+    let body = bounded.strip_suffix(DIAGNOSTIC_TRUNCATED).unwrap();
+    assert_eq!(body.len() % family.len(), 0, "split a grapheme");
+    assert!(oversized.starts_with(body));
+
+    let huge = "a".repeat(1 << 20);
+    let bounded = sanitize_diagnostic(&huge).expect("bounded");
+    assert!(bounded.len() <= DIAGNOSTIC_DISPLAY_LIMIT);
+    assert!(bounded.ends_with(DIAGNOSTIC_TRUNCATED));
+    assert_eq!(bounded.matches("[truncated]").count(), 1);
+
+    let huge_escape = "\u{202e}".repeat(100);
+    let bounded = sanitize_diagnostic(&huge_escape).expect("bounded");
+    assert!(bounded.len() <= DIAGNOSTIC_DISPLAY_LIMIT);
+    assert!(bounded.ends_with(DIAGNOSTIC_TRUNCATED));
+    assert_eq!(bounded.matches("[truncated]").count(), 1);
+    assert!(!bounded.contains('\u{202e}'));
+    assert!(bounded.is_ascii());
+
+    let giant_grapheme = format!("a{}", "\u{301}".repeat(1000));
+    assert_eq!(
+        sanitize_diagnostic(&giant_grapheme).as_deref(),
+        Some(DIAGNOSTIC_TRUNCATED)
     );
 }
 
@@ -892,7 +958,8 @@ async fn spawn_failure_outcome(
 }
 
 #[tokio::test]
-async fn ambiguous_spawn_failure_preserves_unconfirmed_lifecycle_and_safe_fallback() -> Result<()> {
+async fn ambiguous_spawn_failure_preserves_unconfirmed_lifecycle_and_opaque_safe_display(
+) -> Result<()> {
     let canonical = super::admission::message(super::admission::AdmissionCause::ToolAbsent(
         super::admission::ToolRole::Assembler,
     ));
@@ -900,10 +967,15 @@ async fn ambiguous_spawn_failure_preserves_unconfirmed_lifecycle_and_safe_fallba
     let malformed =
         "session lacks installed source grant: the installed generation lacks ../secret";
     let arbitrary = "internal server detail";
+    let controlled = "detail\nline\u{202e}\u{feff}end";
+    let escaped = "detail\\nline\\u{202e}\\u{feff}end";
     for (message, expected) in [
         (canonical.as_str(), canonical.as_str()),
-        (malformed, generic.as_str()),
-        (arbitrary, generic.as_str()),
+        (malformed, malformed),
+        (arbitrary, arbitrary),
+        (controlled, escaped),
+        ("", generic.as_str()),
+        (" \t\n ", generic.as_str()),
         (
             "wetware/call-guard/staleEpoch: retired",
             "source session generation retired",
@@ -918,8 +990,9 @@ async fn ambiguous_spawn_failure_preserves_unconfirmed_lifecycle_and_safe_fallba
             "{message}"
         );
         assert_eq!(error, expected, "{message}");
-        assert!(!error.contains("../secret"), "{message}: {error}");
-        assert!(!error.contains(arbitrary), "{message}: {error}");
+        assert!(!error.chars().any(char::is_control), "{message}: {error}");
+        assert!(!error.contains('\u{202e}'), "{message}: {error}");
+        assert!(!error.contains('\u{feff}'), "{message}: {error}");
         assert!(!error.contains("before driver"), "{message}: {error}");
     }
     Ok(())
