@@ -312,12 +312,12 @@ checked in an ordinary P3 Cell under both planners.
 
 | Planner | Charged work | Fuel lower bound | Pages | Peak requested bytes |
 |---|---:|---:|---:|---:|
-| Full | 92 | 254,313 | 18 | 12,539 |
-| Guarded | 83 | 250,480 | 18 | 12,539 |
+| Full | 92 | 248,636 | 18 | 12,539 |
+| Guarded | 83 | 244,803 | 18 | 12,539 |
 
 The 51-byte `map-literal-mixed` fixture reported `Mismatch` under both
-planners (fuel lower bounds 194,282 and 194,284; 18 pages; peak 10,273).
-The ordinary P3 parser Cell passed 1,177 cases (component 591,942 bytes),
+planners (fuel lower bounds 189,164 and 189,166; 18 pages; peak 10,273).
+The ordinary P3 parser Cell passed 1,177 cases (component 626,803 bytes),
 including four map runs (`source-map` checked and mixed mismatch under both
 planners). Native map fault injection covered 1,172 allocation attempts and
 14,670 work cutoffs across both planners and all five replay policies; 80
@@ -437,7 +437,11 @@ prefix with checked arithmetic and rejects foreign, stale or mismatched IDs.
 The checked IR builder returns `Unsupported` for a referenced pinned name
 after verifying its exact registered ID and graph origin; stale IDs or
 origin mismatches remain `InconsistentAnalysis`, and unused declarations do
-not block otherwise supported IR.
+not block otherwise supported IR. A recognized partial or saturated
+collection application reports `Unsupported` at its outer call span before
+its callee or children; nested collection calls therefore report the outer
+call first, while standalone pinned references and alias RHS occurrences
+keep the qualified pinned-name span.
 
 The nonempty profile pays one bound check, `2n` validation/storage units and
 `n(n−1)/2` pair comparisons, at most six for four entries. Validation and one
@@ -446,10 +450,10 @@ lookup use the existing graph limits and work accounting. Lookup charges
 module checks, candidates visited and compared spelling lengths, including
 misses; failures never refund work. An empty selection allocates nothing.
 On a unit command with all four declarations unused, native checks measured
-545 work units and 42 allocation requests under full planning and 232 units
+547 work units and 42 allocation requests under full planning and 234 units
 and 40 requests under guarded planning; both retained 6,132 requested bytes
 with a peak of 7,828. The pinned post-parse fault sweep under both planners
-and all five replay policies covered 3,004 allocation attempts and 65,024
+and all five replay policies covered 3,764 allocation attempts and 80,564
 work cutoffs; 140 allocation failures truncated optional conflict evidence
 while mandatory evidence and exact-budget retries matched.
 
@@ -472,21 +476,90 @@ and callback effect rows (`step` and `call` for `fold-order`,
 `fail(WriteError)` for `map-update-failure`). Runtime lowering
 and authenticated module loading remain separate.
 
-The combined ordinary P3 parser Cell passed 1,177 cases (component 591,942
+### Collection call observations
+
+`Analysis::collection` and `Checked::collection` return a `CollectionCall`
+for recognized pinned collection `Expression::Apply` stages, including
+partial applications and `Map::get`. Allocation-free indexed
+`CollectionArguments` expose each supplied source argument with its exact
+fact judgment/effect, cumulative stage prefix and existing `Application`
+stage; the final supplied prefix equals `Analysis::effect(expr)`. Saturated
+calls additionally expose `CollectionInvocation` with the exact final-stage
+`Application`, outer `Join`, `latent_effect` (`join.right`) and result
+prefix. `Map::get` has no callback; other schemas appear once their callback
+argument is supplied. `CallbackSchema` retains kind, order, count, stop
+policy, exact callback expression and span, `CallbackConstruction`, ordered
+`CallbackParameters`, invocation result judgment and latent row, target
+evidence and static `CallbackEffectSites`. Current schemas use
+`CallbackStop::None`; `List::map` and `List::fold` use `ListHeadFirst` with
+`ZeroWhenEmpty`, while `Map::update` uses `UpdateOnce` with
+`ExactlyOnceIncludingAbsence`. `CallbackTarget` distinguishes `Literal`,
+`Reference { expression, instance, binding, declaration, origin, formals,
+body, parameters }`, and `Unsupported { expression, reason }`; the reference
+retains its original target expression, instance, binding, declaration,
+borrowed origin and source formals, while construction, latent row, result
+judgment and available sites remain on the schema for unsupported forms.
+
+`CallbackEffectSites` is a compact checker-built index of direct static
+callback-body effect occurrences, constructed once after checking when
+pinned declarations are selected. Precomputation charges its expression and
+definition scans, sorting, validation and storage, and fails through the
+ordinary work and allocation limits. Sites include each expression in the
+callback body (excluding nested literal functions and named local function
+definitions) whose own effect join is non-empty and has its full span; proved
+empty construction joins are omitted. Each `CallbackEffectSite` retains its
+expression, span, exact effect occurrence, ordered join and an optional
+`OperationUse`: `Some` only for a direct source `Perform`, and `None` for
+named effectful helper calls and compound effect-bearing expressions such as
+`Let`, `If`, `ShortCircuit`, `Match`, `Apply` and pipes. Sites are ordered by
+their exact checker join occurrence index. Each `prefix` is the earliest
+checker join occurrence whose operand tree covers the preceding direct sites
+through that site, rather than a span-containment choice; this preserves
+condition/arm prefixes, alternative branch accumulation and sequential let
+joins. Indexed access validates exact prefix membership: the prefix join's
+revision source, exact origin span, exact result operand with matching join
+index, and owner body identity with span containment. Indexed access,
+remaining length, iteration and double-ended iteration are allocation-free
+and constant-time; foreign expressions, non-collection expressions, missing
+or stale facts, changed joins, corrupt prefix fields or mismatched operations
+return `None`. Empty collections retain static sites; pure or absent callbacks
+have none. `MapVersionedProfile` remains unexposed until a frozen map profile
+is approved.
+
+The same post-check pass records ordered collection entries plus a sorted
+definition binder-span index and computes capture discovery once by sweeping
+function boundaries and bound name occurrences. No observation call scans
+arena definitions or expressions. Precomputation charges its definition and
+expression scans, sorting, binary searches, group and `let` traversal,
+validation and retained storage. `Analysis::collection` and
+`Checked::collection` use a bounded binary search over the ordered entries
+plus bounded argument and callback work, and validate live facts, joins,
+registrations and named target identities. Many-callback native tests cover
+linear precompute work, exact work-limit cutoffs, deterministic retry after
+every allocation request and corrupt prefix join fields.
+
+The checked IR builder observes every expression once, charges the collection
+lookup bound per expression, argument-bounded observation work per call, span
+storage and the outer-span lookup bound, and retains only disjoint outermost
+collection-call spans. Each expression then uses one bounded lookup for
+rejection at its enclosing outer call span; stale, missing and resource
+failures keep their existing precedence.
+
+The combined ordinary P3 parser Cell passed 1,177 cases (component 626,803
 bytes). Its 66 pinned runs cover all 33 probes under both planners: 36
 `checked`, 22 `Mismatch`, six `Conflict` and two `NotCallable`; all used 18
-pages and peaks ranged from 10,130 to 43,661 requested bytes. Representative
+pages and peaks ranged from 10,130 to 43,645 requested bytes. Representative
 pinned Cell measurements:
 
 | Probe | Planner | Work | Fuel lower bound | Pages | Peak bytes |
 |---|---|---:|---:|---:|---:|
-| `map-types` | Full / Guarded | 1,301 / 855 | 826,663 / 696,231 | 18 / 18 | 26,964 |
-| `fold-types` | Full / Guarded | 1,423 / 658 | 867,109 / 652,070 | 18 / 18 | 33,910 |
-| `map-independent-types` | Full / Guarded | 2,000 / 1,285 | 1,173,780 / 970,422 | 18 / 18 | 43,661 |
-| `map-reject-pure` | Full / Guarded | 1,039 / 851 | 765,805 / 711,359 | 18 / 18 | 25,050 |
+| `map-types` | Full / Guarded | 1,708 / 1,262 | 890,401 / 760,100 | 18 / 18 | 27,204 |
+| `fold-types` | Full / Guarded | 1,696 / 931 | 926,013 / 709,390 | 18 / 18 | 33,910 |
+| `map-independent-types` | Full / Guarded | 2,605 / 1,890 | 1,286,197 / 1,082,839 | 18 / 18 | 43,645 |
+| `map-reject-pure` | Full / Guarded | 1,296 / 1,108 | 794,213 / 739,898 | 18 / 18 | 25,318 |
 
 The former blocked `pipe-short-circuit` row is checked under both planners
-(work 162 / 148, fuel lower bounds 328,364 / 322,466, peak 15,263 / 15,257)
+(work 162 / 148, fuel lower bounds 322,344 / 316,446, peak 15,263 / 15,257)
 and is included in the 66 pinned runs. These cross-build measurements include
 test and grammar layout changes and do not qualify execution, representation
 or production resources.
