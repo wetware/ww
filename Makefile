@@ -426,3 +426,22 @@ policy-cell-only:
 policy-cell-probes: policy-cell-only
 	$(POLICY_PROBE) --name policy-cell-pid0 --features pid0 --output target/policy-cell/kernel.wasm $(P3_FILESYSTEM)
 	$(POLICY_PROBE) --name policy-cell-delegate --features delegate --output target/policy-cell/delegate.wasm $(P3_SYSTEM_CLOCK)
+
+# Installed Tidepool HTTP handler qualification through an operator test PID0
+# overlay. The overlay and compositor are test-only composition; production
+# PID0 and the installed FHS baseline remain unchanged.
+.PHONY: tidepool-http-probes tidepool-http-qualify
+TIDEPOOL_HTTP_PROBE := $(P3_BUILD) --artifact tidepool_http_probe \
+	--manifest tests/fixtures/tidepool/http/Cargo.toml --target-dir $(P3_TARGET_DIR) \
+	$(P3_CLI_ENV) $(P3_CLI_TYPES) $(P3_STDIN) $(P3_STDOUT) $(P3_STDERR) \
+	$(P3_TERMINAL_IN) $(P3_TERMINAL_OUT) $(P3_MONOTONIC_CLOCK) $(P3_SYSTEM_CLOCK) \
+	$(P3_INSECURE_SEED) $(P3_TRANSPORT)
+
+tidepool-http-probes:
+	$(TIDEPOOL_HTTP_PROBE) --name tidepool-http-handler --features handler --output target/tidepool-http/handler.wasm
+	$(TIDEPOOL_HTTP_PROBE) --name tidepool-http-compositor --features compositor --output target/tidepool-http/compositor.wasm
+	$(TIDEPOOL_HTTP_PROBE) --name tidepool-http-pid0 --features pid0 --output target/tidepool-http/kernel.wasm $(P3_FILESYSTEM)
+
+tidepool-http-qualify: fhs tidepool-http-probes
+	cargo build --locked --bin ww
+	python3 tests/test_tidepool_http.py --binary target/debug/ww --fhs target/fhs --fixture-dir target/tidepool-http
