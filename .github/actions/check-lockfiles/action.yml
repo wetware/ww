@@ -9,7 +9,10 @@ runs:
         python3 scripts/check_repository_artifacts.py
         python3 tests/test_repository_artifacts.py
     - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
-    # Always resolve before dependent jobs restore compiler caches or build.
+    # Full-sweep admission check for the Test gate. The native Fast check
+    # jobs self-enforce their workspaces with --locked at resolution time,
+    # and the fuzz lane verifies its own workspace in-lane; see
+    # doc/dependencies/lockfiles.md.
     - shell: bash
       run: bash scripts/check_cargo_lockfiles.sh
     - shell: bash
