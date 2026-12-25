@@ -45,86 +45,71 @@ class HostInstall(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.home / '.ww/identity').read_bytes(), identity)
 
-    def test_caller_is_private_separate_and_stable(self):
+    def test_fresh_install_uses_single_private_identity_without_legacy_grants(self):
         root = self.home / '.ww'
-        caller = root / 'command-recipient'
-        setting = root / 'command-identity'
+        legacy = [root / 'command-recipient', root / 'command-identity',
+                  root / 'command-host', root / 'welcome-grant.json']
         check = self.install('--check', '--json')
         self.assertEqual(check.returncode, 0, check.stderr)
         plan = json.loads(check.stdout)
         self.assertNotIn('caller_verifying_key', plan)
-        for path in (caller, setting, root / "welcome-grant.json"):
-            self.assertIn(str(path), plan['changed_paths'])
+        self.assertIn(str(root / 'identity'), plan['changed_paths'])
+        for path in legacy:
             self.assertFalse(path.exists())
         first = self.install('--json', umask=0)
         self.assertEqual(first.returncode, 0, first.stderr)
-        public = json.loads(first.stdout)['caller_verifying_key']
-        self.assertRegex(public, r'^[0-9a-f]{64}$')
-        self.assertNotEqual(caller.read_bytes(), (root / 'identity').read_bytes())
-        self.assertEqual(setting.read_text(), str(caller) + '\n')
-        self.assertFalse((root / 'command-host').exists())
-        grant = json.loads((root / 'welcome-grant.json').read_text())
-        receipt = json.loads((root / 'installation.json').read_text())
-        self.assertEqual(grant['recipient'], public)
-        self.assertEqual(grant['kernel_blake3'], receipt['fhs']['kernel'])
-        self.assertEqual(grant['welcome_blake3'], receipt['fhs']['welcome'])
-        for path in (caller, setting, root / "welcome-grant.json"):
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        report = json.loads(first.stdout)
+        self.assertNotIn('caller_verifying_key', report)
+        self.assertNotIn('Caller verifying key:', first.stderr)
+        for path in legacy:
+            self.assertFalse(path.exists(), path)
+        self.assertEqual((root / 'identity').stat().st_mode & 0o777, 0o600)
+        auth = root / 'fhs/boot/auth.wasm'
+        self.assertTrue(auth.is_file())
+        self.assertEqual(auth.read_bytes(), (self.payload / 'boot/auth.wasm').read_bytes())
         before = self.snapshot()
-        second = self.install()
+        second = self.install('--json')
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertIn('Caller verifying key: ' + public, second.stderr)
+        self.assertEqual(json.loads(second.stdout)['changed_paths'], [])
         self.assertEqual(self.snapshot(), before)
-        for path in (caller, root / 'identity'):
+        for path in (root / 'identity',):
             for result in (first, second):
                 self.assertNotIn(path.read_text().strip(), result.stdout + result.stderr)
 
-    def test_existing_default_caller_without_setting_is_reused(self):
-        root = self.home / '.ww'
-        self.assertEqual(self.install().returncode, 0)
-        before = self.snapshot()
-        (root / 'command-identity').unlink()
-        result = self.install()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.snapshot(), before)
-
-    def test_existing_custom_caller_is_preserved(self):
-        caller = self.home / 'my caller'
-        generated = subprocess.run([str(self.binary), 'keygen', '--output', str(caller)],
-                                   env=self.env, check=True, capture_output=True, text=True)
-        public = generated.stderr.split('Verifying key:')[1].strip()
+    def test_existing_legacy_command_files_are_preserved_without_effect(self):
         root = self.home / '.ww'
         root.mkdir()
-        (root / 'command-identity').write_text(str(caller) + '\n')
-        (root / 'command-host').write_text('saved pin')
-        before = self.snapshot()
+        legacy = {
+            root / 'command-recipient': b'legacy caller key bytes',
+            root / 'command-identity': b'legacy caller setting\n',
+            root / 'command-host': b'/ip4/127.0.0.1/tcp/1/p2p/fixture\n',
+            root / 'welcome-grant.json': b'{"legacy":true}',
+        }
+        for path, content in legacy.items():
+            path.write_bytes(content)
+            path.chmod(0o600)
         result = self.install('--json')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)['caller_verifying_key'], public)
-        self.assertFalse((root / 'command-recipient').exists())
-        self.assertFalse((root / 'welcome-grant.json').exists())
-        for name, data in before.items():
-            self.assertEqual((self.home / name).read_bytes(), data)
+        self.assertNotIn('caller_verifying_key', json.loads(result.stdout))
+        self.assertNotIn('Caller verifying key:', result.stderr)
+        for path, content in legacy.items():
+            self.assertEqual(path.read_bytes(), content, path)
+        self.assertTrue((root / 'identity').is_file())
+        self.assertTrue((root / 'fhs/boot/auth.wasm').is_file())
 
-    def test_invalid_or_missing_caller_is_never_replaced(self):
-        self.assertEqual(self.install().returncode, 0)
-        root = self.home / '.ww'
-        caller = root / 'command-recipient'
-        original = caller.read_bytes()
-        for case in ('missing', 'malformed', 'host', 'readable', 'symlink'):
-            with self.subTest(case=case):
-                caller.unlink(missing_ok=True)
-                if case == 'symlink':
-                    caller.symlink_to(root / 'identity')
-                elif case != 'missing':
-                    caller.write_bytes({'malformed': b'bad', 'host': (root / 'identity').read_bytes(),
-                                        'readable': original}[case])
-                    caller.chmod(0o644 if case == 'readable' else 0o600)
-                before = self.snapshot()
-                result = self.install()
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(self.snapshot(), before)
-                self.assertEqual(caller.is_symlink(), case == 'symlink')
+    def test_existing_operator_authorization_policy_is_preserved_and_refused(self):
+        policy = self.home / '.ww/fhs/boot/auth.wasm'
+        policy.parent.mkdir(parents=True)
+        policy.write_bytes(b'custom operator authorization policy')
+        policy.chmod(0o600)
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('unrecognized or altered installation file', result.stderr)
+        self.assertIn(str(policy), result.stderr)
+        self.assertEqual(policy.read_bytes(), b'custom operator authorization policy')
+        self.assertEqual(policy.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.destination.exists())
+        self.assertFalse((self.home / '.ww/identity').exists())
 
     def test_welcome_ownership_and_repair(self):
         welcome = self.home / '.ww/fhs/bin/welcome.wasm'
@@ -140,6 +125,21 @@ class HostInstall(unittest.TestCase):
         welcome.write_bytes(b'changed')
         self.assertNotEqual(self.install().returncode, 0)
         self.assertEqual(welcome.read_bytes(), b'changed')
+
+    def test_auth_policy_ownership_and_repair(self):
+        auth = self.home / '.ww/fhs/boot/auth.wasm'
+        auth.parent.mkdir(parents=True)
+        auth.write_bytes(b'operator data')
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(auth.read_bytes(), b'operator data')
+        auth.unlink()
+        self.assertEqual(self.install().returncode, 0)
+        auth.unlink()
+        self.assertEqual(self.install().returncode, 0)
+        self.assert_installed()
+        auth.write_bytes(b'changed')
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(auth.read_bytes(), b'changed')
 
     def test_historical_package_does_not_claim_operator_welcome(self):
         old = Path(self.tmp.name) / 'historic'
@@ -180,7 +180,7 @@ class HostInstall(unittest.TestCase):
         self.assertFalse(self.destination.is_symlink())
         self.assertEqual(hashlib.sha256(self.destination.read_bytes()).digest(),
                          hashlib.sha256(self.binary.read_bytes()).digest())
-        for name in ("boot/kernel.wasm", "bin/status.wasm", "bin/welcome.wasm"):
+        for name in ("boot/kernel.wasm", "boot/auth.wasm", "bin/status.wasm", "bin/welcome.wasm"):
             self.assertEqual((self.home / ".ww/fhs" / name).read_bytes(),
                              (self.payload / name).read_bytes())
         result = subprocess.run([str(self.destination), "--version"], env=self.env,

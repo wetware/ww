@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use ww::installation_state::{FhsGuard, MutationLock, Receipt};
-use ww::release::descriptor::{KERNEL_PATH, STATUS_PATH, WELCOME_PATH as WELCOME};
+use ww::release::descriptor::{AUTH_PATH, KERNEL_PATH, STATUS_PATH, WELCOME_PATH as WELCOME};
 use ww::upgrade::storage as durable;
 
 use super::upgrade_cmd::{self, ReleaseArgs, Scope};
@@ -14,7 +14,7 @@ use super::upgrade_cmd::{self, ReleaseArgs, Scope};
 const EXECUTABLE: &str = "bin/ww";
 
 #[cfg(test)]
-const SOFTWARE: [&str; 4] = ["bin/ww", KERNEL_PATH, STATUS_PATH, WELCOME];
+const SOFTWARE: [&str; 5] = ["bin/ww", KERNEL_PATH, STATUS_PATH, WELCOME, AUTH_PATH];
 
 fn software_hashes(state: &Receipt) -> impl DoubleEndedIterator<Item = (&str, &String)> {
     std::iter::once((EXECUTABLE, &state.hashes[0])).chain(state.fhs_hashes())
@@ -84,8 +84,6 @@ struct Report {
     activation: bool,
     check: bool,
     recovery: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    caller_verifying_key: Option<String>,
     warnings: Vec<String>,
     service: Option<super::daemon_cmd::RemovalReport>,
 }
@@ -149,9 +147,6 @@ impl Report {
             }
             if let Some(recovery) = self.recovery {
                 eprintln!("Recovery: {recovery}");
-            }
-            if let Some(public) = &self.caller_verifying_key {
-                eprintln!("Caller verifying key: {public}");
             }
             for warning in &self.warnings {
                 eprintln!("{warning}");
@@ -229,73 +224,6 @@ fn create_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::File::open(parent)?
         .sync_all()
         .context("sync identity parent")
-}
-
-// A saved caller selects a key, never a launch grant. Only create a key at
-// the installer's own default path. A configured path must already be usable.
-fn command_caller(
-    root: &Path,
-    host: Option<&ed25519_dalek::SigningKey>,
-    changed: &mut Vec<PathBuf>,
-    check: bool,
-) -> Result<Option<String>> {
-    let setting = root.join("command-identity");
-    let saved = durable::read_record(&setting)?;
-    let path = match &saved {
-        Some(bytes) => {
-            let path = std::str::from_utf8(bytes)?.trim();
-            ensure!(
-                Path::new(path).is_absolute() && !path.contains(['\n', '\r']),
-                "command-identity must contain one absolute caller key path"
-            );
-            PathBuf::from(path)
-        }
-        None => root.join("command-recipient"),
-    };
-    let name = path.to_str().context("caller path is non-UTF-8")?;
-    ensure!(
-        name.trim() == name && !name.contains(['\n', '\r']),
-        "caller path must fit on one line"
-    );
-    let caller = if durable::exists(&path)? {
-        let file = durable::open_read(&path)?;
-        ensure!(file.metadata()?.len() <= 1024, "oversized caller key");
-        if root.join("fhs").exists() {
-            ensure!(
-                !path
-                    .canonicalize()?
-                    .starts_with(root.join("fhs").canonicalize()?),
-                "caller key must be outside the FHS"
-            );
-        }
-        let key = ww::keys::load(name)
-            .context("cannot use existing caller identity; refusing to replace it")?;
-        ensure!(
-            !host.is_some_and(|k| k.verifying_key() == key.verifying_key()),
-            "caller and Host identities must be different"
-        );
-        Some(key)
-    } else {
-        ensure!(
-            saved.is_none(),
-            "configured caller identity is missing; restore it from backup"
-        );
-        changed.push(path.clone());
-        if check {
-            None
-        } else {
-            let key = ww::keys::generate()?;
-            persist_identity(&path, &key)?;
-            Some(key)
-        }
-    };
-    if saved.is_none() {
-        changed.push(setting.clone());
-        if !check {
-            create_private_file(&setting, format!("{name}\n").as_bytes())?;
-        }
-    }
-    Ok(caller.map(|key| hex::encode(key.verifying_key().as_bytes())))
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -445,86 +373,6 @@ fn record_image(receipt: &mut Receipt, files: &BTreeMap<String, Vec<u8>>) {
                     .insert(format!("fhs/{name}"), digest(bytes));
             }
         }
-    }
-}
-
-// Only an authenticated first install may issue this grant. A retry or
-// reinstall must never transfer it to a newly configured caller or Host.
-const WELCOME_GRANT: &str = "welcome-grant.json";
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct WelcomeGrant {
-    host: String,
-    recipient: String,
-    kernel_blake3: String,
-    welcome_blake3: String,
-}
-
-impl WelcomeGrant {
-    pub(super) fn read(root: &Path) -> Result<Option<Self>> {
-        let Some(record) = durable::read_record(&root.join(WELCOME_GRANT))? else {
-            return Ok(None);
-        };
-        durable::directory(root)?;
-        let grant = serde_json::from_slice(&record).context("invalid welcome-grant.json")?;
-        Ok(Some(grant))
-    }
-
-    pub(super) fn address(&self) -> Result<String> {
-        let peer = self.host.parse::<libp2p::PeerId>()?;
-        Ok(format!("/ip4/127.0.0.1/tcp/2025/p2p/{peer}"))
-    }
-
-    pub(super) async fn authorize(
-        bootstrap: ww::kernel::Bootstrap,
-        peer: libp2p::PeerId,
-        client: &ww::ipfs::HttpClient,
-        root: cid::Cid,
-    ) -> Result<ww::kernel::Bootstrap> {
-        // Never complete a partial operator grant with installer defaults.
-        if std::env::var_os("WW_COMMAND_RECIPIENT").is_some()
-            || std::env::var_os("WW_COMMAND_IMAGE").is_some()
-        {
-            return Ok(bootstrap);
-        }
-        let Some(home) = dirs::home_dir() else {
-            return Ok(bootstrap);
-        };
-        let installation = home.join(".ww");
-        let Some(grant) = Self::read(&installation)? else {
-            return Ok(bootstrap);
-        };
-        if grant.host != peer.to_string() {
-            return Ok(bootstrap);
-        }
-        // Incomplete installs and changed images cannot activate a stale grant.
-        let receipt = Receipt::load(&installation)?;
-        if receipt.additional.get(WELCOME) != Some(&grant.welcome_blake3)
-            || receipt.hashes[1] != grant.kernel_blake3
-        {
-            return Ok(bootstrap);
-        }
-        // PID0 opens the image under this immutable root. Checking the
-        // installed file alone would miss replacements in a higher layer.
-        use ww::cell::image::{read_verified_path, CompositionError};
-        let bytes = match read_verified_path(client, root, "bin/welcome.wasm").await {
-            Ok(bytes) => bytes,
-            Err(error) => match error.downcast_ref::<CompositionError>() {
-                Some(CompositionError::MissingPath(_) | CompositionError::SelectedDirectory) => {
-                    return Ok(bootstrap);
-                }
-                _ => return Err(error),
-            },
-        };
-        if digest(&bytes) != grant.welcome_blake3 {
-            return Ok(bootstrap);
-        }
-        let mut public = [0; 32];
-        hex::decode_to_slice(grant.recipient, &mut public).context("invalid welcome recipient")?;
-        let key = ed25519_dalek::VerifyingKey::from_bytes(&public)?;
-        ensure!(!key.is_weak(), "weak welcome recipient");
-        Ok(bootstrap.with_welcome(root, grant.kernel_blake3, key))
     }
 }
 
@@ -695,7 +543,7 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
             }
         }
     }
-    let mut changed_paths = software
+    let changed_paths = software
         .iter()
         .filter_map(|(name, bytes)| {
             let path = root.join(name);
@@ -714,41 +562,14 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
             .map(|s| s.root.to_string())
             .or(args.bootstrap_release),
     )?;
-    let caller_verifying_key = command_caller(&root, key.as_ref(), &mut changed_paths, args.check)?;
-    let grant_path = root.join(WELCOME_GRANT);
-    let issue_welcome = state.is_none()
-        && next.additional.contains_key(WELCOME)
-        && !durable::exists(&root.join("command-host"))?
-        && !durable::exists(&grant_path)?;
-    if issue_welcome {
-        changed_paths.push(grant_path.clone());
-    }
     if !args.check {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&root)?;
-        let host = match key {
-            Some(key) => key,
-            None => {
-                let key = ww::keys::generate()?;
-                persist_identity(&identity, &key)?;
-                key
-            }
-        };
-        if issue_welcome {
-            let grant = WelcomeGrant {
-                host: ww::keys::to_libp2p(&host)?
-                    .public()
-                    .to_peer_id()
-                    .to_string(),
-                recipient: caller_verifying_key
-                    .clone()
-                    .context("missing installed caller")?,
-                kernel_blake3: next.hashes[1].clone(),
-                welcome_blake3: next.additional[WELCOME].clone(),
-            };
-            create_private_file(&grant_path, &serde_json::to_vec(&grant)?)?;
+        if key.is_none() {
+            let key = ww::keys::generate()?;
+            persist_identity(&identity, &key)?;
         }
         if next.version == 1 && next.complete {
             next = migrate(&root, state.as_ref().context("missing receipt")?)?;
@@ -803,7 +624,6 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
         activation: false,
         check: args.check,
         recovery: None,
-        caller_verifying_key,
         warnings: vec!["Register a daemon separately with ww daemon install.".into()],
         service: None,
     }
@@ -1261,8 +1081,7 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
             activation: false,
             check: args.check,
             recovery: Some(recovered.action),
-            caller_verifying_key: None,
-            warnings: vec!["Recovery handled only the recorded generation. Run ww image upgrade again to request another release.".into()],
+                        warnings: vec!["Recovery handled only the recorded generation. Run ww image upgrade again to request another release.".into()],
             service: None,
         }.print(args.json);
     }
@@ -1286,6 +1105,21 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
     ww::packaging::validate_files(&payload)?;
     let mut after = before.clone();
     record_image(&mut after, &payload);
+    match (before.additional.get(AUTH_PATH), after.additional.get(AUTH_PATH)) {
+        (None, None) => {}
+        (Some(old), Some(new)) if old == new => {}
+        (None, Some(_)) => anyhow::bail!(
+            "selected release adds an authorization policy for an existing installation; preserve existing state and migrate explicitly"
+        ),
+        (Some(_), None) => anyhow::bail!(
+            "selected release omits the installed authorization policy {}; preserve the existing policy and migrate explicitly",
+            root.join(AUTH_PATH).display()
+        ),
+        (Some(_), Some(_)) => anyhow::bail!(
+            "installed authorization policy {} differs from the selected release; preserve the existing policy and migrate explicitly",
+            root.join(AUTH_PATH).display()
+        ),
+    }
     after.version = 2;
     after.previous = None;
     for (name, _) in after.fhs_hashes() {
@@ -1392,7 +1226,6 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
         activation: false,
         check: args.check,
         recovery: None,
-        caller_verifying_key: None,
         warnings,
         service: None,
     }
@@ -1472,7 +1305,7 @@ fn uninstall_with(
             durable::remove(&native)?;
         }
     }
-    Ok(Report { version:1,operation:"uninstall",changed_paths:paths,target:root,release:None,fhs:None,previous_fhs:None,activation:false,check,recovery:None,caller_verifying_key:None,warnings:vec!["Identity, namespaces, keys, application data, logs, signed state, and recovery evidence were preserved.".into()],service:Some(service) })
+    Ok(Report { version:1,operation:"uninstall",changed_paths:paths,target:root,release:None,fhs:None,previous_fhs:None,activation:false,check,recovery:None,warnings:vec!["Identity, namespaces, keys, application data, logs, signed state, and recovery evidence were preserved.".into()],service:Some(service) })
 }
 
 fn archive_uninstalled_native_retention(root: &Path) -> Result<()> {

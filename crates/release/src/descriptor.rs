@@ -27,6 +27,7 @@ use ipfs::ipns::{canonical_name, parse_name, SignedRecord, MAX_RECORD_SIZE};
 
 pub const COMPATIBILITY_PROFILE: &str = "wetware-host-pid0-p3-v1";
 pub const KERNEL_PATH: &str = "fhs/boot/kernel.wasm";
+pub const AUTH_PATH: &str = "fhs/boot/auth.wasm";
 pub const STATUS_PATH: &str = "fhs/bin/status.wasm";
 pub const WELCOME_PATH: &str = "fhs/bin/welcome.wasm";
 pub const BINDING_PATH: &str = "RELEASE-DESCRIPTOR";

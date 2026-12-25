@@ -17,11 +17,6 @@ fn default_setting(file: &str, expected: &str) -> Result<String> {
         ww::upgrade::storage::directory(&root)?;
     }
     let saved = ww::upgrade::storage::read_record(&root.join(file))?;
-    if saved.is_none() && file == "command-host" {
-        if let Some(grant) = crate::installation::WelcomeGrant::read(&root)? {
-            return grant.address();
-        }
-    }
     let bytes = saved.with_context(|| {
         format!("launch denied: one-time setup: save {expected} in ~/.ww/{file}")
     })?;

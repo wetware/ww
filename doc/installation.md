@@ -90,30 +90,25 @@ For manual PATH setup in Bash or Zsh, add
 `export PATH="$HOME/.ww/bin:$PATH"` to the startup file your terminal reads.
 For other shells, use the shell's syntax to add `~/.ww/bin` to PATH.
 
-The preview installer creates a separate private Ed25519 caller key at
-`~/.ww/command-recipient` and saves its absolute path in `~/.ww/command-identity`.
-New files have mode 0600. A repeat installation reuses the configured key.
-If the configured file is missing or invalid, restore it from a private backup.
-The caller cannot use the Host key.
+The installer creates one persistent Ed25519 identity at `~/.ww/identity` in a
+private file with mode 0600. Repeat installation preserves it; a malformed
+identity or a missing identity in a recorded installation causes refusal rather
+than replacement.
 
-The installer prints **Caller verifying key**. Run `ww install --check` to
-see it again. The JSON report exposes the public key as
-`caller_verifying_key`.
+The signed FHS installs the bundled owner authorization policy at
+`~/.ww/fhs/boot/auth.wasm`. On a fresh personal installation, `ww boot` activates
+that policy and the local user Terminal admits `~/.ww/identity` without manual
+enrollment, authorization grants, environment configuration or Host pin
+settings. `ww auth` and `ww run` authenticate to the local Host on loopback TCP
+port 2025 by default. Existing identities, private keys, operator policies and
+application data are preserved. A custom or incompatible installed policy is
+never silently replaced.
 
-On a fresh preview install with no saved `command-host`, the installer
-records the Host Peer ID, caller public key and authenticated kernel and
-welcome digests in `~/.ww/welcome-grant.json`. The client uses this pin for
-loopback TCP port 2025. The Host checks the selected kernel and the effective
-welcome bytes before granting access. Reinstalling the same package preserves
-the grant. Replacing the caller key does not transfer it. Remove the grant file
-and restart the Host to withdraw this default. See [Run the bundled welcome
-Cell](tutorials/run-command.md#run-the-bundled-welcome-cell).
-
-New packages also install `~/.ww/fhs/bin/welcome.wasm` when the signed
-descriptor declares it. The published v0.2.0 baseline omits this file.
-Its Host cannot read the extended descriptor. The shell installer needs
-an independently reviewed compatible verifier before a new package can
-be selected publicly.
+New packages also install `~/.ww/fhs/bin/welcome.wasm` when the signed descriptor
+declares it. The published v0.2.0 baseline omits the bundled policy and welcome
+files and its Host cannot read the extended descriptor. The shell installer
+needs an independently reviewed compatible verifier before a new package can be
+selected publicly.
 
 Installation does not register a daemon, create `etc/ns/ww`, import a standard
 namespace, or publish a name. Existing namespace and service configuration

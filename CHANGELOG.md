@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Install the bundled owner authorization policy at `/boot/auth.wasm` in signed
+  FHS packages, and stop creating installer-generated command caller keys or
+  welcome grants. Fresh personal installations use the single persistent
+  `~/.ww/identity` with the authenticated user Terminal
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
+
 - Run the native Fast check jobs in parallel with the lockfiles admission
   job instead of serialized behind it. Every Rust build job keeps `--locked`
   enforcement, the fuzz lane verifies its workspace lockfile in-lane, and
