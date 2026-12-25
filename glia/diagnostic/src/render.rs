@@ -6,6 +6,7 @@ use crate::source::{SourceStatus, SpanPrepared};
 use crate::{HumanDetail, LimitError, Limits, Rendered, SCHEMA};
 use glia_geometry::{escape_char, is_escaped};
 use std::fmt::{self, Write};
+use unicode_segmentation::UnicodeSegmentation;
 
 struct Buffer {
     bytes: Vec<u8>,
@@ -66,6 +67,20 @@ pub(crate) fn human(
     let mut cut = out.bytes.len().min(room);
     while !is_char_boundary_bytes(&out.bytes, cut) {
         cut -= 1;
+    }
+    // A UTF-8 boundary can still fall inside an extended grapheme cluster.
+    // Back up to the whole cluster so the fallback never exposes a partial
+    // combining, emoji-modifier or ZWJ sequence.
+    if let Ok(text) = std::str::from_utf8(&out.bytes) {
+        let mut boundary = 0;
+        for grapheme in text.graphemes(true) {
+            let next = boundary + grapheme.len();
+            if next > cut {
+                break;
+            }
+            boundary = next;
+        }
+        cut = boundary;
     }
     out.bytes.truncate(cut);
     out.bytes.extend_from_slice(marker.as_bytes());
@@ -654,6 +669,12 @@ fn write_json_string(out: &mut Buffer, value: &str) {
             '\u{2028}' => out.write("\\u2028"),
             '\u{2029}' => out.write("\\u2029"),
             ch if (ch as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", ch as u32);
+            }
+            // Keep the terminal-safe character set consistent with human
+            // output. JSON does not require these escapes, but raw DEL/C1,
+            // bidi and BOM scalars must not reach a terminal through JSON.
+            ch if is_escaped(ch) => {
                 let _ = write!(out, "\\u{:04x}", ch as u32);
             }
             ch => out.write(ch.encode_utf8(&mut buffer)),
