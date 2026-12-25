@@ -308,6 +308,33 @@ require('fast-p3' not in fast_needs.split(), 'Fast must not depend on the integr
 require('fast' not in checks.split(), 'Test must not depend on the advisory aggregate')
 for check in checks.split():
     require('\n    if:' not in fast_jobs[check], f'fast check may be skipped: {check}')
+# The lockfiles sweep serializes the whole native tier behind admission and
+# turned one hung git fetch into a 4h30m tier stall. clippy, fast-rust and
+# test-stdlib enforce the workspaces they compile through --locked at
+# resolution time -- a cache hit cannot skip resolution -- and the fuzz lane
+# verifies its own workspace in-lane before cargo-fuzz builds, so none of
+# them waits for the full sweep. The lockfiles job still runs for the Test
+# gate and the wasmtime security evidence.
+for job in ('clippy', 'fast-rust', 'test-stdlib', 'fuzz-corpus'):
+    verify_needs(fast_jobs, job, '')
+
+def fuzz_lockfile_check(body):
+    steps = re.split(r'^    - ', body, flags=re.M)[1:]
+    lock = [i for i, s in enumerate(steps) if s.startswith('name: Check fuzz workspace lockfile\n')]
+    build = [i for i, s in enumerate(steps) if s.startswith('name: Build fuzz targets\n')]
+    if len(lock) != 1 or len(build) != 1 or lock[0] >= build[0]:
+        return False
+    step = steps[lock[0]]
+    return ('run: cargo metadata --locked --format-version 1 '
+            '--manifest-path fuzz/Cargo.toml >/dev/null' in step
+            and 'cargo fuzz' not in step)
+
+require(fuzz_lockfile_check(fast_jobs['fuzz-corpus']),
+        'the fuzz lane must verify its locked workspace before building')
+require(not fuzz_lockfile_check(fast_jobs['fuzz-corpus'].replace('name: Check fuzz workspace lockfile\n', 'name: Renamed step\n')),
+        'accepted a fuzz lane without the workspace check')
+require(not fuzz_lockfile_check(fast_jobs['fuzz-corpus'].replace('--locked --format-version 1 ', '')),
+        'accepted a fuzz workspace check without locked resolution')
 # Pull request runs restore base-branch Rust caches but must not save
 # PR-scoped caches. Push and dispatch callers keep save-if true.
 cache_policy = "${{ github.event_name != 'pull_request' }}"

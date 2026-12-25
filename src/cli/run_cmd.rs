@@ -1,11 +1,18 @@
 //! Native command resolution and execution. Authority never comes from the operand.
 mod execution;
+#[cfg(unix)]
+mod explicit;
+#[cfg(unix)]
+mod named;
+#[cfg(unix)]
+mod search;
 mod transport;
 
 #[cfg(unix)]
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
+use crate::auth_cmd::LocalHost;
 use crate::client_transport::SETUP_TIMEOUT;
 use anyhow::{ensure, Context, Result};
 use ww::system_capnp::{executor, membrane};
@@ -13,34 +20,109 @@ use ww::system_capnp::{executor, membrane};
 use execution::{executor_info, CommandIo, Execution};
 
 #[derive(clap::Args)]
-#[command(override_usage = "ww run <SOURCE> [ARG]...")]
+#[command(override_usage = "ww run [--port <PORT>] <SOURCE> [ARG]...")]
 pub(super) struct RunArgs {
-    /// Host command name, local file, or UnixFS path or CID, followed by Cell arguments.
+    /// Local Host port for commands authenticated through the user Terminal.
+    #[command(flatten)]
+    pub(super) host: LocalHost,
+    /// Host command name (searched through WW_PATH), local component, UnixFS path or CID, followed by Cell arguments.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_name = "SOURCE [ARG]...")]
     pub argv: Vec<String>,
 }
 
 impl RunArgs {
+    fn is_named(&self) -> bool {
+        self.argv
+            .first()
+            .is_some_and(|source| is_command_name(source))
+    }
+
     #[cfg(unix)]
     pub(super) fn execute(self) -> Result<ExitCode> {
-        use tokio_util::compat::TokioAsyncReadCompatExt;
         let socket = inherited_socket()?;
-        let host = transport::Host::configured()?;
+        if let Some(socket) = socket {
+            let host = transport::Host::configured()?;
+            return self.execute_with(Some((socket, host.peer)), async |_| -> Result<ExitCode> {
+                anyhow::bail!("inherited execution does not use ordinary admission")
+            });
+        }
+        if self.is_named() {
+            return self.execute_with(None, async move |command| command.run_named().await);
+        }
+        self.execute_with(None, async move |command| command.run_explicit().await)
+    }
+
+    #[cfg(unix)]
+    fn execute_with(
+        self,
+        inherited: Option<(std::os::unix::net::UnixStream, libp2p::PeerId)>,
+        ordinary: impl AsyncFnOnce(Self) -> Result<ExitCode>,
+    ) -> Result<ExitCode> {
+        use tokio_util::compat::TokioAsyncReadCompatExt;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let result = runtime.block_on(tokio::task::LocalSet::new().run_until(async {
-            let Some(socket) = socket else {
-                return host.invoke(self).await;
+            let Some((socket, peer)) = inherited else {
+                return ordinary(self).await;
             };
             let socket = tokio::net::UnixStream::from_std(socket)?;
             let vat = rpc::vat_dial::connect::<_, membrane::Client>(socket.compat());
-            self.run(vat.bootstrap, host.peer, vat.driver).await
+            self.run(vat.bootstrap, peer, vat.driver).await
         }));
         // A command may finish without consuming terminal stdin. Tokio implements
         // stdin with a blocking read that can outlive its cancelled Future.
         runtime.shutdown_background();
         result
+    }
+
+    #[cfg(unix)]
+    async fn run_named(self) -> Result<ExitCode> {
+        let host = self.host;
+        let source = self
+            .argv
+            .first()
+            .cloned()
+            .context("missing command source")?;
+        ensure!(is_command_name(&source), "invalid command name {source:?}");
+        let path = search::from_env()?;
+        ensure!(
+            !matches!(path, search::SearchPath::Disabled),
+            "launch denied: named command search is disabled by empty WW_PATH"
+        );
+        host.with_session(tokio::signal::ctrl_c(), async move |session| {
+            let mut stdin = tokio::io::stdin();
+            let mut stdout = tokio::io::stdout();
+            let mut stderr = tokio::io::stderr();
+            let terminal = io::stdout().is_terminal();
+            let io = CommandIo {
+                stdin: &mut stdin,
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                terminal,
+            };
+            named::run(session, &source, self, io, path).await
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn run_explicit(self) -> Result<ExitCode> {
+        let host = self.host;
+        host.with_session(tokio::signal::ctrl_c(), async move |session| {
+            let mut stdin = tokio::io::stdin();
+            let mut stdout = tokio::io::stdout();
+            let mut stderr = tokio::io::stderr();
+            let terminal = io::stdout().is_terminal();
+            let io = CommandIo {
+                stdin: &mut stdin,
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                terminal,
+            };
+            explicit::run(session, self, io).await
+        })
+        .await
     }
 
     #[cfg(not(unix))]
@@ -73,7 +155,7 @@ impl RunArgs {
             .context("Host unavailable or command grant refused")?;
         let graft = response.get()?;
         let executor: executor::Client =
-            authority::get_extra(&graft.get_extras()?, "command.executor")
+            authority::get_extra(&graft.get_extras()?, execution::COMMAND_EXECUTOR)
                 .context("launch denied: grant lacks command.executor")?;
         let peer_id = graft.get_peer_id()?;
         ensure!(
@@ -198,6 +280,29 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::os::fd::{AsRawFd, IntoRawFd};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn named_run_accepts_local_port_before_source_and_keeps_guest_options() {
+        use clap::Parser;
+        let parse = |args: &[&str]| match crate::Cli::try_parse_from(args).unwrap().command {
+            crate::Commands::Run(args) => args,
+            _ => panic!("expected run"),
+        };
+        let args = parse(&[
+            "ww",
+            "run",
+            "--port",
+            "1234",
+            "welcome",
+            "--flag",
+            "two words",
+        ]);
+        assert_eq!(args.host.port.get(), 1234);
+        assert_eq!(args.argv, ["welcome", "--flag", "two words"]);
+        let args = parse(&["ww", "run", "welcome", "--port", "1234"]);
+        assert_eq!(args.host.port.get(), 2025);
+        assert_eq!(args.argv, ["welcome", "--port", "1234"]);
+    }
 
     #[test]
     fn only_bare_names_select_host_commands() {
