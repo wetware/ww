@@ -163,8 +163,8 @@ retained for older clients during migration. Current `ww run` does not use
 `WW_COMMAND_RECIPIENT`, `WW_COMMAND_IMAGE` or a caller credential for ordinary
 admission. Without that legacy grant the old service stays disabled.
 
-The following steps configure an explicit grant. Setting either grant variable
-disables the default. Supply both variables together.
+The retained legacy service is used only for explicit legacy calls; fresh
+installations use the active owner policy above.
 
 **Identify the caller.** The retained legacy command service requires an
 operator-provisioned caller key. R3 installers no longer create or print one.

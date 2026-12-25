@@ -62,7 +62,7 @@ Use Ctrl-C in terminal 1 to stop the Host.
 
 ## Get the demo Cell
 
-Use the following local file walkthrough for the installed Wetware v0.2.0
+Use the following local file walkthrough for an installed Wetware
 Host with Kubo 0.43.2 on ARM64 macOS. Stop the quickstart Host first.
 
 From the root of the Wetware checkout containing this tutorial, build
