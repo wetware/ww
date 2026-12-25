@@ -117,6 +117,31 @@ impl<'a> Execution<'a> {
         self.interrupt.as_mut()
     }
 
+    pub(super) async fn load(
+        &mut self,
+        input: &Executable<'_>,
+        deadline: Instant,
+    ) -> Result<LoadOutcome> {
+        match &self.grant {
+            Grant::Bytes(runtime) => {
+                load_runtime_input(runtime, input, deadline, self.interrupt.as_mut()).await
+            }
+            Grant::Image(_) => {
+                bail!("launch denied: session lacks Runtime for immutable command search")
+            }
+        }
+    }
+
+    pub(super) async fn run_loaded(
+        self,
+        executor: executor::Client,
+        selected: Cid,
+        command: RunArgs,
+        io: CommandIo<'_>,
+    ) -> Result<ExitCode> {
+        run_selected(self.peer, executor, selected, command, io, self.interrupt).await
+    }
+
     pub(super) async fn run_immutable(
         self,
         source: &str,

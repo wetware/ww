@@ -348,12 +348,108 @@ async fn exercise_owner(
         port,
         &["/ipns/example/apps/demo", "--flag", "two words"],
         Some(&ipns_api),
+        None,
     )
     .await?;
     resolver.abort();
     ensure!(
         status.success() && stdout.is_empty() && stderr.is_empty(),
         "ww run IPNS directory failed: {status} stdout={stdout:?} stderr={stderr:?}"
+    );
+
+    let error_wat = include_str!("../fixtures/counted-start-component.wat").replace(
+        "i32.const 0\n      call $task-return",
+        "i32.const 1\n      call $task-return",
+    );
+    let error_component = wat::parse_str(&error_wat)?;
+    let local_bin = home.canonicalize()?.join("bin");
+    std::fs::create_dir_all(&local_bin)?;
+    std::fs::write(local_bin.join("welcome.wasm"), &error_component)?;
+    let empty_bin = home.canonicalize()?.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin)?;
+    let missing_bin = home.canonicalize()?.join("missing-bin");
+    let local_path = local_bin.to_str().context("local PATH")?;
+    let empty_path = empty_bin.to_str().context("empty PATH")?;
+    let missing_path = missing_bin.to_str().context("missing PATH")?;
+    for path in ["", ":@host"] {
+        let (status, stdout, stderr) = run_cli_env(
+            home,
+            port,
+            &[local.to_str().context("local path")?, "--flag", "two words"],
+            None,
+            Some(path),
+        )
+        .await?;
+        ensure!(
+            status.success() && stdout.is_empty() && stderr.is_empty(),
+            "explicit operand with WW_PATH={path:?}: {status} stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+
+    let error_tree = tempfile::tempdir()?;
+    std::fs::write(error_tree.path().join("welcome.wasm"), &error_component)?;
+    let error_root = kubo.add_dir(error_tree.path()).await?;
+    let error_ipfs = format!("/ipfs/{error_root}");
+
+    // Unset WW_PATH implicitly uses @host. Explicit configurations preserve
+    // order, advance only on verified absence and fail closed on invalid input.
+    let cases = [
+        (None, true, ""),
+        (Some("@host"), true, ""),
+        (Some(""), false, "disabled by empty WW_PATH"),
+        (Some(local_path), false, ""),
+        (Some(&format!("{local_path}:@host")), false, ""),
+        (Some(&format!("@host:{local_path}")), true, ""),
+        (Some(&format!("{empty_path}:@host")), true, ""),
+        (
+            Some(&format!("{missing_path}:@host")),
+            false,
+            "inspect WW_PATH entry",
+        ),
+        (Some(":@host"), false, "invalid WW_PATH"),
+        (Some("@other"), false, "invalid WW_PATH"),
+        (Some(&error_ipfs), false, ""),
+        (Some(&error_root), false, ""),
+        (Some(&format!("{error_ipfs}:@host")), false, ""),
+        (Some(&format!("@host:{error_ipfs}")), true, ""),
+    ];
+    for (path, success, diagnostic) in cases {
+        let (status, stdout, stderr) =
+            run_cli_env(home, port, &["welcome", "--flag", "two words"], None, path).await?;
+        ensure!(
+            status.success() == success
+                && stdout.is_empty()
+                && (diagnostic.is_empty() || stderr.contains(diagnostic)),
+            "WW_PATH={path:?}: {status} stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let resolver_addr = listener.local_addr()?;
+    let target = format!("/ipfs/{error_root}");
+    let app = axum::Router::new().route(
+        "/api/v0/name/resolve",
+        axum::routing::post(move || {
+            let target = target.clone();
+            async move { axum::Json(serde_json::json!({"Path": target})) }
+        }),
+    );
+    let resolver = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let ipns_api = format!("http://{resolver_addr}");
+    let (status, stdout, stderr) = run_cli_env(
+        home,
+        port,
+        &["welcome"],
+        Some(&ipns_api),
+        Some("/ipns/example"),
+    )
+    .await?;
+    resolver.abort();
+    ensure!(
+        !status.success() && stdout.is_empty(),
+        "WW_PATH IPNS directory: {status} stdout={stdout:?} stderr={stderr:?}"
     );
 
     let unrelated = ww::keys::generate()?;

@@ -4,6 +4,8 @@ mod execution;
 mod explicit;
 #[cfg(unix)]
 mod named;
+#[cfg(unix)]
+mod search;
 mod transport;
 
 #[cfg(unix)]
@@ -23,7 +25,7 @@ pub(super) struct RunArgs {
     /// Local Host port for commands authenticated through the user Terminal.
     #[command(flatten)]
     pub(super) host: LocalHost,
-    /// Host command name, local component, UnixFS path or CID, followed by Cell arguments.
+    /// Host command name (searched through WW_PATH), local component, UnixFS path or CID, followed by Cell arguments.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_name = "SOURCE [ARG]...")]
     pub argv: Vec<String>,
 }
@@ -83,6 +85,11 @@ impl RunArgs {
             .cloned()
             .context("missing command source")?;
         ensure!(is_command_name(&source), "invalid command name {source:?}");
+        let path = search::from_env()?;
+        ensure!(
+            !matches!(path, search::SearchPath::Disabled),
+            "launch denied: named command search is disabled by empty WW_PATH"
+        );
         host.with_session(tokio::signal::ctrl_c(), async move |session| {
             let mut stdin = tokio::io::stdin();
             let mut stdout = tokio::io::stdout();
@@ -94,7 +101,7 @@ impl RunArgs {
                 stderr: &mut stderr,
                 terminal,
             };
-            named::run(session, &source, self, io).await
+            named::run(session, &source, self, io, path).await
         })
         .await
     }
