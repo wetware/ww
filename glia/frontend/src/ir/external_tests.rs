@@ -155,7 +155,7 @@ fn alias_targets_are_checked_independently_of_rhs_and_reachability() {
                 Some(IrFailure::InconsistentAnalysis(site.clone()))
             );
             let origin = a.graph.initializer(instance.binding).unwrap().1;
-            let cost = (a.bindings().len() + a.file.expression_count()) as u32;
+            let cost = (a.bindings().len() + 2 * a.file.expression_count()) as u32;
             for (mut work, fail, expected) in [
                 (cost - 1, 0, IrFailure::WorkLimit),
                 (cost, 1, IrFailure::Allocation),
@@ -264,7 +264,7 @@ fn assert_stop(a: &Analysis<'_>, rejected: &str) {
         source: a.revision(),
         span: start..start + rejected.len(),
     };
-    let cost = (a.bindings().len() + a.file.expression_count()) as u32;
+    let cost = (a.bindings().len() + 2 * a.file.expression_count()) as u32;
     for (mut work, fail, expected) in [
         (cost - 1, 0, IrFailure::WorkLimit),
         (cost, 1, IrFailure::Allocation),

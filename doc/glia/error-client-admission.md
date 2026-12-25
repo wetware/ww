@@ -58,6 +58,10 @@ process lifecycle, authorization or dispatch state.
     phrases (`The compiler is busy.`, `The installed compiler does not support
     source compilation.`, `An unexpected error occurred while starting the
     compiler.`) followed by the same warning.
+- The fixed uncertainty warning is selected solely from internal dispatch
+  state: it applies to any failed operation with `cleanup Unconfirmed`,
+  including post-`Process` interruptions or cleanup-observation failures where
+  a process was obtained but termination or cleanup could not be confirmed.
 - Pre-send failures (for example absent grant, invalid input or pre-send
   cancellation) keep `NotDispatched` and emit no uncertainty warning. A
   successful compilation emits no uncertainty warning and still requires
@@ -89,6 +93,11 @@ Warning: The compiler process may still be running; cleanup could not be confirm
 
 ```text
 Error: compilation failed before driver (exit unknown, cleanup NotDispatched): session lacks installed source grant
+```
+
+```text
+Error: source compilation interrupted or transfer failed
+Warning: The compiler process may still be running; cleanup could not be confirmed.
 ```
 
 ## Presentation filtering
@@ -125,9 +134,11 @@ opaque display text. Before display the prose is sanitized and bounded:
   sanitization.
 
 Structured call-guard failures (`PermissionDenied`, `TargetRevoked`,
-`StaleEpoch`) and structured RPC classes (`Overloaded`, `Disconnected`,
-`Unimplemented`) map to fixed safe phrases without interpolation and remain
-distinct from admission causes and compiler `Observation` classes.
+`StaleEpoch`) map to fixed sentences without interpolation:
+`Source access was denied.`, `The source grant was revoked.`,
+`The source session was retired.` Structured RPC classes (`Overloaded`,
+`Disconnected`, `Unimplemented`) map to their fixed safe phrases listed above.
+They remain distinct from admission causes and compiler `Observation` classes.
 
 ## Limitations
 
