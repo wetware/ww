@@ -64,36 +64,94 @@ certificate extension using `libp2p_tls::certificate::parse`; the Swarm then
 checks it against the expected PeerID. The Identify handshake reports
 `wetware/0.1.0` on the scoped connection.
 
-## Endpoint lifetime, migration and cost
+## Endpoint drain, migration and cost
 
-- Each attempt owns one `quinn::Endpoint`, its UDP socket and endpoint driver
-  task, plus one connection driver task. A successful connection keeps the
-  endpoint with its muxer. Dropping or closing the muxer closes the endpoint.
-- Quinn keeps a closed connection and its socket until its close-drain timer
-  expires (`3 * PTO`). The library documents this drain. Measured on macOS
-  arm64 loopback: a cancelled pending handshake released its socket after
-  3.006 s (initial RTT estimate 333 ms); a closed established connection
-  released its socket after 90.6 ms (measured RTT). Linux loopback in a
-  Debian 13 arm64 container measured 3.007 s and 84.5 ms. Rapid attempt
-  cycling can therefore retain draining sockets for that bounded window.
-  Pending attempts are capped by the shared scoped budget; established
-  connections are capped by Host connection limits.
-- The stock libp2p-quic listener sets `ServerConfig::migration(false)`, which
-  sends `disable_active_migration`. Quinn clients reject a changed server
-  source address, and a migration-disabled server drops packets from a new
-  client address. The scoped endpoint never rebinds and has one interface-
-  bound socket; `ScopedConnection::poll` returns `Pending` and never emits
-  `StreamMuxerEvent::AddressChange`. An address or generation change requires
-  a fresh attempt.
+### Close-drain duration
+
+Quinn controls the drain window. `Connection::close_inner` arms the close
+timer at `now + 3 * pto(highest_space)`. `pto(space)` is
+`RttEstimator::pto_base() + max_ack_delay_for_pto()`. The ack-delay term
+applies only to `SpaceId::Data`; its default peer `max_ack_delay` is 25 ms.
+`pto_base()` is `get() + max(4 * var, 1 ms)`. A new RTT estimator uses
+`initial_rtt` as `latest` (default 333 ms) and `initial_rtt / 2` as `var`
+(166.5 ms), so before any RTT sample `pto_base()` is 999 ms and a pending
+handshake drains for 2,997 ms. Measured macOS and Linux loopback sockets
+closed after 3.001-3.007 s including timer scheduling.
+
+An established connection has RTT samples and Data-space PTO includes the
+25 ms default `max_ack_delay`; loopback close drains measured 84.5-94.9 ms.
+`Endpoint::close` and receiving a peer `CONNECTION_CLOSE` do not bypass the
+close timer; quinn waits for `Timer::Close` to set `State::Drained` and emit
+`EndpointEvent::Drained`. Stateless-reset and AEAD-limit error paths can drain
+immediately. The scoped transport does not override `initial_rtt`,
+`max_ack_delay` or receive windows; changing `initial_rtt` would also change
+handshake retransmission timing and stock libp2p-quic parity.
+
+### Resources retained during drain
+
+- The UDP socket remains open and bound to its interface and source port.
+  Our bind probes fail while draining and succeed after release.
+- Two Tokio tasks remain: the quinn endpoint driver and connection driver.
+  The connection driver returns only when proto state reports drained; the
+  endpoint driver exits only when `ref_count == 0` and the endpoint connection
+  set is empty. The `Drained` event removes the connection set entry.
+- Endpoint state, the endpoint receive buffer, proto endpoint connection/CID
+  state and connection state remain allocated. The endpoint continues to poll
+  the socket and absorb or drop in-flight packets; application handles are
+  already dropped.
+- The per-endpoint receive buffer is
+  `min(max_udp_payload_size, 64 KiB) * max_receive_segments * BATCH_SIZE`,
+  with default `max_udp_payload_size = 1472`. In this tree quinn-udp enables
+  only the `tracing` feature, so `BATCH_SIZE` is 32 on Linux and 1 on macOS
+  (`apple_slow` without `fast-apple-datapath`). `max_receive_segments` is
+  `gro_segments()`: 64 on Linux when `UDP_GRO` is accepted (observed on the
+  Linux test kernel), otherwise 1; macOS returns 1. That is about 3,014,656
+  bytes (2.88 MiB) per draining endpoint on Linux with `UDP_GRO`, 47,104
+  bytes (46 KiB) without it, and 1,472 bytes on macOS. Any retained stream or
+  connection handle also holds its socket reference.
+
+### Accumulation and bounds
+
+A terminal Swarm error removes the `ConnectionId` from `Streams.scoped`
+immediately, freeing the shared scoped budget before quinn's drain finishes.
+Repeated cancellation or generation retirement can therefore accumulate
+draining endpoints outside the four-attempt admission budget. Each retired
+generation retains its socket, tasks and state for the drain window; count is
+bounded by attempt rate times drain duration, not by the scoped budget.
+
+The regression
+`repeated_retired_generations_accumulate_draining_sockets_outside_budget`
+retires eight generations in rapid succession, proves their source sockets
+stay bound while `pending_dials()` is `(0, 0)`, admits a ninth generation
+while the earlier sockets drain, and then observes all nine sockets released
+within 3.004 s on macOS loopback and 3.005 s on Linux loopback. Rapid
+interface churn has the same path.
+No Host-level cap on draining endpoints is added here; production discovery
+scheduling should bound attempt and retirement rates, or a later integration
+checkpoint can account for draining endpoints. No quinn timer, receive window
+or #1269 frame-retention behavior is changed.
+
+### Migration
+
+The stock libp2p-quic listener sets `ServerConfig::migration(false)`, which
+sends `disable_active_migration`. Quinn clients reject a changed server
+source address, and a migration-disabled server drops packets from a new
+client address. The scoped endpoint never rebinds and has one interface-
+bound socket; `ScopedConnection::poll` returns `Pending` and never emits
+`StreamMuxerEvent::AddressChange`. The muxer keeps the endpoint for the
+connection lifetime; dropping or closing the muxer closes the endpoint and
+starts the close-drain path. An address or generation change requires a
+fresh attempt.
 
 ## Discovery transport selection (internal)
 
-Production discovery schema, listener metadata, connectivity feedback and
-`CandidateSink` belong to a separate workstream. This change does not edit
-`capnp/discovery.capnp` or production discovery types. The internal
-`scoped_dial` module (compiled for tests until that workstream integrates it)
-defines `ScopedTransport::{Tcp, QuicV1}`, `DiscoveryCandidate` and
-`DiscoveryDials` for qualification:
+Production discovery schema and bindings are owned separately. This PR does
+not edit `capnp/discovery.capnp`, generated bindings or production discovery
+types; production `CandidateSink` wiring remains a subsequent integration
+checkpoint. The internal `scoped_dial` module (compiled for tests until that
+checkpoint) defines `ScopedTransport::{Tcp, QuicV1}`, `DiscoveryCandidate`
+and `DiscoveryDials` for qualification. It is not the production wire
+representation.
 
 - One candidate carries one destination per eligible transport for the same
   peer, interface index, source address and generation token.
@@ -110,13 +168,26 @@ defines `ScopedTransport::{Tcp, QuicV1}`, `DiscoveryCandidate` and
 - Tests that assert QUIC success or an authenticated identity use a longer
   local probation, so scheduler load cannot turn them into timeout cases.
 
-Measurements (2026-12-24): on macOS arm64 loopback, scoped QUIC handshake
-3.1-3.4 ms, probation failure 103.1 ms and TCP fallback establishment
-106.4-106.5 ms. In a Debian 13 arm64 container on the same Mac, Linux
-loopback measured 26.8 ms, 125.7 ms and 128.4 ms respectively. Linux
+Cancellation and generation retirement also prevent fallback and stale
+admission. `ScopedQuicFailure::Cancelled` is never fallback-eligible.
+`DiscoveryDials::failed` checks `generation.is_cancelled()` before starting
+TCP, `dial_scoped_tcp` rejects a cancelled token synchronously, and scoped TCP
+and QUIC admission check the generation token again. The regression
+`retirement_after_quic_timeout_or_during_tcp_fallback_starts_no_fallback`
+retires a generation after the QUIC timeout was observed but before the
+selector consumes it, and again while the TCP fallback is connected and
+waiting for Noise. Neither case starts another attempt. Existing late
+admission, policy denial and retired-generation tests show stale QUIC results
+denied with muxer closure; the Linux driver records zero packets for a reused
+interface generation with a stale token.
+
+Measurements (2026-12-24/25): on macOS arm64 loopback, scoped QUIC handshake
+3.1-3.9 ms, probation failure 102.2-103.2 ms and TCP fallback establishment
+105.9-106.5 ms. In a Debian 13 arm64 container on the same Mac, Linux
+loopback measured 5.6 ms, 102.6 ms and 111.7 ms respectively. Linux
 network-namespace evidence is below. These are starting values; production
 disclosure and candidate scheduling still need coordination with the
-`CandidateSink` workstream.
+`CandidateSink` integration checkpoint.
 
 ## Loopback regressions
 
@@ -133,9 +204,11 @@ cargo test --locked -p ww --test stream_dial_selection
 compatibility, wrong PeerID and interface rejection, ordinary QUIC route
 preservation, child cancellation, late admission denial and muxer closure,
 policy denial, shared TCP/QUIC budget and duplicate suppression, retired
-generation cleanup, and QUIC/TCP selection and fallback boundaries. The stock
-relay reservation and DCUtR upgrade test in `host::scoped_tcp::` runs with the
-new QUIC transport in place. `stream_dial_selection` also passes unchanged.
+generation cleanup, draining-socket accumulation and release, fallback
+retirement boundaries, and QUIC/TCP selection and fallback boundaries. The
+stock relay reservation and DCUtR upgrade test in `host::scoped_tcp::` runs
+with the new QUIC transport in place. `stream_dial_selection` also passes
+unchanged.
 
 ## Linux network namespaces
 
@@ -233,3 +306,8 @@ the configuration mirror in `scoped_quic.rs` when upgrading libp2p-quic.
   for the 100 ms probation.
 - The pinned dependency analysis and tests cover Linux/macOS IPv4 only;
   unsupported targets return `Unsupported` from the scoped QUIC binding path.
+- Draining endpoints are bounded in time by quinn's close timer, not in count
+  by the scoped admission budget. A fast cancellation or generation-retirement
+  loop can retain multiple sockets, tasks and endpoint receive buffers for up
+  to about 3 s. This PR records the accumulation and cleanup bound; it does
+  not add a Host draining-endpoint cap or production attempt-rate policy.

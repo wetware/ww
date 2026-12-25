@@ -3,7 +3,7 @@
 mod overlap;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{SocketAddr, SocketAddrV4},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -27,7 +27,7 @@ use libp2p::{
     },
     StreamProtocol, Swarm,
 };
-use tokio::time::timeout;
+use tokio::{sync::oneshot, time::timeout};
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const TEST_PROTOCOL: StreamProtocol = StreamProtocol::new("/ww/test/scoped-quic");
@@ -230,38 +230,42 @@ fn source_v4(source: SocketAddr) -> SocketAddrV4 {
     source
 }
 
+async fn wait_all_sockets_closed(
+    entries: &[(SocketAddrV4, Instant)],
+    limit: Duration,
+) -> Vec<Duration> {
+    let started = Instant::now();
+    let mut elapsed: Vec<Option<Duration>> = vec![None; entries.len()];
+    while elapsed.iter().any(Option::is_none) {
+        for (slot, (address, since)) in elapsed.iter_mut().zip(entries) {
+            if slot.is_none() {
+                if let Ok(socket) = tokio::net::UdpSocket::bind(SocketAddr::from(*address)).await {
+                    drop(socket);
+                    *slot = Some(since.elapsed());
+                }
+            }
+        }
+        if elapsed.iter().all(Option::is_some) {
+            break;
+        }
+        if started.elapsed() >= limit {
+            panic!("scoped sockets were retained past {limit:?}: {elapsed:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    elapsed
+        .into_iter()
+        .map(|duration| duration.expect("socket released"))
+        .collect()
+}
+
 async fn wait_sockets_closed(
     first: (SocketAddrV4, Instant),
     second: (SocketAddrV4, Instant),
     limit: Duration,
 ) -> (Duration, Duration) {
-    let started = Instant::now();
-    let mut first_elapsed = None;
-    let mut second_elapsed = None;
-    while first_elapsed.is_none() || second_elapsed.is_none() {
-        if first_elapsed.is_none() {
-            if let Ok(socket) = tokio::net::UdpSocket::bind(SocketAddr::from(first.0)).await {
-                drop(socket);
-                first_elapsed = Some(first.1.elapsed());
-            }
-        }
-        if second_elapsed.is_none() {
-            if let Ok(socket) = tokio::net::UdpSocket::bind(SocketAddr::from(second.0)).await {
-                drop(socket);
-                second_elapsed = Some(second.1.elapsed());
-            }
-        }
-        if first_elapsed.is_some() && second_elapsed.is_some() {
-            break;
-        }
-        if started.elapsed() >= limit {
-            panic!(
-                "scoped sockets were retained past {limit:?}: first={first_elapsed:?} second={second_elapsed:?}"
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    (first_elapsed.unwrap(), second_elapsed.unwrap())
+    let elapsed = wait_all_sockets_closed(&[first, second], limit).await;
+    (elapsed[0], elapsed[1])
 }
 
 fn expect_cancelled(outcome: &DialOutcome) {
@@ -1136,4 +1140,172 @@ async fn discovery_does_not_fall_back_on_identity_or_policy_failure() {
     })
     .await
     .expect("identity or policy fallback boundary stalled");
+}
+
+#[tokio::test]
+async fn repeated_retired_generations_accumulate_draining_sockets_outside_budget() {
+    timeout(Duration::from_secs(15), async {
+        let limit = crate::host::scoped_tcp::MAX_PENDING;
+        let mut n = host();
+        let mut silent_sockets = Vec::new();
+        let mut drained = Vec::new();
+        for _ in 0..(limit + 4) {
+            let generation = CancellationToken::new();
+            let (silent, target) = silent_udp().await;
+            let id = n
+                .dial_scoped_quic(PeerId::random(), target, index(), LOCAL, &generation)
+                .unwrap();
+            let source = first_datagram(&silent).await;
+            let cancelled_at = Instant::now();
+            generation.cancel();
+            let outcome = settle(&mut n, &[id]).await.remove(&id).unwrap();
+            expect_cancelled(&outcome);
+            assert!(
+                tokio::net::UdpSocket::bind(SocketAddr::from(source))
+                    .await
+                    .is_err(),
+                "cancelled attempt socket {source} should remain bound during drain"
+            );
+            assert!(n
+                .dial_scoped_quic(PeerId::random(), target, index(), LOCAL, &generation)
+                .is_err());
+            silent_sockets.push(silent);
+            drained.push((source, cancelled_at));
+            assert_eq!(n.swarm.behaviour().stream.pending_dials(), (0, 0));
+        }
+        assert_eq!(n.swarm.behaviour().stream.pending_dials(), (0, 0));
+        assert_drained(&n);
+        let unique: HashSet<_> = drained.iter().map(|(source, _)| *source).collect();
+        assert_eq!(unique.len(), drained.len());
+        assert!(drained.len() > limit);
+        for (source, _) in &drained {
+            assert!(
+                tokio::net::UdpSocket::bind(SocketAddr::from(*source))
+                    .await
+                    .is_err(),
+                "retired socket {source} released before its drain window ended"
+            );
+        }
+
+        // The scoped admission budget is free and admits another generation while
+        // every retired generation still retains its draining socket.
+        let fresh = CancellationToken::new();
+        let (fresh_socket, fresh_target) = silent_udp().await;
+        let fresh_id = n
+            .dial_scoped_quic(
+                PeerId::random(),
+                fresh_target,
+                index(),
+                LOCAL,
+                &fresh,
+            )
+            .unwrap();
+        let fresh_source = first_datagram(&fresh_socket).await;
+        let fresh_cancelled = Instant::now();
+        fresh.cancel();
+        let outcome = settle(&mut n, &[fresh_id])
+            .await
+            .remove(&fresh_id)
+            .unwrap();
+        expect_cancelled(&outcome);
+        silent_sockets.push(fresh_socket);
+        drained.push((fresh_source, fresh_cancelled));
+        assert_eq!(n.swarm.behaviour().stream.pending_dials(), (0, 0));
+        assert_drained(&n);
+
+        let elapsed = wait_all_sockets_closed(&drained, Duration::from_secs(8)).await;
+        let max = *elapsed.iter().max().unwrap();
+        println!(
+            "{} retired generations accumulated draining sockets outside budget; all released within {max:?}",
+            drained.len()
+        );
+        assert!(max < Duration::from_secs(8));
+        assert_drained(&n);
+        drop(silent_sockets);
+    })
+    .await
+    .expect("draining socket accumulation stalled");
+}
+
+#[tokio::test]
+async fn retirement_after_quic_timeout_or_during_tcp_fallback_starts_no_fallback() {
+    timeout(Duration::from_secs(10), async {
+        // Retire after the QUIC probation error is observed but before the selector consumes it.
+        let (_silent, quic_target) = silent_udp().await;
+        let mut server = host();
+        let peer = server.local_peer_id();
+        let tcp_target = listen_tcp(&mut server.swarm).await;
+        let (server_task, mut established) = capture_established(server.swarm).await;
+        let mut n = host();
+        let generation = CancellationToken::new();
+        let mut dials = DiscoveryDials::default();
+        let candidate = DiscoveryCandidate::new(peer, index(), LOCAL, generation.clone())
+            .transport(ScopedTransport::QuicV1, quic_target)
+            .transport(ScopedTransport::Tcp, tcp_target);
+        let quic_id = dials.start(&mut n, candidate).unwrap();
+        let outcome = settle(&mut n, &[quic_id]).await.remove(&quic_id).unwrap();
+        let DialOutcome::Failed(error) = &outcome else {
+            panic!("expected QUIC probation failure, got {outcome:?}");
+        };
+        assert!(matches!(error, DialError::Transport(_)));
+        generation.cancel();
+        assert!(dials.failed(&mut n, quic_id, error).unwrap().is_none());
+        assert_eq!(dials.len(), 0);
+        assert_no_tcp_established(&mut established).await;
+        assert_drained(&n);
+        server_task.abort();
+
+        // Retire while the TCP fallback is already connected and waiting for Noise.
+        let (_silent, quic_target) = silent_udp().await;
+        let listener = tokio::net::TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let tcp_target = SocketAddrV4::new(LOCAL, listener.local_addr().unwrap().port());
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let (hold_tx, hold_rx) = oneshot::channel::<()>();
+        let accept_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let _ = hold_rx.await;
+            drop(stream);
+        });
+        let mut n = host();
+        let generation = CancellationToken::new();
+        let mut dials = DiscoveryDials::default();
+        let candidate =
+            DiscoveryCandidate::new(PeerId::random(), index(), LOCAL, generation.clone())
+                .transport(ScopedTransport::QuicV1, quic_target)
+                .transport(ScopedTransport::Tcp, tcp_target);
+        let quic_id = dials.start(&mut n, candidate).unwrap();
+        let outcome = settle(&mut n, &[quic_id]).await.remove(&quic_id).unwrap();
+        let DialOutcome::Failed(error) = &outcome else {
+            panic!("expected QUIC probation failure, got {outcome:?}");
+        };
+        let tcp_id = dials
+            .failed(&mut n, quic_id, error)
+            .unwrap()
+            .expect("TCP fallback should start");
+        timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("TCP fallback did not reach its listener")
+            .unwrap();
+        generation.cancel();
+        let outcome = settle(&mut n, &[tcp_id]).await.remove(&tcp_id).unwrap();
+        let DialOutcome::Failed(error) = &outcome else {
+            panic!("expected fallback cancellation, got {outcome:?}");
+        };
+        assert!(matches!(error, DialError::Transport(_)));
+        assert!(dials.failed(&mut n, tcp_id, error).unwrap().is_none());
+        assert_eq!(dials.len(), 0);
+        assert_drained(&n);
+        assert_eq!(
+            n.swarm
+                .network_info()
+                .connection_counters()
+                .num_connections(),
+            0
+        );
+        let _ = hold_tx.send(());
+        accept_task.await.unwrap();
+    })
+    .await
+    .expect("fallback retirement boundary stalled");
 }
