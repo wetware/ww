@@ -22,7 +22,7 @@ $ echo $?
 The [welcome Cell](../../examples/welcome/src/lib.rs) reads the full Host
 Peer ID from its `Membrane` and returns to the shell. Your Host will have a
 different Peer ID. The Cell needs no input, filesystem access, or grants
-beyond the standard command grant.
+beyond the active policy session and its execution grant.
 
 ## Run the bundled welcome Cell
 
@@ -48,9 +48,10 @@ ww run welcome
 echo $?
 ```
 
-The installer pins the local Host and grants the installed caller access
-only to the bundled welcome Cell. Restarting the Host reuses this grant.
-[Explicit settings](../cli.md#ww-run) take precedence.
+The installed owner authorization policy at `~/.ww/fhs/boot/auth.wasm`
+admits the persistent `~/.ww/identity` through the local user Terminal.
+Restarting or reinstalling preserves this identity and policy. No manual
+grant, Host pin or environment variable is required.
 
 Expect the banner above with your Host Peer ID and exit status `0`. The updated
 CLI and welcome Cell use color automatically on a terminal. Run
@@ -107,11 +108,10 @@ ipfs daemon --offline
 
 Wait for `Daemon is ready`. Leave the daemon running.
 
-## Grant access to the demo Cell
+## Prepare the demo image
 
 In terminal 2, copy the installed filesystem into a fresh demo home.
-Create separate keys for the Host and the command recipient. Keep both
-private keys outside the mounted image.
+Keep the persistent identity private and outside the mounted image.
 
 ```sh
 export PATH="$HOME/.ww/bin:$PATH"
@@ -119,15 +119,12 @@ mkdir -p home/.ww
 cp -R "$HOME/.ww/fhs" home/.ww/
 export HOME="$PWD/home" IPFS_API=http://127.0.0.1:15071
 ww keygen --output "$HOME/.ww/identity" >fixture-host.info 2>&1
-ww keygen --output "$HOME/.ww/command-recipient" >fixture-recipient.info 2>&1
 ```
 
-In the same terminal, mount the executable and grant the recipient permission
-to run the bytes at `/bin/welcome.wasm` for this boot.
+The copied FHS includes the owner policy at `/boot/auth.wasm`. Start the
+Host with the local welcome image mounted at `/bin/welcome.wasm`.
 
 ```sh
-export WW_COMMAND_RECIPIENT=$(awk '/^Verifying key:/ {print $3}' fixture-recipient.info)
-export WW_COMMAND_IMAGE=/bin/welcome.wasm
 ww boot ./welcome.wasm:/bin/welcome.wasm \
   --listen /ip4/127.0.0.1/tcp/12025 --with-http-admin 127.0.0.1:12026 \
   --http-listen 127.0.0.1:12080
@@ -137,15 +134,12 @@ Wait for `[kernel][INFO] ready`. Leave the Host running.
 
 ## Run the local file
 
-In terminal 3, pin the Host PeerID from terminal 2 and select the recipient key.
+In terminal 3, connect to that local Host port with the same identity.
 
 ```sh
 export PATH="$HOME/.ww/bin:$PATH"
 export HOME="$PWD/home" IPFS_API=http://127.0.0.1:15071 IPFS_PATH="$PWD/kubo"
-peer=$(awk '/^Peer ID:/ {print $3}' fixture-host.info)
-export WW_COMMAND_HOST="/ip4/127.0.0.1/tcp/12025/p2p/$peer"
-export WW_COMMAND_IDENTITY="$HOME/.ww/command-recipient"
-ww run ./welcome.wasm --color
+ww run --port 12025 ./welcome.wasm --color
 echo $?
 ```
 
@@ -157,8 +151,9 @@ Check that the Host still answers.
 curl -fsS http://127.0.0.1:12080/status
 ```
 
-Check that `status` is `ok` and that `peer_id` matches both `$peer` and the
-Host Peer ID printed by the Cell.
+Check that `status` is `ok` and that `peer_id` matches the Host Peer ID
+printed by the Cell. The owner policy authorizes this identity and rejects
+an unrelated identity without consulting legacy command settings.
 
 ## Optional — Run by CID and IPNS name
 
@@ -170,14 +165,14 @@ stays local and expires. Other readers cannot fetch the Cell from this demo.
 cid=$(ipfs add -Q --cid-version=1 welcome.wasm)
 name=$(ipfs key list -l | awk '$2=="self"{print $1}')
 ipfs name publish --allow-offline "/ipfs/$cid"
-ww run "/ipfs/$cid" --color
+ww run --port 12025 "/ipfs/$cid" --color
 echo $?
-ww run "/ipns/$name" --color
+ww run --port 12025 "/ipns/$name" --color
 echo $?
 ```
 
-Both runs use the original grant. Expect the same welcome message, Host
-Peer ID and exit status `0` each time.
+Both runs use the active owner policy and authenticated local session. Expect
+the same welcome message, Host Peer ID and exit status `0` each time.
 
 ## Stop the demo
 

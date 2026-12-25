@@ -417,8 +417,7 @@ channel binding. Each new login requires a fresh proof.
 
 An unsupported protocol ends negotiation before signer presentation.
 Neither side falls back to `/ww/0.1.0/terminal` or the application domain.
-Application vats and the command service retain their existing protocols
-and signing domains.
+Application vats retain their existing protocols and signing domains.
 
 ### Trusted policy boundary
 
@@ -543,10 +542,8 @@ and must exit if the Process fails. Deployment then retires the generation.
 
 The Host reserves `/ww/0.2.0/terminal` for this generation and admits logins
 only after readiness. Each stream receives a single-use Terminal.
-PID0 can publish the command service during initialization. When the FHS
-selects a policy, the command listener also waits for readiness before
-admitting streams. Command access still requires a separate recipient
-grant. A user session does not confer command access.
+PID0 no longer publishes a stock command service. All ordinary command
+admission uses the user Terminal and the active policy selected by the FHS.
 
 Stock PID0 uses the registrar's presence as the Host's selection result.
 PID0 reads `$WW_ROOT/boot/auth.wasm`, calls `Runtime.load` and spawns an
@@ -568,9 +565,10 @@ Deployment retires the generation without automatically restarting the policy.
 
 #### Personal owner policy
 
-For development, `make owner-policy` builds the [Rust owner policy](../std/owner-policy/src/lib.rs)
-as `target/owner-policy.wasm`. The [stock PID0 tests](../tests/fixtures/policy-cell/README.md)
-mount this file at `/boot/auth.wasm`. The installed FHS remains unchanged.
+Signed R3 packages bundle the [Rust owner policy](../std/owner-policy/src/lib.rs)
+at `/boot/auth.wasm`. For development, `make owner-policy` builds the same
+policy as `target/owner-policy.wasm`; the [stock PID0 tests](../tests/fixtures/policy-cell/README.md)
+mount it at `/boot/auth.wasm` over a development image.
 
 The principal uses the same persistent Ed25519 key for Host identity and
 Terminal login. The policy derives a PeerID from the verified login key and
@@ -607,10 +605,10 @@ is public. Retirement closes the old session but cannot revoke copied metadata.
 The Host does not look up or pin policy-selected paths at login.
 
 Existing installations require explicit migration. Before activating this
-kernel, review any selected `/boot/auth.wasm` for how it handles execution
-offers. Selecting the new owner policy with this kernel grants the Host
-principal general execution. Preserve operator policies and existing keys.
-Legacy command grants do not enroll users or authorize migration.
+policy, review any selected `/boot/auth.wasm` for how it handles execution
+offers. Preserve operator policies and existing keys. Legacy command grants
+and obsolete command-specific settings were retired; they do not enroll users
+or authorize migration and are rejected with actionable diagnostics.
 
 #### Stock delegation
 
@@ -637,12 +635,12 @@ contains no Executor. At generation activation, a replacement `/boot/auth.wasm`
 inherits the same distribution ceiling. Only the selected policy receives the
 private [execution offer](#native-execution-issuance-contract) during verified
 authorization. The policy can withhold execution, request narrower grants or
-deny the Host principal. The command service retains independent admission.
+deny the Host principal. All ordinary command admission uses the authenticated user Terminal and active policy.
 
 A holder of `Identity` can call `Identity.signer` for any nonempty domain,
 including Terminal challenges. A policy holding that capability could
 authenticate as the node to a remote service that trusts the node key.
-For example, a remote command grant for that key could supply an Executor.
+For example, a delegated Executor grant for that key could supply an Executor.
 Stock PID0 therefore withholds the entire `Identity` capability. The Host
 still verifies each user's signed response and supplies the verified public key
 to the policy. Custom kernels can explicitly delegate `Identity` from
