@@ -432,13 +432,12 @@ async fn listeners_and_connectivity_through_pid0() {
                 assert_eq!(record.transport, Transport::QuicV1);
                 assert_eq!(record.address.port(), 43145);
             }
-            assert_eq!(
-                submit_with(b_sink, &proposed, *SOURCE.ip(), 43145, Some(Transport::Tcp),)
-                    .await
-                    .unwrap_err()
-                    .kind,
-                capnp::ErrorKind::Failed
-            );
+            submit_with(b_sink, &proposed, *SOURCE.ip(), 43145, Some(Transport::Tcp)).await?;
+            {
+                let record = recorder.records.borrow_mut().pop().unwrap();
+                assert_eq!(record.transport, Transport::Tcp);
+                assert_eq!(record.address.port(), 43145);
+            }
             deliver(&b, 2).await?;
             park(&control, &view).await;
 

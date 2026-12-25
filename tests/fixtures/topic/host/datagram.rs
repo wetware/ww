@@ -14,6 +14,7 @@ use std::{
     cell::{Cell, RefCell},
     net::{Ipv4Addr, SocketAddrV4},
     rc::{Rc, Weak},
+    time::Instant,
 };
 use ww::rpc::topic::{
     datagram::{DatagramLimits, DatagramPort, DatagramTopic},
@@ -65,6 +66,10 @@ struct Recorder {
     second: Cell<u64>,
     attempts: Cell<(u64, usize)>,
     records: RefCell<Vec<Candidate>>,
+    record_limit: usize,
+    attempts_per_second: usize,
+    accepted_times: RefCell<Vec<Instant>>,
+    notify: tokio::sync::Notify,
 }
 
 impl Recorder {
@@ -72,7 +77,7 @@ impl Recorder {
         let now = self.second.get();
         let (window, count) = self.attempts.get();
         let used = if now == window { count } else { 0 };
-        if used >= ATTEMPTS_PER_SECOND {
+        if used >= self.attempts_per_second {
             return Err(Error::overloaded("submission rate".into()));
         }
         self.attempts.set((now, used + 1));
@@ -250,27 +255,31 @@ impl candidate_sink::Server for Sink {
         let ip = destination.require_ipv4()?;
         let port = destination.get_port();
         let peer = proposal.get_peer_id()?;
-        let transport_port = match transport {
-            authority::discovery_capnp::Transport::Tcp => port == 43144,
-            authority::discovery_capnp::Transport::QuicV1 => port == 43145,
-        };
-        if !scope.interface.eligible(ip) || !transport_port || peer.len() > 64 {
+        let loopback = scope.interface.local.is_loopback() && ip == scope.interface.local;
+        if !(scope.interface.eligible(ip) || loopback)
+            || !matches!(port, 43144 | 43145)
+            || peer.len() > 64
+        {
             return Err(invalid());
         }
         let peer = PeerId::from_bytes(peer).map_err(|_| invalid())?;
         if peer == recorder.local_peer {
             return Err(invalid());
         }
-        let mut records = recorder.records.borrow_mut();
-        if records.len() >= RECORDS {
-            return Err(Error::overloaded("recording capacity".into()));
+        {
+            let mut records = recorder.records.borrow_mut();
+            if records.len() >= recorder.record_limit {
+                return Err(Error::overloaded("recording capacity".into()));
+            }
+            records.push(Candidate {
+                interface: scope.interface.clone(),
+                transport,
+                address: SocketAddrV4::new(ip, port),
+                peer,
+            });
         }
-        records.push(Candidate {
-            interface: scope.interface.clone(),
-            transport,
-            address: SocketAddrV4::new(ip, port),
-            peer,
-        });
+        recorder.accepted_times.borrow_mut().push(Instant::now());
+        recorder.notify.notify_one();
         Ok(())
     }
 }

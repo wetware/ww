@@ -36,10 +36,10 @@ a source of `192.0.2.22:49001` can yield a proposal for `192.0.2.22:43144`.
 
 A sink holder can also nominate `192.0.2.77:43145` without receiving any
 datagram. The Host checks eligibility independently of packet history.
-The fixture policy accepts omitted or explicit TCP on port 43144 and
-explicit QUIC v1 on port 43145. An omitted transport remains TCP. A
-mismatched transport fails with `Failed` and spends the shared attempt
-budget without recording a candidate.
+The fixture policy accepts both TCP and QUIC v1 on ports 43144 and
+43145. An omitted transport remains TCP, including the fixture-local
+Survey submission. An invalid port fails with `Failed` and spends the
+shared attempt budget without recording a candidate.
 The sink grant determines the interface even when two interfaces have
 the same subnet, local address, index and Topic name. Operators must
 trust holders of this grant to select appropriate hints. Revoking the

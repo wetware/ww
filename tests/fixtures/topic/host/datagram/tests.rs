@@ -1,6 +1,8 @@
 mod interfaces;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod multicast;
+mod survey;
+mod survey_v1;
 
 use super::*;
 use crate::{
@@ -29,6 +31,10 @@ fn recorder() -> Rc<Recorder> {
         second: Cell::new(0),
         attempts: Cell::default(),
         records: RefCell::default(),
+        record_limit: RECORDS,
+        attempts_per_second: ATTEMPTS_PER_SECOND,
+        accepted_times: RefCell::default(),
+        notify: tokio::sync::Notify::new(),
     })
 }
 
@@ -656,29 +662,24 @@ async fn candidate_submission_distinguishes_tcp_and_quic_v1() {
         recorder.records.borrow_mut().clear();
         let peer = peer(3).to_bytes();
         let ip = *SOURCE.ip();
-        // TCP port 43145 requires QUIC v1. An omitted transport remains TCP.
-        assert_eq!(
-            submit(&sink, &peer, ip, 43145).await.unwrap_err().kind,
-            capnp::ErrorKind::Failed
-        );
-        assert_eq!(
-            submit_with(&sink, &peer, ip, 43144, Some(Transport::QuicV1))
-                .await
-                .unwrap_err()
-                .kind,
-            capnp::ErrorKind::Failed
-        );
-        submit_with(&sink, &peer, ip, 43145, Some(Transport::QuicV1)).await?;
-        // An explicit TCP grant and an omitted transport are equivalent.
+        // Both fixture ports accept both transports. An omitted transport is TCP.
+        submit(&sink, &peer, ip, 43145).await?;
+        submit_with(&sink, &peer, ip, 43144, Some(Transport::QuicV1)).await?;
         submit(&sink, &peer, ip, 43144).await?;
         {
             let records = recorder.records.borrow();
-            assert_eq!(records.len(), 2);
-            assert_eq!(records[0].transport, Transport::QuicV1);
+            assert_eq!(records.len(), 3);
+            assert_eq!(records[0].transport, Transport::Tcp);
             assert_eq!(records[0].address, SocketAddrV4::new(ip, 43145));
-            assert_eq!(records[1].transport, Transport::Tcp);
+            assert_eq!(records[1].transport, Transport::QuicV1);
             assert_eq!(records[1].address, SocketAddrV4::new(ip, 43144));
+            assert_eq!(records[2].transport, Transport::Tcp);
+            assert_eq!(records[2].address, SocketAddrV4::new(ip, 43144));
         }
+        assert_eq!(
+            submit(&sink, &peer, ip, 22).await.unwrap_err().kind,
+            capnp::ErrorKind::Failed
+        );
         host.retire().await;
         Ok(())
     })
