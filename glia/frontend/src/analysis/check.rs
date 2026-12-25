@@ -168,8 +168,14 @@ pub(super) fn command(
         checker.define(def, checker.top, None)?;
         checker.drain()?;
     }
+    let entry = checker.entry.ok_or(Problem::Entry)?;
+    if let Some(anchor) = file.expressions().next() {
+        checker
+            .tables
+            .finish_collection_sites(checker.tx, anchor, revision)?;
+    }
     *checker.span = source.len()..source.len();
-    Ok((checker.entry.ok_or(Problem::Entry)?, checker.tables))
+    Ok((entry, checker.tables))
 }
 
 fn start<'a, 'f, 'g>(
@@ -255,6 +261,13 @@ pub(super) fn phrase(
         )?,
     }
     checker.drain()?;
+    let anchor = match parsed.root() {
+        crate::Phrase::Expression(expr) => expr,
+        crate::Phrase::Definition(def) => def.body,
+    };
+    checker
+        .tables
+        .finish_collection_sites(checker.tx, anchor, revision)?;
     Ok(checker.tables)
 }
 
@@ -1183,7 +1196,7 @@ impl<'f> Checker<'_, 'f, '_> {
             self.tables.facts[expr.index()] = Some(fact);
             return Ok(());
         }
-        let start = self.reserve_map_joins(count - 1)?;
+        let start = self.reserve_joins(count - 1)?;
         push(
             &mut self.tasks,
             Task::Map {
@@ -1257,7 +1270,7 @@ impl<'f> Checker<'_, 'f, '_> {
             let JoinSource::Join { index: join, .. } = joined.source() else {
                 unreachable!()
             };
-            self.tables.map_joins[start + index - 1] = join;
+            self.tables.join_indices[start + index - 1] = join;
             (ty, joined, nonexpansive && value.nonexpansive())
         } else {
             (value.judgment.ty, value.effect, value.nonexpansive())
@@ -1359,15 +1372,6 @@ impl<'f> Checker<'_, 'f, '_> {
 
     // Nested operands may record their own joins. Reserve this expression's
     // complete value interval before descending into a map literal.
-    fn reserve_map_joins(&mut self, count: usize) -> Result<usize> {
-        self.tx.charge(count)?;
-        let indices = &mut self.tables.map_joins;
-        let start = indices.len();
-        indices.try_reserve(count).map_err(|_| Error::Allocation)?;
-        indices.resize(start + count, 0);
-        Ok(start)
-    }
-
     // Nested operands may record their own joins. Reserve the complete
     // interval first, even when some physical rows will be reused.
     fn reserve_joins(&mut self, count: usize) -> Result<usize> {

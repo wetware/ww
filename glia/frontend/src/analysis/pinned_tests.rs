@@ -484,7 +484,7 @@ fn checked_ir_pinned_names_use_source_spans_and_exact_registration() {
         );
 
         let a = run(source, &declarations, planner).unwrap();
-        let cost = (a.bindings().len() + a.file().expression_count()) as u32;
+        let cost = (a.bindings().len() + 2 * a.file().expression_count()) as u32;
         assert_eq!(
             ir::Program::build(&a, &mut (cost - 1)).err(),
             Some(ir::Failure::WorkLimit)

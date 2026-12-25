@@ -225,6 +225,12 @@ impl Graph {
         Ok((binding.judgment, &binding.origin, binding.alias_of))
     }
 
+    /// Terminal declaration for a source binding or alias chain. The binding
+    /// table stores the root identity directly when an alias is created.
+    pub(crate) fn original(&self, id: BindingId) -> Result<BindingId, Error> {
+        Ok(self.schemes.binding(id)?.original)
+    }
+
     pub fn instance(&self, id: InstanceId) -> Result<&Instance, Error> {
         Ok(&self.checked_use(id)?.instance)
     }

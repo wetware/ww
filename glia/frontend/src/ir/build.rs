@@ -56,6 +56,15 @@ impl<'a> Program<'a> {
         // scratch growth and the operation profile comparison pay separately.
         let bindings = analysis.bindings().len();
         charge(work, bindings + expressions.len())?;
+        // Observe each expression once and retain only disjoint outer call
+        // spans; guarded expressions then use logarithmic lookup instead of
+        // rescanning the arena or re-observing collection calls.
+        let collection_spans = collection_call_spans(analysis, work)?;
+        if !collection_spans.is_empty() {
+            let lookup_bits =
+                usize::BITS as usize - collection_spans.len().leading_zeros() as usize;
+            charge(work, expressions.len().saturating_mul(lookup_bits))?;
+        }
 
         let mut definitions = reserve(bindings)?;
         let mut nodes = reserve(expressions.len())?;
@@ -102,6 +111,12 @@ impl<'a> Program<'a> {
             };
             let inconsistent = || Failure::InconsistentAnalysis(site());
             let fact = analysis.fact(expr).ok_or_else(inconsistent)?;
+            if let Some(span) = enclosing_collection_span(&collection_spans, &expr.span()) {
+                return Err(Failure::Unsupported(Origin {
+                    source: revision,
+                    span,
+                }));
+            }
             let op = match expr.kind() {
                 Expression::Map(..)
                 | Expression::List(..)
@@ -410,6 +425,51 @@ impl<'a> Program<'a> {
             first_pair,
         })
     }
+}
+
+fn collection_call_spans(analysis: &Analysis<'_>, work: &mut u32) -> Result<Vec<Span>, Failure> {
+    let expressions = analysis.file().expressions();
+    charge(work, expressions.len())?;
+    let collection_bits = analysis.collection_lookup_bits();
+    if collection_bits > 0 {
+        charge(work, expressions.len().saturating_mul(collection_bits))?;
+    }
+    let mut spans = Vec::new();
+    for candidate in expressions {
+        if let Some(call) = analysis.collection(candidate) {
+            // Indexed observation work is bounded by the call's arity.
+            charge(work, 1 + call.arguments.len())?;
+            spans.try_reserve(1).map_err(|_| Failure::Allocation)?;
+            spans.push(call.span);
+        }
+    }
+    let count = spans.len();
+    if count > 1 {
+        let bits = usize::BITS as usize - count.leading_zeros() as usize;
+        charge(work, count.saturating_mul(bits.saturating_add(1)))?;
+        spans.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+        let mut kept = 0usize;
+        let mut max_end = 0usize;
+        for index in 0..count {
+            let span = spans[index].clone();
+            if span.end > max_end {
+                max_end = span.end;
+                spans[kept] = spans[index].clone();
+                kept += 1;
+            }
+        }
+        spans.truncate(kept);
+    }
+    Ok(spans)
+}
+
+fn enclosing_collection_span(spans: &[Span], span: &Span) -> Option<Span> {
+    let index = spans.partition_point(|candidate| candidate.start <= span.start);
+    if index == 0 {
+        return None;
+    }
+    let candidate = &spans[index - 1];
+    (candidate.end >= span.end).then(|| candidate.clone())
 }
 
 fn checked_join<'a>(
