@@ -67,11 +67,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Regenerate standalone standard-library bindings after a CI cache restore.
   Keep unrelated compiled dependencies available ([#1250](https://github.com/wetware/ww/issues/1250)).
 
+- Route ordinary explicit local components, CIDs, IPFS and IPNS operands
+  through the authenticated user Terminal. `Runtime` sessions load immutable
+  inputs on the Host; unique image-bound `command.executor` sessions verify
+  exact local or Kubo-resolved bytes. Preserve directory `main.wasm`, IPNS
+  resolution and `argv[0]` conventions. Ordinary admission no longer uses the
+  legacy command client ([#1152](https://github.com/wetware/ww/issues/1152)).
+
 - Resolve named commands through the authenticated user Terminal. `ww run NAME`
   searches the policy-selected `commandPath` in order with verified UnixFS
   traversal, requires the session `Runtime`, and checks the exact Executor
-  bytecode CID. Explicit operands and `WW_EXECUTOR_FD` retain their existing
-  admission paths ([#1152](https://github.com/wetware/ww/issues/1152)).
+  bytecode CID. `WW_EXECUTOR_FD` retains its existing delegated path
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
 
 - Add `Membrane.graft.commandPath` for policy-selected directory CIDs. The
   stock owner session discloses the effective generation's `/bin` directory

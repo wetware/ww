@@ -101,15 +101,16 @@ by name and refuses launch. The application can diagnose missing capabilities
 in its graft for requirements it checks itself. A declaration of a requirement
 never creates the corresponding capability.
 
-Stock `ww run` resolves named commands through the authenticated user Terminal
-and session `Runtime`, as described in [ww run](cli.md#ww-run). Explicit file
-and directory operands retain the existing [`command.executor` grant](cli.md#ww-run)
-during migration. In the planned provisioned launch flow, a denial ends the
-invocation. The trusted
-provisioner selects operator-granted authority and constructs the child
-`Membrane`. Stock provisioned launch integration and the packaged
-demonstration belong to [#1069](https://github.com/wetware/ww/issues/1069)
-under [#1057](https://github.com/wetware/ww/issues/1057).
+Stock `ww run` resolves named commands and explicit local components, CIDs,
+IPFS and IPNS operands through the authenticated user Terminal, as described in
+[ww run](cli.md#ww-run). `Runtime` loads immutable explicit inputs on the Host;
+a unique image-bound `command.executor` grant verifies exact bytes without
+general `Runtime`. In the planned provisioned launch flow, a denial ends the
+invocation. The trusted provisioner selects operator-granted authority and
+constructs the child `Membrane`. Stock provisioned launch integration and the
+packaged demonstration belong to
+[#1069](https://github.com/wetware/ww/issues/1069) under
+[#1057](https://github.com/wetware/ww/issues/1057).
 
 ## Fixture evidence
 

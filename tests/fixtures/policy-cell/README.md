@@ -108,14 +108,16 @@ service or the legacy domain. A fresh proof for the intended Host succeeds
 on a new connection. The proof binds the Host and service. It contains
 no identifier for the individual transport connection.
 
-The CLI tests invoke `ww auth check`, `ww stat` and `ww run welcome` in
-separate processes. The owner receives a live snapshot and executes `welcome`
-through the authenticated Terminal despite invalid legacy command settings.
-The owner test also checks that a missing command fails without fallback and
-that an unrelated identity cannot authenticate. The fixture Host runs once
-with Bob's credential and once with an unenrolled credential. Bob can
-authenticate but lacks `Stat` and execution authority. The policy denies the
-unenrolled credential at login for both admission and named command execution.
+The CLI tests invoke `ww auth check`, `ww stat` and `ww run` in separate
+processes. The owner receives a live snapshot and executes `welcome`, a local
+component, CID, `/ipfs/` files and directories, nested directories and an
+`/ipns/` directory through the authenticated Terminal despite invalid legacy
+command settings and without a client `IPFS_API` for Runtime loading. The owner
+test also checks that missing commands and paths fail without fallback and that
+an unrelated identity cannot authenticate. The fixture Host runs once with
+Bob's credential and once with an unenrolled credential. Bob can authenticate
+but lacks `Stat` and execution authority. The policy denies the unenrolled
+credential at login for both named and explicit command execution.
 
 Run `python3 tests/test_owner_policy.py --cold-release` under the CPU limit
 being qualified. This runs the same five cases with a release Host and an

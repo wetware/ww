@@ -1,6 +1,8 @@
 //! Native command resolution and execution. Authority never comes from the operand.
 mod execution;
 #[cfg(unix)]
+mod explicit;
+#[cfg(unix)]
 mod named;
 mod transport;
 
@@ -18,10 +20,10 @@ use execution::{executor_info, CommandIo, Execution};
 #[derive(clap::Args)]
 #[command(override_usage = "ww run [--port <PORT>] <SOURCE> [ARG]...")]
 pub(super) struct RunArgs {
-    /// Local Host port for named commands authenticated through the user Terminal.
+    /// Local Host port for commands authenticated through the user Terminal.
     #[command(flatten)]
     pub(super) host: LocalHost,
-    /// Host command name, local file, or UnixFS path or CID, followed by Cell arguments.
+    /// Host command name, local component, UnixFS path or CID, followed by Cell arguments.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_name = "SOURCE [ARG]...")]
     pub argv: Vec<String>,
 }
@@ -45,8 +47,7 @@ impl RunArgs {
         if self.is_named() {
             return self.execute_with(None, async move |command| command.run_named().await);
         }
-        let host = transport::Host::configured()?;
-        self.execute_with(None, async move |command| host.invoke(command).await)
+        self.execute_with(None, async move |command| command.run_explicit().await)
     }
 
     #[cfg(unix)]
@@ -98,6 +99,25 @@ impl RunArgs {
         .await
     }
 
+    #[cfg(unix)]
+    async fn run_explicit(self) -> Result<ExitCode> {
+        let host = self.host;
+        host.with_session(tokio::signal::ctrl_c(), async move |session| {
+            let mut stdin = tokio::io::stdin();
+            let mut stdout = tokio::io::stdout();
+            let mut stderr = tokio::io::stderr();
+            let terminal = io::stdout().is_terminal();
+            let io = CommandIo {
+                stdin: &mut stdin,
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                terminal,
+            };
+            explicit::run(session, self, io).await
+        })
+        .await
+    }
+
     #[cfg(not(unix))]
     pub(super) fn execute(self) -> Result<ExitCode> {
         anyhow::bail!("ww run requires an inherited Unix socket grant")
@@ -128,7 +148,7 @@ impl RunArgs {
             .context("Host unavailable or command grant refused")?;
         let graft = response.get()?;
         let executor: executor::Client =
-            authority::get_extra(&graft.get_extras()?, "command.executor")
+            authority::get_extra(&graft.get_extras()?, execution::COMMAND_EXECUTOR)
                 .context("launch denied: grant lacks command.executor")?;
         let peer_id = graft.get_peer_id()?;
         ensure!(

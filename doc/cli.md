@@ -113,27 +113,42 @@ ww run SOURCE [ARG...]
 
 On Unix, run one WASI P3 command Cell on an already-running Host.
 
-A bare command name such as `welcome` authenticates to the local Host's
+All ordinary `ww run` operands authenticate to the local Host's
 [user Terminal](capabilities.md#user-terminal-login) with `~/.ww/identity`.
-`--port` selects a local Host port other than 2025. The session must grant
-`Runtime` and disclose `commandPath`. `ww run` searches the disclosed directory
-CIDs in order for `NAME.wasm` through verified immutable UnixFS traversal. Only
-a verified missing entry advances the search. A directory result, retrieval
-failure, malformed outcome, denied call or missing execution grant stops the
-invocation without trying another path entry or the legacy command service.
-The returned Executor must report the exact loaded bytecode CID before spawn.
-`commandPath` conveys no retrieval or execution authority.
+`--port` selects a local Host port other than 2025. The session supplies
+policy-issued execution authority. `Runtime` and a unique image-bound
+`command.executor` extra are mutually exclusive; duplicate, empty or ambiguous
+designations are refused.
 
-Existing installations require explicit migration to an owner policy that
-grants `Runtime`. Legacy command grants do not authorize a named `ww run`.
-Installer activation remains separate. The following preview configuration
-applies to explicit file, CID and UnixFS operands, which retain the legacy
-command service during migration.
+A bare command name such as `welcome` requires `Runtime` and reads the
+policy-selected `commandPath` from the session graft. `ww run` searches the
+disclosed directory CIDs in order for `NAME.wasm` through verified immutable
+UnixFS traversal. Only a verified missing entry advances the search. A
+directory result, retrieval failure, malformed outcome, denied call or missing
+execution grant stops the invocation without trying another path entry or the
+legacy command service. The returned Executor must report the exact loaded
+bytecode CID before spawn. `commandPath` conveys no retrieval or execution
+authority.
 
-The stock kernel can serve an image-bound `Executor` to one provisioned
-recipient per boot for those explicit operands and legacy clients. Run
-`ww boot` and then run an explicit operand such as `ww run ./program.wasm`
-in another terminal. Without a grant the legacy service stays disabled.
+Explicit operands preserve their resolution conventions independently of
+`commandPath`. Local components are read once and loaded as bytecode. A CID,
+`/ipfs/` or `/ipns/` operand with a `Runtime` grant is loaded as an immutable
+`Executable` input so the Host retrieves and verifies content; IPNS resolves
+once to an immutable target before loading. Directory operands select immediate
+`main.wasm` and preserve the existing `argv[0]`. An image-bound
+`command.executor` session resolves and verifies exact bytes locally, including
+Kubo resolution when needed.
+
+Ordinary `ww run` never falls back to legacy command authorization after
+denial or failure. `WW_EXECUTOR_FD` preserves explicit delegation and uses the
+trusted Host pin from `WW_COMMAND_HOST` or `~/.ww/command-host`; it never opens
+a user Terminal. Existing installations require explicit migration to an owner
+policy that grants `Runtime`. Installer activation remains separate.
+
+The following preview configuration describes the legacy command service
+retained for older clients during migration. Current `ww run` does not use
+`WW_COMMAND_RECIPIENT`, `WW_COMMAND_IMAGE` or a caller credential for ordinary
+admission. Without that legacy grant the old service stays disabled.
 
 The following steps configure an explicit grant. Setting either grant variable
 disables the default. Supply both variables together.
