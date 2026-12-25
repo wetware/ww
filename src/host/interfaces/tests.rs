@@ -389,3 +389,78 @@ async fn shutdown_waits_for_explicit_owner_cleanup() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn publications_follow_slot_identity_and_release_targets_on_cancellation_and_epoch_exit() {
+    use rpc::topic::{
+        datagram::{DatagramLimits, DatagramTopic, InterfaceView},
+        TopicLimits,
+    };
+    struct Sink;
+    impl authority::discovery_capnp::candidate_sink::Server for Sink {}
+
+    check(async {
+        let (epochs, receiver) = watch::channel(Epoch::zero());
+        let epoch = EpochGuard {
+            issued_seq: 0,
+            receiver,
+        };
+        let view = InterfaceView::new(epoch.clone(), 1.try_into().unwrap());
+        let mut m = manager(epoch.clone());
+        let other = manager(epoch.clone());
+        let observer = m.subscribed();
+        let grants = m.grants();
+        let a = row(7, 1);
+        for retire_epoch in [false, true] {
+            assert_eq!(apply(&mut m, &observer, &[a]), Reconciled::Current);
+            let generation = current(&m, a);
+            let topic = DatagramTopic::new(
+                "test",
+                "239.1.2.3:44000".parse().unwrap(),
+                epoch.clone(),
+                DatagramLimits {
+                    ingress: TopicLimits {
+                        payload_bytes: 1,
+                        publications_per_second: 1,
+                        registrations: 1,
+                        queue_messages: 1,
+                        queue_bytes: 7,
+                    },
+                    egress_per_second: 1,
+                    egress_messages: 1,
+                    egress_bytes: 1,
+                },
+            )
+            .unwrap();
+            let sink = Rc::new(Sink);
+            let weak = Rc::downgrade(&sink);
+            assert!(other
+                .grants()
+                .serve(generation.clone(), view.clone(), &topic, sink.clone())
+                .await
+                .is_err());
+            let mut active = Box::pin(grants.serve(generation.clone(), view.clone(), &topic, sink));
+            assert!(futures::poll!(&mut active).is_pending());
+            assert!(grants
+                .serve(generation.clone(), view.clone(), &topic, Rc::new(Sink))
+                .await
+                .is_err());
+            let reply = view.client().watch_request().send().promise.await.unwrap();
+            assert_eq!(reply.get().unwrap().get_interfaces().unwrap().len(), 1);
+            if retire_epoch {
+                epochs.send_modify(|e| e.seq += 1);
+                active.await.unwrap();
+            } else {
+                drop(active);
+            }
+            assert!(weak.upgrade().is_none());
+            assert!(!generation.is_live());
+            assert!(topic.port().check().is_err());
+            topic.shutdown().await;
+            joined(&mut m, a).await;
+        }
+        m.shutdown().await.unwrap();
+        other.shutdown().await.unwrap();
+    })
+    .await;
+}

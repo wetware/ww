@@ -16,6 +16,9 @@ use std::{
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
+mod grants;
+pub use grants::InterfaceGrants;
+
 #[cfg(test)]
 mod tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -74,11 +77,12 @@ pub enum Change {
 
 /// Hold inside the observation task. Unexpected exit retires its owners
 /// even if the task never gets a chance to report failure.
-pub struct Observer(Arc<CancellationToken>);
+pub struct Observer(Arc<CancellationToken>, InterfaceGrants);
 
 impl Drop for Observer {
     fn drop(&mut self) {
         self.0.cancel();
+        self.1.prune();
     }
 }
 
@@ -99,6 +103,7 @@ pub enum Reconciled {
 /// Object identity distinguishes successive uses of the same binding.
 /// Retained references never own sockets, grants or worker tasks.
 pub struct Generation {
+    manager: Arc<()>,
     interface: Interface,
     epoch: EpochGuard,
     stop: CancellationToken,
@@ -135,6 +140,7 @@ struct Slot {
 /// One manager per Host epoch. Poll [Self::next_exit] alongside observations.
 /// Even a retired owner occupies its index and capacity until joined.
 pub struct InterfaceManager {
+    grants: InterfaceGrants,
     epoch: EpochGuard,
     stop: CancellationToken,
     watcher: JoinHandle<()>,
@@ -160,6 +166,7 @@ impl InterfaceManager {
             }
         }));
         Self {
+            grants: InterfaceGrants::default(),
             epoch,
             stop,
             watcher,
@@ -176,10 +183,11 @@ impl InterfaceManager {
         self.scan = None;
         if let Some(old) = self.observer.take() {
             old.cancel();
+            self.grants.prune();
         }
         let id = Arc::new(self.stop.child_token());
         self.observer = Some(id.clone());
-        Observer(id)
+        Observer(id, self.grants())
     }
 
     fn accepts(&self, observer: &Observer) -> bool {
@@ -194,6 +202,7 @@ impl InterfaceManager {
         for slot in self.slots.values() {
             slot.generation.stop.cancel();
         }
+        self.grants.prune();
     }
 
     /// Invalidate before any await. Coalescing rescans never erases a retirement.
@@ -203,7 +212,7 @@ impl InterfaceManager {
         }
         self.scan = None;
         match change {
-            Change::Rescan => {}
+            Change::Rescan => return,
             Change::Link(index) => {
                 if let Some(slot) = self.slots.get(&index) {
                     slot.generation.stop.cancel();
@@ -216,12 +225,13 @@ impl InterfaceManager {
                     }
                 }
             }
-            Change::Lost => self.retire_all(),
+            Change::Lost => return self.retire_all(),
             Change::Failed => {
                 observer.0.cancel();
                 self.observer = None;
             }
         }
+        self.grants.prune();
     }
 
     pub fn begin_scan(&mut self, observer: &Observer) -> Option<Scan> {
@@ -297,6 +307,7 @@ impl InterfaceManager {
             }
         }
 
+        self.grants.prune();
         let mut result = Reconciled::Current;
         for (index, interface) in selected {
             if let Some(slot) = self.slots.get(&index) {
@@ -310,6 +321,7 @@ impl InterfaceManager {
                 continue;
             }
             let generation = Arc::new(Generation {
+                manager: self.grants.identity.clone(),
                 interface,
                 epoch: self.epoch.clone(),
                 stop: observer.child_token(),
@@ -340,6 +352,7 @@ impl InterfaceManager {
             Poll::Pending
         })
         .await;
+        self.grants.prune();
         self.slots.remove(&index);
         self.scan = None;
         (index, result)
@@ -347,6 +360,7 @@ impl InterfaceManager {
 
     pub async fn shutdown(mut self) -> Result<(), JoinError> {
         self.stop.cancel();
+        self.grants.prune();
         let mut result = (&mut self.watcher).await;
         while !self.slots.is_empty() {
             result = result.and(self.next_exit().await.1);
@@ -358,5 +372,6 @@ impl InterfaceManager {
 impl Drop for InterfaceManager {
     fn drop(&mut self) {
         self.stop.cancel();
+        self.grants.prune();
     }
 }

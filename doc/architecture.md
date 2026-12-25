@@ -43,7 +43,8 @@ HOST PROCESS
 
 The PID0 graft contains `peerId`, `Stat`, grouped network capability
 references, grouped routing references, runtime, authority, optional identity,
-and application-defined extras. Local PID0 grafting has no `AuthPolicy`.
+application-defined extras and the generation's `commandPath` metadata.
+Local PID0 grafting has no `AuthPolicy`.
 Authenticated vat publication remains separate: each inbound stream receives
 a fresh `Terminal` that verifies login before returning policy-selected service
 authority.

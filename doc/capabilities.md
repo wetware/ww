@@ -165,7 +165,7 @@ Stock PID0 does not open a membership.
 [`InterfaceManager`](../src/host/interfaces.rs) accepts injected observations
 on one executor `LocalSet`. The [platform observer](interface-observation.md)
 can drive it explicitly. Stock discovery remains inactive.
-Use one manager per epoch. Keep the `Observer` handle for the lifetime of
+Run one manager at a time per epoch. Keep the `Observer` handle for the lifetime of
 the subscription. Subscribe before starting a scan. Drain pending changes
 before submitting a complete snapshot. A concurrent change, a newer scan
 or a superseded observer makes the earlier result stale.
@@ -188,6 +188,41 @@ targets admitted connections. Poll `next_exit` alongside observations and
 rescan after a worker exits. The manager charges starting and retiring
 workers against the same limit until joined. Dropping the manager requests
 cancellation. Await `shutdown` for deterministic cleanup.
+
+### Discovery interface snapshots
+
+The Host owns an [`InterfaceView`](../crates/rpc/src/topic/datagram/view.rs)
+on the same LocalSet as its Datagram owners. Its `Interfaces` capability
+authorizes access to current and future grants. The intended path passes
+the capability through PID0's root `Membrane` extras. PID0 delegates it to
+one supervised discovery Cell through the child's bootstrap extras.
+The [P3 fixture](../tests/fixtures/topic/interfaces.md) exercises this path.
+Stock PID0 does not launch discovery.
+
+Publish a ready Datagram owner with a native `CandidateSink` server scoped
+to the same generation. The view checks the Datagram epoch channel and
+guards both grants. The Host remains responsible for matching the sink.
+On discontinuity, call `withdraw` before asynchronous teardown. Use `clear`
+on observation failure. Replacing an entry revokes its grants in the same
+turn. Other entries keep their references and subscriptions. Dropping
+the view disconnects watchers and revokes remaining grants. The Host still
+owns worker shutdown. Epoch retirement invalidates reads and grants.
+
+The sink proxy rechecks the grant at dispatch. Retirement wakes suspended
+submissions and drops their futures. Retained grants hold a weak reference
+to the sink. The native server must tolerate cancellation, enforce its own
+admission budgets and commit without yielding. Revocation cannot retract a
+hint already admitted.
+
+Call `watch(0)` for a complete inventory, then pass the last revision to
+wait for a change. Reconcile by generation within that view. Intervening
+changes may coalesce. A custom PID0 can filter entries. Forwarding Host
+revisions discloses the timing and count of hidden updates. An independent
+counter and local generation keys can avoid that disclosure.
+
+The view retains only the current inventory up to a configurable limit
+and one pending call across aliases. The fixture uses two entries.
+These provisional bounds exclude caller-held replies and transport buffers.
 
 ### Publication
 
@@ -552,6 +587,25 @@ Without an offer the session omits Runtime. A failed request fails login.
 The session omits `Identity` and all extras. Keep the persistent identity
 outside the image and all mounts.
 
+Stock PID0 copies the effective generation's verified `/bin` directory CID
+into the policy bootstrap. The owner policy discloses that list as
+`commandPath` on each successful session graft. If no directory was selected,
+the list is empty. A replacement policy can withhold the list, reorder entries
+or supply its own immutable directory CIDs, independently of execution grants.
+
+Stock `ww run NAME` selects search entries from `WW_PATH`. When unset, the CLI
+implicitly searches `@host`; an explicit empty value disables named lookup.
+`@host` expands the authenticated session's ordered `commandPath` list in
+place, while other entries name local directories, directory CIDs, `/ipfs/`
+paths or `/ipns/` paths. Immutable entries use `Runtime.load(Executable.unixfs
+...)` and require the session Runtime grant. The CLI verifies the loaded
+Executor's canonical bytecode CID and does not fetch executable bytes for
+immutable named resolution. Search configuration grants no execution or
+retrieval authority.
+A disclosed CID can identify part of a Host's deployment even when the content
+is public. Retirement closes the old session but cannot revoke copied metadata.
+The Host does not look up or pin policy-selected paths at login.
+
 Existing installations require explicit migration. Before activating this
 kernel, review any selected `/boot/auth.wasm` for how it handles execution
 offers. Selecting the new owner policy with this kernel grants the Host
@@ -568,6 +622,7 @@ different grant.
 | Root graft field | Stock policy Cell |
 | --- | --- |
 | `peerId`, `stat` | Copied peer metadata and the live `Stat` capability |
+| `commandPath` | The prepared generation's optional `/bin` directory as a zero- or one-entry list |
 | `network.stream` | `StreamListener` and `StreamDialer` |
 | `network.vat` | `VatListener` and `VatClient`, including raw service publication |
 | `network.http` | `HttpListener` and `HttpClient` independently when present. The dialer retains the configured destination limits. |
@@ -617,6 +672,7 @@ establishment and on redirects. See [boot options](cli.md#options).
 | **authority** | Construct a policy-bound `Terminal` over one explicit capability |
 | **identity** | Host-side Ed25519 signing; the private key never enters WASM |
 | **extras** | Dynamically named application-defined capability references |
+| **commandPath** | Ordered immutable UnixFS directory CIDs. Empty unless explicitly disclosed. |
 
 `routing.finder` and `routing.announcer` are separate references. Delegating
 one does not delegate the other. Canonical routing-key derivation is the
@@ -773,7 +829,7 @@ Schema definitions live in `capnp/`:
 - **`auth.capnp`** — Terminal, Signer, Identity, Authority policy constructor
 - **`routing.capnp`** — independent Kademlia provider `Finder` and `Announcer`
 - **`http.capnp`** — HttpClient
-- **`discovery.capnp`** — SocketAddress, Datagram, CandidateSink
+- **`discovery.capnp`** — SocketAddress, Datagram, CandidateSink, Interface, Interfaces
 - **`topic.capnp`** — Topic, Publisher, Subscriber, Consumer, Subscription, Payload
 
 Epoch lifecycle state is host-owned in `authority::Epoch`

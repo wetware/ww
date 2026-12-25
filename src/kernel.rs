@@ -694,6 +694,7 @@ impl Generation {
             bootstrap.route_registry,
             runtime_client,
             extras,
+            prepared.bin_directory(),
             bootstrap.http_dial,
             guard.issued_seq,
             registration_scope.receiver(),

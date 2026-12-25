@@ -1,8 +1,6 @@
 name: Fast CI
 
 on:
-  push:
-    branches: [ "master", "staging" ]
   pull_request:
     branches: [ "master", "staging" ]
   workflow_call:
@@ -10,12 +8,11 @@ on:
 permissions:
   contents: read
 
-# Serialize master Pages updates with full runs. Each called workflow uses
-# a different group from its caller.
+# Only direct Fast CI pull requests share a group. Reusable calls inherit the
+# caller's GitHub context and use a separate group for each run.
 concurrency:
-  group: ${{ github.event_name == 'push' && format('ww-release-{0}', github.ref) || format('ww-fast-{0}', github.run_id) }}
-  cancel-in-progress: false
-  queue: max
+  group: ${{ github.event_name == 'pull_request' && github.workflow == 'Fast CI' && format('ww-fast-pr-{0}', github.event.pull_request.number) || format('ww-fast-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.workflow == 'Fast CI' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -102,6 +99,7 @@ jobs:
         cargo fmt --manifest-path tests/fixtures/gate2b-root/Cargo.toml -- --check
         cargo fmt --manifest-path tests/fixtures/topic/Cargo.toml -- --check
         cargo fmt --manifest-path tests/fixtures/topic/host/Cargo.toml -- --check
+        cargo fmt --manifest-path tests/fixtures/tidepool/http/Cargo.toml -- --check
 
     - name: Install Csh and Tcsh for startup-file regression tests
       run: |
@@ -120,6 +118,7 @@ jobs:
         bash tests/test_release_workflow.sh
         bash tests/test_install_capnp.sh
         python3 tests/test_fast_selection.py
+        python3 tests/test_p3_cid_preflight.py
         python3 tests/test_install_path.py
         python3 tests/test_release_auth.py
         python3 tests/test_producer_artifacts.py
@@ -168,6 +167,7 @@ jobs:
       with:
         key: fuzz-corpus
         workspaces: fuzz -> target
+        save-if: ${{ github.event_name != 'pull_request' }}
 
     - name: Install cargo-fuzz
       run: cargo install cargo-fuzz --version 0.13.2 --locked
@@ -229,6 +229,8 @@ jobs:
     - uses: ./.github/actions/setup-capnp
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        save-if: ${{ github.event_name != 'pull_request' }}
 
     - name: cargo clippy (host workspace)
       run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -277,6 +279,7 @@ jobs:
           crates/wagi-guest -> target
           std/kernel -> target
           std/status -> target
+        save-if: ${{ github.event_name != 'pull_request' }}
 
     # The cache retains system as a dependency of these standalone workspaces.
     # A restored build-script timestamp can be newer than the checked-out schema.
@@ -314,6 +317,7 @@ jobs:
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         key: fast-rust
+        save-if: ${{ github.event_name != 'pull_request' }}
 
     - name: Run fixture-independent Rust tests
       run: bash scripts/test_fast_rust.sh
@@ -342,6 +346,14 @@ jobs:
       if: github.event_name != 'workflow_dispatch'
       with:
         key: fast-p3
+        save-if: ${{ github.event_name != 'pull_request' }}
+
+    # Root build.rs watches optional CID inputs in the native Cargo target.
+    # Missing inputs rerun build.rs and rebuild native executables on each
+    # invocation. P3_TARGET_DIR is the separate Wasm component output.
+    - name: Initialize optional native CID inputs
+      if: github.event_name != 'workflow_dispatch'
+      run: bash scripts/ensure_p3_cid_inputs.sh
 
     - name: Run native P3 fixture
       if: github.event_name != 'workflow_dispatch'
@@ -416,6 +428,8 @@ jobs:
       shell: bash
       env:
         CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        # Ephemeral per-runner cache for compiled Topic probe components.
+        WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm-topic
       run: |
         set -euo pipefail
         log="$RUNNER_TEMP/topic.log"
@@ -441,6 +455,7 @@ jobs:
           production::lifecycle_and_capacity_recovery \
           datagram::tests::interfaces::revisions_cancellation_and_terminal_wakeups \
           datagram::tests::interfaces::one_discovery_cell_tracks_replacements_through_pid0 \
+          datagram::tests::interfaces::observed::observer_recovery_keeps_one_cell_and_joins_owners \
           datagram::tests::interfaces::custom_pid0_filters_the_same_view \
           datagram::tests::independent_grants_and_source_metadata \
           datagram::tests::bounded_fanout_and_independent_revocation \
@@ -478,6 +493,7 @@ jobs:
       run: |
         python3 tests/test_owner_policy.py
         cargo test --locked -p ww --bin ww auth_cmd::tests::
+        cargo test --locked -p ww --bin ww run_cmd::
 
     - name: Test Composer whiteout admission and retention
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
@@ -487,7 +503,8 @@ jobs:
         cargo test --locked -p cell --lib whiteout
         cargo test --locked -p cell --test composer_kubo whiteout
         cargo test --locked -p ww --lib deployment::tests::
-        cargo test --locked -p ww --test image_check
+        WW_CWASM_DIR="${{ runner.temp }}/ww-cwasm-composer" \
+          cargo test --locked -p ww --test image_check
 
     - name: Test guest CID reads and cache retention with isolated Kubo
       if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
@@ -532,6 +549,19 @@ jobs:
         cargo test --locked -p ww --test child_authority_confinement -- \
           --exact "$case_name" --format pretty --color never | tee "$RUNNER_TEMP/http-stream.log"
         grep -Fxq "test $case_name ... ok" "$RUNNER_TEMP/http-stream.log"
+
+  # Advisory native aggregate. Direct PR runs only, so it cannot add a release
+  # failure mode; Test remains the required gate.
+  fast:
+    name: Fast
+    needs: [lockfiles, fmt, clippy, solidity, test-architecture-map, fuzz-corpus, test-stdlib, fast-rust]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+    - name: Require all native fast checks
+      env:
+        RESULTS: ${{ toJSON(needs) }}
+      run: jq -e 'length == 8 and all(.[]; .result == "success")' <<< "$RESULTS"
 
   test:
     name: Test

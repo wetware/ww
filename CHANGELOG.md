@@ -12,8 +12,86 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The installer can append to eligible existing Linux startup files
   after consent ([#1028](https://github.com/wetware/ww/issues/1028)).
 
+- Keep pull request Rust caches restore-only while branch pushes and release
+  qualification continue saving shared base-branch caches
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
+- Connect Linux and macOS interface observation to opt-in multicast grants.
+  The Host withdraws retired grants before joining workers. Stock discovery
+  remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Add `Interfaces.watch` and a bounded Host capability server for discovery
+  snapshots. Retiring a generation revokes its grants independently of
+  snapshot reads. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Reuse compiled Wasmtime components within the Fast P3 Topic/Datagram
+  integration step using an isolated runner-temporary cache
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
+- Reuse compiled Wasmtime components for the Fast P3 Composer `image_check`
+  tests using an isolated runner-temporary cache
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
+- Add an untrusted dictionary example with ordinary P3 Cells. The owner Cell
+  retains full dictionary authority; a client Cell receives a runtime membrane
+  allowlist that refuses updates at the capability boundary
+  ([#1088](https://github.com/wetware/ww/issues/1088)).
+
+- Create missing optional CID inputs in the native Cargo target before Fast P3
+  native builds. This avoids repeated compilation of `ww` test and CLI
+  executables in the same job ([#1253](https://github.com/wetware/ww/issues/1253)).
+
+- Report an early native Fast aggregate in pull request checks. The required
+  Test gate and every existing check remain unchanged
+  ([#1252](https://github.com/wetware/ww/issues/1252)).
+
+- Qualify Tidepool bounded HTTP fetch and link extraction against the canonical
+  fixture with a loopback reference server. The qualification enforces the
+  workload's 64 KiB application-level response bound and leaves the runtime's
+  existing 16 MiB response limit unchanged.
+
+- Add a manual installed-Host qualification fixture for the Rust Tidepool WAGI
+  handler. It uses an operator test PID0 overlay, explicit
+  `HttpListener.listen` delegation and a pre-bound handler Executor to verify
+  canonical responses, query metadata, same-prefix replacement and stock
+  reboot teardown without changing production PID0 or application provisioning.
+
+- Add the canonical Tidepool HTTP test fixture with five pinned response
+  bodies, a SHA-256 manifest and the expected crawl graph under
+  `tests/fixtures/tidepool/` ([#1272](https://github.com/wetware/ww/pull/1272)).
+
+- Report proposed CI integration coverage in an advisory pull request summary
+  ([#1252](https://github.com/wetware/ww/issues/1252)).
+
 - Regenerate standalone standard-library bindings after a CI cache restore.
   Keep unrelated compiled dependencies available ([#1250](https://github.com/wetware/ww/issues/1250)).
+
+- Compose named-command search from `WW_PATH`. Unset implies `@host`; an
+  explicit empty value disables named lookup; otherwise colon-separated local
+  directories, directory CIDs, `/ipfs/` and `/ipns/` paths keep their order,
+  with `@host` expanded in place to the policy-selected directories. Only
+  verified absence advances. Local-only configurations do not read policy
+  paths, and search configuration grants no execution or retrieval authority
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
+
+- Route ordinary explicit local components, CIDs, IPFS and IPNS operands
+  through the authenticated user Terminal. `Runtime` sessions load immutable
+  inputs on the Host; unique image-bound `command.executor` sessions verify
+  exact local or Kubo-resolved bytes. Preserve directory `main.wasm`, IPNS
+  resolution and `argv[0]` conventions. Ordinary admission no longer uses the
+  legacy command client ([#1152](https://github.com/wetware/ww/issues/1152)).
+
+- Resolve named commands through the authenticated user Terminal and
+  `WW_PATH`. `ww run NAME` searches local or immutable directories in configured
+  order, requires the session `Runtime` for immutable entries, and checks the
+  exact Executor bytecode CID. `WW_EXECUTOR_FD` retains its existing delegated
+  path ([#1152](https://github.com/wetware/ww/issues/1152)).
+
+- Add `Membrane.graft.commandPath` for policy-selected directory CIDs. The
+  stock owner session discloses the effective generation's `/bin` directory
+  when present. Disclosure grants no execution authority
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
 
 - Add `ww image materialize` for Stem publishers. Compose an explicit FHS base
   and ordered overlays, consume whiteouts, and print the recursively retained
@@ -186,6 +264,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   repeated headers.
 
 ### Changed
+
+- Cancel superseded Fast CI runs for the same pull request
+  ([#1251](https://github.com/wetware/ww/issues/1251)).
 
 - Finder and new application stream dials share a bounded peer address store.
   New stream dials exclude expired and backed-off routes. They try up to
