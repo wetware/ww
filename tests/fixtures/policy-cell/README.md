@@ -114,7 +114,10 @@ component, CID, `/ipfs/` files and directories, nested directories and an
 `/ipns/` directory through the authenticated Terminal despite invalid legacy
 command settings and without a client `IPFS_API` for Runtime loading. The owner
 test also checks that missing commands and paths fail without fallback and that
-an unrelated identity cannot authenticate. The fixture Host runs once with
+an unrelated identity cannot authenticate. It exercises unset, empty,
+Host-only, local-only, mixed, reversed and malformed `WW_PATH` configurations,
+including local directories, directory CIDs, `/ipfs/` and `/ipns/` paths with
+distinct same-name programs to prove precedence. The fixture Host runs once with
 Bob's credential and once with an unenrolled credential. Bob can authenticate
 but lacks `Stat` and execution authority. The policy denies the unenrolled
 credential at login for both named and explicit command execution.

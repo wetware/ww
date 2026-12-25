@@ -82,6 +82,50 @@ pub async fn read_local_component(path: PathBuf) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || read_local(&path)).await?
 }
 
+/// Read one named candidate from an existing local command directory.
+/// Only an absent candidate yields `None`. A missing or non-directory entry
+/// and any unreadable candidate fail the search.
+pub async fn read_local_command(dir: PathBuf, name: &str) -> Result<Option<Vec<u8>>> {
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || read_local_command_sync(&dir, &name)).await?
+}
+
+fn read_local_command_sync(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let metadata = std::fs::metadata(dir)
+        .with_context(|| format!("inspect command search directory {}", dir.display()))?;
+    ensure!(
+        metadata.is_dir(),
+        "command search entry {} is not a directory",
+        dir.display()
+    );
+    let path = dir.join(format!("{name}.wasm"));
+    let fd = match rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("opening command source {}", path.display()))
+        }
+    };
+    let file = std::fs::File::from(fd);
+    ensure!(
+        file.metadata()?.is_file(),
+        "command source {} is not a regular file; select a file inside a directory",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_COMPONENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_COMPONENT_BYTES,
+        "command source exceeds {MAX_COMPONENT_BYTES} bytes"
+    );
+    Ok(Some(bytes))
+}
+
 /// Read a local or UnixFS executable. Freeze IPNS once before inspecting the
 /// immutable path. When that path is a directory, select its immediate entry.
 pub async fn resolve_component(source: &str, client: &BootClient) -> Result<ResolvedComponent> {
@@ -180,6 +224,30 @@ fn read_local(path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_command_lookup_distinguishes_absence_from_invalid_entries() {
+        let temp = tempfile::tempdir_in(".").unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        assert_eq!(
+            read_local_command(bin.clone(), "missing").await.unwrap(),
+            None
+        );
+        std::fs::write(bin.join("app.wasm"), b"bytes").unwrap();
+        assert_eq!(
+            read_local_command(bin.clone(), "app").await.unwrap(),
+            Some(b"bytes".to_vec())
+        );
+        assert!(read_local_command(temp.path().join("absent"), "app")
+            .await
+            .is_err());
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(read_local_command(file, "app").await.is_err());
+        std::fs::create_dir(bin.join("dir.wasm")).unwrap();
+        assert!(read_local_command(bin, "dir").await.is_err());
+    }
 
     #[test]
     fn operand_classification_preserves_explicit_forms() {

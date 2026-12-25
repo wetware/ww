@@ -120,18 +120,29 @@ policy-issued execution authority. `Runtime` and a unique image-bound
 `command.executor` extra are mutually exclusive; duplicate, empty or ambiguous
 designations are refused.
 
-A bare command name such as `welcome` requires `Runtime` and reads the
-policy-selected `commandPath` from the session graft. `ww run` searches the
-disclosed directory CIDs in order for `NAME.wasm` through verified immutable
-UnixFS traversal. Only a verified missing entry advances the search. A
-directory result, retrieval failure, malformed outcome, denied call or missing
-execution grant stops the invocation without trying another path entry or the
-legacy command service. The returned Executor must report the exact loaded
-bytecode CID before spawn. `commandPath` conveys no retrieval or execution
-authority.
+A bare command name such as `welcome` searches `WW_PATH`. When `WW_PATH` is
+unset it implicitly equals `@host`. A set-but-empty `WW_PATH` disables named
+lookup. Otherwise `WW_PATH` is a colon-separated list searched exactly in
+order. `@host` expands in place to the authenticated session's policy-selected
+`commandPath` directory CIDs; omitting `@host` excludes those directories.
+Other entries may be local directories, directory CIDs, `/ipfs/` paths or
+`/ipns/` paths. For immutable entries, `ww run` searches for `NAME.wasm`
+through verified UnixFS traversal. Local directories are read with bounded
+regular-file checks. Only verified absence advances the search.
+
+A directory result, retrieval failure, malformed outcome, denied call, missing
+execution grant, missing or non-directory local entry, or invalid `WW_PATH`
+stops the invocation without selecting a later executable. `@host` and other
+immutable entries require the session `Runtime`. A unique image-bound
+`command.executor` can execute an exact matching local candidate without
+general `Runtime`. The returned Executor must report the exact loaded bytecode
+CID before spawn. `WW_PATH` and disclosed directory CIDs convey no retrieval or
+execution authority; `Runtime.load` remains explicit and independent of
+ambient search configuration. No installer file or profile configuration is
+required.
 
 Explicit operands preserve their resolution conventions independently of
-`commandPath`. Local components are read once and loaded as bytecode. A CID,
+`WW_PATH`. Local components are read once and loaded as bytecode. A CID,
 `/ipfs/` or `/ipns/` operand with a `Runtime` grant is loaded as an immutable
 `Executable` input so the Host retrieves and verifies content; IPNS resolves
 once to an immutable target before loading. Directory operands select immediate

@@ -1,6 +1,7 @@
 //! Exercise named command resolution over a real two-party Terminal.
 use super::*;
 use crate::auth_cmd::tests::{exercise_client, serve};
+use crate::run_cmd::search::{PathPattern, SearchPath};
 use authority::{Epoch, TerminalServer};
 use cid::Cid;
 use libp2p::PeerId;
@@ -35,6 +36,26 @@ struct Calls {
     stdin_closed: Notify,
     cancel: Notify,
     retired: Cell<bool>,
+    path_inputs: RefCell<Vec<PathInput>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PathInput {
+    Bytecode(Vec<u8>),
+    Cid(Cid),
+    Unixfs { root: Cid, components: Vec<String> },
+}
+
+impl PathInput {
+    fn from_params(params: runtime::LoadParams) -> capnp::Result<Self> {
+        match Executable::read(params.get()?.get_executable()?)
+            .map_err(|error| capnp::Error::failed(error.to_string()))?
+        {
+            Executable::Bytecode(bytes) => Ok(Self::Bytecode(bytes.to_vec())),
+            Executable::Cid(cid) => Ok(Self::Cid(cid)),
+            Executable::Unixfs { root, components } => Ok(Self::Unixfs { root, components }),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,6 +63,7 @@ enum Case {
     Success,
     MissingFirst,
     EmptyPath,
+    NoAuthority,
     NoRuntime,
     AllMissing,
     Directory,
@@ -68,7 +90,7 @@ impl Case {
     }
 
     fn has_runtime(self) -> bool {
-        self != Self::NoRuntime
+        self != Self::NoRuntime && self != Self::NoAuthority
     }
 }
 
@@ -79,17 +101,21 @@ struct RuntimeProbe {
     peer: PeerId,
 }
 
+fn executor_client(reported: String, calls: Rc<Calls>, peer: PeerId) -> executor::Client {
+    capnp_rpc::new_client(FakeExecutor {
+        reported,
+        peer,
+        calls,
+    })
+}
+
 fn make_executor(case: Case, calls: Rc<Calls>, peer: PeerId) -> executor::Client {
     let reported = if case == Case::Substitute {
         other_bytecode().to_string()
     } else {
         bytecode().to_string()
     };
-    capnp_rpc::new_client(FakeExecutor {
-        reported,
-        peer,
-        calls,
-    })
+    executor_client(reported, calls, peer)
 }
 
 impl runtime::Server for RuntimeProbe {
@@ -172,6 +198,75 @@ impl runtime::Server for RuntimeProbe {
                 }
                 Ok(())
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PathCase {
+    LocalOnly,
+    LocalWinsOverHost,
+    HostWinsOverLocal,
+    LocalMissingThenHost,
+    LocalMalformedStops,
+    HostFailureStops,
+    MissingLocalDirectory,
+    LocalEntryNotDirectory,
+    EmptyPathDisabled,
+    LocalImageExecutor,
+    LocalImageMismatch,
+}
+
+struct PathRuntime {
+    case: PathCase,
+    calls: Rc<Calls>,
+    peer: PeerId,
+}
+
+impl runtime::Server for PathRuntime {
+    async fn load(
+        self: Rc<Self>,
+        params: runtime::LoadParams,
+        mut results: runtime::LoadResults,
+    ) -> capnp::Result<()> {
+        let input = PathInput::from_params(params)?;
+        self.calls.loads.set(self.calls.loads.get() + 1);
+        self.calls.path_inputs.borrow_mut().push(input.clone());
+        match input {
+            PathInput::Bytecode(bytes) => {
+                if self.case == PathCase::LocalMalformedStops {
+                    return Err(capnp::Error::failed("malformed local component".into()));
+                }
+                let cid = cell::routing_key::derive(&bytes);
+                let executor = executor_client(cid.to_string(), self.calls.clone(), self.peer);
+                let mut reply = results.get();
+                let mut loaded = reply.reborrow().init_outcome().init_loaded();
+                loaded
+                    .reborrow()
+                    .init_bytecode_cid()
+                    .set_bytes(&cid.to_bytes());
+                reply.set_executor(executor);
+                Ok(())
+            }
+            PathInput::Unixfs { .. } => {
+                if self.case == PathCase::HostFailureStops {
+                    return Err(capnp::Error::failed("host retrieval failed".into()));
+                }
+                let executor =
+                    executor_client(bytecode().to_string(), self.calls.clone(), self.peer);
+                let mut reply = results.get();
+                let mut loaded = reply.reborrow().init_outcome().init_loaded();
+                loaded
+                    .reborrow()
+                    .init_bytecode_cid()
+                    .set_bytes(&bytecode().to_bytes());
+                loaded
+                    .init_source_file()
+                    .set_bytes(&directory(9).to_bytes());
+                reply.set_executor(executor);
+                Ok(())
+            }
+            PathInput::Cid(_) => Err(capnp::Error::failed("unexpected CID input".into())),
         }
     }
 }
@@ -458,7 +553,14 @@ impl Case {
                             stderr: &mut stderr,
                             terminal: false,
                         };
-                        run(session, "welcome", command, io).await
+                        run(
+                            session,
+                            "welcome",
+                            command,
+                            io,
+                            SearchPath::Patterns(vec![PathPattern::Host]),
+                        )
+                        .await
                     };
                     Ok((result, stdout, stderr))
                 })
@@ -494,7 +596,14 @@ impl Case {
             _ => {
                 let (expected, loads, inspections, spawns, roots) = match self {
                     Case::EmptyPath => ("not found", 0, 0, 0, vec![]),
-                    Case::NoRuntime => ("session lacks execution authority", 0, 0, 0, vec![]),
+                    Case::NoAuthority => ("session lacks execution authority", 0, 0, 0, vec![]),
+                    Case::NoRuntime => (
+                        "session lacks Runtime for immutable command search",
+                        0,
+                        0,
+                        0,
+                        vec![],
+                    ),
                     Case::AllMissing => ("not found", 2, 0, 0, vec![directory(1), directory(2)]),
                     Case::Directory => ("directory", 1, 0, 0, vec![directory(1)]),
                     Case::MalformedOutcome => (
@@ -539,6 +648,7 @@ async fn named_commands_resolve_only_through_disclosed_ordered_directories() {
         Case::Success,
         Case::MissingFirst,
         Case::EmptyPath,
+        Case::NoAuthority,
         Case::NoRuntime,
         Case::AllMissing,
         Case::Directory,
@@ -561,6 +671,247 @@ async fn named_command_resolution_respects_retirement_and_cancellation() {
         Case::RetireBetween,
         Case::RetireAfterLoad,
         Case::CancelLoad,
+    ] {
+        timeout(SETUP_TIMEOUT, case.run())
+            .await
+            .unwrap_or_else(|_| panic!("timeout: {case:?}"));
+    }
+}
+
+fn local_named_bytes() -> Vec<u8> {
+    b"local named command".to_vec()
+}
+
+fn host_named_input() -> PathInput {
+    PathInput::Unixfs {
+        root: directory(1),
+        components: vec!["welcome.wasm".into()],
+    }
+}
+
+impl PathCase {
+    async fn run(self) {
+        let identity = ww::keys::generate().unwrap();
+        let key = ww::keys::to_libp2p(&identity).unwrap();
+        let pin = key.public().to_peer_id();
+        let calls = Rc::new(Calls::default());
+        let (epochs, _) = watch::channel(Epoch::zero());
+        let temp = tempfile::tempdir().unwrap();
+        let local_dir = temp.path().join("bin");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        let local_file = local_dir.join("welcome.wasm");
+        match self {
+            Self::LocalOnly
+            | Self::LocalWinsOverHost
+            | Self::HostWinsOverLocal
+            | Self::HostFailureStops
+            | Self::LocalImageExecutor
+            | Self::LocalImageMismatch => {
+                std::fs::write(&local_file, local_named_bytes()).unwrap();
+            }
+            Self::LocalMalformedStops => {
+                std::fs::write(&local_file, b"malformed local component").unwrap();
+            }
+            Self::LocalMissingThenHost => {}
+            Self::MissingLocalDirectory => {}
+            Self::LocalEntryNotDirectory => {
+                std::fs::write(temp.path().join("not-dir"), b"file").unwrap();
+            }
+            Self::EmptyPathDisabled => {}
+        }
+        let config = match self {
+            Self::LocalOnly => SearchPath::Patterns(vec![PathPattern::Local(local_dir.clone())]),
+            Self::LocalWinsOverHost => SearchPath::Patterns(vec![
+                PathPattern::Local(local_dir.clone()),
+                PathPattern::Host,
+            ]),
+            Self::HostWinsOverLocal | Self::HostFailureStops => SearchPath::Patterns(vec![
+                PathPattern::Host,
+                PathPattern::Local(local_dir.clone()),
+            ]),
+            Self::LocalMissingThenHost => SearchPath::Patterns(vec![
+                PathPattern::Local(local_dir.clone()),
+                PathPattern::Host,
+            ]),
+            Self::LocalMalformedStops => SearchPath::Patterns(vec![
+                PathPattern::Local(local_dir.clone()),
+                PathPattern::Host,
+            ]),
+            Self::MissingLocalDirectory => SearchPath::Patterns(vec![
+                PathPattern::Local(temp.path().join("absent")),
+                PathPattern::Host,
+            ]),
+            Self::LocalEntryNotDirectory => SearchPath::Patterns(vec![
+                PathPattern::Local(temp.path().join("not-dir")),
+                PathPattern::Host,
+            ]),
+            Self::EmptyPathDisabled => SearchPath::Disabled,
+            Self::LocalImageExecutor | Self::LocalImageMismatch => {
+                SearchPath::Patterns(vec![PathPattern::Local(local_dir.clone())])
+            }
+        };
+        let no_host = matches!(
+            self,
+            Self::LocalOnly
+                | Self::EmptyPathDisabled
+                | Self::LocalImageExecutor
+                | Self::LocalImageMismatch
+        );
+        let command_path = if no_host {
+            // Local-only configurations must not read or validate policy paths.
+            vec![vec![1, 0x55, 0x12, 32]]
+        } else {
+            vec![directory(1).to_bytes()]
+        };
+        let image = match self {
+            Self::LocalImageExecutor => Some(executor_client(
+                cell::routing_key::derive(&local_named_bytes()).to_string(),
+                calls.clone(),
+                pin,
+            )),
+            Self::LocalImageMismatch => Some(executor_client(
+                other_bytecode().to_string(),
+                calls.clone(),
+                pin,
+            )),
+            _ => None,
+        };
+        let runtime =
+            (!matches!(self, Self::LocalImageExecutor | Self::LocalImageMismatch)).then(|| {
+                capnp_rpc::new_client(PathRuntime {
+                    case: self,
+                    calls: calls.clone(),
+                    peer: pin,
+                })
+            });
+        let terminal = TerminalServer::new(
+            identity.verifying_key(),
+            capnp_rpc::new_client(Session {
+                peer: pin,
+                runtime,
+                path: command_path,
+                image,
+            }),
+            authority::user_terminal_domain(&pin),
+            epochs.subscribe(),
+        );
+        let command = RunArgs {
+            host: crate::auth_cmd::LocalHost::default(),
+            argv: ["welcome", "--flag", "two words"].map(String::from).into(),
+        };
+        let (result, stdout, stderr) = tokio::task::LocalSet::new()
+            .run_until(async move {
+                let (client, stream) = tokio::io::duplex(8192);
+                let server = serve(capnp_rpc::new_client(terminal), stream);
+                let result = exercise_client(
+                    client,
+                    pin,
+                    key,
+                    std::future::pending(),
+                    async move |session| {
+                        let mut input = b"hello input".as_slice();
+                        let mut stdout = Vec::new();
+                        let mut stderr = Vec::new();
+                        let result = {
+                            let io = CommandIo {
+                                stdin: &mut input,
+                                stdout: &mut stdout,
+                                stderr: &mut stderr,
+                                terminal: false,
+                            };
+                            run(session, "welcome", command, io, config).await
+                        };
+                        Ok((result, stdout, stderr))
+                    },
+                )
+                .await
+                .unwrap();
+                let closed = tokio::time::timeout(SETUP_TIMEOUT, server).await;
+                assert!(closed.is_ok(), "Terminal server did not close: {self:?}");
+                closed.unwrap().unwrap().unwrap();
+                result
+            })
+            .await;
+        match self {
+            Self::LocalOnly
+            | Self::LocalWinsOverHost
+            | Self::HostWinsOverLocal
+            | Self::LocalMissingThenHost
+            | Self::LocalImageExecutor => {
+                assert_eq!(result.unwrap(), ExitCode::from(7), "{self:?}");
+                assert_eq!(calls.spawns.get(), 1, "{self:?}");
+                assert_eq!(
+                    *calls.args.borrow(),
+                    vec!["welcome", "--flag", "two words"],
+                    "{self:?}"
+                );
+                assert_eq!(stdout, b"out");
+                assert_eq!(stderr, b"err");
+                match self {
+                    Self::LocalOnly | Self::LocalWinsOverHost => {
+                        assert_eq!(calls.loads.get(), 1);
+                        assert_eq!(
+                            calls.path_inputs.borrow().as_slice(),
+                            &[PathInput::Bytecode(local_named_bytes())]
+                        );
+                    }
+                    Self::HostWinsOverLocal | Self::LocalMissingThenHost => {
+                        assert_eq!(calls.loads.get(), 1);
+                        assert_eq!(calls.path_inputs.borrow().as_slice(), &[host_named_input()]);
+                    }
+                    Self::LocalImageExecutor => {
+                        assert_eq!(calls.loads.get(), 0);
+                        assert_eq!(calls.inspections.get(), 1);
+                        assert!(calls.path_inputs.borrow().is_empty());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => {
+                let (expected, loads, inspections) = match self {
+                    Self::LocalMalformedStops => ("malformed local component", 1, 0),
+                    Self::HostFailureStops => ("host retrieval failed", 1, 0),
+                    Self::MissingLocalDirectory => ("inspect command search directory", 0, 0),
+                    Self::LocalEntryNotDirectory => ("is not a directory", 0, 0),
+                    Self::EmptyPathDisabled => ("disabled by empty WW_PATH", 0, 0),
+                    Self::LocalImageMismatch => ("does not match", 0, 1),
+                    _ => unreachable!(),
+                };
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(error.contains(expected), "{self:?}: {error}");
+                assert_eq!(calls.loads.get(), loads, "{self:?}");
+                assert_eq!(calls.inspections.get(), inspections, "{self:?}");
+                assert_eq!(calls.spawns.get(), 0, "{self:?}");
+                let expected_inputs = match self {
+                    Self::LocalMalformedStops => {
+                        vec![PathInput::Bytecode(b"malformed local component".to_vec())]
+                    }
+                    Self::HostFailureStops => vec![host_named_input()],
+                    _ => Vec::new(),
+                };
+                assert_eq!(
+                    calls.path_inputs.borrow().as_slice(),
+                    expected_inputs.as_slice()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ww_path_composition_controls_order_and_verified_absence() {
+    for case in [
+        PathCase::LocalOnly,
+        PathCase::LocalWinsOverHost,
+        PathCase::HostWinsOverLocal,
+        PathCase::LocalMissingThenHost,
+        PathCase::LocalMalformedStops,
+        PathCase::HostFailureStops,
+        PathCase::MissingLocalDirectory,
+        PathCase::LocalEntryNotDirectory,
+        PathCase::EmptyPathDisabled,
+        PathCase::LocalImageExecutor,
+        PathCase::LocalImageMismatch,
     ] {
         timeout(SETUP_TIMEOUT, case.run())
             .await

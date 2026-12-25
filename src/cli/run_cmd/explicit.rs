@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use cell::resource::ComponentSource;
 use std::process::ExitCode;
 
-fn kubo_client() -> ipfs::BootClient {
+pub(super) fn kubo_client() -> ipfs::BootClient {
     let url = std::env::var("IPFS_API").unwrap_or_else(|_| "http://localhost:5001".into());
     ipfs::BootClient::one_attempt(ipfs::HttpClient::new(url), SETUP_TIMEOUT)
 }
