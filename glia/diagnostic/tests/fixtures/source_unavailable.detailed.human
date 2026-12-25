@@ -1,0 +1,5 @@
+error[check.unresolved] (source_rejected; stage check): unbound name
+primary: revision 6, bytes 0..1 (source unavailable)
+explanation: The checker found no visible binding for this name.
+action: Define the name before this use or check its spelling.
+note: lookup namespace unavailable

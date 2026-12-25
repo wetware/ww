@@ -1,0 +1,3 @@
+error: this name is not defined in this scope
+  = warning: source revision mismatch: source code for revision 7 is unavailable, so the excerpt cannot be shown.
+  = help: Check the spelling, or define the name before using it.
