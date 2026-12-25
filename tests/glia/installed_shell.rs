@@ -450,7 +450,76 @@ fn transcript(running: &Running) -> Result<()> {
     history_search(running)?;
     delayed_paste_opener(running)?;
     highlighting(running)?;
-    diagnostic_presentation(running)
+    diagnostic_presentation(running)?;
+    integrated_experience(running)
+}
+
+fn integrated_experience(running: &Running) -> Result<()> {
+    let mut s = Session::open_color("integrated", running, true, 80)?;
+
+    s.send(b"let double x = x * 2")?;
+    s.expect(
+        "# \x1b[1;34mlet\x1b[0m double x \x1b[36m=\x1b[0m x \x1b[36m*\x1b[0m \x1b[35m2\x1b[0m",
+    )?;
+    s.send(b"\r")?;
+    s.expect_result(FUNCTION)?;
+
+    s.send(b"double ()")?;
+    s.send(b"\r")?;
+    s.expect("\x1b[1;31merror: this expression has type `unit`, but `i32` is required\x1b[0m\r\n")?;
+    s.expect("\x1b[2;36m  = help: Use an expression with type `i32`.\x1b[0m\r\n")?;
+    s.expect(PROMPT)?;
+    s.send(b"\x7f\x7f21")?;
+    s.expect("# double \x1b[35m21\x1b[0m")?;
+    s.send(b"\r")?;
+    s.expect_result(ANSWER)?;
+
+    s.send(b"\x1b[A")?;
+    s.expect("  double \x1b[35m21\x1b[0m")?;
+    s.send(b"\x1b[A")?;
+    s.expect(
+        "  \x1b[1;34mlet\x1b[0m double x \x1b[36m=\x1b[0m x \x1b[36m*\x1b[0m \x1b[35m2\x1b[0m",
+    )?;
+    s.send(b"\x1b[B")?;
+    s.expect("  double \x1b[35m21\x1b[0m")?;
+    s.send(b"\x1b[B")?;
+    s.expect(PROMPT)?;
+
+    s.send(b"\x12")?;
+    s.expect("^R double 21")?;
+    s.send(b"let")?;
+    s.expect("^R let -> let double x = x * 2")?;
+    s.send(b"\r")?;
+    s.expect(
+        "  \x1b[1;34mlet\x1b[0m double x \x1b[36m=\x1b[0m x \x1b[36m*\x1b[0m \x1b[35m2\x1b[0m",
+    )?;
+    s.discard()?;
+
+    s.send(b"\x1b[200~let pasted = 3\x1b[201~")?;
+    s.expect("  \x1b[1;34mlet\x1b[0m pasted \x1b[36m=\x1b[0m \x1b[35m3\x1b[0m")?;
+    s.discard()?;
+
+    s.send("let s = \"界e\u{301}\"".as_bytes())?;
+    s.expect("# \x1b[1;34mlet\x1b[0m s \x1b[36m=\x1b[0m \x1b[32m\"界e\u{301}\"\x1b[0m")?;
+    s.send(b"\x1b[D\x7f\x1b[C")?;
+    s.expect("# \x1b[1;34mlet\x1b[0m s \x1b[36m=\x1b[0m \x1b[32m\"界\"\x1b[0m")?;
+    s.discard()?;
+
+    s.send(b"\x1b")?;
+    std::thread::sleep(Duration::from_millis(150));
+    s.send(b"[1, 2]")?;
+    s.expect("# [\x1b[35m1\x1b[0m, \x1b[35m2\x1b[0m]")?;
+    s.discard()?;
+
+    s.send(b"let z = \"unterminated")?;
+    s.expect("# \x1b[1;34mlet\x1b[0m z \x1b[36m=\x1b[0m \x1b[32m\"unterminated\x1b[0m")?;
+    s.discard()?;
+
+    s.close()?;
+    eprintln!(
+        "integrated highlighting, diagnostics, history, Unicode, paste, escape and incomplete input passed"
+    );
+    Ok(())
 }
 
 fn highlighting(running: &Running) -> Result<()> {
