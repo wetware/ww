@@ -46,6 +46,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Test gate and every existing check remain unchanged
   ([#1252](https://github.com/wetware/ww/issues/1252)).
 
+- Qualify Tidepool bounded HTTP fetch and link extraction against the canonical
+  fixture with a loopback reference server. The qualification enforces the
+  workload's 64 KiB application-level response bound and leaves the runtime's
+  existing 16 MiB response limit unchanged.
+
 - Add the canonical Tidepool HTTP test fixture with five pinned response
   bodies, a SHA-256 manifest and the expected crawl graph under
   `tests/fixtures/tidepool/` ([#1272](https://github.com/wetware/ww/pull/1272)).
@@ -55,6 +60,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Regenerate standalone standard-library bindings after a CI cache restore.
   Keep unrelated compiled dependencies available ([#1250](https://github.com/wetware/ww/issues/1250)).
+
+- Add `Membrane.graft.commandPath` for policy-selected directory CIDs. The
+  stock owner session discloses the effective generation's `/bin` directory
+  when present. Disclosure grants no execution authority
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
 
 - Add `ww image materialize` for Stem publishers. Compose an explicit FHS base
   and ordered overlays, consume whiteouts, and print the recursively retained
