@@ -1,0 +1,6 @@
+error: expected an expression
+  --> source revision 5, line 1, column 14
+   |
+ 1 | let main () =
+   |              ^
+  = help: Add or correct the syntax at the marked location.

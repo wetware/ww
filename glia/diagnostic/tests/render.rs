@@ -148,6 +148,128 @@ fn fixtures_cover_source_errors_unsupported_limits_and_interruption() {
 }
 
 #[test]
+fn fixture_corpus_is_consistent_terminal_safe_and_progressive() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut json_files: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    json_files.sort();
+    assert!(!json_files.is_empty());
+
+    for json_path in json_files {
+        let name = json_path.file_stem().unwrap().to_str().unwrap();
+        let json_bytes = fs::read(&json_path).unwrap();
+        let value = parsed(&json_bytes);
+        assert_eq!(value["schema"], SCHEMA, "{name}");
+        assert_eq!(value["severity"], "error", "{name}");
+        assert_eq!(value["truncated"], false, "{name}");
+        assert!(
+            value["code"].as_str().is_some_and(|code| !code.is_empty()),
+            "{name}"
+        );
+        assert!(
+            [
+                "source_rejected",
+                "unsupported",
+                "resource_limit",
+                "invalid_handle",
+                "inconsistent_analysis",
+                "invalid_plan",
+                "interrupted"
+            ]
+            .contains(&value["class"].as_str().unwrap()),
+            "{name}"
+        );
+        assert!(
+            value["stage"].is_null()
+                || ["parse", "check", "ir", "specialization", "emission"]
+                    .contains(&value["stage"].as_str().unwrap()),
+            "{name}"
+        );
+
+        let brief = fs::read_to_string(dir.join(format!("{name}.human"))).unwrap();
+        let detailed = fs::read_to_string(dir.join(format!("{name}.detailed.human"))).unwrap();
+        let json_raw = String::from_utf8(json_bytes.clone()).unwrap();
+        for text in [&brief, &detailed, &json_raw] {
+            assert!(!text.contains('\u{1b}'), "{name}: raw ESC");
+            for forbidden in [
+                '\u{061c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}', '\u{202a}', '\u{202b}',
+                '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+                '\u{feff}', '\u{7f}', '\u{85}',
+            ] {
+                assert!(!text.contains(forbidden), "{name}: raw {forbidden:?}");
+            }
+            let markers = text.matches("[diagnostic output truncated]").count()
+                + text.matches("[truncated]").count();
+            assert!(markers <= 1, "{name}: {markers} truncation markers");
+        }
+
+        for internal in ["primary:", "related[", "bytes ", "stage ", "note:"] {
+            assert!(
+                !brief.contains(internal),
+                "{name}: Brief leaked {internal:?}"
+            );
+        }
+        if value["code"].as_str() != Some("interrupted") {
+            assert!(!brief.contains(value["code"].as_str().unwrap()), "{name}");
+            assert!(
+                !brief.contains(value["class"].as_str().unwrap()),
+                "{name}: Brief leaked class"
+            );
+        }
+
+        if let Some(explanation) = value["explanation"].as_str() {
+            assert!(
+                detailed.contains(&format!("explanation: {explanation}")),
+                "{name}: Detailed lost explanation"
+            );
+        }
+        if let Some(action) = value["action"].as_str() {
+            assert!(
+                detailed.contains(&format!("action: {action}")),
+                "{name}: Detailed lost action"
+            );
+        }
+        let unavailable = value["unavailable"].as_array().unwrap();
+        assert_eq!(
+            detailed
+                .lines()
+                .filter(|line| line.starts_with("note: "))
+                .count(),
+            unavailable.len(),
+            "{name}: Detailed missing-evidence notes"
+        );
+
+        if let Some(primary) = value["primary"].as_object() {
+            let revision = primary["revision"].as_u64().unwrap();
+            let start = primary["bytes"]["start"].as_u64().unwrap();
+            let end = primary["bytes"]["end"].as_u64().unwrap();
+            assert!(
+                detailed.contains(&format!("revision {revision}, bytes {start}..{end}")),
+                "{name}: Detailed lost primary origin"
+            );
+            match primary["source"].as_str().unwrap() {
+                "available" => {}
+                "unavailable" | "revision_mismatch" => {
+                    assert!(
+                        brief.contains(&format!("source code for revision {revision}")),
+                        "{name}: Brief lost source warning"
+                    );
+                }
+                other => panic!("{name}: unexpected source status {other}"),
+            }
+        }
+        if name == "revision_mismatch" {
+            for text in [&brief, &detailed, &json_raw] {
+                assert!(!text.contains("newer source"), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
 fn parse_fixture_keeps_utf8_tabs_combining_and_crlf_display_safe() {
     let parse_source = "let main () = let label = \"plain\" in\r\n\tlabel + \"e\u{301}é\" )\r\n";
     let failure = check(parse_source, 7);
@@ -1024,6 +1146,187 @@ fn brief_disclosure_keeps_complete_evidence_in_detailed_and_json_views() {
     assert!(json["explanation"].is_string());
     assert!(json["action"].is_string());
     assert!(json["effect"]["pin"]["replay"].is_object());
+}
+
+#[test]
+fn fixtures_cover_unavailable_sources_incomplete_input_and_unicode_multiline() {
+    const INCOMPLETE: &str = "let main () =";
+    let incomplete = CheckFailure::Parse {
+        revision: 5,
+        diagnostic: Diagnostic {
+            kind: DiagnosticKind::Syntax,
+            span: INCOMPLETE.len()..INCOMPLETE.len(),
+            line: 1,
+            column: INCOMPLETE.chars().count() + 1,
+            expected: "an expression",
+            found: None,
+        },
+    };
+    fixture(
+        "incomplete_input",
+        &Report::Compiler(incomplete.observation()),
+        &[Source::new(5, INCOMPLETE)],
+        Limits::default(),
+    );
+
+    let unresolved = CheckFailure::Unresolved(Origin {
+        source: 6,
+        span: 0..1,
+    });
+    fixture(
+        "source_unavailable",
+        &Report::Compiler(unresolved.observation()),
+        &[],
+        Limits::default(),
+    );
+
+    let newer_revision = CheckFailure::Unresolved(Origin {
+        source: 7,
+        span: 0..1,
+    });
+    fixture(
+        "revision_mismatch",
+        &Report::Compiler(newer_revision.observation()),
+        &[Source::new(8, "newer source that must never be excerpted")],
+        Limits::default(),
+    );
+
+    const UNICODE_MULTILINE: &str = "let α = \"👩‍👩‍👧‍👦\"\nlet 界 = 1\tlet main () = α + 界\nlet β = 2";
+    let unsupported = CheckFailure::Unsupported(Origin {
+        source: 9,
+        span: 0..UNICODE_MULTILINE.len(),
+    });
+    fixture(
+        "unicode_multiline",
+        &Report::Compiler(unsupported.observation()),
+        &[Source::new(9, UNICODE_MULTILINE)],
+        Limits {
+            max_excerpt_lines: 2,
+            max_excerpt_columns: 40,
+            ..Limits::default()
+        },
+    );
+}
+
+#[test]
+fn human_output_fallback_does_not_split_grapheme_clusters() {
+    // An emoji modifier stays in one grapheme cluster. Rust's string Debug
+    // rendering preserves both scalars, unlike a ZWJ sequence.
+    let family = "👍🏽";
+    let failure = CheckFailure::Parse {
+        revision: 1,
+        diagnostic: Diagnostic {
+            kind: DiagnosticKind::Syntax,
+            span: 0..0,
+            line: 1,
+            column: 1,
+            expected: "token",
+            found: Some(family.to_string()),
+        },
+    };
+    let report = Report::Compiler(failure.observation());
+    let full = render_human(&report, &[], Limits::default()).unwrap();
+    let full_text = std::str::from_utf8(&full.bytes).unwrap();
+    let at = full_text.find(family).expect("family in brief title");
+    let marker = "\n[diagnostic output truncated]\n";
+    // Reserve the marker, then cut after the base emoji but before the
+    // modifier: both scalars are valid UTF-8, but the cluster is one grapheme.
+    let limit = marker.len() + at + 4;
+    let rendered = render_human(
+        &report,
+        &[],
+        Limits {
+            max_output_bytes: limit,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    assert!(rendered.truncated);
+    assert!(rendered.bytes.ends_with(marker.as_bytes()));
+    let body = &rendered.bytes[..rendered.bytes.len() - marker.len()];
+    assert_eq!(body, &full.bytes[..at]);
+}
+
+#[test]
+fn json_strings_escape_terminal_controls_like_human_output() {
+    let found = "a\u{202e}\u{feff}\u{7f}\u{85}\u{200e}b";
+    let failure = CheckFailure::Parse {
+        revision: 1,
+        diagnostic: Diagnostic {
+            kind: DiagnosticKind::Syntax,
+            span: 0..1,
+            line: 1,
+            column: 1,
+            expected: "token",
+            found: Some(found.to_string()),
+        },
+    };
+    let report = Report::Compiler(failure.observation());
+    let rendered = render_json(&report, &[], Limits::default()).unwrap();
+    let raw = std::str::from_utf8(&rendered.bytes).unwrap();
+    for forbidden in ['\u{202e}', '\u{feff}', '\u{7f}', '\u{85}', '\u{200e}'] {
+        assert!(!raw.contains(forbidden), "raw {forbidden:?} leaked");
+    }
+    for expected in ["\\u202e", "\\ufeff", "\\u007f", "\\u0085", "\\u200e"] {
+        assert!(raw.contains(expected), "{expected} missing");
+    }
+    let value = parsed(&rendered.bytes);
+    assert_eq!(value["parse"]["found"], found);
+}
+
+#[test]
+fn pattern_failure_codes_and_guidance_are_distinct() {
+    for (failure, code, title, help) in [
+        (
+            CheckFailure::NonExhaustive(Origin {
+                source: 1,
+                span: 0..1,
+            }),
+            "check.non_exhaustive",
+            "match does not cover every case",
+            "Add the missing pattern arms so every possible value is covered.",
+        ),
+        (
+            CheckFailure::RefutablePattern(Origin {
+                source: 1,
+                span: 0..1,
+            }),
+            "check.refutable_pattern",
+            "use match for a pattern that can fail",
+            "Use a match expression for refutable list, literal or constructor patterns.",
+        ),
+        (
+            CheckFailure::DuplicateBinder(Origin {
+                source: 1,
+                span: 0..1,
+            }),
+            "check.duplicate_binder",
+            "name bound twice in one pattern",
+            "Rename or discard repeated pattern binders.",
+        ),
+    ] {
+        let observation = failure.observation();
+        assert_eq!(
+            (observation.stage, observation.class),
+            (Stage::Check, Class::SourceError)
+        );
+        let json = parsed(
+            &render_json(&Report::Compiler(observation), &[], Limits::default())
+                .unwrap()
+                .bytes,
+        );
+        assert_eq!(json["code"], code);
+        assert_eq!(json["class"], "source_rejected");
+        let human_rendered = render_human(
+            &Report::Compiler(failure.observation()),
+            &[],
+            Limits::default(),
+        )
+        .unwrap();
+        let human = std::str::from_utf8(&human_rendered.bytes).unwrap();
+        assert!(human.starts_with(&format!("error: {title}\n")), "{human}");
+        assert!(human.contains(help), "{human}");
+    }
 }
 
 #[test]
