@@ -998,6 +998,7 @@ async fn generation_probe() {
                     None,
                     runtime,
                     rpc::NamedCapabilities::default(),
+                    None,
                     rpc::http_client::HttpDialGrants::default(),
                     issued_seq,
                     registration,

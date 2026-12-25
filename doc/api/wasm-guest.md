@@ -138,6 +138,16 @@ and non-empty in every successful result. Capability fields are nullable.
 | `authority` | `auth_capnp::authority` | Construct a policy-bound `Terminal` over an explicit capability. |
 | `identity` | `auth_capnp::identity` | Host-side signing. |
 | `extras` | `List(system_capnp::export)` | Application-defined named capabilities. |
+| `commandPath` | `List(CID)` | Ordered UnixFS directory CIDs in canonical binary form. Defaults to empty. |
+
+The native `authority::command_path` and guest `system::command_path` readers
+accept at most 128 entries. Each entry must be a canonical CIDv0 or CIDv1
+DAG-PB locator with SHA2-256. The readers and writers reject the entire list
+on error and preserve order and duplicates on success. Verifying the UnixFS
+directory kind requires reading the block. A parent can use
+`system::set_command_path` to disclose a selection on a child grant.
+Children receive no implicit search path. These locators grant no retrieval
+or execution authority and do not set a process environment variable.
 
 An ordinary child calls `graft()` on the `Membrane` selected by its parent.
 Repeated calls cannot add authority. A parent passes one `Membrane` to
@@ -188,7 +198,7 @@ Full interface reference for the capabilities available to guests.
 
 | Interface or value | Signature or shape | Description |
 |--------|-----------|-------------|
-| `Membrane.graft` | `() -> (peerId, stat, network, routing, runtime, authority, identity, extras)` | Return the authority held by one Membrane server. |
+| `Membrane.graft` | `() -> (peerId, stat, network, routing, runtime, authority, identity, extras, commandPath)` | Return metadata and authority held by one Membrane server. |
 | `Stat.snapshot` | `() -> (stat: NodeStat)` | Return current listen addresses and connected-peer count without peer records. |
 | `Network` | `stream`, `vat`, and `http` groups | Hold nullable listener and dialer references. |
 | `Routing` | `finder`, `announcer` | Hold independently nullable provider-routing references. |
