@@ -31,9 +31,9 @@ Use a fresh preview installation with Kubo running. The public
 
 The R3 preview installer offers optional [OS PATH setup](../installation.md)
 in eligible terminals. It shows the startup file and proposed addition before
-asking `Add Wetware to your shell PATH? [Y/n]`. Press Enter or type `y` to
-accept, or `n` to decline. Wait for the installer to finish. Open a new terminal
-and run
+asking `Add Wetware to your shell PATH? [Y/n]`. Press Enter or type `y` and
+press Enter to accept, or `n` and press Enter to decline. Wait for the installer
+to finish. Open a new terminal and run
 
 ```sh
 ww --version

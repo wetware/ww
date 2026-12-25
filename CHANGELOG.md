@@ -14,8 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Offer optional OS PATH setup in eligible interactive R3 installations with a
   default-Yes `[Y/n]` prompt. The prompt shows the exact destination file and
-  proposed addition; Enter accepts, while explicit refusal, EOF, interruption,
-  timeout and invalid responses leave shell files untouched.
+  proposed addition; a completed Enter or `y`/`yes` line accepts, while explicit
+  refusal, unterminated/partial input, EOF, interruption, timeout and invalid
+  responses leave shell files untouched.
   `WW_CONFIGURE_PATH=0` skips the prompt. It never configures `WW_PATH`
   ([#1028](https://github.com/wetware/ww/issues/1028)).
 

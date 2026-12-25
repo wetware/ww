@@ -1015,8 +1015,9 @@ fn offer_path(home: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Return true only for explicit Enter or y/yes. Empty reads (EOF) and read
-/// errors decline even though Enter is the default.
+/// Return true only for a completed input line selecting Enter or y/yes.
+/// Unterminated input, empty reads (EOF) and read errors decline even though
+/// Enter is the default.
 fn path_consent(result: std::io::Result<usize>, buffer: &[u8]) -> bool {
     let Ok(count) = result else {
         return false;
@@ -1027,13 +1028,16 @@ fn path_consent(result: std::io::Result<usize>, buffer: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(&buffer[..count]) else {
         return false;
     };
-    let answer = text.trim_end_matches(['\r', '\n']);
+    let Some(line) = text.strip_suffix('\n') else {
+        return false;
+    };
+    let answer = line.strip_suffix('\r').unwrap_or(line);
     answer.is_empty() || answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
 }
 
 #[test]
-fn path_consent_defaults_yes_and_rejects_unsafe_inputs() {
-    for accepted in [&b"\n"[..], b"\r\n", b"y\n", b"yes\n", b"YES\r\n"] {
+fn path_consent_requires_completed_line_and_rejects_unsafe_inputs() {
+    for accepted in [&b"\n"[..], b"\r\n", b"y\n", b"Y\r\n", b"yes\n", b"YES\r\n"] {
         assert!(
             path_consent(Ok(accepted.len()), accepted),
             "accepted {accepted:?}"
@@ -1041,10 +1045,18 @@ fn path_consent_defaults_yes_and_rejects_unsafe_inputs() {
     }
     for rejected in [
         &b""[..],
+        b"y",
+        b"yes",
+        b"YES",
+        b"y\r",
+        b"yes\r",
+        b"ye\n",
+        b"ye",
         b"n\n",
         b"no\n",
         b"maybe\n",
         b" \n",
+        b"\n\n",
         b"\n\nn\n",
         b"\xff\n",
     ] {
@@ -1053,15 +1065,23 @@ fn path_consent_defaults_yes_and_rejects_unsafe_inputs() {
             "rejected {rejected:?}"
         );
     }
+    assert!(!path_consent(Ok(0), b""));
     assert!(!path_consent(Ok(0), b"\n"));
+    assert!(!path_consent(Ok(0), b"y\n"));
+    assert!(!path_consent(Ok(0), b"yes\n"));
     assert!(!path_consent(Ok(2), b"y"));
-    assert!(!path_consent(
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "interrupted"
-        )),
-        b"yes\n"
-    ));
+    for kind in [
+        std::io::ErrorKind::Interrupted,
+        std::io::ErrorKind::UnexpectedEof,
+    ] {
+        for buffer in [&b"yes\n"[..], b"\n", b"y"] {
+            let error = std::io::Error::new(kind, "read failed");
+            assert!(
+                !path_consent(Err(error), buffer),
+                "read error accepted {buffer:?}"
+            );
+        }
+    }
 }
 
 fn installation_release(

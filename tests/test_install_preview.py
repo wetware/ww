@@ -350,6 +350,17 @@ class Preview(unittest.TestCase):
                     self.assertGreaterEqual(time.monotonic() - start, 15)
                 self.assert_no_shell_files(home)
 
+    def test_path_unterminated_affirmative_responses(self):
+        for answer in (b'y\x04', b'yes\x04'):
+            with self.subTest(answer=answer), self.path_fixture() as (home, env):
+                config = home / ('.zshrc' if env['SHELL'] == '/bin/zsh' else '.bashrc')
+                original = b'# untouched settings\n'
+                config.write_bytes(original)
+                output = self.install_at_terminal(env, answer=answer)
+                self.assert_path_prompt(output, config)
+                self.assert_manual_path(output, prompted=True)
+                self.assertEqual(config.read_bytes(), original)
+
     def assert_manual_path(self, output, *, prompted=False):
         self.assertEqual(R3_PROMPT.decode() in output, prompted, output)
         self.assertIn('~/.ww/bin/ww --version', output)

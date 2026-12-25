@@ -59,10 +59,11 @@ missing identity in a recorded installation causes refusal.
 The R3 preview bootstrap offers optional OS PATH setup when you run the
 installer in an eligible foreground terminal. Before asking
 `Add Wetware to your shell PATH? [Y/n]`, it shows the exact startup file and
-the proposed addition. Press Enter or type `y`/`yes` to accept. Type `n`/`no`
-to decline. Explicit refusal leaves files untouched; EOF, interruption, timeout
-and invalid responses never authorize modification. The prompt closes after
-15 seconds without accepting.
+the proposed addition. Press Enter or type `y`/`yes` as a completed line to
+accept. Type `n`/`no` to decline. Explicit refusal leaves files untouched;
+unterminated or partial input, EOF, interruption, timeout and invalid responses
+never authorize modification. The prompt closes after 15 seconds without
+accepting.
 
 The installer uses `~/.zshrc` for `/bin/zsh` when `ZDOTDIR` is unset,
 and `~/.bashrc` for `/bin/bash` on Linux. Missing startup files are created
