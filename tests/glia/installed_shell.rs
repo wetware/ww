@@ -449,7 +449,49 @@ fn transcript(running: &Running) -> Result<()> {
     unicode_edit(running)?;
     history_search(running)?;
     delayed_paste_opener(running)?;
+    highlighting(running)?;
     diagnostic_presentation(running)
+}
+
+fn highlighting(running: &Running) -> Result<()> {
+    let mut s = Session::open_color("highlighting", running, true, 80)?;
+    s.send("let value = 21 + \"界e\u{301}\"".as_bytes())?;
+    s.expect(
+        "# \x1b[1;34mlet\x1b[0m value \x1b[36m=\x1b[0m \x1b[35m21\x1b[0m \x1b[36m+\x1b[0m \x1b[32m\"界e\u{301}\"\x1b[0m",
+    )?;
+    eprintln!(
+        "highlighting capture: # \x1b[1;34mlet\x1b[0m value \x1b[36m=\x1b[0m \x1b[35m21\x1b[0m \x1b[36m+\x1b[0m \x1b[32m\"界e\u{301}\"\x1b[0m"
+    );
+    s.discard()?;
+
+    s.send(b"let total\t= 2 * 21")?;
+    s.expect(
+        "# \x1b[1;34mlet\x1b[0m total   \x1b[36m=\x1b[0m \x1b[35m2\x1b[0m \x1b[36m*\x1b[0m \x1b[35m21\x1b[0m",
+    )?;
+    s.discard()?;
+
+    s.send("let flag = true || false && f | g".as_bytes())?;
+    s.expect(
+        "\x1b[1;34mtrue\x1b[0m \x1b[36m||\x1b[0m \x1b[1;34mfalse\x1b[0m \x1b[36m&&\x1b[0m f \x1b[36m|\x1b[0m g",
+    )?;
+    s.discard()?;
+
+    s.send("match Some x { case None -> [1, ..rest] case Some y -> y }".as_bytes())?;
+    s.expect(
+        "\x1b[1;34mmatch\x1b[0m \x1b[1;34mSome\x1b[0m x { \x1b[1;34mcase\x1b[0m \x1b[1;34mNone\x1b[0m \x1b[36m->\x1b[0m [\x1b[35m1\x1b[0m, \x1b[36m..\x1b[0mrest] \x1b[1;34mcase\x1b[0m \x1b[1;34mSome\x1b[0m y \x1b[36m->\x1b[0m y }",
+    )?;
+    s.discard()?;
+
+    s.send("let x = \"unterminated".as_bytes())?;
+    s.expect("# \x1b[1;34mlet\x1b[0m x \x1b[36m=\x1b[0m \x1b[32m\"unterminated\x1b[0m")?;
+    s.discard()?;
+
+    s.phrase("let x = 21", "- : i32 = 21")?;
+    s.close()?;
+    eprintln!(
+        "installed highlighting preserved palette, incomplete input, explicit submission and terminal restoration"
+    );
+    Ok(())
 }
 
 fn delayed_paste_opener(running: &Running) -> Result<()> {
