@@ -1,14 +1,15 @@
 //! Read checked pinned collection applications, ordered arguments, exact
 //! invocation joins, callback schemas and static callback effect sites.
 use super::{
-    Application, BindingKind, Detail, EffectSite, Fact, OperationUse, ParameterFact, Pinned,
-    PinnedKind, Tables,
+    Application, BindingKind, CallbackCache, CollectionEntry, Detail, EffectSite, Fact,
+    NamedCallbackCache, OperationUse, ParameterFact, Parameters, Pinned, PinnedKind, SyntaxCache,
+    Tables,
 };
 use crate::types::{
     BindingId, Error, Graph, InstanceId, Join, JoinOperand, JoinSource, Judgment, Origin, Row,
     Shape, Transaction, Ty,
 };
-use crate::{Definition, Expr, Expression, Parameter, Span};
+use crate::{Expr, Expression, Parameter, Span};
 
 /// Kind of callback carried by a pinned collection declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,6 +394,7 @@ pub struct CallbackEffectSite<'a> {
 #[derive(Clone)]
 pub struct CallbackEffectSites<'a> {
     outer: Expr<'a>,
+    body: Option<Expr<'a>>,
     sites: &'a [EffectSite],
     facts: &'a [Option<Fact>],
     uses: Option<&'a [OperationUse]>,
@@ -404,6 +406,7 @@ pub struct CallbackEffectSites<'a> {
 impl<'a> CallbackEffectSites<'a> {
     fn new(
         outer: Expr<'a>,
+        body: Option<Expr<'a>>,
         sites: &'a [EffectSite],
         facts: &'a [Option<Fact>],
         uses: Option<&'a [OperationUse]>,
@@ -412,6 +415,7 @@ impl<'a> CallbackEffectSites<'a> {
     ) -> Self {
         Self {
             outer,
+            body,
             sites,
             facts,
             uses,
@@ -424,6 +428,11 @@ impl<'a> CallbackEffectSites<'a> {
     /// Constant-time indexed access, independent of iteration.
     pub fn get(&self, index: usize) -> Option<CallbackEffectSite<'a>> {
         let site = self.sites.get(index)?;
+        let body = self.body?;
+        let body_span = body.span();
+        if site.owner != body.index() as u32 {
+            return None;
+        }
         let expression = self.outer.arena_expr(site.expression as usize)?;
         let fact = self.facts.get(expression.index())?.as_ref()?;
         let join = self.joins.get(site.join as usize)?;
@@ -458,7 +467,21 @@ impl<'a> CallbackEffectSites<'a> {
             _ => return None,
         };
         let prefix_join = self.joins.get(site.prefix as usize)?;
-        if prefix_join.origin.source != self.revision {
+        let expected = site.prefix_result?;
+        let JoinSource::Join {
+            index: prefix_index,
+            ..
+        } = prefix_join.result.source()
+        else {
+            return None;
+        };
+        if prefix_index != site.prefix
+            || prefix_join.origin.source != self.revision
+            || prefix_join.origin.span != site.prefix_span
+            || prefix_join.result != expected
+            || prefix_join.origin.span.start < body_span.start
+            || prefix_join.origin.span.end > body_span.end
+        {
             return None;
         }
         Some(CallbackEffectSite {
@@ -530,9 +553,24 @@ pub struct CollectionCall<'a> {
     pub callback: Option<CallbackSchema<'a>>,
 }
 
+/// Sorted binder-span lookup for definition metadata. No observation-time scan.
+#[derive(Clone, Copy)]
+struct DefinitionIndex {
+    start: usize,
+    end: usize,
+    index: u32,
+}
+
+/// Owned callback argument facts copied out before releasing graph borrows.
+struct CallbackArgumentData {
+    expression: u32,
+    judgment: Judgment,
+}
+
 impl Tables {
-    /// Precompute the compact direct callback-body effect-site index once
-    /// after checking, charging scanning, sorting, validation and storage work.
+    /// Precompute compact collection observations and direct callback-body
+    /// effect sites once after checking, charging scanning, sorting,
+    /// validation and storage work.
     pub(super) fn finish_collection_sites(
         &mut self,
         tx: &mut Transaction<'_>,
@@ -547,6 +585,17 @@ impl Tables {
 
     #[inline(never)]
     fn finish_pinned_collection_sites(
+        &mut self,
+        tx: &mut Transaction<'_>,
+        anchor: Expr<'_>,
+        revision: u32,
+    ) -> Result<(), Error> {
+        self.build_pinned_effect_sites(tx, anchor, revision)?;
+        self.build_collection_metadata(tx, anchor, revision)
+    }
+
+    #[inline(never)]
+    fn build_pinned_effect_sites(
         &mut self,
         tx: &mut Transaction<'_>,
         anchor: Expr<'_>,
@@ -610,6 +659,7 @@ impl Tables {
                 }
                 _ => u32::MAX,
             };
+            tx.charge(1)?;
             self.effect_sites
                 .try_reserve(1)
                 .map_err(|_| Error::Allocation)?;
@@ -619,6 +669,8 @@ impl Tables {
                 join: index,
                 operation,
                 prefix: u32::MAX,
+                prefix_span: 0..0,
+                prefix_result: None,
             });
         }
         if self.effect_sites.is_empty() {
@@ -629,6 +681,7 @@ impl Tables {
         for definition in anchor.arena_definitions() {
             if !definition.parameters.is_empty() {
                 let span = definition.body.span();
+                tx.charge(1)?;
                 sweep.try_reserve(1).map_err(|_| Error::Allocation)?;
                 sweep.push(Sweep {
                     start: span.start,
@@ -641,6 +694,7 @@ impl Tables {
         for expression in anchor.arena_expressions() {
             if let Expression::Func(_, body) = expression.kind() {
                 let span = body.span();
+                tx.charge(1)?;
                 sweep.try_reserve(1).map_err(|_| Error::Allocation)?;
                 sweep.push(Sweep {
                     start: span.start,
@@ -655,6 +709,7 @@ impl Tables {
                 .arena_expr(site.expression as usize)
                 .ok_or(Error::InvalidHandle)?;
             let span = expression.span();
+            tx.charge(1)?;
             sweep.try_reserve(1).map_err(|_| Error::Allocation)?;
             sweep.push(Sweep {
                 start: span.start,
@@ -678,6 +733,7 @@ impl Tables {
                     active.pop();
                 }
                 if entry.boundary {
+                    tx.charge(1)?;
                     active.try_reserve(1).map_err(|_| Error::Allocation)?;
                     active.push((entry.end, entry.value));
                 } else if let Some(&(_, owner)) = active.last() {
@@ -762,42 +818,687 @@ impl Tables {
             {
                 continue;
             }
-            tx.charge(1)?;
+            let bits = if self.effect_sites.is_empty() {
+                0
+            } else {
+                usize::BITS as usize - self.effect_sites.len().leading_zeros() as usize
+            };
+            tx.charge(1 + bits.saturating_mul(3))?;
             let assigned = self.effect_sites[group_start..group_end]
                 .partition_point(|site| site.prefix != u32::MAX);
             let first = group_start + assigned;
             if first > hi as usize {
                 continue;
             }
+            tx.charge(hi as usize - first + 1)?;
             for site_index in first..=hi as usize {
                 self.effect_sites[site_index].prefix = join_index as u32;
             }
         }
-        for site in &self.effect_sites {
+        let count = self.effect_sites.len();
+        tx.charge(count)?;
+        for site in &mut self.effect_sites {
             if site.prefix == u32::MAX {
                 return Err(Error::InvalidHandle);
             }
+            let join = tx
+                .joins()
+                .get(site.prefix as usize)
+                .ok_or(Error::InvalidHandle)?;
+            site.prefix_span = join.origin.span.clone();
+            site.prefix_result = Some(join.result);
         }
         Ok(())
     }
 
-    fn effect_sites_for<'a>(&'a self, body: Option<Expr<'a>>) -> &'a [EffectSite] {
-        let Some(body) = body else {
-            return &[];
-        };
-        let owner = body.index() as u32;
-        let start = self.effect_sites.partition_point(|site| site.owner < owner);
-        let rest = &self.effect_sites[start..];
-        let len = rest.partition_point(|site| site.owner == owner);
-        &rest[..len]
+    #[inline(never)]
+    fn build_collection_metadata(
+        &mut self,
+        tx: &mut Transaction<'_>,
+        anchor: Expr<'_>,
+        revision: u32,
+    ) -> Result<(), Error> {
+        let expression_count = anchor.arena_expressions().len();
+        tx.charge(expression_count)?;
+        let mut candidates: Vec<u32> = Vec::new();
+        for expression in anchor.arena_expressions() {
+            if !matches!(expression.kind(), Expression::Apply(..)) {
+                continue;
+            }
+            let recognized = {
+                let graph = tx.graph();
+                self.collection_base(expression, graph, revision).is_some()
+            };
+            if recognized {
+                tx.charge(1)?;
+                candidates.try_reserve(1).map_err(|_| Error::Allocation)?;
+                candidates.push(expression.index() as u32);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let (definitions, capture_flags) = self.build_collection_discovery(tx, anchor)?;
+        let mut entries: Vec<CollectionEntry> = Vec::new();
+        entries
+            .try_reserve_exact(candidates.len())
+            .map_err(|_| Error::Allocation)?;
+        tx.charge(candidates.len())?;
+        for &expression_index in &candidates {
+            let expression = anchor
+                .arena_expr(expression_index as usize)
+                .ok_or(Error::InvalidHandle)?;
+            let Some(entry) = self.build_collection_entry(
+                tx,
+                anchor,
+                expression,
+                &definitions,
+                &capture_flags,
+                revision,
+            )?
+            else {
+                continue;
+            };
+            entries.push(entry);
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.collection_entries = entries;
+        Ok(())
     }
 
-    pub(super) fn collection<'a>(
+    #[inline(never)]
+    fn build_collection_discovery(
+        &mut self,
+        tx: &mut Transaction<'_>,
+        anchor: Expr<'_>,
+    ) -> Result<(Vec<DefinitionIndex>, Vec<u8>), Error> {
+        #[derive(Clone, Copy)]
+        enum EventKind {
+            Boundary {
+                body: u32,
+                func_start: usize,
+                func_end: usize,
+            },
+            Name {
+                binding_start: usize,
+                binding_end: usize,
+            },
+        }
+        #[derive(Clone, Copy)]
+        struct Event {
+            start: usize,
+            end: usize,
+            kind: EventKind,
+            order: u32,
+        }
+        impl Event {
+            fn is_boundary(self) -> bool {
+                matches!(self.kind, EventKind::Boundary { .. })
+            }
+            fn function_len(self) -> usize {
+                match self.kind {
+                    EventKind::Boundary {
+                        func_start,
+                        func_end,
+                        ..
+                    } => func_end.saturating_sub(func_start),
+                    EventKind::Name { .. } => 0,
+                }
+            }
+        }
+        #[derive(Clone, Copy)]
+        struct NodeInfo {
+            body: u32,
+            body_end: usize,
+            func_start: usize,
+            func_end: usize,
+            parent: Option<u32>,
+        }
+
+        let expression_count = anchor.arena_expressions().len();
+        let definition_count = anchor.arena_definitions().len();
+        tx.charge(definition_count)?;
+        let mut definitions = Vec::new();
+        definitions
+            .try_reserve_exact(definition_count)
+            .map_err(|_| Error::Allocation)?;
+        let mut events: Vec<Event> = Vec::new();
+        for (index, definition) in anchor.arena_definitions().enumerate() {
+            let span = &definition.binder.span;
+            definitions.push(DefinitionIndex {
+                start: span.start,
+                end: span.end,
+                index: index as u32,
+            });
+            if !definition.parameters.is_empty() {
+                let body_span = definition.body.span();
+                tx.charge(1)?;
+                events.try_reserve(1).map_err(|_| Error::Allocation)?;
+                events.push(Event {
+                    start: body_span.start,
+                    end: body_span.end,
+                    kind: EventKind::Boundary {
+                        body: definition.body.index() as u32,
+                        func_start: definition.span.start,
+                        func_end: definition.span.end,
+                    },
+                    order: index as u32,
+                });
+            }
+        }
+        if definitions.len() > 1 {
+            let bits = usize::BITS as usize - definitions.len().leading_zeros() as usize;
+            tx.charge(definitions.len().saturating_mul(bits.saturating_add(1)))?;
+            definitions.sort_unstable_by_key(|entry| (entry.start, entry.end, entry.index));
+        }
+        tx.charge(expression_count)?;
+        for expression in anchor.arena_expressions() {
+            match expression.kind() {
+                Expression::Func(_, body) => {
+                    let body_span = body.span();
+                    tx.charge(1)?;
+                    events.try_reserve(1).map_err(|_| Error::Allocation)?;
+                    events.push(Event {
+                        start: body_span.start,
+                        end: body_span.end,
+                        kind: EventKind::Boundary {
+                            body: body.index() as u32,
+                            func_start: expression.span().start,
+                            func_end: expression.span().end,
+                        },
+                        order: expression.index() as u32,
+                    });
+                }
+                Expression::Name(_) => {
+                    let binding_span = {
+                        let Some(fact) = self
+                            .facts
+                            .get(expression.index())
+                            .and_then(|fact| fact.as_ref())
+                        else {
+                            continue;
+                        };
+                        let Some(reference) = fact.reference else {
+                            continue;
+                        };
+                        let graph = tx.graph();
+                        let Ok(instance) = graph.instance(reference) else {
+                            continue;
+                        };
+                        let Some(binding) = self.binding(instance.binding) else {
+                            continue;
+                        };
+                        if binding.top_level {
+                            continue;
+                        }
+                        Some(binding.span.clone())
+                    };
+                    if let Some(span) = binding_span {
+                        tx.charge(1)?;
+                        events.try_reserve(1).map_err(|_| Error::Allocation)?;
+                        events.push(Event {
+                            start: expression.span().start,
+                            end: expression.span().end,
+                            kind: EventKind::Name {
+                                binding_start: span.start,
+                                binding_end: span.end,
+                            },
+                            order: expression.index() as u32,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if events.len() > 1 {
+            let bits = usize::BITS as usize - events.len().leading_zeros() as usize;
+            tx.charge(events.len().saturating_mul(bits.saturating_add(2)))?;
+            events.sort_unstable_by(|a, b| {
+                a.start
+                    .cmp(&b.start)
+                    .then_with(|| b.end.cmp(&a.end))
+                    .then_with(|| b.is_boundary().cmp(&a.is_boundary()))
+                    .then_with(|| b.function_len().cmp(&a.function_len()))
+                    .then_with(|| a.order.cmp(&b.order))
+            });
+        }
+        tx.charge(expression_count)?;
+        let mut capture_flags = Vec::new();
+        capture_flags
+            .try_reserve_exact(expression_count)
+            .map_err(|_| Error::Allocation)?;
+        capture_flags.resize(expression_count, 0u8);
+        let mut nodes: Vec<NodeInfo> = Vec::new();
+        let mut diff: Vec<i64> = Vec::new();
+        let mut active: Vec<u32> = Vec::new();
+        for event in events {
+            while let Some(&node_id) = active.last() {
+                if nodes[node_id as usize].body_end <= event.start {
+                    active.pop();
+                } else {
+                    break;
+                }
+            }
+            match event.kind {
+                EventKind::Boundary {
+                    body,
+                    func_start,
+                    func_end,
+                } => {
+                    tx.charge(3)?;
+                    let parent = active.last().copied();
+                    let id = u32::try_from(nodes.len()).map_err(|_| Error::InvalidHandle)?;
+                    nodes.try_reserve(1).map_err(|_| Error::Allocation)?;
+                    nodes.push(NodeInfo {
+                        body,
+                        body_end: event.end,
+                        func_start,
+                        func_end,
+                        parent,
+                    });
+                    diff.try_reserve(1).map_err(|_| Error::Allocation)?;
+                    diff.push(0);
+                    active.try_reserve(1).map_err(|_| Error::Allocation)?;
+                    active.push(id);
+                }
+                EventKind::Name {
+                    binding_start,
+                    binding_end,
+                } => {
+                    let count = active.len();
+                    if count == 0 {
+                        continue;
+                    }
+                    let bits = usize::BITS as usize - count.leading_zeros() as usize;
+                    tx.charge(1 + bits)?;
+                    let mut lo = 0usize;
+                    let mut hi = count;
+                    while lo < hi {
+                        let mid = (lo + hi) / 2;
+                        let node = nodes[active[mid] as usize];
+                        let contains =
+                            node.func_start <= binding_start && node.func_end >= binding_end;
+                        if contains {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let contained = lo;
+                    if contained < count {
+                        let u = active[count - 1];
+                        diff[u as usize] += 1;
+                        if contained > 0 {
+                            let w = active[contained - 1];
+                            diff[w as usize] -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        tx.charge(nodes.len())?;
+        for id in (0..nodes.len()).rev() {
+            let value = diff[id];
+            if value > 0 {
+                capture_flags[nodes[id].body as usize] = 1;
+            }
+            if let Some(parent) = nodes[id].parent {
+                diff[parent as usize] += value;
+            }
+        }
+        Ok((definitions, capture_flags))
+    }
+
+    fn lookup_definition(
+        &self,
+        tx: &mut Transaction<'_>,
+        definitions: &[DefinitionIndex],
+        span: &Span,
+    ) -> Result<Option<u32>, Error> {
+        let bits = if definitions.is_empty() {
+            0
+        } else {
+            usize::BITS as usize - definitions.len().leading_zeros() as usize
+        };
+        tx.charge(1 + bits)?;
+        let mut lo = 0usize;
+        let mut hi = definitions.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let entry = definitions[mid];
+            if (entry.start, entry.end) < (span.start, span.end) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let Some(entry) = definitions.get(lo).copied() else {
+            return Ok(None);
+        };
+        Ok((entry.start == span.start && entry.end == span.end).then_some(entry.index))
+    }
+
+    fn unwrap_group_charged<'a>(
+        &self,
+        tx: &mut Transaction<'_>,
+        mut expression: Expr<'a>,
+    ) -> Result<Expr<'a>, Error> {
+        while let Expression::Group(child) = expression.kind() {
+            tx.charge(1)?;
+            expression = child;
+        }
+        Ok(expression)
+    }
+
+    fn callback_function_charged<'a>(
+        &self,
+        tx: &mut Transaction<'_>,
+        expression: Expr<'a>,
+    ) -> Result<Option<(Expr<'a>, Expr<'a>)>, Error> {
+        let mut expression = expression;
+        loop {
+            expression = self.unwrap_group_charged(tx, expression)?;
+            match expression.kind() {
+                Expression::Func(_, body) => return Ok(Some((expression, body))),
+                Expression::Let(_, tail) => {
+                    tx.charge(1)?;
+                    expression = tail;
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    fn build_collection_entry<'a>(
+        &'a self,
+        tx: &mut Transaction<'_>,
+        anchor: Expr<'a>,
+        expression: Expr<'a>,
+        definitions: &[DefinitionIndex],
+        capture_flags: &[u8],
+        revision: u32,
+    ) -> Result<Option<CollectionEntry>, Error> {
+        let base = {
+            let graph = tx.graph();
+            self.collection_base(expression, graph, revision)
+                .map(|(declaration, arguments, _)| {
+                    let count = arguments.len();
+                    let expected = callback_index(declaration.kind).filter(|&index| index < count);
+                    let argument =
+                        expected
+                            .and_then(|index| arguments.get(index))
+                            .map(|argument| CallbackArgumentData {
+                                expression: argument.expression.index() as u32,
+                                judgment: argument.judgment,
+                            });
+                    (declaration.kind, expected, argument)
+                })
+        };
+        let Some((kind, expected, argument)) = base else {
+            return Ok(None);
+        };
+        if expected.is_some() {
+            let Some(argument) = argument else {
+                return Ok(None);
+            };
+            let Some(cache) =
+                self.build_callback_cache(tx, anchor, argument, kind, definitions, capture_flags)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(CollectionEntry {
+                expression: expression.index() as u32,
+                kind,
+                callback: Some(cache),
+            }))
+        } else {
+            Ok(Some(CollectionEntry {
+                expression: expression.index() as u32,
+                kind,
+                callback: None,
+            }))
+        }
+    }
+
+    fn build_callback_cache<'a>(
+        &'a self,
+        tx: &mut Transaction<'_>,
+        anchor: Expr<'a>,
+        argument: CallbackArgumentData,
+        declaration: PinnedKind,
+        definitions: &[DefinitionIndex],
+        capture_flags: &[u8],
+    ) -> Result<Option<CallbackCache>, Error> {
+        let Some((callback_kind, _, _, _)) = policy(declaration) else {
+            return Ok(None);
+        };
+        let argument_expression = anchor
+            .arena_expr(argument.expression as usize)
+            .ok_or(Error::InvalidHandle)?;
+        let mut inner = argument_expression;
+        while let Expression::Group(child) = inner.kind() {
+            tx.charge(1)?;
+            inner = child;
+        }
+        let mut body: Option<Expr<'a>> = None;
+        let mut syntax = SyntaxCache::None;
+        let mut function_span: Option<Span> = None;
+        let mut issue: Option<CallbackTargetIssue> = None;
+        let mut named: Option<NamedCallbackCache> = None;
+        let mut formals: Option<Parameters> = None;
+        match inner.kind() {
+            Expression::Func(_, body_expr) => {
+                body = Some(body_expr);
+                syntax = SyntaxCache::Func(inner.index() as u32);
+                function_span = Some(inner.span());
+                if let Some(fact) = self.facts.get(inner.index()).and_then(|fact| fact.as_ref()) {
+                    if let Detail::Literal(parameters) = fact.detail {
+                        formals = Some(parameters);
+                    }
+                }
+            }
+            Expression::Name(_) => {
+                let Some(fact) = self
+                    .facts
+                    .get(argument_expression.index())
+                    .and_then(|fact| fact.as_ref())
+                else {
+                    return Ok(None);
+                };
+                let Some(reference) = fact.reference else {
+                    return Ok(None);
+                };
+                let resolved = {
+                    let graph = tx.graph();
+                    let Ok(instance) = graph.instance(reference) else {
+                        return Ok(None);
+                    };
+                    let Some(declaration_id) = self.declaration(graph, instance.binding) else {
+                        return Ok(None);
+                    };
+                    (instance.id, instance.binding, declaration_id)
+                };
+                named = Some(NamedCallbackCache {
+                    instance: resolved.0,
+                    binding: resolved.1,
+                    declaration: resolved.2,
+                });
+                if let Some(source) = self.binding(resolved.2) {
+                    if let BindingKind::Function { parameters } = source.kind {
+                        formals = Some(parameters);
+                        if let Some(index) =
+                            self.lookup_definition(tx, definitions, &source.span)?
+                        {
+                            let definition = anchor
+                                .arena_definition(index as usize)
+                                .ok_or(Error::InvalidHandle)?;
+                            if !definition.parameters.is_empty() {
+                                syntax = SyntaxCache::Definition(index);
+                                body = Some(definition.body);
+                                function_span = Some(definition.span);
+                            } else {
+                                let function = self.unwrap_group_charged(tx, definition.body)?;
+                                if let Expression::Func(_, body_expr) = function.kind() {
+                                    syntax = SyntaxCache::Func(function.index() as u32);
+                                    body = Some(body_expr);
+                                    function_span = Some(function.span());
+                                }
+                            }
+                        }
+                    } else if let Some(index) =
+                        self.lookup_definition(tx, definitions, &source.span)?
+                    {
+                        let definition = anchor
+                            .arena_definition(index as usize)
+                            .ok_or(Error::InvalidHandle)?;
+                        let body_expr = self.unwrap_group_charged(tx, definition.body)?;
+                        issue = Some(match body_expr.kind() {
+                            Expression::Apply(..) => CallbackTargetIssue::PartialApplication,
+                            Expression::If(..) | Expression::Let(..) => {
+                                CallbackTargetIssue::Computed
+                            }
+                            _ => CallbackTargetIssue::Other,
+                        });
+                    } else {
+                        issue = Some(CallbackTargetIssue::Other);
+                    }
+                }
+            }
+            Expression::Apply(..) => {
+                issue = Some(CallbackTargetIssue::PartialApplication);
+            }
+            _ => {
+                issue = Some(CallbackTargetIssue::Computed);
+                if let Some((function, body_expr)) = self.callback_function_charged(tx, inner)? {
+                    body = Some(body_expr);
+                    syntax = SyntaxCache::Func(function.index() as u32);
+                    function_span = Some(function.span());
+                    if let Some(fact) = self
+                        .facts
+                        .get(function.index())
+                        .and_then(|fact| fact.as_ref())
+                    {
+                        if let Detail::Literal(parameters) = fact.detail {
+                            formals = Some(parameters);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(body_expr) = body {
+            if self
+                .facts
+                .get(body_expr.index())
+                .and_then(|fact| fact.as_ref())
+                .is_none()
+            {
+                return Ok(None);
+            }
+        }
+        let roles = callback_kind.roles();
+        let formals_slice = match formals {
+            Some(parameters) => match self.parameters.get(parameters.range()) {
+                Some(slice) => Some(slice),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let syntax_slice = match syntax {
+            SyntaxCache::None => None,
+            SyntaxCache::Func(index) => {
+                let Some(expression) = anchor.arena_expr(index as usize) else {
+                    return Ok(None);
+                };
+                match expression.kind() {
+                    Expression::Func(params, _) => Some(params),
+                    _ => return Ok(None),
+                }
+            }
+            SyntaxCache::Definition(index) => {
+                let Some(definition) = anchor.arena_definition(index as usize) else {
+                    return Ok(None);
+                };
+                if definition.parameters.is_empty() {
+                    return Ok(None);
+                }
+                Some(definition.parameters)
+            }
+        };
+        if formals_slice.is_some_and(|facts| facts.len() != roles.len())
+            || syntax_slice.is_some_and(|params| params.len() != roles.len())
+        {
+            return Ok(None);
+        }
+        tx.charge(roles.len().saturating_mul(2))?;
+        let valid_signature = {
+            let graph = tx.graph();
+            callback_signature(
+                graph,
+                argument.judgment.ty,
+                callback_kind,
+                formals_slice,
+                syntax_slice,
+            )
+            .and_then(|(params, _, _)| {
+                for index in 0..roles.len() {
+                    params.get(index)?;
+                }
+                Some(())
+            })
+            .is_some()
+        };
+        if !valid_signature {
+            return Ok(None);
+        }
+        let capture = match (body, function_span.as_ref()) {
+            (Some(body_expr), Some(_)) => {
+                capture_flags.get(body_expr.index()).copied().unwrap_or(0) != 0
+            }
+            _ => false,
+        };
+        let (sites_start, sites_len) = match body {
+            Some(body_expr) => {
+                let owner = body_expr.index() as u32;
+                let start = self.effect_sites.partition_point(|site| site.owner < owner);
+                let rest = &self.effect_sites[start..];
+                let len = rest.partition_point(|site| site.owner == owner);
+                let bits = if self.effect_sites.is_empty() {
+                    0
+                } else {
+                    usize::BITS as usize - self.effect_sites.len().leading_zeros() as usize
+                };
+                tx.charge(1 + bits.saturating_mul(2))?;
+                (
+                    u32::try_from(start).map_err(|_| Error::InvalidHandle)?,
+                    u32::try_from(len).map_err(|_| Error::InvalidHandle)?,
+                )
+            }
+            None => (0, 0),
+        };
+        Ok(Some(CallbackCache {
+            issue,
+            named,
+            body: body.map(|expression| expression.index() as u32),
+            syntax,
+            formals,
+            capture,
+            sites_start,
+            sites_len,
+        }))
+    }
+
+    fn collection_base<'a>(
         &'a self,
         expr: Expr<'a>,
         graph: &'a Graph,
         revision: u32,
-    ) -> Option<CollectionCall<'a>> {
+    ) -> Option<(
+        Pinned<'a>,
+        CollectionArguments<'a>,
+        Option<CollectionInvocation<'a>>,
+    )> {
         let Expression::Apply(callee, args) = expr.kind() else {
             return None;
         };
@@ -868,21 +1569,41 @@ impl Tables {
         } else {
             None
         };
+        Some((declaration, arguments, invocation))
+    }
+
+    pub(super) fn collection<'a>(
+        &'a self,
+        expr: Expr<'a>,
+        graph: &'a Graph,
+        revision: u32,
+    ) -> Option<CollectionCall<'a>> {
+        let slot = self
+            .collection_entries
+            .binary_search_by_key(&(expr.index() as u32), |entry| entry.expression)
+            .ok()?;
+        let entry = self.collection_entries.get(slot)?;
+        let (declaration, arguments, invocation) = self.collection_base(expr, graph, revision)?;
+        if entry.kind != declaration.kind {
+            return None;
+        }
+        let count = arguments.len();
         let mut callback = match callback_index(declaration.kind) {
-            Some(index) if index < count => Some(self.callback_schema(
-                expr,
-                &arguments,
-                declaration.kind,
-                index,
-                graph,
-                revision,
-            )?),
+            Some(index) if index < count => {
+                let cache = entry.callback.as_ref()?;
+                Some(self.callback_schema_cached(
+                    expr,
+                    &arguments,
+                    declaration.kind,
+                    index,
+                    graph,
+                    revision,
+                    cache,
+                )?)
+            }
             _ => None,
         };
         if let (Some(invocation), Some(callback)) = (&invocation, &mut callback) {
-            // The saturated invocation carries the exact latent row exposed by
-            // the declaration's final arrow; the callback arrow row is linked
-            // by a checker equality constraint and can be the other winner.
             callback.latent = invocation.latent_effect.row();
             callback.result.evaluation = callback.latent;
         }
@@ -891,7 +1612,7 @@ impl Tables {
             span: expr.span(),
             declaration,
             arguments,
-            prefix: parent.effect,
+            prefix: self.facts.get(expr.index())?.as_ref()?.effect,
             invocation,
             callback,
         })
@@ -914,19 +1635,12 @@ impl Tables {
         }
     }
 
-    fn declaration(&self, graph: &Graph, mut id: BindingId) -> Option<BindingId> {
-        let limit = self.bindings.len() + self.pinned.len() + 4;
-        for _ in 0..limit {
-            let (_, _, alias) = graph.initializer(id).ok()?;
-            match alias {
-                Some(next) => id = next,
-                None => return Some(id),
-            }
-        }
-        None
+    fn declaration(&self, graph: &Graph, id: BindingId) -> Option<BindingId> {
+        graph.original(id).ok()
     }
 
-    fn callback_schema<'a>(
+    #[allow(clippy::too_many_arguments)]
+    fn callback_schema_cached<'a>(
         &'a self,
         outer: Expr<'a>,
         arguments: &CollectionArguments<'a>,
@@ -934,111 +1648,57 @@ impl Tables {
         callback_index: usize,
         graph: &'a Graph,
         revision: u32,
+        cache: &CallbackCache,
     ) -> Option<CallbackSchema<'a>> {
         let (kind, order, count, stop) = policy(declaration)?;
         let argument = arguments.get(callback_index)?;
-        let mut inner = argument.expression;
-        while let Expression::Group(child) = inner.kind() {
-            inner = child;
-        }
-        let mut body = None;
-        let mut formals = None;
-        let mut syntax = None;
-        let mut function_span = None;
-        let mut issue = None;
-        let mut named = None;
-        match inner.kind() {
-            Expression::Func(params, body_expr) => {
-                body = Some(body_expr);
-                syntax = Some(params);
-                function_span = Some(inner.span());
-                if let Some(fact) = self.facts.get(inner.index()).and_then(|fact| fact.as_ref()) {
-                    if let Detail::Literal(parameters) = fact.detail {
-                        formals = self.parameters.get(parameters.range());
-                    }
+        let formals = match cache.formals {
+            Some(parameters) => Some(self.parameters.get(parameters.range())?),
+            None => None,
+        };
+        let syntax: Option<&'a [Parameter]> = match cache.syntax {
+            SyntaxCache::None => None,
+            SyntaxCache::Func(index) => {
+                let expression = outer.arena_expr(index as usize)?;
+                let Expression::Func(params, body) = expression.kind() else {
+                    return None;
+                };
+                if cache.body != Some(body.index() as u32) {
+                    return None;
                 }
+                Some(params)
             }
-            Expression::Name(_) => {
-                let fact = self.facts.get(argument.expression.index())?.as_ref()?;
-                let instance = graph.instance(fact.reference?).ok()?;
-                let binding = instance.binding;
-                let declaration = self.declaration(graph, binding)?;
-                let origin = graph.initializer(declaration).ok()?.1;
-                if let Some(source) = self.binding(declaration) {
-                    if let BindingKind::Function { parameters } = source.kind {
-                        formals = self.parameters.get(parameters.range());
-                        if let Some(definition) = outer
-                            .arena_definitions()
-                            .find(|definition| definition.binder.span == source.span)
-                        {
-                            let (params, body_expr, span) = function_parts(definition);
-                            syntax = params;
-                            body = body_expr;
-                            function_span = Some(span);
-                        }
-                    } else {
-                        let definition = outer
-                            .arena_definitions()
-                            .find(|definition| definition.binder.span == source.span);
-                        issue = Some(match definition {
-                            Some(definition) => match unwrap_group(definition.body).kind() {
-                                Expression::Apply(..) => CallbackTargetIssue::PartialApplication,
-                                Expression::If(..) | Expression::Let(..) => {
-                                    CallbackTargetIssue::Computed
-                                }
-                                _ => CallbackTargetIssue::Other,
-                            },
-                            None => CallbackTargetIssue::Other,
-                        });
-                    }
+            SyntaxCache::Definition(index) => {
+                let definition = outer.arena_definition(index as usize)?;
+                if definition.parameters.is_empty()
+                    || cache.body != Some(definition.body.index() as u32)
+                {
+                    return None;
                 }
-                named = Some((
-                    argument.expression,
-                    instance.id,
-                    binding,
-                    declaration,
-                    origin,
-                ));
+                Some(definition.parameters)
             }
-            Expression::Apply(..) => {
-                issue = Some(CallbackTargetIssue::PartialApplication);
+        };
+        let body_expr = match cache.body {
+            Some(index) => {
+                let expression = outer.arena_expr(index as usize)?;
+                self.facts.get(expression.index())?.as_ref()?;
+                Some(expression)
             }
-            _ => {
-                issue = Some(CallbackTargetIssue::Computed);
-                if let Some((func, params, body_expr)) = callback_function(inner) {
-                    body = Some(body_expr);
-                    syntax = Some(params);
-                    function_span = Some(func.span());
-                    if let Some(fact) = self.facts.get(func.index()).and_then(|fact| fact.as_ref())
-                    {
-                        if let Detail::Literal(parameters) = fact.detail {
-                            formals = self.parameters.get(parameters.range());
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(body_expr) = body {
-            self.facts.get(body_expr.index())?.as_ref()?;
-        }
+            None => None,
+        };
         let roles = kind.roles();
         if formals.is_some_and(|facts| facts.len() != roles.len())
             || syntax.is_some_and(|params| params.len() != roles.len())
         {
             return None;
         }
-        let capture = match (body, function_span.as_ref()) {
-            (Some(body_expr), Some(span)) => {
-                self.has_capture(argument.expression, body_expr, span, graph)
-            }
-            _ => false,
-        };
+        let capture = cache.capture;
         let (params, result, latent) =
             callback_signature(graph, argument.judgment.ty, kind, formals, syntax)?;
         for index in 0..roles.len() {
             params.get(index)?;
         }
-        let target = if let Some(issue) = issue {
+        let target = if let Some(issue) = cache.issue {
             CallbackTarget::Unsupported {
                 expression: argument.expression,
                 reason: if capture {
@@ -1047,7 +1707,17 @@ impl Tables {
                     issue
                 },
             }
-        } else if let Some((expression, instance, binding, declaration, origin)) = named {
+        } else if let Some(named) = cache.named {
+            let fact = self.facts.get(argument.expression.index())?.as_ref()?;
+            let instance = graph.instance(fact.reference?).ok()?;
+            if instance.id != named.instance || instance.binding != named.binding {
+                return None;
+            }
+            let declaration = self.declaration(graph, instance.binding)?;
+            if declaration != named.declaration {
+                return None;
+            }
+            let origin = graph.initializer(declaration).ok()?.1;
             if capture {
                 CallbackTarget::Unsupported {
                     expression: argument.expression,
@@ -1055,13 +1725,13 @@ impl Tables {
                 }
             } else {
                 CallbackTarget::Reference {
-                    expression,
-                    instance,
-                    binding,
+                    expression: argument.expression,
+                    instance: named.instance,
+                    binding: named.binding,
                     declaration,
                     origin,
                     formals,
-                    body,
+                    body: body_expr,
                     parameters: params.clone(),
                 }
             }
@@ -1074,7 +1744,7 @@ impl Tables {
             CallbackTarget::Literal {
                 expression: argument.expression,
                 span: argument.span.clone(),
-                body: body?,
+                body: body_expr?,
                 parameters: params.clone(),
             }
         };
@@ -1089,9 +1759,13 @@ impl Tables {
             .operations
             .as_ref()
             .map(|operations| operations.uses.as_slice());
+        let start = cache.sites_start as usize;
+        let end = start.checked_add(cache.sites_len as usize)?;
+        let sites = self.effect_sites.get(start..end)?;
         let sites = CallbackEffectSites::new(
             outer,
-            self.effect_sites_for(body),
+            body_expr,
+            sites,
             &self.facts,
             uses,
             graph.joins(),
@@ -1111,77 +1785,6 @@ impl Tables {
             latent,
             sites,
         })
-    }
-
-    fn has_capture(
-        &self,
-        outer: Expr<'_>,
-        body: Expr<'_>,
-        function_span: &Span,
-        graph: &Graph,
-    ) -> bool {
-        let body_span = body.span();
-        outer.arena_expressions().any(|expression| {
-            let span = expression.span();
-            if span.start < body_span.start || span.end > body_span.end {
-                return false;
-            }
-            if !matches!(expression.kind(), Expression::Name(_)) {
-                return false;
-            }
-            let Some(fact) = self
-                .facts
-                .get(expression.index())
-                .and_then(|fact| fact.as_ref())
-            else {
-                return false;
-            };
-            let Some(reference) = fact.reference else {
-                return false;
-            };
-            let Ok(instance) = graph.instance(reference) else {
-                return false;
-            };
-            let Some(binding) = self.binding(instance.binding) else {
-                return false;
-            };
-            if binding.top_level {
-                return false;
-            }
-            !(binding.span.start >= function_span.start && binding.span.end <= function_span.end)
-        })
-    }
-}
-
-fn unwrap_group(mut expression: Expr<'_>) -> Expr<'_> {
-    while let Expression::Group(child) = expression.kind() {
-        expression = child;
-    }
-    expression
-}
-
-fn callback_function(expr: Expr<'_>) -> Option<(Expr<'_>, &[Parameter], Expr<'_>)> {
-    let expression = unwrap_group(expr);
-    match expression.kind() {
-        Expression::Func(params, body) => Some((expression, params, body)),
-        Expression::Let(_, tail) => callback_function(tail),
-        _ => None,
-    }
-}
-
-fn function_parts(definition: Definition<'_>) -> (Option<&[Parameter]>, Option<Expr<'_>>, Span) {
-    if !definition.parameters.is_empty() {
-        (
-            Some(definition.parameters),
-            Some(definition.body),
-            definition.span.clone(),
-        )
-    } else {
-        let function = unwrap_group(definition.body);
-        match function.kind() {
-            Expression::Func(params, body) => (Some(params), Some(body), function.span()),
-            _ => (None, None, definition.span.clone()),
-        }
     }
 }
 

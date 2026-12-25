@@ -91,6 +91,11 @@ impl Graph {
     pub fn joins(&self) -> &[Join] {
         &self.schemes.joins
     }
+
+    #[cfg(test)]
+    pub(crate) fn join_mut(&mut self, index: usize) -> Option<&mut Join> {
+        self.schemes.joins.get_mut(index)
+    }
 }
 
 impl Transaction<'_> {

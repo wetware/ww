@@ -384,6 +384,12 @@ impl<'a> Transaction<'a> {
         &self.graph.constraints[self.equalities..]
     }
 
+    /// Read-only graph access for post-check index construction. Callers must
+    /// not retain this borrow across a mutable transaction operation.
+    pub(crate) fn graph(&self) -> &Graph {
+        self.graph
+    }
+
     /// Check the same obligations as commit, then discard the refinements.
     pub fn probe(self) -> Result<(), Error> {
         self.prepare(|_, _| Ok(())).map(drop)

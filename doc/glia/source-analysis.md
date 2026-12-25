@@ -312,12 +312,12 @@ checked in an ordinary P3 Cell under both planners.
 
 | Planner | Charged work | Fuel lower bound | Pages | Peak requested bytes |
 |---|---:|---:|---:|---:|
-| Full | 92 | 253,629 | 18 | 12,539 |
-| Guarded | 83 | 249,796 | 18 | 12,539 |
+| Full | 92 | 248,636 | 18 | 12,539 |
+| Guarded | 83 | 244,803 | 18 | 12,539 |
 
 The 51-byte `map-literal-mixed` fixture reported `Mismatch` under both
-planners (fuel lower bounds 193,728 and 193,730; 18 pages; peak 10,273).
-The ordinary P3 parser Cell passed 1,177 cases (component 603,815 bytes),
+planners (fuel lower bounds 189,164 and 189,166; 18 pages; peak 10,273).
+The ordinary P3 parser Cell passed 1,177 cases (component 626,803 bytes),
 including four map runs (`source-map` checked and mixed mismatch under both
 planners). Native map fault injection covered 1,172 allocation attempts and
 14,670 work cutoffs across both planners and all five replay policies; 80
@@ -450,10 +450,10 @@ lookup use the existing graph limits and work accounting. Lookup charges
 module checks, candidates visited and compared spelling lengths, including
 misses; failures never refund work. An empty selection allocates nothing.
 On a unit command with all four declarations unused, native checks measured
-546 work units and 42 allocation requests under full planning and 233 units
+547 work units and 42 allocation requests under full planning and 234 units
 and 40 requests under guarded planning; both retained 6,132 requested bytes
 with a peak of 7,828. The pinned post-parse fault sweep under both planners
-and all five replay policies covered 3,284 allocation attempts and 70,924
+and all five replay policies covered 3,764 allocation attempts and 80,564
 work cutoffs; 140 allocation failures truncated optional conflict evidence
 while mandatory evidence and exact-budget retries matched.
 
@@ -516,34 +516,50 @@ their exact checker join occurrence index. Each `prefix` is the earliest
 checker join occurrence whose operand tree covers the preceding direct sites
 through that site, rather than a span-containment choice; this preserves
 condition/arm prefixes, alternative branch accumulation and sequential let
-joins. Indexed access, remaining length, iteration and double-ended iteration
-are allocation-free; foreign expressions, non-collection expressions,
-missing or stale facts, changed joins or mismatched operations return `None`.
-Empty collections retain static sites; pure or absent callbacks have none.
-`MapVersionedProfile` remains unexposed until a frozen map profile is
-approved.
+joins. Indexed access validates exact prefix membership: the prefix join's
+revision source, exact origin span, exact result operand with matching join
+index, and owner body identity with span containment. Indexed access,
+remaining length, iteration and double-ended iteration are allocation-free
+and constant-time; foreign expressions, non-collection expressions, missing
+or stale facts, changed joins, corrupt prefix fields or mismatched operations
+return `None`. Empty collections retain static sites; pure or absent callbacks
+have none. `MapVersionedProfile` remains unexposed until a frozen map profile
+is approved.
 
-The checked IR builder observes every expression once, charges the lookup
-scan and storage, and retains only disjoint outermost collection-call spans.
-Each expression then uses one bounded lookup for rejection at its enclosing
-outer call span; stale, missing and resource failures keep their existing
-precedence.
+The same post-check pass records ordered collection entries plus a sorted
+definition binder-span index and computes capture discovery once by sweeping
+function boundaries and bound name occurrences. No observation call scans
+arena definitions or expressions. Precomputation charges its definition and
+expression scans, sorting, binary searches, group and `let` traversal,
+validation and retained storage. `Analysis::collection` and
+`Checked::collection` use a bounded binary search over the ordered entries
+plus bounded argument and callback work, and validate live facts, joins,
+registrations and named target identities. Many-callback native tests cover
+linear precompute work, exact work-limit cutoffs, deterministic retry after
+every allocation request and corrupt prefix join fields.
 
-The combined ordinary P3 parser Cell passed 1,177 cases (component 603,815
+The checked IR builder observes every expression once, charges the collection
+lookup bound per expression, argument-bounded observation work per call, span
+storage and the outer-span lookup bound, and retains only disjoint outermost
+collection-call spans. Each expression then uses one bounded lookup for
+rejection at its enclosing outer call span; stale, missing and resource
+failures keep their existing precedence.
+
+The combined ordinary P3 parser Cell passed 1,177 cases (component 626,803
 bytes). Its 66 pinned runs cover all 33 probes under both planners: 36
 `checked`, 22 `Mismatch`, six `Conflict` and two `NotCallable`; all used 18
-pages and peaks ranged from 10,130 to 43,661 requested bytes. Representative
+pages and peaks ranged from 10,130 to 43,645 requested bytes. Representative
 pinned Cell measurements:
 
 | Probe | Planner | Work | Fuel lower bound | Pages | Peak bytes |
 |---|---|---:|---:|---:|---:|
-| `map-types` | Full / Guarded | 1,461 / 1,015 | 846,908 / 716,607 | 18 / 18 | 26,964 |
-| `fold-types` | Full / Guarded | 1,503 / 738 | 878,182 / 661,559 | 18 / 18 | 33,910 |
-| `map-independent-types` | Full / Guarded | 2,250 / 1,535 | 1,204,199 / 1,000,841 | 18 / 18 | 43,661 |
-| `map-reject-pure` | Full / Guarded | 1,142 / 954 | 779,084 / 724,638 | 18 / 18 | 25,130 |
+| `map-types` | Full / Guarded | 1,708 / 1,262 | 890,401 / 760,100 | 18 / 18 | 27,204 |
+| `fold-types` | Full / Guarded | 1,696 / 931 | 926,013 / 709,390 | 18 / 18 | 33,910 |
+| `map-independent-types` | Full / Guarded | 2,605 / 1,890 | 1,286,197 / 1,082,839 | 18 / 18 | 43,645 |
+| `map-reject-pure` | Full / Guarded | 1,296 / 1,108 | 794,213 / 739,898 | 18 / 18 | 25,318 |
 
 The former blocked `pipe-short-circuit` row is checked under both planners
-(work 162 / 148, fuel lower bounds 327,680 / 321,782, peak 15,263 / 15,257)
+(work 162 / 148, fuel lower bounds 322,344 / 316,446, peak 15,263 / 15,257)
 and is included in the 66 pinned runs. These cross-build measurements include
 test and grammar layout changes and do not qualify execution, representation
 or production resources.

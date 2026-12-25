@@ -153,6 +153,10 @@ impl<'a> Expr<'a> {
         arena.definition_ids().map(|id| arena.definition(id))
     }
 
+    pub(crate) fn arena_definition(self, index: usize) -> Option<Definition<'a>> {
+        self.arena.definition_at(index)
+    }
+
     /// Inspect one level without allocating or descending into children.
     pub fn kind(self) -> Expression<'a> {
         use Expression::*;

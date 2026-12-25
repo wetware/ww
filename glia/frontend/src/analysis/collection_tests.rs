@@ -1062,3 +1062,349 @@ fn all_checked_bandung_collection_probes_expose_observations() {
     assert!(observed > 0);
     println!("bandung collection observations={observed}");
 }
+
+#[test]
+fn callback_prefix_join_membership_rejects_corrupt_join_fields() {
+    let prelude = format!("{PRELUDE}operation Fixture::truth : i32 -> bool !{{truth}}\n");
+    let source = "let visit x = \
+        if perform Fixture::truth x then \
+            let _ = perform Fixture::call x in x \
+        else \
+            let _ = perform Fixture::mark x in x \
+        let main () = let _ = List::map visit [1] in ()";
+    let build = || run_with(source, &prelude, Planning::Guarded);
+    let baseline = build();
+    let expr = call_expr(&baseline, source, "List::map", 2);
+    let call_span = expr.span();
+    let setup = {
+        let callback = baseline.collection(expr).unwrap().callback.unwrap();
+        let site = callback.sites.get(1).unwrap();
+        let prefix_join = join_index(site.prefix);
+        let effect_join = join_index(site.effect);
+        assert_ne!(prefix_join, effect_join);
+        let other_result = baseline.graph().joins()[effect_join].result;
+        let rank = baseline
+            .tables
+            .effect_sites
+            .iter()
+            .position(|candidate| candidate.expression as usize == site.expression.index())
+            .unwrap();
+        assert_ne!(baseline.tables.effect_sites[rank].prefix_span, site.span);
+        (
+            rank,
+            prefix_join,
+            effect_join as u32,
+            other_result,
+            site.span.clone(),
+            site.expression.index(),
+        )
+    };
+    let (rank, prefix_join, effect_join, other_result, site_span, site_expression) = setup;
+    let check_site = |a: &Analysis<'_>| {
+        let expr = expr_at(a, &call_span);
+        let call = a.collection(expr).unwrap();
+        call.callback.unwrap().sites.get(1).is_some()
+    };
+    assert!(check_site(&baseline));
+
+    let mut wrong_source = build();
+    wrong_source
+        .graph
+        .join_mut(prefix_join)
+        .unwrap()
+        .origin
+        .source += 1;
+    assert!(!check_site(&wrong_source));
+
+    let mut wrong_span = build();
+    wrong_span.graph.join_mut(prefix_join).unwrap().origin.span = site_span;
+    assert!(!check_site(&wrong_span));
+
+    let mut wrong_result = build();
+    wrong_result.graph.join_mut(prefix_join).unwrap().result = other_result;
+    assert!(!check_site(&wrong_result));
+
+    let mut wrong_prefix = build();
+    wrong_prefix.tables.effect_sites[rank].prefix = effect_join;
+    assert!(!check_site(&wrong_prefix));
+
+    let mut wrong_owner = build();
+    let owner = wrong_owner.tables.effect_sites[rank].owner;
+    wrong_owner.tables.effect_sites[rank].owner = owner ^ 1;
+    assert!(!check_site(&wrong_owner));
+    assert_eq!(
+        wrong_owner.tables.effect_sites[rank].expression as usize,
+        site_expression
+    );
+}
+
+fn many_callback_source(count: usize) -> String {
+    let mut source = String::new();
+    for index in 0..count {
+        source.push_str(&format!(
+            "let visit{index} x = let _ = perform Fixture::call x in x "
+        ));
+    }
+    for index in 0..count {
+        source.push_str(&format!(
+            "let make{index} n = let f = func x -> x + n in \
+             let _ = List::map f [1] in () "
+        ));
+    }
+    source.push_str("let main () = ");
+    for index in 0..count {
+        source.push_str(&format!("let _ = List::map visit{index} [1] in "));
+    }
+    for index in 0..count {
+        source.push_str(&format!("let _ = make{index} {index} in "));
+    }
+    source.push_str("()");
+    source
+}
+
+fn collection_signature(a: &Analysis<'_>) -> Vec<(Span, usize, usize, u8, usize)> {
+    let mut calls = Vec::new();
+    for expr in a.file().expressions() {
+        let Expression::Apply(callee, _) = expr.kind() else {
+            continue;
+        };
+        if !matches!(
+            &a.source()[callee.span()],
+            "List::map" | "List::fold" | "Map::get" | "Map::update"
+        ) {
+            continue;
+        }
+        let Some(call) = a.collection(expr) else {
+            continue;
+        };
+        let (target, sites) = match call.callback {
+            Some(callback) => {
+                let code = match callback.target {
+                    CallbackTarget::Literal { .. } => 0,
+                    CallbackTarget::Reference { .. } => 1,
+                    CallbackTarget::Unsupported { reason, .. } => match reason {
+                        CallbackTargetIssue::PartialApplication => 2,
+                        CallbackTargetIssue::Computed => 3,
+                        CallbackTargetIssue::Capture => 4,
+                        CallbackTargetIssue::Other => 5,
+                    },
+                };
+                (code, callback.sites.len())
+            }
+            None => (u8::MAX, 0),
+        };
+        calls.push((
+            call.span,
+            call.arguments.len(),
+            sites,
+            target,
+            call.invocation.is_some() as usize,
+        ));
+    }
+    calls
+}
+
+#[test]
+fn many_callback_precompute_work_is_linear_and_observations_stay_exact() {
+    let declarations = declarations();
+    let check = |count: usize, planner: Planning| {
+        let source = many_callback_source(count);
+        let mut work = LIMIT;
+        let a = analyze_with_pinned(
+            &source,
+            1,
+            Some(Prelude {
+                source: PRELUDE,
+                revision: 9,
+            }),
+            &declarations,
+            &mut work,
+            planner,
+            Retention::Conservative,
+        )
+        .unwrap();
+        let cost = LIMIT - work;
+        let signature = collection_signature(&a);
+        let references = signature.iter().filter(|entry| entry.3 == 1).count();
+        let captures = signature.iter().filter(|entry| entry.3 == 4).count();
+        assert_eq!(signature.len(), count * 2);
+        assert_eq!(references, count);
+        assert_eq!(captures, count);
+        cost
+    };
+    for planner in [Planning::Full, Planning::Guarded] {
+        let small = check(4, planner);
+        let large = check(16, planner);
+        assert!(small > 0);
+        assert!(
+            large <= small.saturating_mul(8),
+            "{planner:?}: small={small} large={large}"
+        );
+        println!("many-callback {planner:?} small={small} large={large}");
+    }
+}
+
+fn analyze_with_fault<'s>(
+    source: &'s str,
+    declarations: &[PinnedDeclaration],
+    planner: Planning,
+    budget: u32,
+    fail: Option<usize>,
+) -> (Result<(Analysis<'s>, u32), Failure>, usize) {
+    let file = parse_file(source).unwrap();
+    let operations = crate::parse_prelude(PRELUDE).unwrap();
+    let mut graph = Graph::default();
+    let mut work = budget;
+    let mut tx = match graph.begin_with_planning(&mut work, planner) {
+        Ok(tx) => tx,
+        Err(error) => return (Err(Failure::Resource(error)), 0),
+    };
+    TRIAL.set(fail.map(|fail| (0, fail)));
+    let mut span = 0..source.len();
+    let built = check::command(
+        &mut tx,
+        &file,
+        source,
+        1,
+        &mut span,
+        check::Declarations {
+            operations: Some((9, operations)),
+            selection: Selection::Pinned(declarations),
+        },
+        Retention::Conservative,
+    );
+    let outcome = match built {
+        Ok((entry, tables)) => {
+            let stats = tx.scheme_stats();
+            match tx.commit() {
+                Ok(()) => Ok((entry, tables, stats)),
+                Err(error) => Err(Failure::Resource(error)),
+            }
+        }
+        Err(problem) => {
+            drop(tx);
+            Err(problem.at(Origin { source: 1, span }))
+        }
+    };
+    let attempts = TRIAL.get().map_or(0, |(count, _)| count);
+    TRIAL.set(None);
+    match outcome {
+        Ok((entry, tables, stats)) => (
+            Ok((
+                Analysis {
+                    source,
+                    revision: 1,
+                    prelude: Some(Prelude {
+                        source: PRELUDE,
+                        revision: 9,
+                    }),
+                    file,
+                    graph,
+                    entry,
+                    tables,
+                    stats,
+                },
+                work,
+            )),
+            attempts,
+        ),
+        Err(error) => (Err(error), attempts),
+    }
+}
+
+#[test]
+fn collection_precompute_exact_work_cutoffs_and_allocation_retry() {
+    let declarations = declarations();
+    let source = many_callback_source(2);
+    for planner in [Planning::Full, Planning::Guarded] {
+        let (baseline, requests) =
+            analyze_with_fault(&source, &declarations, planner, LIMIT, Some(0));
+        let (baseline, baseline_work) = baseline.unwrap();
+        let cost = LIMIT - baseline_work;
+        let signature = collection_signature(&baseline);
+        assert_eq!(signature.len(), 4);
+        assert!(requests > 0);
+
+        let (short, _) = analyze_with_fault(&source, &declarations, planner, cost - 1, None);
+        assert_eq!(short.err(), Some(Failure::Resource(Error::WorkLimit)));
+        let (exact, _) = analyze_with_fault(&source, &declarations, planner, cost, None);
+        let (exact, used) = exact.unwrap();
+        assert_eq!(used, 0);
+        assert_eq!(collection_signature(&exact), signature);
+        for cutoff in 0..cost {
+            let (result, _) = analyze_with_fault(&source, &declarations, planner, cutoff, None);
+            assert_eq!(result.err(), Some(Failure::Resource(Error::WorkLimit)));
+        }
+        let (retry, _) = analyze_with_fault(&source, &declarations, planner, cost, None);
+        let (retry, used) = retry.unwrap();
+        assert_eq!(used, 0);
+        assert_eq!(collection_signature(&retry), signature);
+
+        for fail in 1..=requests {
+            let (result, attempts) =
+                analyze_with_fault(&source, &declarations, planner, LIMIT, Some(fail));
+            assert_eq!(attempts, fail);
+            assert_eq!(result.err(), Some(Failure::Resource(Error::Allocation)));
+            let (retry, _) = analyze_with_fault(&source, &declarations, planner, cost, None);
+            let (retry, used) = retry.unwrap();
+            assert_eq!(used, 0);
+            assert_eq!(collection_signature(&retry), signature);
+        }
+        println!("collection precompute {planner:?} cost={cost} requests={requests}");
+    }
+}
+
+#[test]
+fn many_callback_ir_observation_charges_scan_and_retries_deterministically() {
+    let declarations = declarations();
+    let source = many_callback_source(4);
+    for planner in [Planning::Full, Planning::Guarded] {
+        let mut analysis_work = LIMIT;
+        let a = analyze_with_pinned(
+            &source,
+            1,
+            Some(Prelude {
+                source: PRELUDE,
+                revision: 9,
+            }),
+            &declarations,
+            &mut analysis_work,
+            planner,
+            Retention::Conservative,
+        )
+        .unwrap();
+        let mut full = u32::MAX;
+        TRIAL.set(Some((0, 0)));
+        let expected = ir::Program::build(&a, &mut full).err();
+        let (requests, _) = TRIAL.take().unwrap();
+        let Some(ir::Failure::Unsupported(expected)) = expected else {
+            panic!("expected unsupported collection call");
+        };
+        let cost = u32::MAX - full;
+        assert!(requests > 0);
+        let mut short = cost - 1;
+        assert_eq!(
+            ir::Program::build(&a, &mut short).err(),
+            Some(ir::Failure::WorkLimit)
+        );
+        let mut exact = cost;
+        assert_eq!(
+            ir::Program::build(&a, &mut exact).err(),
+            Some(ir::Failure::Unsupported(expected.clone()))
+        );
+        assert_eq!(exact, 0);
+        for fail in 1..=requests {
+            let mut work = cost;
+            TRIAL.set(Some((0, fail)));
+            let result = ir::Program::build(&a, &mut work).err();
+            TRIAL.set(None);
+            assert_eq!(result, Some(ir::Failure::Allocation));
+            let mut retry = cost;
+            assert_eq!(
+                ir::Program::build(&a, &mut retry).err(),
+                Some(ir::Failure::Unsupported(expected.clone()))
+            );
+            assert_eq!(retry, 0);
+        }
+    }
+}

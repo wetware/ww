@@ -243,13 +243,53 @@ pub struct Fact {
 
 /// One precomputed direct callback-body effect site, grouped by owner body
 /// expression and ordered by checker join occurrence index.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct EffectSite {
     pub(super) owner: u32,
     pub(super) expression: u32,
     pub(super) join: u32,
     pub(super) operation: u32,
     pub(super) prefix: u32,
+    pub(super) prefix_span: Span,
+    pub(super) prefix_result: Option<JoinOperand>,
+}
+
+/// One precomputed collection observation entry. The lookup table maps a
+/// source expression index to this entry without rescanning arena tables.
+#[derive(Clone, Copy)]
+pub(super) struct CollectionEntry {
+    pub(super) expression: u32,
+    pub(super) kind: PinnedKind,
+    pub(super) callback: Option<CallbackCache>,
+}
+
+/// Precomputed callback target, capture and site-range metadata for one
+/// recognized collection call. Observation validates live facts and joins.
+#[derive(Clone, Copy)]
+pub(super) struct CallbackCache {
+    pub(super) issue: Option<collection::CallbackTargetIssue>,
+    pub(super) named: Option<NamedCallbackCache>,
+    pub(super) body: Option<u32>,
+    pub(super) syntax: SyntaxCache,
+    pub(super) formals: Option<Parameters>,
+    pub(super) capture: bool,
+    pub(super) sites_start: u32,
+    pub(super) sites_len: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NamedCallbackCache {
+    pub(super) instance: InstanceId,
+    pub(super) binding: BindingId,
+    pub(super) declaration: BindingId,
+}
+
+/// Where callback parameter syntax lives. Both variants are O(1) arena reads.
+#[derive(Clone, Copy)]
+pub(super) enum SyntaxCache {
+    None,
+    Func(u32),
+    Definition(u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -296,14 +336,15 @@ struct Tables {
     patterns: Vec<Option<PatternFact>>,
     parameters: Vec<ParameterFact>,
     stages: Vec<Application>,
-    // Ordered cumulative joins for flat infix chains and list literals.
+    // Ordered cumulative joins for flat infix chains, list literals and map
+    // literal values. Subranges are reserved before descending into children.
     join_indices: Vec<u32>,
-    // Ordered cumulative joins for map literal values.
-    map_joins: Vec<u32>,
     // One index into Application stages per forward stage, grouped by expression.
     pipes: Vec<u32>,
     // Direct callback-body effect sites when pinned declarations are selected.
     effect_sites: Vec<EffectSite>,
+    // Recognized collection calls ordered by source expression index.
+    collection_entries: Vec<CollectionEntry>,
 }
 
 impl Tables {
@@ -321,7 +362,7 @@ impl Tables {
         let indices = if count <= 1 {
             &[][..]
         } else {
-            self.map_joins.get(start..start + count - 1)?
+            self.join_indices.get(start..start + count - 1)?
         };
         Some(MapItems {
             entries,
@@ -543,6 +584,15 @@ impl<'s> Analysis<'s> {
     pub fn short_circuit<'a>(&'a self, expr: Expr<'a>) -> Option<ShortCircuitSteps<'a>> {
         self.tables
             .short_circuit(expr, self.fact(expr)?, self.graph.joins())
+    }
+
+    /// Logarithmic search bound for the ordered collection entry table.
+    pub(crate) fn collection_lookup_bits(&self) -> usize {
+        if self.tables.collection_entries.is_empty() {
+            0
+        } else {
+            usize::BITS as usize - self.tables.collection_entries.len().leading_zeros() as usize
+        }
     }
 
     /// Checked pinned collection call observation with exact argument and

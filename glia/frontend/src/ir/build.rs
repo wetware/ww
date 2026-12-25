@@ -60,6 +60,11 @@ impl<'a> Program<'a> {
         // spans; guarded expressions then use logarithmic lookup instead of
         // rescanning the arena or re-observing collection calls.
         let collection_spans = collection_call_spans(analysis, work)?;
+        if !collection_spans.is_empty() {
+            let lookup_bits =
+                usize::BITS as usize - collection_spans.len().leading_zeros() as usize;
+            charge(work, expressions.len().saturating_mul(lookup_bits))?;
+        }
 
         let mut definitions = reserve(bindings)?;
         let mut nodes = reserve(expressions.len())?;
@@ -425,10 +430,15 @@ impl<'a> Program<'a> {
 fn collection_call_spans(analysis: &Analysis<'_>, work: &mut u32) -> Result<Vec<Span>, Failure> {
     let expressions = analysis.file().expressions();
     charge(work, expressions.len())?;
+    let collection_bits = analysis.collection_lookup_bits();
+    if collection_bits > 0 {
+        charge(work, expressions.len().saturating_mul(collection_bits))?;
+    }
     let mut spans = Vec::new();
     for candidate in expressions {
         if let Some(call) = analysis.collection(candidate) {
-            charge(work, 1)?;
+            // Indexed observation work is bounded by the call's arity.
+            charge(work, 1 + call.arguments.len())?;
             spans.try_reserve(1).map_err(|_| Failure::Allocation)?;
             spans.push(call.span);
         }

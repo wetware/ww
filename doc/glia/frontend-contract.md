@@ -205,9 +205,12 @@ contract are in [source analysis](source-analysis.md#pinned-collection-declarati
 `Analysis::collection` and `Checked::collection` expose partial and saturated
 pinned collection calls with exact argument/invocation joins, callback
 schemas targeting `Literal`, `Reference` and `Unsupported`, and compact
-indexed static effect sites with exact checker join prefixes; recognized
-collection applications are rejected by checked IR at their outer call span
-before callee or children after one charged call-span lookup.
+indexed static effect sites with exact checker join prefixes validated for
+source, span, result and owner identity. Callback target, definition and
+capture metadata are precomputed once and charged; collection observation
+uses a bounded lookup over ordered entries. Recognized collection
+applications are rejected by checked IR at their outer call span before
+callee or children after one charged call-span lookup.
 
 ## Operand order (#866)
 
