@@ -7,15 +7,15 @@ use glia_frontend::analysis::session::{Rejected, Session};
 use glia_frontend::types::BindingId;
 use glia_frontend::{parse_file, parse_phrase, Expression, Phrase};
 use glia_library::{
-    Dependency, Module, ResolveError, ResolvedGraph, Snapshot, SnapshotError, SnapshotIdentity,
-    SourceFile, SourceSite,
+    Dependency, Digest, DigestAlgorithm, Module, ResolveError, ResolvedGraph, Snapshot,
+    SnapshotError, SnapshotIdentity, SourceFile, SourceSite,
 };
 
 fn file(path: &str, source: &str) -> SourceFile {
-    use sha2::{Digest, Sha256};
+    use sha2::{Digest as _, Sha256};
     SourceFile::new(
         path,
-        Sha256::digest(source.as_bytes()).into(),
+        Digest::sha256(Sha256::digest(source.as_bytes()).into()),
         source.as_bytes().to_vec(),
     )
 }
@@ -155,7 +155,7 @@ fn resolve(snapshot: &Snapshot) -> ResolvedGraph<'_> {
 struct Observation {
     module: glia_library::ModuleIdentity,
     path: String,
-    digest: [u8; 32],
+    digest: Digest,
     binder: String,
     span: glia_frontend::Span,
     declaration: glia_frontend::Span,
@@ -233,6 +233,57 @@ fn compiler_and_shell_resolve_identical_graphs_and_declarations() {
     let leaf = first.source("Leaf", "lib/leaf.glia").unwrap();
     assert_eq!(leaf.bytes, b"let value = Prelude::identity 1\n");
     assert_eq!(leaf.identity, a.identity());
+    assert_eq!(leaf.digest.spec(), DigestAlgorithm::Sha256V1);
+    assert_eq!(leaf.digest.version(), 1);
+}
+
+#[test]
+fn parsed_source_distinct_dependency_sites_are_sorted_and_duplicates_rejected() {
+    let snapshot = Snapshot::new(
+        SnapshotIdentity {
+            root: "root-sites".into(),
+            descriptor: "descriptor-sites".into(),
+            inventory: "inventory-sites".into(),
+            profile: "synthetic-v1".into(),
+        },
+        "Prelude",
+        vec![
+            (
+                "Consumer".into(),
+                vec![file(
+                    "lib/consumer.glia",
+                    "let a = Leaf::value\nlet b = Leaf::value\n",
+                )],
+            ),
+            (
+                "Leaf".into(),
+                vec![file("lib/leaf.glia", "let value = 1\n")],
+            ),
+            (
+                "Prelude".into(),
+                vec![file("lib/prelude.glia", "let identity x = x\n")],
+            ),
+        ],
+    )
+    .unwrap();
+    let dependencies: Vec<_> = snapshot.modules().flat_map(scan).collect();
+    assert_eq!(dependencies.len(), 2);
+    let graph = snapshot.resolve("synthetic-v1", &dependencies).unwrap();
+    let sites: Vec<_> = graph
+        .dependencies()
+        .map(|dependency| dependency.site.clone().unwrap())
+        .collect();
+    assert_eq!(sites.len(), 2);
+    assert_eq!(sites[0], SourceSite::new("lib/consumer.glia", 8..19));
+    assert_eq!(sites[1], SourceSite::new("lib/consumer.glia", 28..39));
+    let mut reversed = dependencies.clone();
+    reversed.reverse();
+    assert_eq!(snapshot.resolve("synthetic-v1", &reversed).unwrap(), graph);
+    let duplicate = dependencies[0].clone();
+    let error = snapshot
+        .resolve("synthetic-v1", &[duplicate.clone(), duplicate])
+        .unwrap_err();
+    assert!(matches!(error, ResolveError::DuplicateDependency { .. }));
 }
 
 #[test]
@@ -436,7 +487,7 @@ fn duplicate_identity_and_signed_source_controls_are_rejected() {
 struct CacheKey {
     snapshot: SnapshotIdentity,
     prelude: String,
-    sources: Vec<(String, String, [u8; 32], usize)>,
+    sources: Vec<(String, String, Digest, usize)>,
 }
 
 fn cache_key(graph: &ResolvedGraph<'_>) -> CacheKey {
