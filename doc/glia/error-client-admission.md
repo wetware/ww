@@ -54,11 +54,14 @@ process lifecycle, authorization or dispatch state.
     `Warning: The compiler process may still be running; cleanup could not be confirmed.`
   - Transport loss: `Error: Lost connection while starting the compiler.`
     followed by the same warning.
-  - Overloaded / unimplemented / other RPC class: fixed plain phrases
-    (`The compiler is busy.`, `The installed compiler does not support source
-    compilation.`, `An unexpected error occurred while starting the
-    compiler.`) followed by the same
-    warning.
+  - Overloaded / unimplemented / unexpected local RPC class: fixed plain
+    phrases (`The compiler is busy.`, `The installed compiler does not support
+    source compilation.`, `An unexpected error occurred while starting the
+    compiler.`) followed by the same warning.
+- Pre-send failures (for example absent grant, invalid input or pre-send
+  cancellation) keep `NotDispatched` and emit no uncertainty warning. A
+  successful compilation emits no uncertainty warning and still requires
+  `cleanup Confirmed` and exit 0.
 - Once a `Process` is obtained, internal stage is `driver`. Successful
   compilation still requires `cleanup Confirmed` and exit 0; confirmed failure
   retains its exit code and diagnostics.

@@ -267,8 +267,57 @@ fn failure_status_uses_plain_warning_for_unconfirmed_lifecycle_and_keeps_absent_
         ..report(Ok(Artifact(consumed)))
     };
     let error = absent.accepted().err().expect("expected error");
+    let rendered = format!("{error:#}");
     assert_eq!(
-        format!("{error:#}"),
+        rendered,
         "compilation failed before driver (exit unknown, cleanup NotDispatched): session lacks installed source grant"
+    );
+    assert!(!rendered.contains("Warning:"), "{rendered}");
+}
+
+#[tokio::test]
+async fn warnings_are_absent_for_pre_send_failures_and_successful_compilation() {
+    let consumed = Arc::new(AtomicUsize::new(0));
+    for (reason, expected) in [
+        (
+            "session lacks installed source grant",
+            "compilation failed before driver (exit unknown, cleanup NotDispatched): session lacks installed source grant",
+        ),
+        (
+            "compilation interrupted",
+            "compilation failed before driver (exit unknown, cleanup NotDispatched): compilation interrupted",
+        ),
+    ] {
+        let pre_send = Report {
+            result: Err(anyhow::anyhow!(reason)),
+            stage: BEFORE_DRIVER,
+            exit: None,
+            cleanup: Cleanup::NotDispatched,
+            ..report(Ok(Artifact(consumed.clone())))
+        };
+        let rendered = format!("{:#}", pre_send.accepted().err().expect("expected error"));
+        assert_eq!(rendered, expected);
+        assert!(!rendered.contains("Warning:"), "{rendered}");
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("out");
+    let stdout = tempfile::NamedTempFile::new().unwrap();
+    let stderr = tempfile::NamedTempFile::new().unwrap();
+    let success = report(Ok(Artifact(consumed.clone())));
+    finish(
+        &args(&["hello.glia", "-o", path.to_str().unwrap()]),
+        success,
+        stdout.as_file(),
+        stderr.as_file(),
+        std::pin::pin!(pending()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), [0, 255, 1]);
+    assert!(fs::read(stdout.path()).unwrap().is_empty());
+    assert!(
+        fs::read(stderr.path()).unwrap().is_empty(),
+        "successful compilation emitted stderr including warnings"
     );
 }
