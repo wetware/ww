@@ -165,7 +165,7 @@ Stock PID0 does not open a membership.
 [`InterfaceManager`](../src/host/interfaces.rs) accepts injected observations
 on one executor `LocalSet`. The [platform observer](interface-observation.md)
 can drive it explicitly. Stock discovery remains inactive.
-Use one manager per epoch. Keep the `Observer` handle for the lifetime of
+Run one manager at a time per epoch. Keep the `Observer` handle for the lifetime of
 the subscription. Subscribe before starting a scan. Drain pending changes
 before submitting a complete snapshot. A concurrent change, a newer scan
 or a superseded observer makes the earlier result stale.
@@ -188,6 +188,41 @@ targets admitted connections. Poll `next_exit` alongside observations and
 rescan after a worker exits. The manager charges starting and retiring
 workers against the same limit until joined. Dropping the manager requests
 cancellation. Await `shutdown` for deterministic cleanup.
+
+### Discovery interface snapshots
+
+The Host owns an [`InterfaceView`](../crates/rpc/src/topic/datagram/view.rs)
+on the same LocalSet as its Datagram owners. Its `Interfaces` capability
+authorizes access to current and future grants. The intended path passes
+the capability through PID0's root `Membrane` extras. PID0 delegates it to
+one supervised discovery Cell through the child's bootstrap extras.
+The [P3 fixture](../tests/fixtures/topic/interfaces.md) exercises this path.
+Stock PID0 does not launch discovery.
+
+Publish a ready Datagram owner with a native `CandidateSink` server scoped
+to the same generation. The view checks the Datagram epoch channel and
+guards both grants. The Host remains responsible for matching the sink.
+On discontinuity, call `withdraw` before asynchronous teardown. Use `clear`
+on observation failure. Replacing an entry revokes its grants in the same
+turn. Other entries keep their references and subscriptions. Dropping
+the view disconnects watchers and revokes remaining grants. The Host still
+owns worker shutdown. Epoch retirement invalidates reads and grants.
+
+The sink proxy rechecks the grant at dispatch. Retirement wakes suspended
+submissions and drops their futures. Retained grants hold a weak reference
+to the sink. The native server must tolerate cancellation, enforce its own
+admission budgets and commit without yielding. Revocation cannot retract a
+hint already admitted.
+
+Call `watch(0)` for a complete inventory, then pass the last revision to
+wait for a change. Reconcile by generation within that view. Intervening
+changes may coalesce. A custom PID0 can filter entries. Forwarding Host
+revisions discloses the timing and count of hidden updates. An independent
+counter and local generation keys can avoid that disclosure.
+
+The view retains only the current inventory up to a configurable limit
+and one pending call across aliases. The fixture uses two entries.
+These provisional bounds exclude caller-held replies and transport buffers.
 
 ### Publication
 
@@ -773,7 +808,7 @@ Schema definitions live in `capnp/`:
 - **`auth.capnp`** — Terminal, Signer, Identity, Authority policy constructor
 - **`routing.capnp`** — independent Kademlia provider `Finder` and `Announcer`
 - **`http.capnp`** — HttpClient
-- **`discovery.capnp`** — SocketAddress, Datagram, CandidateSink
+- **`discovery.capnp`** — SocketAddress, Datagram, CandidateSink, Interface, Interfaces
 - **`topic.capnp`** — Topic, Publisher, Subscriber, Consumer, Subscription, Payload
 
 Epoch lifecycle state is host-owned in `authority::Epoch`

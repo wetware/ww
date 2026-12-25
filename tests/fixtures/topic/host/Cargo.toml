@@ -10,9 +10,6 @@ publish = false
 name = "fanout"
 path = "fanout.rs"
 
-[build-dependencies]
-capnpc = "0.25.3"
-
 [dev-dependencies]
 authority = { package = "wetware-authority", path = "../../../../crates/authority" }
 cache = { package = "ww-cache", path = "../../../../crates/cache" }

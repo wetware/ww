@@ -17,11 +17,6 @@ pub mod lifecycle_capnp {
     include!(concat!(env!("OUT_DIR"), "/lifecycle_capnp.rs"));
 }
 
-#[cfg(target_arch = "wasm32")]
-mod interfaces_capnp {
-    include!(concat!(env!("OUT_DIR"), "/interfaces_capnp.rs"));
-}
-
 pub mod confinement;
 
 use capnp::capability::{FromClientHook, FromTypelessPipeline};

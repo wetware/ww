@@ -374,12 +374,16 @@ async fn discovery_bindings_share_method_keys_and_datagram_layout() -> capnp::Re
         0xf1ca_5a62_13a1_824c,
         0xdaef_941c_acaf_24c9,
         0x9036_4404_6d2a_e01c,
+        0xf432_0f69_7ef5_b254,
+        0xc8af_fed2_ac09_7d5a,
     ];
     assert_eq!(
         [
             host::socket_address::Reader::TYPE_ID,
             host::datagram::Reader::TYPE_ID,
-            host::candidate_sink::Client::TYPE_ID
+            host::candidate_sink::Client::TYPE_ID,
+            host::interface::Reader::TYPE_ID,
+            host::interfaces::Client::TYPE_ID,
         ],
         ids
     );
@@ -387,10 +391,15 @@ async fn discovery_bindings_share_method_keys_and_datagram_layout() -> capnp::Re
         [
             cell::socket_address::Reader::TYPE_ID,
             cell::datagram::Reader::TYPE_ID,
-            cell::candidate_sink::Client::TYPE_ID
+            cell::candidate_sink::Client::TYPE_ID,
+            cell::interface::Reader::TYPE_ID,
+            cell::interfaces::Client::TYPE_ID,
         ],
         ids
     );
+    let watch = capture(host::interfaces::Client::watch_request);
+    assert_eq!(watch, capture(cell::interfaces::Client::watch_request));
+    assert_eq!(watch, MethodKey::new(host::interfaces::Client::TYPE_ID, 0));
     let submit = capture(host::candidate_sink::Client::submit_request);
     assert_eq!(
         submit,
