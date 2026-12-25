@@ -234,6 +234,14 @@ impl Graph {
         self.find(ty, work).map(|(root, node)| (root, node.shape))
     }
 
+    /// True only for a proved fixed-empty row. Used when indexing static
+    /// callback effect sites so pure construction joins are omitted.
+    pub(crate) fn row_is_empty(&self, id: Row) -> bool {
+        self.row(id)
+            .ok()
+            .is_some_and(|row| row.constant() == Some(0))
+    }
+
     /// Read-only shape lookup for checker observations. Makes no allocation and
     /// charges no work. Corrupt or stale handles return None.
     pub(crate) fn shape(&self, ty: Ty) -> Option<Shape> {

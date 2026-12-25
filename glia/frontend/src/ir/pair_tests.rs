@@ -25,7 +25,7 @@ fn measure(src: &str, planner: Planning, label: &str, pairs: usize) {
     assert_eq!(requests, 2);
     assert_eq!(
         before - work,
-        (ir.nodes.len() + a.bindings().len() + 2 * pairs) as u32
+        (ir.nodes.len() + a.bindings().len() + 2 * pairs + a.file().expression_count()) as u32
     );
     let nodes = ir.nodes.len();
     drop(ir);

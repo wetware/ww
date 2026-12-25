@@ -241,6 +241,17 @@ pub struct Fact {
     effect: JoinOperand,
 }
 
+/// One precomputed direct callback-body effect site, grouped by owner body
+/// expression and ordered by checker join occurrence index.
+#[derive(Clone, Copy)]
+pub(super) struct EffectSite {
+    pub(super) owner: u32,
+    pub(super) expression: u32,
+    pub(super) join: u32,
+    pub(super) operation: u32,
+    pub(super) prefix: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Detail {
     Ordinary,
@@ -291,6 +302,8 @@ struct Tables {
     map_joins: Vec<u32>,
     // One index into Application stages per forward stage, grouped by expression.
     pipes: Vec<u32>,
+    // Direct callback-body effect sites when pinned declarations are selected.
+    effect_sites: Vec<EffectSite>,
 }
 
 impl Tables {

@@ -168,8 +168,14 @@ pub(super) fn command(
         checker.define(def, checker.top, None)?;
         checker.drain()?;
     }
+    let entry = checker.entry.ok_or(Problem::Entry)?;
+    if let Some(anchor) = file.expressions().next() {
+        checker
+            .tables
+            .finish_collection_sites(checker.tx, anchor, revision)?;
+    }
     *checker.span = source.len()..source.len();
-    Ok((checker.entry.ok_or(Problem::Entry)?, checker.tables))
+    Ok((entry, checker.tables))
 }
 
 fn start<'a, 'f, 'g>(
@@ -255,6 +261,13 @@ pub(super) fn phrase(
         )?,
     }
     checker.drain()?;
+    let anchor = match parsed.root() {
+        crate::Phrase::Expression(expr) => expr,
+        crate::Phrase::Definition(def) => def.body,
+    };
+    checker
+        .tables
+        .finish_collection_sites(checker.tx, anchor, revision)?;
     Ok(checker.tables)
 }
 

@@ -1,10 +1,12 @@
 //! Read checked pinned collection applications, ordered arguments, exact
 //! invocation joins, callback schemas and static callback effect sites.
 use super::{
-    Application, BindingKind, Detail, Fact, OperationUse, ParameterFact, Pinned, PinnedKind, Tables,
+    Application, BindingKind, Detail, EffectSite, Fact, OperationUse, ParameterFact, Pinned,
+    PinnedKind, Tables,
 };
 use crate::types::{
-    BindingId, Graph, InstanceId, Join, JoinOperand, JoinSource, Judgment, Origin, Row, Shape, Ty,
+    BindingId, Error, Graph, InstanceId, Join, JoinOperand, JoinSource, Judgment, Origin, Row,
+    Shape, Transaction, Ty,
 };
 use crate::{Definition, Expr, Expression, Parameter, Span};
 
@@ -356,228 +358,116 @@ pub enum CallbackTarget<'a> {
         body: Expr<'a>,
         parameters: CallbackParameters<'a>,
     },
-    Named {
+    Reference {
         expression: Expr<'a>,
-        span: Span,
         instance: InstanceId,
         binding: BindingId,
         declaration: BindingId,
         origin: &'a Origin,
+        formals: Option<&'a [ParameterFact]>,
         body: Option<Expr<'a>>,
         parameters: CallbackParameters<'a>,
     },
-    Unsupported(CallbackTargetIssue),
+    Unsupported {
+        expression: Expr<'a>,
+        reason: CallbackTargetIssue,
+    },
 }
 
-/// One static operation occurrence inside the callback latent body.
+/// One static callback-body effect occurrence. `operation` is present only
+/// for direct source `Perform` occurrences; helper calls and compound
+/// effect-bearing expressions retain None.
 pub struct CallbackEffectSite<'a> {
     pub expression: Expr<'a>,
     pub span: Span,
-    /// Exact operation-effect occurrence (`OperationUse.effect`).
+    /// Exact expression-effect occurrence and its ordered join.
     pub effect: JoinOperand,
-    /// The join record at this operation occurrence.
     pub join: &'a Join,
-    /// The exact operation occurrence.
-    pub operation: &'a OperationUse,
-    /// Exact body effect occurrence covering static occurrences through this
-    /// site in checker join order.
+    pub operation: Option<&'a OperationUse>,
+    /// Exact cumulative checker join occurrence through this site.
     pub prefix: JoinOperand,
 }
 
-/// Allocation-free ordered view of static callback body operation sites.
+/// Allocation-free indexed view of static callback-body effect occurrences,
+/// backed by a compact checker-built site index.
 #[derive(Clone)]
 pub struct CallbackEffectSites<'a> {
     outer: Expr<'a>,
-    body: Option<Expr<'a>>,
+    sites: &'a [EffectSite],
     facts: &'a [Option<Fact>],
     uses: Option<&'a [OperationUse]>,
     joins: &'a [Join],
     revision: u32,
-    count: usize,
     remaining: std::ops::Range<usize>,
 }
 
 impl<'a> CallbackEffectSites<'a> {
     fn new(
         outer: Expr<'a>,
-        body: Option<Expr<'a>>,
+        sites: &'a [EffectSite],
         facts: &'a [Option<Fact>],
         uses: Option<&'a [OperationUse]>,
         joins: &'a [Join],
         revision: u32,
     ) -> Self {
-        let mut sites = Self {
+        Self {
             outer,
-            body,
+            sites,
             facts,
             uses,
             joins,
             revision,
-            count: 0,
-            remaining: 0..0,
-        };
-        sites.count = sites.count_sites();
-        sites.remaining = 0..sites.count;
-        sites
+            remaining: 0..sites.len(),
+        }
     }
 
-    fn hidden_in_nested_function(&self, body: Span, span: &Span) -> bool {
-        self.outer.arena_expressions().any(|candidate| {
-            if !matches!(candidate.kind(), Expression::Func(..)) {
-                return false;
-            }
-            let candidate = candidate.span();
-            candidate.start >= body.start
-                && candidate.end <= body.end
-                && candidate.start <= span.start
-                && candidate.end >= span.end
-        })
-    }
-
-    fn valid_site(
-        &self,
-        use_index: usize,
-        operation: &OperationUse,
-    ) -> Option<(Expr<'a>, &'a Join)> {
-        let body = self.body?.span();
-        if operation.span.start < body.start || operation.span.end > body.end {
-            return None;
-        }
-        if self.hidden_in_nested_function(body.clone(), &operation.span) {
-            return None;
-        }
-        let expression = self.outer.arena_expressions().find(|expression| {
-            if expression.span() != operation.span {
-                return false;
-            }
-            self.facts
-                .get(expression.index())
-                .and_then(|fact| fact.as_ref())
-                .is_some_and(
-                    |fact| matches!(fact.detail, Detail::Perform(index) if index == use_index),
-                )
-        })?;
+    /// Constant-time indexed access, independent of iteration.
+    pub fn get(&self, index: usize) -> Option<CallbackEffectSite<'a>> {
+        let site = self.sites.get(index)?;
+        let expression = self.outer.arena_expr(site.expression as usize)?;
         let fact = self.facts.get(expression.index())?.as_ref()?;
-        if fact.effect != operation.effect || fact.judgment != operation.result {
-            return None;
-        }
-        let JoinSource::Join { index, .. } = operation.effect.source() else {
+        let join = self.joins.get(site.join as usize)?;
+        let JoinSource::Join {
+            index: join_index, ..
+        } = fact.effect.source()
+        else {
             return None;
         };
-        let join = self.joins.get(index as usize)?;
-        if join.result != operation.effect
+        if join_index != site.join
+            || join.result != fact.effect
             || join.origin.source != self.revision
-            || join.origin.span != operation.span
+            || join.origin.span != expression.span()
             || join.result.row() != fact.judgment.evaluation
         {
             return None;
         }
-        Some((expression, join))
-    }
-
-    fn nth_valid(&self, wanted: usize) -> Option<(usize, &'a OperationUse, Expr<'a>, &'a Join)> {
-        let uses = self.uses?;
-        let mut found = 0;
-        for (use_index, operation) in uses.iter().enumerate() {
-            let Some((expression, join)) = self.valid_site(use_index, operation) else {
-                continue;
-            };
-            if found == wanted {
-                return Some((use_index, operation, expression, join));
+        let operation = match (site.operation, &fact.detail) {
+            (u32::MAX, Detail::Perform(_)) => return None,
+            (u32::MAX, _) => None,
+            (use_index, Detail::Perform(actual)) if use_index as usize == *actual => {
+                let operation = self.uses?.get(*actual)?;
+                if operation.span != expression.span()
+                    || operation.effect != fact.effect
+                    || operation.result != fact.judgment
+                    || operation.result.evaluation != join.result.row()
+                {
+                    return None;
+                }
+                Some(operation)
             }
-            found += 1;
-        }
-        None
-    }
-
-    fn count_sites(&self) -> usize {
-        let Some(uses) = self.uses else {
-            return 0;
+            _ => return None,
         };
-        let mut count = 0;
-        for (use_index, operation) in uses.iter().enumerate() {
-            if self.valid_site(use_index, operation).is_some() {
-                count += 1;
-            }
-        }
-        count
-    }
-
-    fn prefix_for(&self, index: usize) -> Option<JoinOperand> {
-        let body = self.body?;
-        let body_span = body.span();
-        let mut best_without_later: Option<(usize, Span, JoinOperand)> = None;
-        let mut best_any: Option<(usize, Span, JoinOperand)> = None;
-        for candidate in self.outer.arena_expressions() {
-            let span = candidate.span();
-            if span.start < body_span.start || span.end > body_span.end {
-                continue;
-            }
-            if matches!(candidate.kind(), Expression::Func(..)) {
-                continue;
-            }
-            let mut contains = true;
-            for site in 0..=index {
-                let Some((_, _, expression, _)) = self.nth_valid(site) else {
-                    contains = false;
-                    break;
-                };
-                let site_span = expression.span();
-                if span.start > site_span.start || span.end < site_span.end {
-                    contains = false;
-                    break;
-                }
-            }
-            if !contains {
-                continue;
-            }
-            let Some(fact) = self.facts.get(candidate.index()).and_then(|f| f.as_ref()) else {
-                continue;
-            };
-            let mut later = false;
-            for site in index + 1..self.count {
-                let Some((_, _, expression, _)) = self.nth_valid(site) else {
-                    continue;
-                };
-                let site_span = expression.span();
-                if span.start <= site_span.start && span.end >= site_span.end {
-                    later = true;
-                    break;
-                }
-            }
-            let length = span.end - span.start;
-            if !later
-                && best_without_later
-                    .as_ref()
-                    .is_none_or(|(best_len, _, _)| length < *best_len)
-            {
-                best_without_later = Some((length, span.clone(), fact.effect));
-            }
-            if best_any
-                .as_ref()
-                .is_none_or(|(best_len, _, _)| length < *best_len)
-            {
-                best_any = Some((length, span, fact.effect));
-            }
-        }
-        best_without_later.or(best_any).map(|(_, _, effect)| effect)
-    }
-
-    /// Constant-time bounds check; site materialization scans the retained
-    /// operation list and arena without allocation.
-    pub fn get(&self, index: usize) -> Option<CallbackEffectSite<'a>> {
-        if index >= self.count {
+        let prefix_join = self.joins.get(site.prefix as usize)?;
+        if prefix_join.origin.source != self.revision {
             return None;
         }
-        let (_, operation, expression, join) = self.nth_valid(index)?;
-        let prefix = self.prefix_for(index)?;
         Some(CallbackEffectSite {
             expression,
-            span: operation.span.clone(),
-            effect: operation.effect,
+            span: expression.span(),
+            effect: fact.effect,
             join,
             operation,
-            prefix,
+            prefix: prefix_join.result,
         })
     }
 }
@@ -641,6 +531,267 @@ pub struct CollectionCall<'a> {
 }
 
 impl Tables {
+    /// Precompute the compact direct callback-body effect-site index once
+    /// after checking, charging scanning, sorting, validation and storage work.
+    pub(super) fn finish_collection_sites(
+        &mut self,
+        tx: &mut Transaction<'_>,
+        anchor: Expr<'_>,
+        revision: u32,
+    ) -> Result<(), Error> {
+        if self.pinned.is_empty() {
+            return Ok(());
+        }
+        self.finish_pinned_collection_sites(tx, anchor, revision)
+    }
+
+    #[inline(never)]
+    fn finish_pinned_collection_sites(
+        &mut self,
+        tx: &mut Transaction<'_>,
+        anchor: Expr<'_>,
+        revision: u32,
+    ) -> Result<(), Error> {
+        #[derive(Clone, Copy)]
+        struct Sweep {
+            start: usize,
+            end: usize,
+            boundary: bool,
+            value: u32,
+        }
+
+        let expression_count = anchor.arena_expressions().len();
+        let definition_count = anchor.arena_definitions().len();
+        tx.charge(expression_count)?;
+        for expression in anchor.arena_expressions() {
+            let expression_index = expression.index();
+            let Some(fact) = self
+                .facts
+                .get(expression_index)
+                .and_then(|fact| fact.as_ref())
+            else {
+                continue;
+            };
+            let JoinSource::Join { index, .. } = fact.effect.source() else {
+                continue;
+            };
+            let span = expression.span();
+            let (row, valid) = {
+                let Some(join) = tx.joins().get(index as usize) else {
+                    continue;
+                };
+                (
+                    join.result.row(),
+                    join.result == fact.effect
+                        && join.origin.source == revision
+                        && join.origin.span == span
+                        && join.result.row() == fact.judgment.evaluation,
+                )
+            };
+            if !valid || tx.row_is_empty(row) {
+                continue;
+            }
+            let operation = match fact.detail {
+                Detail::Perform(use_index) => {
+                    let Some(operation) = self
+                        .operations
+                        .as_ref()
+                        .and_then(|operations| operations.uses.get(use_index))
+                    else {
+                        continue;
+                    };
+                    if operation.span != span
+                        || operation.effect != fact.effect
+                        || operation.result != fact.judgment
+                    {
+                        continue;
+                    }
+                    use_index as u32
+                }
+                _ => u32::MAX,
+            };
+            self.effect_sites
+                .try_reserve(1)
+                .map_err(|_| Error::Allocation)?;
+            self.effect_sites.push(EffectSite {
+                owner: u32::MAX,
+                expression: expression_index as u32,
+                join: index,
+                operation,
+                prefix: u32::MAX,
+            });
+        }
+        if self.effect_sites.is_empty() {
+            return Ok(());
+        }
+        tx.charge(expression_count.saturating_add(definition_count))?;
+        let mut sweep = Vec::new();
+        for definition in anchor.arena_definitions() {
+            if !definition.parameters.is_empty() {
+                let span = definition.body.span();
+                sweep.try_reserve(1).map_err(|_| Error::Allocation)?;
+                sweep.push(Sweep {
+                    start: span.start,
+                    end: span.end,
+                    boundary: true,
+                    value: definition.body.index() as u32,
+                });
+            }
+        }
+        for expression in anchor.arena_expressions() {
+            if let Expression::Func(_, body) = expression.kind() {
+                let span = body.span();
+                sweep.try_reserve(1).map_err(|_| Error::Allocation)?;
+                sweep.push(Sweep {
+                    start: span.start,
+                    end: span.end,
+                    boundary: true,
+                    value: body.index() as u32,
+                });
+            }
+        }
+        for (site_index, site) in self.effect_sites.iter().enumerate() {
+            let expression = anchor
+                .arena_expr(site.expression as usize)
+                .ok_or(Error::InvalidHandle)?;
+            let span = expression.span();
+            sweep.try_reserve(1).map_err(|_| Error::Allocation)?;
+            sweep.push(Sweep {
+                start: span.start,
+                end: span.end,
+                boundary: false,
+                value: site_index as u32,
+            });
+        }
+        if !sweep.is_empty() {
+            let bits = usize::BITS as usize - sweep.len().leading_zeros() as usize;
+            tx.charge(sweep.len().saturating_mul(bits.saturating_add(2)))?;
+            sweep.sort_unstable_by(|a, b| {
+                a.start
+                    .cmp(&b.start)
+                    .then_with(|| b.end.cmp(&a.end))
+                    .then_with(|| b.boundary.cmp(&a.boundary))
+            });
+            let mut active: Vec<(usize, u32)> = Vec::new();
+            for entry in sweep {
+                while active.last().is_some_and(|&(end, _)| end <= entry.start) {
+                    active.pop();
+                }
+                if entry.boundary {
+                    active.try_reserve(1).map_err(|_| Error::Allocation)?;
+                    active.push((entry.end, entry.value));
+                } else if let Some(&(_, owner)) = active.last() {
+                    self.effect_sites[entry.value as usize].owner = owner;
+                }
+            }
+        }
+        self.effect_sites.retain(|site| site.owner != u32::MAX);
+        let count = self.effect_sites.len();
+        tx.charge(count)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let bits = usize::BITS as usize - count.leading_zeros() as usize;
+        tx.charge(count.saturating_mul(bits.saturating_add(2)))?;
+        self.effect_sites
+            .sort_unstable_by_key(|site| (site.owner, site.join));
+        let join_count = tx.joins().len();
+        tx.charge(count.saturating_add(join_count.saturating_mul(2)))?;
+        let mut join_site = Vec::new();
+        join_site
+            .try_reserve_exact(join_count)
+            .map_err(|_| Error::Allocation)?;
+        join_site.resize(join_count, u32::MAX);
+        for (rank, site) in self.effect_sites.iter().enumerate() {
+            let slot = join_site
+                .get_mut(site.join as usize)
+                .ok_or(Error::InvalidHandle)?;
+            if *slot != u32::MAX {
+                return Err(Error::InvalidHandle);
+            }
+            *slot = rank as u32;
+        }
+        let mut ranges = Vec::new();
+        ranges
+            .try_reserve_exact(join_count)
+            .map_err(|_| Error::Allocation)?;
+        ranges.resize(join_count, (u32::MAX, u32::MAX));
+        {
+            let joins = tx.joins();
+            for (index, join) in joins.iter().enumerate() {
+                let mut lo = u32::MAX;
+                let mut hi = 0u32;
+                let own = join_site[index];
+                if own != u32::MAX {
+                    lo = own;
+                    hi = own;
+                }
+                for operand in [join.left, join.right] {
+                    if let JoinSource::Join { index: child, .. } = operand.source() {
+                        let Some(&(clo, chi)) = ranges.get(child as usize) else {
+                            continue;
+                        };
+                        if clo != u32::MAX {
+                            lo = lo.min(clo);
+                            hi = hi.max(chi);
+                        }
+                    }
+                }
+                ranges[index] = (lo, hi);
+            }
+        }
+        for (join_index, (lo, hi)) in ranges.iter().copied().enumerate() {
+            if lo == u32::MAX {
+                continue;
+            }
+            let owner = self
+                .effect_sites
+                .get(lo as usize)
+                .ok_or(Error::InvalidHandle)?
+                .owner;
+            let group_start = self.effect_sites.partition_point(|site| site.owner < owner);
+            let group_end = group_start
+                + self.effect_sites[group_start..].partition_point(|site| site.owner == owner);
+            if lo != group_start as u32 || hi >= group_end as u32 {
+                continue;
+            }
+            if self
+                .effect_sites
+                .get(hi as usize)
+                .is_none_or(|site| site.owner != owner)
+            {
+                continue;
+            }
+            tx.charge(1)?;
+            let assigned = self.effect_sites[group_start..group_end]
+                .partition_point(|site| site.prefix != u32::MAX);
+            let first = group_start + assigned;
+            if first > hi as usize {
+                continue;
+            }
+            for site_index in first..=hi as usize {
+                self.effect_sites[site_index].prefix = join_index as u32;
+            }
+        }
+        for site in &self.effect_sites {
+            if site.prefix == u32::MAX {
+                return Err(Error::InvalidHandle);
+            }
+        }
+        Ok(())
+    }
+
+    fn effect_sites_for<'a>(&'a self, body: Option<Expr<'a>>) -> &'a [EffectSite] {
+        let Some(body) = body else {
+            return &[];
+        };
+        let owner = body.index() as u32;
+        let start = self.effect_sites.partition_point(|site| site.owner < owner);
+        let rest = &self.effect_sites[start..];
+        let len = rest.partition_point(|site| site.owner == owner);
+        &rest[..len]
+    }
+
     pub(super) fn collection<'a>(
         &'a self,
         expr: Expr<'a>,
@@ -650,6 +801,9 @@ impl Tables {
         let Expression::Apply(callee, args) = expr.kind() else {
             return None;
         };
+        if self.pinned.is_empty() {
+            return None;
+        }
         let parent = self.facts.get(expr.index())?.as_ref()?;
         if parent.judgment.evaluation != parent.effect.row() {
             return None;
@@ -840,7 +994,6 @@ impl Tables {
                 }
                 named = Some((
                     argument.expression,
-                    argument.span.clone(),
                     instance.id,
                     binding,
                     declaration,
@@ -886,28 +1039,37 @@ impl Tables {
             params.get(index)?;
         }
         let target = if let Some(issue) = issue {
-            CallbackTarget::Unsupported(if capture {
-                CallbackTargetIssue::Capture
-            } else {
-                issue
-            })
-        } else if let Some((expr, span, instance, binding, declaration, origin)) = named {
+            CallbackTarget::Unsupported {
+                expression: argument.expression,
+                reason: if capture {
+                    CallbackTargetIssue::Capture
+                } else {
+                    issue
+                },
+            }
+        } else if let Some((expression, instance, binding, declaration, origin)) = named {
             if capture {
-                CallbackTarget::Unsupported(CallbackTargetIssue::Capture)
+                CallbackTarget::Unsupported {
+                    expression: argument.expression,
+                    reason: CallbackTargetIssue::Capture,
+                }
             } else {
-                CallbackTarget::Named {
-                    expression: expr,
-                    span,
+                CallbackTarget::Reference {
+                    expression,
                     instance,
                     binding,
                     declaration,
                     origin,
+                    formals,
                     body,
                     parameters: params.clone(),
                 }
             }
         } else if capture {
-            CallbackTarget::Unsupported(CallbackTargetIssue::Capture)
+            CallbackTarget::Unsupported {
+                expression: argument.expression,
+                reason: CallbackTargetIssue::Capture,
+            }
         } else {
             CallbackTarget::Literal {
                 expression: argument.expression,
@@ -927,8 +1089,14 @@ impl Tables {
             .operations
             .as_ref()
             .map(|operations| operations.uses.as_slice());
-        let sites =
-            CallbackEffectSites::new(outer, body, &self.facts, uses, graph.joins(), revision);
+        let sites = CallbackEffectSites::new(
+            outer,
+            self.effect_sites_for(body),
+            &self.facts,
+            uses,
+            graph.joins(),
+            revision,
+        );
         Some(CallbackSchema {
             kind,
             order,

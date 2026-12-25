@@ -144,6 +144,14 @@ impl<'a> Expr<'a> {
         })
     }
 
+    pub(crate) fn arena_expr(self, index: usize) -> Option<Expr<'a>> {
+        self.arena.expressions.get(index)?;
+        Some(Expr {
+            arena: self.arena,
+            id: ExprId(index),
+        })
+    }
+
     pub(crate) fn arena_definitions(
         self,
     ) -> impl ExactSizeIterator<Item = Definition<'a>> + DoubleEndedIterator + 'a {

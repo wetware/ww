@@ -204,8 +204,10 @@ module imports or runtime authority. Their schemes and observation
 contract are in [source analysis](source-analysis.md#pinned-collection-declarations).
 `Analysis::collection` and `Checked::collection` expose partial and saturated
 pinned collection calls with exact argument/invocation joins, callback
-schemas/targets and static effect sites; recognized collection applications
-are rejected by checked IR at their outer call span before callee or children.
+schemas targeting `Literal`, `Reference` and `Unsupported`, and compact
+indexed static effect sites with exact checker join prefixes; recognized
+collection applications are rejected by checked IR at their outer call span
+before callee or children after one charged call-span lookup.
 
 ## Operand order (#866)
 

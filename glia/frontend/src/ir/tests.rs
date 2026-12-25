@@ -405,7 +405,7 @@ fn every_work_cutoff_and_failed_reservation_leave_the_analysis_reusable() {
     for source in [UNIT, IDENTITY, MERGED] {
         for planner in PLANNERS {
             let analysis = analyze_with_planning(source, 1, &mut 4096, planner).unwrap();
-            let cost = (analysis.bindings().len() + analysis.file().expression_count()) as u32;
+            let cost = (analysis.bindings().len() + 2 * analysis.file().expression_count()) as u32;
             for mut work in 0..cost {
                 assert_eq!(
                     Program::build(&analysis, &mut work).err(),

@@ -179,7 +179,7 @@ fn inspect(source: &str, planner: Planning, exact_cost: bool) -> (u32, Vec<Strin
     if exact_cost {
         assert_eq!(
             before - work,
-            (a.bindings().len() + a.file().expression_count()) as u32 + extra
+            (a.bindings().len() + 2 * a.file().expression_count()) as u32 + extra
         );
     }
     observed.push(format!(

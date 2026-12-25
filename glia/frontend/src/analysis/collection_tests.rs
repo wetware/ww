@@ -48,6 +48,30 @@ fn run<'a>(source: &'a str, planner: Planning) -> Analysis<'a> {
     .unwrap()
 }
 
+fn run_with<'a>(source: &'a str, prelude: &'a str, planner: Planning) -> Analysis<'a> {
+    let mut work = LIMIT;
+    analyze_with_pinned(
+        source,
+        1,
+        Some(Prelude {
+            source: prelude,
+            revision: 9,
+        }),
+        &declarations(),
+        &mut work,
+        planner,
+        Retention::Conservative,
+    )
+    .unwrap()
+}
+
+fn join_index(operand: JoinOperand) -> usize {
+    let JoinSource::Join { index, .. } = operand.source() else {
+        panic!("expected a join occurrence")
+    };
+    index as usize
+}
+
 fn call_expr<'a>(a: &'a Analysis<'a>, source: &str, callee: &str, arity: usize) -> Expr<'a> {
     a.file()
         .expressions()
@@ -224,7 +248,7 @@ fn collection_arguments_and_invocation_join_chain_are_exact() {
         );
         assert_eq!(callback.result.evaluation, callback.latent);
 
-        assert_eq!(callback.sites.len(), 1);
+        assert_eq!(callback.sites.len(), 2);
         assert!(callback.sites.get(usize::MAX).is_none());
         let site = callback.sites.get(0).unwrap();
         let perform = a
@@ -239,7 +263,7 @@ fn collection_arguments_and_invocation_join_chain_are_exact() {
         assert_eq!(site.span, perform.span());
         assert_eq!(site.effect, a.effect(perform).unwrap());
         assert_eq!(
-            site.operation as *const OperationUse,
+            site.operation.unwrap() as *const OperationUse,
             a.performed(perform).unwrap() as *const OperationUse
         );
         assert_eq!(site.prefix, site.effect);
@@ -247,15 +271,16 @@ fn collection_arguments_and_invocation_join_chain_are_exact() {
             panic!()
         };
         assert!(std::ptr::eq(site.join, &a.graph().joins()[index as usize]));
+        let second = callback.sites.get(1).unwrap();
+        assert_eq!(second.span, body.span());
+        assert!(second.operation.is_none());
+        assert_eq!(second.prefix, a.effect(body).unwrap());
         let mut sites = callback.sites.clone();
         assert_eq!(sites.next().unwrap().expression.index(), perform.index());
-        assert_eq!(sites.len(), 0);
+        assert_eq!(sites.len(), 1);
         let mut sites = callback.sites.clone();
-        assert_eq!(
-            sites.next_back().unwrap().expression.index(),
-            perform.index()
-        );
-        assert_eq!(sites.len(), 0);
+        assert_eq!(sites.next_back().unwrap().span, body.span());
+        assert_eq!(sites.len(), 1);
         assert!(matches!(
             ir::Program::build(&a, &mut 10000),
             Err(ir::Failure::Unsupported(origin)) if origin.span == expr.span()
@@ -324,15 +349,17 @@ fn partial_calls_map_get_and_map_update_callback_boundaries_are_exact() {
             call.arguments.get(1).unwrap().prefix
         );
         match callback.target {
-            CallbackTarget::Named {
+            CallbackTarget::Reference {
                 instance,
                 binding,
                 declaration,
                 origin,
+                formals,
                 body,
                 parameters,
                 ..
             } => {
+                assert!(formals.is_some());
                 let instance = a.graph().instance(instance).unwrap();
                 assert_eq!(instance.binding, binding);
                 assert_eq!(declaration, binding);
@@ -358,8 +385,11 @@ fn partial_calls_map_get_and_map_update_callback_boundaries_are_exact() {
         let invocation = call.invocation.unwrap();
         let callback = call.callback.unwrap();
         assert_eq!(invocation.latent_effect.row(), callback.latent);
-        assert_eq!(callback.sites.len(), 1);
-        assert!(&saturated[callback.sites.get(0).unwrap().span].contains("Fixture::call"));
+        assert_eq!(callback.sites.len(), 2);
+        let site = callback.sites.get(0).unwrap();
+        assert!(&saturated[site.span].contains("Fixture::call"));
+        assert!(site.operation.is_some());
+        assert!(callback.sites.get(1).unwrap().operation.is_none());
     }
 }
 
@@ -380,7 +410,7 @@ fn stop_fold_named_target_parameters_and_static_sites_are_exact() {
         assert_eq!(invocation.latent_effect.row(), callback.latent);
         assert_eq!(callback.result.evaluation, callback.latent);
         let body = match callback.target {
-            CallbackTarget::Named {
+            CallbackTarget::Reference {
                 body, parameters, ..
             } => {
                 assert_eq!(parameters.len(), 2);
@@ -400,7 +430,7 @@ fn stop_fold_named_target_parameters_and_static_sites_are_exact() {
             }
             _ => panic!(),
         };
-        assert_eq!(callback.sites.len(), 2);
+        assert_eq!(callback.sites.len(), 4);
         let first = callback.sites.get(0).unwrap();
         let second = callback.sites.get(1).unwrap();
         assert!(&source[first.span.clone()].contains("Fixture::step"));
@@ -430,13 +460,21 @@ fn stop_fold_named_target_parameters_and_static_sites_are_exact() {
             second.join,
             &a.graph().joins()[second_join as usize]
         ));
-        assert_eq!(first.operation.span, first.span);
-        assert_eq!(second.operation.span, second.span);
+        assert_eq!(first.operation.unwrap().span, first.span);
+        assert_eq!(second.operation.unwrap().span, second.span);
+        let inner_let = callback.sites.get(2).unwrap();
+        let outer_let = callback.sites.get(3).unwrap();
+        assert!(inner_let.operation.is_none());
+        assert!(outer_let.operation.is_none());
+        assert_eq!(outer_let.span, body.span());
+        assert_eq!(outer_let.prefix, a.effect(body).unwrap());
         let mut sites = callback.sites.clone();
         let collected: Vec<_> = sites.by_ref().collect();
-        assert_eq!(collected.len(), 2);
+        assert_eq!(collected.len(), 4);
         assert_eq!(sites.len(), 0);
         let mut sites = callback.sites.clone();
+        assert_eq!(sites.next_back().unwrap().span, outer_let.span);
+        assert_eq!(sites.next_back().unwrap().span, inner_let.span);
         assert_eq!(sites.next_back().unwrap().span, second.span);
         assert_eq!(sites.next_back().unwrap().span, first.span);
         assert!(sites.next_back().is_none());
@@ -450,8 +488,11 @@ fn empty_and_pure_callbacks_retain_static_sites_and_unsupported_targets_keep_evi
         let a = run(empty, planner);
         let expr = call_expr(&a, empty, "List::map", 2);
         let callback = a.collection(expr).unwrap().callback.unwrap();
-        assert_eq!(callback.sites.len(), 1);
-        assert!(&empty[callback.sites.get(0).unwrap().span].contains("Fixture::call"));
+        assert_eq!(callback.sites.len(), 2);
+        let site = callback.sites.get(0).unwrap();
+        assert!(&empty[site.span].contains("Fixture::call"));
+        assert!(site.operation.is_some());
+        assert!(callback.sites.get(1).unwrap().operation.is_none());
 
         let pure = "let main () = let _ = List::map (func x -> x) [] in ()";
         let a = run(pure, planner);
@@ -480,11 +521,16 @@ fn empty_and_pure_callbacks_retain_static_sites_and_unsupported_targets_keep_evi
         let a = run(args, planner);
         let expr = call_expr(&a, args, "List::fold", 3);
         let call = a.collection(expr).unwrap();
+        let first_argument = call.arguments.get(0).unwrap();
         let callback = call.callback.unwrap();
-        assert!(matches!(
-            callback.target,
-            CallbackTarget::Unsupported(CallbackTargetIssue::Computed)
-        ));
+        match &callback.target {
+            CallbackTarget::Unsupported { expression, reason } => {
+                assert_eq!(*reason, CallbackTargetIssue::Computed);
+                assert_eq!(expression.index(), first_argument.expression.index());
+                assert_eq!(expression.span(), first_argument.span);
+            }
+            _ => panic!(),
+        }
         assert_eq!(
             callback.construction.effect,
             call.arguments.get(0).unwrap().effect
@@ -493,17 +539,18 @@ fn empty_and_pure_callbacks_retain_static_sites_and_unsupported_targets_keep_evi
             callback.construction.prefix,
             call.arguments.get(0).unwrap().prefix
         );
-        assert_eq!(callback.sites.len(), 1);
+        assert_eq!(callback.sites.len(), 2);
         let site = callback.sites.get(0).unwrap();
         assert!(&args[site.span.clone()].contains("Fixture::call"));
         assert_eq!(
-            a.operation(site.operation.declaration)
+            a.operation(site.operation.unwrap().declaration)
                 .unwrap()
                 .name
                 .member
                 .value,
             "call"
         );
+        assert!(callback.sites.get(1).unwrap().operation.is_none());
         assert_eq!(callback.result.evaluation, callback.latent);
         assert_eq!(
             call.invocation.unwrap().latent_effect.row(),
@@ -517,7 +564,10 @@ fn empty_and_pure_callbacks_retain_static_sites_and_unsupported_targets_keep_evi
         let callback = a.collection(expr).unwrap().callback.unwrap();
         assert!(matches!(
             callback.target,
-            CallbackTarget::Unsupported(CallbackTargetIssue::PartialApplication)
+            CallbackTarget::Unsupported {
+                reason: CallbackTargetIssue::PartialApplication,
+                ..
+            }
         ));
 
         let computed = "let main () = let _ = List::map \
@@ -527,7 +577,10 @@ fn empty_and_pure_callbacks_retain_static_sites_and_unsupported_targets_keep_evi
         let callback = a.collection(expr).unwrap().callback.unwrap();
         assert!(matches!(
             callback.target,
-            CallbackTarget::Unsupported(CallbackTargetIssue::Computed)
+            CallbackTarget::Unsupported {
+                reason: CallbackTargetIssue::Computed,
+                ..
+            }
         ));
         assert_eq!(callback.parameters.len(), 1);
         assert_eq!(
@@ -545,7 +598,10 @@ fn empty_and_pure_callbacks_retain_static_sites_and_unsupported_targets_keep_evi
         let callback = a.collection(expr).unwrap().callback.unwrap();
         assert!(matches!(
             callback.target,
-            CallbackTarget::Unsupported(CallbackTargetIssue::Capture)
+            CallbackTarget::Unsupported {
+                reason: CallbackTargetIssue::Capture,
+                ..
+            }
         ));
         assert_eq!(callback.parameters.len(), 1);
         assert!(callback.parameters.get(0).unwrap().formal.is_some());
@@ -624,11 +680,51 @@ fn collection_ir_uses_outer_call_span_and_preserves_missing_fact_errors() {
                     span: expr.span(),
                 }))
             );
-            let cost = (a.bindings().len() + a.file().expression_count()) as u32;
+            let mut full = u32::MAX;
+            assert!(matches!(
+                ir::Program::build(&a, &mut full),
+                Err(ir::Failure::Unsupported(_))
+            ));
+            let cost = u32::MAX - full;
+            let mut work = cost;
             assert_eq!(
-                ir::Program::build(&a, &mut (cost - 1)).err(),
-                Some(ir::Failure::WorkLimit)
+                ir::Program::build(&a, &mut work).err(),
+                Some(ir::Failure::Unsupported(Origin {
+                    source: 1,
+                    span: expr.span(),
+                }))
             );
+            assert_eq!(work, 0);
+            for cutoff in 0..cost {
+                let mut work = cutoff;
+                assert_eq!(
+                    ir::Program::build(&a, &mut work).err(),
+                    Some(ir::Failure::WorkLimit)
+                );
+                assert_eq!(work, 0);
+            }
+            let mut work = cost;
+            TRIAL.set(Some((0, 0)));
+            let _ = ir::Program::build(&a, &mut work);
+            let (requests, _) = TRIAL.take().unwrap();
+            assert!(requests > 0);
+            for fail in 1..=requests {
+                let mut work = cost;
+                TRIAL.set(Some((0, fail)));
+                let result = ir::Program::build(&a, &mut work).err();
+                let (attempts, _) = TRIAL.take().unwrap();
+                assert_eq!(attempts, fail);
+                assert_eq!(result, Some(ir::Failure::Allocation));
+                let mut retry = cost;
+                assert_eq!(
+                    ir::Program::build(&a, &mut retry).err(),
+                    Some(ir::Failure::Unsupported(Origin {
+                        source: 1,
+                        span: expr.span(),
+                    }))
+                );
+                assert_eq!(retry, 0);
+            }
         }
 
         let nested = "let main () = let _ = List::map \
@@ -674,6 +770,255 @@ fn collection_ir_uses_outer_call_span_and_preserves_missing_fact_errors() {
             Err(ir::Failure::InconsistentAnalysis(_))
         ));
         assert!(stale.collection(expr_at(&stale, &span)).is_none());
+    }
+}
+
+#[test]
+fn callback_helper_calls_and_compound_effect_occurrences_are_exact() {
+    for planner in [Planning::Full, Planning::Guarded] {
+        let named = "let helper x = let _ = perform Fixture::call x in x \
+            let visit x = helper x \
+            let main () = let _ = List::map visit [1] in ()";
+        let a = run(named, planner);
+        let expr = call_expr(&a, named, "List::map", 2);
+        let callback = a.collection(expr).unwrap().callback.unwrap();
+        let body = match &callback.target {
+            CallbackTarget::Reference {
+                expression,
+                formals,
+                body,
+                ..
+            } => {
+                assert_eq!(&named[expression.span()], "visit");
+                assert_eq!(formals.unwrap().len(), 1);
+                body.unwrap()
+            }
+            _ => panic!(),
+        };
+        assert_eq!(&named[body.span()], "helper x");
+        assert_eq!(callback.sites.len(), 1);
+        let site = callback.sites.get(0).unwrap();
+        assert_eq!(site.expression.index(), body.index());
+        assert_eq!(site.span, body.span());
+        assert!(site.operation.is_none());
+        assert_eq!(site.effect, a.effect(body).unwrap());
+        assert_eq!(site.prefix, site.effect);
+        assert_eq!(site.join.origin.span, body.span());
+        assert_eq!(join_index(site.effect), join_index(site.prefix));
+        assert!(!named[site.span.clone()].contains("Fixture::call"));
+
+        let literal = "let helper x = let _ = perform Fixture::call x in x \
+            let main () = let _ = List::map (func x -> helper x) [1] in ()";
+        let a = run(literal, planner);
+        let expr = call_expr(&a, literal, "List::map", 2);
+        let callback = a.collection(expr).unwrap().callback.unwrap();
+        let body = match callback.target {
+            CallbackTarget::Literal { body, .. } => body,
+            _ => panic!(),
+        };
+        assert_eq!(&literal[body.span()], "helper x");
+        assert_eq!(callback.sites.len(), 1);
+        let site = callback.sites.get(0).unwrap();
+        assert_eq!(site.expression.index(), body.index());
+        assert!(site.operation.is_none());
+        assert_eq!(site.prefix, a.effect(body).unwrap());
+    }
+}
+
+#[test]
+fn callback_sites_exclude_local_function_bodies_and_cover_pipelines() {
+    for planner in [Planning::Full, Planning::Guarded] {
+        let local = "let main () = let _ = List::map (func x -> \
+            let helper y = let _ = perform Fixture::call y in y in \
+            helper x) [1] in ()";
+        let a = run(local, planner);
+        let expr = call_expr(&a, local, "List::map", 2);
+        let callback = a.collection(expr).unwrap().callback.unwrap();
+        let body = match callback.target {
+            CallbackTarget::Literal { body, .. } => body,
+            _ => panic!(),
+        };
+        assert_eq!(callback.sites.len(), 2);
+        let sites: Vec<_> = callback.sites.clone().collect();
+        assert!(sites.iter().all(|site| site.operation.is_none()));
+        let inner_perform = a
+            .file()
+            .expressions()
+            .find(|expression| matches!(expression.kind(), Expression::Perform(..)))
+            .unwrap();
+        assert!(sites
+            .iter()
+            .all(|site| site.expression.index() != inner_perform.index()));
+        assert_eq!(&local[sites[0].span.clone()], "helper x");
+        assert_eq!(sites[1].span, body.span());
+        assert_eq!(sites[1].effect, a.effect(body).unwrap());
+
+        let pipe = "let helper x = let _ = perform Fixture::call x in x \
+            let visit x = x | helper \
+            let main () = let _ = List::map visit [1] in ()";
+        let a = run(pipe, planner);
+        let expr = call_expr(&a, pipe, "List::map", 2);
+        let callback = a.collection(expr).unwrap().callback.unwrap();
+        let body = match &callback.target {
+            CallbackTarget::Reference { body, .. } => body.unwrap(),
+            _ => panic!(),
+        };
+        assert_eq!(callback.sites.len(), 1);
+        let site = callback.sites.get(0).unwrap();
+        assert_eq!(site.span, body.span());
+        assert_eq!(site.effect, a.effect(body).unwrap());
+        assert_eq!(site.prefix, site.effect);
+        assert!(site.operation.is_none());
+        assert!(!pipe[site.span].contains("Fixture::call"));
+    }
+}
+
+#[test]
+fn callback_nonlinear_site_prefixes_follow_exact_checker_join_order() {
+    let prelude = format!("{PRELUDE}operation Fixture::truth : i32 -> bool !{{truth}}\n");
+    for planner in [Planning::Full, Planning::Guarded] {
+        let conditional = "let visit x = \
+            if perform Fixture::truth x then \
+                let _ = perform Fixture::call x in x \
+            else \
+                let _ = perform Fixture::mark x in x \
+            let main () = let _ = List::map visit [1] in ()";
+        let a = run_with(conditional, &prelude, planner);
+        let expr = call_expr(&a, conditional, "List::map", 2);
+        let callback = a.collection(expr).unwrap().callback.unwrap();
+        let body = match &callback.target {
+            CallbackTarget::Reference { body, .. } => body.unwrap(),
+            _ => panic!(),
+        };
+        let Expression::If(condition, yes, no) = body.kind() else {
+            panic!()
+        };
+        assert_eq!(callback.sites.len(), 6);
+        let sites: Vec<_> = callback.sites.clone().collect();
+        for (index, expected) in [
+            (0, "Fixture::truth"),
+            (1, "Fixture::call"),
+            (3, "Fixture::mark"),
+        ] {
+            assert!(sites[index].operation.is_some());
+            assert!(conditional[sites[index].span.clone()].contains(expected));
+        }
+        for index in [2, 4, 5] {
+            assert!(sites[index].operation.is_none());
+        }
+        assert_eq!(sites[0].span, condition.span());
+        assert_eq!(sites[0].effect, a.effect(condition).unwrap());
+        assert_eq!(sites[0].prefix, sites[0].effect);
+        assert_eq!(sites[2].span, yes.span());
+        assert_eq!(sites[4].span, no.span());
+        assert_eq!(sites[5].span, body.span());
+
+        let if_effect = a.effect(body).unwrap();
+        let outer = &a.graph().joins()[join_index(if_effect)];
+        let prefix = outer.left;
+        let prefix_index = join_index(prefix);
+        assert!(prefix_index < join_index(if_effect));
+        assert_eq!(prefix.row(), outer.left.row());
+        assert_eq!(outer.right, a.effect(no).unwrap());
+        assert_eq!(sites[1].prefix, prefix);
+        assert_eq!(sites[2].prefix, prefix);
+        assert_ne!(prefix, if_effect);
+        assert_eq!(sites[3].prefix, if_effect);
+        assert_eq!(sites[4].prefix, if_effect);
+        assert_eq!(sites[5].prefix, if_effect);
+        assert_eq!(sites[5].effect, if_effect);
+        assert!(std::ptr::eq(sites[5].join, outer));
+        let joins: Vec<_> = sites.iter().map(|site| join_index(site.effect)).collect();
+        assert!(joins.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let short_circuit = "let visit x = \
+            let _ = (perform Fixture::truth x) || \
+                    (perform Fixture::truth (x + 1)) in \
+            x \
+            let main () = let _ = List::map visit [1] in ()";
+        let a = run_with(short_circuit, &prelude, planner);
+        let expr = call_expr(&a, short_circuit, "List::map", 2);
+        let callback = a.collection(expr).unwrap().callback.unwrap();
+        let body = match &callback.target {
+            CallbackTarget::Reference { body, .. } => body.unwrap(),
+            _ => panic!(),
+        };
+        assert_eq!(callback.sites.len(), 4);
+        let sites: Vec<_> = callback.sites.clone().collect();
+        assert!(sites[0].operation.is_some());
+        assert!(sites[1].operation.is_some());
+        assert!(sites[2].operation.is_none());
+        assert!(sites[3].operation.is_none());
+        let short = a
+            .file()
+            .expressions()
+            .find(|expr| matches!(expr.kind(), Expression::ShortCircuit(..)))
+            .unwrap();
+        let short_effect = a.effect(short).unwrap();
+        assert_eq!(sites[0].prefix, sites[0].effect);
+        assert_eq!(sites[1].prefix, short_effect);
+        assert_eq!(sites[2].effect, short_effect);
+        assert_eq!(sites[2].prefix, short_effect);
+        assert_eq!(sites[3].prefix, a.effect(body).unwrap());
+        assert_ne!(sites[3].prefix, short_effect);
+        assert_eq!(sites[3].span, body.span());
+        assert_eq!(sites[3].effect, a.effect(body).unwrap());
+    }
+}
+
+#[test]
+fn callback_sites_are_indexed_and_allocation_free_for_long_bodies() {
+    const N: usize = 128;
+    let mut body = String::from("1");
+    for _ in 0..N {
+        body = format!("let _ = perform Fixture::call 1 in {body}");
+    }
+    let source = format!("let main () = let _ = List::map (func x -> {body}) [1] in ()");
+    for planner in [Planning::Full, Planning::Guarded] {
+        let a = run(&source, planner);
+        let expr = call_expr(&a, &source, "List::map", 2);
+        let body_expr = match a.collection(expr).unwrap().callback.unwrap().target {
+            CallbackTarget::Literal { body, .. } => body,
+            _ => panic!(),
+        };
+        TRIAL.set(Some((0, 0)));
+        let callback = a.collection(expr).unwrap().callback.unwrap();
+        let sites = callback.sites.clone();
+        assert_eq!(sites.len(), N * 2);
+        let mid = N;
+        let middle = sites.get(mid).unwrap();
+        let last = sites.get(N * 2 - 1).unwrap();
+        assert_eq!(last.span, body_expr.span());
+        assert_eq!(last.prefix, a.effect(body_expr).unwrap());
+        assert!(middle.expression.index() < a.file().expression_count());
+        let mut count = 0usize;
+        let mut operations = 0usize;
+        for site in callback.sites.clone() {
+            count += 1;
+            operations += usize::from(site.operation.is_some());
+        }
+        assert_eq!(count, N * 2);
+        assert_eq!(operations, N);
+        assert_eq!(TRIAL.take().unwrap().0, 0);
+        assert!(matches!(
+            ir::Program::build(&a, &mut (1 << 20)),
+            Err(ir::Failure::Unsupported(origin)) if origin.span == expr.span()
+        ));
+
+        let mut stale = run(&source, planner);
+        let (call_span, site_index) = {
+            let expr = call_expr(&stale, &source, "List::map", 2);
+            let callback = stale.collection(expr).unwrap().callback.unwrap();
+            (
+                expr.span(),
+                callback.sites.get(N).unwrap().expression.index(),
+            )
+        };
+        stale.tables.facts[site_index] = None;
+        let call = stale.collection(expr_at(&stale, &call_span)).unwrap();
+        let callback = call.callback.unwrap();
+        assert!(callback.sites.get(N).is_none());
+        assert!(callback.sites.get(0).is_some());
     }
 }
 
