@@ -56,6 +56,40 @@ private ownership receipt. It creates `~/.ww/identity` only for a fresh
 installation. Existing valid identity remains unchanged; malformed identity or
 missing identity in a recorded installation causes refusal.
 
+The R3 preview bootstrap offers optional OS PATH setup when you run the
+installer in an eligible foreground terminal. Before asking
+`Add Wetware to your shell PATH? [Y/n]`, it shows the exact startup file and
+the proposed addition. Press Enter or type `y`/`yes` as a completed line to
+accept. Type `n`/`no` to decline. Explicit refusal leaves files untouched;
+unterminated or partial input, EOF, interruption, timeout and invalid responses
+never authorize modification. The prompt closes after 15 seconds without
+accepting.
+
+The installer uses `~/.zshrc` for `/bin/zsh` when `ZDOTDIR` is unset,
+and `~/.bashrc` for `/bin/bash` on Linux. Missing startup files are created
+privately (mode `0600`). Existing files are appended only when they are eligible
+regular files owned by the user; their contents, ownership, permissions and
+inode are preserved. Unsafe files are left untouched. Bash login shells use
+`~/.bashrc` only if their login configuration sources it. Other shell
+configurations and declined or unsupported setups receive manual instructions.
+
+To skip the R3 prompt, set `WW_CONFIGURE_PATH=0` on the receiving side
+of the pipeline (`| WW_CONFIGURE_PATH=0 sh`). `WW_CONFIGURE_PATH=1` remains
+accepted. CI and noninteractive sessions never modify shell profiles. This
+OS PATH setup never configures `WW_PATH`; command search remains independent.
+
+After accepting, open a new terminal and run `ww --version` and `ww boot`.
+If PATH setup is unavailable or you decline, run the installed binary directly.
+
+```sh
+~/.ww/bin/ww --version
+~/.ww/bin/ww boot
+```
+
+For manual PATH setup in Bash or Zsh, add
+`export PATH="$HOME/.ww/bin:$PATH"` to the startup file your terminal reads.
+For other shells, use the shell's syntax to add `~/.ww/bin` to PATH.
+
 The preview installer creates a separate private Ed25519 caller key at
 `~/.ww/command-recipient` and saves its absolute path in `~/.ww/command-identity`.
 New files have mode 0600. A repeat installation reuses the configured key.
