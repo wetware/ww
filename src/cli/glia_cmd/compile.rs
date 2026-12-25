@@ -5,6 +5,7 @@ use anyhow::{ensure, Context, Result};
 use authority::EpochGuard;
 use cid::Cid;
 use ed25519_dalek::VerifyingKey;
+use glia_geometry::{escape_char, is_escaped};
 use std::{rc::Rc, sync::Arc};
 use tokio::sync::Semaphore;
 use unicode_segmentation::UnicodeSegmentation;
@@ -242,69 +243,51 @@ pub(super) async fn source(
     report
 }
 
-/// Hard byte bound for an opaque failed-prose diagnostic line.
-const DIAGNOSTIC_DISPLAY_LIMIT: usize = 256;
+/// Hard byte bounds for opaque failed-prose presentation.
+///
+/// `DIAGNOSTIC_DISPLAY_LIMIT` counts the final rendered bytes including the
+/// truncation marker. `DIAGNOSTIC_INSPECT_LIMIT` independently bounds how many
+/// UTF-8 bytes of source prose are inspected, so oversized errors or clusters
+/// cannot cause proportional scanning or allocation.
+const DIAGNOSTIC_DISPLAY_LIMIT: usize = 1024;
+const DIAGNOSTIC_INSPECT_LIMIT: usize = 4 * 1024;
 const DIAGNOSTIC_TRUNCATED: &str = " [truncated]";
-
-fn is_diagnostic_escaped(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200E}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-}
-
-fn hex_digits(mut value: u32) -> usize {
-    let mut count = 1;
-    while value >= 16 {
-        value >>= 4;
-        count += 1;
-    }
-    count
-}
-
-fn escaped_len(ch: char) -> usize {
-    match ch {
-        '\n' | '\r' | '\t' | '\0' => 2,
-        other => 4 + hex_digits(other as u32),
-    }
-}
-
-fn write_escaped(out: &mut String, ch: char) {
-    use std::fmt::Write as _;
-    match ch {
-        '\n' => out.push_str("\\n"),
-        '\r' => out.push_str("\\r"),
-        '\t' => out.push_str("\\t"),
-        '\0' => out.push_str("\\0"),
-        other => {
-            let _ = write!(out, "\\u{{{:x}}}", other as u32);
-        }
-    }
-}
 
 /// Sanitize policy-authored opaque diagnostic prose into one bounded line.
 ///
-/// Control, bidi, line/paragraph-separator and BOM characters become ASCII
-/// escapes; printable Unicode is preserved. Truncation occurs on a grapheme
-/// and escape boundary with one marker and never allocates proportionally to
-/// oversized input. Absent, empty or whitespace-only prose yields `None`.
+/// Reuses the neutral `glia-geometry` terminal escaping set, preserves
+/// printable Unicode, escapes controls, bidi/BOM and U+2028/U+2029 as ASCII,
+/// and truncates on a complete grapheme and whole-escape boundary with one
+/// marker. Inspection reads at most `DIAGNOSTIC_INSPECT_LIMIT` bytes without
+/// trimming or scanning the full input; a trailing cluster cut by that window
+/// is omitted rather than emitted partially. Absent, empty or whitespace-only
+/// inspected prose yields `None`.
 fn sanitize_diagnostic(text: &str) -> Option<String> {
-    if text.trim().is_empty() {
+    let inspect_truncated = text.len() > DIAGNOSTIC_INSPECT_LIMIT;
+    let prefix = if inspect_truncated {
+        &text[..text.floor_char_boundary(DIAGNOSTIC_INSPECT_LIMIT)]
+    } else {
+        text
+    };
+    if !prefix.chars().any(|ch| !ch.is_whitespace()) {
         return None;
     }
     let content_limit = DIAGNOSTIC_DISPLAY_LIMIT.saturating_sub(DIAGNOSTIC_TRUNCATED.len());
-    let mut out = String::with_capacity(DIAGNOSTIC_DISPLAY_LIMIT.min(text.len()));
-    let mut truncated = false;
-    for grapheme in text.graphemes(true) {
+    let mut out = String::with_capacity(DIAGNOSTIC_DISPLAY_LIMIT.min(prefix.len()));
+    let mut truncated = inspect_truncated;
+    let mut graphemes = prefix.graphemes(true).peekable();
+    while let Some(grapheme) = graphemes.next() {
+        // A cluster touching the end of a truncated inspection prefix may
+        // continue in uninspected input. Omit it instead of emitting a partial
+        // grapheme or escape.
+        if inspect_truncated && graphemes.peek().is_none() {
+            truncated = true;
+            break;
+        }
         let remaining = content_limit.saturating_sub(out.len());
         let fits = grapheme.chars().try_fold(0usize, |used, ch| {
-            let add = if is_diagnostic_escaped(ch) {
-                escaped_len(ch)
+            let add = if is_escaped(ch) {
+                escape_char(ch).len()
             } else {
                 ch.len_utf8()
             };
@@ -315,17 +298,17 @@ fn sanitize_diagnostic(text: &str) -> Option<String> {
             break;
         }
         for ch in grapheme.chars() {
-            if is_diagnostic_escaped(ch) {
-                write_escaped(&mut out, ch);
+            if is_escaped(ch) {
+                out.push_str(&escape_char(ch));
             } else {
                 out.push(ch);
             }
         }
     }
-    if truncated {
+    if truncated && !out.contains("[truncated]") {
         out.push_str(DIAGNOSTIC_TRUNCATED);
     }
-    (!out.trim().is_empty()).then_some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 /// Present a capability failure without the RPC library's transport wrapper.
@@ -339,13 +322,13 @@ fn present_failure(error: capnp::Error) -> anyhow::Error {
     if let Some(code) = authority::call_failure_code(&error) {
         return match code {
             authority::CallFailureCode::PermissionDenied => {
-                anyhow::anyhow!("source access denied")
+                anyhow::anyhow!("Source access was denied.")
             }
             authority::CallFailureCode::TargetRevoked => {
-                anyhow::anyhow!("source grant was revoked")
+                anyhow::anyhow!("The source grant was revoked.")
             }
             authority::CallFailureCode::StaleEpoch => {
-                anyhow::anyhow!("source session generation retired")
+                anyhow::anyhow!("The source session was retired.")
             }
         };
     }
@@ -361,12 +344,14 @@ fn present_failure(error: capnp::Error) -> anyhow::Error {
                 admission::message(admission::AdmissionCause::Unavailable)
             ),
         },
-        capnp::ErrorKind::Overloaded => anyhow::anyhow!("source executor is busy"),
-        capnp::ErrorKind::Disconnected => anyhow::anyhow!("transport failure"),
-        capnp::ErrorKind::Unimplemented => {
-            anyhow::anyhow!("source executor does not support compilation")
+        capnp::ErrorKind::Overloaded => anyhow::anyhow!("The compiler is busy."),
+        capnp::ErrorKind::Disconnected => {
+            anyhow::anyhow!("Lost connection while starting the compiler.")
         }
-        _ => anyhow::anyhow!("source compilation unavailable"),
+        capnp::ErrorKind::Unimplemented => {
+            anyhow::anyhow!("The installed compiler does not support source compilation.")
+        }
+        _ => anyhow::anyhow!("An unexpected error occurred while starting the compiler."),
     }
 }
 
