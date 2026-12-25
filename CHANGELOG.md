@@ -13,6 +13,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   installed policies are preserved and refused fail closed
   ([#1152](https://github.com/wetware/ww/issues/1152)).
 
+- Promote the discovery interface schema and bindings: bounded listener
+  suffixes, TCP/QUIC v1 candidate transports and a watchable Host-wide
+  connectivity Boolean. CandidateSink uses a fresh interface ID instead of
+  reusing the pre-transport interface. Listener-only updates preserve
+  generations and grants. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Add fixture-local Survey v1 protocol and ordinary P3 discovery Cell
   qualification. Packed Cap'n Proto carries request eligibility in the root
   data word with optional PeerID/transport suffixes. The Cell covers

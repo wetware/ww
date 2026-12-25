@@ -66,6 +66,9 @@ pub mod discovery_capnp {
 }
 
 // Apply the same validation to both independently generated bindings.
+#[path = "../../../capnp/discovery_types.rs"]
+pub mod discovery_types;
+
 #[path = "../../../capnp/socket_address.rs"]
 mod socket_address;
 

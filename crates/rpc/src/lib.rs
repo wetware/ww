@@ -4,6 +4,7 @@
 
 mod cell_instance_id;
 pub mod connection_budget;
+pub mod discovery;
 pub mod dispatch;
 pub mod graft;
 pub mod http_client;
@@ -36,6 +37,9 @@ pub use connection_budget::{
     InvalidConnectionLimit, DEFAULT_MAX_INBOUND_CONNECTIONS, DEFAULT_TERMINAL_LOGIN_TIMEOUT,
 };
 pub mod wagi;
+
+/// Construct a targeted-revocation failure accepted by `call_failure_code`.
+pub use membrane::revoked_error;
 
 pub use named_capability::{decode_exports, encode_exports, NamedCapabilities, NamedCapability};
 

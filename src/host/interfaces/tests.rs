@@ -436,13 +436,14 @@ async fn publications_follow_slot_identity_and_release_targets_on_cancellation_a
             let weak = Rc::downgrade(&sink);
             assert!(other
                 .grants()
-                .serve(generation.clone(), view.clone(), &topic, sink.clone())
+                .serve(generation.clone(), view.clone(), &topic, sink.clone(), &[])
                 .await
                 .is_err());
-            let mut active = Box::pin(grants.serve(generation.clone(), view.clone(), &topic, sink));
+            let mut active =
+                Box::pin(grants.serve(generation.clone(), view.clone(), &topic, sink, &[]));
             assert!(futures::poll!(&mut active).is_pending());
             assert!(grants
-                .serve(generation.clone(), view.clone(), &topic, Rc::new(Sink))
+                .serve(generation.clone(), view.clone(), &topic, Rc::new(Sink), &[])
                 .await
                 .is_err());
             let reply = view.client().watch_request().send().promise.await.unwrap();
@@ -461,6 +462,159 @@ async fn publications_follow_slot_identity_and_release_targets_on_cancellation_a
         }
         m.shutdown().await.unwrap();
         other.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn listener_metadata_updates_preserve_grants_and_cancel_on_retirement() {
+    use authority::discovery_capnp::Transport;
+    use authority::discovery_types::encode_listen_suffix;
+    use membrane::{call_failure_code, CallFailureCode};
+    use rpc::topic::{
+        datagram::{DatagramLimits, DatagramTopic, InterfaceView},
+        TopicLimits,
+    };
+    struct Sink;
+    impl authority::discovery_capnp::candidate_sink::Server for Sink {}
+
+    check(async {
+        let (epochs, receiver) = watch::channel(Epoch::zero());
+        let epoch = EpochGuard {
+            issued_seq: 0,
+            receiver,
+        };
+        let view = InterfaceView::new(epoch.clone(), 2.try_into().unwrap());
+        let mut m = manager(epoch.clone());
+        let observer = m.subscribed();
+        let grants = m.grants();
+        let a = row(7, 1);
+        let b = row(8, 2);
+        assert_eq!(apply(&mut m, &observer, &[a, b]), Reconciled::Current);
+        let ga = current(&m, a);
+        let gb = current(&m, b);
+        let topic = || {
+            DatagramTopic::new(
+                "test",
+                "239.1.2.3:44000".parse().unwrap(),
+                epoch.clone(),
+                DatagramLimits {
+                    ingress: TopicLimits {
+                        payload_bytes: 1,
+                        publications_per_second: 1,
+                        registrations: 1,
+                        queue_messages: 1,
+                        queue_bytes: 7,
+                    },
+                    egress_per_second: 1,
+                    egress_messages: 1,
+                    egress_bytes: 1,
+                },
+            )
+            .unwrap()
+        };
+        let (ta, tb) = (topic(), topic());
+        let (sa, sb) = (Rc::new(Sink), Rc::new(Sink));
+        let tcp = encode_listen_suffix(Transport::Tcp, 2025).unwrap();
+        let quic = encode_listen_suffix(Transport::QuicV1, 2026).unwrap();
+        assert_eq!(
+            grants
+                .serve(
+                    ga.clone(),
+                    view.clone(),
+                    &ta,
+                    sa.clone(),
+                    &[vec![0x04, 1, 2, 3, 4]],
+                )
+                .await
+                .unwrap_err()
+                .kind,
+            capnp::ErrorKind::Failed
+        );
+        let mut active_a = Box::pin(grants.serve(
+            ga.clone(),
+            view.clone(),
+            &ta,
+            sa.clone(),
+            std::slice::from_ref(&tcp),
+        ));
+        assert!(futures::poll!(&mut active_a).is_pending());
+        let mut active_b = Box::pin(grants.serve(
+            gb.clone(),
+            view.clone(),
+            &tb,
+            sb.clone(),
+            std::slice::from_ref(&quic),
+        ));
+        assert!(futures::poll!(&mut active_b).is_pending());
+        let read = || async {
+            let reply = view.client().watch_request().send().promise.await.unwrap();
+            let snapshot = reply.get().unwrap();
+            let mut rows = Vec::new();
+            for row in snapshot.get_interfaces().unwrap() {
+                rows.push((
+                    row.get_generation(),
+                    row.validated_listen_suffixes().unwrap(),
+                ));
+            }
+            (snapshot.get_revision(), rows)
+        };
+        assert_eq!(
+            read().await,
+            (3, vec![(2, vec![tcp.clone()]), (3, vec![quic.clone()])])
+        );
+        assert_eq!(
+            grants
+                .update_listeners(a.interface.index, &[tcp.clone(), quic.clone()])
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            read().await,
+            (
+                4,
+                vec![
+                    (2, vec![tcp.clone(), quic.clone()]),
+                    (3, vec![quic.clone()])
+                ]
+            )
+        );
+        assert_eq!(
+            grants
+                .update_listeners(a.interface.index, &[tcp.clone(), quic.clone()])
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            grants
+                .update_listeners(a.interface.index, &[vec![0x06, 0, 0]])
+                .unwrap_err()
+                .kind,
+            capnp::ErrorKind::Failed
+        );
+        assert_eq!(read().await.0, 4);
+        m.observe(&observer, Change::Link(a.interface.index));
+        let error = grants
+            .update_listeners(a.interface.index, &[vec![0x06, 0, 0]])
+            .unwrap_err();
+        assert_eq!(
+            call_failure_code(&error),
+            Some(CallFailureCode::TargetRevoked)
+        );
+        assert_eq!(read().await, (5, vec![(3, vec![quic.clone()])]));
+        assert_eq!(grants.update_listeners(b.interface.index, &[]).unwrap(), 6);
+        assert_eq!(read().await, (6, vec![(3, vec![])]));
+        epochs.send_modify(|epoch| epoch.seq += 1);
+        let error = grants
+            .update_listeners(b.interface.index, &[vec![0x06, 0, 0]])
+            .unwrap_err();
+        assert_eq!(call_failure_code(&error), Some(CallFailureCode::StaleEpoch));
+        active_a.await.unwrap();
+        active_b.await.unwrap();
+        ta.shutdown().await;
+        assert!(tb.port().check().is_err());
+        tb.shutdown().await;
+        m.shutdown().await.unwrap();
     })
     .await;
 }
