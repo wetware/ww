@@ -1,0 +1,7 @@
+[package]
+name = "glia-lex"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+glia-geometry = { path = "../geometry" }

@@ -170,7 +170,7 @@ pub(super) async fn run(
                         deadline = None;
                         cancel = Fuse::terminated();
                     }
-                    editor.event(&mut client, event, &mut output)?;
+                    editor.event(&mut client, event, tty.columns(), &mut output)?;
                     redraw = true;
                     if closed {
                         ensure!(bytes.is_empty(), "data after shell close");

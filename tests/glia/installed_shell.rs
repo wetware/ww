@@ -18,6 +18,7 @@ const PROMPT: &str = "# ";
 const FUNCTION: &str = "- : i32 -> i32 = <fun>";
 const ANSWER: &str = "- : i32 = 42";
 const LIMIT: Duration = Duration::from_secs(30);
+const INTERRUPTED: &str = "error: the operation was interrupted before it finished\n  = help: Try again when you are ready.\n";
 
 fn attributes(file: &File) -> io::Result<libc::termios> {
     let mut attrs = std::mem::MaybeUninit::uninit();
@@ -87,6 +88,25 @@ impl Session {
         confirm_paste: bool,
         columns: u16,
     ) -> Result<Self> {
+        Self::open_options(name, running, confirm_paste, columns, false)
+    }
+
+    fn open_color(
+        name: &'static str,
+        running: &Running,
+        confirm_paste: bool,
+        columns: u16,
+    ) -> Result<Self> {
+        Self::open_options(name, running, confirm_paste, columns, true)
+    }
+
+    fn open_options(
+        name: &'static str,
+        running: &Running,
+        confirm_paste: bool,
+        columns: u16,
+        color: bool,
+    ) -> Result<Self> {
         let (mut master, mut slave) = terminal::open_pty();
         // Darwin adds 0x10000 to F_GETFL on the first write to a fresh
         // PTY slave. Prime and drain one byte before taking the baseline
@@ -113,8 +133,14 @@ impl Session {
         }
         let saved = attributes(&slave)?;
         let flags = flags(&slave)?;
-        let child = installed_cli(&running.installation)
-            .env("TERM", "xterm-256color")
+        let mut command = installed_cli(&running.installation);
+        command.env("TERM", "xterm-256color");
+        if color {
+            command.env_remove("NO_COLOR");
+        } else {
+            command.env("NO_COLOR", "1");
+        }
+        let child = command
             .args(["glia", "shell", "--port"])
             .arg(running.port.to_string())
             .stdin(slave.try_clone()?)
@@ -197,6 +223,39 @@ impl Session {
         }
     }
 
+    fn read_until(&mut self, marker: &str) -> Result<Vec<u8>> {
+        let start = Instant::now();
+        let mut buffer = [0; 4096];
+        loop {
+            if let Some(i) = self
+                .pending
+                .windows(marker.len())
+                .position(|w| w == marker.as_bytes())
+            {
+                let end = i + marker.len();
+                return Ok(self.pending.drain(..end).collect());
+            }
+            ensure!(self.pending.len() < 64 * 1024, "excessive PTY output");
+            if poll(&self.master, libc::POLLIN, 100)? {
+                let n = self.master.read(&mut buffer)?;
+                ensure!(n > 0, "unexpected PTY EOF");
+                self.pending.extend_from_slice(&buffer[..n]);
+            } else if let Some(status) = self.child.try_wait()? {
+                anyhow::bail!(
+                    "{} exited {status} before {marker:?}, output {:?}",
+                    self.name,
+                    String::from_utf8_lossy(&self.pending)
+                );
+            }
+            ensure!(
+                start.elapsed() < LIMIT,
+                "{} waiting for {marker:?}, output {:?}",
+                self.name,
+                String::from_utf8_lossy(&self.pending)
+            );
+        }
+    }
+
     fn expect_result(&mut self, result: &str) -> Result<()> {
         let rendered = result.replace('\n', "\r\n");
         self.expect(&format!("\r\n{rendered}"))?;
@@ -237,9 +296,7 @@ impl Session {
         self.expect("let x = grow x")?;
         self.expect("\r\n")?;
         self.send(b"\x03")?;
-        let rendered =
-            "error: the operation was interrupted before it finished\n  = help: Try again when you are ready.\n"
-                .replace('\n', "\r\n");
+        let rendered = INTERRUPTED.replace('\n', "\r\n");
         self.expect(&rendered)?;
         self.expect(PROMPT)?;
         eprintln!("{} Ctrl-C interrupted the pending initializer", self.name);
@@ -388,18 +445,53 @@ fn transcript(running: &Running) -> Result<()> {
     c.expect(PROMPT)?;
     eprintln!("C unconfirmed paste mode, Enter edited after reset, Ctrl-G submitted 42");
     c.close()?;
-
-    let mut syntax = Session::open("syntax", running, true)?;
-    syntax.send(b"1 + )\r")?;
-    syntax.expect("bytes 4..5:")?;
-    syntax.expect(PROMPT)?;
-    syntax.phrase("\x7f2", "- : i32 = 3")?;
-    syntax.close()?;
-    eprintln!("syntax error remained editable and corrected to 3");
     enter_after_correction(running)?;
     unicode_edit(running)?;
     history_search(running)?;
-    delayed_paste_opener(running)
+    delayed_paste_opener(running)?;
+    highlighting(running)?;
+    diagnostic_presentation(running)
+}
+
+fn highlighting(running: &Running) -> Result<()> {
+    let mut s = Session::open_color("highlighting", running, true, 80)?;
+    s.send("let value = 21 + \"界e\u{301}\"".as_bytes())?;
+    s.expect(
+        "# \x1b[1;34mlet\x1b[0m value \x1b[36m=\x1b[0m \x1b[35m21\x1b[0m \x1b[36m+\x1b[0m \x1b[32m\"界e\u{301}\"\x1b[0m",
+    )?;
+    eprintln!(
+        "highlighting capture: # \x1b[1;34mlet\x1b[0m value \x1b[36m=\x1b[0m \x1b[35m21\x1b[0m \x1b[36m+\x1b[0m \x1b[32m\"界e\u{301}\"\x1b[0m"
+    );
+    s.discard()?;
+
+    s.send(b"let total\t= 2 * 21")?;
+    s.expect(
+        "# \x1b[1;34mlet\x1b[0m total   \x1b[36m=\x1b[0m \x1b[35m2\x1b[0m \x1b[36m*\x1b[0m \x1b[35m21\x1b[0m",
+    )?;
+    s.discard()?;
+
+    s.send("let flag = true || false && f | g".as_bytes())?;
+    s.expect(
+        "\x1b[1;34mtrue\x1b[0m \x1b[36m||\x1b[0m \x1b[1;34mfalse\x1b[0m \x1b[36m&&\x1b[0m f \x1b[36m|\x1b[0m g",
+    )?;
+    s.discard()?;
+
+    s.send("match Some x { case None -> [1, ..rest] case Some y -> y }".as_bytes())?;
+    s.expect(
+        "\x1b[1;34mmatch\x1b[0m \x1b[1;34mSome\x1b[0m x { \x1b[1;34mcase\x1b[0m \x1b[1;34mNone\x1b[0m \x1b[36m->\x1b[0m [\x1b[35m1\x1b[0m, \x1b[36m..\x1b[0mrest] \x1b[1;34mcase\x1b[0m \x1b[1;34mSome\x1b[0m y \x1b[36m->\x1b[0m y }",
+    )?;
+    s.discard()?;
+
+    s.send("let x = \"unterminated".as_bytes())?;
+    s.expect("# \x1b[1;34mlet\x1b[0m x \x1b[36m=\x1b[0m \x1b[32m\"unterminated\x1b[0m")?;
+    s.discard()?;
+
+    s.phrase("let x = 21", "- : i32 = 21")?;
+    s.close()?;
+    eprintln!(
+        "installed highlighting preserved palette, incomplete input, explicit submission and terminal restoration"
+    );
+    Ok(())
 }
 
 fn delayed_paste_opener(running: &Running) -> Result<()> {
@@ -412,6 +504,160 @@ fn delayed_paste_opener(running: &Running) -> Result<()> {
     s.phrase("6 * 7", "- : i32 = 42")?;
     s.close()?;
     eprintln!("split paste opener after Escape timeout stayed paste-only and did not submit");
+    Ok(())
+}
+
+fn send_and_capture_diagnostic(session: &mut Session, source: &str) -> Result<Vec<u8>> {
+    session.send(source.as_bytes())?;
+    session.send(b"\r")?;
+    session.expect("\r\n")?;
+    session.read_until(PROMPT)
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            while let Some(&next) = chars.peek() {
+                chars.next();
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn diagnostic_presentation(running: &Running) -> Result<()> {
+    use unicode_width::UnicodeWidthStr;
+
+    let mut syntax = Session::open("diagnostic-syntax", running, true)?;
+    syntax.send(b"1 + )\r")?;
+    syntax.expect("bytes 4..5: 1:5: expected an operand")?;
+    syntax.expect("found \")\"\r\n")?;
+    syntax.expect(PROMPT)?;
+    syntax.phrase("\x7f2", "- : i32 = 3")?;
+    syntax.close()?;
+    eprintln!("shell-owned syntax admission failure stayed editable and corrected to 3");
+
+    let mut color = Session::open_color("diagnostic-color", running, true, 80)?;
+    color.send(b"x\r")?;
+    color.expect("\x1b[1;31merror: this name is not defined in this scope\x1b[0m\r\n")?;
+    color.expect(
+        "\x1b[2;36m  = help: Check the spelling, or define the name before using it.\x1b[0m\r\n",
+    )?;
+    color.expect(PROMPT)?;
+    color.discard()?;
+    color.close()?;
+    eprintln!("diagnostic styling, resets and NO_COLOR plain output passed");
+
+    let wide_source = "let s = \"\u{202e}\u{feff}界😀e\u{301}\"\t+ missing";
+    let mut wide = Session::open("diagnostic-unicode", running, true)?;
+    let raw = send_and_capture_diagnostic(&mut wide, wide_source)?;
+    let raw_text = String::from_utf8_lossy(&raw);
+    ensure!(
+        !raw_text.contains("\x1b[1;31m") && !raw_text.contains("\x1b[2;36m"),
+        "NO_COLOR session emitted diagnostic styling: {raw_text:?}"
+    );
+    let text = strip_ansi(&raw_text);
+    let lines: Vec<&str> = text.split("\r\n").collect();
+    let source_line = lines
+        .iter()
+        .find(|line| line.starts_with(" 1 | "))
+        .context("missing source excerpt")?;
+    let marker_line = lines
+        .iter()
+        .find(|line| line.starts_with("   | "))
+        .context("missing marker row")?;
+    let source_body = source_line.strip_prefix(" 1 | ").unwrap();
+    let marker_body = marker_line.strip_prefix("   | ").unwrap();
+    let quote = source_body.find('"').context("missing error site")?;
+    let closing = source_body[quote + 1..]
+        .find('"')
+        .context("missing closing quote")?
+        + quote
+        + 1;
+    let marker = marker_body.find('^').context("missing marker")?;
+    ensure!(
+        UnicodeWidthStr::width(&source_body[..quote])
+            == UnicodeWidthStr::width(&marker_body[..marker]),
+        "marker misaligned: {source_line:?} / {marker_line:?}"
+    );
+    let carets = marker_body[marker..]
+        .chars()
+        .take_while(|ch| *ch == '^')
+        .count();
+    let literal_width = UnicodeWidthStr::width(&source_body[quote..=closing]);
+    ensure!(
+        carets == literal_width,
+        "marker width {carets} != literal width {literal_width}: {source_line:?} / {marker_line:?}"
+    );
+    ensure!(!source_body.contains('\t'), "raw tab reached terminal");
+    ensure!(
+        source_body.contains("\"\\u{202e}\\u{feff}界😀e\u{301}\" + missing"),
+        "unexpected Unicode source excerpt: {source_body:?}"
+    );
+    ensure!(
+        text.contains("\\u{202e}") && text.contains("\\u{feff}"),
+        "escaped bidi/BOM missing: {text:?}"
+    );
+    ensure!(
+        !text.contains('\u{202e}') && !text.contains('\u{feff}'),
+        "raw bidi/BOM reached terminal: {text:?}"
+    );
+    wide.discard()?;
+    wide.close()?;
+
+    let narrow_source = "let s = \"\u{202e}\u{feff}界😀e\u{301}\"\t+ missing";
+    let mut narrow = Session::open_with("diagnostic-narrow", running, true, 16)?;
+    let raw = send_and_capture_diagnostic(&mut narrow, narrow_source)?;
+    let raw_text = String::from_utf8_lossy(&raw);
+    let text = strip_ansi(&raw_text);
+    let diagnostic: Vec<&str> = text
+        .split("\r\n")
+        .filter(|line| {
+            line.starts_with("error:")
+                || line.starts_with("  -->")
+                || line.starts_with("   |")
+                || line.starts_with(" 1 |")
+                || line.starts_with("  = help:")
+        })
+        .collect();
+    ensure!(diagnostic.len() >= 5, "missing diagnostic lines: {text:?}");
+    for line in &diagnostic {
+        ensure!(
+            UnicodeWidthStr::width(*line) <= 15,
+            "narrow line exceeds terminal budget: {line:?}"
+        );
+        ensure!(
+            !line.chars().any(char::is_control),
+            "raw control in narrow line: {line:?}"
+        );
+        ensure!(
+            !line.contains('\u{202e}') && !line.contains('\u{feff}'),
+            "raw bidi/BOM in narrow line: {line:?}"
+        );
+    }
+    ensure!(
+        diagnostic
+            .iter()
+            .any(|line| line.starts_with(" 1 |") && line.ends_with("...")),
+        "narrow source excerpt was not clipped: {diagnostic:?}"
+    );
+    ensure!(
+        diagnostic
+            .iter()
+            .any(|line| line.starts_with("   |") && line.ends_with("...")),
+        "narrow marker row was not clipped: {diagnostic:?}"
+    );
+    narrow.discard()?;
+    narrow.close()?;
+    eprintln!("diagnostic Unicode alignment, narrow clipping, escaping and restoration passed");
     Ok(())
 }
 

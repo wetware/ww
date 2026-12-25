@@ -17,10 +17,13 @@ members = [
     "crates/guest/routing-key",
     "std/system",
     "glia/assembler",
+    "glia/library",
     "glia/diagnostic",
     "glia/driver",
     "glia/driver-cell",
     "glia/frontend",
+    "glia/geometry",
+    "glia/lex",
     "glia/frontend-cell",
     "glia/shell",
     "glia/shell-cell",
@@ -82,6 +85,7 @@ default-run = "ww"
 
 [dependencies]
 # Dependencies needed for both host and guest
+glia-library = { path = "glia/library" }
 anyhow = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 serde_json = { workspace = true }
@@ -101,6 +105,7 @@ blake3 = { workspace = true }
 # Host-only dependencies (not needed for WASM guests)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 glia-shell = { path = "glia/shell", default-features = false }
+glia-lex = { path = "glia/lex" }
 libp2p = { workspace = true, features = ["tokio", "tcp", "noise", "yamux", "macros", "identify", "rsa", "request-response", "ed25519", "kad", "autonat", "relay", "dcutr", "quic", "peer-store"] }
 ipfs = { path = "crates/ipfs" }
 release = { path = "crates/release" }
@@ -139,6 +144,7 @@ name = "ww"
 path = "src/cli/main.rs"
 
 [dev-dependencies]
+glia-diagnostic = { path = "glia/diagnostic" }
 glia-frontend = { path = "glia/frontend" }
 release = { path = "crates/release", features = ["package"] }
 authority = { package = "wetware-authority", path = "crates/authority", features = ["test-support"] }

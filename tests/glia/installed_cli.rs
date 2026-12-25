@@ -24,21 +24,39 @@ use tokio::time::{sleep, timeout};
 static DEFAULT_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const LIMIT: Duration = Duration::from_secs(90);
+const INSTANTIATIONS: &str = "ww_wasmtime_instantiations_total{outcome=\"success\"}";
+const SPAWN_ACCEPTED: &str = "ww_executor_spawn_admissions_total{outcome=\"accepted\"}";
 const VALID: &[u8] = include_bytes!("conformance/m1/unit-main.glia");
 const ORIGINAL: &[u8] = b"old\0\xff";
+const DRIVER: &str = "bin/glia/driver.wasm";
+const FRONTEND: &str = "bin/glia/frontend.wasm";
 const ASSEMBLER: &str = "bin/glia/assembler.wasm";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Package {
     Owner,
     Source,
+    MissingDriver,
+    MissingFrontend,
     MissingAssembler,
+}
+
+fn omitted_tool(package: Package) -> Option<&'static str> {
+    match package {
+        Package::MissingDriver => Some(DRIVER),
+        Package::MissingFrontend => Some(FRONTEND),
+        Package::MissingAssembler => Some(ASSEMBLER),
+        Package::Owner | Package::Source => None,
+    }
 }
 
 async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descriptor> {
     let policy = match package {
         Package::Owner => "target/owner-policy.wasm",
-        Package::Source | Package::MissingAssembler => {
+        Package::Source
+        | Package::MissingDriver
+        | Package::MissingFrontend
+        | Package::MissingAssembler => {
             let path = "target/glia/source-policy.wasm";
             let hash = hex::encode(Sha256::digest(fs::read(path)?));
             ensure!(
@@ -48,7 +66,7 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
             path
         }
     };
-    let omit_assembler = package == Package::MissingAssembler;
+    let omitted = omitted_tool(package);
     let dir = tempfile::tempdir()?;
     let tree = dir.path().join("tree");
     let spool = dir.path().join("spool");
@@ -69,11 +87,11 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
         .context("missing stock FHS")?;
     for (path, source) in [
         ("boot/auth.wasm", policy),
-        ("bin/glia/driver.wasm", "target/glia/command-driver.wasm"),
-        ("bin/glia/frontend.wasm", "target/glia/frontend.wasm"),
+        (DRIVER, "target/glia/command-driver.wasm"),
+        (FRONTEND, "target/glia/frontend.wasm"),
         (ASSEMBLER, "target/glia/assembler.wasm"),
     ] {
-        if omit_assembler && path == ASSEMBLER {
+        if omitted == Some(path) {
             continue;
         }
         files.push(json!({"path":path, "source":source}));
@@ -128,7 +146,11 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
     for artifact in descriptor.deployment.artifacts() {
         artifact.verify(&fs::read(root.join(&artifact.path))?)?;
     }
-    ensure!(root.join("fhs").join(ASSEMBLER).try_exists()? != omit_assembler);
+    if let Some(path) = omitted {
+        ensure!(!root.join("fhs").join(path).try_exists()?);
+    } else {
+        ensure!(root.join("fhs").join(ASSEMBLER).try_exists()?);
+    }
     eprintln!(
         "{package:?} revision={} package={} descriptor={} Host sha256={}",
         descriptor.source.revision,
@@ -329,16 +351,101 @@ async fn setup_admin(
 }
 
 async fn withheld(package: Package) -> Result<()> {
-    let (dir, _kubo, mut host, port) = setup(package).await?;
+    let (dir, _kubo, mut host, port, admin) = setup_admin(package).await?;
     let home = dir.path().canonicalize()?;
+    let missing = omitted_tool(package);
+    let expected = match missing {
+        None => "session lacks installed source grant".to_owned(),
+        Some(path) => {
+            format!("session lacks installed source grant: the installed generation lacks {path}")
+        }
+    };
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let before = scrape_metrics(&http, admin).await?;
     let denied = file(&home, &port).await?;
-    preserved(
-        &home,
-        &denied,
-        "session lacks installed source grant",
-        ORIGINAL,
-    )?;
-    ensure!(String::from_utf8_lossy(&denied.stderr).contains("cleanup NotDispatched"));
+    let after = scrape_metrics(&http, admin).await?;
+    assert_no_compiler_process(&before, &after, "withheld owner invocation")?;
+    preserved(&home, &denied, &expected, ORIGINAL)?;
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    if missing.is_some() {
+        ensure!(stderr.contains("cleanup Unconfirmed"), "{stderr}");
+        ensure!(!stderr.contains("cleanup NotDispatched"), "{stderr}");
+    } else {
+        ensure!(stderr.contains("cleanup NotDispatched"), "{stderr}");
+        ensure!(!stderr.contains("cleanup Unconfirmed"), "{stderr}");
+    }
+    ensure!(!stderr.contains("remote exception"), "{stderr}");
+    ensure!(!stderr.contains("Failed:"), "{stderr}");
+    let status = if missing.is_some() {
+        "Error: compilation failed without a confirmed driver process (exit unknown, cleanup Unconfirmed): "
+    } else {
+        "Error: compilation failed before driver (exit unknown, cleanup NotDispatched): "
+    };
+    ensure!(stderr.contains(status), "{stderr}");
+    ensure!(!stderr.contains("compilation failed at driver"), "{stderr}");
+    if missing.is_some() {
+        ensure!(!stderr.contains("before driver"), "{stderr}");
+    }
+    if let Some(path) = missing {
+        for role in [DRIVER, FRONTEND, ASSEMBLER] {
+            if role != path {
+                ensure!(!stderr.contains(role), "unexpected role {role}: {stderr}");
+            }
+        }
+        ensure!(
+            stderr.contains(": the installed generation lacks"),
+            "missing bounded cause: {stderr}"
+        );
+    } else {
+        for role in [DRIVER, FRONTEND, ASSEMBLER] {
+            ensure!(!stderr.contains(role), "inventory disclosure: {stderr}");
+        }
+        ensure!(
+            !stderr.contains("the installed generation lacks"),
+            "unexpected admission cause: {stderr}"
+        );
+    }
+    if missing.is_some() {
+        // A new session reacquires the same current cause.
+        let again = file(&home, &port).await?;
+        let repeated = scrape_metrics(&http, admin).await?;
+        assert_no_compiler_process(&after, &repeated, "repeated withheld invocation")?;
+        preserved(&home, &again, &expected, ORIGINAL)?;
+        let again = String::from_utf8_lossy(&again.stderr);
+        ensure!(
+            again.contains(
+                "Error: compilation failed without a confirmed driver process (exit unknown, cleanup Unconfirmed): "
+            ),
+            "{again}"
+        );
+        ensure!(!again.contains("before driver"), "{again}");
+        ensure!(!again.contains("remote exception"), "{again}");
+        // An unauthorized principal gets no session and learns no inventory.
+        let other = ww::keys::generate()?;
+        ww::keys::save(&other, &home.join(".ww/identity"))?;
+        let denied = timeout(
+            LIMIT,
+            compile(&home, &port)
+                .args(["hello.glia", "-o", "hello.wasm"])
+                .output(),
+        )
+        .await??;
+        let unauthorized = scrape_metrics(&http, admin).await?;
+        assert_no_compiler_process(&repeated, &unauthorized, "unauthorized invocation")?;
+        preserved(&home, &denied, "Host identity mismatch", ORIGINAL)?;
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        for role in [DRIVER, FRONTEND, ASSEMBLER] {
+            ensure!(
+                !stderr.contains(role),
+                "inventory disclosure to unauthorized principal: {stderr}"
+            );
+        }
+        ensure!(
+            !stderr.contains("session lacks installed source grant")
+                && !stderr.contains("the installed generation lacks"),
+            "source admission leaked to unauthorized principal: {stderr}"
+        );
+    }
     host.kill().await?;
     preserved(
         &home,
@@ -352,6 +459,18 @@ async fn withheld(package: Package) -> Result<()> {
 #[ignore = "requires isolated Kubo, stock FHS, owner-policy and production compiler Cells"]
 async fn owner_without_source_grant() -> Result<()> {
     withheld(Package::Owner).await
+}
+
+#[tokio::test]
+#[ignore = "requires the paired source policy and Host with a signed incomplete tool inventory"]
+async fn missing_driver() -> Result<()> {
+    withheld(Package::MissingDriver).await
+}
+
+#[tokio::test]
+#[ignore = "requires the paired source policy and Host with a signed incomplete tool inventory"]
+async fn missing_frontend() -> Result<()> {
+    withheld(Package::MissingFrontend).await
 }
 
 #[tokio::test]
@@ -484,11 +603,6 @@ async fn run_operands(home: &Path, operands: &[&str], input: &[u8]) -> Result<Ou
     Ok(timeout(LIMIT, child.wait_with_output()).await??)
 }
 
-/// The `/metrics` line reporting successful Cell instantiations. A rise means a
-/// Cell started; on a freshly booted Host the first Cell the shortcut starts is
-/// the compiler driver.
-const INSTANTIATIONS: &str = "ww_wasmtime_instantiations_total{outcome=\"success\"}";
-
 async fn scrape_metrics(http: &reqwest::Client, admin: std::net::SocketAddr) -> Result<String> {
     Ok(http
         .get(format!("http://{admin}/metrics"))
@@ -504,6 +618,19 @@ fn metric(text: &str, name: &str) -> Option<u64> {
         let rest = line.strip_prefix(name)?;
         rest.trim().parse().ok()
     })
+}
+
+fn assert_no_compiler_process(before: &str, after: &str, context: &str) -> Result<()> {
+    for name in [INSTANTIATIONS, SPAWN_ACCEPTED] {
+        let before = metric(before, name).with_context(|| format!("missing baseline {name}"))?;
+        let after = metric(after, name).with_context(|| format!("missing {name}"))?;
+        ensure!(
+            before == after,
+            "{context} changed {name}: {before} -> {after}"
+        );
+    }
+    eprintln!("{context}: no compiler process or accepted spawn admission");
+    Ok(())
 }
 
 /// A source large enough that compilation outlasts the round trip from
