@@ -48,6 +48,8 @@ ww run hello.glia --verbose
 
 Compiler diagnostics go to standard error, and the program's exit status is forwarded as with an ordinary component run. Pressing Ctrl-C before compilation completes starts no program. Interrupting a running program terminates it and confirms cleanup.
 
+Compiler admission and compilation failures are written only to standard error. If the compiler process could not be confirmed to have started, standard error also includes a warning that it may still be running and cleanup could not be confirmed. Failures before a compiler start request, and successful compilations, do not emit that warning. A missing installed compiler tool is reported by its bounded tool path without exposing the rest of the installation inventory.
+
 ## ww glia compile
 
 **R3 preview.** To keep a reusable component, save a complete command as `copy.glia`. The [CLI target](https://github.com/wetware/ww/issues/868) compiles Glia source; WebAssembly text input is a separate follow-up.

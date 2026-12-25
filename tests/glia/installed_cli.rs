@@ -327,6 +327,11 @@ async fn cancel_input(home: &Path, port: &str, expected: &[u8]) -> Result<()> {
     ensure!(unsafe { libc::kill(pid as i32, libc::SIGINT) } == 0);
     let result = timeout(LIMIT, child.wait_with_output()).await??;
     ensure!(flags()? & libc::O_NONBLOCK == 0);
+    let message = String::from_utf8_lossy(&result.stderr);
+    ensure!(
+        !message.contains("Warning: The compiler process"),
+        "pre-send cancellation emitted a lifecycle warning: {message}"
+    );
     preserved(home, &result, "compiler input cancelled", expected)
 }
 
@@ -556,6 +561,7 @@ async fn authorized_source() -> Result<()> {
             && message.contains("source compilation failed")
             && !message.contains("exit 0,")
             && !message.contains("exit unknown,")
+            && !message.contains("Warning:")
     );
     eprintln!("invalid source stderr={message}");
     cancel_input(&home, &port, &bytes).await?;
@@ -733,7 +739,11 @@ async fn authorized_program() -> Result<()> {
         "frontend revision 1 parse Syntax",
         ORIGINAL,
     )?;
-    ensure!(String::from_utf8_lossy(&invalid.stderr).contains("cleanup Confirmed"));
+    let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
+    ensure!(
+        invalid_stderr.contains("cleanup Confirmed") && !invalid_stderr.contains("Warning:"),
+        "unexpected invalid-source diagnostic: {invalid_stderr}"
+    );
     host.kill().await?;
     Ok(())
 }
@@ -755,6 +765,20 @@ async fn accepted_program() -> Result<()> {
     for input in [&[0u8][..], &[0xff], &[], b"Q"] {
         expect_run(&home, input, input).await?;
     }
+    // Trailing flag-like arguments reach the program in the single-result
+    // profile too; stdout/stderr stay separated and the adjacent file stays intact.
+    let flagged = run_operands(&home, &["hello.glia", "--flag", "two words"], &[0x00]).await?;
+    ensure!(
+        flagged.status.success() && flagged.stdout == [0x00] && flagged.stderr.is_empty(),
+        "single-result flag-like arguments: {} stdout={:02x?} stderr={}",
+        flagged.status,
+        flagged.stdout,
+        String::from_utf8_lossy(&flagged.stderr)
+    );
+    ensure!(
+        fs::read(home.join("work/hello.wasm"))? == ORIGINAL
+            && fs::read_dir(home.join("work"))?.count() == 2
+    );
 
     // Only the source changes. No preceding compile, block import or Host restart.
     let twice = echo.replace(
@@ -774,7 +798,11 @@ async fn accepted_program() -> Result<()> {
         "frontend revision 1 parse Syntax",
         ORIGINAL,
     )?;
-    ensure!(String::from_utf8_lossy(&invalid.stderr).contains("cleanup Confirmed"));
+    let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
+    ensure!(
+        invalid_stderr.contains("cleanup Confirmed") && !invalid_stderr.contains("Warning:"),
+        "unexpected invalid-source diagnostic: {invalid_stderr}"
+    );
     fs::write(&source, echo)?;
     expect_run(&home, b"Q", b"Q").await?;
 
@@ -875,7 +903,8 @@ async fn shortcut_cancellation() -> Result<()> {
     ensure!(
         message.contains("compilation failed at driver")
             && message.contains("cleanup Confirmed")
-            && message.contains("interrupted"),
+            && message.contains("interrupted")
+            && !message.contains("Warning:"),
         "expected a compilation-phase interruption with confirmed cleanup, got {} stderr={message}",
         compiled.status
     );
@@ -948,7 +977,7 @@ async fn shortcut_cancellation() -> Result<()> {
     );
     let message = String::from_utf8_lossy(&rest_err);
     ensure!(
-        message.contains("termination confirmed"),
+        message.contains("termination confirmed") && !message.contains("Warning:"),
         "expected confirmed termination of the running program, got {status} stderr={message}"
     );
     eprintln!("execution interruption stderr={message}");
