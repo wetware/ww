@@ -163,13 +163,10 @@ impl Pipeline<'_> {
         let component = self.production.build("source", source.as_bytes()).await;
         let (embedded, wrapped) = self.verify(&text, &component).await;
         assert_eq!(
-            self.production.build("core", text.as_bytes()).await,
+            self.production.build("wat", text.as_bytes()).await,
             component
         );
-        assert_eq!(
-            self.production.build("component", &wrapped).await,
-            component
-        );
+        assert_eq!(self.production.build("wat", &wrapped).await, component);
         let fuel = oracle::metered(&self.engine, &embedded, true);
         self.run_command(&component).await;
         let copy = instrument(&text, sig, events);

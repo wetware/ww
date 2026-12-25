@@ -65,8 +65,8 @@ pub(super) async fn case(
     let text = sample.output.unwrap();
     assert_eq!(text, compile(source));
     let (core, wrapped) = p.verify_imports(&text, &component, IMPORTS).await;
-    assert_eq!(p.production.build("core", text.as_bytes()).await, component);
-    assert_eq!(p.production.build("component", &wrapped).await, component);
+    assert_eq!(p.production.build("wat", text.as_bytes()).await, component);
+    assert_eq!(p.production.build("wat", &wrapped).await, component);
     if let Some(name) = artifact {
         for (ext, data) in [
             ("glia", source.as_bytes()),

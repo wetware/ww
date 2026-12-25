@@ -223,8 +223,8 @@ async fn measure(p: &Pipeline<'_>, meter: &Frontend, case: &str, src: &str, repe
                 p.production.build("source", src.as_bytes()).await,
                 component
             );
-            assert_eq!(p.production.build("core", text.as_bytes()).await, component);
-            assert_eq!(p.production.build("component", &wrapped).await, component);
+            assert_eq!(p.production.build("wat", text.as_bytes()).await, component);
+            assert_eq!(p.production.build("wat", &wrapped).await, component);
             let fuel = super::oracle::metered(&p.engine, &core, true);
             eprintln!("arithmetic stress {case} core_fuel={fuel}");
         }
