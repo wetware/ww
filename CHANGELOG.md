@@ -55,6 +55,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Regenerate standalone standard-library bindings after a CI cache restore.
   Keep unrelated compiled dependencies available ([#1250](https://github.com/wetware/ww/issues/1250)).
 
+- Add `Membrane.graft.commandPath` for policy-selected directory CIDs. The
+  stock owner session discloses the effective generation's `/bin` directory
+  when present. Disclosure grants no execution authority
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
+
 - Add `ww image materialize` for Stem publishers. Compose an explicit FHS base
   and ordered overlays, consume whiteouts, and print the recursively retained
   image CID after static PID0 validation ([#1178](https://github.com/wetware/ww/issues/1178)).

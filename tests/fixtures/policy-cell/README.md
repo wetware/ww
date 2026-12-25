@@ -15,7 +15,7 @@ WASI SDK 34.0 directory. Put `wasm-tools` 1.258.0 on `PATH` or set
 `WASM_TOOLS` to its executable.
 
 ```sh
-make policy-cell-probes
+make std owner-policy policy-cell-probes
 cargo test --locked -p wetware-authority
 cargo test --locked --test policy_cell -- --include-ignored
 ```
@@ -81,7 +81,10 @@ the original synchronized workload. See the [admission contract](../../../doc/de
 Fast CI runs `python3 tests/test_owner_policy.py` on pull requests and
 pushes to master. The script builds stock PID0, the owner policy and the
 fixture components. It checks ceiling registration, native owner attribution
-and login issuance through test PID0. It then starts an isolated offline Kubo
+and login issuance through test PID0. A stock PID0 test changes the effective
+`/bin` directory and then removes it across three generations on one Host.
+It checks repeated grafts and retirement of the old session.
+The script then starts an isolated offline Kubo
 and checks five stock cases.
 Run it from the repository root with `ipfs` on PATH.
 
@@ -117,6 +120,9 @@ empty compilation cache for each boot, independently of Fast CI's shared cache.
 The fixture tests boot the packaged kernel with the policy mounted at
 `/boot/auth.wasm` and a separate directory mounted at the root. The
 ordinary policy Cell reads `etc/users` and `etc/mode` under `WW_ROOT`.
+In the stock replacement test, `etc/priority` supplies one binary directory CID.
+Alice receives Runtime with an empty path. Bob receives the priority directory
+followed by the effective `/bin` directory and has no execution grant.
 The [client fixture](../../policy_cell/client.rs) supplies two public IDs
 and four public keys. These files belong to this example only.
 
