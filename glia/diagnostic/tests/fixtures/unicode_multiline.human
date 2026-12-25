@@ -1,0 +1,9 @@
+error: this language feature is not supported here
+  --> source revision 9, line 1, column 1
+   |
+ 1 | let α = "👩‍👩‍👧‍👦"
+   | ^^^^^^^^^^^^
+ 2 | let 界 = 1  let main () = α + 界
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = warning: the source excerpt continues beyond line limit.
+  = help: Use a supported form. This is not a type or effect error.

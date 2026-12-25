@@ -1,0 +1,7 @@
+error[parse.syntax] (source_rejected; stage parse): expected an expression, found token text unavailable
+primary: revision 5, bytes 13..13, line 1, column 14
+  1 | let main () =
+    |              ^
+explanation: The parser expected an expression here but retained no token text.
+action: Check for a missing or incomplete token near this location.
+note: offending token text unavailable

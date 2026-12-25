@@ -20,7 +20,7 @@ The full stage table remains in [source analysis](source-analysis.md#observing-a
 | Record | Available presentation facts | Explicitly absent or optional |
 |---|---|---|
 | Parse | Revision, range, line, column, expected text, optional found excerpt, parser kind | `found` is `None` for an empty span or end of input; the observation cannot distinguish them. The parser caps `found` without a truncation flag. Diagnostic line and column use Unicode scalar values. |
-| Entry, DuplicateOperation, InfiniteType, Unsupported, InvalidHandle | Stage, class, site when recorded | No secondary cause, conflicting declaration or namespace is retained. |
+| Entry, DuplicateOperation, NonExhaustive, RefutablePattern, DuplicateBinder, InfiniteType, Unsupported, InvalidHandle | Stage, class, site when recorded | No secondary cause, conflicting declaration or namespace is retained. |
 | Unresolved | Site | Lookup namespace is not retained. |
 | NotCallable | Callee prefix and outer constructor | Argument type, component types and refinement history are not retained. |
 | Mismatch | Site, expected and actual constructors | Earlier constraining use is not retained. |
@@ -212,7 +212,7 @@ available; `unsupported` is a valid form outside the implemented stage;
 | Stage | Codes |
 |---|---|
 | Parse | `parse.syntax`, `parse.literal_out_of_range`, `parse.source_limit`, `parse.token_limit`, `parse.allocation_failure` |
-| Check | `check.entry`, `check.duplicate_operation`, `check.unresolved`, `check.not_callable`, `check.unsupported`, `check.mismatch`, `check.infinite_type`, `check.effect_conflict`, `check.invalid_handle`, `check.resource.<cause>` |
+| Check | `check.entry`, `check.duplicate_operation`, `check.unresolved`, `check.non_exhaustive`, `check.refutable_pattern`, `check.duplicate_binder`, `check.not_callable`, `check.unsupported`, `check.mismatch`, `check.infinite_type`, `check.effect_conflict`, `check.invalid_handle`, `check.resource.<cause>` |
 | IR | `ir.unsupported`, `ir.inconsistent_analysis`, `ir.work_limit`, `ir.allocation` |
 | Specialization | `specialization.unsupported`, `specialization.inconsistent_analysis`, `specialization.<limit>` |
 | Emission | `emission.invalid_plan`, `emission.<limit>` |
@@ -234,13 +234,15 @@ deterministic. Wide characters and emoji count by display width, not scalar
 count.
 
 If full output exceeds `max_output_bytes`, human output keeps a valid UTF-8
-prefix and appends a truncation marker. JSON output is replaced by a valid
-minimal object carrying the schema and original code with `"truncated":true`,
-or by `{"truncated":true}` if the limit is smaller. A limit too small for
-even that returns `LimitError`. Source scanning charges every examined byte;
-exceeding the cumulative budget marks affected spans `scan_limit` instead of
-scanning further. Long-line alignment may scan a clipped line more than once
-within that budget.
+prefix that ends at an extended grapheme boundary and appends one truncation
+marker. JSON string values escape the same terminal-control, bidi and BOM set
+as human output using JSON `\u....` escapes. JSON output is replaced by a
+valid minimal object carrying the schema and original code with
+`"truncated":true`, or by `{"truncated":true}` if the limit is smaller. A limit
+too small for even that returns `LimitError`. Source scanning charges every
+examined byte; exceeding the cumulative budget marks affected spans
+`scan_limit` instead of scanning further. Long-line alignment may scan a
+clipped line more than once within that budget.
 
 ## CLI and CI behavior
 
@@ -262,8 +264,11 @@ CI fixtures live in `glia/diagnostic/tests/fixtures/`. Each case has
 `.human` (brief default), `.detailed.human` and `.json` files where
 applicable: `source_mismatch`, `source_parse`, `unsupported`, `limit`,
 `interrupted`, `conflict` (failed `q h` application), `beginner_syntax`,
-`beginner_unbound`, `beginner_not_callable` and `beginner_mismatch`. They are
-byte-compared by `glia/diagnostic/tests/render.rs`.
+`beginner_unbound`, `beginner_not_callable`, `beginner_mismatch`,
+`incomplete_input`, `source_unavailable`, `revision_mismatch` and
+`unicode_multiline`. They are byte-compared, and the corpus is checked for
+progressive disclosure, terminal-safe strings and one-marker ownership, by
+`glia/diagnostic/tests/render.rs`.
 
 ## Integration contract needed by CLI and shell
 

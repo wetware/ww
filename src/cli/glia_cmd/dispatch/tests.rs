@@ -321,3 +321,22 @@ async fn warnings_are_absent_for_pre_send_failures_and_successful_compilation() 
         "successful compilation emitted stderr including warnings"
     );
 }
+
+#[test]
+fn post_process_unconfirmed_cleanup_renders_the_fixed_warning() {
+    let consumed = Arc::new(AtomicUsize::new(0));
+    let report = Report {
+        result: Err(anyhow::anyhow!(
+            "source compilation interrupted or transfer failed"
+        )),
+        stage: "driver",
+        exit: None,
+        cleanup: Cleanup::Unconfirmed,
+        ..report(Ok(Artifact(consumed)))
+    };
+    let rendered = format!("{:#}", report.accepted().err().expect("expected error"));
+    assert_eq!(
+        rendered,
+        "source compilation interrupted or transfer failed\nWarning: The compiler process may still be running; cleanup could not be confirmed."
+    );
+}
