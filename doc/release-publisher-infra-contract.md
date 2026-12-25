@@ -76,7 +76,9 @@ GitHub Actions requires a literal queue mode. The PR workflow uses the default
 The push workflow keeps `queue: max` and holds the per-ref group shared with
 `rust.yml`, including integration pushes to `glia/first-command`. Both callers
 use the same jobs in `fast.yml`; direct PR runs retain required check names and
-reusable calls use isolated per-run groups.
+reusable calls use isolated per-run groups. Push checks from the wrapper carry
+the reusable-caller `checks /` prefix (for example `checks / Test`), matching
+the master push wrapper; direct PR check names remain unchanged.
 
 #### Test selection
 
