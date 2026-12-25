@@ -141,6 +141,7 @@ name = "ww"
 path = "src/cli/main.rs"
 
 [dev-dependencies]
+glia-diagnostic = { path = "glia/diagnostic" }
 glia-frontend = { path = "glia/frontend" }
 release = { path = "crates/release", features = ["package"] }
 authority = { package = "wetware-authority", path = "crates/authority", features = ["test-support"] }
