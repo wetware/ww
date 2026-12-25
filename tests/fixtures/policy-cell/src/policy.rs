@@ -50,6 +50,7 @@ async fn stage(offer: execution_offer::Client, image: Option<&[u8]>) -> capnp::R
 
 struct Grants {
     peer: Vec<u8>,
+    command_path: Vec<Vec<u8>>,
     stat: Option<stat::Client>,
     service: service::Client,
     execution: Option<Execution>,
@@ -63,6 +64,7 @@ impl membrane::Server for Grants {
     ) -> capnp::Result<()> {
         let mut grant = results.get();
         grant.set_peer_id(&self.peer);
+        system::set_command_path(grant.reborrow(), &self.command_path)?;
         if let Some(stat) = &self.stat {
             grant.set_stat(stat.clone());
         }
@@ -189,6 +191,12 @@ impl auth_policy::Server for Policy {
             .set_bytes(if self.mode == "malformed" { &[] } else { id });
         grant.set_session(capnp_rpc::new_client(Grants {
             peer: source.peer.clone(),
+            // In the stock replacement case only Bob receives the search path.
+            command_path: if id == bob {
+                source.command_path.clone()
+            } else {
+                Vec::new()
+            },
             stat,
             service,
             execution,
@@ -290,7 +298,17 @@ pub(super) async fn run() -> capnp::Result<()> {
             }
             system::get_extra(&extras, "service")?
         };
+        let command_path = if stock && mode == "general" {
+            let root = PathBuf::from(std::env::var("WW_ROOT").map_err(failed)?);
+            let priority = fs::read(root.join("etc/priority"))?;
+            let mut path = system::command_path(grant)?;
+            path.insert(0, priority);
+            path
+        } else {
+            Vec::new()
+        };
         let source = Grants {
+            command_path,
             peer: grant.get_peer_id()?.to_vec(),
             stat: Some(grant.get_stat()?),
             service,

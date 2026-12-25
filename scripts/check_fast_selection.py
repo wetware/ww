@@ -56,6 +56,7 @@ FIXTURE_TIERS = {
     "routing-key-probe": "full",
     "stream-lifecycle-probe": "full",
     "remote-executor": "manual",
+    "tidepool/http": "manual",
     "policy-cell": POLICY,
     "topic": TOPIC,
     "topic/host": TOPIC,
