@@ -128,6 +128,35 @@ impl<'a> Expr<'a> {
         self.arena[self.id].span.clone()
     }
 
+    pub(crate) fn arena_expressions(
+        self,
+    ) -> impl ExactSizeIterator<Item = Expr<'a>> + DoubleEndedIterator + 'a {
+        let arena = self.arena;
+        (0..arena.expressions.len()).map(move |index| Expr {
+            arena,
+            id: ExprId(index),
+        })
+    }
+
+    pub(crate) fn arena_expr(self, index: usize) -> Option<Expr<'a>> {
+        self.arena.expressions.get(index)?;
+        Some(Expr {
+            arena: self.arena,
+            id: ExprId(index),
+        })
+    }
+
+    pub(crate) fn arena_definitions(
+        self,
+    ) -> impl ExactSizeIterator<Item = Definition<'a>> + DoubleEndedIterator + 'a {
+        let arena = self.arena;
+        arena.definition_ids().map(|id| arena.definition(id))
+    }
+
+    pub(crate) fn arena_definition(self, index: usize) -> Option<Definition<'a>> {
+        self.arena.definition_at(index)
+    }
+
     /// Inspect one level without allocating or descending into children.
     pub fn kind(self) -> Expression<'a> {
         use Expression::*;
@@ -376,6 +405,7 @@ impl<'a> Arms<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Arguments<'a> {
     arena: &'a Arena,
     args: &'a [ExprId],

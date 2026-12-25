@@ -91,9 +91,24 @@ impl Graph {
     pub fn joins(&self) -> &[Join] {
         &self.schemes.joins
     }
+
+    #[cfg(test)]
+    pub(crate) fn join_mut(&mut self, index: usize) -> Option<&mut Join> {
+        self.schemes.joins.get_mut(index)
+    }
 }
 
 impl Transaction<'_> {
+    /// Read-only access to joins already constructed in this transaction.
+    pub(crate) fn joins(&self) -> &[Join] {
+        &self.graph.schemes.joins
+    }
+
+    /// True only for a proved fixed-empty row in the current graph.
+    pub(crate) fn row_is_empty(&self, row: Row) -> bool {
+        self.graph.row_is_empty(row)
+    }
+
     /// Identify the first arrow's latent effect at this particular use.
     pub fn call_effect(&mut self, id: InstanceId) -> Result<JoinOperand, Error> {
         self.call_operand(id, None)

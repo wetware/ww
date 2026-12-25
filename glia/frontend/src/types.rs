@@ -234,6 +234,28 @@ impl Graph {
         self.find(ty, work).map(|(root, node)| (root, node.shape))
     }
 
+    /// True only for a proved fixed-empty row. Used when indexing static
+    /// callback effect sites so pure construction joins are omitted.
+    pub(crate) fn row_is_empty(&self, id: Row) -> bool {
+        self.row(id)
+            .ok()
+            .is_some_and(|row| row.constant() == Some(0))
+    }
+
+    /// Read-only shape lookup for checker observations. Makes no allocation and
+    /// charges no work. Corrupt or stale handles return None.
+    pub(crate) fn shape(&self, ty: Ty) -> Option<Shape> {
+        let mut id = ty;
+        for _ in 0..=self.nodes.len() {
+            let node = self.node(id).ok()?;
+            if node.parent == id {
+                return Some(node.shape);
+            }
+            id = node.parent;
+        }
+        None
+    }
+
     pub fn constraints(&self) -> &[RowEquality] {
         &self.constraints
     }
@@ -360,6 +382,12 @@ impl<'a> Transaction<'a> {
 
     pub fn constraints(&self) -> &[RowEquality] {
         &self.graph.constraints[self.equalities..]
+    }
+
+    /// Read-only graph access for post-check index construction. Callers must
+    /// not retain this borrow across a mutable transaction operation.
+    pub(crate) fn graph(&self) -> &Graph {
+        self.graph
     }
 
     /// Check the same obligations as commit, then discard the refinements.
