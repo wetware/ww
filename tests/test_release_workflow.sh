@@ -5,6 +5,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORKFLOW="${1:-$ROOT_DIR/.github/workflows/rust.yml}"
 FAST_WORKFLOW="${2:-$ROOT_DIR/.github/workflows/fast.yml}"
+FAST_PUSH_WORKFLOW="${3:-$ROOT_DIR/.github/workflows/fast-push.yml}"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -130,7 +131,7 @@ grep -Fq 'name: Validate public release package library' "$WORKFLOW" \
 
 # The fast workflow is callable by the producer, but routine events must
 # have no path to image publication, signing, or producer artifacts.
-if grep -Eq 'packages: write|ww-master|release-source|tested-image.tar|producer_artifacts.py record|docker push|release-signing|WW_RELEASE_SIGNING_KEY|wetware/infra' "$FAST_WORKFLOW"; then
+if grep -Eq 'packages: write|ww-master|release-source|tested-image.tar|producer_artifacts.py record|docker push|release-signing|WW_RELEASE_SIGNING_KEY|wetware/infra' "$FAST_WORKFLOW" "$FAST_PUSH_WORKFLOW"; then
   fail 'fast workflow contains a release operation'
 fi
 
@@ -203,8 +204,92 @@ for old, new in mutations:
 print(f'PASS: producer artifact contract and {len(mutations)} mutation controls')
 PYGUARD
 
+# Pin workflow-level concurrency and the push wrapper. GitHub rejects
+# queue: max with cancel-in-progress: true, so PR cancellation lives in fast.yml
+# while push and release retain queue: max in fast-push.yml and rust.yml.
+ruby -ryaml - "$WORKFLOW" "$FAST_WORKFLOW" "$FAST_PUSH_WORKFLOW" <<'RUBY'
+def trigger_events(workflow)
+  header = workflow.split("\non:\n", 2)[1]
+  raise 'missing on block' unless header
+  triggers = header.split(/^[^ #\s]/, 2)[0]
+  triggers.scan(/^  (\w+):/).flatten.sort
+end
+
+def concurrency_error(release_text, fast_text, push_text)
+  release = YAML.safe_load(release_text)
+  fast = YAML.safe_load(fast_text)
+  push = YAML.safe_load(push_text)
+  pr = "github.event_name == 'pull_request' && github.workflow == 'Fast CI'"
+  expected_fast = {
+    'group' => "\${{ #{pr} && format('ww-fast-pr-{0}', github.event.pull_request.number) || format('ww-fast-{0}', github.run_id) }}",
+    'cancel-in-progress' => "\${{ #{pr} }}"
+  }
+  expected_release = {
+    'group' => 'ww-release-${{ github.ref }}',
+    'cancel-in-progress' => false,
+    'queue' => 'max'
+  }
+  branches = 'branches: [ "master", "staging", "glia/first-command" ]'
+  return 'Fast CI PR workflow must use per-PR cancellation without queue: max' unless
+    fast['name'] == 'Fast CI' &&
+    fast['concurrency'] == expected_fast &&
+    !fast['concurrency'].key?('queue')
+  return 'push and release must keep the same non-canceling per-ref max queue' unless
+    push['concurrency'] == expected_release && release['concurrency'] == expected_release
+  expected_checks = {
+    'uses' => './.github/workflows/fast.yml',
+    'permissions' => {
+      'contents' => 'read', 'pull-requests' => 'read', 'pages' => 'write', 'id-token' => 'write'
+    }
+  }
+  return 'push wrapper must call Fast CI with the required permissions' unless
+    push['name'] == 'Fast CI (push)' && push['jobs'] == { 'checks' => expected_checks }
+  return 'Fast CI must run directly only for PRs and reusable callers' unless
+    trigger_events(fast_text) == ['pull_request', 'workflow_call']
+  return 'push wrapper must handle push only' unless trigger_events(push_text) == ['push']
+  return 'release workflow must stay workflow_dispatch only' unless trigger_events(release_text) == ['workflow_dispatch']
+  return 'PR and push triggers must cover master, staging and glia/first-command' unless
+    fast_text.scan(branches).length == 1 && push_text.scan(branches).length == 1
+  nil
+end
+
+release_path, fast_path, push_path = ARGV
+release_text, fast_text, push_text = ARGV.map { |path| File.read(path) }
+error = concurrency_error(release_text, fast_text, push_text)
+abort error if error
+mutations = [
+  [1, "github.event_name == 'pull_request' && github.workflow == 'Fast CI'", "github.event_name == 'pull_request'", 'remove direct-PR workflow guard'],
+  [1, "format('ww-fast-pr-{0}', github.event.pull_request.number)", "format('ww-fast-pr-{0}', github.run_id)", 'remove per-PR group identity'],
+  [1, "  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.workflow == 'Fast CI' }}", '  cancel-in-progress: true', 'cancel push or reusable calls'],
+  [1, "  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.workflow == 'Fast CI' }}", '  cancel-in-progress: false', 'disable PR cancellation'],
+  [1, "  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.workflow == 'Fast CI' }}\n", "  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.workflow == 'Fast CI' }}\n  queue: max\n", 'add incompatible queue: max'],
+  [1, "on:\n  pull_request:\n", "on:\n  push:\n    branches: [ \"master\", \"staging\", \"glia/first-command\" ]\n  pull_request:\n", 'restore direct push trigger in fast.yml'],
+  [1, "branches: [ \"master\", \"staging\", \"glia/first-command\" ]", "branches: [ \"master\", \"staging\" ]", 'drop glia/first-command from PR trigger'],
+  [2, '  group: ww-release-${{ github.ref }}', '  group: ww-fast-push-${{ github.ref }}', 'separate push from release queue'],
+  [2, '  cancel-in-progress: false', '  cancel-in-progress: true', 'cancel push or release runs'],
+  [2, '  queue: max', '  queue: single', 'remove push queue: max'],
+  [2, 'branches: [ "master", "staging", "glia/first-command" ]', 'branches: [ "master", "staging" ]', 'drop glia/first-command from push wrapper'],
+  [2, '      id-token: write', '      id-token: read', 'reduce push caller permission ceiling'],
+  [2, 'uses: ./.github/workflows/fast.yml', 'uses: ./.github/workflows/other.yml', 'wrong reusable workflow'],
+  [0, '  group: ww-release-${{ github.ref }}', '  group: ww-release-${{ github.sha }}', 'change release per-ref queue scope']
+]
+mutations.each do |file_index, old, new, label|
+  texts = [release_text, fast_text, push_text]
+  raise "mutation target missing for #{label}: #{old.inspect}" unless texts[file_index].include?(old)
+  mutated = texts.dup
+  mutated[file_index] = texts[file_index].sub(old, new)
+  accepted = begin
+    concurrency_error(*mutated).nil?
+  rescue Psych::SyntaxError
+    false
+  end
+  raise "concurrency guard accepted negative control: #{label}" if accepted
+end
+puts "PASS: Fast CI concurrency, push/release preservation and #{mutations.length} negative controls"
+RUBY
+
 # Execute the workflow's actual join gate, including failure and partial reruns.
-python3 - "$WORKFLOW" "$FAST_WORKFLOW" "$ROOT_DIR/Makefile" <<'PYQUALIFICATION'
+python3 - "$WORKFLOW" "$FAST_WORKFLOW" "$FAST_PUSH_WORKFLOW" "$ROOT_DIR/Makefile" <<'PYQUALIFICATION'
 import json
 from itertools import product
 from pathlib import Path
@@ -245,11 +330,15 @@ def events(workflow):
 
 text = Path(sys.argv[1]).read_text()
 fast = Path(sys.argv[2]).read_text()
+push = Path(sys.argv[3]).read_text()
 jobs, fast_jobs = jobs_of(text), jobs_of(fast)
 
 require(events(text) == {'workflow_dispatch'}, 'the producer must require a manual dispatch')
-require(events(fast) == {'push', 'pull_request', 'workflow_call'}, 'fast checks must run for PRs, pushes and producer calls')
-require(fast.count('branches: [ "master", "staging", "glia/first-command" ]') == 2, 'both fast triggers must cover master, staging and glia/first-command')
+require(events(fast) == {'pull_request', 'workflow_call'}, 'fast checks must run directly for PRs and accept callers')
+require(events(push) == {'push'}, 'only pushes enter the Fast CI push queue')
+for workflow in (fast, push):
+    require('branches: [ "master", "staging", "glia/first-command" ]' in workflow, 'fast triggers must cover master, staging and glia/first-command')
+
 for job, name in {'fmt': 'Check formatting', 'clippy': 'Clippy', 'solidity': 'Solidity (Foundry)'}.items():
     require(f'    name: {name}\n' in fast_jobs[job], 'required PR check renamed: ' + name)
 require('\npermissions:\n  contents: read\n\n' in fast, 'shared checks must default to read-only')
@@ -298,8 +387,9 @@ def save_enabled(event_name):
     match = re.fullmatch(r"\$\{\{\s*github\.event_name != '([^']+)'\s*\}\}", cache_policy)
     require(match is not None, 'save-if must compare github.event_name')
     return event_name != match.group(1)
-# Glia Fast CI runs directly for push and PR; reusable calls from the
-# release workflow inherit the caller's workflow_dispatch event context.
+# Glia Fast CI runs directly for PRs and via fast-push.yml for pushes;
+# reusable calls from the release workflow inherit the caller's
+# workflow_dispatch event context and use isolated per-run groups.
 require(events(text) == {'workflow_dispatch'} and
         'uses: ./.github/workflows/fast.yml' in jobs['checks'],
         'release qualification caller must inherit workflow_dispatch event context')
@@ -352,7 +442,7 @@ for case in ('attenuated_runtime_recursively_denies_returned_executor_through_re
 
 stage = 'real_cell_stage'
 signed = 'glia_installation::signed_tools_follow_the_running_host_root'
-makefile = Path(sys.argv[3]).read_text()
+makefile = Path(sys.argv[4]).read_text()
 # real_cell_stage is ignored by default. The two core_commands::emission
 # tests are ordinary tests. A filter can drop them while the stage marker
 # still passes, so check the entire rule, including any continuation lines.
