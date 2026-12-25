@@ -2,7 +2,7 @@
 
 This record reconciles the #1101 collection and pipeline acceptance inventory
 with the checker and executable compiler capabilities landed in
-`glia/first-command` at `832c3831e774bb4f0855d618525f0c817df66a16` (including landed PR #1319 observation and #1325 bounded snapshot evidence work).
+`glia/first-command` at `db19d37fb3301da51efd113710066cca33f7e802` (including landed PR #1319 observation, #1325 bounded snapshot evidence and #1320 CI workflow work).
 It changes qualification records only; fixture bytes, schemes, prelude,
 ordinary bootstrap, compiler ABI, authority and existing installations are
 untouched. The disposable installed replay below uses the retained signed
