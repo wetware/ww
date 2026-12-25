@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Keep pull request Rust caches restore-only while branch pushes and release
+  qualification continue saving shared base-branch caches
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
+- Connect Linux and macOS interface observation to opt-in multicast grants.
+  The Host withdraws retired grants before joining workers. Stock discovery
+  remains inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Add `Interfaces.watch` and a bounded Host capability server for discovery
   snapshots. Retiring a generation revokes its grants independently of
   snapshot reads. Stock discovery remains inactive
@@ -31,6 +39,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Report an early native Fast aggregate in pull request checks. The required
   Test gate and every existing check remain unchanged
   ([#1252](https://github.com/wetware/ww/issues/1252)).
+
+- Qualify Tidepool bounded HTTP fetch and link extraction against the canonical
+  fixture with a loopback reference server. The qualification enforces the
+  workload's 64 KiB application-level response bound and leaves the runtime's
+  existing 16 MiB response limit unchanged.
 
 - Add the canonical Tidepool HTTP test fixture with five pinned response
   bodies, a SHA-256 manifest and the expected crawl graph under
