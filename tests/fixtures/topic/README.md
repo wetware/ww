@@ -23,6 +23,13 @@ loopback and isolated Linux veth links.
 The [Interfaces fixture](interfaces.md) exercises one discovery Cell across
 interface changes with direct and filtered PID0 delegation.
 
+The [Survey fixture](survey.md) exercises the fixture-local discovery Cell
+protocol with deterministic timing, two wire encodings, bounded state, and
+controlled and loopback multicast Topics. The [wire-format review](survey-wire-review.md)
+records the compact research comparison. The ratified [Survey v1 fixture](survey-v1.md)
+qualifies the packed Cap'n Proto protocol, active/passive multi-interface Cell,
+overload handling, partition recovery and timing experiments.
+
 ## Production integration
 
 The [Host harness](host/production.rs) creates the production

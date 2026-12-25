@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add fixture-local Survey v1 protocol and ordinary P3 discovery Cell
+  qualification. Packed Cap'n Proto carries request eligibility in the root
+  data word with optional PeerID/transport suffixes. The Cell covers
+  multi-interface snapshots, active/passive connectivity, overload counters
+  and warnings, cancellation, epoch retirement and partition recovery. The
+  provisional startup jitter default is the ratified 0–20 ms; the 0–14 ms
+  and 5–20 ms variants remain comparison evidence. Stock discovery remains
+  inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Add a fixture-local Survey protocol and discovery Cell experiment with
+  deterministic timing, suppression, bounded parsing and packed Cap'n Proto
+  and compact framing. Ordinary P3 Cells exercise controlled and loopback
+  multicast Topics. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Run the native Fast check jobs in parallel with the lockfiles admission
   job instead of serialized behind it. Every Rust build job keeps `--locked`
   enforcement, the fuzz lane verifies its workspace lockfile in-lane, and
