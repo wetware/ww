@@ -2,16 +2,35 @@
 mod observed;
 use super::*;
 use crate::process;
-use authority::discovery_capnp::interfaces;
+use authority::discovery_capnp::{interfaces, Transport};
+use authority::discovery_types::encode_listen_suffix;
 use tokio::sync::watch;
+use ww::rpc::discovery::ConnectivityView;
 use ww::rpc::topic::datagram::InterfaceView;
 
 fn view_for(epoch: EpochGuard) -> Rc<InterfaceView> {
     InterfaceView::new(epoch, 2.try_into().unwrap())
 }
 
+fn install_with(
+    view: &InterfaceView,
+    replace: Option<u64>,
+    host: &Host,
+    listen_suffixes: &[Vec<u8>],
+) -> capnp::Result<u64> {
+    view.publish(replace, host.topic(), host.native_sink(), listen_suffixes)
+}
+
 fn install(view: &InterfaceView, replace: Option<u64>, host: &Host) -> capnp::Result<u64> {
-    view.publish(replace, host.topic(), host.native_sink())
+    install_with(view, replace, host, &[])
+}
+
+fn tcp(port: u16) -> Vec<u8> {
+    encode_listen_suffix(Transport::Tcp, port).unwrap()
+}
+
+fn quic(port: u16) -> Vec<u8> {
+    encode_listen_suffix(Transport::QuicV1, port).unwrap()
 }
 
 // Local harness barrier only. The Cell issues exactly one watch and parks.
@@ -19,6 +38,28 @@ async fn waiter(view: &InterfaceView, pending: bool) {
     while view.has_waiter() != pending {
         tokio::task::yield_now().await;
     }
+}
+
+async fn conn_waiter(view: &ConnectivityView, pending: bool) {
+    while view.has_waiter() != pending {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn connected(control: &Control, expected: bool) {
+    loop {
+        if control.connected.borrow().last().copied() == Some(expected) {
+            return;
+        }
+        control.connected_started.notified().await;
+    }
+}
+
+fn assert_cell_snapshot(control: &Control, revision: u64, expected: &[(u64, Vec<Vec<u8>>)]) {
+    let snapshot = control.snapshot.borrow();
+    let snapshot = snapshot.as_ref().expect("cell did not report listeners");
+    assert_eq!(snapshot.revision, revision);
+    assert_eq!(snapshot.interfaces.as_slice(), expected);
 }
 
 struct Snapshot {
@@ -124,11 +165,11 @@ async fn revisions_cancellation_and_terminal_wakeups() {
             // With no consumer, superseded entries must not accumulate.
             let churn = view_for(epoch.clone());
             let mut owner = host.native_sink();
-            let mut generation = churn.publish(None, host.topic(), owner.clone())?;
+            let mut generation = churn.publish(None, host.topic(), owner.clone(), &[])?;
             for _ in 0..128 {
                 let previous = Rc::downgrade(&owner);
                 owner = host.native_sink();
-                generation = churn.publish(Some(generation), host.topic(), owner.clone())?;
+                generation = churn.publish(Some(generation), host.topic(), owner.clone(), &[])?;
                 assert!(previous.upgrade().is_none());
             }
             drop(owner);
@@ -199,6 +240,7 @@ async fn exercise(executor: executor::Client, filtered: bool) -> capnp::Result<(
         receiver,
     };
     let view = view_for(epoch.clone());
+    let connectivity = ConnectivityView::new(epoch.clone());
     let (control, commands) = Control::new(true);
     let driver: control::Client = capnp_rpc::new_client_from_rc(control.clone());
     let pid0 = launch(
@@ -207,6 +249,7 @@ async fn exercise(executor: executor::Client, filtered: bool) -> capnp::Result<(
         if filtered { "filtered-pid0" } else { "pid0" },
         [
             ("discovery.interfaces", view.client().client),
+            ("discovery.connectivity", connectivity.client().client),
             ("executor", executor.clone().client),
             ("control", driver.client),
         ],
@@ -271,6 +314,7 @@ async fn exercise(executor: executor::Client, filtered: bool) -> capnp::Result<(
         commands.send(Command::Cancel).await.unwrap();
         control.waiting.notified().await;
         waiter(&view, false).await;
+        conn_waiter(&connectivity, false).await;
         assert_eq!(read(&view.client(), 0).await?.revision, 8);
         commands.send(Command::Exit).await.unwrap();
     } else {
@@ -278,6 +322,7 @@ async fn exercise(executor: executor::Client, filtered: bool) -> capnp::Result<(
     }
     check_exit("PID0", &pid0).await?;
     assert!(!view.has_waiter());
+    assert!(!connectivity.has_waiter());
     drop(view);
     for host in [a, b, transient, replacement] {
         host.retire().await;
@@ -293,4 +338,197 @@ async fn one_discovery_cell_tracks_replacements_through_pid0() {
 #[tokio::test]
 async fn custom_pid0_filters_the_same_view() {
     check(async |executor| exercise(executor, true).await).await;
+}
+
+#[tokio::test]
+async fn listeners_and_connectivity_through_pid0() {
+    check(async |executor| {
+        for filtered in [false, true] {
+            let (epochs, receiver) = watch::channel(Epoch::zero());
+            let epoch = EpochGuard {
+                issued_seq: 0,
+                receiver,
+            };
+            let view = view_for(epoch.clone());
+            let connectivity = ConnectivityView::new(epoch.clone());
+            let (control, commands) = Control::new(true);
+            let driver: control::Client = capnp_rpc::new_client_from_rc(control.clone());
+            let pid0 = launch(
+                &executor,
+                &epoch,
+                if filtered { "filtered-pid0" } else { "pid0" },
+                [
+                    ("discovery.interfaces", view.client().client),
+                    ("discovery.connectivity", connectivity.client().client),
+                    ("executor", executor.clone().client),
+                    ("control", driver.client),
+                ],
+            )
+            .await?;
+            let recorder = recorder();
+            let a = Host::new(epoch.clone(), recorder.clone())?;
+            let b = Host::configured(
+                epoch.clone(),
+                recorder.clone(),
+                Interface {
+                    index: 8,
+                    local: Ipv4Addr::new(192, 0, 2, 2),
+                },
+                GROUP,
+            )?;
+            let replacement = Host::new(epoch.clone(), recorder.clone())?;
+            let first = u64::from(!filtered);
+
+            applied(&control, &pid0, 1, 0, 0).await;
+            assert_cell_snapshot(&control, 1, &[]);
+            park(&control, &view).await;
+            connected(&control, false).await;
+            conn_waiter(&connectivity, true).await;
+
+            let a_suffix = vec![tcp(2025)];
+            let b_suffix = vec![tcp(2026), quic(2027)];
+            let a_id = install_with(&view, None, &a, &a_suffix)?;
+            assert_eq!(a_id, 2);
+            applied(&control, &pid0, 2, first, first).await;
+            let expected = if filtered {
+                vec![]
+            } else {
+                vec![(2, a_suffix.clone())]
+            };
+            assert_cell_snapshot(&control, 2, &expected);
+            if !filtered {
+                deliver(&a, 1).await?;
+            }
+            park(&control, &view).await;
+
+            let b_id = install_with(&view, None, &b, &b_suffix)?;
+            assert_eq!(b_id, 3);
+            applied(&control, &pid0, 3, first + 1, first + 1).await;
+            // The custom PID0 hides generation 2 and removes QUIC suffixes.
+            let expected = if filtered {
+                vec![(3, vec![tcp(2026)])]
+            } else {
+                vec![(2, a_suffix.clone()), (3, b_suffix.clone())]
+            };
+            assert_cell_snapshot(&control, 3, &expected);
+            // The snapshot sink preserves the selected QUIC v1 transport.
+            let snapshot = read(&view.client(), 0).await?;
+            let (_, _, b_sink) = snapshot
+                .entries
+                .iter()
+                .find(|(generation, _, _)| *generation == b_id)
+                .unwrap();
+            let proposed = peer(9).to_bytes();
+            submit_with(
+                b_sink,
+                &proposed,
+                *SOURCE.ip(),
+                43145,
+                Some(Transport::QuicV1),
+            )
+            .await?;
+            {
+                let record = recorder.records.borrow_mut().pop().unwrap();
+                assert_eq!(record.transport, Transport::QuicV1);
+                assert_eq!(record.address.port(), 43145);
+            }
+            submit_with(b_sink, &proposed, *SOURCE.ip(), 43145, Some(Transport::Tcp)).await?;
+            {
+                let record = recorder.records.borrow_mut().pop().unwrap();
+                assert_eq!(record.transport, Transport::Tcp);
+                assert_eq!(record.address.port(), 43145);
+            }
+            deliver(&b, 2).await?;
+            park(&control, &view).await;
+
+            // Listener-only update preserves generation 3 and its subscription.
+            let b_updated = vec![quic(2029)];
+            assert_eq!(view.update_listeners(b_id, &b_updated)?, 4);
+            applied(&control, &pid0, 4, first + 1, first + 1).await;
+            let expected = if filtered {
+                vec![(3, vec![])]
+            } else {
+                vec![(2, a_suffix.clone()), (3, b_updated.clone())]
+            };
+            assert_cell_snapshot(&control, 4, &expected);
+            deliver(&b, 3).await?;
+            park(&control, &view).await;
+
+            // Withdraw both listeners from interface 2; request-only remains valid.
+            assert_eq!(view.update_listeners(a_id, &[])?, 5);
+            applied(&control, &pid0, 5, first + 1, first + 1).await;
+            let expected = if filtered {
+                vec![(3, vec![])]
+            } else {
+                vec![(2, vec![]), (3, b_updated.clone())]
+            };
+            assert_cell_snapshot(&control, 5, &expected);
+            // Keep the fixture's shared recording window below its rate limit.
+            recorder.second.set(1);
+            if !filtered {
+                deliver(&a, 4).await?;
+            }
+            deliver(&b, 5).await?;
+
+            let before = read(&view.client(), 0).await?;
+            let (_, old_topic, old_sink) = before
+                .entries
+                .iter()
+                .find(|(generation, _, _)| *generation == a_id)
+                .unwrap();
+            park(&control, &view).await;
+
+            // Connectivity transitions run independently of the interface barrier.
+            conn_waiter(&connectivity, true).await;
+            assert!(connectivity.set(true)?);
+            connected(&control, true).await;
+            conn_waiter(&connectivity, true).await;
+            assert!(connectivity.set(false)?);
+            connected(&control, false).await;
+            conn_waiter(&connectivity, true).await;
+            deliver(&b, 6).await?;
+            let replacement_id = install_with(&view, Some(a_id), &replacement, &[tcp(2030)])?;
+            assert_eq!(replacement_id, 6);
+            applied(&control, &pid0, 6, first + 2, 2).await;
+            let expected = if filtered {
+                vec![(3, vec![]), (6, vec![tcp(2030)])]
+            } else {
+                vec![(3, b_updated.clone()), (6, vec![tcp(2030)])]
+            };
+            assert_cell_snapshot(&control, 6, &expected);
+            rejected(old_topic, old_sink, CallFailureCode::TargetRevoked).await;
+            view.withdraw(a_id)?;
+            assert_eq!(read(&view.client(), 0).await?.revision, 6);
+            let error = view.update_listeners(a_id, &[tcp(9)]).unwrap_err();
+            assert_eq!(
+                call_failure_code(&error),
+                Some(CallFailureCode::TargetRevoked)
+            );
+            deliver(&replacement, 7).await?;
+            deliver(&b, 8).await?;
+
+            park(&control, &view).await;
+            control.waiting.notified().await;
+            if filtered {
+                commands.send(Command::Cancel).await.unwrap();
+                control.waiting.notified().await;
+                waiter(&view, false).await;
+                conn_waiter(&connectivity, false).await;
+                assert_eq!(read(&view.client(), 0).await?.revision, 6);
+                commands.send(Command::Exit).await.unwrap();
+            } else {
+                epochs.send_modify(|current| current.seq += 1);
+            }
+            check_exit("PID0", &pid0).await?;
+            assert!(!view.has_waiter());
+            assert!(!connectivity.has_waiter());
+            drop(view);
+            drop(connectivity);
+            for host in [a, b, replacement] {
+                host.retire().await;
+            }
+        }
+        Ok(())
+    })
+    .await;
 }

@@ -4,7 +4,8 @@ use capnp::capability::FromClientHook;
 use membrane::{membrane_with_guarded_handoff, MethodProfile};
 use std::{collections::BTreeMap, rc::Rc};
 use system::{
-    discovery_capnp::{candidate_sink, datagram, interfaces},
+    discovery_capnp::{candidate_sink, connectivity, datagram, interfaces, Transport},
+    discovery_types::parse_listen_suffix,
     system_capnp::{executor, membrane as graft},
     topic_capnp::{consumer, publisher, subscriber, subscription, topic},
 };
@@ -34,7 +35,22 @@ impl interfaces::Server for Filter {
         out.set_revision(snapshot.get_revision());
         let mut rows = out.init_interfaces(visible.len() as u32);
         for (i, row) in visible.into_iter().enumerate() {
-            rows.set_with_caveats(i as u32, row)?;
+            let mut out_row = rows.reborrow().get(i as u32);
+            out_row.set_generation(row.get_generation());
+            out_row.set_topic(row.get_topic()?);
+            out_row.set_sink(row.get_sink()?);
+            let kept: Vec<_> = row
+                .validated_listen_suffixes()?
+                .into_iter()
+                .filter(|suffix| {
+                    parse_listen_suffix(suffix)
+                        .is_some_and(|(transport, _)| transport == Transport::Tcp)
+                })
+                .collect();
+            let mut suffixes = out_row.init_listen_suffixes(kept.len() as u32);
+            for (index, suffix) in kept.iter().enumerate() {
+                suffixes.set(index as u32, suffix);
+            }
         }
         Ok(())
     }
@@ -43,6 +59,7 @@ impl interfaces::Server for Filter {
 struct ChildGrant {
     peer: Vec<u8>,
     interfaces: interfaces::Client,
+    connectivity: connectivity::Client,
     control: control::Client,
 }
 
@@ -54,9 +71,10 @@ impl graft::Server for ChildGrant {
     ) -> capnp::Result<()> {
         let mut root = results.get();
         root.set_peer_id(&self.peer);
-        let mut extras = root.init_extras(2);
+        let mut extras = root.init_extras(3);
         for (i, (name, cap)) in [
             ("discovery.interfaces", &self.interfaces.client),
+            ("discovery.connectivity", &self.connectivity.client),
             ("control", &self.control.client),
         ]
         .into_iter()
@@ -76,6 +94,7 @@ pub(super) async fn pid0(root: graft::Client, filtered: bool) -> capnp::Result<(
     let extras = grant.get_extras()?;
     let executor: executor::Client = system::get_extra(&extras, "executor")?;
     let mut interfaces = system::get_extra(&extras, "discovery.interfaces")?;
+    let connectivity: connectivity::Client = system::get_extra(&extras, "discovery.connectivity")?;
     if filtered {
         interfaces = capnp_rpc::new_client(Filter(interfaces));
     }
@@ -86,6 +105,7 @@ pub(super) async fn pid0(root: graft::Client, filtered: bool) -> capnp::Result<(
     spawn.get().set_membrane(capnp_rpc::new_client(ChildGrant {
         peer: grant.get_peer_id()?.to_vec(),
         interfaces,
+        connectivity,
         control: system::get_extra(&extras, "control")?,
     }));
     let child = spawn.send().promise.await?.get()?.get_process()?;
@@ -185,25 +205,44 @@ async fn follow(view: interfaces::Client, control: control::Client) -> capnp::Re
         after = snapshot.get_revision();
         let rows = snapshot.get_interfaces()?;
         assert!(rows.len() <= 2);
-        active.retain(|id, _| rows.iter().any(|row| row.get_generation() == *id));
-        for row in rows {
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                active.entry(row.get_generation())
-            {
-                match subscribe(row.get_topic()?, row.get_sink()?).await {
-                    Ok(handle) => {
-                        slot.insert(handle);
-                        starts += 1;
-                    }
-                    // Retirement can overtake an in-flight snapshot. The
-                    // next revision reconciles without retrying this grant.
-                    Err(e)
-                        if membrane::call_failure_code(&e)
-                            == Some(membrane::CallFailureCode::TargetRevoked) => {}
-                    Err(e) => return Err(e),
+        let mut visible = Vec::with_capacity(rows.len() as usize);
+        for row in rows.iter() {
+            visible.push((row.get_generation(), row.validated_listen_suffixes()?));
+        }
+        active.retain(|id, _| visible.iter().any(|(generation, _)| generation == id));
+        for row in rows.iter() {
+            let generation = row.get_generation();
+            if active.contains_key(&generation) {
+                continue;
+            }
+            match subscribe(row.get_topic()?, row.get_sink()?).await {
+                Ok(handle) => {
+                    active.insert(generation, handle);
+                    starts += 1;
+                }
+                // Retirement can overtake an in-flight snapshot. The
+                // next revision reconciles without retrying this grant.
+                Err(e)
+                    if membrane::call_failure_code(&e)
+                        == Some(membrane::CallFailureCode::TargetRevoked) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut report = control.listeners_request();
+        {
+            let mut params = report.get();
+            params.set_revision(after);
+            let mut list = params.init_interfaces(visible.len() as u32);
+            for (index, (generation, suffixes)) in visible.iter().enumerate() {
+                let mut row = list.reborrow().get(index as u32);
+                row.set_generation(*generation);
+                let mut out = row.init_suffixes(suffixes.len() as u32);
+                for (suffix_index, suffix) in suffixes.iter().enumerate() {
+                    out.set(suffix_index as u32, suffix);
                 }
             }
         }
+        report.send().promise.await?;
         // Block only at the harness barrier. RPC callbacks remain runnable.
         let mut applied = control.entered_request();
         applied
@@ -217,13 +256,18 @@ pub(super) async fn discovery(root: graft::Client) -> capnp::Result<()> {
     let reply = root.graft_request().send().promise.await?;
     let grant = reply.get()?;
     let extras = grant.get_extras()?;
-    assert_eq!(extras.len(), 2);
+    assert_eq!(extras.len(), 3);
     assert!(!grant.has_runtime() && !grant.has_network() && !grant.has_routing());
     let control: control::Client = system::get_extra(&extras, "control")?;
     let view = system::get_extra(&extras, "discovery.interfaces")?;
+    let connectivity: connectivity::Client = system::get_extra(&extras, "discovery.connectivity")?;
     let stop = control.next_request().send().promise;
-    match futures::future::select(Box::pin(follow(view, control.clone())), stop).await {
-        futures::future::Either::Left((result, _)) => result,
+    let work = futures::future::try_join(
+        follow(view, control.clone()),
+        follow_connectivity(connectivity, control.clone()),
+    );
+    match futures::future::select(Box::pin(work), stop).await {
+        futures::future::Either::Left((result, _)) => result.map(|_| ()),
         futures::future::Either::Right((reply, pending)) => {
             assert_eq!(reply?.get()?.get_command()?, Command::Cancel);
             drop(pending);
@@ -232,5 +276,45 @@ pub(super) async fn discovery(root: graft::Client) -> capnp::Result<()> {
             assert_eq!(next.get()?.get_command()?, Command::Exit);
             Ok(())
         }
+    }
+}
+
+fn connectivity_request(
+    view: &connectivity::Client,
+    after: u64,
+) -> capnp::capability::Request<connectivity::watch_params::Owned, connectivity::watch_results::Owned>
+{
+    let mut call = view.watch_request();
+    call.get().set_after(after);
+    call
+}
+
+async fn follow_connectivity(
+    connectivity: connectivity::Client,
+    control: control::Client,
+) -> capnp::Result<()> {
+    let mut after = 0;
+    loop {
+        let reply = match connectivity_request(&connectivity, after)
+            .send()
+            .promise
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error)
+                if membrane::call_failure_code(&error)
+                    == Some(membrane::CallFailureCode::StaleEpoch) =>
+            {
+                return Ok(())
+            }
+            Err(error) => return Err(error),
+        };
+        let snapshot = reply.get()?;
+        let revision = snapshot.get_revision();
+        assert!(revision > after);
+        after = revision;
+        let mut call = control.connected_request();
+        call.get().set_connected(snapshot.get_connected());
+        call.send().promise.await?;
     }
 }
