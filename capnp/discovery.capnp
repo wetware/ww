@@ -28,7 +28,9 @@ interface CandidateSink @0x903644046d2ae01c {
   # fixes the interface generation. No prior datagram is required. Success
   # acknowledges local admission only. A hint confers no identity, membership
   # or execution rights. Existing callers that omit transport select tcp.
-  # Unknown transport values are rejected and never select tcp.
+  # Unknown transport values are rejected and never select tcp. A sink
+  # compiled from the pre-transport schema ignores this field and treats
+  # every candidate as tcp, including QUIC v1.
 }
 
 using Topic = import "topic.capnp".Topic;

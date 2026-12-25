@@ -88,6 +88,39 @@ mod wire_type_id_tests {
     use capnp::traits::HasTypeId;
 
     #[test]
+    fn legacy_submit_sink_ignores_new_transport_field() -> capnp::Result<()> {
+        use crate::discovery_capnp::{candidate_sink, Transport};
+        use crate::test_session_capnp::{legacy_socket_address, legacy_submit_params};
+        use capnp::message::Builder;
+
+        let mut msg = Builder::new_default();
+        {
+            let mut params = msg.init_root::<candidate_sink::submit_params::Builder>();
+            params.set_peer_id(b"peer");
+            params.set_transport(Transport::QuicV1);
+            let mut destination = params.init_destination();
+            destination.set_ipv4(u32::from_be_bytes([192, 0, 2, 22]));
+            destination.set_port(2025);
+        }
+        let current = msg.get_root_as_reader::<candidate_sink::submit_params::Reader>()?;
+        assert_eq!(current.get_peer_id()?, b"peer");
+        assert_eq!(current.require_transport()?, Transport::QuicV1);
+
+        // A pre-transport sink reads the unchanged fields and never sees transport.
+        let legacy = msg.get_root_as_reader::<legacy_submit_params::Reader>()?;
+        assert_eq!(legacy.get_peer_id()?, b"peer");
+        let destination = legacy.get_destination()?;
+        assert_eq!(destination.get_port(), 2025);
+        match destination.which()? {
+            legacy_socket_address::Which::Ipv4(ip) => {
+                assert_eq!(ip, u32::from_be_bytes([192, 0, 2, 22]));
+            }
+            _ => panic!("expected IPv4 destination"),
+        }
+        Ok(())
+    }
+
+    #[test]
     fn schema_type_ids_are_pinned() {
         assert_eq!(
             <crate::auth_capnp::signer::Client as HasTypeId>::TYPE_ID,

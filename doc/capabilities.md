@@ -156,6 +156,17 @@ identity, membership or execution authority. The
 production transport dialing belongs to the interface-scoped QUIC
 integration.
 
+Cap'n Proto evolution preserves the legacy TCP direction: an older TCP
+caller omits the added field and selects `tcp`. The reverse direction is
+not safe. A sink compiled from the pre-transport schema has no field for
+transport and ignores the added data word. It reads the same PeerID and
+destination pointer and treats a QUIC v1 candidate as TCP without an
+error. Because FHS images can upgrade independently from the native Host,
+a new Cell can outlive a legacy Host sink after stock discovery
+activation. The capability carries no schema negotiation that would
+detect this combination. The authority binding tests pin the legacy
+reader view of a QUIC v1 submission.
+
 On Linux and macOS, the Host can explicitly open a
 [`MulticastTopic`](../src/host/multicast.rs) for one IPv4 interface generation.
 It owns the adapter, two interface-bound sockets and one tracked local I/O

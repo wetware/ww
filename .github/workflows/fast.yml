@@ -456,6 +456,8 @@ jobs:
           datagram::tests::interfaces::one_discovery_cell_tracks_replacements_through_pid0 \
           datagram::tests::interfaces::observed::observer_recovery_keeps_one_cell_and_joins_owners \
           datagram::tests::interfaces::custom_pid0_filters_the_same_view \
+          datagram::tests::interfaces::listeners_and_connectivity_through_pid0 \
+          datagram::tests::candidate_submission_distinguishes_tcp_and_quic_v1 \
           datagram::tests::independent_grants_and_source_metadata \
           datagram::tests::bounded_fanout_and_independent_revocation \
           datagram::tests::sink_grant_selects_the_generation_independently_of_reception \

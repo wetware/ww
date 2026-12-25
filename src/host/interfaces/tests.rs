@@ -479,7 +479,7 @@ async fn listener_metadata_updates_preserve_grants_and_cancel_on_retirement() {
     impl authority::discovery_capnp::candidate_sink::Server for Sink {}
 
     check(async {
-        let (_epochs, receiver) = watch::channel(Epoch::zero());
+        let (epochs, receiver) = watch::channel(Epoch::zero());
         let epoch = EpochGuard {
             issued_seq: 0,
             receiver,
@@ -602,9 +602,12 @@ async fn listener_metadata_updates_preserve_grants_and_cancel_on_retirement() {
         assert_eq!(read().await, (5, vec![(3, vec![quic.clone()])]));
         assert_eq!(grants.update_listeners(b.interface.index, &[]).unwrap(), 6);
         assert_eq!(read().await, (6, vec![(3, vec![])]));
+        epochs.send_modify(|epoch| epoch.seq += 1);
+        let error = grants.update_listeners(b.interface.index, &[]).unwrap_err();
+        assert_eq!(call_failure_code(&error), Some(CallFailureCode::StaleEpoch));
         active_a.await.unwrap();
+        active_b.await.unwrap();
         ta.shutdown().await;
-        drop(active_b);
         assert!(tb.port().check().is_err());
         tb.shutdown().await;
         m.shutdown().await.unwrap();

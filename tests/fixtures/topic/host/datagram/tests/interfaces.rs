@@ -380,10 +380,10 @@ async fn listeners_and_connectivity_through_pid0() {
             let first = u64::from(!filtered);
 
             applied(&control, &pid0, 1, 0, 0).await;
-            connected(&control, false).await;
             assert_cell_snapshot(&control, 1, &[]);
-            conn_waiter(&connectivity, true).await;
             park(&control, &view).await;
+            connected(&control, false).await;
+            conn_waiter(&connectivity, true).await;
 
             let a_suffix = vec![tcp(2025)];
             let b_suffix = vec![tcp(2026), quic(2027)];
@@ -464,10 +464,20 @@ async fn listeners_and_connectivity_through_pid0() {
                 vec![(2, vec![]), (3, b_updated.clone())]
             };
             assert_cell_snapshot(&control, 5, &expected);
+            // Keep the fixture's shared recording window below its rate limit.
+            recorder.second.set(1);
             if !filtered {
                 deliver(&a, 4).await?;
             }
             deliver(&b, 5).await?;
+
+            let before = read(&view.client(), 0).await?;
+            let (_, old_topic, old_sink) = before
+                .entries
+                .iter()
+                .find(|(generation, _, _)| *generation == a_id)
+                .unwrap();
+            park(&control, &view).await;
 
             // Connectivity transitions run independently of the interface barrier.
             conn_waiter(&connectivity, true).await;
@@ -477,17 +487,7 @@ async fn listeners_and_connectivity_through_pid0() {
             assert!(connectivity.set(false)?);
             connected(&control, false).await;
             conn_waiter(&connectivity, true).await;
-            // Keep the fixture's shared recording window below its rate limit.
-            recorder.second.set(1);
             deliver(&b, 6).await?;
-
-            let before = read(&view.client(), 0).await?;
-            park(&control, &view).await;
-            let (_, old_topic, old_sink) = before
-                .entries
-                .iter()
-                .find(|(generation, _, _)| *generation == a_id)
-                .unwrap();
             let replacement_id = install_with(&view, Some(a_id), &replacement, &[tcp(2030)])?;
             assert_eq!(replacement_id, 6);
             applied(&control, &pid0, 6, first + 2, 2).await;

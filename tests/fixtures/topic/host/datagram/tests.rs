@@ -634,6 +634,26 @@ async fn candidate_submission_distinguishes_tcp_and_quic_v1() {
         let recorder = recorder();
         let host = Host::new(EpochGuard::fixed(Epoch::zero()), recorder.clone())?;
         let (sink, _) = host.sink();
+        // The rebuilt guest component submits an explicit QUIC v1 candidate.
+        let process = launch(
+            &executor,
+            &host.scope.epoch,
+            "datagram",
+            [("sink", sink.clone().client)],
+        )
+        .await?;
+        check_exit("sink only", &process).await?;
+        {
+            let records = recorder.records.borrow();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].transport, Transport::QuicV1);
+            assert_eq!(
+                records[0].address,
+                SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 77), 43145)
+            );
+            assert_eq!(records[0].peer, peer(2));
+        }
+        recorder.records.borrow_mut().clear();
         let peer = peer(3).to_bytes();
         let ip = *SOURCE.ip();
         // TCP port 43145 requires QUIC v1. An omitted transport remains TCP.
@@ -659,7 +679,6 @@ async fn candidate_submission_distinguishes_tcp_and_quic_v1() {
             assert_eq!(records[1].transport, Transport::Tcp);
             assert_eq!(records[1].address, SocketAddrV4::new(ip, 43144));
         }
-        let _ = executor;
         host.retire().await;
         Ok(())
     })
