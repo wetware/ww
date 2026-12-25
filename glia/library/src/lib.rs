@@ -24,9 +24,19 @@
 //! let snapshot: glia_library::Snapshot = todo!();
 //! snapshot.ipfs();
 //! ```
+//! ```compile_fail
+//! let table: glia_library::SourceTable = todo!();
+//! table.ipfs();
+//! ```
+//! ```compile_fail
+//! let mut table: glia_library::SourceTable = todo!();
+//! table.insert(todo!(), todo!());
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 pub type Span = std::ops::Range<usize>;
 
@@ -204,15 +214,16 @@ impl ModuleIdentity {
 pub struct SourceFile {
     path: String,
     digest: Digest,
-    bytes: Box<[u8]>,
+    bytes: Arc<[u8]>,
 }
 
 impl SourceFile {
     pub fn new(path: impl Into<String>, digest: Digest, bytes: impl Into<Vec<u8>>) -> Self {
+        let bytes: Vec<u8> = bytes.into();
         Self {
             path: path.into(),
             digest,
-            bytes: bytes.into().into_boxed_slice(),
+            bytes: bytes.into(),
         }
     }
 
@@ -225,7 +236,7 @@ impl SourceFile {
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_ref()
     }
 }
 
@@ -497,6 +508,51 @@ impl Snapshot {
         })
     }
 
+    /// Canonical evidence records for every source in snapshot-only stable
+    /// path/name tie order (snapshot-relative primary signed path, then logical
+    /// module name), with each module's files in signed path order. For
+    /// dependency-first order use [`ResolvedGraph::evidence_records`]. No
+    /// consumer-local `SourceId` is encoded. Explicit limits and fallible
+    /// allocation are applied before output.
+    pub fn evidence_records(
+        &self,
+        limits: SourceTableLimits,
+    ) -> Result<Vec<EvidenceRecord>, ProjectionError> {
+        let count = preflight_projection_limits(self.modules.values(), limits)?;
+        let mut modules: Vec<&Module> = Vec::new();
+        modules.try_reserve_exact(self.modules.len()).map_err(|_| {
+            ProjectionError::AllocationFailed {
+                field: "module projection order",
+            }
+        })?;
+        for module in self.modules.values() {
+            modules.push(module);
+        }
+        modules.sort_unstable_by(|left, right| {
+            left.primary_path()
+                .cmp(right.primary_path())
+                .then_with(|| left.name().cmp(right.name()))
+        });
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(count)
+            .map_err(|_| ProjectionError::AllocationFailed {
+                field: "evidence records",
+            })?;
+        for module in modules {
+            for file in &module.files {
+                records.push(EvidenceRecord::from_shared(
+                    &module.identity.snapshot,
+                    module.identity.name.as_str(),
+                    file.path(),
+                    file.digest(),
+                    Arc::clone(&file.bytes),
+                )?);
+            }
+        }
+        Ok(records)
+    }
+
     /// Resolve the complete module graph for one supported profile.
     ///
     /// Dependencies precede dependents. Independent modules are ordered by
@@ -717,6 +773,32 @@ impl Module {
             bytes: file.bytes(),
         })
     }
+
+    /// Canonical evidence records for this module's files in signed path order.
+    /// Source bytes are shared immutably from the snapshot without copying.
+    /// Explicit limits and fallible allocation are applied before output.
+    pub fn evidence_records(
+        &self,
+        limits: SourceTableLimits,
+    ) -> Result<Vec<EvidenceRecord>, ProjectionError> {
+        let count = preflight_projection_limits(std::iter::once(self), limits)?;
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(count)
+            .map_err(|_| ProjectionError::AllocationFailed {
+                field: "evidence records",
+            })?;
+        for file in &self.files {
+            records.push(EvidenceRecord::from_shared(
+                &self.identity.snapshot,
+                self.identity.name.as_str(),
+                file.path(),
+                file.digest(),
+                Arc::clone(&file.bytes),
+            )?);
+        }
+        Ok(records)
+    }
 }
 
 /// One source revision bound to its snapshot, logical module, signed path and
@@ -833,7 +915,7 @@ pub struct EvidenceRecord {
     module: String,
     path: String,
     digest: Digest,
-    source: Box<[u8]>,
+    source: Arc<[u8]>,
 }
 
 impl EvidenceRecord {
@@ -858,7 +940,30 @@ impl EvidenceRecord {
             module: evidence.module.to_owned(),
             path: evidence.path.to_owned(),
             digest: evidence.digest,
-            source: evidence.bytes.to_vec().into_boxed_slice(),
+            source: Arc::from(evidence.bytes),
+        })
+    }
+
+    /// Construct from already-owned shared source bytes without copying them.
+    fn from_shared(
+        identity: &SnapshotIdentity,
+        module: &str,
+        path: &str,
+        digest: Digest,
+        source: Arc<[u8]>,
+    ) -> Result<Self, CanonicalError> {
+        validate_record_parts(identity, module, path, source.as_ref())?;
+        if !digest_matches(digest.spec(), source.as_ref(), &digest.bytes()) {
+            return Err(CanonicalError::DigestMismatch {
+                specification: digest.identifier().to_owned(),
+            });
+        }
+        Ok(Self {
+            identity: identity.clone(),
+            module: module.to_owned(),
+            path: path.to_owned(),
+            digest,
+            source,
         })
     }
 
@@ -894,7 +999,7 @@ impl EvidenceRecord {
                 field: "source bytes",
             })?;
         out.extend_from_slice(&source_len.to_be_bytes());
-        out.extend_from_slice(&self.source);
+        out.extend_from_slice(self.source.as_ref());
         Ok(out)
     }
 
@@ -965,7 +1070,7 @@ impl EvidenceRecord {
             module: module.to_owned(),
             path: path.to_owned(),
             digest,
-            source: source_slice.to_vec().into_boxed_slice(),
+            source: Arc::from(source_slice),
         })
     }
 
@@ -986,7 +1091,29 @@ impl EvidenceRecord {
     }
 
     pub fn source(&self) -> &[u8] {
-        &self.source
+        self.source.as_ref()
+    }
+
+    /// Borrow this validated record as exact source evidence.
+    pub fn as_evidence(&self) -> SourceEvidence<'_> {
+        SourceEvidence {
+            identity: &self.identity,
+            module: &self.module,
+            path: &self.path,
+            digest: self.digest,
+            bytes: &self.source,
+        }
+    }
+
+    /// Provenance summary naming this origin without source bytes or a
+    /// consumer-local `SourceId`.
+    pub fn origin(&self) -> EvidenceOrigin {
+        EvidenceOrigin {
+            identity: self.identity.clone(),
+            module: self.module.clone(),
+            path: self.path.clone(),
+            digest: self.digest,
+        }
     }
 
     /// Exact-field and digest verification against borrowed evidence.
@@ -1002,6 +1129,494 @@ impl EvidenceRecord {
             && self.path == evidence.path
             && self.digest == evidence.digest
             && self.source.as_ref() == evidence.bytes
+    }
+}
+
+static NEXT_TABLE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_table_token() -> u64 {
+    NEXT_TABLE_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Consumer-local opaque table-scoped source identifier used with [`SourceTable`].
+///
+/// `SourceId` binds a caller-local slot `u32` (for explicit legacy `Origin.source`
+/// interop via [`SourceId::get`]) to one table-scoped private token. It is never
+/// derived from source bytes, identity, insertion order or contiguous numeric
+/// ranges, is never forgeable outside a [`SourceTable`], and must never be
+/// reused/remapped or serialized into snapshot, cache, build or canonical
+/// evidence identity. Cross-table lookups return `None` rather than another
+/// table's evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SourceId {
+    table: u64,
+    slot: u32,
+}
+
+impl SourceId {
+    /// Raw caller-local slot for explicit legacy `Origin.source` interop.
+    pub const fn get(self) -> u32 {
+        self.slot
+    }
+}
+
+/// Provenance summary for one canonical evidence record.
+///
+/// Carries no source bytes and no consumer-local [`SourceId`]. Diagnostics and
+/// conflict errors use it to name exact origins deterministically.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EvidenceOrigin {
+    pub identity: SnapshotIdentity,
+    pub module: String,
+    pub path: String,
+    pub digest: Digest,
+}
+
+impl fmt::Display for EvidenceOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "snapshot(root={}, descriptor={}, inventory={}, profile={}) module={} path={} digest={}:",
+            self.identity.root,
+            self.identity.descriptor,
+            self.identity.inventory,
+            self.identity.profile,
+            self.module,
+            self.path,
+            self.digest.identifier()
+        )?;
+        for byte in self.digest.bytes() {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Explicit finite bounds applied before constructing a [`SourceTable`].
+///
+/// Callers own production policy; no hidden default is applied. Limits cover
+/// accepted record count, per-record source bytes and aggregate source bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceTableLimits {
+    pub max_entries: usize,
+    pub max_source_bytes: usize,
+    pub max_total_source_bytes: usize,
+}
+
+impl SourceTableLimits {
+    pub const fn new(
+        max_entries: usize,
+        max_source_bytes: usize,
+        max_total_source_bytes: usize,
+    ) -> Self {
+        Self {
+            max_entries,
+            max_source_bytes,
+            max_total_source_bytes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceTableError {
+    DuplicateId {
+        slot: u32,
+        first: Box<EvidenceOrigin>,
+        second: Box<EvidenceOrigin>,
+    },
+    DuplicateEvidence {
+        first_slot: u32,
+        second_slot: u32,
+        origin: Box<EvidenceOrigin>,
+    },
+    ConflictingRevision {
+        first_slot: u32,
+        second_slot: u32,
+        first: Box<EvidenceOrigin>,
+        second: Box<EvidenceOrigin>,
+    },
+    LimitExceeded {
+        field: &'static str,
+        limit: usize,
+        observed: usize,
+    },
+    LengthOverflow {
+        field: &'static str,
+    },
+    AllocationFailed {
+        field: &'static str,
+    },
+}
+
+impl fmt::Display for SourceTableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateId {
+                slot,
+                first,
+                second,
+            } => write!(
+                f,
+                "source id {slot} maps conflicting origins: {} and {}",
+                first, second
+            ),
+            Self::DuplicateEvidence {
+                first_slot,
+                second_slot,
+                origin,
+            } => write!(
+                f,
+                "source ids {first_slot} and {second_slot} map duplicate evidence: {origin}"
+            ),
+            Self::ConflictingRevision {
+                first_slot,
+                second_slot,
+                first,
+                second,
+            } => write!(
+                f,
+                "source ids {first_slot} and {second_slot} map conflicting revisions for the same snapshot/module/path: {first} and {second}"
+            ),
+            Self::LimitExceeded {
+                field,
+                limit,
+                observed,
+            } => write!(
+                f,
+                "source table {field} exceeds limit {limit}: observed {observed}"
+            ),
+            Self::LengthOverflow { field } => {
+                write!(f, "source table {field} length overflow")
+            }
+            Self::AllocationFailed { field } => {
+                write!(f, "source table allocation failed: {field}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SourceTableError {}
+
+/// Failure while projecting bounded canonical evidence from a verified snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectionError {
+    Canonical(CanonicalError),
+    LimitExceeded {
+        field: &'static str,
+        limit: usize,
+        observed: usize,
+    },
+    LengthOverflow {
+        field: &'static str,
+    },
+    AllocationFailed {
+        field: &'static str,
+    },
+}
+
+impl fmt::Display for ProjectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Canonical(error) => write!(f, "invalid projected evidence: {error}"),
+            Self::LimitExceeded {
+                field,
+                limit,
+                observed,
+            } => write!(
+                f,
+                "evidence projection {field} exceeds limit {limit}: observed {observed}"
+            ),
+            Self::LengthOverflow { field } => {
+                write!(f, "evidence projection {field} length overflow")
+            }
+            Self::AllocationFailed { field } => {
+                write!(f, "evidence projection allocation failed: {field}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProjectionError {}
+
+impl From<CanonicalError> for ProjectionError {
+    fn from(error: CanonicalError) -> Self {
+        Self::Canonical(error)
+    }
+}
+
+fn preflight_projection_limits<'a>(
+    modules: impl IntoIterator<Item = &'a Module>,
+    limits: SourceTableLimits,
+) -> Result<usize, ProjectionError> {
+    let mut count = 0usize;
+    let mut total_source_bytes = 0usize;
+    for module in modules {
+        for file in module.files() {
+            count = count
+                .checked_add(1)
+                .ok_or(ProjectionError::LengthOverflow { field: "records" })?;
+            if count > limits.max_entries {
+                return Err(ProjectionError::LimitExceeded {
+                    field: "records",
+                    limit: limits.max_entries,
+                    observed: count,
+                });
+            }
+            let source_len = file.bytes().len();
+            if source_len > limits.max_source_bytes {
+                return Err(ProjectionError::LimitExceeded {
+                    field: "source bytes",
+                    limit: limits.max_source_bytes,
+                    observed: source_len,
+                });
+            }
+            total_source_bytes = total_source_bytes.checked_add(source_len).ok_or(
+                ProjectionError::LengthOverflow {
+                    field: "total source bytes",
+                },
+            )?;
+            if total_source_bytes > limits.max_total_source_bytes {
+                return Err(ProjectionError::LimitExceeded {
+                    field: "total source bytes",
+                    limit: limits.max_total_source_bytes,
+                    observed: total_source_bytes,
+                });
+            }
+        }
+    }
+    Ok(count)
+}
+
+type EvidenceExactKey<'a> = (&'a SnapshotIdentity, &'a str, &'a str, Digest, &'a [u8]);
+type EvidenceConflictKey<'a> = (&'a SnapshotIdentity, &'a str, &'a str);
+
+fn evidence_exact_key(record: &EvidenceRecord) -> EvidenceExactKey<'_> {
+    (
+        &record.identity,
+        &record.module,
+        &record.path,
+        record.digest,
+        record.source.as_ref(),
+    )
+}
+
+fn evidence_conflict_key(record: &EvidenceRecord) -> EvidenceConflictKey<'_> {
+    (&record.identity, &record.module, &record.path)
+}
+
+fn checked_source_total(total: usize, source_len: usize) -> Result<usize, SourceTableError> {
+    total
+        .checked_add(source_len)
+        .ok_or(SourceTableError::LengthOverflow {
+            field: "total source bytes",
+        })
+}
+
+/// Bounded immutable consumer-local mapping from table-scoped opaque
+/// [`SourceId`] handles to exact canonical source evidence.
+///
+/// Entries own moved validated immutable [`EvidenceRecord`] values (source
+/// bytes are `Arc<[u8]>`-shared, never copied by the table), so retained
+/// evidence outlives snapshot borrows/lifetimes without any borrow or authority
+/// lease and keeps its original snapshot identity across A/B switches. Each
+/// table has a unique private token; [`SourceTable::id`] returns bound handles
+/// for registered sparse slots, and lookups with an ID from another table
+/// return `None`, never that table's evidence. [`SourceTable::get_slot`]
+/// provides explicit table-bound legacy `Origin.source` lookup with `None` for
+/// unregistered slots. The table never resolves paths, reads storage, consults
+/// hosts or confers authority. Construction checks explicit limits and
+/// allocation with checked arithmetic before accepting entries and rejects
+/// duplicate IDs, duplicate exact evidence, conflicting revisions for one
+/// `(SnapshotIdentity, module, signed path)` with differing digest/bytes, and
+/// limit/overflow/allocation failures without returning a partial table or
+/// consumed table handle. Canonical evidence never contains a `SourceId`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceTable {
+    token: u64,
+    records: Vec<(u32, EvidenceRecord)>,
+}
+
+impl SourceTable {
+    pub fn new(
+        entries: impl IntoIterator<Item = (u32, EvidenceRecord)>,
+        limits: SourceTableLimits,
+    ) -> Result<Self, SourceTableError> {
+        let iterator = entries.into_iter();
+        let (lower, _) = iterator.size_hint();
+        if lower > limits.max_entries {
+            return Err(SourceTableError::LimitExceeded {
+                field: "records",
+                limit: limits.max_entries,
+                observed: lower,
+            });
+        }
+        let mut entries: Vec<(u32, EvidenceRecord)> = Vec::new();
+        entries
+            .try_reserve_exact(lower)
+            .map_err(|_| SourceTableError::AllocationFailed {
+                field: "source table entries",
+            })?;
+        let mut total_source_bytes = 0usize;
+        for (slot, record) in iterator {
+            let next_count = entries
+                .len()
+                .checked_add(1)
+                .ok_or(SourceTableError::LengthOverflow { field: "records" })?;
+            if next_count > limits.max_entries {
+                return Err(SourceTableError::LimitExceeded {
+                    field: "records",
+                    limit: limits.max_entries,
+                    observed: next_count,
+                });
+            }
+            let source_len = record.source().len();
+            if source_len > limits.max_source_bytes {
+                return Err(SourceTableError::LimitExceeded {
+                    field: "source bytes",
+                    limit: limits.max_source_bytes,
+                    observed: source_len,
+                });
+            }
+            total_source_bytes = checked_source_total(total_source_bytes, source_len)?;
+            if total_source_bytes > limits.max_total_source_bytes {
+                return Err(SourceTableError::LimitExceeded {
+                    field: "total source bytes",
+                    limit: limits.max_total_source_bytes,
+                    observed: total_source_bytes,
+                });
+            }
+            if entries.len() == entries.capacity() {
+                entries
+                    .try_reserve(1)
+                    .map_err(|_| SourceTableError::AllocationFailed {
+                        field: "source table entries",
+                    })?;
+            }
+            entries.push((slot, record));
+        }
+        // Total-order tie-breaks make this in-place, non-allocating sort
+        // deterministic without fallible internal allocation.
+        entries.sort_unstable_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| evidence_exact_key(&left.1).cmp(&evidence_exact_key(&right.1)))
+        });
+        for pair in entries.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(SourceTableError::DuplicateId {
+                    slot: pair[0].0,
+                    first: Box::new(pair[0].1.origin()),
+                    second: Box::new(pair[1].1.origin()),
+                });
+            }
+        }
+        let mut groups: Vec<(EvidenceConflictKey<'_>, usize)> = Vec::new();
+        groups.try_reserve_exact(entries.len()).map_err(|_| {
+            SourceTableError::AllocationFailed {
+                field: "source table revision index",
+            }
+        })?;
+        for (index, (_, record)) in entries.iter().enumerate() {
+            groups.push((evidence_conflict_key(record), index));
+        }
+        groups.sort_unstable_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| entries[left.1].0.cmp(&entries[right.1].0))
+        });
+        let mut start = 0;
+        while start < groups.len() {
+            let mut end = start + 1;
+            while end < groups.len() && groups[end].0 == groups[start].0 {
+                end += 1;
+            }
+            if end - start > 1 {
+                let base_index = groups[start].1;
+                let base_slot = entries[base_index].0;
+                let base_record = &entries[base_index].1;
+                let exact = evidence_exact_key(base_record);
+                if let Some(&(_, diff_index)) = groups[start + 1..end]
+                    .iter()
+                    .find(|(_, index)| evidence_exact_key(&entries[*index].1) != exact)
+                {
+                    return Err(SourceTableError::ConflictingRevision {
+                        first_slot: base_slot,
+                        second_slot: entries[diff_index].0,
+                        first: Box::new(base_record.origin()),
+                        second: Box::new(entries[diff_index].1.origin()),
+                    });
+                }
+                let second_index = groups[start + 1].1;
+                return Err(SourceTableError::DuplicateEvidence {
+                    first_slot: base_slot,
+                    second_slot: entries[second_index].0,
+                    origin: Box::new(base_record.origin()),
+                });
+            }
+            start = end;
+        }
+        drop(groups);
+        Ok(Self {
+            token: next_table_token(),
+            records: entries,
+        })
+    }
+
+    fn record_by_slot(&self, slot: u32) -> Option<&EvidenceRecord> {
+        self.records
+            .binary_search_by_key(&slot, |&(existing, _)| existing)
+            .ok()
+            .map(|index| &self.records[index].1)
+    }
+
+    /// Bound opaque handle for a registered caller-local slot.
+    pub fn id(&self, slot: u32) -> Option<SourceId> {
+        self.record_by_slot(slot)?;
+        Some(SourceId {
+            table: self.token,
+            slot,
+        })
+    }
+
+    /// Table-bound legacy lookup by raw caller-local slot.
+    pub fn get_slot(&self, slot: u32) -> Option<SourceEvidence<'_>> {
+        self.record_by_slot(slot).map(EvidenceRecord::as_evidence)
+    }
+
+    /// Resolve a table-scoped handle; foreign-table IDs return `None`.
+    pub fn get(&self, id: SourceId) -> Option<SourceEvidence<'_>> {
+        if id.table != self.token {
+            return None;
+        }
+        self.get_slot(id.slot)
+    }
+
+    /// Resolve a table-scoped handle to its owned record; foreign IDs return `None`.
+    pub fn record(&self, id: SourceId) -> Option<&EvidenceRecord> {
+        if id.table != self.token {
+            return None;
+        }
+        self.record_by_slot(id.slot)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (SourceId, SourceEvidence<'_>)> + '_ {
+        self.records.iter().map(|(slot, record)| {
+            (
+                SourceId {
+                    table: self.token,
+                    slot: *slot,
+                },
+                record.as_evidence(),
+            )
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
     }
 }
 
@@ -1322,6 +1937,34 @@ impl<'a> ResolvedGraph<'a> {
             bytes: file.bytes(),
         })
     }
+    /// Canonical evidence records for graph modules in dependency-first
+    /// `modules()` order (path/name ties for independent modules), with each
+    /// module's files in signed path order. Explicit limits and fallible
+    /// allocation are applied before output.
+    pub fn evidence_records(
+        &self,
+        limits: SourceTableLimits,
+    ) -> Result<Vec<EvidenceRecord>, ProjectionError> {
+        let count = preflight_projection_limits(self.order.iter().copied(), limits)?;
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(count)
+            .map_err(|_| ProjectionError::AllocationFailed {
+                field: "evidence records",
+            })?;
+        for module in &self.order {
+            for file in &module.files {
+                records.push(EvidenceRecord::from_shared(
+                    &module.identity.snapshot,
+                    module.identity.name.as_str(),
+                    file.path(),
+                    file.digest(),
+                    Arc::clone(&file.bytes),
+                )?);
+            }
+        }
+        Ok(records)
+    }
 }
 
 type Edges<'a> = BTreeMap<&'a str, Vec<(&'a str, Option<SourceSite>)>>;
@@ -1442,6 +2085,26 @@ mod tests {
                 ("Sample", "lib/sample.glia", "let sample x = x\n"),
             ],
         )
+    }
+
+    fn table_limits() -> SourceTableLimits {
+        SourceTableLimits::new(64, 4096, 16384)
+    }
+
+    struct HugeSizeHint {
+        lower: usize,
+    }
+
+    impl Iterator for HugeSizeHint {
+        type Item = (u32, EvidenceRecord);
+
+        fn next(&mut self) -> Option<Self::Item> {
+            panic!("source table must check size hint before iteration");
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.lower, Some(self.lower))
+        }
     }
 
     fn edges() -> Vec<Dependency> {
@@ -2261,7 +2924,7 @@ mod tests {
             module: "Leaf".into(),
             path: "lib/leaf.glia".into(),
             digest: bad,
-            source: source.to_vec().into_boxed_slice(),
+            source: Arc::from(&source[..]),
         };
         assert_eq!(
             invalid_record.encode_canonical(),
@@ -2296,6 +2959,925 @@ mod tests {
                 module: "Leaf".into(),
                 path: "lib/leaf.glia".into()
             })
+        );
+    }
+    #[test]
+    fn snapshot_projection_matches_golden_and_table_retains_owned_evidence() {
+        let identity = SnapshotIdentity {
+            root: "bafybeiroot".into(),
+            descriptor: "bafybeidesc".into(),
+            inventory: "bafybeiinv".into(),
+            profile: "synthetic-v1".into(),
+        };
+        let snapshot = Snapshot::new(
+            identity.clone(),
+            "Prelude",
+            vec![
+                (
+                    "Leaf".into(),
+                    vec![file("lib/glia/stdlib/leaf.glia", b"let value = 1\n")],
+                ),
+                (
+                    "Prelude".into(),
+                    vec![file(
+                        "lib/glia/stdlib/prelude.glia",
+                        b"let identity x = x\n",
+                    )],
+                ),
+            ],
+        )
+        .unwrap();
+        let records = snapshot.evidence_records(table_limits()).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].module(), "Leaf");
+        assert_eq!(records[0].encode_canonical().unwrap(), decode_hex(GOLDEN_1));
+        assert_eq!(
+            records[0],
+            EvidenceRecord::decode_canonical(&decode_hex(GOLDEN_1)).unwrap()
+        );
+        assert!(records[0].verify_evidence(
+            &snapshot
+                .source("Leaf", "lib/glia/stdlib/leaf.glia")
+                .unwrap()
+        ));
+        assert_eq!(records[0].origin().module, "Leaf");
+        assert_eq!(records[0].origin().identity, identity);
+        assert_eq!(
+            snapshot
+                .module("Leaf")
+                .unwrap()
+                .evidence_records(table_limits())
+                .unwrap(),
+            vec![records[0].clone()]
+        );
+        // Projection shares immutable Arc source bytes with the snapshot and
+        // clones share bytes rather than copying.
+        let leaf_file = snapshot
+            .module("Leaf")
+            .unwrap()
+            .file("lib/glia/stdlib/leaf.glia")
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&leaf_file.bytes, &records[0].source));
+        let record_clone = records[0].clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &record_clone.source,
+            &records[0].source
+        ));
+        let graph = snapshot.resolve("synthetic-v1", &[]).unwrap();
+        assert_eq!(graph.evidence_records(table_limits()).unwrap(), records);
+
+        let table = SourceTable::new(
+            [(0, records[0].clone()), (7, records[1].clone())],
+            table_limits(),
+        )
+        .unwrap();
+        let id0 = table.id(0).unwrap();
+        let id7 = table.id(7).unwrap();
+        assert_eq!(id0.get(), 0);
+        assert_eq!(id7.get(), 7);
+        assert_eq!(table.len(), 2);
+        assert!(!table.is_empty());
+        assert_eq!(table.record(id0), Some(&records[0]));
+        assert_eq!(table.record(id7), Some(&records[1]));
+        assert!(table.get_slot(99).is_none());
+        assert!(table.id(99).is_none());
+        assert_eq!(table.get(id0).unwrap().module, "Leaf");
+        assert_eq!(table.get(id0).unwrap().bytes, b"let value = 1\n");
+        assert_eq!(
+            table.record(id0).unwrap().encode_canonical().unwrap(),
+            decode_hex(GOLDEN_1)
+        );
+        let ids: Vec<_> = table.iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![id0, id7]);
+        let table_clone = table.clone();
+        assert_eq!(table_clone.id(0), Some(id0));
+        assert!(std::sync::Arc::ptr_eq(
+            &table.record(id0).unwrap().source,
+            &table_clone.record(id0).unwrap().source
+        ));
+        // Owned evidence remains available after the snapshot is dropped.
+        drop(snapshot);
+        assert_eq!(table.get(id0).unwrap().bytes, b"let value = 1\n");
+        assert_eq!(table.get(id7).unwrap().module, "Prelude");
+
+        // Duplicate IDs (even with identical evidence) and duplicate evidence
+        // across IDs are rejected deterministically naming both origins.
+        let duplicate_id = SourceTable::new(
+            [(0, records[0].clone()), (0, records[1].clone())],
+            table_limits(),
+        )
+        .unwrap_err();
+        assert!(matches!(duplicate_id, SourceTableError::DuplicateId { slot, .. } if slot == 0));
+        let text = duplicate_id.to_string();
+        assert!(text.contains("Leaf") && text.contains("Prelude"), "{text}");
+        assert!(
+            text.contains("bafybeiroot") && text.contains("lib/glia/stdlib/leaf.glia"),
+            "{text}"
+        );
+        assert_eq!(
+            SourceTable::new(
+                [(0, records[1].clone()), (0, records[0].clone())],
+                table_limits()
+            )
+            .unwrap_err(),
+            duplicate_id
+        );
+        let identical_duplicate = SourceTable::new(
+            [(0, records[0].clone()), (0, records[0].clone())],
+            table_limits(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            identical_duplicate,
+            SourceTableError::DuplicateId { slot, ref first, ref second }
+                if slot == 0 && first == second && first.module == "Leaf"
+        ));
+        let duplicate_evidence = SourceTable::new(
+            [(7, records[0].clone()), (0, records[0].clone())],
+            table_limits(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            duplicate_evidence,
+            SourceTableError::DuplicateEvidence {
+                first_slot: 0,
+                second_slot: 7,
+                origin: Box::new(records[0].origin()),
+            }
+        );
+        let text = duplicate_evidence.to_string();
+        assert!(
+            text.contains("Leaf") && text.contains("lib/glia/stdlib/leaf.glia"),
+            "{text}"
+        );
+        assert_eq!(
+            SourceTable::new(
+                [(0, records[0].clone()), (7, records[0].clone())],
+                table_limits()
+            )
+            .unwrap_err(),
+            duplicate_evidence
+        );
+    }
+
+    #[test]
+    fn source_table_enforces_limits_and_sparse_ids() {
+        let snapshot = snapshot(
+            "root-limits",
+            &[
+                ("Leaf", "lib/leaf.glia", "let value = 1\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let records = snapshot.evidence_records(table_limits()).unwrap();
+        let first = records[0].clone();
+        let second = records[1].clone();
+        let first_len = first.source().len();
+        let second_len = second.source().len();
+        let max_len = first_len.max(second_len);
+        let total_len = first_len + second_len;
+        let slot_low = 7u32;
+        let slot_high = u32::MAX;
+        let sparse = SourceTable::new(
+            [(slot_high, second.clone()), (slot_low, first.clone())],
+            SourceTableLimits::new(2, max_len, total_len),
+        )
+        .unwrap();
+        let id_low = sparse.id(slot_low).unwrap();
+        let id_high = sparse.id(slot_high).unwrap();
+        assert_eq!(id_low.get(), slot_low);
+        assert_eq!(id_high.get(), slot_high);
+        assert_eq!(sparse.len(), 2);
+        assert_eq!(sparse.get(id_low).unwrap().bytes, first.source());
+        assert_eq!(sparse.get(id_high).unwrap().bytes, second.source());
+        assert!(sparse.get_slot(0).is_none());
+        assert!(sparse.get_slot(8).is_none());
+        assert!(sparse.id(0).is_none());
+        assert!(sparse.id(8).is_none());
+        assert_eq!(
+            sparse.iter().map(|(id, _)| id.get()).collect::<Vec<_>>(),
+            vec![slot_low, slot_high]
+        );
+
+        let too_many = SourceTable::new(
+            [(slot_low, first.clone()), (slot_high, second.clone())],
+            SourceTableLimits::new(1, max_len, total_len),
+        )
+        .unwrap_err();
+        assert_eq!(
+            too_many,
+            SourceTableError::LimitExceeded {
+                field: "records",
+                limit: 1,
+                observed: 2,
+            }
+        );
+        let record_too_large = SourceTable::new(
+            [(slot_low, first.clone())],
+            SourceTableLimits::new(1, first_len - 1, first_len),
+        )
+        .unwrap_err();
+        assert_eq!(
+            record_too_large,
+            SourceTableError::LimitExceeded {
+                field: "source bytes",
+                limit: first_len - 1,
+                observed: first_len,
+            }
+        );
+        let total_too_large = SourceTable::new(
+            [(slot_low, first.clone()), (slot_high, second.clone())],
+            SourceTableLimits::new(2, max_len, total_len - 1),
+        )
+        .unwrap_err();
+        assert_eq!(
+            total_too_large,
+            SourceTableError::LimitExceeded {
+                field: "total source bytes",
+                limit: total_len - 1,
+                observed: total_len,
+            }
+        );
+        let hint_exceeded =
+            SourceTable::new(HugeSizeHint { lower: 65 }, table_limits()).unwrap_err();
+        assert_eq!(
+            hint_exceeded,
+            SourceTableError::LimitExceeded {
+                field: "records",
+                limit: 64,
+                observed: 65,
+            }
+        );
+        let allocation_failed = SourceTable::new(
+            HugeSizeHint { lower: usize::MAX },
+            SourceTableLimits::new(usize::MAX, usize::MAX, usize::MAX),
+        )
+        .unwrap_err();
+        assert_eq!(
+            allocation_failed,
+            SourceTableError::AllocationFailed {
+                field: "source table entries",
+            }
+        );
+        assert!(allocation_failed.to_string().contains("allocation failed"));
+    }
+
+    #[test]
+    fn source_table_distinguishes_ab_equal_bytes_and_projection_orders() {
+        let a = snapshot(
+            "root-shared-a",
+            &[
+                ("Leaf", "lib/leaf.glia", "let shared = 1\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let b = snapshot(
+            "root-shared-b",
+            &[
+                ("Leaf", "lib/leaf.glia", "let shared = 1\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let leaf_a = a
+            .source("Leaf", "lib/leaf.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let leaf_b = b
+            .source("Leaf", "lib/leaf.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        assert_eq!(leaf_a.source(), leaf_b.source());
+        assert_eq!(leaf_a.digest(), leaf_b.digest());
+        assert_ne!(leaf_a.identity(), leaf_b.identity());
+        assert_ne!(leaf_a, leaf_b);
+        let table =
+            SourceTable::new([(100, leaf_a.clone()), (7, leaf_b.clone())], table_limits()).unwrap();
+        let id_a = table.id(100).unwrap();
+        let id_b = table.id(7).unwrap();
+        assert_eq!(table.get(id_a).unwrap().identity, a.identity());
+        assert_eq!(table.get(id_b).unwrap().identity, b.identity());
+        assert_eq!(
+            table.get(id_a).unwrap().bytes,
+            table.get(id_b).unwrap().bytes
+        );
+        assert_ne!(table.record(id_a).unwrap(), table.record(id_b).unwrap());
+        assert!(table.id(9).is_none());
+        assert!(table.get_slot(9).is_none());
+
+        // Snapshot-only projection uses stable path/name order; graph
+        // projection preserves dependency-first graph.modules() order.
+        let graph_snapshot = base_snapshot();
+        let snapshot_order: Vec<_> = graph_snapshot
+            .evidence_records(table_limits())
+            .unwrap()
+            .iter()
+            .map(|record| record.module().to_owned())
+            .collect();
+        assert_eq!(snapshot_order, ["Consumer", "Leaf", "Prelude", "Sample"]);
+        let graph = graph_snapshot.resolve("synthetic-v1", &edges()).unwrap();
+        let graph_names: Vec<_> = graph.modules().map(Module::name).collect();
+        let projected_order: Vec<_> = graph
+            .evidence_records(table_limits())
+            .unwrap()
+            .iter()
+            .map(|record| record.module().to_owned())
+            .collect();
+        assert_eq!(graph_names, ["Prelude", "Leaf", "Consumer", "Sample"]);
+        assert_eq!(projected_order, graph_names);
+        assert_ne!(snapshot_order, projected_order);
+
+        // Files inside one module project in signed path order.
+        let multi = Snapshot::new(
+            identity("root-multi", "synthetic-v1"),
+            "Prelude",
+            vec![
+                (
+                    "Multi".into(),
+                    vec![file("lib/z.glia", b"z"), file("lib/a.glia", b"a")],
+                ),
+                ("Prelude".into(), vec![file("lib/prelude.glia", b"p")]),
+            ],
+        )
+        .unwrap();
+        let module_records = multi
+            .module("Multi")
+            .unwrap()
+            .evidence_records(table_limits())
+            .unwrap();
+        let paths: Vec<_> = module_records
+            .iter()
+            .map(|record| record.path().to_owned())
+            .collect();
+        assert_eq!(paths, ["lib/a.glia", "lib/z.glia"]);
+        let projected: Vec<_> = multi
+            .evidence_records(table_limits())
+            .unwrap()
+            .iter()
+            .map(|record| (record.module().to_owned(), record.path().to_owned()))
+            .collect();
+        assert_eq!(
+            projected,
+            [
+                ("Multi".to_owned(), "lib/a.glia".to_owned()),
+                ("Multi".to_owned(), "lib/z.glia".to_owned()),
+                ("Prelude".to_owned(), "lib/prelude.glia".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn source_table_source_ids_are_table_scoped_and_cannot_alias_across_tables() {
+        let a = snapshot(
+            "root-scope-a",
+            &[
+                ("Leaf", "lib/leaf.glia", "let value = 1\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let b = snapshot(
+            "root-scope-b",
+            &[
+                ("Leaf", "lib/leaf.glia", "let value = 2\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let record_a = a
+            .source("Leaf", "lib/leaf.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let record_b = b
+            .source("Leaf", "lib/leaf.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let table_a = SourceTable::new([(5, record_a.clone())], table_limits()).unwrap();
+        let table_b = SourceTable::new([(5, record_b.clone())], table_limits()).unwrap();
+        let id_a = table_a.id(5).unwrap();
+        let id_b = table_b.id(5).unwrap();
+        assert_eq!(id_a.get(), 5);
+        assert_eq!(id_b.get(), 5);
+        assert_ne!(id_a, id_b);
+        assert!(table_b.get(id_a).is_none());
+        assert!(table_b.record(id_a).is_none());
+        assert!(table_a.get(id_b).is_none());
+        assert!(table_a.record(id_b).is_none());
+        assert_eq!(table_a.get(id_a).unwrap().identity, a.identity());
+        assert_eq!(table_b.get(id_b).unwrap().identity, b.identity());
+        assert_eq!(table_b.get_slot(5).unwrap().identity, b.identity());
+        assert_eq!(table_a.id(5), Some(id_a));
+        assert!(table_a.id(6).is_none());
+        assert!(table_a.get_slot(6).is_none());
+        let clone = table_a.clone();
+        assert_eq!(clone.id(5), Some(id_a));
+        assert_eq!(clone.get(id_a).unwrap().identity, a.identity());
+        assert!(std::sync::Arc::ptr_eq(
+            &table_a.record(id_a).unwrap().source,
+            &clone.record(id_a).unwrap().source
+        ));
+    }
+    #[test]
+    fn source_table_rejects_conflicting_revisions_and_checks_limit_boundaries() {
+        let first = snapshot(
+            "root-boundary",
+            &[
+                ("Leaf", "lib/leaf.glia", "let value = 1\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let second = snapshot(
+            "root-boundary",
+            &[
+                ("Leaf", "lib/leaf.glia", "let value = 2\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let record_a = first
+            .source("Leaf", "lib/leaf.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let record_b = second
+            .source("Leaf", "lib/leaf.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let record_c = first
+            .source("Prelude", "lib/prelude.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        assert_eq!(record_a.identity(), record_b.identity());
+        assert_eq!(record_a.module(), record_b.module());
+        assert_eq!(record_a.path(), record_b.path());
+        assert_ne!(record_a.digest(), record_b.digest());
+        assert_ne!(record_a.source(), record_b.source());
+        let len_a = record_a.source().len();
+        let len_b = record_b.source().len();
+        let len_c = record_c.source().len();
+        let at_limits = SourceTableLimits::new(2, len_a.max(len_c), len_a + len_c);
+        let conflict_limits = SourceTableLimits::new(2, len_a.max(len_b), len_a + len_b);
+        let duplicate_limits = SourceTableLimits::new(2, len_a, len_a * 2);
+
+        // Exactly at every limit succeeds for distinct module/path evidence.
+        let accepted =
+            SourceTable::new([(0, record_a.clone()), (1, record_c.clone())], at_limits).unwrap();
+        assert_eq!(accepted.len(), 2);
+
+        // Same snapshot/module/path with differing digest/bytes is a distinct
+        // deterministic conflict naming both full origins/IDs, independent of
+        // input order and at exact capacity/byte limits.
+        let conflict = SourceTable::new(
+            [(7, record_a.clone()), (2, record_b.clone())],
+            conflict_limits,
+        )
+        .unwrap_err();
+        assert_eq!(
+            conflict,
+            SourceTableError::ConflictingRevision {
+                first_slot: 2,
+                second_slot: 7,
+                first: Box::new(record_b.origin()),
+                second: Box::new(record_a.origin()),
+            }
+        );
+        let text = conflict.to_string();
+        assert!(text.contains("conflicting revisions"), "{text}");
+        assert!(text.contains(&record_a.origin().to_string()), "{text}");
+        assert!(text.contains(&record_b.origin().to_string()), "{text}");
+        assert_eq!(
+            SourceTable::new(
+                [(2, record_b.clone()), (7, record_a.clone())],
+                conflict_limits
+            )
+            .unwrap_err(),
+            conflict
+        );
+
+        // Exact duplicate evidence and duplicate IDs remain deterministic at
+        // exact limits.
+        let duplicate = SourceTable::new(
+            [(1, record_a.clone()), (0, record_a.clone())],
+            duplicate_limits,
+        )
+        .unwrap_err();
+        let duplicate_reversed = SourceTable::new(
+            [(0, record_a.clone()), (1, record_a.clone())],
+            duplicate_limits,
+        )
+        .unwrap_err();
+        assert_eq!(duplicate, duplicate_reversed);
+        assert_eq!(
+            duplicate,
+            SourceTableError::DuplicateEvidence {
+                first_slot: 0,
+                second_slot: 1,
+                origin: Box::new(record_a.origin()),
+            }
+        );
+        let duplicate_id = SourceTable::new(
+            [(1, record_a.clone()), (1, record_b.clone())],
+            conflict_limits,
+        )
+        .unwrap_err();
+        assert_eq!(
+            SourceTable::new(
+                [(1, record_b.clone()), (1, record_a.clone())],
+                conflict_limits
+            )
+            .unwrap_err(),
+            duplicate_id
+        );
+        assert!(matches!(
+            duplicate_id,
+            SourceTableError::DuplicateId { slot: 1, .. }
+        ));
+
+        // Zero limits: empty table is allowed; any entry exceeding a zero
+        // record/per-record/total limit fails deterministically.
+        assert!(
+            SourceTable::new(std::iter::empty(), SourceTableLimits::new(0, 0, 0))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            SourceTable::new(
+                [(0, record_a.clone())],
+                SourceTableLimits::new(0, len_a, len_a)
+            )
+            .unwrap_err(),
+            SourceTableError::LimitExceeded {
+                field: "records",
+                limit: 0,
+                observed: 1,
+            }
+        );
+        assert_eq!(
+            SourceTable::new([(0, record_a.clone())], SourceTableLimits::new(1, 0, len_a))
+                .unwrap_err(),
+            SourceTableError::LimitExceeded {
+                field: "source bytes",
+                limit: 0,
+                observed: len_a,
+            }
+        );
+        assert_eq!(
+            SourceTable::new([(0, record_a.clone())], SourceTableLimits::new(1, len_a, 0))
+                .unwrap_err(),
+            SourceTableError::LimitExceeded {
+                field: "total source bytes",
+                limit: 0,
+                observed: len_a,
+            }
+        );
+
+        // Checked aggregate arithmetic rejects extreme sum overflow before
+        // allocation/sorting.
+        assert_eq!(
+            super::checked_source_total(usize::MAX, 1),
+            Err(SourceTableError::LengthOverflow {
+                field: "total source bytes",
+            })
+        );
+        assert_eq!(
+            super::checked_source_total(usize::MAX - 1, 1),
+            Ok(usize::MAX)
+        );
+        assert!(SourceTableError::LengthOverflow {
+            field: "total source bytes",
+        }
+        .to_string()
+        .contains("length overflow"));
+    }
+    #[test]
+    fn source_table_unstable_sort_order_and_errors_are_input_permutation_independent() {
+        let first = snapshot(
+            "root-perm-a",
+            &[
+                ("Leaf", "lib/leaf.glia", "let value = 1\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let first_other = snapshot(
+            "root-perm-a",
+            &[
+                ("Leaf", "lib/leaf.glia", "let value = 2\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let second = snapshot(
+            "root-perm-b",
+            &[
+                ("Leaf", "lib/leaf.glia", "let value = 1\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let leaf_a = first
+            .source("Leaf", "lib/leaf.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let leaf_a_other = first_other
+            .source("Leaf", "lib/leaf.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let leaf_b = second
+            .source("Leaf", "lib/leaf.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let prelude_a = first
+            .source("Prelude", "lib/prelude.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        assert_eq!(leaf_a.identity(), leaf_a_other.identity());
+        assert_eq!(leaf_a.module(), leaf_a_other.module());
+        assert_eq!(leaf_a.path(), leaf_a_other.path());
+        assert_ne!(leaf_a.source(), leaf_a_other.source());
+        assert_ne!(leaf_a.identity(), leaf_b.identity());
+        assert_eq!(leaf_a.source(), leaf_b.source());
+
+        let permutations = [
+            [0usize, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+
+        // Accepted tables sort by opaque sparse slot independently of input
+        // permutation; distinct identity/module/path evidence never conflicts.
+        let accepted_entries = [
+            (9, leaf_a.clone()),
+            (2, leaf_b.clone()),
+            (5, prelude_a.clone()),
+        ];
+        let mut expected_records = Vec::new();
+        for permutation in permutations {
+            let input: Vec<_> = permutation
+                .iter()
+                .map(|&index| accepted_entries[index].clone())
+                .collect();
+            let table = SourceTable::new(input, table_limits()).unwrap();
+            let slots: Vec<_> = table.iter().map(|(id, _)| id.get()).collect();
+            assert_eq!(slots, [2, 5, 9]);
+            let rows: Vec<_> = table
+                .iter()
+                .map(|(id, evidence)| {
+                    (
+                        id.get(),
+                        evidence.module.to_owned(),
+                        evidence.path.to_owned(),
+                        evidence.bytes.to_vec(),
+                    )
+                })
+                .collect();
+            if expected_records.is_empty() {
+                expected_records = rows;
+            } else {
+                assert_eq!(rows, expected_records);
+            }
+        }
+
+        // Conflict diagnostics are identical for every input permutation.
+        let conflict_entries = [
+            (5, leaf_a.clone()),
+            (9, leaf_a_other.clone()),
+            (2, leaf_b.clone()),
+        ];
+        let expected_conflict = SourceTableError::ConflictingRevision {
+            first_slot: 5,
+            second_slot: 9,
+            first: Box::new(leaf_a.origin()),
+            second: Box::new(leaf_a_other.origin()),
+        };
+        for permutation in permutations {
+            let input: Vec<_> = permutation
+                .iter()
+                .map(|&index| conflict_entries[index].clone())
+                .collect();
+            assert_eq!(
+                SourceTable::new(input, table_limits()).unwrap_err(),
+                expected_conflict
+            );
+        }
+
+        // Duplicate-evidence diagnostics are identical for every permutation,
+        // selecting the two lowest slots deterministically.
+        let duplicate_entries = [
+            (30, leaf_a.clone()),
+            (10, leaf_a.clone()),
+            (20, leaf_a.clone()),
+        ];
+        let expected_duplicate = SourceTableError::DuplicateEvidence {
+            first_slot: 10,
+            second_slot: 20,
+            origin: Box::new(leaf_a.origin()),
+        };
+        for permutation in permutations {
+            let input: Vec<_> = permutation
+                .iter()
+                .map(|&index| duplicate_entries[index].clone())
+                .collect();
+            assert_eq!(
+                SourceTable::new(input, table_limits()).unwrap_err(),
+                expected_duplicate
+            );
+        }
+
+        // Duplicate-ID diagnostics are identical for every permutation under
+        // total-order exact-key tie-breaks.
+        let duplicate_id_entries = [
+            (7, leaf_a.clone()),
+            (7, leaf_a_other.clone()),
+            (7, prelude_a.clone()),
+        ];
+        let mut expected_duplicate_id = None;
+        for permutation in permutations {
+            let input: Vec<_> = permutation
+                .iter()
+                .map(|&index| duplicate_id_entries[index].clone())
+                .collect();
+            let error = SourceTable::new(input, table_limits()).unwrap_err();
+            assert!(matches!(
+                error,
+                SourceTableError::DuplicateId { slot: 7, .. }
+            ));
+            if let Some(expected) = &expected_duplicate_id {
+                assert_eq!(&error, expected);
+            } else {
+                expected_duplicate_id = Some(error);
+            }
+        }
+    }
+    #[test]
+    fn source_table_clone_preserves_handle_identity_and_independent_table_rejects_it() {
+        let a = snapshot(
+            "root-clone-a",
+            &[
+                ("Leaf", "lib/leaf.glia", "let value = 1\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let b = snapshot(
+            "root-clone-b",
+            &[
+                ("Leaf", "lib/leaf.glia", "let value = 2\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let record_a = a
+            .source("Leaf", "lib/leaf.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let record_b = b
+            .source("Leaf", "lib/leaf.glia")
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let table = SourceTable::new([(5, record_a)], table_limits()).unwrap();
+        let id: SourceId = table.id(5).unwrap();
+        let clone = table.clone();
+        // A cloned immutable table retains the same token and bound handles.
+        assert_eq!(clone.id(5), Some(id));
+        assert_eq!(clone.id(5).unwrap(), id);
+        assert_eq!(
+            clone.get(id).unwrap().identity,
+            table.get(id).unwrap().identity
+        );
+        assert_eq!(clone.get(id).unwrap().bytes, table.get(id).unwrap().bytes);
+        assert!(std::sync::Arc::ptr_eq(
+            &table.record(id).unwrap().source,
+            &clone.record(id).unwrap().source
+        ));
+
+        // An independently constructed table assigns a distinct token even at
+        // the same numeric slot and rejects the original handle.
+        let foreign = SourceTable::new([(5, record_b)], table_limits()).unwrap();
+        let foreign_id: SourceId = foreign.id(5).unwrap();
+        assert_ne!(foreign_id, id);
+        assert_eq!(foreign_id.get(), id.get());
+        assert!(foreign.get(id).is_none());
+        assert!(foreign.record(id).is_none());
+        assert!(table.get(foreign_id).is_none());
+        assert_eq!(foreign.get_slot(5).unwrap().identity, b.identity());
+    }
+    #[test]
+    fn projection_limits_are_enforced_before_output() {
+        let snapshot = snapshot(
+            "root-proj",
+            &[
+                ("Leaf", "lib/leaf.glia", "let value = 1\n"),
+                ("Prelude", "lib/prelude.glia", "let identity x = x\n"),
+            ],
+        );
+        let records = snapshot.evidence_records(table_limits()).unwrap();
+        assert_eq!(records.len(), 2);
+        let max_len = records
+            .iter()
+            .map(|record| record.source().len())
+            .max()
+            .unwrap();
+        let total: usize = records.iter().map(|record| record.source().len()).sum();
+        let exact = SourceTableLimits::new(2, max_len, total);
+        assert_eq!(snapshot.evidence_records(exact).unwrap(), records,);
+        assert_eq!(
+            snapshot
+                .evidence_records(SourceTableLimits::new(1, max_len, total))
+                .unwrap_err(),
+            ProjectionError::LimitExceeded {
+                field: "records",
+                limit: 1,
+                observed: 2,
+            }
+        );
+        let per_record = snapshot
+            .evidence_records(SourceTableLimits::new(2, max_len - 1, total))
+            .unwrap_err();
+        assert_eq!(
+            per_record,
+            ProjectionError::LimitExceeded {
+                field: "source bytes",
+                limit: max_len - 1,
+                observed: max_len,
+            }
+        );
+        assert!(per_record.to_string().contains("source bytes"));
+        assert_eq!(
+            snapshot
+                .evidence_records(SourceTableLimits::new(2, max_len, total - 1))
+                .unwrap_err(),
+            ProjectionError::LimitExceeded {
+                field: "total source bytes",
+                limit: total - 1,
+                observed: total,
+            }
+        );
+        assert_eq!(
+            snapshot
+                .evidence_records(SourceTableLimits::new(0, 0, 0))
+                .unwrap_err(),
+            ProjectionError::LimitExceeded {
+                field: "records",
+                limit: 0,
+                observed: 1,
+            }
+        );
+
+        let leaf = snapshot.module("Leaf").unwrap();
+        assert_eq!(
+            leaf.evidence_records(SourceTableLimits::new(1, max_len, total))
+                .unwrap(),
+            vec![records[0].clone()]
+        );
+        assert_eq!(
+            leaf.evidence_records(SourceTableLimits::new(0, max_len, total))
+                .unwrap_err(),
+            ProjectionError::LimitExceeded {
+                field: "records",
+                limit: 0,
+                observed: 1,
+            }
+        );
+
+        let graph_snapshot = base_snapshot();
+        let graph = graph_snapshot.resolve("synthetic-v1", &edges()).unwrap();
+        let graph_records = graph.evidence_records(table_limits()).unwrap();
+        assert_eq!(graph_records.len(), 4);
+        let graph_max = graph_records
+            .iter()
+            .map(|record| record.source().len())
+            .max()
+            .unwrap();
+        let graph_total: usize = graph_records
+            .iter()
+            .map(|record| record.source().len())
+            .sum();
+        assert_eq!(
+            graph
+                .evidence_records(SourceTableLimits::new(3, graph_max, graph_total))
+                .unwrap_err(),
+            ProjectionError::LimitExceeded {
+                field: "records",
+                limit: 3,
+                observed: 4,
+            }
+        );
+        assert_eq!(
+            graph
+                .evidence_records(SourceTableLimits::new(4, graph_max, graph_total - 1))
+                .unwrap_err(),
+            ProjectionError::LimitExceeded {
+                field: "total source bytes",
+                limit: graph_total - 1,
+                observed: graph_total,
+            }
         );
     }
 }

@@ -97,6 +97,71 @@ records, case-sensitive byte preservation without normalization, mismatched
 digest handling in `from_evidence`/`canonical_bytes`/`encode_canonical`/
 `verify_evidence`, and `Snapshot::new` digest mismatch rejection.
 
+## Snapshot projection and consumer-local SourceTable
+
+Verified snapshots can project their exact canonical evidence without
+reimplementing framing:
+
+- `Module::evidence_records` returns the module's files in signed path order.
+- `Snapshot::evidence_records` (snapshot-only projection) returns all snapshot
+  files in stable path/name tie order: snapshot-relative primary signed path,
+  then logical module name, with each module's files in signed path order.
+- `ResolvedGraph::evidence_records` preserves dependency-first
+  `graph.modules()` order (path/name ties for independent modules), with each
+  module's files in signed path order; it never globally re-sorts and discards
+  dependency-first order.
+
+All three projection APIs take explicit `SourceTableLimits` (`max_entries`,
+per-record `max_source_bytes`, aggregate `max_total_source_bytes`) and return
+`ProjectionError`. Limits and checked byte/count arithmetic are preflighted
+before allocating output or cloning identities; output and module-order vectors
+use `try_reserve`, module-path ordering uses in-place `sort_unstable_by`, and
+failures return deterministic `Canonical`/`LimitExceeded`/`LengthOverflow`/
+`AllocationFailed` with no partial output.
+
+Each projected record is the same validated canonical `source-evidence` schema
+1 record (golden vectors unchanged), enforces the digest invariant through
+`EvidenceRecord` construction/encode/decode/verify, and carries no
+consumer-local `SourceId`. Immutable source bytes use `Arc<[u8]>` sharing from
+snapshot files through projected/cloned records and tables, independent of
+`Snapshot` lifetimes; this is pure owned-byte retention with no borrow, lease
+or authority and cannot prolong generation retirement behavior.
+
+`SourceId` is an opaque table-scoped handle binding a caller-local sparse `u32`
+slot (explicit legacy `Origin.source` interop via `SourceId::get`) to a private
+table token. It has no public constructor/forge path, no derived/contiguous
+numeric-range assumptions, and no reuse/remapping. `SourceTable::id(slot)`
+returns a bound handle for a registered slot; unregistered slots return `None`.
+`SourceTable::get`/`record` resolve only handles carrying the table's own token:
+an ID from another table returns `None` even when its raw numeric slot matches,
+never another table's evidence. `SourceTable::get_slot` provides explicit
+table-bound legacy lookup with `None` for unregistered slots. `SourceId` is
+never serialized in canonical evidence, cache keys or build identity.
+
+`SourceTable` is a bounded immutable consumer-local map from `SourceId` to
+owned immutable `EvidenceRecord` evidence. Construction moves validated records
+(source bytes are not copied by the table), is fallible and applies explicit
+caller-supplied `SourceTableLimits` (`max_entries`, per-record
+`max_source_bytes`, aggregate `max_total_source_bytes`) with checked arithmetic
+and `try_reserve` before internal allocation; failures return
+`LimitExceeded`/`LengthOverflow`/`AllocationFailed` without a partial table or
+consumed handle. Lookups borrow only from the table for the table's lifetime
+and never resolve paths, read storage or consult hosts. Entries retain owned
+evidence independently of snapshot lifetime and preserve exact `SnapshotIdentity`
+across A/B generations; exact same bytes under distinct
+snapshot/module/path/digest identity are distinct evidence and do not alias,
+while stale/unregistered handles and slots return `None`. Construction rejects
+duplicate slot IDs even for identical evidence, duplicate exact evidence
+mappings across IDs, and conflicting revision mappings for one
+`(SnapshotIdentity, module, signed path)` with differing digest/bytes. All are
+deterministic naming both full origins/IDs independent of input order. The
+exact-duplicate key includes digest and bytes; the conflict key is
+`(SnapshotIdentity, module, signed path)` and returns distinct
+`ConflictingRevision`; distinct snapshot/module/path identities with identical
+bytes remain distinct A/B evidence. Existing fields are compared as exact
+case-sensitive bytes with no normalization. The table exposes no authority,
+transport, mutation or grant API.
+
 ## Future BuildIdentity boundary
 
 A future `BuildIdentity`/artifact record must use its own domain separator and
