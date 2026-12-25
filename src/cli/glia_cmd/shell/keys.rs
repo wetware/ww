@@ -84,25 +84,9 @@ impl Keys {
     }
 
     fn delayed_escape_prefix(bytes: &[u8]) -> bool {
-        const SEQUENCES: &[&[u8]] = &[
-            b"\x1b[200~",
-            b"\x1b[?2004;1$y",
-            b"\x1b[?2004;3$y",
-            b"\x1b[A",
-            b"\x1b[B",
-            b"\x1b[C",
-            b"\x1b[D",
-            b"\x1b[H",
-            b"\x1b[F",
-            b"\x1bOA",
-            b"\x1bOB",
-            b"\x1bOC",
-            b"\x1bOD",
-            b"\x1bOH",
-            b"\x1bOF",
-            b"\x1b[3~",
-        ];
-        SEQUENCES.iter().any(|sequence| sequence.starts_with(bytes))
+        // Only the bracketed-paste opener is expected to arrive delayed after
+        // its leading ESC. Other following bytes are literal user input.
+        b"\x1b[200~".starts_with(bytes)
     }
 
     pub(super) fn flush_escape(&mut self) -> Result<()> {
@@ -375,6 +359,14 @@ mod tests {
         k.feed(b"[1, 2]").unwrap();
         assert_eq!(k.pop(), Some(Key::Insert("[1, 2]".into())));
         assert_eq!(k.pop(), None);
+
+        let mut list = Keys::default();
+        list.feed(b"\x1b").unwrap();
+        list.flush_escape().unwrap();
+        assert_eq!(list.pop(), Some(Key::Escape));
+        list.feed(b"[A]").unwrap();
+        assert_eq!(list.pop(), Some(Key::Insert("[A]".into())));
+        assert_eq!(list.pop(), None);
 
         let mut word = Keys::default();
         word.feed(b"\x1b").unwrap();
