@@ -1,0 +1,5 @@
+let inc x = x + 1
+let double x = x * 2
+let main () =
+  let _ = 1 | inc | double in
+  ()

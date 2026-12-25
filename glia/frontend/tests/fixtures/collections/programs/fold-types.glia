@@ -1,0 +1,8 @@
+let sum acc n = acc + n
+let keep acc s = acc
+let total = List::fold sum 0 [1, 2, 3]
+let joined = List::fold keep "seed" ["a", "b"]
+let main () =
+  let _ = total in
+  let _ = joined in
+  ()

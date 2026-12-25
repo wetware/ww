@@ -132,7 +132,7 @@ fn retained_session_evaluates_42_before_and_after_rejection() {
                 "- : i32 = 21",
                 "- : i32 -> i32 = <fun>",
                 "- : i32 = 42",
-                "revision 4, bytes 7..9: expected i32, found unit",
+                "error: this expression has type `unit`, but `i32` is required\n  --> source revision 4, line 1, column 8\n   |\n 1 | double ()\n   |        ^^\n  = help: Use an expression with type `i32`.\n",
                 "- : i32 = 42",
             ][i]
         );
@@ -170,7 +170,7 @@ fn string_diagnostics_do_not_extend_scalar_admission() {
     assert_eq!(mismatch.outcome, Outcome::Rejected);
     assert_eq!(
         d.client.take_display().unwrap().text,
-        "revision 2, bytes 7..11: expected i32, found string"
+        "error: this expression has type `string`, but `i32` is required\n  --> source revision 2, line 1, column 8\n   |\n 1 | double \"21\"\n   |        ^^^^\n  = help: Use an expression with type `i32`.\n"
     );
     let shadow = d.run(r#"let double = "other""#);
     assert_eq!(shadow.outcome, Outcome::Rejected);
@@ -213,7 +213,10 @@ fn bootstrap_interrupt_matches_only_one_pending_action_and_preserves_stream_orde
         d.receive(),
         Event::Finished(2, Outcome::CancelledBeforeStart)
     );
-    assert_eq!(d.client.take_display().unwrap().text, "interrupted");
+    assert_eq!(
+        d.client.take_display().unwrap().text,
+        "error: the operation was interrupted before it finished\n  = help: Try again when you are ready.\n"
+    );
     let next = d.begin("x * 2");
     let report = ready(
         d.shell
@@ -592,7 +595,36 @@ fn bool_mismatch_preserves_scalar_bindings() {
     assert_eq!(d.run("double true").outcome, Outcome::Rejected);
     assert_eq!(
         d.client.take_display().unwrap().text,
-        "revision 2, bytes 7..11: expected i32, found bool"
+        "error: this expression has type `bool`, but `i32` is required\n  --> source revision 2, line 1, column 8\n   |\n 1 | double true\n   |        ^^^^\n  = help: Use an expression with type `i32`.\n"
     );
     d.succeeds("double 21", Scalar::I32(42));
+}
+
+#[test]
+fn patterns_distinguish_incomplete_coverage_from_unsupported_execution() {
+    let mut d = Driver::new();
+    d.succeeds("let n = 21", Scalar::I32(21));
+    let bad = d.run("match None { case Some n -> n }");
+    assert_eq!(bad.outcome, Outcome::Rejected);
+    assert!(d
+        .client
+        .take_display()
+        .unwrap()
+        .text
+        .contains("match does not cover every case"));
+    for source in [
+        "Some n",
+        "match None { case Some n -> n case None -> 0 }",
+        "let (n, _) = (0, n) in n",
+        "[n]",
+        "match [n] { case [] -> 0 case [x, .._] -> x }",
+    ] {
+        let result = d.run(source);
+        assert_eq!(result.outcome, Outcome::Rejected);
+        assert!(matches!(
+            result.result,
+            Err(EvalError::Admission(AdmissionFailure::Unsupported(_)))
+        ));
+    }
+    d.succeeds("n * 2", Scalar::I32(42));
 }

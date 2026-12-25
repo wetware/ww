@@ -43,6 +43,10 @@ pub enum Initializer {
     Function,
     /// A product whose fields are syntactic values, recursively.
     NonexpansiveProduct,
+    /// A map literal whose values are syntactic values, recursively.
+    NonexpansiveMap,
+    /// A constructor value or a component bound by an irrefutable value pattern.
+    NonexpansivePattern,
     PartialApplication,
     Effectful,
     Other,
@@ -300,10 +304,18 @@ impl Transaction<'_> {
             let joins = start.joins..tx.graph.schemes.joins.len() as u32;
             let plan = if matches!(
                 kind,
-                Initializer::Function | Initializer::NonexpansiveProduct
+                Initializer::Function
+                    | Initializer::NonexpansiveProduct
+                    | Initializer::NonexpansiveMap
+                    | Initializer::NonexpansivePattern
             ) {
                 if kind == Initializer::NonexpansiveProduct
                     && !matches!(tx.find(rhs.ty)?.1.shape, Shape::Pair(..))
+                {
+                    return Err(Error::InvalidHandle);
+                }
+                if kind == Initializer::NonexpansiveMap
+                    && !matches!(tx.find(rhs.ty)?.1.shape, Shape::Map(..))
                 {
                     return Err(Error::InvalidHandle);
                 }
@@ -527,6 +539,8 @@ impl Transaction<'_> {
                         Shape::Pair(self.find(left)?.0, self.find(right)?.0)
                     }
                     Shape::Option(t) => Shape::Option(self.find(t)?.0),
+                    Shape::Map(t) => Shape::Map(self.find(t)?.0),
+                    Shape::List(t) => Shape::List(self.find(t)?.0),
                     Shape::Arrow {
                         argument,
                         latent,
@@ -552,7 +566,9 @@ impl Transaction<'_> {
                 push(&mut self.visits, (id, true))?;
             }
             match node.shape {
-                Shape::Option(t) => push(&mut self.visits, (t, false))?,
+                Shape::Option(t) | Shape::Map(t) | Shape::List(t) => {
+                    push(&mut self.visits, (t, false))?
+                }
                 Shape::Pair(left, right) => {
                     push(&mut self.visits, (right, false))?;
                     push(&mut self.visits, (left, false))?;
@@ -721,6 +737,8 @@ impl Transaction<'_> {
             let fresh = self.alloc(match shape {
                 Shape::Pair(left, right) => Shape::Pair(ty(left), ty(right)),
                 Shape::Option(t) => Shape::Option(ty(t)),
+                Shape::Map(t) => Shape::Map(ty(t)),
+                Shape::List(t) => Shape::List(ty(t)),
                 Shape::Arrow {
                     argument,
                     latent,

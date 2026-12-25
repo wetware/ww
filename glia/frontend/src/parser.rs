@@ -24,6 +24,7 @@ enum Token<'a> {
     Identifier(&'a str),
     Integer,
     Text,
+    Compare(crate::Comparison),
     Symbol(&'a str),
 }
 
@@ -44,14 +45,31 @@ pub struct ParseFailure {
 
 impl ParseFailure {
     fn from_parser(source: &str, phrase: bool, error: Error<'_>) -> Self {
+        let brace_eof = matches!(
+            &error,
+            ParseError::UnrecognizedToken {
+                token: (_, Token::Symbol("{"), end),
+                ..
+            } if source[*end..].trim().is_empty()
+        );
+        // `match x {}` parses the subject as `x {}` and then lacks arms. That
+        // is malformed, not an unfinished phrase. A trailing `{` or `case`
+        // remains unfinished through the normal EOF paths.
+        let match_closed = matches!(
+            &error,
+            ParseError::UnrecognizedEof { expected, .. }
+                if expected.iter().any(|e| e.trim_matches('"') == "{case")
+                    && source.trim_end().ends_with('}')
+        );
         Self {
-            unexpected_eof: matches!(
+            unexpected_eof: (matches!(
                 error,
                 ParseError::UnrecognizedEof { .. }
                     | ParseError::User {
                         error: Failure::UnclosedString(_)
                     }
-            ),
+            ) || brace_eof)
+                && !match_closed,
             diagnostic: report(source, error, |expected, prefix| {
                 source_hint(expected, phrase.then_some(prefix))
             }),
@@ -117,6 +135,7 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
     }
     let mut offset = 0;
     let mut member = false;
+    let mut adjacent_index = false;
     let mut remaining = TOKEN_BUDGET;
     Ok(std::iter::from_fn(move || {
         let token = lexer::next(source, offset);
@@ -128,11 +147,19 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
             return Some(Err(Failure::Tokens(token.span)));
         }
         remaining -= 1;
+        // Preserve the reserved postfix reading of f[0]. A separated
+        // bracket starts a list argument. Never reinterpret an index.
+        if !prelude && adjacent_index && token.value == "[" && offset == token.span.start {
+            return Some(Err(Failure::Syntax(
+                token.span,
+                "a gap before a list argument (indexing is unsupported)",
+            )));
+        }
         offset = token.span.end;
         // Adjacent f"..." is reserved for interpolation. Never silently
         // change it into an ordinary application of a binding named f.
         if !prelude && token.value == "f" && source[offset..].starts_with('"') {
-            return Some(Err(Failure::StringSyntax(
+            return Some(Err(Failure::Syntax(
                 token.span.start..offset + 1,
                 "a gap before a string argument (interpolation is unsupported)",
             )));
@@ -140,15 +167,37 @@ fn tokens(source: &str, prelude: bool) -> Result<impl Iterator<Item = Lexeme<'_>
         // Preserve qualified members and the separately parsed prelude.
         let keyword = !prelude && !member && token.branch_keyword();
         member = token.value == "::";
-        let kind = if token.decimal() {
+        // A brace immediately followed by `case` opens match arms, never a
+        // map literal. Keep the two brace forms distinct for LR parsing.
+        let match_brace =
+            !prelude && token.value == "{" && lexer::next(source, offset).value == "case";
+        let kind = if match_brace {
+            Token::Symbol("{case")
+        } else if token.decimal() {
             Token::Integer
         } else if !prelude && token.value.starts_with('"') {
             Token::Text
         } else if !keyword && token.identifier() && !(prelude && token.value == "Option") {
             Token::Identifier(token.value)
         } else {
-            Token::Symbol(token.value)
+            use crate::Comparison::*;
+            match token.value {
+                "==" => Token::Compare(Equal),
+                "!=" => Token::Compare(NotEqual),
+                "<" => Token::Compare(Less),
+                "<=" => Token::Compare(LessEqual),
+                ">" => Token::Compare(Greater),
+                ">=" => Token::Compare(GreaterEqual),
+                _ => Token::Symbol(token.value),
+            }
         };
+        adjacent_index = matches!(
+            kind,
+            Token::Identifier(_)
+                | Token::Integer
+                | Token::Text
+                | Token::Symbol(")" | "]" | "}" | "true" | "false" | "None" | "Some")
+        );
         Some(Ok((token.span.start, kind, offset)))
     }))
 }
@@ -215,7 +264,7 @@ fn decimal<'a>(
 
 // Reserve the remainder after the opening quote. All accepted escapes
 // shrink, and unescaped scalar values retain their original UTF-8 bytes.
-fn string_literal(source: &str, span: Span, arena: &mut Arena) -> Result<ExprId, Failure> {
+fn decoded_string(source: &str, span: Span) -> Result<String, Failure> {
     let mut value = String::new();
     value
         .try_reserve_exact(span.len() - 1)
@@ -224,30 +273,35 @@ fn string_literal(source: &str, span: Span, arena: &mut Arena) -> Result<ExprId,
     while let Some((i, ch)) = chars.next() {
         let start = span.start + i;
         value.push(match ch {
-            '"' => return arena.push(span, Node::String(value)),
+            '"' => return Ok(value),
             '\\' => match chars.next() {
                 Some((_, 'n')) => '\n',
                 Some((_, 'r')) => '\r',
                 Some((_, 't')) => '\t',
                 Some((_, c @ ('"' | '\\'))) => c,
                 Some((_, c)) => {
-                    return Err(Failure::StringSyntax(
+                    return Err(Failure::Syntax(
                         start..start + 1 + c.len_utf8(),
                         r#"a string escape (\\, \", \n, \r or \t)"#,
                     ))
                 }
                 None => return Err(Failure::UnclosedString(span.end)),
             },
-            '\n' | '\r' => {
-                return Err(Failure::StringSyntax(
-                    start..start + 1,
-                    "an escaped line break",
-                ))
-            }
+            '\n' | '\r' => return Err(Failure::Syntax(start..start + 1, "an escaped line break")),
             c => c,
         });
     }
     Err(Failure::UnclosedString(span.end))
+}
+
+fn string_literal(source: &str, span: Span, arena: &mut Arena) -> Result<ExprId, Failure> {
+    let value = decoded_string(source, span.clone())?;
+    arena.push(span, Node::String(value))
+}
+
+fn map_entry(source: &str, key: Span, value: ExprId) -> Result<MapField, Failure> {
+    let text = decoded_string(source, key.clone())?;
+    Ok(MapField { key, text, value })
 }
 
 fn unary(
@@ -323,7 +377,7 @@ fn report(
                 span,
                 "an i32 literal in -2147483648..=2147483647",
             ),
-            Failure::StringSyntax(span, expected) => (Syntax, span, expected),
+            Failure::Syntax(span, expected) => (Syntax, span, expected),
             Failure::UnclosedString(at) => (Syntax, at..at, "a closing double quote"),
             Failure::Tokens(span) => (TokenLimit, span, "at most 65534 source tokens"),
         },
@@ -345,7 +399,7 @@ fn report(
 // Scan the accepted prefix on this error path only, without building syntax.
 fn at_outer_definition(prefix: &str) -> bool {
     let first = lexer::next(prefix, 0);
-    if first.value != "let" {
+    if first.value != "let" || lexer::next(prefix, first.span.end).value == "(" {
         return false;
     }
     let mut offset = first.span.end;
@@ -367,6 +421,28 @@ fn at_outer_definition(prefix: &str) -> bool {
 // terminal lists escape through Diagnostic.
 fn source_hint(expected: &[String], phrase_prefix: Option<&str>) -> &'static str {
     let has = |s: &str| expected.iter().any(|e| e.trim_matches('"') == s);
+    if has("]") {
+        return if has(",") {
+            "another list item or `]`"
+        } else if has("identifier") {
+            "a list item or `]`"
+        } else {
+            "`]` to close the list"
+        };
+    }
+    if has("{case") {
+        return "`{` before the match cases";
+    }
+    if has("case") {
+        return if has("}") {
+            "another `case` or `}`"
+        } else {
+            "a match case"
+        };
+    }
+    if has("None") && has("_") {
+        return "a pattern";
+    }
     if has("then") {
         return "`then` after the condition";
     }
@@ -393,11 +469,15 @@ fn source_hint(expected: &[String], phrase_prefix: Option<&str>) -> &'static str
         };
     }
     if has("->") {
-        return "`->` after function parameters";
+        return if has("(") {
+            "`->` after function parameters"
+        } else {
+            "`->` after the pattern"
+        };
     }
     if has("_") {
         return if has("(") {
-            "a function parameter"
+            "an identifier, `_` or a parenthesized parameter or pattern"
         } else {
             "an identifier or `_`"
         };

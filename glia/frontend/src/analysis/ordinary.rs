@@ -1,6 +1,7 @@
 //! Caller-selected bootstrap schemes, independent of operation signatures.
 //! The caller supplies and authenticates declaration sites. A kind determines
 //! the spelling and type, never the binding identity or runtime authority.
+use super::pinned::{self, PinnedDeclaration};
 use super::{Analysis, Binding, Problem, Tables};
 use crate::types::{BindingId, Error, Initializer, Judgment, Origin, Row, Shape, Transaction, Ty};
 
@@ -211,6 +212,29 @@ impl Tables {
             }
             break;
         }
+        if !self.pinned.is_empty() {
+            for namespace in ["List", "Map"] {
+                tx.charge(1)?;
+                if namespace.len() != module.len() {
+                    continue;
+                }
+                tx.charge(module.len())?;
+                if namespace != module {
+                    continue;
+                }
+                for registered in &self.pinned {
+                    tx.charge(1)?;
+                    let (owner, candidate) = registered.declaration.kind.name();
+                    if owner == namespace && candidate.len() == member.len() {
+                        tx.charge(member.len())?;
+                        if candidate == member {
+                            return Ok(registered.id);
+                        }
+                    }
+                }
+                break;
+            }
+        }
         Err(Problem::Unsupported)
     }
 }
@@ -221,21 +245,38 @@ pub(super) enum Selection<'a> {
     Empty,
     Projections(&'a [ProjectionDeclaration]),
     Ordinary(&'a [OrdinaryDeclaration]),
+    Pinned(&'a [PinnedDeclaration]),
+}
+
+pub(super) struct Installed {
+    pub ordinary: Vec<Registered>,
+    pub pinned: Vec<pinned::Registered>,
 }
 
 impl Selection<'_> {
-    pub(super) fn install(
-        self,
-        tx: &mut Transaction<'_>,
-        empty: Row,
-    ) -> Result<Vec<Registered>, Error> {
+    pub(super) fn install(self, tx: &mut Transaction<'_>, empty: Row) -> Result<Installed, Error> {
+        if let Self::Pinned(declarations) = self {
+            return Ok(Installed {
+                ordinary: Vec::new(),
+                pinned: pinned::install(tx, empty, declarations)?,
+            });
+        }
         let len = match self {
-            Self::Empty => return Ok(Vec::new()),
+            Self::Empty => {
+                return Ok(Installed {
+                    ordinary: Vec::new(),
+                    pinned: Vec::new(),
+                })
+            }
             Self::Projections(p) => p.len(),
             Self::Ordinary(d) => d.len(),
+            Self::Pinned(_) => unreachable!(),
         };
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(Installed {
+                ordinary: Vec::new(),
+                pinned: Vec::new(),
+            });
         }
         tx.charge(1)?;
         if len > 5 || (matches!(self, Self::Projections(_)) && len > 2) {
@@ -247,7 +288,7 @@ impl Selection<'_> {
         let get = |i: usize| match self {
             Self::Projections(p) => OrdinaryDeclaration::from(&p[i]),
             Self::Ordinary(d) => d[i].clone(),
-            Self::Empty => unreachable!(),
+            Self::Empty | Self::Pinned(_) => unreachable!(),
         };
         for i in 0..len {
             let d = get(i);
@@ -282,6 +323,9 @@ impl Selection<'_> {
             }
             entries.push(Registered { id, declaration });
         }
-        Ok(entries)
+        Ok(Installed {
+            ordinary: entries,
+            pinned: Vec::new(),
+        })
     }
 }

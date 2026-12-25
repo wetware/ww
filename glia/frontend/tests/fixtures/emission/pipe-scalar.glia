@@ -1,0 +1,8 @@
+let inc x = x + 1
+let twice x = x * 2
+let is_root p = p == "/"
+let main () =
+    let _ = if (1 | inc | inc) == 3 then perform IO::write_string "a" else perform IO::write_string "!" in
+    let _ = if (2 | twice | inc) == 5 then perform IO::write_string "b" else perform IO::write_string "!" in
+    let _ = if "/" | is_root then perform IO::write_string "d" else perform IO::write_string "!" in
+    if (10 | inc) == 11 then perform IO::write_string "c\n" else perform IO::write_string "!\n"

@@ -65,6 +65,10 @@ fn terms(tx: &mut Transaction<'_>) -> Vec<(Ty, Term)> {
             tx.alloc(Shape::Option(*a)).unwrap(),
             App("Option", vec![x.clone()]),
         ));
+        all.push((
+            tx.alloc(Shape::List(*a)).unwrap(),
+            App("list", vec![x.clone()]),
+        ));
         for (b, y) in &leaves {
             all.push((
                 tx.alloc(Shape::Pair(*a, *b)).unwrap(),
@@ -95,7 +99,7 @@ fn accepts(tx: &mut Transaction<'_>, a: Ty, b: Ty) -> bool {
 #[test]
 fn equations_and_subsequent_refinements_match_substitution() {
     let count = terms(&mut Graph::default().begin(&mut 100).unwrap()).len();
-    assert_eq!(count, 60);
+    assert_eq!(count, 65);
     for i in 0..count {
         for j in 0..count {
             let mut graph = Graph::default();

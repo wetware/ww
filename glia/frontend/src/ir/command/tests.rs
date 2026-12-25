@@ -83,6 +83,8 @@ fn stage_ceiling_applies_even_with_unlimited_output_allowance() {
             ..LIMITS
         },
         text_machine: false,
+        if_depth: 0,
+        branch_bindings: Vec::new(),
         locals: Vec::new(),
         text: String::new(),
         literal_cursor: None,
@@ -777,4 +779,7 @@ fn logical_pair_plans_cannot_reach_scalar_output() {
     }
 }
 
+mod branching;
+mod pipe;
+mod short_circuit;
 mod write;

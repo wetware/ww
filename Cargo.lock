@@ -3167,6 +3167,7 @@ dependencies = [
 name = "glia-shell"
 version = "0.1.0"
 dependencies = [
+ "glia-diagnostic",
  "glia-frontend",
  "libc",
 ]

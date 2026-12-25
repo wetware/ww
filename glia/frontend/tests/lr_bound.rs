@@ -13,8 +13,8 @@ fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
         .0
 }
 
-fn table(source: &str, name: &str) -> Vec<i8> {
-    between(source, &format!("const __{name}: &[i8] = &["), "];")
+fn table(source: &str, name: &str, state: &str) -> Vec<i16> {
+    between(source, &format!("const __{name}: &[{state}] = &["), "];")
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .flat_map(str::split_whitespace)
@@ -52,21 +52,22 @@ fn empty_reductions(source: &str) -> Vec<Option<usize>> {
         .collect()
 }
 
-fn check(source: &str) {
+fn check(source: &str, state: &str, terminals_expected: usize) {
     assert!(source.starts_with("// auto-generated: \"lalrpop 0.23.2\""));
     assert_eq!(
         between(source, "fn uses_error_recovery(&self) -> bool {", "}").trim(),
         "false"
     );
-    assert_eq!(between(source, "type StateIndex = ", ";"), "i8");
-    let actions = table(source, "ACTION");
-    let eof = table(source, "EOF_ACTION");
+    assert_eq!(between(source, "type StateIndex = ", ";"), state);
+    let actions = table(source, "ACTION", state);
+    let eof = table(source, "EOF_ACTION", state);
     let width: usize = between(source, "__ACTION[(state as usize) * ", " + integer]")
         .parse()
         .unwrap();
     let terminals = between(source, "const __TERMINAL: &[&str] = &[", "];");
     assert_eq!(terminals.trim().lines().count(), width);
-    assert!(width <= 34 && terminals.lines().all(|t| t.trim().len() <= 34));
+    assert_eq!(width, terminals_expected);
+    assert!(terminals.lines().all(|t| t.trim().len() <= 32));
     assert_eq!(actions.len(), width * eof.len());
     assert!(eof.iter().all(|&a| a <= 0));
 
@@ -105,6 +106,14 @@ fn empty_reductions_bound_stack_growth() {
         assert!(2 * tokens + 2 <= 131_072);
         assert!(glia_frontend::SOURCE_BYTES <= 1_048_576);
     }
-    check(include_str!(concat!(env!("OUT_DIR"), "/grammar.rs")));
-    check(include_str!(concat!(env!("OUT_DIR"), "/prelude.rs")));
+    check(
+        include_str!(concat!(env!("OUT_DIR"), "/grammar.rs")),
+        "i16",
+        40,
+    );
+    check(
+        include_str!(concat!(env!("OUT_DIR"), "/prelude.rs")),
+        "i8",
+        12,
+    );
 }
