@@ -48,7 +48,7 @@ ww run hello.glia --verbose
 
 Compiler diagnostics go to standard error, and the program's exit status is forwarded as with an ordinary component run. Pressing Ctrl-C before compilation completes starts no program. Interrupting a running program terminates it and confirms cleanup.
 
-Compiler admission and compilation failures are written only to standard error. If the compiler process could not be confirmed to have started, standard error also includes a warning that it may still be running and cleanup could not be confirmed. Failures before a compiler start request, and successful compilations, do not emit that warning. A missing installed compiler tool is reported by its bounded tool path without exposing the rest of the installation inventory.
+Compiler admission and compilation failures are written only to standard error. Any failed compilation whose compiler cleanup cannot be confirmed — including interruption after process start or a cleanup-observation failure — emits `Warning: The compiler process may still be running; cleanup could not be confirmed.` Failures before a compiler start request, such as a missing grant, invalid source or pre-send Ctrl-C, and successful compilations, emit no warning. A missing installed compiler tool is reported only by its bounded `bin/glia/{driver,frontend,assembler}.wasm` path, without exposing the rest of the installation inventory.
 
 ## ww glia compile
 
@@ -60,6 +60,8 @@ ww glia compile copy.glia -o copy.wasm
 
 A successful build replaces the destination atomically only after final component validation. Earlier failure or cancellation preserves the previous output and removes the temporary file. Omit the input file to read source from standard input; omit `-o` to write the component to binary standard output. Compiler diagnostics stay on standard error.
 
+`ww glia compile` follows the same stderr-only admission diagnostics, bounded missing-tool path and cleanup-uncertainty warning rules described under [Run a local source file](#run-a-local-source-file).
+
 Receiving the component conveys no authority to run it. Start the compiled component in a separate authorized step:
 
 ```sh
@@ -70,4 +72,4 @@ A saved component runs only when an independently provisioned Executor matches i
 
 ## Availability
 
-The command pipeline targets a portable WASI component. The [packaging plan](https://github.com/wetware/ww/issues/867) binds the tools and required libraries to one authenticated generation. These examples describe the intended installed contract. The notebook never invokes an installed compiler.
+The command pipeline targets a portable WASI component. The [packaging plan](https://github.com/wetware/ww/issues/867) binds the tools and required libraries to one authenticated generation. These examples describe the intended installed contract. The notebook never invokes an installed compiler. The `glia` shim is planned and not yet installer-qualified; use the documented `ww glia ...` command form.
