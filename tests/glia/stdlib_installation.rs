@@ -302,12 +302,13 @@ async fn signed_sources_follow_the_running_generation() -> Result<()> {
         platform_path(platform())?,
         &fs::read(env!("CARGO_BIN_EXE_ww"))?,
     );
+    let policy = fs::read("target/owner-policy.wasm")?;
     let legacy = Fixture::new(
         &host,
         &fs::read("std/kernel/bin/main.wasm")?,
         &fs::read("std/status/bin/status.wasm")?,
         None,
-        None,
+        Some(&policy),
     );
     assert_eq!(LEAVES[0].len(), LEAVES[1].len());
     let first = package_sources(&legacy, 1, LEAVES[0])?;

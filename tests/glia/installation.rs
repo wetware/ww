@@ -237,12 +237,13 @@ async fn signed_tools_follow_the_running_host_root() -> Result<()> {
         platform_path(platform())?,
         &fs::read(env!("CARGO_BIN_EXE_ww"))?,
     );
+    let policy = fs::read("target/owner-policy.wasm")?;
     let legacy = Fixture::new(
         &host,
         &fs::read("std/kernel/bin/main.wasm")?,
         &fs::read("std/status/bin/status.wasm")?,
         None,
-        None,
+        Some(&policy),
     );
     let first = package(&legacy, 1)?;
     let next = package(&legacy, 2)?;
