@@ -55,6 +55,7 @@ struct Packet<'a> {
 
 struct Candidate {
     interface: Rc<Interface>,
+    transport: authority::discovery_capnp::Transport,
     address: SocketAddrV4,
     peer: PeerId,
 }
@@ -249,6 +250,7 @@ impl candidate_sink::Server for Sink {
         // checking the generation, charging the budget and recording a hint.
         recorder.charge()?;
         let proposal = params.get()?;
+        let transport = proposal.require_transport()?;
         let destination = proposal.get_destination()?;
         let ip = destination.require_ipv4()?;
         let port = destination.get_port();
@@ -271,6 +273,7 @@ impl candidate_sink::Server for Sink {
             }
             records.push(Candidate {
                 interface: scope.interface.clone(),
+                transport,
                 address: SocketAddrV4::new(ip, port),
                 peer,
             });

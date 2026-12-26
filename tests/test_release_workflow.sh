@@ -403,6 +403,8 @@ P3_REQUIRED_MARKERS = {
         'datagram::tests::interfaces::one_discovery_cell_tracks_replacements_through_pid0',
         'datagram::tests::interfaces::observed::observer_recovery_keeps_one_cell_and_joins_owners',
         'datagram::tests::interfaces::custom_pid0_filters_the_same_view',
+        'datagram::tests::interfaces::listeners_and_connectivity_through_pid0',
+        'datagram::tests::candidate_submission_distinguishes_tcp_and_quic_v1',
         'datagram::tests::independent_grants_and_source_metadata',
         'datagram::tests::bounded_fanout_and_independent_revocation',
         'datagram::tests::sink_grant_selects_the_generation_independently_of_reception',
@@ -764,6 +766,12 @@ p3_mutations = [
     ('incomplete-inventory-marker', fast.replace(
         'ordinary_cells_fan_out_then_cancel_one_subscriber',
         'removed_case_name', 1)),
+    ('current-datagram-listener-inventory-omission', fast.replace(
+        'datagram::tests::interfaces::listeners_and_connectivity_through_pid0',
+        'datagram::tests::interfaces::removed_listener_case', 1)),
+    ('current-datagram-candidate-inventory-omission', fast.replace(
+        'datagram::tests::candidate_submission_distinguishes_tcp_and_quic_v1',
+        'datagram::tests::removed_candidate_case', 1)),
     ('missing-inventory-step', fast.replace(
         '    - name: Verify P3 shard inventory\n',
         '    - name: Renamed P3 inventory\n', 1)),
@@ -964,7 +972,7 @@ for job, expected in {
 # Full qualification must check the downloaded inputs before starting Cargo.
 host = jobs['test-host']
 fixtures = ['std/kernel/bin/main.wasm', 'std/status/bin/status.wasm',
-            'target/fhs-inventory.json', 'target/fhs/boot/kernel.wasm', 'target/fhs/bin/status.wasm', 'target/fhs/bin/welcome.wasm']
+            'target/fhs-inventory.json', 'target/fhs/boot/kernel.wasm', 'target/fhs/boot/auth.wasm', 'target/fhs/bin/status.wasm', 'target/fhs/bin/welcome.wasm', 'target/owner-policy.wasm']
 fixtures += [f'examples/{name}/bin/{name}.wasm'
              for name in ('counter', 'discovery', 'echo', 'oracle', 'snap-hello-rs', 'welcome')]
 for directory, binary in [('authority-probe', 'authority_probe'), ('gate2b-root', 'gate2b_root_probe'),

@@ -76,12 +76,6 @@ impl KernelReadyGate {
         }
     }
 
-    /// Only a generation selected from an FHS with a policy needs this gate
-    /// on the existing authenticated command listener.
-    pub fn requires_policy(&self) -> bool {
-        self.auth_required
-    }
-
     /// Bind readiness to the authoritative generation used for one local PID0 graft.
     pub fn bind_generation(&self, issued_seq: u64) {
         let mut state = self.state.lock().expect("kernel readiness gate poisoned");

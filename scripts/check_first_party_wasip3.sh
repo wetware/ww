@@ -9,6 +9,7 @@ wasm_tools="${WASM_TOOLS:-wasm-tools}"
 command_artifacts=(
   std/kernel/bin/main.wasm
   std/status/bin/status.wasm
+  target/owner-policy.wasm
   examples/welcome/bin/welcome.wasm
   examples/chess/bin/chess-demo.wasm
   examples/counter/bin/counter.wasm

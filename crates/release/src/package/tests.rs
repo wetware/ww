@@ -36,6 +36,7 @@ fn fixture_with_welcome(
     fs::write(tree.join("fhs/bin/status.wasm"), b"fixture status").unwrap();
     if include_welcome {
         fs::write(tree.join("fhs/bin/welcome.wasm"), b"fixture welcome").unwrap();
+        fs::write(tree.join("fhs/boot/auth.wasm"), b"fixture auth").unwrap();
     }
     fs::write(tree.join("VERSION"), b"0.1.1\n").unwrap();
     fs::write(tree.join("REVISION"), format!("{}\n", "b".repeat(40))).unwrap();

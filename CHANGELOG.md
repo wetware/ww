@@ -12,6 +12,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   validation fail closed, and pull request caches remain restore-only
   ([#1253](https://github.com/wetware/ww/issues/1253)).
 
+- Retire legacy command publication, installer-generated welcome grants and
+  `WW_EXECUTOR_FD`. `ww run`, `ww auth`, `ww stat` and `ww boot` authenticate
+  through the active `/boot/auth.wasm` user Terminal and reject obsolete
+  command-specific settings and files with actionable diagnostics while
+  preserving existing state ([#1152](https://github.com/wetware/ww/issues/1152)).
+
+- Install the bundled owner authorization policy at `/boot/auth.wasm` in signed
+  FHS packages, and stop creating installer-generated command caller keys or
+  welcome grants. Fresh personal installations use the single persistent
+  `~/.ww/identity` with the authenticated user Terminal; custom or incompatible
+  installed policies are preserved and refused fail closed
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
+
+- Promote the discovery interface schema and bindings: bounded listener
+  suffixes, TCP/QUIC v1 candidate transports and a watchable Host-wide
+  connectivity Boolean. CandidateSink uses a fresh interface ID instead of
+  reusing the pre-transport interface. Listener-only updates preserve
+  generations and grants. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Add fixture-local Survey v1 protocol and ordinary P3 discovery Cell
   qualification. Packed Cap'n Proto carries request eligibility in the root
   data word with optional PeerID/transport suffixes. The Cell covers

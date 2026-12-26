@@ -145,11 +145,31 @@ publication belongs to the Host. RPC, allocator and Wasm memory are
 outside these limits.
 
 A separate `CandidateSink` grant accepts a binary PeerID and proposed TCP
-destination without requiring a previous datagram. The sink fixes the
-interface generation. Acknowledgement means local admission only. A
-nomination establishes no authenticated identity, membership or execution
-authority. Only the [fixture](../tests/fixtures/topic/datagram.md)
-currently supplies these grants.
+or QUIC v1 destination without requiring a previous datagram. `Transport`
+defines `tcp @0` and `quicV1 @1`. `submit` carries `transport :Transport`
+after `peerId` and `destination`. An omitted transport field reads as
+`tcp`. Unknown transport ordinals fail with `Failed` and never select
+`tcp`. `CandidateSink` uses the fresh interface ID
+`0xb95ccb7e0f6ca6f5`; the pre-transport interface ID
+`0x903644046d2ae01c` is retired. The sink fixes the interface generation.
+Acknowledgement means local admission only. A nomination establishes no
+authenticated identity, membership or execution authority. The
+[fixture](../tests/fixtures/topic/datagram.md) supplies a recording sink;
+production transport dialing belongs to the interface-scoped QUIC
+integration.
+
+Alpha has no deployed `CandidateSink` consumers. Reusing the
+pre-transport interface ID would have shared one dispatch method between
+both layouts. A pre-transport sink has no transport field and ignores the
+added data word, so it would read a QUIC v1 candidate as TCP without an
+error. The interface ID changed instead of adding compatibility methods,
+legacy adapters, version negotiation or V2 naming. Calls using the retired
+ID fail at dispatch with `Unimplemented`, or with `PermissionDenied` when
+a current method-profile membrane permits only the new method key. Calls
+using the current ID fail the same way against a pre-transport sink.
+Neither direction reaches candidate admission or reinterprets transport.
+The authority tests pin both RPC dispatch rejections and retain the old
+reader layout as explanatory evidence.
 
 On Linux and macOS, the Host can explicitly open a
 [`MulticastTopic`](../src/host/multicast.rs) for one IPv4 interface generation.
@@ -220,9 +240,48 @@ changes may coalesce. A custom PID0 can filter entries. Forwarding Host
 revisions discloses the timing and count of hidden updates. An independent
 counter and local generation keys can avoid that disclosure.
 
+Each entry carries `listenSuffixes :List(Data)`. Each suffix is an
+eligible binary multiaddr transport suffix: exactly `/tcp/<nonzero port>`
+or `/udp/<nonzero port>/quic-v1`. A suffix cannot supply a host, zone
+identifier or peer identity. The shared `discovery_types` helpers reject
+invalid suffixes and bound the list to eight entries of at most 16 bytes.
+An empty list permits request-only discovery. The list is data only.
+
+`InterfaceView::publish` supplies the initial suffix list for a
+generation. `InterfaceView::update_listeners` refreshes metadata for one
+live generation. An identical list is a no-op. A changed list advances
+the snapshot revision and preserves the generation key, both grant
+clients and established subscriptions. Invalid metadata fails with
+`Failed`; capacity exhaustion fails with `Overloaded`; a withdrawn or
+stale generation fails with `TargetRevoked` or `StaleEpoch`.
+`InterfaceGrants::update_listeners` refreshes one live interface by index
+and prunes retired generations before reporting revocation.
+
 The view retains only the current inventory up to a configurable limit
 and one pending call across aliases. The fixture uses two entries.
 These provisional bounds exclude caller-held replies and transport buffers.
+
+### Discovery connectivity
+
+[`rpc::discovery::ConnectivityView`](../crates/rpc/src/discovery.rs)
+serves the Host-wide `Connectivity.watch(after)` capability. Its reply
+contains `revision` and `connected`. Zero returns the current snapshot.
+An older revision returns the latest snapshot immediately. The current
+revision waits for a change without polling. A future revision fails.
+One pending call is permitted across aliases; another call fails with
+`Overloaded`. Dropping a call cancels its wait. Changes may coalesce.
+Owner release disconnects pending and future calls. Epoch retirement
+rejects pending and future calls with `StaleEpoch`. Revision exhaustion
+closes the view without reusing a revision.
+
+`ConnectivityView::set` advances the revision only when the Boolean
+changes. Repeating the current value is a no-op and does not wake a
+pending watch. The Boolean is true while the Host has at least one
+authenticated, protocol-compatible Wetware connection. A nomination or
+pending dial does not qualify. Stock discovery does not yet provide the
+Host event producer or PID0 activation. The
+[fixture](../tests/fixtures/topic/interfaces.md) exercises transitions
+and watch cancellation through PID0.
 
 ### Publication
 
@@ -417,8 +476,7 @@ channel binding. Each new login requires a fresh proof.
 
 An unsupported protocol ends negotiation before signer presentation.
 Neither side falls back to `/ww/0.1.0/terminal` or the application domain.
-Application vats and the command service retain their existing protocols
-and signing domains.
+Application vats retain their existing protocols and signing domains.
 
 ### Trusted policy boundary
 
@@ -543,10 +601,8 @@ and must exit if the Process fails. Deployment then retires the generation.
 
 The Host reserves `/ww/0.2.0/terminal` for this generation and admits logins
 only after readiness. Each stream receives a single-use Terminal.
-PID0 can publish the command service during initialization. When the FHS
-selects a policy, the command listener also waits for readiness before
-admitting streams. Command access still requires a separate recipient
-grant. A user session does not confer command access.
+PID0 no longer publishes a stock command service. All ordinary command
+admission uses the user Terminal and the active policy selected by the FHS.
 
 Stock PID0 uses the registrar's presence as the Host's selection result.
 PID0 reads `$WW_ROOT/boot/auth.wasm`, calls `Runtime.load` and spawns an
@@ -568,9 +624,11 @@ Deployment retires the generation without automatically restarting the policy.
 
 #### Personal owner policy
 
-For development, `make owner-policy` builds the [Rust owner policy](../std/owner-policy/src/lib.rs)
-as `target/owner-policy.wasm`. The [stock PID0 tests](../tests/fixtures/policy-cell/README.md)
-mount this file at `/boot/auth.wasm`. The installed FHS remains unchanged.
+Signed R3 packages bundle the [Rust owner policy](../std/owner-policy/src/lib.rs)
+at `/boot/auth.wasm`. For development, `make owner-policy` builds the same
+policy as `target/owner-policy.wasm`; the [stock PID0 tests](../tests/fixtures/policy-cell/README.md)
+mount it at `/boot/auth.wasm` over a development image. The development target
+does not modify an installed FHS.
 
 The principal uses the same persistent Ed25519 key for Host identity and
 Terminal login. The policy derives a PeerID from the verified login key and
@@ -607,10 +665,10 @@ is public. Retirement closes the old session but cannot revoke copied metadata.
 The Host does not look up or pin policy-selected paths at login.
 
 Existing installations require explicit migration. Before activating this
-kernel, review any selected `/boot/auth.wasm` for how it handles execution
-offers. Selecting the new owner policy with this kernel grants the Host
-principal general execution. Preserve operator policies and existing keys.
-Legacy command grants do not enroll users or authorize migration.
+policy, review any selected `/boot/auth.wasm` for how it handles execution
+offers. Preserve operator policies and existing keys. Legacy command grants
+and obsolete command-specific settings were retired; they do not enroll users
+or authorize migration and are rejected with actionable diagnostics.
 
 #### Stock delegation
 
@@ -637,12 +695,12 @@ contains no Executor. At generation activation, a replacement `/boot/auth.wasm`
 inherits the same distribution ceiling. Only the selected policy receives the
 private [execution offer](#native-execution-issuance-contract) during verified
 authorization. The policy can withhold execution, request narrower grants or
-deny the Host principal. The command service retains independent admission.
+deny the Host principal. All ordinary command admission uses the authenticated user Terminal and active policy.
 
 A holder of `Identity` can call `Identity.signer` for any nonempty domain,
 including Terminal challenges. A policy holding that capability could
 authenticate as the node to a remote service that trusts the node key.
-For example, a remote command grant for that key could supply an Executor.
+For example, a delegated Executor grant for that key could supply an Executor.
 Stock PID0 therefore withholds the entire `Identity` capability. The Host
 still verifies each user's signed response and supplies the verified public key
 to the policy. Custom kernels can explicitly delegate `Identity` from
@@ -829,7 +887,7 @@ Schema definitions live in `capnp/`:
 - **`auth.capnp`** — Terminal, Signer, Identity, Authority policy constructor
 - **`routing.capnp`** — independent Kademlia provider `Finder` and `Announcer`
 - **`http.capnp`** — HttpClient
-- **`discovery.capnp`** — SocketAddress, Datagram, CandidateSink, Interface, Interfaces
+- **`discovery.capnp`** — SocketAddress, Datagram, Transport, CandidateSink, Interface, Interfaces, Connectivity
 - **`topic.capnp`** — Topic, Publisher, Subscriber, Consumer, Subscription, Payload
 
 Epoch lifecycle state is host-owned in `authority::Epoch`

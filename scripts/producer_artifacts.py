@@ -77,7 +77,7 @@ def validate_fhs(root, sources=None):
             raise ValueError('invalid FHS size')
         entries.append({'path': name, 'size': size, 'sha256': digest})
     paths = [entry['path'] for entry in entries]
-    if not {'boot/kernel.wasm', 'bin/status.wasm'} <= set(paths):
+    if not {'boot/kernel.wasm', 'boot/auth.wasm', 'bin/status.wasm'} <= set(paths):
         raise ValueError('missing required FHS files')
     if any(p.is_dir() and not any(p.iterdir()) for p in tree.rglob('*')):
         raise ValueError('unexpected empty FHS directory')

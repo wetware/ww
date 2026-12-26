@@ -120,6 +120,27 @@ pub fn prepare(tree: &Path, spool: &Path, metadata: Metadata) -> Result<Descript
             compatibility: COMPATIBILITY_PROFILE.into(),
         });
     }
+    let files = inventory
+        .iter()
+        .map(|(relative, bytes)| {
+            let path = format!("fhs/{relative}");
+            let file = builder
+                .files
+                .get(&path)
+                .context("missing FHS file")?
+                .artifact(&path);
+            file.verify(bytes)?;
+            Ok(file)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let schema = if files
+        .iter()
+        .any(|file| file.path == crate::descriptor::AUTH_PATH)
+    {
+        2
+    } else {
+        1
+    };
     let descriptor = Descriptor {
         channel: metadata.channel,
         sequence: metadata.sequence,
@@ -132,20 +153,8 @@ pub fn prepare(tree: &Path, spool: &Path, metadata: Metadata) -> Result<Descript
                 .get("fhs")
                 .context("missing FHS directory")?
                 .cid,
-            schema: 2,
-            files: inventory
-                .iter()
-                .map(|(relative, bytes)| {
-                    let path = format!("fhs/{relative}");
-                    let file = builder
-                        .files
-                        .get(&path)
-                        .context("missing FHS file")?
-                        .artifact(&path);
-                    file.verify(bytes)?;
-                    Ok(file)
-                })
-                .collect::<Result<_>>()?,
+            schema,
+            files,
             compatibility: COMPATIBILITY_PROFILE.into(),
         },
     };

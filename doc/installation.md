@@ -51,10 +51,11 @@ during `ww boot` after PID0 initialization. The installer finishes by running
 `ww --version` and reporting the full installed release CID.
 
 The shell hands the authenticated package to `ww install`. Installation writes
-`~/.ww/bin/ww`, `~/.ww/fhs/boot/kernel.wasm`, `~/.ww/fhs/bin/status.wasm`, and a
-private ownership receipt. It creates `~/.ww/identity` only for a fresh
-installation. Existing valid identity remains unchanged; malformed identity or
-missing identity in a recorded installation causes refusal.
+`~/.ww/bin/ww`, `~/.ww/fhs/boot/kernel.wasm`, `~/.ww/fhs/boot/auth.wasm`,
+`~/.ww/fhs/bin/status.wasm`, any signed welcome file, and a private ownership
+receipt. It creates `~/.ww/identity` only for a fresh installation. Existing
+valid identity remains unchanged; malformed identity or missing identity in a
+recorded installation causes refusal.
 
 The R3 preview bootstrap offers optional OS PATH setup when you run the
 installer in an eligible foreground terminal. Before asking
@@ -90,30 +91,25 @@ For manual PATH setup in Bash or Zsh, add
 `export PATH="$HOME/.ww/bin:$PATH"` to the startup file your terminal reads.
 For other shells, use the shell's syntax to add `~/.ww/bin` to PATH.
 
-The preview installer creates a separate private Ed25519 caller key at
-`~/.ww/command-recipient` and saves its absolute path in `~/.ww/command-identity`.
-New files have mode 0600. A repeat installation reuses the configured key.
-If the configured file is missing or invalid, restore it from a private backup.
-The caller cannot use the Host key.
+The installer creates one persistent Ed25519 identity at `~/.ww/identity` in a
+private file with mode 0600. Repeat installation preserves it; a malformed
+identity or a missing identity in a recorded installation causes refusal rather
+than replacement.
 
-The installer prints **Caller verifying key**. Run `ww install --check` to
-see it again. The JSON report exposes the public key as
-`caller_verifying_key`.
+The signed FHS installs the bundled owner authorization policy at
+`~/.ww/fhs/boot/auth.wasm`. On a fresh personal installation, `ww boot` activates
+that policy and the local user Terminal admits `~/.ww/identity` without manual
+enrollment, authorization grants, environment configuration or Host pin
+settings. `ww auth` and `ww run` authenticate to the local Host on loopback TCP
+port 2025 by default. Existing identities, private keys, operator policies and
+application data are preserved. A custom or incompatible installed policy is
+never silently replaced.
 
-On a fresh preview install with no saved `command-host`, the installer
-records the Host Peer ID, caller public key and authenticated kernel and
-welcome digests in `~/.ww/welcome-grant.json`. The client uses this pin for
-loopback TCP port 2025. The Host checks the selected kernel and the effective
-welcome bytes before granting access. Reinstalling the same package preserves
-the grant. Replacing the caller key does not transfer it. Remove the grant file
-and restart the Host to withdraw this default. See [Run the bundled welcome
-Cell](tutorials/run-command.md#run-the-bundled-welcome-cell).
-
-New packages also install `~/.ww/fhs/bin/welcome.wasm` when the signed
-descriptor declares it. The published v0.2.0 baseline omits this file.
-Its Host cannot read the extended descriptor. The shell installer needs
-an independently reviewed compatible verifier before a new package can
-be selected publicly.
+New packages also install `~/.ww/fhs/bin/welcome.wasm` when the signed descriptor
+declares it. The published v0.2.0 baseline omits the bundled policy and welcome
+files and its Host cannot read the extended descriptor. The shell installer
+needs an independently reviewed compatible verifier before a new package can be
+selected publicly.
 
 Installation does not register a daemon, create `etc/ns/ww`, import a standard
 namespace, or publish a name. Existing namespace and service configuration
@@ -287,9 +283,12 @@ incomplete ownership and pending FHS updates.
 that Host's engine. The signed manifest and deployment descriptor must list
 the same FHS paths and SHA-256 digests. The Host verifies every selected file
 before it stages the update. A release can add `bin/welcome.wasm` to a
-kernel and status baseline without replacing the Host. An unmanaged file
-at the new path blocks the update, even if its bytes match. Selecting a
-legacy release removes only a receipt-owned copy of `bin/welcome.wasm`.
+kernel and status baseline without replacing the Host. An installed
+`/boot/auth.wasm` policy is preserved: an image upgrade fails closed when the
+selected release adds, omits or changes that policy, preserving existing state
+for explicit migration. An unmanaged file at a new path blocks the update, even
+if its bytes match. Selecting a legacy release removes only a receipt-owned copy
+of `bin/welcome.wasm`.
 
 The Host retains both complete baseline generations under `.fhs-recovery/`
 and records `image-update.json` before changing any managed file.
@@ -454,7 +453,9 @@ only on a later Host invocation. Private identity and IPNS state remain outside
 the captured FHS. The persistent Host PeerId remains unchanged across kernel
 replacements.
 
-## Team reinstall for 0.2.1
+<a id="team-reinstall-for-021"></a>
+
+## Team reinstall after cutover
 
 Use a fresh install after [cutover](release-publication.md#fresh-install-cutover).
 The v0.2.0 Host cannot read descriptor schema 2. Do not use it to upgrade
@@ -488,15 +489,20 @@ in place.
      install -m 600 "$backup/previous/identity" "$HOME/.ww/identity"
    ```
 
-   To retain the caller identity, restore its verified private key and
-   `command-identity` setting before installation. Check the absolute key
-   path. Keep both files private and outside the FHS.
+   Preserve operator keys, alternate credentials, custom authorization policy
+   and trusted Host settings in the private backup. Review their migration
+   explicitly. Do not copy legacy `command-identity`, `command-host`,
+   `command-recipient` or `welcome-grant.json` into a new R3 installation;
+   retired settings are rejected with actionable diagnostics. Do not promote
+   a legacy welcome grant's recipient to owner. If the intended owner or policy
+   is unclear, stop before activation.
 
 5. Run the public installer. Verify the release CID, version, readiness and
    intended Peer ID. Review private configuration and keys individually.
    Do not copy old binaries, image, receipts or journals into the new home.
-   Follow the [command setup](tutorials/run-command.md) and register services
-   again only after verification.
+   Before enabling services, verify the intended `/boot/auth.wasm` policy and
+   identity-derived Host pin, authorized access and denial for an unrelated
+   principal. Register services again only after verification.
 6. On failure, stop the new Host and remove any new service registration.
    Move the failed installation aside and restore the old directory intact.
    Never run both installations with the same identity.
