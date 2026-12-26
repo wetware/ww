@@ -277,6 +277,7 @@ fn retry_reuses_slots_but_rejects_aborted_external_ids() {
     let a = Analysis {
         source,
         revision: 1,
+        meta: None,
         file,
         graph,
         entry,

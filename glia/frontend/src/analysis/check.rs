@@ -1,3 +1,6 @@
+use super::modules::{LinkedExport, LinkedModule, LinkedModuleSpec};
+
+type LinkedModules = Option<Vec<LinkedModule>>;
 use super::{
     operations::{signature_type, Operations},
     Allocation, Application, Binding, BindingKind, Detail, Fact, OperationId, OperationUse,
@@ -100,17 +103,40 @@ enum Task<'f> {
 
 enum Context<'a, 'f> {
     Command(&'a str),
+    CommandLinked {
+        source: &'a str,
+        linked: LinkedModules,
+    },
     Phrase {
         previous: super::session::History<'a>,
         // Borrow spellings from the parsed binders. Never slice a different revision.
         names: Vec<&'f str>,
     },
+    Module {
+        names: Vec<&'f str>,
+        linked: LinkedModules,
+    },
+}
+
+impl Context<'_, '_> {
+    fn linked(&self) -> Option<&[LinkedModule]> {
+        match self {
+            Self::CommandLinked { linked, .. } | Self::Module { linked, .. } => linked.as_deref(),
+            _ => None,
+        }
+    }
+    fn is_command(&self) -> bool {
+        matches!(self, Self::Command(_) | Self::CommandLinked { .. })
+    }
+    fn is_module(&self) -> bool {
+        matches!(self, Self::Module { .. })
+    }
 }
 
 struct Checker<'a, 'f, 'g> {
     tx: &'a mut Transaction<'g>,
     context: Context<'a, 'f>,
-    revision: u32,
+    source: u32,
     span: &'a mut Span,
     empty: Row,
     joins: Joins,
@@ -157,7 +183,6 @@ pub(super) fn command(
     checker.tables.operations = operations;
     checker.tables.retention_work = retention_work;
     for (index, def) in file.definitions().enumerate() {
-        // Drain the entire RHS, including nested tasks, under one decision.
         checker.joins = if !file.arena.has_pure {
             Joins::Ordinary
         } else if def.pure.is_none() && closed.get(index) == Some(&true) {
@@ -178,13 +203,178 @@ pub(super) fn command(
     Ok((entry, checker.tables))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn command_with_links(
+    tx: &mut Transaction<'_>,
+    file: &File,
+    source: &str,
+    origin_source: u32,
+    revision: u32,
+    span: &mut Span,
+    declarations: Declarations<'_>,
+    retention: Retention,
+    links: &[LinkedModuleSpec<'_>],
+) -> Result<(BindingId, Tables, LinkedModules)> {
+    let operations = match declarations.operations {
+        Some((source, ops)) => Some(Operations::select(tx, source, ops)?),
+        None => None,
+    };
+    let before = tx.remaining();
+    let closed = if file.arena.has_pure && retention == Retention::ClosedFirstOrder {
+        super::retention::classify(tx, file)?
+    } else {
+        Vec::new()
+    };
+    let retention_work = before - tx.remaining();
+    let mut checker = start_with_links(
+        tx,
+        Context::CommandLinked {
+            source,
+            linked: None,
+        },
+        (file.expression_count(), file.arena.pattern_count as usize),
+        origin_source,
+        span,
+        declarations.selection,
+        links,
+    )?;
+    checker.tables.operations = operations;
+    checker.tables.retention_work = retention_work;
+    for (index, def) in file.definitions().enumerate() {
+        checker.joins = if !file.arena.has_pure {
+            Joins::Ordinary
+        } else if def.pure.is_none() && closed.get(index) == Some(&true) {
+            Joins::SharedEmpty
+        } else {
+            Joins::Binary
+        };
+        checker.define(def, checker.top, None)?;
+        checker.drain()?;
+    }
+    let entry = checker.entry.ok_or(Problem::Entry)?;
+    if let Some(anchor) = file.expressions().next() {
+        checker
+            .tables
+            .finish_collection_sites(checker.tx, anchor, origin_source)?;
+    }
+    *checker.span = source.len()..source.len();
+    let _ = revision;
+    let linked = match &mut checker.context {
+        Context::CommandLinked { linked, .. } | Context::Module { linked, .. } => linked.take(),
+        _ => None,
+    };
+    Ok((entry, checker.tables, linked))
+}
+
+/// Check a complete module in library mode. No `main` definition is required.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn module_at(
+    tx: &mut Transaction<'_>,
+    file: &File,
+    source: &str,
+    origin_source: u32,
+    span: &mut Span,
+    declarations: Declarations<'_>,
+    retention: Retention,
+    links: &[LinkedModuleSpec<'_>],
+) -> Result<(BindingId, Tables, LinkedModules)> {
+    let operations = match declarations.operations {
+        Some((source, ops)) => Some(Operations::select(tx, source, ops)?),
+        None => None,
+    };
+    let before = tx.remaining();
+    let closed = if file.arena.has_pure && retention == Retention::ClosedFirstOrder {
+        super::retention::classify(tx, file)?
+    } else {
+        Vec::new()
+    };
+    let retention_work = before - tx.remaining();
+    let mut checker = start_with_links(
+        tx,
+        Context::Module {
+            names: Vec::new(),
+            linked: None,
+        },
+        (file.expression_count(), file.arena.pattern_count as usize),
+        origin_source,
+        span,
+        declarations.selection,
+        links,
+    )?;
+    checker.tables.operations = operations;
+    checker.tables.retention_work = retention_work;
+    for (index, def) in file.definitions().enumerate() {
+        checker.joins = if !file.arena.has_pure {
+            Joins::Ordinary
+        } else if def.pure.is_none() && closed.get(index) == Some(&true) {
+            Joins::SharedEmpty
+        } else {
+            Joins::Binary
+        };
+        checker.define(def, checker.top, None)?;
+        checker.drain()?;
+    }
+    let entry = checker.entry.ok_or(Problem::Entry)?;
+    if let Some(anchor) = file.expressions().next() {
+        checker
+            .tables
+            .finish_collection_sites(checker.tx, anchor, origin_source)?;
+    }
+    *checker.span = source.len()..source.len();
+    let linked = match &mut checker.context {
+        Context::CommandLinked { linked, .. } | Context::Module { linked, .. } => linked.take(),
+        _ => None,
+    };
+    Ok((entry, checker.tables, linked))
+}
+
 fn start<'a, 'f, 'g>(
     tx: &'a mut Transaction<'g>,
     context: Context<'a, 'f>,
     (count, pattern_count): (usize, usize),
-    revision: u32,
+    source: u32,
     span: &'a mut Span,
     selection: super::Selection<'_>,
+) -> Result<Checker<'a, 'f, 'g>> {
+    start_impl(
+        tx,
+        context,
+        (count, pattern_count),
+        source,
+        span,
+        selection,
+        None,
+    )
+}
+
+fn start_with_links<'a, 'f, 'g>(
+    tx: &'a mut Transaction<'g>,
+    context: Context<'a, 'f>,
+    (count, pattern_count): (usize, usize),
+    source: u32,
+    span: &'a mut Span,
+    selection: super::Selection<'_>,
+    links: &[LinkedModuleSpec<'_>],
+) -> Result<Checker<'a, 'f, 'g>> {
+    start_impl(
+        tx,
+        context,
+        (count, pattern_count),
+        source,
+        span,
+        selection,
+        Some(links),
+    )
+}
+
+fn start_impl<'a, 'f, 'g>(
+    tx: &'a mut Transaction<'g>,
+    mut context: Context<'a, 'f>,
+    (count, pattern_count): (usize, usize),
+    source: u32,
+    span: &'a mut Span,
+    selection: super::Selection<'_>,
+    links: Option<&[LinkedModuleSpec<'_>]>,
 ) -> Result<Checker<'a, 'f, 'g>> {
     tx.charge(count + pattern_count)?;
     let mut patterns = Vec::new();
@@ -197,23 +387,26 @@ fn start<'a, 'f, 'g>(
         .try_reserve_exact(count)
         .map_err(|_| Error::Allocation)?;
     facts.resize(count, None);
-    let empty = tx.concrete(
-        [],
-        Origin {
-            source: revision,
-            span: 0..0,
-        },
-    )?;
+    let empty = tx.concrete([], Origin { source, span: 0..0 })?;
     let installed = selection.install(tx, empty)?;
+    if let Some(links) = links {
+        let linked = install_links(tx, links)?;
+        match &mut context {
+            Context::CommandLinked { linked: slot, .. } | Context::Module { linked: slot, .. } => {
+                *slot = linked;
+            }
+            _ => {}
+        }
+    }
     let first_binding = tx.binding_count();
     let top = match &context {
-        Context::Command(_) => None,
+        Context::Command(_) | Context::CommandLinked { .. } | Context::Module { .. } => None,
         Context::Phrase { previous, .. } => previous.head(),
     };
     Ok(Checker {
         tx,
         context,
-        revision,
+        source,
         span,
         empty,
         joins: Joins::Binary,
@@ -238,6 +431,17 @@ pub(super) fn phrase(
     span: &mut Span,
     previous: super::session::History<'_>,
 ) -> Result<Tables> {
+    phrase_at(tx, parsed, revision, revision, span, previous)
+}
+
+pub(super) fn phrase_at(
+    tx: &mut Transaction<'_>,
+    parsed: &crate::ParsedPhrase,
+    origin_source: u32,
+    revision: u32,
+    span: &mut Span,
+    previous: super::session::History<'_>,
+) -> Result<Tables> {
     // A later submission can introduce a pin. Keep binary joins from the start.
     let mut checker = start(
         tx,
@@ -249,7 +453,7 @@ pub(super) fn phrase(
             parsed.expression_count(),
             parsed.arena.pattern_count as usize,
         ),
-        revision,
+        origin_source,
         span,
         super::Selection::Empty,
     )?;
@@ -267,8 +471,59 @@ pub(super) fn phrase(
     };
     checker
         .tables
-        .finish_collection_sites(checker.tx, anchor, revision)?;
+        .finish_collection_sites(checker.tx, anchor, origin_source)?;
+    let _ = revision;
     Ok(checker.tables)
+}
+
+fn install_links(
+    tx: &mut Transaction<'_>,
+    links: &[LinkedModuleSpec<'_>],
+) -> std::result::Result<LinkedModules, Error> {
+    if links.is_empty() {
+        return Ok(None);
+    }
+    let mut modules = Vec::new();
+    modules
+        .try_reserve_exact(links.len())
+        .map_err(|_| Error::Allocation)?;
+    for link in links {
+        tx.charge(1 + link.module.len())?;
+        let mut name = String::new();
+        name.try_reserve_exact(link.module.len())
+            .map_err(|_| Error::Allocation)?;
+        name.push_str(&link.module);
+        let mut requests = Vec::new();
+        requests
+            .try_reserve_exact(link.exports.len())
+            .map_err(|_| Error::Allocation)?;
+        for export in &link.exports {
+            requests.push((export.binding, export.origin.clone()));
+        }
+        let bindings = tx.import_schemes(link.source, &requests)?;
+        let mut exports = Vec::new();
+        exports
+            .try_reserve_exact(link.exports.len())
+            .map_err(|_| Error::Allocation)?;
+        for (export, binding) in link.exports.iter().zip(bindings) {
+            tx.charge(1 + export.name.len())?;
+            let mut export_name = String::new();
+            export_name
+                .try_reserve_exact(export.name.len())
+                .map_err(|_| Error::Allocation)?;
+            export_name.push_str(&export.name);
+            exports.push(LinkedExport {
+                name: export_name,
+                binding,
+                origin: export.origin.clone(),
+            });
+        }
+        modules.push(LinkedModule {
+            module: name,
+            exports,
+        });
+    }
+    Ok(Some(modules))
 }
 
 impl Fact {
@@ -320,7 +575,7 @@ impl<'f> Checker<'_, 'f, '_> {
 
     fn origin(&self, span: Span) -> Origin {
         Origin {
-            source: self.revision,
+            source: self.source,
             span,
         }
     }
@@ -345,7 +600,7 @@ impl<'f> Checker<'_, 'f, '_> {
         if id.index as usize != self.tables.first_binding + self.tables.bindings.len() {
             return Err(Error::InvalidHandle.into());
         }
-        if let Context::Phrase { names, .. } = &mut self.context {
+        if let Context::Phrase { names, .. } | Context::Module { names, .. } = &mut self.context {
             self.tx.charge(1)?;
             push(names, binder.value.as_deref().unwrap_or_default())?;
         }
@@ -380,8 +635,10 @@ impl<'f> Checker<'_, 'f, '_> {
                     .ok_or(Problem::Unresolved);
             };
             let candidate = match &self.context {
-                Context::Command(source) => &source[binding.span.clone()],
-                Context::Phrase { names, .. } => {
+                Context::Command(source) | Context::CommandLinked { source, .. } => {
+                    &source[binding.span.clone()]
+                }
+                Context::Phrase { names, .. } | Context::Module { names, .. } => {
                     names[id.index as usize - self.tables.first_binding]
                 }
             };
@@ -465,7 +722,7 @@ impl<'f> Checker<'_, 'f, '_> {
     ) -> Result<()> {
         *self.span = def.binder.span.clone();
         let start = self.allocated();
-        if matches!(self.context, Context::Command(_))
+        if self.context.is_command()
             && local.is_none()
             && def.binder.value.as_deref() == Some("main")
         {
@@ -526,7 +783,7 @@ impl<'f> Checker<'_, 'f, '_> {
         local: Option<(Expr<'f>, Expr<'f>)>,
     ) -> Result<()> {
         let body = self.fact(def.body);
-        let entry = matches!(self.context, Context::Command(_))
+        let entry = self.context.is_command()
             && local.is_none()
             && def.binder.value.as_deref() == Some("main");
         let site = self.origin(def.binder.span.clone());
@@ -592,7 +849,7 @@ impl<'f> Checker<'_, 'f, '_> {
             push(&mut self.tasks, Task::Eval(tail, next, Position::Ordinary))?;
         } else {
             self.top = next;
-            if entry {
+            if entry || self.context.is_module() {
                 self.entry = Some(id);
             }
         }
@@ -684,8 +941,9 @@ impl<'f> Checker<'_, 'f, '_> {
             Expression::Name(name) => {
                 let id = match &name.module {
                     Some(module) => {
+                        let linked = self.context.linked();
                         self.tables
-                            .qualified(self.tx, &module.value, &name.member.value)?
+                            .qualified(self.tx, &module.value, &name.member.value, linked)?
                     }
                     None => self.lookup(scope, &name.member.value)?,
                 };

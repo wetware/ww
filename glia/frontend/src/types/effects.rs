@@ -205,6 +205,23 @@ impl Graph {
         Ok(self.expression(id))
     }
 
+    pub(crate) fn row_expression(&self, id: Row) -> Result<RowExpr<'_>, Error> {
+        self.row(id)?;
+        Ok(self.expression(id))
+    }
+
+    pub(crate) fn pinned_equality(&self, index: usize) -> bool {
+        index < self.constraints.len() && self.pinned(index)
+    }
+
+    pub(crate) fn row_table_len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn row_derived_flag(&self, id: Row) -> bool {
+        self.row(id).map(|row| row.derived()).unwrap_or(false)
+    }
+
     fn expression(&self, id: Row) -> RowExpr<'_> {
         // Union creation validated both earlier rows. Rollback cannot remove
         // either while retaining the union. Each has its own birth stamp.
@@ -292,6 +309,16 @@ impl Transaction<'_> {
             }
             tx.add_row(Kind::Fixed(set, origin.into()))
         })
+    }
+
+    pub(crate) fn union_derived(
+        &mut self,
+        left: Row,
+        right: Row,
+        origin: Origin,
+        derived: bool,
+    ) -> Result<Row, Error> {
+        self.binary(left, right, origin, derived)
     }
 
     pub fn declared(&mut self, source: u32, op: &Operation) -> Result<Row, Error> {

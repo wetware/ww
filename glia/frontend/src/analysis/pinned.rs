@@ -22,7 +22,7 @@ fn arrow(tx: &mut Transaction<'_>, argument: Ty, latent: Row, result: Ty) -> Res
 }
 
 impl PinnedKind {
-    pub(super) fn name(self) -> (&'static str, &'static str) {
+    pub(crate) fn name(self) -> (&'static str, &'static str) {
         match self {
             Self::ListMap => ("List", "map"),
             Self::ListFold => ("List", "fold"),

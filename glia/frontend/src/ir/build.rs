@@ -75,7 +75,7 @@ impl<'a> Program<'a> {
         let mut pipes = Vec::new();
         let mut operations = None;
         let mut callbacks = Vec::new();
-        let revision = analysis.revision();
+        let revision = analysis.source_key();
         let graph = analysis.graph();
         let binding_at = |id, span: Span| {
             let site = Origin {
@@ -499,7 +499,7 @@ fn pipe<'a>(
     pipes: &mut Vec<PipeStage<'a>>,
     work: &mut u32,
 ) -> Result<Op<'a>, Failure> {
-    let revision = analysis.revision();
+    let revision = analysis.source_key();
     let invalid = || {
         Failure::InconsistentAnalysis(Origin {
             source: revision,
@@ -678,7 +678,7 @@ fn arithmetic<'a>(
 ) -> Result<Op<'a>, Failure> {
     let inconsistent = || {
         Failure::InconsistentAnalysis(Origin {
-            source: analysis.revision(),
+            source: analysis.source_key(),
             span: expr.span(),
         })
     };
@@ -741,7 +741,7 @@ fn definition<'a>(
     binding_at: &impl Fn(BindingId, Span) -> Result<Option<Ordinary<'a>>, Failure>,
 ) -> Result<Definition, Failure> {
     let site = || Origin {
-        source: analysis.revision(),
+        source: analysis.source_key(),
         span: def.span.clone(),
     };
     if def.pure.is_some() || def.parameters.len() > 1 {
@@ -774,7 +774,7 @@ fn definition<'a>(
             if !matches!(analysis.graph().initializer(binding.id), Ok((_, _, Some(id))) if id == target)
             {
                 return Err(Failure::InconsistentAnalysis(Origin {
-                    source: analysis.revision(),
+                    source: analysis.source_key(),
                     span: def.body.span(),
                 }));
             }

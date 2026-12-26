@@ -272,6 +272,7 @@ fn check(out: &mut Line, error: &analysis::Failure) -> fmt::Result {
         InfiniteType(_) => "infinite type",
         Conflict(c) => return conflict(out, c),
         Resource(e) => return graph(out, e),
+        InconsistentAnalysis(_) => "inconsistent analysis provenance",
         InvalidHandle => "invalid checker handle",
     })
 }

@@ -1,5 +1,10 @@
 //! Check a source revision once. Syntax and immutable facts live as long as
 //! the result. Solver scratch and tentative refinements never escape.
+use crate::source::{
+    non_module, registered_text, resolve_origin, resolve_snapshot, resolve_source, span_in_bounds,
+    EvidenceOrigin, EvidenceRecord, NonModuleKind, NonModuleSource, RegisteredSource,
+    SourceEvidence, SourceOrigin, SourceRegistry,
+};
 use crate::types::{
     BindingId, Conflict, Constructor, Error, Graph, InstanceId, JoinOperand, Judgment, Origin,
     Planning, Row, SchemeStats,
@@ -17,6 +22,7 @@ mod collection_tests;
 mod list_tests;
 #[cfg(test)]
 mod map_tests;
+mod modules;
 mod operations;
 mod ordinary;
 #[cfg(test)]
@@ -39,6 +45,11 @@ pub use collection::{
     CallbackEffectSites, CallbackKind, CallbackOrder, CallbackParameter, CallbackParameters,
     CallbackSchema, CallbackStop, CallbackTarget, CallbackTargetIssue, CollectionArgument,
     CollectionArguments, CollectionCall, CollectionInvocation,
+};
+pub use modules::{
+    analyze_module, analyze_with_modules, ExportKind, ModuleAnalysisConfig, ModuleExport,
+    ModuleExports, ModuleFile, ModuleInitializer, ModuleInterface, ModuleSelection, ModuleSet,
+    Visibility,
 };
 pub use operations::{OperationId, OperationUse, Prelude};
 pub use ordinary::{
@@ -77,6 +88,7 @@ pub enum Failure {
     Conflict(Conflict),
     Resource(Error),
     InvalidHandle,
+    InconsistentAnalysis(Origin),
 }
 
 impl Failure {
@@ -496,9 +508,26 @@ impl DoubleEndedIterator for MapItems<'_> {
 
 impl ExactSizeIterator for MapItems<'_> {}
 
+/// One validated import binding in a module analysis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Imported<'a> {
+    pub module: &'a str,
+    pub member: &'a str,
+    pub binding: BindingId,
+    pub origin: &'a Origin,
+}
+
+pub(crate) struct AnalysisMeta<'s> {
+    pub(crate) origin_source: u32,
+    pub(crate) registry: Option<&'s SourceRegistry>,
+    pub(crate) module: Option<modules::AnalysisModule>,
+    pub(crate) linked: Option<Vec<modules::LinkedModule>>,
+}
+
 pub struct Analysis<'s> {
     source: &'s str,
     revision: u32,
+    pub(crate) meta: Option<Box<AnalysisMeta<'s>>>,
     prelude: Option<Prelude<'s>>,
     file: File,
     graph: Graph,
@@ -511,8 +540,95 @@ impl<'s> Analysis<'s> {
     pub fn source(&self) -> &'s str {
         self.source
     }
+    /// Registered linked module imports, separate from ordinary/pinned prefixes.
+    pub fn imported(&self, module: &str, member: &str) -> Option<Imported<'_>> {
+        let linked = self.meta.as_ref()?.linked.as_deref()?;
+        for linked in linked.iter() {
+            if linked.module == module {
+                for export in &linked.exports {
+                    if export.name == member {
+                        return Some(Imported {
+                            module: &linked.module,
+                            member: &export.name,
+                            binding: export.binding,
+                            origin: &export.origin,
+                        });
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+    pub fn linked_modules(&self) -> impl Iterator<Item = &str> {
+        self.meta
+            .as_ref()
+            .and_then(|meta| meta.linked.as_deref())
+            .into_iter()
+            .flat_map(|modules| modules.iter())
+            .map(|module| module.module.as_str())
+    }
     pub fn revision(&self) -> u32 {
         self.revision
+    }
+    /// Opaque origin source key used in this analysis. Legacy analyses use
+    /// the caller revision; registered analyses use the command SourceId slot.
+    pub fn origin_source(&self) -> u32 {
+        self.meta
+            .as_ref()
+            .map_or(self.revision, |meta| meta.origin_source)
+    }
+    pub(crate) fn source_key(&self) -> u32 {
+        self.origin_source()
+    }
+    /// Registered source registry for multi-source analyses; legacy entry
+    /// points retain opaque origins and return `None`.
+    pub fn registry(&self) -> Option<&'s SourceRegistry> {
+        self.meta.as_ref().and_then(|meta| meta.registry)
+    }
+    /// Exact registered source for an origin, validating half-open bounds.
+    pub fn registered_source(&self, origin: &Origin) -> Option<RegisteredSource<'s>> {
+        let registry = self.registry()?;
+        resolve_source(registry, origin)
+    }
+    /// Deterministic provenance summary without source bytes or table tokens.
+    pub fn source_origin(&self, origin: &Origin) -> Option<SourceOrigin> {
+        let registry = self.registry()?;
+        resolve_origin(registry, origin)
+    }
+    /// Exact table-bound snapshot evidence for an origin.
+    pub fn source_evidence(&self, origin: &Origin) -> Option<SourceEvidence<'s>> {
+        let registry = self.registry()?;
+        resolve_snapshot(registry, origin)
+    }
+    /// Snapshot provenance summary without source bytes or SourceId tokens.
+    pub fn evidence_origin(&self, origin: &Origin) -> Option<EvidenceOrigin> {
+        let registry = self.registry()?;
+        match resolve_source(registry, origin)? {
+            RegisteredSource::Snapshot(record) => Some(record.origin()),
+            RegisteredSource::NonModule(_) => None,
+        }
+    }
+    /// Exact owned canonical snapshot record for an origin.
+    pub fn record(&self, origin: &Origin) -> Option<&'s EvidenceRecord> {
+        let registry = self.registry()?;
+        match resolve_source(registry, origin)? {
+            RegisteredSource::Snapshot(record) => Some(record),
+            RegisteredSource::NonModule(_) => None,
+        }
+    }
+    /// Exact validated non-module source record for an origin.
+    pub fn non_module(&self, origin: &Origin) -> Option<&'s NonModuleSource> {
+        let registry = self.registry()?;
+        match resolve_source(registry, origin)? {
+            RegisteredSource::NonModule(source) => Some(source),
+            RegisteredSource::Snapshot(_) => None,
+        }
+    }
+    /// Borrow exact source text for a half-open origin span.
+    pub fn source_text(&self, origin: &Origin) -> Option<&'s str> {
+        let source = self.registered_source(origin)?;
+        registered_text(source)?.get(origin.span.clone())
     }
     pub fn file(&self) -> &File {
         &self.file
@@ -601,7 +717,8 @@ impl<'s> Analysis<'s> {
         if !self.file.owns(expr) {
             return None;
         }
-        self.tables.collection(expr, &self.graph, self.revision)
+        self.tables
+            .collection(expr, &self.graph, self.origin_source())
     }
 
     /// Constant-time, allocation-free access to a pair in this analysis.
@@ -901,6 +1018,7 @@ fn run<'s>(
     Ok(Analysis {
         source,
         revision,
+        meta: None,
         prelude,
         file,
         graph,
@@ -908,6 +1026,371 @@ fn run<'s>(
         tables,
         stats,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_links<'s>(
+    source: &'s str,
+    revision: u32,
+    origin_source: u32,
+    work: &mut u32,
+    planning: Option<Planning>,
+    prelude: Option<Prelude<'s>>,
+    selection: Selection<'_>,
+    retention: Retention,
+    registry: Option<&'s SourceRegistry>,
+    links: &[modules::LinkedModuleSpec<'_>],
+) -> Result<Analysis<'s>, Failure> {
+    let file = parse_file(source).map_err(|diagnostic| Failure::Parse {
+        revision: origin_source,
+        diagnostic,
+    })?;
+    let declarations = prelude
+        .map(|p| {
+            crate::parse_prelude(p.source)
+                .map(|ops| (p.revision, ops))
+                .map_err(|diagnostic| Failure::Parse {
+                    revision: p.revision,
+                    diagnostic,
+                })
+        })
+        .transpose()?;
+    let mut graph = Graph::default();
+    let mut span = 0..source.len();
+    let checked = (|| {
+        let mut tx = match planning {
+            Some(policy) => graph.begin_with_planning(work, policy)?,
+            None => graph.begin(work)?,
+        };
+        let result = check::command_with_links(
+            &mut tx,
+            &file,
+            source,
+            origin_source,
+            revision,
+            &mut span,
+            check::Declarations {
+                operations: declarations,
+                selection,
+            },
+            retention,
+            links,
+        )?;
+        let stats = tx.scheme_stats();
+        tx.commit()?;
+        Ok((result, stats))
+    })();
+    let ((entry, tables, linked), stats) = checked.map_err(|problem: Problem| {
+        problem.at(Origin {
+            source: origin_source,
+            span,
+        })
+    })?;
+    let meta = registry.map(|registry| {
+        Box::new(AnalysisMeta {
+            origin_source,
+            registry: Some(registry),
+            module: None,
+            linked,
+        })
+    });
+    Ok(Analysis {
+        source,
+        revision,
+        meta,
+        prelude,
+        file,
+        graph,
+        entry,
+        tables,
+        stats,
+    })
+}
+
+/// Declaration selection for registered multi-source analyses.
+#[derive(Clone, Copy)]
+pub enum RegisteredSelection<'a> {
+    Empty,
+    Projections(&'a [ProjectionDeclaration]),
+    Ordinary(&'a [OrdinaryDeclaration]),
+    Pinned(&'a [PinnedDeclaration]),
+}
+
+/// Explicit registered sources for one command analysis. Every source used
+/// by the analysis must be a slot in the caller-supplied `SourceTable`.
+pub struct RegisteredAnalysis<'a> {
+    /// Command source slot.
+    pub command: u32,
+    /// Optional operation prelude source slot.
+    pub prelude: Option<u32>,
+    /// Caller revision retained for compatibility with session APIs.
+    pub revision: u32,
+    pub planning: Planning,
+    pub retention: Retention,
+    pub selection: RegisteredSelection<'a>,
+}
+
+impl<'a> RegisteredSelection<'a> {
+    fn selection(self) -> Selection<'a> {
+        match self {
+            Self::Empty => Selection::Empty,
+            Self::Projections(items) => Selection::Projections(items),
+            Self::Ordinary(items) => Selection::Ordinary(items),
+            Self::Pinned(items) => Selection::Pinned(items),
+        }
+    }
+}
+
+fn validate_scheme_spelling(
+    registry: &SourceRegistry,
+    kind: NonModuleKind,
+    origin: &Origin,
+    namespace: &str,
+    member: &str,
+) -> Result<(), Failure> {
+    let source = non_module(registry, origin.source, kind).ok_or(Failure::InvalidHandle)?;
+    let text = std::str::from_utf8(source.bytes()).map_err(|_| Failure::InvalidHandle)?;
+    if !span_in_bounds(text, &origin.span) {
+        return Err(Failure::InvalidHandle);
+    }
+    let expected_len = namespace.len() + 2 + member.len();
+    let span_len = origin.span.end - origin.span.start;
+    if span_len != expected_len {
+        return Err(Failure::InvalidHandle);
+    }
+    let actual = &text[origin.span.clone()];
+    let mut expected = String::new();
+    expected
+        .try_reserve_exact(expected_len)
+        .map_err(|_| Failure::Resource(Error::Allocation))?;
+    expected.push_str(namespace);
+    expected.push_str("::");
+    expected.push_str(member);
+    if actual != expected {
+        return Err(Failure::InvalidHandle);
+    }
+    Ok(())
+}
+
+fn validate_registered_selection(
+    registry: &SourceRegistry,
+    selection: RegisteredSelection<'_>,
+) -> Result<(), Failure> {
+    match selection {
+        RegisteredSelection::Empty => Ok(()),
+        RegisteredSelection::Projections(items) => {
+            for item in items {
+                let declaration = OrdinaryDeclaration::from(item);
+                let (namespace, member) = declaration.kind.name();
+                validate_scheme_spelling(
+                    registry,
+                    NonModuleKind::OrdinaryBootstrap,
+                    &declaration.origin,
+                    namespace,
+                    member,
+                )?;
+            }
+            Ok(())
+        }
+        RegisteredSelection::Ordinary(items) => {
+            for declaration in items {
+                let (namespace, member) = declaration.kind.name();
+                validate_scheme_spelling(
+                    registry,
+                    NonModuleKind::OrdinaryBootstrap,
+                    &declaration.origin,
+                    namespace,
+                    member,
+                )?;
+            }
+            Ok(())
+        }
+        RegisteredSelection::Pinned(items) => {
+            for declaration in items {
+                let (namespace, member) = declaration.kind.name();
+                validate_scheme_spelling(
+                    registry,
+                    NonModuleKind::PinnedScheme,
+                    &declaration.origin,
+                    namespace,
+                    member,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_registered_observation<'a>(
+    analysis: &Analysis<'a>,
+    selection: RegisteredSelection<'_>,
+) -> Result<(), Failure> {
+    let inconsistent = |origin: &Origin| Failure::InconsistentAnalysis(origin.clone());
+    match selection {
+        RegisteredSelection::Empty => Ok(()),
+        RegisteredSelection::Projections(items) => {
+            let expected = analysis.ordinaries().len();
+            if expected != items.len() {
+                return Err(inconsistent(&Origin {
+                    source: analysis.origin_source(),
+                    span: 0..0,
+                }));
+            }
+            for (item, expected) in analysis.ordinaries().zip(items) {
+                let declaration = OrdinaryDeclaration::from(expected);
+                if item.kind != declaration.kind || item.origin != &declaration.origin {
+                    return Err(inconsistent(&declaration.origin));
+                }
+                if analysis
+                    .graph()
+                    .initializer(item.id)
+                    .map(|(_, origin, _)| origin)
+                    != Ok(&declaration.origin)
+                    || analysis.binding(item.id).is_some()
+                {
+                    return Err(inconsistent(&declaration.origin));
+                }
+            }
+            Ok(())
+        }
+        RegisteredSelection::Ordinary(items) => {
+            if analysis.ordinaries().len() != items.len() {
+                return Err(inconsistent(&Origin {
+                    source: analysis.origin_source(),
+                    span: 0..0,
+                }));
+            }
+            for (item, expected) in analysis.ordinaries().zip(items) {
+                if item.kind != expected.kind
+                    || item.origin != &expected.origin
+                    || analysis
+                        .graph()
+                        .initializer(item.id)
+                        .map(|(_, origin, _)| origin)
+                        != Ok(&expected.origin)
+                    || analysis.binding(item.id).is_some()
+                {
+                    return Err(inconsistent(&expected.origin));
+                }
+            }
+            Ok(())
+        }
+        RegisteredSelection::Pinned(items) => {
+            if analysis.pinneds().len() != items.len() {
+                return Err(inconsistent(&Origin {
+                    source: analysis.origin_source(),
+                    span: 0..0,
+                }));
+            }
+            for (item, expected) in analysis.pinneds().zip(items) {
+                if item.kind != expected.kind
+                    || item.origin != &expected.origin
+                    || analysis
+                        .graph()
+                        .initializer(item.id)
+                        .map(|(_, origin, _)| origin)
+                        != Ok(&expected.origin)
+                    || analysis.binding(item.id).is_some()
+                {
+                    return Err(inconsistent(&expected.origin));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Check one registered command over a caller-supplied `SourceTable`.
+///
+/// Table/evidence resolution and declaration provenance are validated before
+/// parsing; post-check provenance mismatches are `InconsistentAnalysis`.
+/// Legacy entry points keep opaque revision origins and no table lookup.
+#[allow(clippy::result_large_err)]
+pub fn analyze_registered<'s>(
+    registry: &'s SourceRegistry,
+    config: RegisteredAnalysis<'_>,
+    work: &mut u32,
+) -> Result<Analysis<'s>, Failure> {
+    let command =
+        non_module(registry, config.command, NonModuleKind::Entry).ok_or(Failure::InvalidHandle)?;
+    let command_source =
+        std::str::from_utf8(command.bytes()).map_err(|_| Failure::InvalidHandle)?;
+    let prelude = match config.prelude {
+        Some(slot) => {
+            let evidence =
+                non_module(registry, slot, NonModuleKind::Prelude).ok_or(Failure::InvalidHandle)?;
+            let source =
+                std::str::from_utf8(evidence.bytes()).map_err(|_| Failure::InvalidHandle)?;
+            Some(Prelude {
+                source,
+                revision: slot,
+            })
+        }
+        None => None,
+    };
+    validate_registered_selection(registry, config.selection)?;
+    let analysis = run_with_links(
+        command_source,
+        config.revision,
+        config.command,
+        work,
+        Some(config.planning),
+        prelude,
+        config.selection.selection(),
+        config.retention,
+        Some(registry),
+        &[],
+    )?;
+    validate_registered_observation(&analysis, config.selection)?;
+    Ok(analysis)
+}
+
+/// Check one registered command that explicitly links validated module
+/// interfaces. Imported top-level initializers are checked for purity.
+#[allow(clippy::result_large_err)]
+pub fn analyze_registered_with_modules<'s>(
+    registry: &'s SourceRegistry,
+    config: RegisteredAnalysis<'_>,
+    imports: &[ModuleInterface<'_>],
+    work: &mut u32,
+) -> Result<Analysis<'s>, Failure> {
+    let command =
+        non_module(registry, config.command, NonModuleKind::Entry).ok_or(Failure::InvalidHandle)?;
+    let command_source =
+        std::str::from_utf8(command.bytes()).map_err(|_| Failure::InvalidHandle)?;
+    let prelude = match config.prelude {
+        Some(slot) => {
+            let evidence =
+                non_module(registry, slot, NonModuleKind::Prelude).ok_or(Failure::InvalidHandle)?;
+            let source =
+                std::str::from_utf8(evidence.bytes()).map_err(|_| Failure::InvalidHandle)?;
+            Some(Prelude {
+                source,
+                revision: slot,
+            })
+        }
+        None => None,
+    };
+    validate_registered_selection(registry, config.selection)?;
+    let expected_snapshot = registry.iter().find_map(|(_, source)| match source {
+        RegisteredSource::Snapshot(record) => Some(record.identity()),
+        RegisteredSource::NonModule(_) => None,
+    });
+    let links = modules::build_link_specs(registry, expected_snapshot, imports, true, work)?;
+    let analysis = run_with_links(
+        command_source,
+        config.revision,
+        config.command,
+        work,
+        Some(config.planning),
+        prelude,
+        config.selection.selection(),
+        config.retention,
+        Some(registry),
+        &links,
+    )?;
+    validate_registered_observation(&analysis, config.selection)?;
+    Ok(analysis)
 }
 
 #[cfg(test)]
