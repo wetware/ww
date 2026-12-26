@@ -467,9 +467,10 @@ jobs:
       run: |
         set -euo pipefail
         log="$RUNNER_TEMP/scoped-tcp.log"
-        cargo test --locked -p ww --lib -- host::interfaces:: host::scoped_tcp:: \
+        cargo test --locked -p ww --lib -- host::interfaces:: host::discovery::tests:: host::scoped_tcp:: \
           --test-threads=2 --format pretty --color never | tee "$log"
         grep -Fxq 'test host::interfaces::tests::loss_and_overflow_discard_continuity_even_for_equal_snapshots ... ok' "$log"
+        grep -Fxq 'test host::discovery::tests::stock_quic_discovery_reuses_stock_listener_endpoint_and_cached_dialer ... ok' "$log"
         grep -Fxq 'test host::scoped_tcp::tests::scoped_failure_does_not_drain_an_ordinary_stream_to_the_same_peer ... ok' "$log"
 
     - name: Test production and experimental Topic bindings and ordinary Cells
