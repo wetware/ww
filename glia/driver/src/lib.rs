@@ -1,6 +1,6 @@
 //! Build command component WAT and run explicitly granted tools.
 mod builder;
-pub use builder::build_command;
+pub use builder::{build_command, prepare_wat};
 use futures::{FutureExt, TryFutureExt};
 use std::future::Future;
 use system::system_capnp::{byte_stream, executor, membrane};

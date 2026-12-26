@@ -20,8 +20,8 @@ pub(super) async fn test(p: &Pipeline<'_>) {
         assert_eq!(text, compile(src));
         let component = p.production.build("source", src.as_bytes()).await;
         let (core, wrapped) = p.verify_imports(&text, &component, IMPORTS).await;
-        assert_eq!(p.production.build("core", text.as_bytes()).await, component);
-        assert_eq!(p.production.build("component", &wrapped).await, component);
+        assert_eq!(p.production.build("wat", text.as_bytes()).await, component);
+        assert_eq!(p.production.build("wat", &wrapped).await, component);
         writes(&p.engine, &core, expected);
         for run in 1..=2 {
             let (load, execute, out) = p.capture_command(&component, Some(case)).await;
@@ -65,7 +65,7 @@ async fn transfers(p: &Pipeline<'_>, original: &[u8], text: &str) {
         i32.const 16 i32.const 3 call 0\n",
         1,
     );
-    let mutant = p.production.build("core", combined.as_bytes()).await;
+    let mutant = p.production.build("wat", combined.as_bytes()).await;
     for (bytes, calls) in [(original, 3), (mutant.as_slice(), 1)] {
         let obs = check(
             p.pool.runtime_engine(),

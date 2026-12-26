@@ -1,6 +1,6 @@
 //! Finite compiler command. The provisioner supplies the selected sibling
 //! Executors and retains lifecycle supervision and final artifact acceptance.
-use glia_driver::{build_command, Failure, DIAGNOSTIC_LIMIT, STAGE_LIMIT};
+use glia_driver::{build_command, prepare_wat, Failure, DIAGNOSTIC_LIMIT, STAGE_LIMIT};
 use glia_stdio::{failed, read_bounded, write};
 use system::{
     system_capnp::{executor, membrane},
@@ -16,8 +16,7 @@ const SOURCE_LIMIT: usize = 1 << 20;
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Source,
-    Core,
-    Component,
+    Wat,
 }
 
 struct Empty;
@@ -110,9 +109,8 @@ async fn compile(grants: membrane::Client) -> capnp::Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = match (args.next().as_deref(), args.next()) {
         (Some("source"), None) => Mode::Source,
-        (Some("core"), None) => Mode::Core,
-        (Some("component"), None) => Mode::Component,
-        _ => return Err(failed("expected source, core or component")),
+        (Some("wat"), None) => Mode::Wat,
+        _ => return Err(failed("expected source or wat")),
     };
     let tools = tools(grants, mode).await?;
     let limit = if mode == Mode::Source {
@@ -123,15 +121,14 @@ async fn compile(grants: membrane::Client) -> capnp::Result<()> {
     let input = read_bounded(limit)
         .await
         .map_err(|e| failed(&format!("input: {e:?}")))?;
-    let wat = if mode == Mode::Component {
-        input
-    } else {
-        let core = match tools.frontend {
-            Some(front) => stage("frontend", front, input).await?,
-            None => input,
-        };
-        build_command(&core).map_err(|e| failed(&format!("builder: {e}")))?
-    };
+    let wat = match tools.frontend {
+        Some(front) => {
+            let core = stage("frontend", front, input).await?;
+            build_command(&core)
+        }
+        None => prepare_wat(input),
+    }
+    .map_err(|e| failed(&format!("builder: {e}")))?;
     // Only the provisioned assembler validates and returns the final binary.
     let binary = stage("assembler", tools.assembler, wat).await?;
     write(binary, false)
