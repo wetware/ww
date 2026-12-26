@@ -17,7 +17,31 @@ pub mod lifecycle_capnp {
     include!(concat!(env!("OUT_DIR"), "/lifecycle_capnp.rs"));
 }
 
+#[allow(clippy::extra_unused_type_parameters)]
+pub mod survey_capnp {
+    include!(concat!(env!("OUT_DIR"), "/survey_capnp.rs"));
+}
+
+#[allow(clippy::extra_unused_type_parameters)]
+pub mod survey_fixture_capnp {
+    include!(concat!(env!("OUT_DIR"), "/survey_fixture_capnp.rs"));
+}
+
+#[allow(clippy::extra_unused_type_parameters)]
+pub mod survey_gradual_capnp {
+    include!(concat!(env!("OUT_DIR"), "/survey_gradual_capnp.rs"));
+}
+
+#[allow(clippy::extra_unused_type_parameters)]
+pub mod survey_v1_fixture_capnp {
+    include!(concat!(env!("OUT_DIR"), "/survey_v1_fixture_capnp.rs"));
+}
+
 pub mod confinement;
+pub mod survey_engine;
+pub mod survey_gradual;
+pub mod survey_v1_engine;
+pub mod survey_v1_wire;
 
 use capnp::capability::{FromClientHook, FromTypelessPipeline};
 use capnp::traits::{Owned, Pipelined};
@@ -95,6 +119,10 @@ mod lifecycle;
 mod pressure;
 #[cfg(target_arch = "wasm32")]
 mod production;
+#[cfg(target_arch = "wasm32")]
+mod survey;
+#[cfg(target_arch = "wasm32")]
+mod survey_v1;
 
 #[cfg(target_arch = "wasm32")]
 mod cell {
@@ -116,6 +144,8 @@ mod cell {
                         "discovery" => interfaces::discovery(membrane).await?,
                         "lifecycle" => lifecycle::run(membrane).await?,
                         "pressure" => pressure::run(membrane).await?,
+                        "survey" => survey::run(membrane).await?,
+                        "survey-v1" => survey_v1::run(membrane).await?,
                         role if role.starts_with("prod-") => {
                             production::run(membrane, role).await?
                         }
@@ -140,5 +170,11 @@ mod cell {
     system::export!(Probe);
 }
 
+#[cfg(test)]
+mod survey_gradual_tests;
+#[cfg(test)]
+mod survey_tests;
+#[cfg(test)]
+mod survey_v1_tests;
 #[cfg(test)]
 mod tests;

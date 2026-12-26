@@ -12,12 +12,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   remain deferred until the canonical changelog and release procedure are
   ready
   ([#1311](https://github.com/wetware/ww/issues/1311)).
+- Run Fast P3 component tests in three matrix shards for direct pull
+  requests while keeping one serial cache-producing job on base pushes under
+  the existing `fast-p3` identity. Matrix/serial inventories and event
+  validation fail closed, and pull request caches remain restore-only
+  ([#1253](https://github.com/wetware/ww/issues/1253)).
+
+- Retire legacy command publication, installer-generated welcome grants and
+  `WW_EXECUTOR_FD`. `ww run`, `ww auth`, `ww stat` and `ww boot` authenticate
+  through the active `/boot/auth.wasm` user Terminal and reject obsolete
+  command-specific settings and files with actionable diagnostics while
+  preserving existing state ([#1152](https://github.com/wetware/ww/issues/1152)).
+
+- Install the bundled owner authorization policy at `/boot/auth.wasm` in signed
+  FHS packages, and stop creating installer-generated command caller keys or
+  welcome grants. Fresh personal installations use the single persistent
+  `~/.ww/identity` with the authenticated user Terminal; custom or incompatible
+  installed policies are preserved and refused fail closed
+  ([#1152](https://github.com/wetware/ww/issues/1152)).
+
+- Promote the discovery interface schema and bindings: bounded listener
+  suffixes, TCP/QUIC v1 candidate transports and a watchable Host-wide
+  connectivity Boolean. CandidateSink uses a fresh interface ID instead of
+  reusing the pre-transport interface. Listener-only updates preserve
+  generations and grants. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Add fixture-local Survey v1 protocol and ordinary P3 discovery Cell
+  qualification. Packed Cap'n Proto carries request eligibility in the root
+  data word with optional PeerID/transport suffixes. The Cell covers
+  multi-interface snapshots, active/passive connectivity, overload counters
+  and warnings, cancellation, epoch retirement and partition recovery. The
+  provisional startup jitter default is the ratified 0–20 ms; the 0–14 ms
+  and 5–20 ms variants remain comparison evidence. Stock discovery remains
+  inactive ([#1043](https://github.com/wetware/ww/issues/1043)).
+
+- Add a fixture-local Survey protocol and discovery Cell experiment with
+  deterministic timing, suppression, bounded parsing and packed Cap'n Proto
+  and compact framing. Ordinary P3 Cells exercise controlled and loopback
+  multicast Topics. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
 
 - Run the native Fast check jobs in parallel with the lockfiles admission
   job instead of serialized behind it. Every Rust build job keeps `--locked`
   enforcement, the fuzz lane verifies its workspace lockfile in-lane, and
   the Test gate still requires the full sweep
   ([#1252](https://github.com/wetware/ww/issues/1252)).
+
+- Offer optional OS PATH setup in eligible interactive R3 installations with a
+  default-Yes `[Y/n]` prompt. The prompt shows the exact destination file and
+  proposed addition; a completed Enter or `y`/`yes` line accepts, while explicit
+  refusal, unterminated/partial input, EOF, interruption, timeout and invalid
+  responses leave shell files untouched.
+  `WW_CONFIGURE_PATH=0` skips the prompt. It never configures `WW_PATH`
+  ([#1028](https://github.com/wetware/ww/issues/1028)).
 
 - Keep pull request Rust caches restore-only while branch pushes and release
   qualification continue saving shared base-branch caches
@@ -67,6 +115,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add the canonical Tidepool HTTP test fixture with five pinned response
   bodies, a SHA-256 manifest and the expected crawl graph under
   `tests/fixtures/tidepool/` ([#1272](https://github.com/wetware/ww/pull/1272)).
+
+- Add regression tests for content-loaded `Runtime.load` Executor ownership
+  and retained Process attribution across credential rotation and policy
+  replacement ([#926](https://github.com/wetware/ww/issues/926)).
 
 - Report proposed CI integration coverage in an advisory pull request summary
   ([#1252](https://github.com/wetware/ww/issues/1252)).

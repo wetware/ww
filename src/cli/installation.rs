@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use ww::installation_state::{FhsGuard, MutationLock, Receipt};
-use ww::release::descriptor::{KERNEL_PATH, STATUS_PATH, WELCOME_PATH as WELCOME};
+use ww::release::descriptor::{AUTH_PATH, KERNEL_PATH, STATUS_PATH, WELCOME_PATH as WELCOME};
 use ww::upgrade::storage as durable;
 
 use super::upgrade_cmd::{self, ReleaseArgs, Scope};
@@ -14,7 +14,7 @@ use super::upgrade_cmd::{self, ReleaseArgs, Scope};
 const EXECUTABLE: &str = "bin/ww";
 
 #[cfg(test)]
-const SOFTWARE: [&str; 4] = ["bin/ww", KERNEL_PATH, STATUS_PATH, WELCOME];
+const SOFTWARE: [&str; 5] = ["bin/ww", KERNEL_PATH, STATUS_PATH, WELCOME, AUTH_PATH];
 
 fn software_hashes(state: &Receipt) -> impl DoubleEndedIterator<Item = (&str, &String)> {
     std::iter::once((EXECUTABLE, &state.hashes[0])).chain(state.fhs_hashes())
@@ -84,8 +84,6 @@ struct Report {
     activation: bool,
     check: bool,
     recovery: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    caller_verifying_key: Option<String>,
     warnings: Vec<String>,
     service: Option<super::daemon_cmd::RemovalReport>,
 }
@@ -149,9 +147,6 @@ impl Report {
             }
             if let Some(recovery) = self.recovery {
                 eprintln!("Recovery: {recovery}");
-            }
-            if let Some(public) = &self.caller_verifying_key {
-                eprintln!("Caller verifying key: {public}");
             }
             for warning in &self.warnings {
                 eprintln!("{warning}");
@@ -229,73 +224,6 @@ fn create_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::File::open(parent)?
         .sync_all()
         .context("sync identity parent")
-}
-
-// A saved caller selects a key, never a launch grant. Only create a key at
-// the installer's own default path. A configured path must already be usable.
-fn command_caller(
-    root: &Path,
-    host: Option<&ed25519_dalek::SigningKey>,
-    changed: &mut Vec<PathBuf>,
-    check: bool,
-) -> Result<Option<String>> {
-    let setting = root.join("command-identity");
-    let saved = durable::read_record(&setting)?;
-    let path = match &saved {
-        Some(bytes) => {
-            let path = std::str::from_utf8(bytes)?.trim();
-            ensure!(
-                Path::new(path).is_absolute() && !path.contains(['\n', '\r']),
-                "command-identity must contain one absolute caller key path"
-            );
-            PathBuf::from(path)
-        }
-        None => root.join("command-recipient"),
-    };
-    let name = path.to_str().context("caller path is non-UTF-8")?;
-    ensure!(
-        name.trim() == name && !name.contains(['\n', '\r']),
-        "caller path must fit on one line"
-    );
-    let caller = if durable::exists(&path)? {
-        let file = durable::open_read(&path)?;
-        ensure!(file.metadata()?.len() <= 1024, "oversized caller key");
-        if root.join("fhs").exists() {
-            ensure!(
-                !path
-                    .canonicalize()?
-                    .starts_with(root.join("fhs").canonicalize()?),
-                "caller key must be outside the FHS"
-            );
-        }
-        let key = ww::keys::load(name)
-            .context("cannot use existing caller identity; refusing to replace it")?;
-        ensure!(
-            !host.is_some_and(|k| k.verifying_key() == key.verifying_key()),
-            "caller and Host identities must be different"
-        );
-        Some(key)
-    } else {
-        ensure!(
-            saved.is_none(),
-            "configured caller identity is missing; restore it from backup"
-        );
-        changed.push(path.clone());
-        if check {
-            None
-        } else {
-            let key = ww::keys::generate()?;
-            persist_identity(&path, &key)?;
-            Some(key)
-        }
-    };
-    if saved.is_none() {
-        changed.push(setting.clone());
-        if !check {
-            create_private_file(&setting, format!("{name}\n").as_bytes())?;
-        }
-    }
-    Ok(caller.map(|key| hex::encode(key.verifying_key().as_bytes())))
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -448,84 +376,79 @@ fn record_image(receipt: &mut Receipt, files: &BTreeMap<String, Vec<u8>>) {
     }
 }
 
-// Only an authenticated first install may issue this grant. A retry or
-// reinstall must never transfer it to a newly configured caller or Host.
-const WELCOME_GRANT: &str = "welcome-grant.json";
+const OBSOLETE_COMMAND_ENV: [&str; 5] = [
+    "WW_EXECUTOR_FD",
+    "WW_COMMAND_RECIPIENT",
+    "WW_COMMAND_IMAGE",
+    "WW_COMMAND_HOST",
+    "WW_COMMAND_IDENTITY",
+];
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct WelcomeGrant {
-    host: String,
-    recipient: String,
-    kernel_blake3: String,
-    welcome_blake3: String,
+fn reject_obsolete_command_environment() -> Result<()> {
+    for name in OBSOLETE_COMMAND_ENV {
+        if std::env::var_os(name).is_some() {
+            anyhow::bail!(
+                "{name} is obsolete and was removed; unset it. Command admission uses /boot/auth.wasm and the authenticated user Terminal."
+            );
+        }
+    }
+    Ok(())
 }
 
-impl WelcomeGrant {
-    pub(super) fn read(root: &Path) -> Result<Option<Self>> {
-        let Some(record) = durable::read_record(&root.join(WELCOME_GRANT))? else {
-            return Ok(None);
-        };
-        durable::directory(root)?;
-        let grant = serde_json::from_slice(&record).context("invalid welcome-grant.json")?;
-        Ok(Some(grant))
+fn reject_obsolete_command_files(files: &[(&str, &str)]) -> Result<()> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(());
+    };
+    let root = home.join(".ww");
+    for (file, detail) in files {
+        let path = root.join(file);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => anyhow::bail!(
+                "obsolete legacy command configuration {}; {detail}. Existing identities, keys, policies and application data are preserved.",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspect obsolete command configuration {}", path.display())
+                })
+            }
+        }
     }
+    Ok(())
+}
 
-    pub(super) fn address(&self) -> Result<String> {
-        let peer = self.host.parse::<libp2p::PeerId>()?;
-        Ok(format!("/ip4/127.0.0.1/tcp/2025/p2p/{peer}"))
-    }
+/// Reject legacy client command configuration without falling back to ordinary
+/// user authority or deleting preserved private state.
+pub(super) fn reject_obsolete_command_configuration() -> Result<()> {
+    reject_obsolete_command_environment()?;
+    reject_obsolete_command_files(&[
+        (
+            "welcome-grant.json",
+            "installer-generated welcome grants were removed; remove this obsolete file and use /boot/auth.wasm",
+        ),
+        (
+            "command-host",
+            "explicit command Host settings were removed; remove this obsolete file",
+        ),
+        (
+            "command-identity",
+            "legacy caller settings were removed; remove this obsolete file",
+        ),
+        (
+            "command-recipient",
+            "the legacy caller key is not used for command admission; move or remove this obsolete file",
+        ),
+    ])
+}
 
-    pub(super) async fn authorize(
-        bootstrap: ww::kernel::Bootstrap,
-        peer: libp2p::PeerId,
-        client: &ww::ipfs::HttpClient,
-        root: cid::Cid,
-    ) -> Result<ww::kernel::Bootstrap> {
-        // Never complete a partial operator grant with installer defaults.
-        if std::env::var_os("WW_COMMAND_RECIPIENT").is_some()
-            || std::env::var_os("WW_COMMAND_IMAGE").is_some()
-        {
-            return Ok(bootstrap);
-        }
-        let Some(home) = dirs::home_dir() else {
-            return Ok(bootstrap);
-        };
-        let installation = home.join(".ww");
-        let Some(grant) = Self::read(&installation)? else {
-            return Ok(bootstrap);
-        };
-        if grant.host != peer.to_string() {
-            return Ok(bootstrap);
-        }
-        // Incomplete installs and changed images cannot activate a stale grant.
-        let receipt = Receipt::load(&installation)?;
-        if receipt.additional.get(WELCOME) != Some(&grant.welcome_blake3)
-            || receipt.hashes[1] != grant.kernel_blake3
-        {
-            return Ok(bootstrap);
-        }
-        // PID0 opens the image under this immutable root. Checking the
-        // installed file alone would miss replacements in a higher layer.
-        use ww::cell::image::{read_verified_path, CompositionError};
-        let bytes = match read_verified_path(client, root, "bin/welcome.wasm").await {
-            Ok(bytes) => bytes,
-            Err(error) => match error.downcast_ref::<CompositionError>() {
-                Some(CompositionError::MissingPath(_) | CompositionError::SelectedDirectory) => {
-                    return Ok(bootstrap);
-                }
-                _ => return Err(error),
-            },
-        };
-        if digest(&bytes) != grant.welcome_blake3 {
-            return Ok(bootstrap);
-        }
-        let mut public = [0; 32];
-        hex::decode_to_slice(grant.recipient, &mut public).context("invalid welcome recipient")?;
-        let key = ed25519_dalek::VerifyingKey::from_bytes(&public)?;
-        ensure!(!key.is_weak(), "weak welcome recipient");
-        Ok(bootstrap.with_welcome(root, grant.kernel_blake3, key))
-    }
+/// Reject obsolete Host command provisioning and legacy welcome grants.
+pub(super) fn reject_obsolete_host_configuration() -> Result<()> {
+    reject_obsolete_command_environment()?;
+    reject_obsolete_command_files(&[(
+        "welcome-grant.json",
+        "installer-generated welcome grants were removed; remove this obsolete file and use /boot/auth.wasm",
+    )])
 }
 
 pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
@@ -695,7 +618,7 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
             }
         }
     }
-    let mut changed_paths = software
+    let changed_paths = software
         .iter()
         .filter_map(|(name, bytes)| {
             let path = root.join(name);
@@ -714,41 +637,14 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
             .map(|s| s.root.to_string())
             .or(args.bootstrap_release),
     )?;
-    let caller_verifying_key = command_caller(&root, key.as_ref(), &mut changed_paths, args.check)?;
-    let grant_path = root.join(WELCOME_GRANT);
-    let issue_welcome = state.is_none()
-        && next.additional.contains_key(WELCOME)
-        && !durable::exists(&root.join("command-host"))?
-        && !durable::exists(&grant_path)?;
-    if issue_welcome {
-        changed_paths.push(grant_path.clone());
-    }
     if !args.check {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&root)?;
-        let host = match key {
-            Some(key) => key,
-            None => {
-                let key = ww::keys::generate()?;
-                persist_identity(&identity, &key)?;
-                key
-            }
-        };
-        if issue_welcome {
-            let grant = WelcomeGrant {
-                host: ww::keys::to_libp2p(&host)?
-                    .public()
-                    .to_peer_id()
-                    .to_string(),
-                recipient: caller_verifying_key
-                    .clone()
-                    .context("missing installed caller")?,
-                kernel_blake3: next.hashes[1].clone(),
-                welcome_blake3: next.additional[WELCOME].clone(),
-            };
-            create_private_file(&grant_path, &serde_json::to_vec(&grant)?)?;
+        if key.is_none() {
+            let key = ww::keys::generate()?;
+            persist_identity(&identity, &key)?;
         }
         if next.version == 1 && next.complete {
             next = migrate(&root, state.as_ref().context("missing receipt")?)?;
@@ -803,14 +699,22 @@ pub(super) async fn install(mut args: InstallArgs) -> Result<()> {
         activation: false,
         check: args.check,
         recovery: None,
-        caller_verifying_key,
         warnings: vec!["Register a daemon separately with ww daemon install.".into()],
         service: None,
     }
     .print(args.json)?;
     if args.bootstrap_channel.is_some() && !args.check && !args.json {
-        if let Err(e) = offer_path(&home) {
-            eprintln!("Could not configure PATH: {e}. Run ~/.ww/bin/ww directly.");
+        match offer_path(&home) {
+            Ok(true) => {}
+            result => {
+                if let Err(e) = result {
+                    eprintln!("Could not configure PATH: {e}");
+                }
+                eprintln!(
+                    "Run ~/.ww/bin/ww --version and ~/.ww/bin/ww boot.\n\
+                     To use ww by name, add ~/.ww/bin to PATH in your shell configuration."
+                );
+            }
         }
     }
     Ok(())
@@ -820,7 +724,7 @@ const PATH_LINE: &str = "case \":$PATH:\" in *\":$HOME/.ww/bin:\"*) ;; *) export
 
 // Keep the startup file's inode, permissions and existing bytes. Check the
 // append descriptor against the regular, user-owned file opened without links.
-fn append_zsh_path(path: &Path) -> Result<()> {
+fn append_startup_path(path: &Path) -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -879,8 +783,8 @@ fn existing_zsh_path_is_appended_once() {
     let path = dir.path().join(".zshrc");
     std::fs::write(&path, "# personal settings").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-    append_zsh_path(&path).unwrap();
-    append_zsh_path(&path).unwrap();
+    append_startup_path(&path).unwrap();
+    append_startup_path(&path).unwrap();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         format!("# personal settings\n{PATH_LINE}")
@@ -898,38 +802,40 @@ fn unsafe_zsh_files_are_preserved() {
     std::fs::write(&path, "unchanged").unwrap();
     for mode in [0o666, 0o400, 0o4600] {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        assert!(append_zsh_path(&path).is_err());
+        assert!(append_startup_path(&path).is_err());
     }
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     symlink(&path, &link).unwrap();
-    assert!(append_zsh_path(&link).is_err());
+    assert!(append_startup_path(&link).is_err());
     std::fs::hard_link(&path, dir.path().join("hard")).unwrap();
-    assert!(append_zsh_path(&path).is_err());
+    assert!(append_startup_path(&path).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "unchanged");
 }
 
-fn offer_path(home: &Path) -> Result<()> {
+fn offer_path(home: &Path) -> Result<bool> {
     use std::{
         env,
         io::{IsTerminal, Read, Write},
-        os::fd::AsRawFd,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     };
-    if env::var("WW_CONFIGURE_PATH").as_deref() != Ok("1")
+    if env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == home.join(".ww/bin"))
+    {
+        return Ok(true);
+    }
+    if env::var("WW_CONFIGURE_PATH").as_deref() == Ok("0")
         || ["CI", "NONINTERACTIVE", "WW_NONINTERACTIVE"]
             .iter()
             .any(|k| env::var_os(k).is_some())
         || !std::io::stdout().is_terminal()
         || !std::io::stderr().is_terminal()
         || env::var("TERM").map_or(true, |v| v == "dumb" || v.is_empty())
-        || env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .any(|p| p == home.join(".ww/bin"))
     {
-        return Ok(());
+        return Ok(false);
     }
     let file = match env::var("SHELL").as_deref() {
         Ok("/bin/zsh") if env::var_os("ZDOTDIR").is_none() => ".zshrc",
         Ok("/bin/bash") if cfg!(target_os = "linux") => ".bashrc",
-        _ => return Ok(()),
+        _ => return Ok(false),
     };
     let path = home.join(file);
     ensure!(
@@ -940,19 +846,19 @@ fn offer_path(home: &Path) -> Result<()> {
     );
     durable::directory(home)?;
     let existing = durable::exists(&path)?;
-    ensure!(
-        !existing || (cfg!(target_os = "macos") && file == ".zshrc"),
-        "preserved existing {file}"
-    );
     let mut tty = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NONBLOCK)
         .open("/dev/tty")?;
     let fd = tty.as_raw_fd();
+    if fd as usize >= libc::FD_SETSIZE {
+        return Ok(false);
+    }
     // Check the foreground pipeline against the shell that started install.sh.
     let caller = env::var("WW_INSTALL_CALLER")?.parse::<libc::pid_t>()?;
     if caller <= 1 {
-        return Ok(());
+        return Ok(false);
     }
     // SAFETY: the live terminal owns fd throughout these calls.
     if unsafe {
@@ -960,34 +866,117 @@ fn offer_path(home: &Path) -> Result<()> {
             || libc::getpgid(caller) == libc::getpgrp()
             || libc::getsid(caller) != libc::getsid(0)
     } {
-        return Ok(());
+        return Ok(false);
     }
     write!(
         tty,
-        "Startup file  ~/{file}\nAdd Wetware to your shell PATH? [y/N] "
+        "Startup file: {}\nProposed modification:\n{}Add Wetware to your shell PATH? [Y/n] ",
+        path.display(),
+        PATH_LINE
     )?;
-    let mut poll = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
+    // Darwin poll can report POLLNVAL for /dev/tty. Use select to wait for
+    // input, and keep the read nonblocking in case readiness changes.
+    let mut timeout = libc::timeval {
+        tv_sec: 15,
+        tv_usec: 0,
     };
-    // SAFETY: poll points to a single live descriptor.
-    if unsafe { libc::poll(&mut poll, 1, 15_000) } <= 0 {
+    // SAFETY: fd is within the set bounds and the descriptor stays open.
+    let ready = unsafe {
+        let mut readable: libc::fd_set = std::mem::zeroed();
+        libc::FD_SET(fd, &mut readable);
+        libc::select(
+            fd + 1,
+            &mut readable,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut timeout,
+        )
+    };
+    if ready <= 0 {
         writeln!(tty)?;
-        return Ok(());
+        return Ok(false);
     }
     let mut answer = [0; 256];
-    let count = tty.read(&mut answer)?;
-    let answer = std::str::from_utf8(&answer[..count])?.trim();
-    if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
-        if existing {
-            append_zsh_path(&path)?;
-        } else {
-            create_private_file(&path, PATH_LINE.as_bytes())?;
-        }
-        writeln!(tty, "Open a new terminal to use ww by name.")?;
+    let read = tty.read(&mut answer);
+    if !path_consent(read, &answer) {
+        return Ok(false);
     }
-    Ok(())
+    if existing {
+        append_startup_path(&path)?;
+    } else {
+        create_private_file(&path, PATH_LINE.as_bytes())?;
+    }
+    writeln!(tty, "Open a new terminal to use ww by name.")?;
+    Ok(true)
+}
+
+/// Return true only for a completed input line selecting Enter or y/yes.
+/// Unterminated input, empty reads (EOF) and read errors decline even though
+/// Enter is the default.
+fn path_consent(result: std::io::Result<usize>, buffer: &[u8]) -> bool {
+    let Ok(count) = result else {
+        return false;
+    };
+    if count == 0 || count > buffer.len() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&buffer[..count]) else {
+        return false;
+    };
+    let Some(line) = text.strip_suffix('\n') else {
+        return false;
+    };
+    let answer = line.strip_suffix('\r').unwrap_or(line);
+    answer.is_empty() || answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+}
+
+#[test]
+fn path_consent_requires_completed_line_and_rejects_unsafe_inputs() {
+    for accepted in [&b"\n"[..], b"\r\n", b"y\n", b"Y\r\n", b"yes\n", b"YES\r\n"] {
+        assert!(
+            path_consent(Ok(accepted.len()), accepted),
+            "accepted {accepted:?}"
+        );
+    }
+    for rejected in [
+        &b""[..],
+        b"y",
+        b"yes",
+        b"YES",
+        b"y\r",
+        b"yes\r",
+        b"ye\n",
+        b"ye",
+        b"n\n",
+        b"no\n",
+        b"maybe\n",
+        b" \n",
+        b"\n\n",
+        b"\n\nn\n",
+        b"\xff\n",
+    ] {
+        assert!(
+            !path_consent(Ok(rejected.len()), rejected),
+            "rejected {rejected:?}"
+        );
+    }
+    assert!(!path_consent(Ok(0), b""));
+    assert!(!path_consent(Ok(0), b"\n"));
+    assert!(!path_consent(Ok(0), b"y\n"));
+    assert!(!path_consent(Ok(0), b"yes\n"));
+    assert!(!path_consent(Ok(2), b"y"));
+    for kind in [
+        std::io::ErrorKind::Interrupted,
+        std::io::ErrorKind::UnexpectedEof,
+    ] {
+        for buffer in [&b"yes\n"[..], b"\n", b"y"] {
+            let error = std::io::Error::new(kind, "read failed");
+            assert!(
+                !path_consent(Err(error), buffer),
+                "read error accepted {buffer:?}"
+            );
+        }
+    }
 }
 
 fn installation_release(
@@ -1167,8 +1156,7 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
             activation: false,
             check: args.check,
             recovery: Some(recovered.action),
-            caller_verifying_key: None,
-            warnings: vec!["Recovery handled only the recorded generation. Run ww image upgrade again to request another release.".into()],
+                        warnings: vec!["Recovery handled only the recorded generation. Run ww image upgrade again to request another release.".into()],
             service: None,
         }.print(args.json);
     }
@@ -1192,6 +1180,21 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
     ww::packaging::validate_files(&payload)?;
     let mut after = before.clone();
     record_image(&mut after, &payload);
+    match (before.additional.get(AUTH_PATH), after.additional.get(AUTH_PATH)) {
+        (None, None) => {}
+        (Some(old), Some(new)) if old == new => {}
+        (None, Some(_)) => anyhow::bail!(
+            "selected release adds an authorization policy for an existing installation; preserve existing state and migrate explicitly"
+        ),
+        (Some(_), None) => anyhow::bail!(
+            "selected release omits the installed authorization policy {}; preserve the existing policy and migrate explicitly",
+            root.join(AUTH_PATH).display()
+        ),
+        (Some(_), Some(_)) => anyhow::bail!(
+            "installed authorization policy {} differs from the selected release; preserve the existing policy and migrate explicitly",
+            root.join(AUTH_PATH).display()
+        ),
+    }
     after.version = 2;
     after.previous = None;
     for (name, _) in after.fhs_hashes() {
@@ -1298,7 +1301,6 @@ pub(super) async fn image_upgrade(args: ImageUpgradeArgs) -> Result<()> {
         activation: false,
         check: args.check,
         recovery: None,
-        caller_verifying_key: None,
         warnings,
         service: None,
     }
@@ -1378,7 +1380,7 @@ fn uninstall_with(
             durable::remove(&native)?;
         }
     }
-    Ok(Report { version:1,operation:"uninstall",changed_paths:paths,target:root,release:None,fhs:None,previous_fhs:None,activation:false,check,recovery:None,caller_verifying_key:None,warnings:vec!["Identity, namespaces, keys, application data, logs, signed state, and recovery evidence were preserved.".into()],service:Some(service) })
+    Ok(Report { version:1,operation:"uninstall",changed_paths:paths,target:root,release:None,fhs:None,previous_fhs:None,activation:false,check,recovery:None,warnings:vec!["Identity, namespaces, keys, application data, logs, signed state, and recovery evidence were preserved.".into()],service:Some(service) })
 }
 
 fn archive_uninstalled_native_retention(root: &Path) -> Result<()> {

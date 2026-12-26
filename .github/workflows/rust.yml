@@ -125,6 +125,7 @@ jobs:
         path: |
           std/kernel/bin/main.wasm
           std/status/bin/status.wasm
+          target/owner-policy.wasm
           target/fhs/
           target/fhs-inventory.json
           target/run-command.wasm
@@ -209,6 +210,8 @@ jobs:
         test -s examples/snap-hello-rs/bin/snap-hello-rs.wasm
         test -s target/fhs-inventory.json
         test -s target/fhs/boot/kernel.wasm
+        test -s target/fhs/boot/auth.wasm
+        test -s target/owner-policy.wasm
         test -s target/fhs/bin/status.wasm
         test -s target/fhs/bin/welcome.wasm
         test -s target/routing-key-probe/wasm32-wasip3/release/routing_key_probe.wasm

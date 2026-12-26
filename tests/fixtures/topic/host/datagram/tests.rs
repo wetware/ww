@@ -1,6 +1,8 @@
 mod interfaces;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod multicast;
+mod survey;
+mod survey_v1;
 
 use super::*;
 use crate::{
@@ -9,7 +11,7 @@ use crate::{
     executor,
     production::{launch, Probe},
 };
-use authority::Epoch;
+use authority::{discovery_capnp::Transport, Epoch};
 use capnp::capability::FromClientHook;
 use enforcement::{call_failure_code, CallFailureCode};
 use topic_probe::lifecycle_capnp::{control, Command};
@@ -29,6 +31,10 @@ fn recorder() -> Rc<Recorder> {
         second: Cell::new(0),
         attempts: Cell::default(),
         records: RefCell::default(),
+        record_limit: RECORDS,
+        attempts_per_second: ATTEMPTS_PER_SECOND,
+        accepted_times: RefCell::default(),
+        notify: tokio::sync::Notify::new(),
     })
 }
 
@@ -128,11 +134,27 @@ async fn submit(
     ip: Ipv4Addr,
     port: u16,
 ) -> capnp::Result<()> {
+    submit_with(sink, peer, ip, port, None).await
+}
+
+async fn submit_with(
+    sink: &candidate_sink::Client,
+    peer: &[u8],
+    ip: Ipv4Addr,
+    port: u16,
+    transport: Option<Transport>,
+) -> capnp::Result<()> {
     let mut request = sink.submit_request();
-    request.get().set_peer_id(peer);
-    let mut dest = request.get().init_destination();
-    dest.set_ipv4(ip.into());
-    dest.set_port(port);
+    {
+        let mut proposal = request.get();
+        proposal.set_peer_id(peer);
+        if let Some(transport) = transport {
+            proposal.set_transport(transport);
+        }
+        let mut dest = proposal.init_destination();
+        dest.set_ipv4(ip.into());
+        dest.set_port(port);
+    }
     request.send().promise.await?;
     Ok(())
 }
@@ -610,4 +632,56 @@ async fn socket_task_cannot_extend_grants_after_owner_drop() {
             expect_failure(pending.port.check(), CallFailureCode::TargetRevoked);
         })
         .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn candidate_submission_distinguishes_tcp_and_quic_v1() {
+    check(async |executor| {
+        let recorder = recorder();
+        let host = Host::new(EpochGuard::fixed(Epoch::zero()), recorder.clone())?;
+        let (sink, _) = host.sink();
+        // The rebuilt guest component submits an explicit QUIC v1 candidate.
+        let process = launch(
+            &executor,
+            &host.scope.epoch,
+            "datagram",
+            [("sink", sink.clone().client)],
+        )
+        .await?;
+        check_exit("sink only", &process).await?;
+        {
+            let records = recorder.records.borrow();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].transport, Transport::QuicV1);
+            assert_eq!(
+                records[0].address,
+                SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 77), 43145)
+            );
+            assert_eq!(records[0].peer, peer(2));
+        }
+        recorder.records.borrow_mut().clear();
+        let peer = peer(3).to_bytes();
+        let ip = *SOURCE.ip();
+        // Both fixture ports accept both transports. An omitted transport is TCP.
+        submit(&sink, &peer, ip, 43145).await?;
+        submit_with(&sink, &peer, ip, 43144, Some(Transport::QuicV1)).await?;
+        submit(&sink, &peer, ip, 43144).await?;
+        {
+            let records = recorder.records.borrow();
+            assert_eq!(records.len(), 3);
+            assert_eq!(records[0].transport, Transport::Tcp);
+            assert_eq!(records[0].address, SocketAddrV4::new(ip, 43145));
+            assert_eq!(records[1].transport, Transport::QuicV1);
+            assert_eq!(records[1].address, SocketAddrV4::new(ip, 43144));
+            assert_eq!(records[2].transport, Transport::Tcp);
+            assert_eq!(records[2].address, SocketAddrV4::new(ip, 43144));
+        }
+        assert_eq!(
+            submit(&sink, &peer, ip, 22).await.unwrap_err().kind,
+            capnp::ErrorKind::Failed
+        );
+        host.retire().await;
+        Ok(())
+    })
+    .await;
 }

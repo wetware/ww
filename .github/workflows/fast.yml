@@ -325,9 +325,13 @@ jobs:
       run: bash scripts/test_fast_rust.sh
 
   fast-p3:
-    name: WASI P3 component tests
+    name: WASI P3 component tests (${{ matrix.shard }})
     needs: lockfiles
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["fixtures","host","topic-confinement"]' || ((github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/staging')) || github.event_name == 'workflow_dispatch') && '["serial"]' || '["invalid"]') }}
     env:
       CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -335,6 +339,39 @@ jobs:
       P3_TARGET_DIR: ${{ github.workspace }}/target/p3
       P3_SESSION_TARGET_DIR: ${{ github.workspace }}/target/p3
     steps:
+    - name: Validate fast-p3 matrix and event
+      if: ${{ always() }}
+      shell: bash
+      env:
+        P3_SHARD: ${{ matrix.shard }}
+        P3_EVENT: ${{ github.event_name }}
+        P3_REF: ${{ github.ref }}
+      run: |
+        set -euo pipefail
+        case "$P3_SHARD" in
+          fixtures|host|topic-confinement)
+            if [[ "$P3_EVENT" != "pull_request" ]]; then
+              echo "P3 shard '$P3_SHARD' requires pull_request (got event=$P3_EVENT ref=$P3_REF)" >&2
+              exit 1
+            fi
+            ;;
+          serial)
+            if [[ "$P3_EVENT" == "push" ]]; then
+              if [[ "$P3_REF" != "refs/heads/master" && "$P3_REF" != "refs/heads/staging" ]]; then
+                echo "serial P3 shard requires a supported push branch (got event=$P3_EVENT ref=$P3_REF)" >&2
+                exit 1
+              fi
+            elif [[ "$P3_EVENT" != "workflow_dispatch" ]]; then
+              echo "serial P3 shard requires push or workflow_dispatch (got event=$P3_EVENT ref=$P3_REF)" >&2
+              exit 1
+            fi
+            ;;
+          *)
+            echo "unknown P3 matrix shard or event combination: shard=$P3_SHARD event=$P3_EVENT ref=$P3_REF" >&2
+            exit 1
+            ;;
+        esac
+
     # Full dispatch executes both targets in the required build-wasm producer.
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       if: github.event_name != 'workflow_dispatch'
@@ -354,19 +391,23 @@ jobs:
     # Missing inputs rerun build.rs and rebuild native executables on each
     # invocation. P3_TARGET_DIR is the separate Wasm component output.
     - name: Initialize optional native CID inputs
+      id: p3_preflight
       if: github.event_name != 'workflow_dispatch'
       run: bash scripts/ensure_p3_cid_inputs.sh
 
     - name: Run native P3 fixture
-      if: github.event_name != 'workflow_dispatch'
+      id: p3_native
+      if: github.event_name != 'workflow_dispatch' && (matrix.shard == 'fixtures' || matrix.shard == 'serial')
       run: make test-p3-fixture
 
     - name: Run guest RPC session cancellation
-      if: github.event_name != 'workflow_dispatch'
+      id: p3_guest_rpc
+      if: github.event_name != 'workflow_dispatch' && (matrix.shard == 'fixtures' || matrix.shard == 'serial')
       run: make test-guest-session-cancel
 
     - name: Test Runtime wire contract and pipelined execution
-      if: github.event_name != 'workflow_dispatch'
+      id: p3_runtime
+      if: github.event_name != 'workflow_dispatch' && (matrix.shard == 'host' || matrix.shard == 'serial')
       shell: bash
       run: |
         set -euo pipefail
@@ -401,7 +442,8 @@ jobs:
         done
 
     - name: Test recursive attenuation through real Wasm
-      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      id: p3_recursive
+      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && (matrix.shard == 'topic-confinement' || matrix.shard == 'serial')
       shell: bash
       env:
         WW_USE_PREBUILT_AUTHORITY_PROBE: "1"
@@ -415,7 +457,8 @@ jobs:
         grep -Fxq "test $case_name ... ok" "$log"
 
     - name: Test interface generations, scoped TCP and ordinary dialing
-      if: github.event_name != 'workflow_dispatch'
+      id: p3_interface
+      if: github.event_name != 'workflow_dispatch' && (matrix.shard == 'host' || matrix.shard == 'serial')
       shell: bash
       run: |
         set -euo pipefail
@@ -426,7 +469,8 @@ jobs:
         grep -Fxq 'test host::scoped_tcp::tests::scoped_failure_does_not_drain_an_ordinary_stream_to_the_same_peer ... ok' "$log"
 
     - name: Test production and experimental Topic bindings and ordinary Cells
-      if: github.event_name != 'workflow_dispatch'
+      id: p3_topic
+      if: github.event_name != 'workflow_dispatch' && (matrix.shard == 'topic-confinement' || matrix.shard == 'serial')
       shell: bash
       env:
         CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -459,6 +503,8 @@ jobs:
           datagram::tests::interfaces::one_discovery_cell_tracks_replacements_through_pid0 \
           datagram::tests::interfaces::observed::observer_recovery_keeps_one_cell_and_joins_owners \
           datagram::tests::interfaces::custom_pid0_filters_the_same_view \
+          datagram::tests::interfaces::listeners_and_connectivity_through_pid0 \
+          datagram::tests::candidate_submission_distinguishes_tcp_and_quic_v1 \
           datagram::tests::independent_grants_and_source_metadata \
           datagram::tests::bounded_fanout_and_independent_revocation \
           datagram::tests::sink_grant_selects_the_generation_independently_of_reception \
@@ -472,10 +518,12 @@ jobs:
         done
 
     - uses: ./.github/actions/setup-kubo
-      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      id: p3_kubo_setup
+      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && (matrix.shard == 'host' || matrix.shard == 'topic-confinement' || matrix.shard == 'serial')
 
     - name: Test Runtime against isolated Kubo peers
-      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      id: p3_runtime_kubo
+      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && (matrix.shard == 'host' || matrix.shard == 'serial')
       env:
         WW_TEST_REQUIRE_KUBO: "1"
       shell: bash
@@ -488,7 +536,8 @@ jobs:
         grep -Fxq "test $case_name ... ok" "$log"
 
     - name: Test owner admission and native CLI grants through stock PID0
-      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      id: p3_owner
+      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && (matrix.shard == 'host' || matrix.shard == 'serial')
       env:
         # Reuse compiled components across Hosts with separate homes.
         WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm
@@ -498,7 +547,8 @@ jobs:
         cargo test --locked -p ww --bin ww run_cmd::
 
     - name: Test Composer whiteout admission and retention
-      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      id: p3_composer
+      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && (matrix.shard == 'host' || matrix.shard == 'serial')
       env:
         WW_TEST_REQUIRE_KUBO: "1"
       run: |
@@ -509,7 +559,8 @@ jobs:
           cargo test --locked -p ww --test image_check
 
     - name: Test guest CID reads and cache retention with isolated Kubo
-      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      id: p3_cid
+      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && (matrix.shard == 'topic-confinement' || matrix.shard == 'serial')
       env:
         WW_TEST_REQUIRE_KUBO: "1"
         WW_USE_PREBUILT_AUTHORITY_PROBE: "1"
@@ -527,7 +578,8 @@ jobs:
         done
 
     - name: Test recipient revocation through real Wasm
-      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      id: p3_recipient
+      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && (matrix.shard == 'topic-confinement' || matrix.shard == 'serial')
       shell: bash
       env:
         WW_USE_PREBUILT_AUTHORITY_PROBE: "1"
@@ -541,7 +593,8 @@ jobs:
         grep -Fxq "test $case_name ... ok" "$log"
 
     - name: Test outbound HTTP streaming through real Wasm
-      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+      id: p3_outbound
+      if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && (matrix.shard == 'topic-confinement' || matrix.shard == 'serial')
       shell: bash
       env:
         WW_USE_PREBUILT_AUTHORITY_PROBE: "1"
@@ -551,6 +604,67 @@ jobs:
         cargo test --locked -p ww --test child_authority_confinement -- \
           --exact "$case_name" --format pretty --color never | tee "$RUNNER_TEMP/http-stream.log"
         grep -Fxq "test $case_name ... ok" "$RUNNER_TEMP/http-stream.log"
+
+    - name: Verify P3 shard inventory
+      if: github.event_name != 'workflow_dispatch'
+      env:
+        P3_SHARD: ${{ matrix.shard }}
+        P3_FULL: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+        P3_STEPS: ${{ toJSON(steps) }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        known=(p3_preflight p3_native p3_guest_rpc p3_runtime p3_recursive p3_interface p3_topic p3_kubo_setup p3_runtime_kubo p3_owner p3_composer p3_cid p3_recipient p3_outbound)
+        expected=(p3_preflight)
+        case "$P3_SHARD" in
+          fixtures)
+            expected+=(p3_native p3_guest_rpc)
+            ;;
+          host)
+            expected+=(p3_runtime p3_interface)
+            if [[ "$P3_FULL" == true ]]; then
+              expected+=(p3_kubo_setup p3_runtime_kubo p3_owner p3_composer)
+            fi
+            ;;
+          topic-confinement)
+            expected+=(p3_topic)
+            if [[ "$P3_FULL" == true ]]; then
+              expected+=(p3_recursive p3_kubo_setup p3_cid p3_recipient p3_outbound)
+            fi
+            ;;
+          serial)
+            expected+=(p3_native p3_guest_rpc p3_runtime p3_interface p3_topic)
+            if [[ "$P3_FULL" == true ]]; then
+              expected+=(p3_recursive p3_kubo_setup p3_runtime_kubo p3_owner p3_composer p3_cid p3_recipient p3_outbound)
+            fi
+            ;;
+          *)
+            echo "unknown P3 shard: $P3_SHARD" >&2
+            exit 1
+            ;;
+        esac
+        while IFS= read -r step_id; do
+          if [[ " ${known[*]} " != *" $step_id "* ]]; then
+            echo "P3 shard $P3_SHARD has unexpected step id $step_id" >&2
+            exit 1
+          fi
+        done < <(jq -r 'keys[]' <<<"$P3_STEPS")
+        for step_id in "${expected[@]}"; do
+          outcome="$(jq -r --arg id "$step_id" '.[$id].outcome // "missing"' <<<"$P3_STEPS")"
+          if [[ "$outcome" != success ]]; then
+            echo "P3 shard $P3_SHARD did not complete required step $step_id (outcome=$outcome)" >&2
+            exit 1
+          fi
+        done
+        for step_id in "${known[@]}"; do
+          if [[ " ${expected[*]} " != *" $step_id "* ]]; then
+            outcome="$(jq -r --arg id "$step_id" '.[$id].outcome // "missing"' <<<"$P3_STEPS")"
+            if [[ "$outcome" == success ]]; then
+              echo "P3 shard $P3_SHARD ran unassigned step $step_id" >&2
+              exit 1
+            fi
+          fi
+        done
 
   # Advisory native aggregate. Direct PR runs only, so it cannot add a release
   # failure mode; Test remains the required gate.

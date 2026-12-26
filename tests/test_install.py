@@ -294,16 +294,20 @@ esac
     def test_fresh_precreated_bin_and_rerun(self):
         (self.home / '.ww/bin').mkdir(parents=True)
         first = self.install()
-        self.assertRegex(first.stderr, r'Caller verifying key: [0-9a-f]{64}\b')
-        caller = (self.home / '.ww/command-recipient').read_text()
-        self.assertNotIn(caller, first.stdout + first.stderr)
-        identity = (self.home / '.ww/identity').read_bytes()
+        self.assertNotIn('Caller verifying key', first.stdout + first.stderr)
+        root = self.home / '.ww'
+        identity = (root / 'identity').read_bytes()
+        for name in ('command-recipient', 'command-identity', 'command-host',
+                     'welcome-grant.json'):
+            self.assertFalse((root / name).exists(), name)
+        self.assertEqual((root / 'fhs/boot/auth.wasm').read_bytes(),
+                         (self.release / 'fhs/boot/auth.wasm').read_bytes())
         for name in ('ipns-watermark', 'signed-ipns-record', 'namespace-credential'):
-            (self.home / '.ww' / name).write_text('private state')
-        (self.home / '.ww/fhs/custom').write_text('custom content')
+            (root / name).write_text('private state')
+        (root / 'fhs/custom').write_text('custom content')
         before = self.snapshot()
         self.install()
-        self.assertEqual((self.home / '.ww/identity').read_bytes(), identity)
+        self.assertEqual((root / 'identity').read_bytes(), identity)
         self.assertEqual(self.snapshot(), before)
         services = list(self.home.rglob('*.plist')) + list(self.home.rglob('*.service'))
         self.assertEqual(services, [])

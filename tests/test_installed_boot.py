@@ -446,14 +446,16 @@ def reject_wrong_signer(command, wanted, other_record, env, cwd):
 
 
 def check_welcome(installed, cwd, env, bootstrap):
-    """Use a private Kubo and loopback listener. The client uses its installed pin."""
+    """Exercise fresh owner-policy admission, explicit operands and reinstall."""
     root = installed.parent.parent
-    grant = json.loads((root / 'welcome-grant.json').read_text())
-    other = cwd / 'other'
-    output = subprocess.run([installed, 'keygen', '--output', other], cwd=cwd, env=env,
-                            capture_output=True, check=True, text=True, timeout=30)
-    public = output.stderr.split('Verifying key:')[1].strip()
+    other_home = cwd / 'unrelated-home'
+    (other_home / '.ww').mkdir(parents=True)
+    subprocess.run(
+        [installed, 'keygen', '--output', str(other_home / '.ww/identity')],
+        cwd=cwd, env=env, capture_output=True, check=True, text=True, timeout=30)
     log = cwd / 'welcome.log'
+    legacy = ('command-recipient', 'command-identity', 'command-host',
+              'welcome-grant.json')
 
     @contextmanager
     def boot(*args, **settings):
@@ -470,75 +472,71 @@ def check_welcome(installed, cwd, env, bootstrap):
                 stop(host)
 
     def run(error=None, source='welcome', **settings):
-        result = subprocess.run([installed, 'run', source], cwd=cwd, env=dict(env, **settings),
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=40)
+        result = subprocess.run([installed, 'run', source], cwd=cwd,
+                                env=dict(env, **settings), stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=40)
         if error:
             assert result.returncode == 1 and error in result.stderr, result
         else:
             assert result.returncode == 0 and 'Welcome to Wetware' in result.stdout, result
-            assert grant['host'] in result.stdout, result
+            assert result.stderr == '', result
 
     with boot() as peer:
-        assert peer == grant['host']
+        check = subprocess.run([installed, 'auth', 'check'], cwd=cwd, env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               timeout=30)
+        assert check.returncode == 0 and peer in check.stdout, check
         run()
-        run('not found in Host grant', 'status')
-        run('command login', WW_COMMAND_IDENTITY=str(other))
-        run('WW_COMMAND_HOST', WW_COMMAND_HOST='invalid')
-        pin = root / 'command-host'
-        pin.write_text('invalid')
-        run('command-host')
-        pin.unlink()
+        run('not found', 'missing')
+        run('disabled by empty WW_PATH', 'welcome', WW_PATH='')
+        run('Host identity mismatch', 'welcome', HOME=str(other_home))
+        local = cwd / 'local-welcome.wasm'
+        shutil.copyfile(root / 'fhs/bin/welcome.wasm', local)
+        run(source=str(local))
+        # Legacy command configuration fails closed and is preserved for the
+        # operator to clean up explicitly.
+        for env_name in ('WW_EXECUTOR_FD', 'WW_COMMAND_HOST', 'WW_COMMAND_IDENTITY',
+                         'WW_COMMAND_RECIPIENT', 'WW_COMMAND_IMAGE'):
+            run(env_name, 'welcome', **{env_name: 'invalid'})
+        for name in legacy:
+            path = root / name
+            path.write_bytes(b'legacy operator configuration\n')
+            try:
+                run('obsolete legacy command configuration', 'welcome')
+                assert path.read_bytes() == b'legacy operator configuration\n'
+            finally:
+                path.unlink()
+    # Host startup rejects obsolete command provisioning and welcome grants.
+    for env_name in ('WW_COMMAND_RECIPIENT', 'WW_COMMAND_IMAGE'):
+        try:
+            with boot(**{env_name: 'invalid'}):
+                raise AssertionError(f'boot accepted obsolete {env_name}')
+        except RuntimeError as error:
+            assert env_name in str(error), error
+    grant = root / 'welcome-grant.json'
+    grant.write_bytes(b'legacy operator configuration\n')
+    try:
+        try:
+            with boot():
+                raise AssertionError('boot accepted obsolete welcome-grant.json')
+        except RuntimeError as error:
+            assert 'obsolete legacy command configuration' in str(error), error
+        assert grant.read_bytes() == b'legacy operator configuration\n'
+    finally:
+        grant.unlink()
 
-    with boot('--identity', other) as peer:
-        assert peer != grant['host']
-        run('authenticate command Host')
-        run('open command grant service', WW_COMMAND_HOST=f'/ip4/127.0.0.1/tcp/2025/p2p/{peer}')
-
-    # This is still executable welcome WASM. A path-only grant would succeed.
-    replacement = cwd / 'replacement.wasm'
-    replacement.write_bytes((root / 'fhs/bin/welcome.wasm').read_bytes() + b'\x00\x02\x01x')
-    with boot(f'{replacement}:/bin/welcome.wasm'):
-        run('open command grant service')
-
-    # A directory can replace the file directly. To omit welcome entirely,
-    # replace /bin with a file first, then a directory containing only status.
-    status_only = cwd / 'status-only'
-    status_only.mkdir()
-    shutil.copyfile(root / 'fhs/bin/status.wasm', status_only / 'status.wasm')
-    for mounts in [(f'{status_only}:/bin/welcome.wasm',),
-                   (f'{replacement}:/bin', f'{status_only}:/bin')]:
-        with boot(*mounts) as peer:
-            assert peer == grant['host']
-            run('open command grant service')
-
-    with boot(WW_COMMAND_RECIPIENT=public, WW_COMMAND_IMAGE='/bin/welcome.wasm'):
-        run('command login')
-        run(WW_COMMAND_IDENTITY=str(other))
-
-    # An operator can still grant a different name when welcome is absent.
-    with boot(f'{replacement}:/bin', f'{status_only}:/bin',
-              f'{replacement}:/bin/operator.wasm',
-              WW_COMMAND_RECIPIENT=public, WW_COMMAND_IMAGE='/bin/operator.wasm'):
-        run('command login')
-        run(source='operator', WW_COMMAND_IDENTITY=str(other))
-
-    # A reinstall must not transfer the grant to the selected client key.
-    setting = root / 'command-identity'
-    original = setting.read_bytes()
-    setting.write_text(str(other) + '\n')
-    pin.write_text(f"/ip4/127.0.0.1/tcp/2025/p2p/{grant['host']}\n")
-    saved = pin.read_bytes()
-    subprocess.run([installed, 'install', *bootstrap], cwd=cwd, env=env, check=True, timeout=120)
-    assert json.loads((root / 'welcome-grant.json').read_text()) == grant
-    assert pin.read_bytes() == saved and setting.read_text().strip() == str(other)
-    with boot():
-        run('command login')
-        setting.write_bytes(original)
+    identity = (root / 'identity').read_bytes()
+    for name in legacy:
+        assert not (root / name).exists(), name
+    subprocess.run([installed, 'install', *bootstrap], cwd=cwd, env=env, check=True,
+                   timeout=120, capture_output=True, text=True)
+    assert (root / 'identity').read_bytes() == identity
+    for name in legacy:
+        assert not (root / name).exists(), name
+    with boot() as again:
+        assert again == peer
         run()
-        pin.unlink()
-        run()
-    print('PASS: installed welcome, Host and caller binding, image replacement, explicit grant and reinstall')
-
+    print('PASS: installed owner policy, named and explicit commands, restart and reinstall')
 
 def main(argv=None):
     args = parse_args(argv)
