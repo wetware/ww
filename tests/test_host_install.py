@@ -20,6 +20,7 @@ class HostInstall(unittest.TestCase):
         self.binary = Path(os.environ["WW_TEST_BINARY"]).resolve()
         self.payload = Path(os.environ["WW_TEST_FHS"]).resolve()
         self.destination = self.home / ".ww/bin/ww"
+        self.shim = self.home / ".ww/bin/glia"
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("WW_", "IPFS_"))}
         self.env.update(HOME=str(self.home), IPFS_API="http://127.0.0.1:1",
@@ -54,6 +55,7 @@ class HostInstall(unittest.TestCase):
         plan = json.loads(check.stdout)
         self.assertNotIn('caller_verifying_key', plan)
         self.assertIn(str(root / 'identity'), plan['changed_paths'])
+        self.assertIn(str(root / 'bin/glia'), plan['changed_paths'])
         for path in legacy:
             self.assertFalse(path.exists())
         first = self.install('--json', umask=0)
@@ -180,6 +182,10 @@ class HostInstall(unittest.TestCase):
         self.assertFalse(self.destination.is_symlink())
         self.assertEqual(hashlib.sha256(self.destination.read_bytes()).digest(),
                          hashlib.sha256(self.binary.read_bytes()).digest())
+        self.assertTrue(self.shim.is_file())
+        self.assertFalse(self.shim.is_symlink())
+        self.assertEqual(self.shim.stat().st_mode & 0o777, 0o755)
+        self.assertIn(str(self.destination).encode(), self.shim.read_bytes())
         for name in ("boot/kernel.wasm", "boot/auth.wasm", "bin/status.wasm", "bin/welcome.wasm"):
             self.assertEqual((self.home / ".ww/fhs" / name).read_bytes(),
                              (self.payload / name).read_bytes())
@@ -385,12 +391,85 @@ class HostInstall(unittest.TestCase):
         self.home.rename(home)
         self.home = home
         self.destination = home / '.ww/bin/ww'
+        self.shim = home / '.ww/bin/glia'
         self.env['HOME'] = str(home)
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_installed()
         self.assertEqual(list(home.rglob('*.plist')), [])
         self.assertEqual(list(home.rglob('*.service')), [])
+
+    def test_glia_shim_collision_or_symlink_is_refused_and_preserved(self):
+        self.shim.parent.mkdir(parents=True)
+        self.shim.write_bytes(b'operator-owned shim')
+        self.shim.chmod(0o755)
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('unrecognized or altered installation file', result.stderr)
+        self.assertIn(str(self.shim), result.stderr)
+        self.assertEqual(self.shim.read_bytes(), b'operator-owned shim')
+        self.assertFalse(self.destination.exists())
+        self.assertFalse((self.home / '.ww/identity').exists())
+        self.shim.unlink()
+        outside = self.home / 'outside'
+        outside.write_bytes(b'operator target')
+        self.shim.symlink_to(outside)
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.shim.is_symlink())
+        self.assertEqual(outside.read_bytes(), b'operator target')
+        self.assertFalse(self.destination.exists())
+
+    def test_glia_shim_reinstall_repairs_missing_and_mode_without_rewriting_owned_bytes(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = self.shim.read_bytes()
+        self.assert_installed()
+        self.shim.unlink()
+        result = self.install('--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertIn(str(self.shim), report['changed_paths'])
+        self.assert_installed()
+        self.assertEqual(self.shim.read_bytes(), expected)
+        self.shim.chmod(0o644)
+        result = self.install('--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertIn(str(self.shim), report['changed_paths'])
+        self.assert_installed()
+        self.shim.chmod(0o644)
+        result = self.install('--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(self.shim), json.loads(result.stdout)['changed_paths'])
+        self.assert_installed()
+        result = self.install('--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['changed_paths'], [])
+        self.assert_installed()
+
+    def test_altered_owned_glia_shim_is_refused(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.shim.write_bytes(b'altered shim')
+        before = self.snapshot()
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('unrecognized or altered installation file', result.stderr)
+        self.assertIn(str(self.shim), result.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_missing_installed_ww_gives_bounded_shim_error(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.destination.rename(self.home / 'saved-ww')
+        result = subprocess.run([str(self.shim), 'compile', '--help'], env=self.env,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 127, result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr.count('\n'), 1, result.stderr)
+        self.assertIn('glia: installed ww is missing or not executable:', result.stderr)
+        self.assertIn(str(self.destination), result.stderr)
 
     def test_legacy_perform_operations_are_usage_errors_without_mutation(self):
         for action in ('install', 'update', 'upgrade', 'uninstall'):

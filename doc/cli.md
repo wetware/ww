@@ -697,11 +697,13 @@ ww install [--release CID] [--check] [--json]
 Use `ww install --release <RECORDED_ROOT>` to authenticate the exact recorded
 package and restore missing owned software. Bare `install` uses the running
 executable and existing FHS; their bytes must match the ownership receipt.
-Neither path changes accepted native provenance. Missing native proof requires
-explicit baseline repair before a changed upgrade. Fresh installation requires
-an authenticated release or signed bootstrap handoff. Automatic channel discovery
-awaits provisioning. `--trusted-release-keys` supplies
-the independent keyring. See [installation](installation.md).
+Neither path changes accepted native provenance. Installation also writes the
+regular executable `~/.ww/bin/glia` forwarder and refuses unrelated or symlinked
+content at that path. Missing native proof requires explicit baseline repair
+before a changed upgrade. Fresh installation requires an authenticated release
+or signed bootstrap handoff. Automatic channel discovery awaits provisioning.
+`--trusted-release-keys` supplies the independent keyring. See
+[installation](installation.md).
 
 ## ww image upgrade
 

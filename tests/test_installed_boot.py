@@ -312,6 +312,10 @@ def verify_authenticated_install(home, fixture):
     assert proof.stat().st_size == native['proof']['size'], state
     installed = home / '.ww/bin/ww'
     assert not installed.is_symlink() and installed.read_bytes() == original
+    shim = home / '.ww/bin/glia'
+    assert shim.is_file() and not shim.is_symlink()
+    assert shim.stat().st_mode & 0o777 == 0o755
+    assert str(installed).encode() in shim.read_bytes()
     def file_names(root):
         return {p.relative_to(root) for p in root.rglob('*') if p.is_file()}
 
@@ -448,6 +452,11 @@ def reject_wrong_signer(command, wanted, other_record, env, cwd):
 def check_welcome(installed, cwd, env, bootstrap):
     """Exercise fresh owner-policy admission, explicit operands and reinstall."""
     root = installed.parent.parent
+    shim = root / 'bin/glia'
+    assert shim.is_file() and not shim.is_symlink()
+    assert shim.stat().st_mode & 0o777 == 0o755
+    assert str(installed).encode() in shim.read_bytes()
+    shim_bytes = shim.read_bytes()
     other_home = cwd / 'unrelated-home'
     (other_home / '.ww').mkdir(parents=True)
     subprocess.run(
@@ -531,6 +540,7 @@ def check_welcome(installed, cwd, env, bootstrap):
     subprocess.run([installed, 'install', *bootstrap], cwd=cwd, env=env, check=True,
                    timeout=120, capture_output=True, text=True)
     assert (root / 'identity').read_bytes() == identity
+    assert shim.read_bytes() == shim_bytes
     for name in legacy:
         assert not (root / name).exists(), name
     with boot() as again:

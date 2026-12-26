@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Install the regular executable `~/.ww/bin/glia` forwarder with safe-file,
+  reinstall-repair and uninstall ownership checks. It forwards to the absolute
+  installed `~/.ww/bin/ww glia ...` path without PATH lookup or fallback
+  ([#868](https://github.com/wetware/ww/issues/868)).
+
 - Cancel superseded Fast CI pull request runs on `glia/first-command` while
   preserving serialized integration push qualification
   ([#1251](https://github.com/wetware/ww/issues/1251)).

@@ -51,11 +51,18 @@ during `ww boot` after PID0 initialization. The installer finishes by running
 `ww --version` and reporting the full installed release CID.
 
 The shell hands the authenticated package to `ww install`. Installation writes
-`~/.ww/bin/ww`, `~/.ww/fhs/boot/kernel.wasm`, `~/.ww/fhs/boot/auth.wasm`,
-`~/.ww/fhs/bin/status.wasm`, any signed welcome file, and a private ownership
-receipt. It creates `~/.ww/identity` only for a fresh installation. Existing
-valid identity remains unchanged; malformed identity or missing identity in a
-recorded installation causes refusal.
+`~/.ww/bin/ww`, `~/.ww/bin/glia`, `~/.ww/fhs/boot/kernel.wasm`,
+`~/.ww/fhs/boot/auth.wasm`, `~/.ww/fhs/bin/status.wasm`, any signed welcome
+file, and a private ownership receipt. It creates `~/.ww/identity` only for a
+fresh installation. Existing valid identity remains unchanged; malformed
+identity or missing identity in a recorded installation causes refusal.
+
+`~/.ww/bin/glia` is an installer-generated regular executable forwarder to the
+absolute installed `~/.ww/bin/ww glia ...` path. It performs no PATH lookup or
+fallback and preserves caller arguments, streams, signals and exit status. An
+unrelated file or symlink at that path is refused and preserved. Reinstall
+repairs a missing or non-executable shim; uninstall removes only the expected
+shim. The shim is installer-owned software rather than an FHS release artifact.
 
 The R3 preview bootstrap offers optional OS PATH setup when you run the
 installer in an eligible foreground terminal. Before asking
