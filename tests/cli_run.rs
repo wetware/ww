@@ -76,18 +76,26 @@ fn obsolete_command_environment_fails_closed_without_contacting_the_legacy_host(
         let home = tempfile::tempdir().unwrap();
         let legacy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         legacy.set_nonblocking(true).unwrap();
+        let port = legacy.local_addr().unwrap().port().to_string();
         for args in [
-            &["run", "--port", "1", "welcome"][..],
-            &["run", "--port", "1", "./program.wasm"][..],
-            &["auth", "check", "--port", "1"][..],
+            vec!["run", "--port", &port, "welcome"],
+            vec!["run", "--port", &port, "./program.wasm"],
+            vec!["auth", "check", "--port", &port],
         ] {
-            let output = clean_command(home.path(), args)
+            let output = clean_command(home.path(), &args)
                 .env(name, "invalid")
                 .output()
                 .unwrap();
             assert_obsolete_environment(output, name);
             assert!(legacy.accept().is_err(), "{name} contacted the legacy Host");
         }
+        let output = clean_command(home.path(), &["run", "--port", &port, "welcome"])
+            .env(name, "invalid")
+            .env("WW_PATH", "")
+            .output()
+            .unwrap();
+        assert_obsolete_environment(output, name);
+        assert!(legacy.accept().is_err(), "{name} contacted the legacy Host");
         let output = clean_command(home.path(), &["boot", "--insecure-ephemeral"])
             .env(name, "invalid")
             .output()
