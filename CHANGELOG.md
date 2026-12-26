@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Promote the qualified Survey v1 fixture into the production discovery Cell
+  in `std/discovery`. The shared schema carries the packed `Packet` and
+  `Advertisement` wire structs; the Cell uses production `Interfaces`,
+  `Connectivity`, `Topic(Datagram)` and `CandidateSink` contracts with WASI
+  randomness and monotonic clock timing. It preserves the ratified 0–20 ms
+  startup jitter, active/passive scheduling, suppression, bounded retries,
+  overload rejection, binary listen suffixes and lifecycle invariants. PID0
+  composes one operator-selected `/boot/discovery.wasm` when present,
+  forwards `discovery.interfaces`, `discovery.connectivity` and `WW_DISCOVER`
+  through a narrow bootstrap membrane, and supervises the child. Production
+  code remains inactive: stock FHS installations do not include the
+  component, while Host event producers, native `CandidateSink` admission,
+  scoped QUIC dialing, CLI/default activation and physical acceptance remain
+  separate slices ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Add `scripts/render_changelog.py`, a deterministic renderer for `changelog.d/`
   fragments used by release curation, with regression fixtures and tests. CI
   fragment acceptance and contributor guidance remain deferred until the

@@ -96,11 +96,17 @@ Inside `initialize`, the Rust PID0 follows this sequence:
 3. If the Host supplies `auth.register`, load `$WW_ROOT/boot/auth.wasm` and
    spawn the policy Cell with a [separate grant](capabilities.md#stock-policy-cell).
    Register its bootstrap export and wait for the Host's readiness handshake.
-4. Return `ok` only after all selected services initialize.
+4. If `$WW_ROOT/boot/discovery.wasm` exists, read the root
+   `discovery.interfaces` and `discovery.connectivity` extras, load the
+   component, and spawn one discovery Cell with a narrow `Membrane` containing
+   only `peerId` metadata and those directly forwarded extras. Absence of the
+   component disables discovery launch. Stock installations do not include it.
+5. Return `ok` only after all selected services initialize.
 
-During `run`, PID0 retains the policy `Process` and waits for its exit.
-Any policy exit or loss of the wait fails PID0. Deployment retires the
-generation. With `WW_TTY`, stdin EOF still ends PID0 normally.
+During `run`, PID0 retains the policy and discovery `Process` objects and waits
+for either exit. Any policy or discovery exit or loss of a wait fails PID0.
+Deployment retires the generation. With `WW_TTY`, stdin EOF still ends PID0
+normally.
 
 PID0 does not poll for stale epochs and does not re-graft. The Host owns epoch
 awareness, PID0 termination, and PID0 replacement.
