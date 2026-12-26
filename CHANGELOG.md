@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Produce discovery listener suffixes and Host-wide connectivity from
+  actual Host swarm events. Listener-only changes refresh metadata without
+  replacing generations; only authenticated protocol-compatible Wetware
+  connections set connectivity. Stock discovery remains inactive
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
+
 - Run Fast P3 component tests in three matrix shards for direct pull
   requests while keeping one serial cache-producing job on base pushes under
   the existing `fast-p3` identity. Matrix/serial inventories and event

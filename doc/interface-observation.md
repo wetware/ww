@@ -30,11 +30,11 @@ remain independent of discovery.
 
 On Linux and macOS, the Host can run
 [`InterfaceManager::watch_multicast`](../src/host/interfaces/grants.rs)
-with an `InterfaceView`, a fixed group, Datagram limits and a native sink
-factory. No stock caller enables this path. Use the same epoch channel for
-the manager and view. Supply a view with space for all admitted owners.
-Keep the view across observer restarts in that epoch. Delegate its client
-through PID0 to one discovery Cell per Host.
+with an `InterfaceView`, `NetworkState`, a fixed group, Datagram limits
+and a native sink factory. No stock caller enables this path. Use the same
+epoch channel for the manager and view. Supply a view with space for all
+admitted owners. Keep the view across observer restarts in that epoch.
+Delegate its client through PID0 to one discovery Cell per Host.
 
 The Host supplies a sink scoped to the selected generation. The factory
 must return promptly. The sink owns candidate admission policy and budgets.
@@ -43,10 +43,13 @@ A setup error leaves that generation unpublished. The observer rescans
 after worker exit. A fatal observer error returns to the caller after
 shutdown. To recover, run a new manager with the existing view.
 
-`InterfaceGrants::serve` connects one dedicated Datagram owner per live
-manager slot to the view. A known discontinuity cancels the affected
-Topic and withdraws its grant pair synchronously. The Cell may skip an
-empty intermediate snapshot. A new generation always gets a fresh key.
+`InterfaceGrants::serve_host` connects one dedicated Datagram owner per
+live manager slot to the view and derives `listenSuffixes` from the actual
+bound Host listeners in `NetworkState`. Listener add/remove events refresh
+only metadata for the same generation. A known discontinuity cancels the
+affected Topic and withdraws its grant pair synchronously. The Cell may
+skip an empty intermediate snapshot. A new generation always gets a fresh
+key.
 The worker still occupies its slot until the socket and delivery tasks
 join. Keep polling the driver through shutdown. Dropping its future only
 requests cleanup. Caller-held snapshots and runtime buffers are outside
