@@ -5,12 +5,21 @@ use std::{
 use tokio::sync::{mpsc, Notify};
 use topic_probe::lifecycle_capnp::{control, Command};
 
+pub(crate) struct CellSnapshot {
+    pub(crate) revision: u64,
+    pub(crate) interfaces: Vec<(u64, Vec<Vec<u8>>)>,
+}
+
 // Separate control capability for deterministic guest-side barriers.
 pub(crate) struct Control {
     commands: tokio::sync::Mutex<mpsc::Receiver<Command>>,
     pub(crate) waiting: Notify,
     pub(crate) entered: RefCell<Vec<u64>>,
     pub(crate) started: Notify,
+    pub(crate) connected: RefCell<Vec<bool>>,
+    pub(crate) connected_started: Notify,
+    pub(crate) snapshot: RefCell<Option<CellSnapshot>>,
+    pub(crate) listeners_started: Notify,
     block: bool,
     pub(crate) pending: Cell<bool>,
     pub(crate) settled: Notify,
@@ -58,6 +67,40 @@ impl control::Server for Control {
         }
         Ok(())
     }
+
+    async fn connected(
+        self: Rc<Self>,
+        params: control::ConnectedParams,
+        _: control::ConnectedResults,
+    ) -> capnp::Result<()> {
+        self.connected
+            .borrow_mut()
+            .push(params.get()?.get_connected());
+        self.connected_started.notify_one();
+        Ok(())
+    }
+
+    async fn listeners(
+        self: Rc<Self>,
+        params: control::ListenersParams,
+        _: control::ListenersResults,
+    ) -> capnp::Result<()> {
+        let params = params.get()?;
+        let mut interfaces = Vec::new();
+        for row in params.get_interfaces()? {
+            let mut suffixes = Vec::new();
+            for suffix in row.get_suffixes()? {
+                suffixes.push(suffix?.to_vec());
+            }
+            interfaces.push((row.get_generation(), suffixes));
+        }
+        self.snapshot.replace(Some(CellSnapshot {
+            revision: params.get_revision(),
+            interfaces,
+        }));
+        self.listeners_started.notify_one();
+        Ok(())
+    }
 }
 
 impl Control {
@@ -68,6 +111,10 @@ impl Control {
             waiting: Notify::new(),
             entered: Default::default(),
             started: Notify::new(),
+            connected: Default::default(),
+            connected_started: Notify::new(),
+            snapshot: Default::default(),
+            listeners_started: Notify::new(),
             block,
             pending: Cell::new(false),
             settled: Notify::new(),

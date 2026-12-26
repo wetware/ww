@@ -13,7 +13,25 @@ A result type describes the value a call returns. Its effects describe what the 
 | `A → B` | A function taking an A and returning a B. |
 | `A → B → C` | A function returning another function. |
 
-Arrows and capital placeholders describe signatures in this reference. The first grammar infers function types. You do not paste these signatures into a definition. The notebook uses `Some` and `None` to display results. Use [Option::fold](/docs/reference/api/#optionfold) to consume one.
+Arrows and capital placeholders describe signatures in this reference. The first-command checker infers function types. You do not paste these signatures into a definition. The notebook uses `Some` and `None` to display results. Use [Option::fold](/docs/reference/api/#optionfold) to consume one.
+
+## Reading an effect variable
+
+**Library sketch.** The following signature describes a helper that applies a test while counting matching items.
+
+```
+count : ('a -> bool !e) -> list<'a> -> i32 !e
+```
+
+| Part | Meaning |
+| --- | --- |
+| `'a` | The element type. Both occurrences stand for the same type. |
+| `'a -> bool !e` | A test that accepts one element, returns a Boolean and can perform the effects in `!e`. |
+| `list<'a> -> i32 !e` | A function that takes the list, returns a count and carries the test’s effects. |
+
+Applying `count` to a test produces a function waiting for a list. Supplying the list runs the traversal. An effect on the last arrow belongs to that invocation. Evaluating the arguments can have effects of its own.
+
+A repeated variable expresses a relationship. It doesn’t name a specific effect. See [why callbacks matter](/docs/explanation/types-and-effects/#why-does-a-callback-change-the-effects).
 
 ## Inference
 
@@ -58,16 +76,83 @@ let result = apply (func n -> n * 3) 4
 
 Under the contract, passing `next` above and `()` to `apply` violates the requirement. The notebook can stop an operation that actually runs. Only static checking can reject a prohibited effect before execution. Purity makes no promise that a call terminates.
 
+## What purity covers
+
+A `!pure` annotation after the final parameter constrains the function body. The compiler checks the effects that can escape that body.
+
+| Expression | Scope of the check |
+| --- | --- |
+| `let keep x !pure = x` | Returning the argument needs no external operation. |
+| `keep (next ())` | The caller evaluates `next ()` before entering `keep`. Any input effect belongs to the caller. |
+| `let read () !pure = next ()` | If `next` reads standard input, the body violates the requirement. |
+
+Here `next` is the input function defined under [perform](/docs/reference/types/#perform). An annotation on a function that **returns** another function also leaves the later invocation independent.
+
 ## Authority and locality
 
-A remote lookup can return the same byte as a local lookup. Its signature still needs to account for a possible remote call, even on a cache hit. Permission to read one store says nothing about another store. See [Effects and capabilities](/docs/explanation/).
+A remote lookup can return the same byte as a local lookup. Its signature still needs to account for a possible remote call, even on a cache hit. Permission to read one store says nothing about another store. See [How Glia works](/docs/explanation/).
 
-In the wider [language design](https://github.com/wetware/ww/blob/a1af11acad91a9c7474d88d46d9d952f6a84c961/doc/glia/language-design.md#persistent-collections), a resident map supports pure lookup. A shared lookup can fail because a block is unavailable. A missing block cannot establish that a key is absent. Neither map API is in the first-command prelude.
+In the wider [language design](https://github.com/wetware/ww/blob/42e467f78d06cb6e6bc2bc6e24229bbd633fd81b/doc/glia/language-design.md#persistent-collections), a resident map supports pure lookup. A shared lookup can fail because a block is unavailable. A missing block cannot establish that a key is absent. Neither map API is in the first-command prelude.
 
 ## Typed failures
 
-**R3 design.** A typed failure propagates to the caller unless handled. In `attempt (lookup key)`, a successful lookup becomes `Ok value` and a typed failure becomes an error value carrying the original failure. A successful lookup can still yield `Ok None`.
+A typed failure propagates to the caller unless handled. In `attempt (lookup key)`, a successful lookup becomes `Ok value` and a typed failure becomes an error value carrying the original failure. A successful lookup can still yield `Ok None`.
 
 The boundary is the evaluation of the expression in parentheses. It includes resuming a suspended call. If the expression returns a function, calling it later is outside that boundary. A completed write stays written. Traps, resource limits and host cancellation remain separate runtime outcomes.
 
 [Compare stopping a batch with keeping one outcome per request.](/docs/tutorials/files/#when-a-lookup-fails)
+
+
+## Choosing the recovery boundary
+
+Assume `lookup` returns an optional value and can raise a typed failure. The exact collection API remains provisional.
+
+| Expression | If the second lookup fails |
+| --- | --- |
+| `attempt (List::map lookup ids)` | The traversal stops. The caller receives a failure result for the batch. |
+| `List::map (func id -> attempt (lookup id)) ids` | The failed position holds a failure result. The traversal proceeds to the next item. |
+
+In either expression, a successful lookup that finds nothing is an ordinary absence. The second expression preserves the distinction between that answer and a failed request at each position. It does not retry the request.
+
+See [missing blocks and failures](/docs/explanation/absence/#is-a-missing-block-a-failure).
+
+## Absence, failure and a value
+
+Consider a reader whose successful answer is an optional byte. It can also fail while contacting a store. After `attempt (lookup key)`, the outer result describes completion. The inner option describes presence.
+
+```
+let classify result =
+  match result {
+    case Ok (Some b) -> Byte::to_i32 b
+    case Ok None -> -1
+    case Error _ -> -2
+  }
+```
+
+This display function assigns separate numbers to absence and failure. Byte zero stays zero. Inside a program, keep the structured result if you’ll need to distinguish failure causes later.
+
+## Returning a function
+
+In `a -> b -> c !e` the effect belongs to the second call. In `a -> (b -> c !later) !now`, creating the function has effects of its own.
+
+Suppose `open_reader name` opens a connection and returns a function for reading a block. In this application example, `attempt (open_reader name)` covers opening the connection. If that succeeds and you later call the returned reader, its failures belong to the later call. Put a second recovery boundary there if you need to handle them separately.
+
+## Effects and order
+
+Two expressions can both read standard input and still return different values. Effects describe what can happen. Evaluation order determines which call gets which byte.
+
+```glia example=404 mode=f scenario=normal input=4142
+let read () = perform IO::read_byte ()
+let reverse a b = (b, a)
+let result = reverse (read ()) (read ())
+```
+
+*Expected value (Some 66, Some 65) · Input 41 42*
+
+The first argument gets 65. The function reverses the pair after both reads. It cannot change which read happened first. Compare [forward application](/docs/reference/functions/#forward-application).
+
+## What a handler changes
+
+A handler supplies an interpretation for an operation. If a test answers a clock request using a fixed value, it can discharge that request locally. If the handler also prints every sample, the output effect remains visible to the caller.
+
+The same principle applies to failure recovery. Catching a read failure does not erase the input effect, retract previously written bytes or grant authority to open a different stream.

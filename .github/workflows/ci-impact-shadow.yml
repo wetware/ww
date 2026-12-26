@@ -1,0 +1,32 @@
+name: CI impact shadow
+
+on:
+  pull_request:
+    branches: [master, staging, glia/first-command]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ww-ci-impact-shadow-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  report:
+    name: Advisory CI impact report
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Summarize proposed integration coverage
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        TARGET_BRANCH: ${{ github.base_ref }}
+      run: |
+        python3 scripts/report_ci_impact.py --base "$BASE_SHA" --pr-head "$PR_HEAD_SHA" \
+          --tested "$GITHUB_SHA" --target "$TARGET_BRANCH" >> "$GITHUB_STEP_SUMMARY"
+    - name: Check shadow classifier fixtures
+      run: python3 -B tests/test_ci_impact.py

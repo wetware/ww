@@ -22,6 +22,22 @@ use tokio_util::sync::CancellationToken;
 
 use super::{peer_store::AddressStore, scoped_tcp};
 
+/// One registration can absorb the qualified recovery burst without
+/// monopolizing the Host. These limits apply before live RPC admission.
+pub const PENDING_PER_REGISTRATION: usize = 48;
+
+pub fn application_streams() -> libp2p_stream::Behaviour {
+    // Keep one aggregate slot for the Host-controlled user Terminal,
+    // including the interval between consecutive generations.
+    libp2p_stream::Behaviour::with_reserved_inbound_slot(
+        PENDING_PER_REGISTRATION,
+        2 * PENDING_PER_REGISTRATION,
+        // Limit time spent retaining unread transport buffers. This is
+        // separate from the login deadline and transport receive credit.
+        std::time::Duration::from_millis(250),
+    )
+}
+
 /// Host stream behaviour with one bounded source of application dial routes.
 pub struct Streams {
     pub(super) dispatch: scoped_tcp::Dispatch,
@@ -39,7 +55,7 @@ impl Default for Streams {
             dispatch: Default::default(),
             scoped: HashMap::new(),
             ordinary: HashMap::new(),
-            inner: libp2p_stream::Behaviour::new(),
+            inner: application_streams(),
             addresses: peer_store::Behaviour::new(AddressStore::default()),
         }
     }

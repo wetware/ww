@@ -16,6 +16,7 @@ pub(super) type Supervisor = LocalBoxFuture<'static, capnp::Error>;
 // peerId identifies the node. Identity would let the policy sign as it.
 struct PolicyGrant {
     peer_id: Vec<u8>,
+    command_path: Vec<Vec<u8>>,
     stat: sys::stat::Client,
     stream_listener: sys::stream_listener::Client,
     stream_dialer: sys::stream_dialer::Client,
@@ -35,6 +36,7 @@ impl PolicyGrant {
         let routing = root.get_routing()?;
         Ok(Self {
             peer_id: root.get_peer_id()?.to_vec(),
+            command_path: system::command_path(root)?,
             stat: root.get_stat()?,
             stream_listener: network.get_stream().get_listener()?,
             stream_dialer: network.get_stream().get_dialer()?,
@@ -60,6 +62,7 @@ impl membrane::Server for PolicyGrant {
     ) -> capnp::Result<()> {
         let mut grant = results.get();
         grant.set_peer_id(&self.peer_id);
+        system::set_command_path(grant.reborrow(), &self.command_path)?;
         grant.set_stat(self.stat.clone());
         let mut network = grant.reborrow().init_network();
         let mut stream = network.reborrow().init_stream();
