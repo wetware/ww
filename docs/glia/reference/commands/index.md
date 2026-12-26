@@ -12,7 +12,7 @@ A command starts at `main ()` and returns unit. Producing a component, starting 
 | Run a previously built component | `ww run hello.wasm` |
 | Assemble a WebAssembly text file | `ww glia compile --from-wat hello.wat -o hello.wasm` |
 
-These commands use a running Wetware Host. Use the same user identity and Host when comparing two runs. The installed `glia` shim forwards `glia shell` and `glia compile` to the corresponding `ww glia` commands.
+These commands use a running Wetware Host. Use the same user identity and Host when comparing two runs. Use the documented `ww glia shell` and `ww glia compile` forms. The `glia` shim is planned and not yet installer-qualified.
 
 ## main
 
@@ -60,7 +60,7 @@ ww run hello.glia --verbose
 
 Compiler diagnostics go to standard error, and the program's exit status is forwarded as with an ordinary component run. Pressing Ctrl-C before compilation completes starts no program. Interrupting a running program terminates it and confirms cleanup.
 
-Compiler admission and compilation failures are written only to standard error. If the compiler process could not be confirmed to have started, standard error also includes a warning that it may still be running and cleanup could not be confirmed. Failures before a compiler start request, and successful compilations, do not emit that warning. A missing installed compiler tool is reported by its bounded tool path without exposing the rest of the installation inventory.
+Compiler admission and compilation failures are written only to standard error. Any failed compilation whose compiler cleanup cannot be confirmed — including interruption after process start or a cleanup-observation failure — emits `Warning: The compiler process may still be running; cleanup could not be confirmed.` Failures before a compiler start request, such as a missing grant, invalid source or pre-send Ctrl-C, and successful compilations, emit no warning. A missing installed compiler tool is reported only by its bounded `bin/glia/{driver,frontend,assembler}.wasm` path, without exposing the rest of the installation inventory.
 
 ## Paths and arguments
 
@@ -95,6 +95,8 @@ ww glia compile copy.glia -o copy.wasm
 ```
 
 A successful build replaces the destination atomically only after final component validation. Earlier failure or cancellation preserves the previous output and removes the temporary file. Omit the input file to read source from standard input; omit `-o` to write the component to binary standard output. Compiler diagnostics stay on standard error.
+
+`ww glia compile` follows the same stderr-only admission diagnostics, bounded missing-tool path and cleanup-uncertainty warning rules described under [Run a local source file](#run-a-local-source-file).
 
 Receiving the component conveys no authority to run it. Start the compiled component in a separate authorized step:
 
@@ -135,4 +137,4 @@ Cancelling a build before the destination is committed preserves the previous ar
 
 R3 uses an authenticated toolchain and a matching library inventory. Command launch is mediated by the selected Host’s policy. A component carries its compiled library code. The receiving Host still needs a compatible runtime and the caller needs an execution grant.
 
-The browser notebook supplies finite input, captures output and evaluates a subset. It never invokes the installed compiler or consults the Host’s policy.
+The browser notebook supplies finite input, captures output and evaluates a subset. It never invokes the installed compiler or consults the Host’s policy. The `glia` shim is planned and not yet installer-qualified; use the documented `ww glia ...` command form.
