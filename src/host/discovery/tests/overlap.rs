@@ -201,10 +201,12 @@ async fn hub() {
     let b_ip = Ipv4Addr::new(10, 77, 0, 2);
     let mut setups = Vec::new();
 
-    // OS route prefers pathb. A patha generation hint for peer A reaches B
-    // and is rejected by expected PeerID verification; packets still traversed
-    // pathb (recorded by the driver). Await the terminal failure before
-    // proceeding so duplicate dial conditions cannot race the next step.
+    // OS route prefers pathb. A direct stock QUIC dial carrying a patha
+    // generation token for peer A reaches B and is rejected by expected PeerID
+    // verification; packets still traversed pathb (recorded by the driver).
+    // Await the terminal failure before proceeding so duplicate dial conditions
+    // cannot race the next step. Production CandidateSink admission is exercised
+    // by the following route/sink steps and loopback regressions.
     let mut wrong = host();
     let wrong_generation = CancellationToken::new();
     let wrong_id = wrong
@@ -217,7 +219,8 @@ async fn hub() {
     assert!(!wrong.swarm.is_connected(&pb));
     assert_eq!(step("wrong-peer").await, "routed");
 
-    // OS route now prefers patha; a fresh sink generation reaches peer A.
+    // OS route now prefers patha; a fresh production sink generation bound to
+    // patha reaches peer A. (The wrong-peer step above is direct stock QUIC.)
     let client = RunningClient::start();
     let local = PeerId::from_bytes(client.state.local_peer_id()).unwrap();
     let mut old = GenerationSetup::new(

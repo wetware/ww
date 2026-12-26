@@ -27,9 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   forwards `discovery.interfaces`, `discovery.connectivity` and `WW_DISCOVER`
   through a narrow bootstrap membrane, and supervises the child. Production
   code remains inactive: stock FHS installations do not include the
-  component, while Host event producers, native `CandidateSink` admission,
-  scoped QUIC dialing, CLI/default activation and physical acceptance remain
-  separate slices ([#1043](https://github.com/wetware/ww/issues/1043)).
+  component, while Host event producers, CandidateSink Host/PID0 wiring,
+  CLI/default activation and physical acceptance remain separate slices
+  ([#1043](https://github.com/wetware/ww/issues/1043)).
 
 - Add `scripts/render_changelog.py`, a deterministic renderer for `changelog.d/`
   fragments used by release curation, with regression fixtures and tests. CI

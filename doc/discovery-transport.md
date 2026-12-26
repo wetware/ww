@@ -11,8 +11,10 @@ this document makes no physical or NAT acceptance claim.
 The [schema and bindings](../capnp/discovery.capnp) define a single-transport
 `CandidateSink.submit(peerId, destination, transport)` and
 `Interface.listenSuffixes`. This slice wires the native Host sink and stock
-QUIC dial path; Host listener-suffix and `Connectivity.watch` event producers,
-root/PID0 delivery and Survey Cell activation belong to separate checkpoints.
+QUIC dial path; Host listener-suffix and `Connectivity.watch` event producers, production
+`CandidateSink` capability delivery through root/PID0, and stock discovery
+activation remain separate checkpoints; the production Survey v1 Cell and
+PID0 composition belong to the discovery Cell slice.
 
 ## CandidateSink admission
 
@@ -135,13 +137,17 @@ python3 -u tests/discovery_quic_linux.py "$binary" "$image"
 Observed passing behavior:
 
 1. Peers A and B both listen on QUIC `10.77.0.9:43144` on separate links.
-   The route initially prefers pathb. A production `CandidateSink` bound to
-   patha admits peer A's on-link hint, but stock QUIC sends packets to B on
-   pathb; expected PeerID mismatch rejects the connection. The driver records
+   The route initially prefers pathb. A direct stock QUIC dial carrying a
+   patha generation token for peer A sends packets to B on pathb; expected
+   PeerID mismatch rejects the connection (`WrongPeerId`). The driver records
    B's service counter > 0 and A's == 0 (cross-interface traffic limitation).
-2. Changing the route to prefer patha makes the same generation authenticate
-   peer A. Retiring the generation preserves its established connection, and
-   a stale sink submission sends no probe packet.
+   This veth step qualifies stock transport routing and identity directly;
+   production `CandidateSink` admission is exercised by the following sink
+   steps and the loopback regressions.
+2. Changing the route to prefer patha lets a fresh production `CandidateSink`
+   generation bound to patha authenticate peer A. Retiring that generation
+   preserves its established connection, and a stale sink submission sends no
+   probe packet.
 3. Replacing A's address on the same interface index and admitting a fresh
    generation authenticates A again. Deleting patha and moving the address to
    pathb routes a fresh generation to B at the overlapping address; stale

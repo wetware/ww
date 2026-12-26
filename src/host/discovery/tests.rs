@@ -154,11 +154,14 @@ async fn outcome(n: &mut Net, id: ConnectionId) -> std::result::Result<PeerId, D
 }
 
 async fn poll_client_once(n: &mut Net) {
-    let mut next = std::pin::pin!(n.swarm.select_next_some());
-    match futures::poll!(&mut next) {
-        std::task::Poll::Pending | std::task::Poll::Ready(SwarmEvent::Dialing { .. }) => {}
-        std::task::Poll::Ready(other) => {
-            panic!("unexpected client event before handshake: {other:?}")
+    loop {
+        let mut next = std::pin::pin!(n.swarm.select_next_some());
+        match futures::poll!(&mut next) {
+            std::task::Poll::Pending => return,
+            std::task::Poll::Ready(SwarmEvent::Dialing { .. }) => continue,
+            std::task::Poll::Ready(other) => {
+                panic!("unexpected client event before handshake: {other:?}")
+            }
         }
     }
 }
