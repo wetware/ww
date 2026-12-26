@@ -3,6 +3,7 @@ use crate::{managed_rpc::ManagedRpc, tracing_tests::memory_swarm, NetworkState};
 use authority::Epoch;
 use capnp::traits::HasTypeId;
 use libp2p::swarm::SwarmEvent;
+use std::sync::Arc;
 use tokio::sync::watch;
 
 const SERVICE: &str = "command";
