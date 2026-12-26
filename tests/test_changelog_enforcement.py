@@ -67,8 +67,8 @@ class EnforcementTests(unittest.TestCase):
         git(self.root, 'add', '-A')
         git(self.root, 'commit', '-qm', msg)
 
-    def check(self, base=None):
-        return run_check(self.root, base or self.base)
+    def check(self, base=None, head='HEAD'):
+        return run_check(self.root, base or self.base, head)
 
     # --- obligation satisfaction ---
 
@@ -177,6 +177,67 @@ class EnforcementTests(unittest.TestCase):
         result = self.check(base='no-such-ref-xyz')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('cannot establish the change set', result.stderr)
+
+    # --- hardened edges (independent review findings) ---
+
+    def test_changelog_deletion_pass_preserved(self):
+        # The pre-fragment check passed any-status CHANGELOG.md diffs; parity preserved.
+        write(self.root, 'src/lib.rs', '// changed\n')
+        (self.root / 'CHANGELOG.md').unlink()
+        self.commit()
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('CHANGELOG.md was updated', result.stdout)
+
+    def test_valid_and_invalid_fragment_mix_fails(self):
+        write(self.root, 'src/lib.rs', '// changed\n')
+        write(self.root, 'changelog.d/good.md', VALID_FRAGMENT)
+        write(self.root, 'changelog.d/bad.md',
+              '- One ([#1](https://github.com/wetware/ww/issues/1)).\n'
+              '- Two ([#2](https://github.com/wetware/ww/issues/2)).\n')
+        self.commit()
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('invalid newly added fragment', result.stderr)
+
+    def test_malformed_fragment_alongside_changelog_edit_fails(self):
+        # Added fragments are validated even when CHANGELOG.md is updated.
+        write(self.root, 'src/lib.rs', '// changed\n')
+        write(self.root, 'CHANGELOG.md',
+              '# Changelog\n\n## [Unreleased]\n\n- Direct entry ([#1](https://github.com/wetware/ww/issues/1)).\n')
+        write(self.root, 'changelog.d/bad.md', '   \n')
+        self.commit()
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('invalid newly added fragment', result.stderr)
+
+    def test_non_ascii_fragment_filename_accepted(self):
+        write(self.root, 'src/lib.rs', '// changed\n')
+        write(self.root, 'changelog.d/1252-café-entry.md', VALID_FRAGMENT)
+        self.commit()
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('New changelog fragment', result.stdout)
+
+    def test_rename_detection_is_config_independent(self):
+        git(self.root, 'config', 'diff.renames', 'false')
+        write(self.root, 'src/lib.rs', '// changed\n')
+        git(self.root, 'mv', 'changelog.d/1000-existing.md', 'changelog.d/1000-renamed.md')
+        self.commit()
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('CHANGELOG entry required', result.stdout)
+
+    def test_head_ref_selects_change_set(self):
+        write(self.root, 'src/lib.rs', '// changed\n')
+        self.commit('code only')
+        code_only = git(self.root, 'rev-parse', 'HEAD').stdout.strip()
+        write(self.root, 'changelog.d/1252-thing.md', VALID_FRAGMENT)
+        self.commit('fragment added')
+        early = self.check(head=code_only)
+        self.assertNotEqual(early.returncode, 0)
+        late = self.check()
+        self.assertEqual(late.returncode, 0, late.stdout + late.stderr)
 
     # --- stacked PR attribution ---
 
@@ -337,6 +398,21 @@ class PrePushHookTests(unittest.TestCase):
         git(self.root, 'commit', '-qm', 'change')
         result = self.run_hook()
         self.assertNotEqual(result.returncode, 0)
+
+    def test_hook_uses_origin_master_when_present(self):
+        base = git(self.root, 'rev-parse', 'HEAD').stdout.strip()
+        git(self.root, 'update-ref', 'refs/remotes/origin/master', base)
+        write(self.root, 'src/lib.rs', '// changed\n')
+        git(self.root, 'add', '-A')
+        git(self.root, 'commit', '-qm', 'change')
+        result = self.run_hook()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no changelog entry', result.stderr)
+        write(self.root, 'changelog.d/1252-thing.md', VALID_FRAGMENT)
+        git(self.root, 'add', '-A')
+        git(self.root, 'commit', '-qm', 'fragment')
+        result = self.run_hook()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_hook_preserves_formatting_gate(self):
         write(self.root, 'src/lib.rs', '// changed\n')

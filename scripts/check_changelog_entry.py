@@ -11,18 +11,19 @@ renaming a pre-existing fragment never satisfies it on its own, so an
 unrelated code change cannot neutralize the check by touching an old
 fragment. The relevant change set is ``BASE...HEAD`` (default
 ``origin/master...HEAD``). For stacked PRs, fragments contributed by
-unmerged ancestor branches count while they are part of the stack's
-three-dot diff, and attribution re-derives automatically once an ancestor
-merges to master (its fragment then lives in the base and no longer appears
-as added in a child's diff, so the child needs its own entry). The check
-fails closed when the change set cannot be established — missing base ref,
-no common ancestor, unreadable diff, or an added fragment that cannot be
-read from HEAD.
+unmerged ancestor branches count while they are part of the stack, and
+attribution re-derives automatically once an ancestor merges to master (its
+fragment then lives in the base and no longer appears as added in a child's
+diff, so the child needs its own entry). The check fails closed when the
+change set cannot be established — missing base ref, no common ancestor,
+unreadable diff, or an added fragment that cannot be read from the head
+ref.
 
-Fragment syntax is validated with the renderer's contract
-(``scripts/render_changelog.py``): exactly one top-level ``- `` bullet with
-optional indented continuations. Empty, malformed, or ambiguous
-contributions are rejected.
+Newly added fragments are validated even when ``CHANGELOG.md`` is also
+updated: empty, malformed, or ambiguous contributions are rejected rather
+than passing silently. Fragment syntax is validated with the renderer's
+contract (``scripts/render_changelog.py``): exactly one top-level ``- ``
+bullet with optional indented continuations.
 
 Docs-only change sets (top-level ``*.md``, ``doc/**``, ``docs/**``,
 ``.github/**``, ``.agents/**``) remain exempt. Exit status: 0 when
@@ -58,7 +59,11 @@ def diff_entries(base: str, head: str):
     if merge_base.returncode != 0:
         detail = merge_base.stderr.strip() or f'no common ancestor between {base} and {head}'
         die(f'cannot establish the change set: {detail}')
-    result = git('diff', '--name-status', '--find-renames', f'{base}...{head}')
+    # core.quotePath=false keeps non-ASCII paths unquoted so fragment and
+    # docs patterns match them; rename detection is pinned explicitly so the
+    # result does not depend on the caller's diff.renames configuration.
+    result = git('-c', 'core.quotePath=false', 'diff', '--name-status',
+                 '--find-renames', f'{base}...{head}')
     if result.returncode != 0:
         die(f'cannot establish the change set: {result.stderr.strip()}')
     entries = []
@@ -74,11 +79,11 @@ def diff_entries(base: str, head: str):
     return entries
 
 
-def committed_fragment_valid(commit_path: str):
-    """Validate the HEAD-committed content of an added fragment."""
-    result = subprocess.run(['git', 'show', f'HEAD:{commit_path}'], capture_output=True)
+def committed_fragment_valid(commit_path: str, head: str):
+    """Validate the head-committed content of an added fragment."""
+    result = subprocess.run(['git', 'show', f'{head}:{commit_path}'], capture_output=True)
     if result.returncode != 0:
-        return False, f'cannot read committed fragment {commit_path}'
+        return False, f'cannot read committed fragment {commit_path} at {head}'
     try:
         text = result.stdout.decode('utf-8')
     except UnicodeDecodeError:
@@ -107,6 +112,19 @@ def main(argv=None) -> int:
         print('No changes detected -- nothing to check.')
         return 0
 
+    # Validate newly added fragments first: a malformed contribution is
+    # rejected even when CHANGELOG.md is also updated.
+    added_fragments = [path for status, path in entries
+                       if status == 'A' and FRAGMENT_PATTERN.match(path)]
+    if added_fragments:
+        invalid = []
+        for path in added_fragments:
+            ok, reason = committed_fragment_valid(path, args.head)
+            if not ok:
+                invalid.append(reason)
+        if invalid:
+            die('invalid newly added fragment(s): ' + '; '.join(invalid))
+
     paths = [path for _, path in entries]
     if 'CHANGELOG.md' in paths:
         print('CHANGELOG.md was updated.')
@@ -117,16 +135,7 @@ def main(argv=None) -> int:
         print('Docs-only PR -- no CHANGELOG entry required.')
         return 0
 
-    added_fragments = [path for status, path in entries
-                       if status == 'A' and FRAGMENT_PATTERN.match(path)]
     if added_fragments:
-        invalid = []
-        for path in added_fragments:
-            ok, reason = committed_fragment_valid(path)
-            if not ok:
-                invalid.append(reason)
-        if invalid:
-            die('invalid newly added fragment(s): ' + '; '.join(invalid))
         print(f'New changelog fragment(s): {", ".join(added_fragments)}.')
         return 0
 

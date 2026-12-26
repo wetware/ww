@@ -38,7 +38,9 @@ carrying a newly added valid fragment as an alternative to a direct
 migration. Editing, deleting, or renaming an existing fragment never
 satisfies the obligation on its own — only newly added fragments count — so
 an unrelated code change cannot neutralize the check by touching an old
-fragment.
+fragment. A cross-path rename that rewrites most of an old fragment can
+appear as delete + add and is then treated as new; reviewers should treat
+such renames as new contributions.
 
 ## Preview
 
