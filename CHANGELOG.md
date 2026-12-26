@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Add `scripts/render_changelog.py`, a deterministic renderer for
+  `changelog.d/` fragments used by release curation, with regression
+  fixtures and tests. CI fragment acceptance and the contributor guidance
+  remain deferred until the canonical changelog and release procedure are
+  ready
+  ([#1311](https://github.com/wetware/ww/issues/1311)).
 - Run Fast P3 component tests in three matrix shards for direct pull
   requests while keeping one serial cache-producing job on base pushes under
   the existing `fast-p3` identity. Matrix/serial inventories and event
