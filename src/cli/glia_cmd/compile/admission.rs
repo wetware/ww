@@ -1,4 +1,4 @@
-//! Bounded admission diagnostics for a withheld `glia.source` grant.
+//! Bounded admission diagnostics for withheld compiler grants.
 //!
 //! The issuer alone determines an authoritative admission cause. The client
 //! never infers a cause and never inspects installation state outside the
@@ -13,6 +13,30 @@
 use crate::installation::startup::selection::MissingImage;
 use anyhow::anyhow;
 use ww::system_capnp::executor;
+
+/// Installed compilation grants. Development policy issues these separately;
+/// stock owner policy exports neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Grant {
+    Source,
+    Wat,
+}
+
+impl Grant {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Source => "glia.source",
+            Self::Wat => "glia.wat",
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Wat => "WAT",
+        }
+    }
+}
 
 /// Fixed compiler roles selected by the development source policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,32 +115,53 @@ pub(crate) fn issuer_cause(error: &anyhow::Error) -> Option<AdmissionCause> {
 /// authorized but unavailable grant is a broken capability. `Unavailable`
 /// keeps the existing generic denial text unchanged. A bounded issuer cause
 /// is reported without exposing installation inventory.
-pub(crate) fn message(cause: AdmissionCause) -> String {
+pub(crate) fn message_for(grant: Grant, cause: AdmissionCause) -> String {
     match cause {
-        AdmissionCause::Unavailable => "session lacks installed source grant".into(),
+        AdmissionCause::Unavailable => format!("session lacks installed {} grant", grant.label()),
         AdmissionCause::ToolAbsent(role) => format!(
-            "session lacks installed source grant: the installed generation lacks {}",
+            "session lacks installed {} grant: the installed generation lacks {}",
+            grant.label(),
             role.path()
         ),
-        AdmissionCause::PolicyNotConfigured => {
-            "session lacks installed source grant: the active policy does not configure source compilation".into()
-        }
+        AdmissionCause::PolicyNotConfigured => format!(
+            "session lacks installed {} grant: the active policy does not configure {} compilation",
+            grant.label(),
+            grant.label()
+        ),
     }
 }
 
-/// The client-visible denial for a session without a usable `glia.source`
-/// grant (absent capability).
+/// Source-grant compatibility wrapper for existing diagnostics and tests.
+#[cfg(test)]
+pub(crate) fn message(cause: AdmissionCause) -> String {
+    message_for(Grant::Source, cause)
+}
+
+/// The client-visible denial for a session without a usable grant
+/// (absent capability).
+pub(crate) fn denial_for(grant: Grant, cause: AdmissionCause) -> anyhow::Error {
+    anyhow!(message_for(grant, cause))
+}
+
+/// Source-grant compatibility wrapper for existing diagnostics and tests.
+#[cfg(test)]
 pub(crate) fn denial(cause: AdmissionCause) -> anyhow::Error {
-    anyhow!(message(cause))
+    denial_for(Grant::Source, cause)
 }
 
 /// A permanently broken `executor::Client` carrying `cause`. The fork's public
 /// future-client constructor resolves the error to its own broken client, so
 /// no low-level Cap'n Proto RPC machinery is duplicated.
-pub(crate) fn broken_source(cause: AdmissionCause) -> executor::Client {
+pub(crate) fn broken(grant: Grant, cause: AdmissionCause) -> executor::Client {
     capnp_rpc::new_future_client::<executor::Client>(std::future::ready(Err(capnp::Error::failed(
-        message(cause),
+        message_for(grant, cause),
     ))))
+}
+
+/// Source-grant compatibility wrapper for existing tests.
+#[cfg(test)]
+pub(crate) fn broken_source(cause: AdmissionCause) -> executor::Client {
+    broken(Grant::Source, cause)
 }
 
 #[cfg(test)]
@@ -223,6 +268,38 @@ mod tests {
         assert_eq!(
             AdmissionCause::Unavailable.identifier(),
             "cause_unavailable"
+        );
+    }
+
+    #[test]
+    fn wat_grant_diagnostics_are_distinct_and_bounded() {
+        assert_eq!(Grant::Source.name(), "glia.source");
+        assert_eq!(Grant::Wat.name(), "glia.wat");
+        assert_ne!(Grant::Source.name(), Grant::Wat.name());
+        assert_eq!(
+            message_for(Grant::Wat, AdmissionCause::Unavailable),
+            "session lacks installed WAT grant"
+        );
+        assert_eq!(
+            message_for(Grant::Wat, AdmissionCause::PolicyNotConfigured),
+            "session lacks installed WAT grant: the active policy does not configure WAT compilation"
+        );
+        for role in ToolRole::ALL {
+            let text = message_for(Grant::Wat, AdmissionCause::ToolAbsent(role));
+            assert_eq!(
+                text,
+                format!(
+                    "session lacks installed WAT grant: the installed generation lacks {}",
+                    role.path()
+                )
+            );
+            for other in ToolRole::ALL.into_iter().filter(|other| *other != role) {
+                assert!(!text.contains(other.path()), "{text}");
+            }
+        }
+        assert_eq!(
+            denial_for(Grant::Wat, AdmissionCause::Unavailable).to_string(),
+            "session lacks installed WAT grant"
         );
     }
 }

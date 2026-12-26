@@ -34,7 +34,7 @@ pub(super) enum Action {
         #[command(flatten)]
         host: crate::auth_cmd::LocalHost,
         #[command(flatten)]
-        source: input::Source,
+        args: input::CompileArgs,
     },
 }
 
@@ -43,8 +43,12 @@ impl Action {
     pub(super) async fn run(self) -> anyhow::Result<()> {
         match self {
             Self::Shell(host) => shell::run(host).await,
-            Self::Compile { host, source } => {
-                dispatch::source(host, source.into(), compile::source).await
+            Self::Compile { host, args } => {
+                if args.from_wat {
+                    dispatch::wat(host, args, compile::wat).await
+                } else {
+                    dispatch::source(host, args, compile::source).await
+                }
             }
         }
     }
