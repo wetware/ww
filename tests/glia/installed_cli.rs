@@ -31,8 +31,12 @@ const ORIGINAL: &[u8] = b"old\0\xff";
 const DRIVER: &str = "bin/glia/driver.wasm";
 const FRONTEND: &str = "bin/glia/frontend.wasm";
 const ASSEMBLER: &str = "bin/glia/assembler.wasm";
+const SHELL: &str = "bin/glia/shell.wasm";
 const WAT_CORE: &[u8] = include_bytes!("abi/copy-byte.wat");
 const WAT_COMPONENT: &[u8] = include_bytes!("../fixtures/counted-start-component.wat");
+
+#[path = "shim_forwarding.rs"]
+mod shim_forwarding;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Package {
@@ -41,6 +45,7 @@ enum Package {
     MissingDriver,
     MissingFrontend,
     MissingAssembler,
+    Shell,
 }
 
 fn omitted_tool(package: Package) -> Option<&'static str> {
@@ -48,7 +53,7 @@ fn omitted_tool(package: Package) -> Option<&'static str> {
         Package::MissingDriver => Some(DRIVER),
         Package::MissingFrontend => Some(FRONTEND),
         Package::MissingAssembler => Some(ASSEMBLER),
-        Package::Owner | Package::Source => None,
+        Package::Owner | Package::Source | Package::Shell => None,
     }
 }
 
@@ -58,7 +63,8 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
         Package::Source
         | Package::MissingDriver
         | Package::MissingFrontend
-        | Package::MissingAssembler => {
+        | Package::MissingAssembler
+        | Package::Shell => {
             let path = "target/glia/source-policy.wasm";
             let hash = hex::encode(Sha256::digest(fs::read(path)?));
             ensure!(
@@ -68,6 +74,14 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
             path
         }
     };
+    if package == Package::Shell {
+        let path = "target/glia/shell.wasm";
+        let hash = hex::encode(Sha256::digest(fs::read(path)?));
+        ensure!(
+            option_env!("WW_GLIA_SHELL_SHA256") == Some(hash.as_str()),
+            "build the Host with the matching installed shell digest"
+        );
+    }
     let omitted = omitted_tool(package);
     let dir = tempfile::tempdir()?;
     let tree = dir.path().join("tree");
@@ -89,7 +103,7 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
         .context("missing stock FHS")?;
     // Schema-2 FHS sources may already carry boot/auth.wasm; replace our
     // controlled copies instead of appending duplicate paths.
-    for path in ["boot/auth.wasm", DRIVER, FRONTEND, ASSEMBLER] {
+    for path in ["boot/auth.wasm", DRIVER, FRONTEND, ASSEMBLER, SHELL] {
         files.retain(|entry| entry["path"].as_str() != Some(path));
     }
     for (path, source) in [
@@ -102,6 +116,9 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
             continue;
         }
         files.push(json!({"path":path, "source":source}));
+    }
+    if package == Package::Shell {
+        files.push(json!({"path": SHELL, "source": "target/glia/shell.wasm"}));
     }
     files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
     let sources = dir.path().join("sources.json");
