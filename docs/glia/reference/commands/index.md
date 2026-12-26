@@ -12,7 +12,7 @@ A command starts at `main ()` and returns unit. Producing a component, starting 
 | Run a previously built component | `ww run hello.wasm` |
 | Assemble a WebAssembly text file | `ww glia compile --from-wat hello.wat -o hello.wasm` |
 
-These commands use a running Wetware Host. Use the same user identity and Host when comparing two runs. Use the documented `ww glia shell` and `ww glia compile` forms. The `glia` shim is planned and not yet installer-qualified.
+These commands use a running Wetware Host. Use the same user identity and Host when comparing two runs. `ww install` creates the regular executable `~/.ww/bin/glia` forwarder to the absolute installed `ww glia ...` path. The direct `ww glia shell` and `ww glia compile` forms remain equivalent.
 
 ## main
 
@@ -141,4 +141,4 @@ Cancelling a build before the destination is committed preserves the previous ar
 
 R3 uses an authenticated toolchain and a matching library inventory. Command launch is mediated by the selected Host’s policy. A component carries its compiled library code. The receiving Host still needs a compatible runtime and the caller needs an execution grant.
 
-The browser notebook supplies finite input, captures output and evaluates a subset. It never invokes the installed compiler or consults the Host’s policy. The `glia` shim is planned and not yet installer-qualified; use the documented `ww glia ...` command form.
+The browser notebook supplies finite input, captures output and evaluates a subset. It never invokes the installed compiler or consults the Host’s policy. `ww install` ships the regular executable `~/.ww/bin/glia` forwarder; direct `ww glia ...` invocations remain supported.

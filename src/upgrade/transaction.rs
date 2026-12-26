@@ -492,6 +492,7 @@ impl UpgradeCoordinator {
     ) -> Result<Outcome> {
         check_deadline(end)?;
         self._lock.reject_pending()?;
+        crate::installation_state::ensure_glia_shim(self._lock.home(), false)?;
         let request = select()?;
         let result = self.start_native(
             service,
@@ -511,6 +512,7 @@ impl UpgradeCoordinator {
     ) -> Result<Outcome> {
         check_deadline(end)?;
         self._lock.reject_pending()?;
+        crate::installation_state::ensure_glia_shim(self._lock.home(), false)?;
         let candidate = request.candidate.generation();
         let (current, local) = self.signed_baseline()?;
         ensure!(
@@ -548,6 +550,7 @@ impl UpgradeCoordinator {
     ) -> Result<Outcome> {
         check_deadline(end)?;
         self._lock.reject_pending()?;
+        crate::installation_state::ensure_glia_shim(self._lock.home(), false)?;
         let installed = self.current_generation()?;
         let retention = self.retention()?;
         let previous = retention
@@ -591,6 +594,7 @@ impl UpgradeCoordinator {
     ) -> Result<Outcome> {
         check_deadline(end)?;
         self._lock.reject_pending()?;
+        crate::installation_state::ensure_glia_shim(self._lock.home(), false)?;
         let retained_before =
             storage::read_private_record(&self.paths.retained)?.context("retention missing")?;
         let retained = Retention::decode(&retained_before)?;
@@ -620,6 +624,7 @@ impl UpgradeCoordinator {
             .as_ref()
             .map_or(&generation.artifact, |local| &local.artifact);
         if before.artifact() == artifact {
+            crate::installation_state::ensure_glia_shim(self._lock.home(), true)?;
             return Ok(Outcome::AlreadyInstalled);
         }
         let snapshot = service.snapshot(end)?;
@@ -791,6 +796,7 @@ impl UpgradeCoordinator {
     fn finish_native(&self) -> Result<()> {
         // Preserve retained files and signed proofs, including repair evidence.
         self.remove_working_files()?;
+        crate::installation_state::ensure_glia_shim(self._lock.home(), true)?;
         storage::remove(&self.paths.journal)
     }
     fn rollback_failed_upgrade(
@@ -917,7 +923,9 @@ impl UpgradeCoordinator {
     ) -> Result<Outcome> {
         check_deadline(end)?;
         self._lock.reject_pending_image()?;
+        crate::installation_state::ensure_glia_shim(self._lock.home(), false)?;
         let Some(bytes) = storage::read_private_record(&self.paths.journal)? else {
+            crate::installation_state::ensure_glia_shim(self._lock.home(), true)?;
             return Ok(Outcome::NoPendingTransaction);
         };
         let header: serde_json::Value = serde_json::from_slice(&bytes)
@@ -1138,6 +1146,7 @@ impl UpgradeCoordinator {
     ) -> Result<RepairOutcome> {
         check_deadline(end)?;
         self._lock.reject_pending_image()?;
+        crate::installation_state::ensure_glia_shim(self._lock.home(), false)?;
         // Resume only this exact authenticated repair if a prior attempt reached
         // its journal. A different selection must first finish that repair.
         match read_record(&self.paths) {
@@ -1331,6 +1340,7 @@ impl UpgradeCoordinator {
             &self.paths.store.join(&j.archive).join("manifest.json"),
             &serde_json::to_vec(j)?,
         )?;
+        crate::installation_state::ensure_glia_shim(self._lock.home(), true)?;
         storage::remove(&self.paths.journal)
     }
 }
@@ -1344,6 +1354,7 @@ impl UpgradeCoordinator {
     ) -> Result<Outcome> {
         check_deadline(deadline)?;
         self._lock.reject_pending_image()?;
+        crate::installation_state::ensure_glia_shim(self._lock.home(), false)?;
         self.validate_recovery_executable(generation)?;
         let bytes =
             storage::read_private_record(&self.paths.journal)?.context("journal missing")?;
@@ -1388,6 +1399,7 @@ impl UpgradeCoordinator {
                 "committed legacy retention changed"
             );
             self.remove_working_files()?;
+            crate::installation_state::ensure_glia_shim(self._lock.home(), true)?;
             storage::remove(&self.paths.journal)?;
             return Ok(Outcome::Recovered {
                 artifact: journal.candidate.artifact,

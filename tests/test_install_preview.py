@@ -47,6 +47,7 @@ if test -x "$HOME/.ww/bin/ww"; then
     "$HOME/.ww/bin/ww" --version || exit 79
     test -s "$HOME/.ww/fhs/bin/welcome.wasm" || exit 80
     test -s "$HOME/.ww/fhs/boot/auth.wasm" || exit 81
+    test -x "$HOME/.ww/bin/glia" || exit 82
 fi
 exit "$rc"
 '''

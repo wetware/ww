@@ -257,6 +257,11 @@ esac
             installed = self.home / '.ww/bin/ww'
             self.assertFalse(installed.is_symlink())
             self.assertEqual(digest(installed), digest(BINARY))
+            shim = self.home / '.ww/bin/glia'
+            self.assertTrue(shim.is_file())
+            self.assertFalse(shim.is_symlink())
+            self.assertEqual(shim.stat().st_mode & 0o777, 0o755)
+            self.assertIn(str(installed).encode(), shim.read_bytes())
             for name in self.artifact_cids:
                 if name.startswith('fhs/'):
                     self.assertEqual((self.home / '.ww' / name).read_bytes(),

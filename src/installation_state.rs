@@ -4,10 +4,161 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+/// Installer-owned Glia forwarder, placed beside the installed Host.
+pub const GLIA_SHIM: &str = "bin/glia";
+const GLIA_SHIM_LIMIT: u64 = 64 * 1024;
+const GLIA_DIAGNOSTIC_PATH_LIMIT: usize = 512;
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn shell_text(value: &str) -> String {
+    let mut result = String::new();
+    let limit = GLIA_DIAGNOSTIC_PATH_LIMIT.saturating_sub(3);
+    for character in value.chars() {
+        let rendered = match character {
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            character if character.is_control() => format!("\\u{{{:x}}}", character as u32),
+            character => character.to_string(),
+        };
+        if result.len() + rendered.len() > limit {
+            result.push_str("...");
+            break;
+        }
+        result.push_str(&rendered);
+    }
+    result
+}
+
+/// Generate the regular executable forwarder from the installed Host path.
+/// The path is embedded as an absolute literal; no PATH lookup is consulted.
+pub fn glia_shim_bytes(home: &Path) -> Result<Vec<u8>> {
+    let root = home.join(".ww");
+    ensure!(
+        home.is_absolute() && root.is_absolute(),
+        "installation HOME must be absolute"
+    );
+    let ww = root
+        .join("bin/ww")
+        .to_str()
+        .context("installed Host path is not UTF-8")?
+        .to_owned();
+    let message = format!(
+        "glia: installed ww is missing or not executable: {}",
+        shell_text(&ww)
+    );
+    Ok(format!(
+        "#!/bin/sh\n\
+# Installer-owned forwarder to the installed Wetware CLI.\n\
+ww={}\n\
+if [ ! -f \"$ww\" ] || [ ! -x \"$ww\" ]; then\n\
+    printf '%s\\n' {} >&2\n\
+    exit 127\n\
+fi\n\
+exec \"$ww\" glia \"$@\"\n",
+        shell_quote(&ww),
+        shell_quote(&message)
+    )
+    .into_bytes())
+}
+
+fn read_glia_shim(path: &Path) -> Result<Option<Vec<u8>>> {
+    if !crate::upgrade::storage::exists(path)? {
+        return Ok(None);
+    }
+    let file = crate::upgrade::storage::open_read(path)?;
+    ensure!(
+        file.metadata()?.len() <= GLIA_SHIM_LIMIT,
+        "oversized installation file {}",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    file.take(GLIA_SHIM_LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= GLIA_SHIM_LIMIT,
+        "oversized installation file"
+    );
+    Ok(Some(bytes))
+}
+
+fn shim_incompatible(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "unrecognized or altered installation file {}; preserve it and restore the recorded artifact before retrying",
+        path.display()
+    )
+}
+
+pub fn shim_requires_write(path: &Path, expected: &[u8]) -> Result<bool> {
+    match read_glia_shim(path)? {
+        None => Ok(true),
+        Some(bytes) => {
+            ensure!(bytes == expected, "{}", shim_incompatible(path));
+            Ok(std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777 != 0o755)
+        }
+    }
+}
+
+pub fn shim_present(path: &Path, expected: &[u8]) -> Result<bool> {
+    match read_glia_shim(path)? {
+        None => Ok(false),
+        Some(bytes) => {
+            ensure!(bytes == expected, "{}", shim_incompatible(path));
+            Ok(true)
+        }
+    }
+}
+
+pub fn write_glia_shim(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("installation file parent")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    crate::upgrade::storage::directory(parent)?;
+    if crate::upgrade::storage::exists(path)? {
+        crate::upgrade::storage::open_read(path)?;
+    }
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    file.as_file().sync_all()?;
+    std::fs::rename(file.path(), path).with_context(|| format!("replace {}", path.display()))?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+/// Validate parent safety, then repair a missing or non-executable shim when
+/// `write` is true. Unrelated, symlinked, hardlinked or altered content fails
+/// closed before any mutation.
+pub fn ensure_glia_shim(home: &Path, write: bool) -> Result<bool> {
+    ensure!(home.is_absolute(), "installation HOME must be absolute");
+    let path = home.join(".ww").join(GLIA_SHIM);
+    let mut parent = path.parent();
+    while let Some(component) = parent {
+        if crate::upgrade::storage::exists(component)? {
+            crate::upgrade::storage::directory(component)?;
+        }
+        if component == home {
+            break;
+        }
+        parent = component.parent();
+    }
+    let expected = glia_shim_bytes(home)?;
+    let changed = shim_requires_write(&path, &expected)?;
+    if changed && write {
+        write_glia_shim(&path, &expected)?;
+    }
+    Ok(changed)
+}
 
 /// Exclusive installation mutation guard.
 pub struct MutationLock {
