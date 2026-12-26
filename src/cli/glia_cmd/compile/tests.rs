@@ -259,7 +259,7 @@ async fn installed_source_terminal() -> Result<()> {
                         q
                     };
                     let mut wrong = launch();
-                    wrong.get().get_args()?.set(1, "core");
+                    wrong.get().get_args()?.set(1, "wat");
                     assert!(wrong.send().promise.await.is_err());
                     // Hold stdin open. Cleanup must not require input or a free slot.
                     let stalled = launch().send().promise.await?.get()?.get_process()?;
@@ -340,7 +340,7 @@ async fn installed_owner_grant() -> Result<()> {
                 request
             };
             let mut wrong = spawn();
-            wrong.get().get_args()?.set(1, "core");
+            wrong.get().get_args()?.set(1, "wat");
             assert!(wrong.send().promise.await.is_err());
             let blocked = spawn().send().promise.await?.get()?.get_process()?;
             assert!(spawn().send().promise.await.is_err());

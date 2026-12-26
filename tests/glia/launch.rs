@@ -169,8 +169,9 @@ impl BuildHandle<'_> {
             (DriverProfile::Probe, Mode::CoreWat) => ("driver", "delegated-core"),
             (DriverProfile::Probe, Mode::ComponentWat) => ("driver", "delegated-component"),
             (DriverProfile::Command, Mode::Source) => ("command-driver", "source"),
-            (DriverProfile::Command, Mode::CoreWat) => ("command-driver", "core"),
-            (DriverProfile::Command, Mode::ComponentWat) => ("command-driver", "component"),
+            (DriverProfile::Command, Mode::CoreWat | Mode::ComponentWat) => {
+                ("command-driver", "wat")
+            }
         };
         args.set(0, program);
         args.set(1, mode);

@@ -14,15 +14,71 @@ pub fn build_command(input: &[u8]) -> Result<Vec<u8>, String> {
     if input.len() > STAGE_LIMIT {
         return Err(format!("core WAT exceeds {STAGE_LIMIT} bytes"));
     }
-    build(input).map_err(|mut message| {
-        // Parser diagnostics and item names can contain source text.
-        message.truncate(message.floor_char_boundary(DIAGNOSTIC_LIMIT));
-        message
-    })
+    build(text(input)?).map_err(bounded)
 }
 
-fn build(input: &[u8]) -> Result<Vec<u8>, String> {
-    let source = std::str::from_utf8(input).map_err(|e| e.to_string())?;
+/// Prepare an opaque --from-wat request for one assembler invocation.
+/// Component text retains its original buffer, including comments and spans.
+pub fn prepare_wat(input: Vec<u8>) -> Result<Vec<u8>, String> {
+    if input.len() > STAGE_LIMIT {
+        return Err(format!("WAT exceeds {STAGE_LIMIT} bytes"));
+    }
+    let source = text(&input)?;
+    if component_header(source).map_err(|e| bounded(e.to_string()))? {
+        Ok(input)
+    } else {
+        build(source).map_err(bounded)
+    }
+}
+
+fn text(input: &[u8]) -> Result<&str, String> {
+    std::str::from_utf8(input).map_err(|e| e.to_string())
+}
+
+fn bounded(mut message: String) -> String {
+    // Parser diagnostics and item names can contain source text.
+    message.truncate(message.floor_char_boundary(DIAGNOSTIC_LIMIT));
+    message
+}
+
+// Match the first two significant tokens only. The lexer handles strings,
+// nested comments and annotation names. Skip annotation groups iteratively
+// so deep annotation payloads require no recursion or token collection.
+fn component_header(source: &str) -> Result<bool, wast::Error> {
+    use wast::lexer::{Lexer, TokenKind::*};
+    let lexer = Lexer::new(source);
+    let mut tokens = lexer.iter(0);
+    let mut open = false;
+    while let Some(token) = tokens.next() {
+        let token = token?;
+        match token.kind {
+            Whitespace | LineComment | BlockComment => continue,
+            LParen if lexer.annotation(token.offset + 1)?.is_some() => {
+                let mut depth = 1usize;
+                for child in tokens.by_ref() {
+                    match child?.kind {
+                        LParen => depth += 1,
+                        RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // An unfinished annotation falls through to the parser
+                // for its normal source diagnostic.
+            }
+            LParen if !open => open = true,
+            Keyword if open => return Ok(token.keyword(source) == "component"),
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+fn build(source: &str) -> Result<Vec<u8>, String> {
     let buffer = ParseBuffer::new(source).map_err(|e| e.to_string())?;
     let Wat::Module(mut module) = parser::parse(&buffer).map_err(|e| e.to_string())? else {
         return Err("expected core module WAT".into());
@@ -226,4 +282,41 @@ fn check_abi(bytes: &[u8]) -> Result<Io, String> {
         stdin,
         stdout,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_lookahead_is_iterative_and_preserves_input() {
+        let n = 32_768;
+        let prefix = format!(
+            "(@ignored {} \"(;\" {}) ;; (module)\n",
+            "(".repeat(n),
+            ")".repeat(n)
+        );
+        let input = format!("{prefix}( (; nested (; ) ;) ;) component)").into_bytes();
+        let ptr = input.as_ptr();
+        let expected = input.clone();
+        let forwarded = prepare_wat(input).unwrap();
+        assert_eq!(forwarded.as_ptr(), ptr);
+        assert_eq!(forwarded, expected);
+        // Text supplied by the frontend must still pass the core ABI checks.
+        assert!(build_command(&forwarded).is_err());
+    }
+
+    #[test]
+    fn limits_apply_before_forwarding_and_to_lexer_errors() {
+        let mut input = b"(component)".to_vec();
+        input.resize(STAGE_LIMIT, b' ');
+        let mut input = prepare_wat(input).unwrap();
+        input.push(b' ');
+        assert!(prepare_wat(input).unwrap_err().contains("exceeds"));
+
+        let malformed = format!("(; {}", "é".repeat(DIAGNOSTIC_LIMIT));
+        let message = prepare_wat(malformed.into_bytes()).unwrap_err();
+        assert!(message.contains("unterminated block comment"));
+        assert!(message.len() <= DIAGNOSTIC_LIMIT);
+    }
 }
