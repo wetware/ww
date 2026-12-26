@@ -441,6 +441,12 @@ exit 0
     def automatic_descriptor(self, channel, sizes=None, inventory=None):
         # Encode the small DAG-CBOR fixture and serve the same value as DAG-JSON
         # through the offline Kubo stub. The shell checks the signed CID first.
+        if inventory is not None:
+            auth = self.release / 'fhs/boot/auth.wasm'
+            if not auth.exists():
+                auth.parent.mkdir(parents=True, exist_ok=True)
+                auth.write_bytes(b'fixture authorization policy')
+
         def artifact(path):
             data = (self.release / path).read_bytes()
             size = (sizes or {}).get(path, len(data))
@@ -550,7 +556,8 @@ exit 0
         extra.parent.mkdir()
         extra.write_bytes(b'additional signed payload')
         installer = self.automatic_fixture(inventory=[
-            'fhs/bin/status.wasm', 'fhs/boot/kernel.wasm', 'fhs/share/example.txt'])
+            'fhs/bin/status.wasm', 'fhs/boot/auth.wasm',
+            'fhs/boot/kernel.wasm', 'fhs/share/example.txt'])
         # A missing pin must never select the legacy verifier.
         installer.write_text(re.sub(r'^INVENTORY_VERIFIER_CID=.*$', 'INVENTORY_VERIFIER_CID=',
                                     installer.read_text(), flags=re.MULTILINE))
@@ -574,7 +581,8 @@ exit 0
                 self.assertIn(f'cat /ipfs/{self.release_cid}/fhs/share/example.txt ', self.transport.read_text())
 
     def test_inventory_rejects_duplicate_missing_and_unlisted_files(self):
-        files = ['fhs/bin/status.wasm', 'fhs/boot/kernel.wasm']
+        files = ['fhs/bin/status.wasm', 'fhs/boot/auth.wasm',
+                 'fhs/boot/kernel.wasm']
         for paths, message in [(files[:1] * 2, 'incomplete FHS inventory'),
                                ([files[0], *files], 'Invalid authenticated artifact size'),
                                (files[::-1], 'Unsorted')]:
@@ -587,7 +595,8 @@ exit 0
         self.assertFalse(self.verifier_calls.exists())
 
     def test_inventory_rejects_unsafe_paths_and_sizes_before_download(self):
-        files = ['fhs/bin/status.wasm', 'fhs/boot/kernel.wasm']
+        files = ['fhs/bin/status.wasm', 'fhs/boot/auth.wasm',
+                 'fhs/boot/kernel.wasm']
         for name in ['fhs/bin/.hidden', 'fhs/bin/alias.', 'fhs/bin/Uppercase', 'fhs/bin/' + 'a' * 248]:
             with self.subTest(path=name):
                 path = self.release / name

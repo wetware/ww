@@ -1,144 +1,100 @@
-# Your first few minutes
+# Your first link
 
-*Glia parses your edits. A local teaching evaluator runs them with simulated services. It doesn’t check types or effects statically.*
+A link on a home page says `/about`. You can probably guess where it goes. Let’s teach the shell to print the full address.
 
-## 1. Three copies
+## 1. Try an expression
 
-The recording takes 64 MiB. You want one copy on each of three peers. How much space will they use altogether?
+Open [Wetware’s interactive shell](/docs/reference/shell/) from your terminal.
 
-```glia example=1 mode=p scenario=normal input=
-64 * 3
+```sh
+ww glia shell
 ```
 
-*Expected value 192*
+Type the following expression, including the quotes.
 
-That's 192 MiB. Now imagine a friend asks about a second recording. You could change the 64. But what you'd really like to keep is the rule.
-
-```glia example=2 mode=f scenario=normal input=
-let storage size = size * 3
-let answer = storage 64
+```
+"/about"
 ```
 
-*Expected value 192*
+The shell gives you back the string `"/about"`. Give it a name.
 
-Read the first line from left to right. The function is called `storage`. It takes one argument, `size`. Its answer is the expression on the right of the equals sign. In Python or JavaScript you might write `storage(64)`. In Glia a space does the job.
-
-The second line gives the result a name. There's nothing special about `answer`. Change it to `spaceNeeded`. The number stays the same.
-
-**Try it.** Replace 64 with 20. Then change the rule to keep two copies. You should see 60, then 40. Glia knows about the numbers. We chose to count in MiB.
-
-In the [guided shell](https://glia.wetware.run/play/), run the definition once and then enter `storage 20` on its own. The shell remembers successful definitions between phrases. In this book each panel includes its own setup so you can jump straight to any lesson.
-
-## 2. Give the parts names
-
-We also need an 8 MiB index to tell us where the recordings are. We'll keep one index for the whole collection.
-
-```glia example=3 mode=f scenario=normal input=
-let size = 64
-let copies = 3
-let index = 8
-let total = size * copies + index
+```
+let path = "/about"
 ```
 
-*Expected value 200*
+Now put that name inside a longer string.
 
-Now put parentheses around `size + index` and multiply that sum by `copies`. The result is 216. You just bought two extra indexes.
-
-Sometimes an intermediate value is useful only while you're answering one question.
-
-```glia example=4 mode=f scenario=normal input=
-let budget size =
-  let subtotal = size * 3 in
-  subtotal + 8
-
-let answer = budget 64
+```
+f"https://field.example{path}"
 ```
 
-*Expected value 200*
+You should see `"https://field.example/about"`. The `f` asks Glia to fill in the braces. Remove it and try again. The braces and the word `path` are now part of the address.
 
-The word `in` marks the expression that can use `subtotal`. Outside `budget` that name has no meaning. Replace the last line with `let answer = subtotal` to see what happens.
+We’ll use `field.example` on paper throughout the course. All the pages we need will fit inside our program. There’s no site to set up or contact.
 
-A binding holds the result of evaluating its right-hand side once. Referring to it again gives you that value. This will matter when the right-hand side reads from a stream or starts a process.
+## 2. Name the operation
 
-**A limit worth seeing.** These numbers are signed 32-bit integers. Run the expression below, then subtract 1 from the result. Ordinary arithmetic wraps. For a real file size you'll need bounds checks or a suitable wider representation.
+Try another page. Rather than edit the address every time, give the changing part a name of its own.
 
-```glia example=5 mode=p scenario=normal input=
-2147483647 + 1
+```
+let address path = f"https://field.example{path}"
 ```
 
-*Expected value -2147483648*
-
-## 3. Teach the shell a new trick
-
-Suppose we want different copy counts for different recordings. Make the copy count another argument.
-
-```glia example=6 mode=f scenario=normal input=
-let space copies size = copies * size
-let answer = space 3 64
+```
+address "/docs"
 ```
 
-*Expected value 192*
+Expected `"https://field.example/docs"`. The space after `address` is a function call. In Python you’d write `address("/docs")`.
 
-Glia can infer the type of `space` from the multiplication. Read `i32 → i32 → i32` one arrow at a time. Give it an integer and you get a function. Give that function an integer and you get an integer.
+What happens if you now enter `address path`? You get the original About address. The parameter called `path` belongs to the function. Calling it with `"/docs"` left the outer binding alone.
 
-What would you get if you stopped after the 3?
+Glia infers the types as you go. When the input needs a particular type, you can say so explicitly. Submit these two lines together.
 
-```glia example=7 mode=f scenario=normal input=
-let space copies size = copies * size
-let triple = space 3
+```
+page : string -> string
+let page path = address path
 ```
 
-*Expected value function*
+Read the arrow as “takes a string and returns a string.” Try `page 7`. The shell should reject the number. Now run `page "/"`. The last successful definition is still there.
 
-Keep the new function. It already knows the copy count. This is called **partial application**.
+Our function assumes a path beginning with a single slash. Try `address "about"` to see the problem. Keep that example handy. It will earn us a real URL resolver in [Read a web page](/docs/tutorials/web/).
 
-```glia example=8 mode=f scenario=normal input=
-let space copies size = copies * size
-let triple = space 3
-let double = space 2
+## 3. Save a program
 
-let total = double 64 + triple 20
+Save the following in **hello.glia**. The first line is the definition you just used.
+
+```
+let address path = f"https://field.example{path}"
+
+let main () =
+  address "/about" | IO::println stdout
 ```
 
-*Expected value 188*
+The command receives `stdout` as its output capability. Read `|` as “then.” First build the address, then print it. `main` is the function Wetware calls when you run this file. The empty parentheses stand for a value called *unit*. There’s no path argument for the caller to supply.
 
-Function calls bind more tightly than arithmetic. Read that last line as `(double 64) + (triple 20)`.
+Back in your ordinary terminal, run the file.
 
-**Your turn.** Add a 10 MiB clip that needs four copies. Try it without defining a new function. You should get 228.
-
-## 4. A mistake worth making
-
-Here are three broken programs. Each needs a different repair. Run each before you edit it.
-
-```glia example=9 mode=syntax scenario=normal input=
-let storage size = size * 3
-let total = storage (20
+```sh
+ww run hello.glia
 ```
 
-*Syntax error expected*
-
-The parser reached the end while it was waiting for a closing parenthesis. Either add the closing parenthesis or remove the opening one. Parentheses are optional around that single number.
-
-```glia example=10 mode=error scenario=normal input=
-let storage size = size * 3
-let total = storag 20
+```
+https://field.example/about
 ```
 
-*Notebook stops here · Unknown name*
+Change `"/about"` to `"/docs"` and run it again. The shell showed you a string with quotes. Your command writes its contents followed by a newline. Another program can read that line.
 
-This one has a perfectly good shape. The problem is the name. Restore the missing `e`.
+## 4. A first experiment
 
-```glia example=11 mode=error scenario=normal input=
-let storage size = size * 3
-let total = storage storage
+Your home page has five links. You expect two of them to be repeats. How many different pages will you visit next?
+
+```glia example=501 mode=f scenario=normal input=
+let destinations links repeats = links - repeats
+let answer = destinations 5 2
 ```
 
-*Notebook stops here · Expected an integer*
+*Expected value 3*
 
-Both names exist. The second `storage` stands for a function. Multiplication expects an integer. Replace that second name with 20.
+Change the second argument to 5. Glia accepts the calculation, but can a nonempty page have five links and no destinations if every link is valid? We’ve asked the caller for a number we could work out ourselves.
 
-A useful habit when reading a diagnostic is to put a finger on the expression in question. Ask what value belongs there, then what the expression actually supplies. In this notebook the first message comes from the real parser. The other two come from the teaching evaluator. A static checker can catch the type mismatch before evaluation.
-
-**Check yourself.** Change the last argument to `(storage 20)`. Predict the result. The inner call already paid for three copies. The outer one triples that bill again.
-
-[Next · From the shell to a command →](/docs/tutorials/commands/)
+[Next · Count the links →](/docs/tutorials/links/)

@@ -10,7 +10,9 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use fhs::{validate_paths, KERNEL_PATH, MAX_FILES, MAX_FILE_SIZE, MAX_TOTAL_SIZE, STATUS_PATH};
+pub use fhs::{
+    validate_paths, AUTH_PATH, KERNEL_PATH, MAX_FILES, MAX_FILE_SIZE, MAX_TOTAL_SIZE, STATUS_PATH,
+};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

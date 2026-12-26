@@ -3,6 +3,7 @@
   "files": [
     {"path": "bin/status.wasm", "build": "status", "source": "std/status/bin/status.wasm"},
     {"path": "bin/welcome.wasm", "build": "p3-welcome", "source": "examples/welcome/bin/welcome.wasm"},
+    {"path": "boot/auth.wasm", "build": "owner-policy", "source": "target/owner-policy.wasm"},
     {"path": "boot/kernel.wasm", "build": "kernel", "source": "std/kernel/bin/main.wasm"}
   ]
 }

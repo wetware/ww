@@ -20,12 +20,33 @@ struct Receiver {
     sink: Option<candidate_sink::Client>,
 }
 
-async fn nominate(sink: &candidate_sink::Client, peer: &[u8], ip: u32, port: u16) -> bool {
+pub(super) async fn nominate(
+    sink: &candidate_sink::Client,
+    peer: &[u8],
+    ip: u32,
+    port: u16,
+) -> bool {
+    nominate_with(sink, peer, ip, port, None).await
+}
+
+async fn nominate_with(
+    sink: &candidate_sink::Client,
+    peer: &[u8],
+    ip: u32,
+    port: u16,
+    transport: Option<system::discovery_capnp::Transport>,
+) -> bool {
     let mut request = sink.submit_request();
-    request.get().set_peer_id(peer);
-    let mut destination = request.get().init_destination();
-    destination.set_ipv4(ip);
-    destination.set_port(port);
+    {
+        let mut proposal = request.get();
+        proposal.set_peer_id(peer);
+        if let Some(transport) = transport {
+            proposal.set_transport(transport);
+        }
+        let mut destination = proposal.init_destination();
+        destination.set_ipv4(ip);
+        destination.set_port(port);
+    }
     request.send().promise.await.is_ok()
 }
 
@@ -95,11 +116,12 @@ pub(super) async fn run(membrane: Membrane) -> capnp::Result<()> {
         let mut peer = [2; 34];
         peer[..2].copy_from_slice(&[0x12, 32]);
         assert!(
-            nominate(
+            nominate_with(
                 &sink.unwrap(),
                 &peer,
                 u32::from_be_bytes([192, 0, 2, 77]),
-                43145
+                43145,
+                Some(system::discovery_capnp::Transport::QuicV1),
             )
             .await
         );
