@@ -1,5 +1,5 @@
 //! Only a completed, supervised execution can populate the output stream.
-use super::super::{program::Receipt, transfer, SOURCE_LIMIT};
+use super::super::{program::Receipt, transfer, Mode};
 use super::*;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 struct Input {
     data: RefCell<Vec<u8>>,
     close: RefCell<Option<oneshot::Sender<Vec<u8>>>>,
+    limit: usize,
 }
 impl byte_stream::Server for Input {
     async fn write(
@@ -21,7 +22,7 @@ impl byte_stream::Server for Input {
             .borrow()
             .as_ref()
             .is_none_or(oneshot::Sender::is_closed)
-            || data.len() > SOURCE_LIMIT - bytes.len()
+            || data.len() > self.limit.saturating_sub(bytes.len())
         {
             self.close.take();
             return Err(denied());
@@ -93,9 +94,11 @@ pub(super) fn project(
     receipt: Receipt,
 ) -> process::Client {
     let (submit, input) = oneshot::channel();
+    let limit = scope.0.tools.mode.input_limit();
     let stdin = capnp_rpc::new_client(Input {
         data: Default::default(),
         close: RefCell::new(Some(submit)),
+        limit,
     });
     let (publish, stdout) = Output::channel();
     let (diagnose, stderr) = Output::channel();
@@ -117,11 +120,16 @@ pub(super) fn project(
             build.close();
             let exits = build.cleanup().await?;
             ensure!(
-                code == 0 && exits == [0, 0, 0],
+                code == 0
+                    && exits.len() == build.tools.mode.roles()
+                    && exits.iter().all(|code| *code == 0),
                 "incomplete or failed pipeline"
             );
             ensure!(
-                build.transfers.iter().all(Transfer::complete),
+                match build.tools.mode {
+                    Mode::Source => build.transfers.iter().all(Transfer::complete),
+                    Mode::Wat => build.transfers[1].complete(),
+                },
                 "stage transfer incomplete"
             );
             let validated = build.validated.take();
