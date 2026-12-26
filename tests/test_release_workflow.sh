@@ -681,6 +681,7 @@ expected_rust_caches = {
                    '          crates/wagi-guest -> target\n'
                    '          std/kernel -> target\n'
                    '          std/status -> target\n'
+                   '          std/discovery -> target\n'
                    f'        save-if: {cache_policy}\n',
     'fast-rust': f'      with:\n        key: fast-rust\n        save-if: {cache_policy}\n',
     'fast-p3': f'      with:\n        key: fast-p3\n        save-if: {cache_policy}\n',
@@ -733,8 +734,8 @@ require(not re.search(r'^      (if|continue-on-error|working-directory):', clean
         'stdlib invalidation must run from the repository root and fail the job, including on release dispatch')
 require(run_block(clean_step).splitlines() == [
     f'cargo clean --locked -p system --manifest-path std/{package}/Cargo.toml'
-    for package in ('kernel', 'status')
-], 'stdlib invalidation must only clean system in both standalone targets')
+    for package in ('kernel', 'status', 'discovery')
+], 'stdlib invalidation must only clean system in all standalone targets')
 require(test_step.startswith('name: Run standalone standard-library tests\n'), 'stdlib tests must follow invalidation')
 
 verify_needs(fast_jobs, 'fast-p3', 'lockfiles')
@@ -971,7 +972,7 @@ for job, expected in {
 # These Host tests can skip or build a substitute when a fixture is absent.
 # Full qualification must check the downloaded inputs before starting Cargo.
 host = jobs['test-host']
-fixtures = ['std/kernel/bin/main.wasm', 'std/status/bin/status.wasm',
+fixtures = ['std/kernel/bin/main.wasm', 'std/status/bin/status.wasm', 'std/discovery/bin/discovery.wasm',
             'target/fhs-inventory.json', 'target/fhs/boot/kernel.wasm', 'target/fhs/boot/auth.wasm', 'target/fhs/bin/status.wasm', 'target/fhs/bin/welcome.wasm', 'target/owner-policy.wasm']
 fixtures += [f'examples/{name}/bin/{name}.wasm'
              for name in ('counter', 'discovery', 'echo', 'oracle', 'snap-hello-rs', 'welcome')]

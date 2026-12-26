@@ -34,7 +34,9 @@ with an `InterfaceView`, a fixed group, Datagram limits and a native sink
 factory. No stock caller enables this path. Use the same epoch channel for
 the manager and view. Supply a view with space for all admitted owners.
 Keep the view across observer restarts in that epoch. Delegate its client
-through PID0 to one discovery Cell per Host.
+through PID0 to one discovery Cell per Host. Stock PID0 launches
+`/boot/discovery.wasm` only when that operator-selected component exists;
+stock installations do not include it.
 
 The Host supplies a sink scoped to the selected generation. The factory
 must return promptly. The sink owns candidate admission policy and budgets.
