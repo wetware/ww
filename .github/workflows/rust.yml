@@ -125,6 +125,7 @@ jobs:
         path: |
           std/kernel/bin/main.wasm
           std/status/bin/status.wasm
+          target/owner-policy.wasm
           target/fhs/
           target/fhs-inventory.json
           target/run-command.wasm
@@ -209,11 +210,14 @@ jobs:
         test -s examples/snap-hello-rs/bin/snap-hello-rs.wasm
         test -s target/fhs-inventory.json
         test -s target/fhs/boot/kernel.wasm
+        test -s target/fhs/boot/auth.wasm
+        test -s target/owner-policy.wasm
         test -s target/fhs/bin/status.wasm
         test -s target/fhs/bin/welcome.wasm
         test -s target/routing-key-probe/wasm32-wasip3/release/routing_key_probe.wasm
         test -s examples/echo/bin/echo.wasm
         test -s examples/discovery/bin/discovery.wasm
+        test -s examples/dictionary/bin/dictionary.wasm
         test -s target/native-p3-fixture/wasm32-wasip3/release/native_p3_fixture.wasm
         test -s target/native-p3-fixture/kernel/wasm32-wasip3/release/native_p3_fixture.wasm
         test -s target/authority-probe/wasm32-wasip3/release/authority_probe.wasm
@@ -237,6 +241,19 @@ jobs:
 
     - name: Run command Cells on the stock Host with disposable Kubo
       run: python3 tests/test_cli_run.py --prebuilt
+
+    - name: Verify published image retrieval through Atom and offline Kubo
+      env:
+        WW_TEST_REQUIRE_KUBO: "1"
+        WW_CWASM_DIR: ${{ runner.temp }}/ww-cwasm
+      shell: bash
+      run: |
+        set -euo pipefail
+        case_name=materialize::materialized_image_is_retrievable_through_atom
+        log="$RUNNER_TEMP/materialized-image-atom.log"
+        cargo test --locked -p ww --test image_check -- --ignored --exact "$case_name" \
+          --format pretty --color never | tee "$log"
+        grep -Fxq "test $case_name ... ok" "$log"
 
     - name: Report resources after Host tests
       if: ${{ always() }}

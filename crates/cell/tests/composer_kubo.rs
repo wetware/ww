@@ -814,6 +814,64 @@ async fn verified_kernel_selection_reads_explicit_roots_and_metadata_chunks_afte
 }
 
 #[tokio::test]
+async fn bin_directory_follows_the_effective_overlay_and_whiteouts() {
+    use cell::image::{dag_merge_whiteout_layers, encode_whiteout_layer, select_kernel_file};
+
+    let Some(kubo) = Kubo::start() else { return };
+    let base = kubo.add(&[
+        ("boot/kernel.wasm", "kernel"),
+        ("boot/auth.wasm", "policy"),
+        ("bin/keep.wasm", "keep"),
+        ("bin/tool.wasm", "old"),
+    ]);
+    let replacement = kubo.add_file(b"new", "1", "true");
+    let overlay = freeze(&kubo, &replacement, "/bin/tool.wasm").await;
+    let effective = compose_frozen(&kubo, Some(&base), &[overlay])
+        .await
+        .unwrap();
+    let expected = kubo.add(&[("keep.wasm", "keep"), ("tool.wasm", "new")]);
+    let remaining = kubo.add(&[("keep.wasm", "keep")]);
+    let original = kubo.cid_at(&base, "bin");
+    assert_ne!(original, expected);
+
+    let (_tx, mut cancel) = tokio::sync::watch::channel(false);
+    let client = kubo.client();
+    let root = effective.parse::<Cid>().unwrap();
+    let mut cases = vec![
+        (base.parse().unwrap(), Some(original)),
+        (root, Some(expected)),
+    ];
+    for (path, directory) in [("/bin/tool.wasm", Some(remaining)), ("/bin", None)] {
+        let (descriptor, bytes) = encode_whiteout_layer(None, &[path]).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        assert_eq!(
+            kubo.cli(&[
+                "block",
+                "put",
+                "--cid-codec=dag-cbor",
+                file.path().to_str().unwrap()
+            ]),
+            descriptor.to_string()
+        );
+        let masked = dag_merge_whiteout_layers(&[root, descriptor], &client, &mut cancel)
+            .await
+            .unwrap();
+        cases.push((masked, directory));
+    }
+    for (root, expected) in cases {
+        let selected = select_kernel_file(root, &client, &mut cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            selected.bin_directory(),
+            expected.map(|value| value.parse::<Cid>().unwrap())
+        );
+        assert!(selected.auth_required());
+    }
+}
+
+#[tokio::test]
 async fn visible_semantics_match_mfs_and_survive_gc() {
     let Some(kubo) = Kubo::start() else { return };
     let base = kubo.add(&[
@@ -1659,7 +1717,7 @@ async fn immutable_mount_resolution_fetches_remote_roots_and_subpaths_before_ack
         )
         .await
         .unwrap();
-        assert_eq!(frozen.mounts[0].source().cid().to_string(), expected);
+        assert_eq!(frozen.mounts[0].cid().to_string(), expected);
         assert!(frozen.retained_roots.contains(&root.parse().unwrap()));
         assert!(frozen.retained_roots.contains(&expected.parse().unwrap()));
         selected.push((root, expected, suffix, bytes));

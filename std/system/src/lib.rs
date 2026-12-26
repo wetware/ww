@@ -66,8 +66,15 @@ pub mod discovery_capnp {
 }
 
 // Apply the same validation to both independently generated bindings.
+#[path = "../../../capnp/discovery_types.rs"]
+pub mod discovery_types;
+
 #[path = "../../../capnp/socket_address.rs"]
 mod socket_address;
+
+#[path = "../../../capnp/command_path.rs"]
+mod command_path_wire;
+pub use command_path_wire::{command_path, set_command_path, MAX_COMMAND_PATH_ENTRIES};
 
 #[allow(
     dead_code,

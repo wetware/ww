@@ -488,6 +488,7 @@ async fn retired_generation_releases_each_pending_attempt_and_accepts_replacemen
     timeout(Duration::from_secs(10), async {
         let mut server = host();
         let peer = server.local_peer_id();
+        let mut incoming = server.stream_control().accept(TEST_PROTOCOL).unwrap();
         let target = listen(&mut server.swarm).await;
         let server = tokio::spawn(drive(server.swarm));
         let mut n = host();
@@ -568,6 +569,28 @@ async fn retired_generation_releases_each_pending_attempt_and_accepts_replacemen
         next.cancel();
         assert!(n.swarm.is_connected(&peer));
         assert!(n.swarm.is_connected(&other_peer));
+        // Continue polling both Swarms. Cancellation must leave the admitted
+        // connection usable for a new stream without another dial.
+        let mut control = n.stream_control();
+        let probe = async {
+            let mut out = control.open_stream(peer, TEST_PROTOCOL).await.unwrap();
+            out.write_all(b"ok").await.unwrap();
+            out.flush().await.unwrap();
+            let (_, mut input) = incoming.next().await.unwrap();
+            let mut bytes = [0; 2];
+            input.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"ok");
+        };
+        tokio::pin!(probe);
+        loop {
+            tokio::select! {
+                () = &mut probe => break,
+                event = n.swarm.select_next_some() => assert!(!matches!(event,
+                    SwarmEvent::Dialing { .. } | SwarmEvent::ConnectionEstablished { .. }
+                    | SwarmEvent::ConnectionClosed { .. }
+                )),
+            }
+        }
         other.abort();
         server.abort();
     })

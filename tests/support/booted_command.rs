@@ -1,65 +1,37 @@
 //! Packaged Host command acceptance. Only the Stem record transport and
-//! application inputs are fixtures. PID0, the grant and CLI use production code.
+//! application inputs are fixtures. PID0, the owner policy and CLI use
+//! production code.
 use super::{assert_refused, DEADLINE};
 use authority::auth_capnp;
 use ed25519_dalek::SigningKey;
 use libp2p::{identity::Keypair, Multiaddr, PeerId};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 use ww::rpc::{NetworkState, SwarmCommand};
-use ww::system_capnp::{executor, membrane};
+use ww::system_capnp::membrane;
 
 #[path = "terminal.rs"]
 mod terminal;
 
 type Terminal = auth_capnp::terminal::Client<membrane::Owned>;
 
-struct FixtureSigner(Keypair);
-
-impl auth_capnp::signer::Server for FixtureSigner {
-    async fn sign(
-        self: capnp::capability::Rc<Self>,
-        params: auth_capnp::signer::SignParams,
-        mut results: auth_capnp::signer::SignResults,
-    ) -> capnp::Result<()> {
-        let params = params.get()?;
-        let payload = [
-            params.get_nonce().to_be_bytes(),
-            params.get_epoch_seq().to_be_bytes(),
-        ]
-        .concat();
-        let domain = auth::SigningDomain::terminal_membrane();
-        let envelope = libp2p::core::SignedEnvelope::new(
-            &self.0,
-            domain.as_str().into(),
-            domain.payload_type().to_vec(),
-            payload,
-        )
-        .map_err(|e| capnp::Error::failed(e.to_string()))?;
-        results.get().set_sig(&envelope.into_protobuf_encoding());
-        Ok(())
-    }
-}
-
 async fn authenticate(
     control: &mut libp2p_stream::Control,
     peer: PeerId,
     signer: &SigningKey,
 ) -> (rpc::vat_dial::VatDial<Terminal>, membrane::Client) {
-    let stream = control
-        .open_stream(peer, rpc::vat_protocol("command").unwrap())
-        .await
-        .unwrap();
+    let stream = rpc::user_terminal::open(control, peer).await.unwrap();
     let connection = rpc::vat_dial::connect::<_, Terminal>(stream);
     let mut login = connection.bootstrap.login_request();
-    login.get().set_signer(capnp_rpc::new_client(FixtureSigner(
-        ww::keys::to_libp2p(signer).unwrap(),
-    )));
+    let key = ww::keys::to_libp2p(signer).unwrap();
+    login
+        .get()
+        .set_signer(authority::user_terminal_signer(&peer, key));
     let response = login.send().promise.await.unwrap();
     let result = response.get().unwrap();
     assert_eq!(
@@ -178,14 +150,17 @@ async fn wait_for_cancelled_cell(log: &Path) {
     .expect("Host never completed cleanup of the cancelled Cell");
 }
 
-fn cli(dir: &Path, host: &str, identity: &Path, source: &str) -> Command {
+fn cli(dir: &Path, home: &Path, port: u16, source: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ww"));
     command
         .current_dir(dir)
-        .args(["run", source])
-        .env("WW_COMMAND_HOST", host)
-        .env("WW_COMMAND_IDENTITY", identity)
+        .args(["run", "--port", &port.to_string(), source])
+        .env("HOME", home)
         .env_remove("WW_EXECUTOR_FD")
+        .env_remove("WW_COMMAND_RECIPIENT")
+        .env_remove("WW_COMMAND_IMAGE")
+        .env_remove("WW_COMMAND_HOST")
+        .env_remove("WW_COMMAND_IDENTITY")
         .env_remove("RUST_LOG")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -214,10 +189,10 @@ async fn invoke(command: &mut Command, input: &[u8]) -> Output {
     output
 }
 
-async fn assert_launch(dir: &Path, host: &str, identity: &Path, source: &str) {
+async fn assert_launch(dir: &Path, home: &Path, port: u16, source: &str) {
     let input = [0, 255, 0, 128].repeat(70000);
     let output = invoke(
-        cli(dir, host, identity, source).args(["--flag", "two words", source]),
+        cli(dir, home, port, source).args(["--flag", "two words", source]),
         &input,
     )
     .await;
@@ -235,11 +210,8 @@ async fn assert_launch(dir: &Path, host: &str, identity: &Path, source: &str) {
     );
 }
 
-async fn waiting_command(dir: &Path, host: &str, identity: &Path, source: &str) -> Child {
-    let mut child = cli(dir, host, identity, source)
-        .arg("wait")
-        .spawn()
-        .unwrap();
+async fn waiting_command(dir: &Path, home: &Path, port: u16, source: &str) -> Child {
+    let mut child = cli(dir, home, port, source).arg("wait").spawn().unwrap();
     let mut ready = [0; 5];
     child
         .stdout
@@ -276,11 +248,19 @@ fn assert_footer(banner: &str) {
 
 async fn exercise_booted_host() {
     let root = tempfile::tempdir().unwrap();
-    let dir = root.path();
-    let packaged = std::path::PathBuf::from(std::env::var_os("WW_PACKAGED_FHS").unwrap());
+    let dir = root.path().canonicalize().unwrap();
+    let packaged = PathBuf::from(std::env::var_os("WW_PACKAGED_FHS").unwrap());
     let layer = dir.join("commands");
-    fs::create_dir_all(layer.join("bin")).unwrap();
-    let image = "/bin/welcome.wasm";
+    for path in [
+        "boot/kernel.wasm",
+        "boot/auth.wasm",
+        "bin/status.wasm",
+        "bin/welcome.wasm",
+    ] {
+        let destination = layer.join(path);
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::copy(packaged.join(path), destination).unwrap();
+    }
     let source = "./commands/bin/welcome.wasm";
     let bytes = fs::read(std::env::var_os("WW_COMMAND_FIXTURE").unwrap()).unwrap();
     fs::write(layer.join("generation.txt"), "initial").unwrap();
@@ -291,18 +271,22 @@ async fn exercise_booted_host() {
     let first = kubo.add_dir(&layer).await.unwrap();
     let (routing, records) = stem_endpoint(&stem_key, binding(&stem_key, &first, 0)).await;
 
+    let home = dir.join("home");
+    fs::create_dir_all(home.join(".ww")).unwrap();
     let host_key = ww::keys::generate().unwrap();
     let peer = ww::keys::to_libp2p(&host_key)
         .unwrap()
         .public()
         .to_peer_id();
-    let host_identity = dir.join("host.key");
-    ww::keys::save(&host_key, &host_identity).unwrap();
-    let recipient = ww::keys::generate().unwrap();
-    let identity = dir.join("recipient.key");
-    ww::keys::save(&recipient, &identity).unwrap();
-    let wrong_key = dir.join("other.key");
-    ww::keys::save(&ww::keys::generate().unwrap(), &wrong_key).unwrap();
+    let identity = home.join(".ww/identity");
+    ww::keys::save(&host_key, &identity).unwrap();
+    let wrong_home = dir.join("wrong-home");
+    fs::create_dir_all(wrong_home.join(".ww")).unwrap();
+    ww::keys::save(
+        &ww::keys::generate().unwrap(),
+        &wrong_home.join(".ww/identity"),
+    )
+    .unwrap();
     let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let admin = local.local_addr().unwrap();
     drop(local);
@@ -318,23 +302,22 @@ async fn exercise_booted_host() {
         ])
         .arg(admin.to_string())
         .arg("--identity")
-        .arg(&host_identity)
-        .arg("--fhs-root")
-        .arg(&packaged)
+        .arg(&identity)
         .arg("--ipns-stem")
         .arg(stem_key.public().to_peer_id().to_string())
         .arg("--ipns-routing-url")
         .arg(routing)
-        .env(
-            "WW_COMMAND_RECIPIENT",
-            hex::encode(recipient.verifying_key().to_bytes()),
-        )
-        .env("WW_COMMAND_IMAGE", image)
         .env("WW_LOG_FORMAT", "json")
         .env("RUST_LOG", "ww=info,ww::launcher=trace")
         .stderr(Stdio::from(fs::File::create(&log).unwrap()))
-        .env("HOME", dir.canonicalize().unwrap())
+        .env("HOME", &home)
+        .env_remove("WW_FHS_ROOT")
         .env_remove("WW_TTY")
+        .env_remove("WW_COMMAND_RECIPIENT")
+        .env_remove("WW_COMMAND_IMAGE")
+        .env_remove("WW_COMMAND_HOST")
+        .env_remove("WW_COMMAND_IDENTITY")
+        .env_remove("WW_EXECUTOR_FD")
         .env("WW_CWASM_DIR", dir.join("cache"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -345,8 +328,6 @@ async fn exercise_booted_host() {
     let http = reqwest::Client::new();
     wait_epoch(&http, &base, &mut host, 0).await;
 
-    // Obtain just the ephemeral port from admin. The Host trust anchor comes
-    // from the identity provisioned before boot.
     let addr: Multiaddr = http
         .get(format!("{base}/host/addrs"))
         .send()
@@ -360,13 +341,19 @@ async fn exercise_booted_host() {
         .unwrap()
         .parse()
         .unwrap();
-    let pinned = format!("{addr}/p2p/{peer}");
+    let port: u16 = addr
+        .to_string()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
     // The packaged welcome Cell wins over a same-named local file.
     fs::write(dir.join("welcome"), b"local shadow").unwrap();
-    // Only stdout is a terminal. Reuse the same Host across all three spawns.
+    // Only stdout is a terminal. Reuse the same Host across all spawns.
     for no_color in [false, true] {
         let (master, slave) = terminal::open_pty();
-        let mut command = cli(dir, &pinned, &identity, "welcome");
+        let mut command = cli(&dir, &home, port, "welcome");
         command.stdout(slave).env_remove("NO_COLOR");
         if no_color {
             command.env("NO_COLOR", "1");
@@ -381,7 +368,7 @@ async fn exercise_booted_host() {
         assert_eq!(banner.contains('\x1b'), !no_color);
         assert_footer(&banner);
     }
-    let welcome = cli(dir, &pinned, &identity, "welcome")
+    let welcome = cli(&dir, &home, port, "welcome")
         .env("WW_STDOUT_TTY", "1") // A shell variable cannot override the pipe.
         .output()
         .await
@@ -396,38 +383,28 @@ async fn exercise_booted_host() {
     assert!(banner.contains(&peer.to_string()));
     assert_footer(&banner);
     assert_refused(
-        cli(dir, &pinned, &identity, "missing")
-            .output()
-            .await
-            .unwrap(),
-        "/bin/missing.wasm not found in Host grant",
+        cli(&dir, &home, port, "missing").output().await.unwrap(),
+        "not found in WW_PATH",
     );
     assert_refused(
-        cli(dir, &pinned, &identity, "status")
+        cli(&dir, &wrong_home, port, "welcome")
             .output()
             .await
             .unwrap(),
-        "launch denied",
-    );
-    assert_refused(
-        cli(dir, &pinned, &wrong_key, "welcome")
-            .output()
-            .await
-            .unwrap(),
-        "Denied",
+        "Host identity mismatch",
     );
 
     // The next effective FHS replaces welcome with the argv and I/O fixture.
     fs::write(layer.join("bin/welcome.wasm"), &bytes).unwrap();
-    let overlay = kubo.add_dir(&layer).await.unwrap();
-    records.send(binding(&stem_key, &overlay, 1)).unwrap();
+    let replacement = kubo.add_dir(&layer).await.unwrap();
+    records.send(binding(&stem_key, &replacement, 1)).unwrap();
     wait_epoch(&http, &base, &mut host, 1).await;
     for operand in ["welcome", source, &file_cid] {
-        assert_launch(dir, &pinned, &identity, operand).await;
+        assert_launch(&dir, &home, port, operand).await;
         wait_epoch(&http, &base, &mut host, 1).await;
     }
     // The guest reads a single byte and exits while more native input is queued.
-    let mut early_exit = waiting_command(dir, &pinned, &identity, source).await;
+    let mut early_exit = waiting_command(&dir, &home, port, source).await;
     let mut input = early_exit.stdin.take().unwrap();
     let surplus = vec![0; 300_000];
     let (sent, output) = tokio::join!(input.write_all(&surplus), early_exit.wait_with_output());
@@ -439,37 +416,15 @@ async fn exercise_booted_host() {
     assert!(output.stdout.is_empty());
     assert!(output.stderr.is_empty());
     assert_refused(
-        cli(dir, &pinned, &wrong_key, source)
-            .output()
-            .await
-            .unwrap(),
-        "Denied",
-    );
-    let wrong_host = format!(
-        "{addr}/p2p/{}",
-        Keypair::generate_ed25519().public().to_peer_id()
-    );
-    assert_refused(
-        cli(dir, &wrong_host, &identity, source)
-            .output()
-            .await
-            .unwrap(),
-        "authenticate command Host",
-    );
-    let wrong_image = packaged.join("bin/status.wasm");
-    assert_refused(
-        cli(dir, &pinned, &identity, wrong_image.to_str().unwrap())
-            .output()
-            .await
-            .unwrap(),
-        "does not match",
+        cli(&dir, &wrong_home, port, source).output().await.unwrap(),
+        "Host identity mismatch",
     );
 
-    let mut waiting = waiting_command(dir, &pinned, &identity, source).await;
+    let mut waiting = waiting_command(&dir, &home, port, source).await;
     waiting.kill().await.unwrap();
     wait_for_cancelled_cell(&log).await;
 
-    // Hold the actual epoch-1 reference over the deployment transition.
+    // Hold the actual epoch-1 authenticated session over the deployment transition.
     let net = ww::host::Net::new(vec![], Keypair::generate_ed25519(), None, vec![]).unwrap();
     let mut control = net.stream_control();
     let state = NetworkState::from_peer_id(net.local_peer_id().to_bytes());
@@ -485,49 +440,33 @@ async fn exercise_booted_host() {
         .await
         .unwrap();
     ack.await.unwrap().unwrap();
-    let (_connection, grant) = authenticate(&mut control, peer, &recipient).await;
+    assert!(
+        control
+            .open_stream(peer, rpc::vat_protocol("command").unwrap())
+            .await
+            .is_err(),
+        "stock command vat is still published"
+    );
+    let (_connection, grant) = authenticate(&mut control, peer, &host_key).await;
     let response = grant.graft_request().send().promise.await.unwrap();
     let graft = response.get().unwrap();
     assert_eq!(graft.get_peer_id().unwrap(), peer.to_bytes());
-    assert!(!graft.has_runtime() && !graft.has_authority() && !graft.has_identity());
-    let executor: executor::Client =
-        authority::get_extra(&graft.get_extras().unwrap(), "command.executor").unwrap();
-    assert!(executor.bytecode_cid_request().send().promise.await.is_ok());
-    let refused = executor.with_limits_request().send();
-    let dependent = refused.pipeline.get_executor().spawn_request().send();
-    let error = refused
-        .promise
-        .await
-        .err()
-        .expect("command profile denies derivation");
-    assert_eq!(
-        ::membrane::denied_method_key(&error),
-        Some((<executor::Client as capnp::traits::HasTypeId>::TYPE_ID, 2))
+    assert!(
+        graft.has_runtime() && graft.has_stat() && graft.has_authority() && !graft.has_identity()
     );
-    assert!(dependent.promise.await.is_err());
+    assert!(graft.get_extras().unwrap().is_empty());
 
     fs::write(layer.join("generation.txt"), "next").unwrap();
     let next = kubo.add_dir(&layer).await.unwrap();
     records.send(binding(&stem_key, &next, 2)).unwrap();
     wait_epoch(&http, &base, &mut host, 2).await;
-    let (_, child_epoch) = tokio::sync::watch::channel(authority::Epoch::zero());
-    let mut stale_spawn = executor.spawn_request();
-    stale_spawn
-        .get()
-        .set_membrane(authority::membrane_client(child_epoch, peer.to_bytes()));
-    stale_spawn.get().set_pipe_stderr(true);
-    stale_spawn.get().init_args(1).set(0, source);
-    assert!(
-        stale_spawn.send().promise.await.is_err(),
-        "old Executor admitted a new process"
-    );
     assert!(
         grant.graft_request().send().promise.await.is_err(),
         "old session survived epoch replacement"
     );
-    assert_launch(dir, &pinned, &identity, source).await;
+    assert_launch(&dir, &home, port, source).await;
     wait_epoch(&http, &base, &mut host, 2).await;
-    let mut interrupted = waiting_command(dir, &pinned, &identity, source).await;
+    let mut interrupted = waiting_command(&dir, &home, port, source).await;
     // Keep the CLI input pipe open so only Host loss can wake the waiting Cell.
     let _stdin = interrupted.stdin.take().unwrap();
     host.kill().await.unwrap();

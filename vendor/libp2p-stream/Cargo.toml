@@ -43,6 +43,9 @@ path = "src/lib.rs"
 name = "lib"
 path = "tests/lib.rs"
 
+[dependencies.futures-timer]
+version = "3"
+
 [dependencies.futures]
 version = "0.3"
 

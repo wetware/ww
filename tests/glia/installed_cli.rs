@@ -87,6 +87,11 @@ async fn install(home: &Path, kubo: &Kubo, package: Package) -> Result<Descripto
     let files = manifest["files"]
         .as_array_mut()
         .context("missing stock FHS")?;
+    // Schema-2 FHS sources may already carry boot/auth.wasm; replace our
+    // controlled copies instead of appending duplicate paths.
+    for path in ["boot/auth.wasm", DRIVER, FRONTEND, ASSEMBLER] {
+        files.retain(|entry| entry["path"].as_str() != Some(path));
+    }
     for (path, source) in [
         ("boot/auth.wasm", policy),
         (DRIVER, "target/glia/command-driver.wasm"),
