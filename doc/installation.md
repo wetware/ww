@@ -283,9 +283,12 @@ incomplete ownership and pending FHS updates.
 that Host's engine. The signed manifest and deployment descriptor must list
 the same FHS paths and SHA-256 digests. The Host verifies every selected file
 before it stages the update. A release can add `bin/welcome.wasm` to a
-kernel and status baseline without replacing the Host. An unmanaged file
-at the new path blocks the update, even if its bytes match. Selecting a
-legacy release removes only a receipt-owned copy of `bin/welcome.wasm`.
+kernel and status baseline without replacing the Host. An installed
+`/boot/auth.wasm` policy is preserved: an image upgrade fails closed when the
+selected release adds, omits or changes that policy, preserving existing state
+for explicit migration. An unmanaged file at a new path blocks the update, even
+if its bytes match. Selecting a legacy release removes only a receipt-owned copy
+of `bin/welcome.wasm`.
 
 The Host retains both complete baseline generations under `.fhs-recovery/`
 and records `image-update.json` before changing any managed file.
@@ -450,7 +453,9 @@ only on a later Host invocation. Private identity and IPNS state remain outside
 the captured FHS. The persistent Host PeerId remains unchanged across kernel
 replacements.
 
-## Team reinstall for 0.2.1
+<a id="team-reinstall-for-021"></a>
+
+## Team reinstall after cutover
 
 Use a fresh install after [cutover](release-publication.md#fresh-install-cutover).
 The v0.2.0 Host cannot read descriptor schema 2. Do not use it to upgrade
@@ -484,17 +489,20 @@ in place.
      install -m 600 "$backup/previous/identity" "$HOME/.ww/identity"
    ```
 
-   Preserve operator keys and custom authorization policy explicitly. Do not
-   copy legacy `command-identity`, `command-host`, `command-recipient` or
-   `welcome-grant.json` into a new R3 installation; retired settings are
-   rejected with actionable diagnostics. If the intended owner or policy is
-   unclear, stop before activation.
+   Preserve operator keys, alternate credentials, custom authorization policy
+   and trusted Host settings in the private backup. Review their migration
+   explicitly. Do not copy legacy `command-identity`, `command-host`,
+   `command-recipient` or `welcome-grant.json` into a new R3 installation;
+   retired settings are rejected with actionable diagnostics. Do not promote
+   a legacy welcome grant's recipient to owner. If the intended owner or policy
+   is unclear, stop before activation.
 
 5. Run the public installer. Verify the release CID, version, readiness and
    intended Peer ID. Review private configuration and keys individually.
    Do not copy old binaries, image, receipts or journals into the new home.
-   Verify the intended `/boot/auth.wasm` policy, authorized access and denial
-   for an unrelated principal. Register services again only after verification.
+   Before enabling services, verify the intended `/boot/auth.wasm` policy and
+   identity-derived Host pin, authorized access and denial for an unrelated
+   principal. Register services again only after verification.
 6. On failure, stop the new Host and remove any new service registration.
    Move the failed installation aside and restore the old directory intact.
    Never run both installations with the same identity.
