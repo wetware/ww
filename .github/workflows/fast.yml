@@ -121,6 +121,7 @@ jobs:
         python3 tests/test_fast_selection.py
         python3 tests/test_p3_cid_preflight.py
         python3 tests/test_render_changelog.py
+        python3 tests/test_changelog_enforcement.py
         python3 tests/test_install_path.py
         python3 tests/test_release_auth.py
         python3 tests/test_producer_artifacts.py

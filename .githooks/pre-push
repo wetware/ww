@@ -8,13 +8,18 @@ if ! cargo fmt --check >/dev/null 2>&1; then
   exit 1
 fi
 
-# 2. CHANGELOG.md must be touched if src/ or scripts/ changed
+# 2. A changelog entry must accompany src/ or scripts/ changes: a
+# CHANGELOG.md update or a newly added valid changelog.d/<slug>.md fragment.
+# The shared checker enforces the same contract as CI (docs-only exemption
+# included) and fails closed when the change set cannot be established.
 BASE=$(git merge-base HEAD origin/master 2>/dev/null || echo HEAD~1)
-CHANGED=$(git diff --name-only "$BASE"...HEAD 2>/dev/null || git diff --name-only HEAD~1)
+CHANGED=$(git diff --name-only --find-renames "$BASE"...HEAD 2>/dev/null || git diff --name-only --find-renames HEAD~1)
 
 if echo "$CHANGED" | grep -qE '^(src/|scripts/)'; then
-  if ! echo "$CHANGED" | grep -q '^CHANGELOG.md'; then
-    echo "pre-push: src/ or scripts/ changed but CHANGELOG.md was not updated." >&2
+  if ! python3 scripts/check_changelog_entry.py --base "$BASE" >/dev/null 2>&1; then
+    echo "pre-push: src/ or scripts/ changed but no changelog entry was found." >&2
+    echo "pre-push: update CHANGELOG.md or add a new changelog.d/<slug>.md fragment" >&2
+    echo "pre-push: (details: python3 scripts/check_changelog_entry.py --base $BASE)" >&2
     exit 1
   fi
 fi
