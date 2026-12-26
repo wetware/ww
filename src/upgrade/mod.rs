@@ -862,6 +862,7 @@ impl UpgradeCoordinator {
             }
         }
         self.remove_working_files()?;
+        crate::installation_state::ensure_glia_shim(self._lock.home(), true)?;
         storage::remove(&self.paths.journal)?;
         Ok(())
     }
@@ -897,6 +898,7 @@ impl UpgradeCoordinator {
             storage::remove(&self.paths.artifact(&journal.previous.artifact))?;
         }
         self.remove_working_files()?;
+        crate::installation_state::ensure_glia_shim(self._lock.home(), true)?;
         storage::remove(&self.paths.journal)?;
         Ok(())
     }

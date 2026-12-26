@@ -201,6 +201,86 @@ fn reduced_forward_rollback_preserve_stopped_and_disabled_running_dispositions()
     }
 }
 #[test]
+fn native_upgrade_rollback_and_recovery_reconcile_glia_shim() -> Result<()> {
+    let (home, mut owner, mut service) = setup(true);
+    let shim = home.path().join(".ww/bin/glia");
+    let expected = crate::installation_state::glia_shim_bytes(home.path())?;
+    let assert_shim = || -> Result<()> {
+        assert_eq!(std::fs::read(&shim)?, expected);
+        assert_eq!(
+            std::fs::metadata(&shim)?.permissions().mode() & 0o777,
+            0o755
+        );
+        Ok(())
+    };
+
+    std::fs::remove_file(&shim)?;
+    assert_eq!(
+        owner.operator_upgrade_until(&mut service, end(), || Ok(UpgradeRequest {
+            installed: signed_generation(OLD, 1),
+            candidate: signed_candidate(OLD, 9),
+            bytes: OLD,
+        }))?,
+        Outcome::AlreadyInstalled
+    );
+    assert_shim()?;
+
+    std::fs::remove_file(&shim)?;
+    assert_eq!(
+        upgrade(&mut owner, &mut service)?,
+        Outcome::Installed { live_ready: true }
+    );
+    assert_shim()?;
+    assert_eq!(std::fs::read(&owner.paths.executable)?, NEW);
+
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o644))?;
+    assert_eq!(
+        owner.operator_rollback_until(&mut service, end())?,
+        Outcome::Installed { live_ready: true }
+    );
+    assert_shim()?;
+    assert_eq!(std::fs::read(&owner.paths.executable)?, OLD);
+
+    service.ready_fails = true;
+    assert!(upgrade(&mut owner, &mut service).is_err());
+    assert!(owner.paths.journal.exists());
+    std::fs::remove_file(&shim)?;
+    service.ready_fails = false;
+    assert!(matches!(
+        owner.recover_until(&mut service, end())?,
+        Outcome::Recovered {
+            action: RecoveryAction::RestoredPrevious,
+            live_ready: true,
+            ..
+        }
+    ));
+    assert_shim()?;
+    assert!(!owner.paths.journal.exists());
+
+    let alias = home.path().join(".ww/bin/glia-alias");
+    std::fs::hard_link(&shim, &alias)?;
+    let error = upgrade(&mut owner, &mut service).unwrap_err();
+    assert!(format!("{error:#}").contains("hardlinks"), "{error:#}");
+    assert_shim()?;
+    assert_eq!(std::fs::read(&alias)?, expected);
+    assert_eq!(std::fs::read(&owner.paths.executable)?, OLD);
+    assert!(!owner.paths.journal.exists());
+    std::fs::remove_file(&alias)?;
+
+    std::fs::write(&shim, b"altered")?;
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))?;
+    let error = upgrade(&mut owner, &mut service).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unrecognized or altered installation file"),
+        "{error:#}"
+    );
+    assert_eq!(std::fs::read(&shim)?, b"altered");
+    assert_eq!(std::fs::read(&owner.paths.executable)?, OLD);
+    assert!(!owner.paths.journal.exists());
+    Ok(())
+}
+
+#[test]
 fn dev_install_preserves_signed_history_and_service_disposition_on_rerun() -> Result<()> {
     for running in [false, true] {
         let (_home, mut owner, mut service) = setup(running);
